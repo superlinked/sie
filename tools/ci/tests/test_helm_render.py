@@ -5136,3 +5136,26 @@ def test_readme_envelope_example_renders(tmp_path: Path) -> None:
     assert values["workers"]["pools"]["l4"]["bundles"]["default"]["envelope"]
     result = render_workers(tmp_path, {**values, **AUTOSCALING_VALUES})
     assert result.returncode == 0, result.stderr
+
+
+LANE_SIDECAR_BATCHER = ("SIE_BATCHER_COALESCE_MS", "SIE_BATCHER_MAX_BATCH_REQUESTS", "SIE_BATCHER_IDLE_BYPASS_ENABLED")
+
+
+def sidecar_batcher_env(docs: list[dict], lane: str) -> tuple[str | None, ...]:
+    env = container_env(docs, f"sie-sie-cluster-worker-{lane}", "worker-sidecar")
+    return tuple(env[name]["value"] if name in env else None for name in LANE_SIDECAR_BATCHER)
+
+
+def test_worker_sidecar_batcher_defaults_reach_every_lane(tmp_path: Path) -> None:
+    docs = rendered_documents(tmp_path, L4_POOL)
+    assert sidecar_batcher_env(docs, "l4-default") == ("5", "12", "true")
+    assert not set(LANE_SIDECAR_BATCHER) & set(container_env(docs, "sie-sie-cluster-worker-l4-default", "worker"))
+
+
+def test_lane_worker_sidecar_batcher_overrides_only_that_lane(tmp_path: Path) -> None:
+    lane_batcher = {"workerSidecar": {"batcher": {"maxBatchRequests": 256, "idleBypassEnabled": False}}}
+    other_lane = {"enabled": True, "minReplicas": 1, "maxReplicas": 1}
+    values = {"workers": {"pools": {"l4": {"enabled": True, "bundles": {"default": lane_batcher, "sglang": other_lane}}}}}
+    docs = rendered_documents(tmp_path, values)
+    assert sidecar_batcher_env(docs, "l4-default") == ("5", "256", "false")
+    assert sidecar_batcher_env(docs, "l4-sglang") == ("5", "12", "true")

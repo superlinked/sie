@@ -1151,6 +1151,12 @@ workers:
   #     extraEnv:      list. Extra env vars on the ``worker`` container.
   #                    Rendered after workers.common.extraEnv so a
   #                    bundle-level entry wins on duplicate names.
+  #     workerSidecar: Optional `{batcher: {coalesceMs, maxBatchRequests,
+  #                    idleBypassEnabled}}`. Each key set here replaces the
+  #                    same key of workers.common.workerSidecar.batcher on
+  #                    this lane's sidecars only. The item cap counts items,
+  #                    not tokens: a lane of very short text items can raise
+  #                    maxBatchRequests without raising it on every lane.
   #     maxReplicas:   KEDA upper bound.
   #     minReplicas:   baseline replicas (0 = scale-to-zero).
   #     envelope:      Optional `{floorMin, floorMax}`, the warm-floor range

@@ -775,19 +775,21 @@ spec:
             - name: SIE_RUST_PIPELINE_DEPTH
               value: {{ $rs.pipelineDepth | quote }}
             {{- end }}
-            {{- if $rs.batcher }}
-            {{- if $rs.batcher.coalesceMs }}
+            {{- $batcher := deepCopy (default (dict) $rs.batcher) }}
+            {{- range $key, $value := (dig "workerSidecar" "batcher" (dict) $bundleCfg) }}
+            {{- $_ := set $batcher $key $value }}
+            {{- end }}
+            {{- if $batcher.coalesceMs }}
             - name: SIE_BATCHER_COALESCE_MS
-              value: {{ $rs.batcher.coalesceMs | quote }}
+              value: {{ $batcher.coalesceMs | quote }}
             {{- end }}
-            {{- if $rs.batcher.maxBatchRequests }}
+            {{- if $batcher.maxBatchRequests }}
             - name: SIE_BATCHER_MAX_BATCH_REQUESTS
-              value: {{ $rs.batcher.maxBatchRequests | quote }}
+              value: {{ $batcher.maxBatchRequests | quote }}
             {{- end }}
-            {{- if hasKey $rs.batcher "idleBypassEnabled" }}
+            {{- if hasKey $batcher "idleBypassEnabled" }}
             - name: SIE_BATCHER_IDLE_BYPASS_ENABLED
-              value: {{ $rs.batcher.idleBypassEnabled | quote }}
-            {{- end }}
+              value: {{ $batcher.idleBypassEnabled | quote }}
             {{- end }}
             {{- if $rs.adaptive }}
             {{- if $rs.adaptive.minQuantumMs }}
