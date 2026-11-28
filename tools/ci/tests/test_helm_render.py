@@ -5159,3 +5159,24 @@ def test_lane_worker_sidecar_batcher_overrides_only_that_lane(tmp_path: Path) ->
     docs = rendered_documents(tmp_path, values)
     assert sidecar_batcher_env(docs, "l4-default") == ("5", "256", "false")
     assert sidecar_batcher_env(docs, "l4-sglang") == ("5", "12", "true")
+
+
+def lane_batcher_values(batcher: dict) -> dict:
+    return {"workers": {"pools": {"l4": {"enabled": True, "bundles": {"default": {"workerSidecar": {"batcher": batcher}}}}}}}
+
+
+def test_lane_worker_sidecar_batcher_renders_a_zero_coalesce_window(tmp_path: Path) -> None:
+    docs = rendered_documents(tmp_path, lane_batcher_values({"coalesceMs": 0}))
+    assert sidecar_batcher_env(docs, "l4-default") == ("0", "12", "true")
+
+
+def test_unset_worker_sidecar_batcher_keys_render_nothing(tmp_path: Path) -> None:
+    values = {"workers": {"common": {"workerSidecar": {"batcher": None}}, **L4_POOL["workers"]}}
+    docs = rendered_documents(tmp_path, values)
+    assert sidecar_batcher_env(docs, "l4-default") == (None, None, None)
+
+
+@pytest.mark.parametrize("cap", [0, -1])
+def test_lane_worker_sidecar_batcher_rejects_an_item_cap_below_one(tmp_path: Path, cap: int) -> None:
+    error = render_error(tmp_path, lane_batcher_values({"maxBatchRequests": cap}))
+    assert "workers.pools.l4.bundles.default: workerSidecar.batcher.maxBatchRequests must be at least 1" in error

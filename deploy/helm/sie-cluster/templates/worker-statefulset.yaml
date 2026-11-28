@@ -779,11 +779,14 @@ spec:
             {{- range $key, $value := (dig "workerSidecar" "batcher" (dict) $bundleCfg) }}
             {{- $_ := set $batcher $key $value }}
             {{- end }}
-            {{- if $batcher.coalesceMs }}
+            {{- if and (hasKey $batcher "coalesceMs") (not (kindIs "invalid" (index $batcher "coalesceMs"))) }}
             - name: SIE_BATCHER_COALESCE_MS
               value: {{ $batcher.coalesceMs | quote }}
             {{- end }}
-            {{- if $batcher.maxBatchRequests }}
+            {{- if and (hasKey $batcher "maxBatchRequests") (not (kindIs "invalid" (index $batcher "maxBatchRequests"))) }}
+            {{- if lt (int $batcher.maxBatchRequests) 1 }}
+            {{- fail (printf "workers.pools.%s.bundles.%s: workerSidecar.batcher.maxBatchRequests must be at least 1" $poolName $bundleName) }}
+            {{- end }}
             - name: SIE_BATCHER_MAX_BATCH_REQUESTS
               value: {{ $batcher.maxBatchRequests | quote }}
             {{- end }}
