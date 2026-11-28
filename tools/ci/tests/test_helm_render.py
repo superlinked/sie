@@ -5180,7 +5180,7 @@ def test_unset_worker_sidecar_batcher_keys_render_nothing(tmp_path: Path) -> Non
     assert sidecar_batcher_env(docs, "l4-default") == (None, None, None)
 
 
-@pytest.mark.parametrize("cap", [0, -1, 1.5, "many"])
+@pytest.mark.parametrize("cap", [0, -1, 1.5, "many", "000", "1e3"])
 def test_lane_worker_sidecar_batcher_rejects_an_item_cap_that_is_not_a_positive_whole_number(
     tmp_path: Path, cap: object
 ) -> None:
@@ -5188,7 +5188,7 @@ def test_lane_worker_sidecar_batcher_rejects_an_item_cap_that_is_not_a_positive_
     assert "workers.pools.l4.bundles.default: workerSidecar.batcher.maxBatchRequests must be a whole number" in error
 
 
-@pytest.mark.parametrize("window", [-1, "soon"])
+@pytest.mark.parametrize("window", [-1, "soon", "-1e0", "inf", "nan"])
 def test_lane_worker_sidecar_batcher_rejects_a_coalesce_window_that_is_not_a_non_negative_number(
     tmp_path: Path, window: object
 ) -> None:
@@ -5196,6 +5196,11 @@ def test_lane_worker_sidecar_batcher_rejects_a_coalesce_window_that_is_not_a_non
     assert "workers.pools.l4.bundles.default: workerSidecar.batcher.coalesceMs must be a non-negative number" in error
 
 
-def test_lane_worker_sidecar_batcher_renders_a_fractional_coalesce_window_and_a_quoted_cap(tmp_path: Path) -> None:
-    docs = rendered_documents(tmp_path, lane_batcher_values({"coalesceMs": 2.5, "maxBatchRequests": "64"}))
-    assert sidecar_batcher_env(docs, "l4-default") == ("2.5", "64", "true")
+@pytest.mark.parametrize(
+    ("window", "cap"), [(2.5, "64"), ("1e0", "064"), ("1.5E+2", "+8"), (".5", 1000), ("5.", "0012")]
+)
+def test_lane_worker_sidecar_batcher_renders_every_value_the_sidecar_parses(
+    tmp_path: Path, window: object, cap: object
+) -> None:
+    docs = rendered_documents(tmp_path, lane_batcher_values({"coalesceMs": window, "maxBatchRequests": cap}))
+    assert sidecar_batcher_env(docs, "l4-default") == (str(window), str(cap), "true")
