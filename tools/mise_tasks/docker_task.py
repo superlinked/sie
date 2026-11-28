@@ -27,6 +27,9 @@ DEFAULT_DOCKER_PLATFORM = "linux/amd64"
 SOURCE_REVISION = re.compile(r"[0-9a-f]{40}")
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?")
 SERVER_RUST_SUFFIX = "cuda12-sm89"
+# Loads the image into Docker like --load. Docker stores layers uncompressed,
+# so the default gzip pass over every layer would only be undone by the load.
+LOAD_IMAGE = ("--output", "type=docker,compression=uncompressed")
 SINGLETON_DOCKERFILES = {
     "sie-gateway": ROOT / "packages/sie_gateway/Dockerfile",
     "sie-config": ROOT / "packages/sie_config/Dockerfile",
@@ -218,7 +221,7 @@ def build_server_command(
         "org.opencontainers.image.source=https://github.com/superlinked/sie",
         "--tag",
         server_image(registry, version, target),
-        "--load",
+        *LOAD_IMAGE,
         ".",
     ]
     return command
@@ -258,7 +261,7 @@ def build_service_command(
         [
             "--tag",
             singleton_image(registry, version, service),
-            "--load",
+            *LOAD_IMAGE,
             ".",
         ]
     )
