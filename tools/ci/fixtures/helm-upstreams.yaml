@@ -113,6 +113,9 @@ definitions:
   - {accepted: false, upstream: {kind: openai, endpoints: [chat], set_params: {user: x}, strip_params: [user]}}
   - {accepted: true, upstream: {kind: openai, endpoints: [chat], max_choices: 1}}
   - {accepted: true, upstream: {kind: openai, endpoints: [chat], max_choices: 8}}
+  - {accepted: true, upstream: {kind: openai, endpoints: [chat], max_choices: 128}}
+  - {accepted: false, upstream: {kind: openai, endpoints: [chat], max_choices: 129}}
+  - {accepted: false, upstream: {kind: openai, endpoints: [chat], max_choices: 9223372036854775808}}
   - {accepted: true, upstream: {kind: openai, endpoints: [chat], max_choices: null}}
   - {accepted: true, upstream: {kind: sie, max_choices: null}}
   - {accepted: false, upstream: {kind: sie, max_choices: 1}}

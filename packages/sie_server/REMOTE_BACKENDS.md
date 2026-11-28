@@ -203,7 +203,7 @@ input and response-shaping fields, including `model`, cannot be overridden or
 stripped. Callers cannot pass additional upstream fields or credentials.
 
 Some OpenAI-compatible upstreams refuse the `n` field, so they return a single
-choice per call. Set `max_choices: 1` on such an upstream. A chat or raw
+choice per call. Set `max_choices: 1` on such an upstream (it takes 1 to 128). A chat or raw
 completion request asking for more choices than `max_choices` is then refused
 with `400 unsupported_field` (param `n`) before anything is sent upstream.
 Without `max_choices`, the server sets no limit.

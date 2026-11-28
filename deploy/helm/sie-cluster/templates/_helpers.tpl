@@ -2345,8 +2345,8 @@ Names that fail the pattern are not repeated. Args (dict): upstream, path.
 {{- if eq $upstream.kind "sie" -}}
 {{- fail (printf "%s: kind sie takes no max_choices" $path) -}}
 {{- end -}}
-{{- if not (and (or (kindIs "int" $maxChoices) (kindIs "int64" $maxChoices) (kindIs "float64" $maxChoices)) (eq (float64 $maxChoices) (floor (float64 $maxChoices))) (ge (float64 $maxChoices) 1.0)) -}}
-{{- fail (printf "%s.max_choices must be a positive integer" $path) -}}
+{{- if not (and (or (kindIs "int" $maxChoices) (kindIs "int64" $maxChoices) (kindIs "float64" $maxChoices)) (eq (float64 $maxChoices) (floor (float64 $maxChoices))) (ge (float64 $maxChoices) 1.0) (le (float64 $maxChoices) 128.0)) -}}
+{{- fail (printf "%s.max_choices must be an integer from 1 to 128" $path) -}}
 {{- end -}}
 {{- end -}}
 {{- $reserved := list "documents" "encoding_format" "input" "messages" "model" "n" "prompt" "query" "stream" "stream_options" "top_n" -}}

@@ -979,7 +979,7 @@ Below, `<fullname>` is the chart's full name: `<release>-sie-cluster`, or
   offers (`completions`, `chat`, `embeddings`, `rerank`) and may name request
   fields to add to every call (`set_params`) or remove from it
   (`strip_params`), and the most choices (`n`) one call may ask for
-  (`max_choices`), for an upstream that refuses `n`. `api_key_secret` names a Kubernetes Secret and key that you
+  (`max_choices`, 1 to 128), for an upstream that refuses `n`. `api_key_secret` names a Kubernetes Secret and key that you
   create; the chart rejects a plain string, so a credential cannot be written
   into values. The chart checks these fields as the server does when it
   renders, and a test sends the same URLs and definitions through the chart

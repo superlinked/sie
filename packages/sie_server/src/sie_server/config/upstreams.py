@@ -296,8 +296,8 @@ class Upstream(BaseModel):
     """For kind ``openai``: request fields added to every call, in place of any value the server sends."""
     strip_params: frozenset[str] = frozenset()
     """For kind ``openai``: request fields removed from every call."""
-    max_choices: int | None = Field(default=None, ge=1, strict=True)
-    """For kind ``openai``: the most choices (``n``) one generation call may ask for. ``None`` sets no limit."""
+    max_choices: int | None = Field(default=None, ge=1, le=128, strict=True)
+    """For kind ``openai``: the most choices (``n``), 1 to 128, one generation call may ask for. ``None`` sets no limit."""
     equivalence: EquivalencePolicy | None = Field(default=None, repr=False)
     """For kind ``openai``: local files containing exact-model measured evidence."""
 

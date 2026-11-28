@@ -146,8 +146,8 @@ def test_kind_sie_takes_no_openai_field(field: dict[str, Any]) -> None:
         )
 
 
-@pytest.mark.parametrize("value", [0, -1, True, 1.0, "1"])
-def test_max_choices_is_a_positive_integer(value: object) -> None:
+@pytest.mark.parametrize("value", [0, -1, 129, True, 1.0, "1"])
+def test_max_choices_is_an_integer_from_1_to_128(value: object) -> None:
     with pytest.raises(ValidationError, match="max_choices"):
         Upstream.model_validate(
             {
