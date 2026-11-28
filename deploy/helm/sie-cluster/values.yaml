@@ -1157,8 +1157,9 @@ workers:
   #                    this lane's sidecars only. The item cap counts items,
   #                    not tokens: a lane of very short text items can raise
   #                    maxBatchRequests without raising it on every lane.
-  #                    coalesceMs 0 turns the gather off; maxBatchRequests
-  #                    must be at least 1.
+  #                    coalesceMs must be a non-negative number (0 turns the
+  #                    gather off); maxBatchRequests must be a whole number
+  #                    of at least 1.
   #     maxReplicas:   KEDA upper bound.
   #     minReplicas:   baseline replicas (0 = scale-to-zero).
   #     envelope:      Optional `{floorMin, floorMax}`, the warm-floor range
