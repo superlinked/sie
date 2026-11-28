@@ -110,7 +110,7 @@ def test_build_commands_only_load_source_bound_images():
             source_revision=FULL_SHA,
         ),
     ):
-        assert command[-3:] == ["--output", "type=docker,compression=uncompressed", "."]
+        assert command[-3:] == ["--output", "type=docker,compression=gzip,compression-level=1", "."]
         assert "--load" not in command
         assert "--push" not in command
         assert f"org.opencontainers.image.revision={FULL_SHA}" in command
