@@ -5155,14 +5155,18 @@ def test_worker_sidecar_batcher_defaults_reach_every_lane(tmp_path: Path) -> Non
 def test_lane_worker_sidecar_batcher_overrides_only_that_lane(tmp_path: Path) -> None:
     lane_batcher = {"workerSidecar": {"batcher": {"maxBatchRequests": 256, "idleBypassEnabled": False}}}
     other_lane = {"enabled": True, "minReplicas": 1, "maxReplicas": 1}
-    values = {"workers": {"pools": {"l4": {"enabled": True, "bundles": {"default": lane_batcher, "sglang": other_lane}}}}}
+    values = {
+        "workers": {"pools": {"l4": {"enabled": True, "bundles": {"default": lane_batcher, "sglang": other_lane}}}}
+    }
     docs = rendered_documents(tmp_path, values)
     assert sidecar_batcher_env(docs, "l4-default") == ("5", "256", "false")
     assert sidecar_batcher_env(docs, "l4-sglang") == ("5", "12", "true")
 
 
 def lane_batcher_values(batcher: dict) -> dict:
-    return {"workers": {"pools": {"l4": {"enabled": True, "bundles": {"default": {"workerSidecar": {"batcher": batcher}}}}}}}
+    return {
+        "workers": {"pools": {"l4": {"enabled": True, "bundles": {"default": {"workerSidecar": {"batcher": batcher}}}}}}
+    }
 
 
 def test_lane_worker_sidecar_batcher_renders_a_zero_coalesce_window(tmp_path: Path) -> None:
