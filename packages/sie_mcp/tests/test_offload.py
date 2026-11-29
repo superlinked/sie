@@ -396,3 +396,35 @@ def test_redact_text_does_not_mask_a_detected_value_inside_a_longer_address() ->
 
     assert redacted == "Write to [EMAIL_1], not a@b.com.au or ops@[DOMAIN_1]"
     assert count == 2
+
+
+@pytest.mark.parametrize(
+    ("text", "label", "value", "expected"),
+    [
+        ("a@b.com, ops+a@b.com", "email", "a@b.com", "[EMAIL_1], ops+a@b.com"),
+        ("example.com and my-example.com", "domain", "example.com", "[DOMAIN_1] and my-example.com"),
+        (
+            "Mail a@b.com. Or (a@b.com); a@b.com!",
+            "email",
+            "a@b.com",
+            "Mail [EMAIL_1]. Or ([EMAIL_1]); [EMAIL_1]!",
+        ),
+    ],
+)
+def test_redact_text_copy_boundaries_for_addresses(text: str, label: str, value: str, expected: str) -> None:
+    at = text.index(value)
+    redacted, _, _ = offload.redact_text(text, [{"label": label, "start": at, "end": at + len(value), "score": 0.9}])
+
+    assert redacted == expected
+
+
+def test_redact_text_masks_many_copies_of_a_value() -> None:
+    copies = 50_000
+    text = "a@b.co " * copies
+    redacted, placeholder_map, count = offload.redact_text(
+        text, [{"label": "email", "start": 0, "end": 6, "score": 0.9}]
+    )
+
+    assert redacted == "[EMAIL_1] " * copies
+    assert placeholder_map == {"[EMAIL_1]": "a@b.co"}
+    assert count == copies

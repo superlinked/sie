@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -420,10 +421,10 @@ def redact_text(text: str, entities: Sequence[Mapping[str, Any]]) -> tuple[str, 
     taken: list[tuple[int, int]] = []
     for span in spans:
         start, end = int(span["start"]), int(span["end"])
-        if any(start < taken_end and end > taken_start for taken_start, taken_end in taken):
+        if _overlaps_taken(taken, start, end):
             continue
         chosen.append(span)
-        taken.append((start, end))
+        bisect.insort(taken, (start, end))
 
     placeholder_map: dict[str, str] = {}
     label_counters: dict[str, int] = {}
@@ -456,32 +457,46 @@ def redact_text(text: str, entities: Sequence[Mapping[str, Any]]) -> tuple[str, 
     for value, placeholder in sorted(value_placeholders.items(), key=lambda item: -len(item[0])):
         if not value.strip():
             continue
+        copies: list[tuple[int, int]] = []
         for match in re.finditer(_whole_value_pattern(value), text, flags=re.IGNORECASE):
             start, end = match.start(), match.end()
             if value.isalpha() and match.group() not in (value, value.upper()):
                 continue
-            if any(start < taken_end and end > taken_start for taken_start, taken_end in taken):
+            if _overlaps_taken(taken, start, end):
                 continue
             replacements.append((start, end, placeholder))
-            taken.append((start, end))
+            copies.append((start, end))
+        taken = sorted(taken + copies)
 
-    redacted = text
-    for start, end, placeholder in sorted(replacements, reverse=True):
-        redacted = redacted[:start] + placeholder + redacted[end:]
+    pieces: list[str] = []
+    position = 0
+    for start, end, placeholder in sorted(replacements):
+        pieces.append(text[position:start])
+        pieces.append(placeholder)
+        position = end
+    pieces.append(text[position:])
 
-    return redacted, placeholder_map, len(replacements)
+    return "".join(pieces), placeholder_map, len(replacements)
+
+
+def _overlaps_taken(taken: Sequence[tuple[int, int]], start: int, end: int) -> bool:
+    """Whether ``[start, end)`` overlaps an interval of ``taken``, a sorted list of disjoint intervals."""
+    index = bisect.bisect_left(taken, (end,))
+    return index > 0 and taken[index - 1][1] > start
 
 
 def _whole_value_pattern(value: str) -> str:
     """Match ``value`` with any whitespace between its words, never inside a longer token.
 
-    Besides word characters, a "." or "@" joined to a word on either side counts as part
-    of the token, so a detected ``a@b.com`` does not match inside ``a@b.com.au`` and a
-    detected ``example.com`` does not match inside ``user@example.com``.
+    Besides word characters, a ".", "+", "-" or "@" joined to a word on either side
+    counts as part of the token, so a detected ``a@b.com`` does not match inside
+    ``a@b.com.au`` or ``ops+a@b.com``, and a detected ``example.com`` does not match
+    inside ``user@example.com`` or ``my-example.com``. Sentence punctuation that is not
+    followed by a word, such as a final "." or ",", still ends a match.
     """
     body = r"\s+".join(re.escape(word) for word in value.split())
-    prefix = r"(?<!\w)(?<!\w[.@])" if re.match(r"\w", value) else ""
-    suffix = r"(?!\w)(?![.@]\w)" if re.search(r"\w\Z", value) else ""
+    prefix = r"(?<!\w)(?<!\w[.+\-@])" if re.match(r"\w", value) else ""
+    suffix = r"(?!\w)(?![.+\-@]\w)" if re.search(r"\w\Z", value) else ""
     return prefix + body + suffix
 
 
