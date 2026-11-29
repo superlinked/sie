@@ -520,9 +520,12 @@ class MuveraPostprocessor:
 
         Uses the seeds and random structures of ``transform``, so an item's encoding
         matches it, and does not depend on the rest of the batch, to float32 rounding
-        (CUDA scatter-adds sum in no fixed order). The SimHash projections run in
-        float64: under TF32 a near-zero projection could change sign and move the
-        token to another partition. Not for MPS, which has no float64.
+        (CUDA scatter-adds sum in no fixed order), except for a token whose SimHash
+        projection is within float32 rounding of zero: ``transform`` takes that sign
+        from a float32 product, this path from a float64 one, so the token can land
+        in a different partition for that repetition. The projections run in float64
+        because under TF32 many more near-zero projections would change sign. Not for
+        MPS, which has no float64.
 
         Args:
             multivectors: Per-item ``[num_tokens, token_dim]`` tensors on one device.
