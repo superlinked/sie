@@ -55,6 +55,7 @@ One SIE cluster runs the inference behind a whole agent. Each task is a handful 
 | **Translate** | Text between 400+ languages. | [`madlad400-3b-mt`](packages/sie_server/models/google__madlad400-3b-mt.yaml) |
 | **See images** | Caption, detect objects, and answer questions about images. | [`florence-2`](packages/sie_server/models/microsoft__Florence-2-large.yaml), [`owlv2`](packages/sie_server/models/google__owlv2-base-patch16-ensemble.yaml), [`grounding-dino`](packages/sie_server/models/IDEA-Research__grounding-dino-base.yaml) |
 | **Transcribe audio** | Speech to text. | [`whisper-large-v3-turbo`](packages/sie_server/models/openai__whisper-large-v3-turbo.yaml) |
+| **Speak text** | Text to speech, in English. | [`kokoro-82m`](packages/sie_server/models/hexgrad__Kokoro-82M.yaml) |
 
 ## Quickstart
 

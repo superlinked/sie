@@ -745,6 +745,39 @@ A request may override `score_floor`, `window_words`, `window_overlap`,
 Usage counts each model's input tokens for every window it reads, so a word
 two windows share is counted in both.
 
+### Kokoro-82M text-to-speech
+
+`hexgrad/Kokoro-82M` turns text into speech through `extract`, in the default
+bundle. Each text item is one utterance; each result's `data` holds a mono
+16-bit PCM WAV at 24 kHz, base64-encoded, with its length and voice:
+
+```python
+import base64
+
+from sie_sdk import SIEClient
+
+with SIEClient("http://localhost:8080") as client:
+    result = client.extract(
+        "hexgrad/Kokoro-82M",
+        {"text": "Plants turn light, water and carbon dioxide into sugar."},
+        options={"voice": "af_heart", "speed": 1.0},
+    )
+    data = result["data"]  # format, sample_rate, duration_ms, voice, audio
+    with open("speech.wav", "wb") as f:
+        f.write(base64.b64decode(data["audio"]))
+```
+
+Options are `voice` (default `af_heart`; any voice file of the pinned
+checkpoint, such as `am_adam` or `bf_emma`), `speed` (0.5 to 2.0, default 1.0)
+and `lang`: `a` or `en-us` for American English (the default), `b` or `en-gb`
+for British English. Other Kokoro languages are not served. An unknown voice or
+option is an `INVALID_INPUT` error; `labels` and `output_schema` are rejected.
+
+One item may hold up to 3,000 characters at speed 1.0, fewer below it, and its
+audio may last up to four minutes; a longer item fails alone with
+`INPUT_TOO_LONG` while the rest of the request is synthesized. Usage is the
+number of phoneme ids the model read. Items are synthesized one at a time.
+
 ### ModernBERT CUDA graphs
 
 The ModernBERT flash-attention adapters, for dense embeddings
