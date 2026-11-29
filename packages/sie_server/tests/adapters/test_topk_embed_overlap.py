@@ -11,6 +11,7 @@ import torch
 from sie_server.adapters._qwen3_5_packed import to_device
 from sie_server.adapters.topk_embed import adapter as adapter_module
 from sie_server.adapters.topk_embed.adapter import TopkEmbedAdapter, _Launched
+from sie_server.core.inference_output import EncodeOutput
 from sie_server.types.inputs import Item
 
 from .test_topk_embed import _fake_vision, _png, make_adapter
@@ -66,6 +67,61 @@ class TestTransferDtype:
         scores = adapter.score(Item(text="a short one"), TEXTS, options=options)
         reference = adapter.score(Item(text="a short one"), TEXTS)
         assert scores == reference
+
+
+class TestMuveraOnDevice:
+    def test_dense_matches_the_postprocessor_on_the_multivectors(self, adapter: TopkEmbedAdapter) -> None:
+        muvera = adapter.get_postprocessors()["muvera"]
+        items = [*TEXTS, Item(images=[_png()]), Item(text="!")]
+        with _fake_vision(adapter):
+            output = adapter.encode(items, ["multivector"], options={"muvera": {}})
+        assert output.dense is not None
+        assert output.multivector is not None
+        assert output.dense_dim == muvera.target_dim
+        reference = EncodeOutput(multivector=[vector.copy() for vector in output.multivector])
+        muvera.transform(reference, is_query=False)
+        assert reference.dense is not None
+        np.testing.assert_allclose(output.dense, reference.dense, rtol=1e-5, atol=1e-6)
+
+    def test_queries_sum_every_token(self, adapter: TopkEmbedAdapter) -> None:
+        muvera = adapter.get_postprocessors()["muvera"]
+        output = adapter.encode(TEXTS, ["multivector"], is_query=True, options={"muvera": {}})
+        assert output.dense is not None
+        assert output.multivector is not None
+        reference = EncodeOutput(multivector=[vector.copy() for vector in output.multivector])
+        muvera.transform(reference, is_query=True)
+        assert reference.dense is not None
+        np.testing.assert_allclose(output.dense, reference.dense, rtol=1e-5, atol=1e-6)
+
+    def test_an_item_encodes_the_same_alone_and_in_a_batch(self, adapter: TopkEmbedAdapter) -> None:
+        adapter.get_postprocessors()
+        batched = adapter.encode(TEXTS, ["multivector"], options={"muvera": {}}).dense
+        assert batched is not None
+        for i, item in enumerate(TEXTS):
+            alone = adapter.encode([item], ["multivector"], options={"muvera": {}}).dense
+            assert alone is not None
+            np.testing.assert_allclose(alone[0], batched[i], rtol=0, atol=1e-6)
+
+    @pytest.mark.parametrize("options", [{}, {"smve": {}}, {"muvera": None}])
+    def test_other_requests_leave_dense_to_the_postprocessors(
+        self, adapter: TopkEmbedAdapter, options: dict[str, Any]
+    ) -> None:
+        adapter.get_postprocessors()
+        assert adapter.encode(TEXTS, ["multivector"], options=options).dense is None
+
+    def test_an_item_of_several_pages_leaves_dense_to_the_postprocessor(self, adapter: TopkEmbedAdapter) -> None:
+        adapter.get_postprocessors()
+        with _fake_vision(adapter):
+            output = adapter.encode([Item(images=[_png(), _png("black")])], ["multivector"], options={"muvera": {}})
+        assert output.dense is None
+
+    def test_without_registered_postprocessors_dense_is_left_alone(self, adapter: TopkEmbedAdapter) -> None:
+        assert adapter.encode(TEXTS, ["multivector"], options={"muvera": {}}).dense is None
+
+    def test_off_cuda_and_cpu_dense_is_left_alone(self, adapter: TopkEmbedAdapter) -> None:
+        adapter.get_postprocessors()
+        adapter._device = "mps"
+        assert not adapter._muvera_on_device()
 
 
 class TestBackToBack:

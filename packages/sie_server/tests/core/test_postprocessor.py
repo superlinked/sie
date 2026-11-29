@@ -4,9 +4,12 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError
 from threading import Event
+from typing import Any
 
 import numpy as np
 import pytest
+import torch
+from sie_server.core import postprocessor as postprocessor_module
 from sie_server.core.inference_output import EncodeOutput
 from sie_server.core.postprocessor import (
     MuveraConfig,
@@ -1033,3 +1036,108 @@ class TestMuveraCenterTokens:
         assert cos_off > 0.85
         # Centering removes it -> the two docs become clearly separable.
         assert cos_on < cos_off - 0.2
+
+
+# The shipped MUVERA variants: page models (identity projection, Count Sketch to
+# 10240), text ColBERT models (AMS projection to 8, no sketch), centering, and
+# GTE-ModernColBERT's 96 repetitions.
+_SHIPPED_MUVERA_VARIANTS: dict[str, dict[str, Any]] = {
+    "identity-sketch": {"final_projection_dim": 10240},
+    "identity-sketch-centered": {"final_projection_dim": 10240, "center_tokens": True},
+    "ams8": {"projection_dim": 8, "final_projection_dim": None},
+    "ams8-centered": {"projection_dim": 8, "final_projection_dim": None, "center_tokens": True},
+    "ams8-centered-96": {
+        "num_repetitions": 96,
+        "projection_dim": 8,
+        "final_projection_dim": None,
+        "center_tokens": True,
+    },
+    "ams8-normalized": {"projection_dim": 8, "final_projection_dim": None, "normalize": True},
+}
+_ITEM_LENGTHS = (0, 1, 7, 33, 120)
+
+
+def _unit_tokens(rng: np.random.Generator, num_tokens: int, dim: int, *, dc: float = 0.0) -> np.ndarray:
+    """L2-normalized tokens, as the adapters emit them, optionally around a shared direction."""
+    tokens = rng.standard_normal((num_tokens, dim)).astype(np.float32)
+    tokens += dc * np.ones(dim, dtype=np.float32) / np.sqrt(dim)
+    norms = np.linalg.norm(tokens, axis=1, keepdims=True)
+    return (tokens / np.where(norms > 0, norms, 1.0)).astype(np.float32)
+
+
+def _numpy_fdes(postprocessor: MuveraPostprocessor, multivectors: list[np.ndarray], *, is_query: bool) -> np.ndarray:
+    output = EncodeOutput(multivector=[tokens.copy() for tokens in multivectors], batch_size=len(multivectors))
+    postprocessor.transform(output, is_query=is_query)
+    assert output.dense is not None
+    return output.dense
+
+
+def _device_fdes(postprocessor: MuveraPostprocessor, multivectors: list[np.ndarray], *, is_query: bool) -> np.ndarray:
+    tensors = [torch.from_numpy(tokens.copy()) for tokens in multivectors]
+    return postprocessor.encode_device(tensors, is_query=is_query).numpy()
+
+
+class TestMuveraEncodeDevice:
+    """The torch encoding matches the numpy one and does not depend on the batch."""
+
+    @pytest.mark.parametrize("variant", sorted(_SHIPPED_MUVERA_VARIANTS))
+    @pytest.mark.parametrize("token_dim", [64, 128])
+    @pytest.mark.parametrize("is_query", [False, True])
+    @pytest.mark.parametrize("dc", [0.0, 6.0])
+    def test_matches_the_numpy_encoding(self, variant: str, token_dim: int, is_query: bool, dc: float) -> None:
+        postprocessor = MuveraPostprocessor(token_dim, MuveraConfig(**_SHIPPED_MUVERA_VARIANTS[variant]))
+        rng = np.random.default_rng(token_dim)
+        multivectors = [_unit_tokens(rng, n, token_dim, dc=dc) for n in _ITEM_LENGTHS]
+
+        expected = _numpy_fdes(postprocessor, multivectors, is_query=is_query)
+        got = _device_fdes(postprocessor, multivectors, is_query=is_query)
+
+        assert got.dtype == np.float32
+        assert got.shape == (len(_ITEM_LENGTHS), postprocessor.target_dim)
+        np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-6)
+        assert not got[0].any()
+
+    @pytest.mark.parametrize("variant", sorted(_SHIPPED_MUVERA_VARIANTS))
+    @pytest.mark.parametrize("is_query", [False, True])
+    def test_an_item_encodes_the_same_alone_and_in_a_batch(self, variant: str, is_query: bool) -> None:
+        postprocessor = MuveraPostprocessor(128, MuveraConfig(**_SHIPPED_MUVERA_VARIANTS[variant]))
+        rng = np.random.default_rng(7)
+        multivectors = [_unit_tokens(rng, n, 128, dc=3.0) for n in (*_ITEM_LENGTHS, 64, 2)]
+
+        batched = _device_fdes(postprocessor, multivectors, is_query=is_query)
+        alone = np.stack([_device_fdes(postprocessor, [tokens], is_query=is_query)[0] for tokens in multivectors])
+        reversed_batch = _device_fdes(postprocessor, multivectors[::-1], is_query=is_query)[::-1]
+
+        np.testing.assert_array_equal(batched, alone)
+        np.testing.assert_array_equal(batched, reversed_batch)
+
+    def test_groups_of_items_give_the_same_encodings(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        postprocessor = MuveraPostprocessor(64, MuveraConfig(final_projection_dim=10240))
+        rng = np.random.default_rng(3)
+        multivectors = [_unit_tokens(rng, n, 64) for n in _ITEM_LENGTHS]
+        one_group = _device_fdes(postprocessor, multivectors, is_query=False)
+
+        monkeypatch.setattr(postprocessor_module, "_MUVERA_DEVICE_GROUP_BYTES", 1)
+        np.testing.assert_array_equal(_device_fdes(postprocessor, multivectors, is_query=False), one_group)
+
+    def test_an_empty_batch_has_no_rows(self) -> None:
+        postprocessor = MuveraPostprocessor(64, MuveraConfig(projection_dim=8, final_projection_dim=None))
+        assert postprocessor.encode_device([], is_query=True).shape == (0, postprocessor.target_dim)
+
+    def test_a_batch_of_empty_items_encodes_to_zeros(self) -> None:
+        postprocessor = MuveraPostprocessor(64, MuveraConfig(final_projection_dim=10240, center_tokens=True))
+        fdes = postprocessor.encode_device([torch.zeros(0, 64), torch.zeros(0, 64)], is_query=False)
+        assert fdes.shape == (2, postprocessor.target_dim)
+        assert not fdes.any()
+
+    def test_rejects_tokens_of_the_wrong_width(self) -> None:
+        postprocessor = MuveraPostprocessor(64, MuveraConfig())
+        with pytest.raises(ValueError, match=r"\[num_tokens, 64\]"):
+            postprocessor.encode_device([torch.zeros(3, 32)], is_query=True)
+
+    def test_the_device_structures_are_built_once_per_device(self) -> None:
+        postprocessor = MuveraPostprocessor(64, MuveraConfig(projection_dim=8, final_projection_dim=None))
+        first = postprocessor._get_device_cache(torch.device("cpu"))
+        assert postprocessor._get_device_cache(torch.device("cpu")) is first
+        assert first.simhash.dtype == torch.float64
+        assert first.simhash.shape == (64, 40 * 6)
