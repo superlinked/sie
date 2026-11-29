@@ -148,7 +148,9 @@ jobs:
 
   python-server-tests:
     name: CI / Python server tests (${{ matrix.shard }})
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    # Not 2 vCPU: test_registry_load_oom.py failed there in one of four runs
+    # and in none of 21 on 4 vCPU.
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 60
     strategy:
       fail-fast: false
