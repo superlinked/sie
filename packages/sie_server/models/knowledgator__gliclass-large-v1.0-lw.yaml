@@ -16,6 +16,7 @@ profiles:
     max_batch_tokens: 16384
     compute_precision: null
     adapter_path: sie_server.adapters.gliclass:GLiClassAdapter
+    bounded_batch_progress: true
     adapter_options:
       loadtime:
         classification_type: single-label

@@ -301,10 +301,11 @@ class ModernBERTFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
     ) -> np.ndarray | None:
         """Dense vectors from a replayed CUDA graph; None when the forward runs eagerly.
 
-        A model with LoRA adapters loaded always runs eagerly: its forward
-        depends on which adapter is active.
+        A request with a LoRA adapter active runs eagerly, and records no
+        graph. Loaded adapters that are not active run only their base
+        layers, so base requests replay the graphs.
         """
-        if self._graphs is None or self._peft_model is not None:
+        if self._graphs is None or self._active_lora is not None:
             return None
         flat_ids = [token for ids in input_ids_lists for token in ids]
         with torch.inference_mode():

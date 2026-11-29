@@ -978,7 +978,8 @@ Below, `<fullname>` is the chart's full name: `<release>-sie-cluster`, or
   `proxy_url`. An upstream of kind `openai` also declares the `endpoints` it
   offers (`completions`, `chat`, `embeddings`, `rerank`) and may name request
   fields to add to every call (`set_params`) or remove from it
-  (`strip_params`). `api_key_secret` names a Kubernetes Secret and key that you
+  (`strip_params`), and the most choices (`n`) one call may ask for
+  (`max_choices`, 1 to 128), for an upstream that refuses `n`. `api_key_secret` names a Kubernetes Secret and key that you
   create; the chart rejects a plain string, so a credential cannot be written
   into values. The chart checks these fields as the server does when it
   renders, and a test sends the same URLs and definitions through the chart
@@ -1675,6 +1676,16 @@ Do not commit `helm template` output to a repository: the rendered Secrets
 contain the generated tokens.
 
 ### Upgrade notes
+
+> **dcgm-exporter node selector:** the GKE accelerator label moved from the chart
+> default to `values-gke.yaml`. Non-GKE releases upgraded with `--reuse-values`
+> keep the old default selector; upgrade with `--reset-then-reuse-values` (Helm
+> 3.14 or later) or `-f`, and pass the updated cloud overlay or your own
+> `dcgm-exporter.nodeSelector`. A plain `-f` upgrade keeps none of the release's
+> stored values, so pass every value the release depends on again, such as
+> `config.auth.adminTokenSecretName`.
+> GKE releases installed without `values-gke.yaml` must now pass it, or set
+> `dcgm-exporter.nodeSelector`, or the exporter also runs on CPU nodes.
 
 > **Installs without `config.auth.adminTokenSecretName`:** the upgrade creates
 > the admin-token Secret and adds `SIE_ADMIN_TOKEN` to sie-config, so it rolls.

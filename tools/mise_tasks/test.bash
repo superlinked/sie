@@ -55,7 +55,7 @@ if [[ -n "${usage_model:-}" && -n "${usage_path:-}" ]]; then
 fi
 
 echo "## Checking public workspace lock"
-mise exec -- uv lock --check --project .
+[[ -n "${SIE_LOCK_VERIFIED:-}" ]] || mise exec -- uv lock --check --project .
 
 # A root-project sync installs only the root project. Tests import every public
 # workspace member, so fresh environments must request them explicitly instead

@@ -3,6 +3,7 @@ from __future__ import annotations
 import tomllib
 from pathlib import Path
 
+import packaging.markers
 import pytest
 import yaml
 from packaging.requirements import Requirement
@@ -16,6 +17,7 @@ from sie_server.bundle_requirements import (
     parse_uv_lock,
     resolve_bundle_requirements,
 )
+from sie_server.core.deps import bundle_requirements_covered
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _BUNDLES = _REPO_ROOT / "packages" / "sie_server" / "bundles"
@@ -577,3 +579,27 @@ def test_sglang_images_ship_the_flashinfer_jit_cache_of_their_flashinfer(target:
 @pytest.mark.parametrize("target", sorted(path.name for path in _LOCKS.glob("cpu-*") if path.is_dir()))
 def test_cpu_images_never_ship_gpu_kernel_caches(target: str) -> None:
     assert "flashinfer-jit-cache" not in _locked_versions(target)
+
+
+@pytest.mark.parametrize(
+    ("platform", "bundle", "baked", "covered"),
+    [
+        ("linux", "sglang-embedding", "sglang", True),
+        ("linux", "sglang", "sglang-embedding", True),
+        ("linux", "sglang-embedding", "sglang-cu130", False),
+        ("linux", "fake", "default", True),
+        ("linux", "transformers5", "default", False),
+        ("darwin", "sglang-embedding", "sglang", False),
+    ],
+)
+def test_bundle_requirements_covered_compares_requirements_active_on_the_platform(
+    monkeypatch: pytest.MonkeyPatch, platform: str, bundle: str, baked: str, covered: bool
+) -> None:
+    environment = packaging.markers.default_environment()
+    monkeypatch.setattr(
+        packaging.markers,
+        "default_environment",
+        lambda: {**environment, "sys_platform": platform},
+    )
+
+    assert bundle_requirements_covered(bundle, baked, _BUNDLES) is covered

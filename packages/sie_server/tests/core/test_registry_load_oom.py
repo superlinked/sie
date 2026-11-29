@@ -1,10 +1,12 @@
 import asyncio
+import contextvars
 import gc
 import itertools
 import threading
 import time
 import weakref
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -523,3 +525,50 @@ async def test_retry_evicts_nothing_more_when_a_finished_eviction_freed_enough()
     assert device.failed_loads == ["new"]
     assert registry.loaded_model_names == ["pinned", "warm", "new"]
     assert registry.get_failure("new") is None
+
+
+@contextmanager
+def _holding_the_load_thread_as_it_reports_a_failure(device: _Device, name: str) -> Iterator[threading.Event]:
+    """Keep the load thread where it reports a failed load of ``name`` until that attempt is unloaded.
+
+    The thread has notified the event loop and has not yet returned to its
+    pool. Yields the event set by the unload.
+    """
+    loop = asyncio.get_running_loop()
+    call_soon_threadsafe = loop.call_soon_threadsafe
+    unloaded = threading.Event()
+    held: list[bool] = []
+    device.after_unload(name, unloaded.set)
+
+    def report_then_wait_for_the_unload(
+        callback: Callable[..., object], *args: object, context: contextvars.Context | None = None
+    ) -> asyncio.Handle:
+        handle = call_soon_threadsafe(callback, *args, context=context)
+        on_load_thread = threading.current_thread().name.startswith("model-load")
+        if on_load_thread and name in device.failed_loads and not held:
+            held.append(True)
+            unloaded.wait(5)
+        return handle
+
+    with patch.object(loop, "call_soon_threadsafe", report_then_wait_for_the_unload):
+        yield unloaded
+
+
+async def test_retry_runs_after_the_failed_attempt_is_released_while_its_thread_still_reports_the_failure() -> None:
+    device = _Device(total_bytes=10 * GIB)
+    registry = await _registry(
+        device,
+        {"pinned": 2 * GIB, "cold": 4 * GIB, "new": 5 * GIB},
+        pinned=["pinned"],
+        resident=["pinned", "cold"],
+    )
+    evictions = _evict_during_the_first_attempt(registry, device, evicted="cold", loading="new")
+
+    with _holding_the_load_thread_as_it_reports_a_failure(device, "new") as unloaded:
+        assert await registry.load_now("new", "cpu")
+    await asyncio.gather(*evictions)
+
+    assert unloaded.is_set()
+    assert not any(device.stranded_bytes)
+    assert device.failed_loads == ["new"]
+    assert registry.loaded_model_names == ["pinned", "new"]

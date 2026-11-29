@@ -181,7 +181,8 @@ def _collect_then_unload(adapter: ModelAdapter) -> None:
     The failed attempt's allocations are reachable only through its
     exception's traceback, so a collection frees them only once nothing
     refers to that exception. The caller must have left the ``except``
-    clause and, on the event loop, ended the task step that delivered it.
+    clause and, on the event loop, ended the task step that delivered it;
+    the loader keeps the thread that ran the load from holding it.
     """
     gc.collect()
     adapter.unload()

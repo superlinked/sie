@@ -22,7 +22,7 @@ at a time while keeping its application name.
 ## Optional bounded batch progress
 
 Model profiles can opt into `bounded_batch_progress: true`. The default is
-`false`; no shipped profile enables it. An extending profile inherits the
+`false`; the shipped GLiClass profiles enable it. An extending profile inherits the
 parent's setting when the field is omitted or `null`, and an explicit `false`
 disables it for that child.
 
@@ -38,9 +38,14 @@ profiles:
 
 This option applies to the Python worker's batcher for each base model or
 LoRA selection. After an ordinary cost-sorted batch skips the oldest batchable
-item, the next batchable turn starts at that item and packs its cost-sorted
-suffix. It does not wrap around to cheaper items. An item with `k` older
-batchable items therefore runs within at most `2 * (k + 1)` nonempty batchable
+item, ordinary batches continue until the cost they dispatch, counting the
+batch that skipped it, reaches that item's own cost. The next batchable turn
+then starts at that item and packs its cost-sorted suffix. It does not wrap
+around to cheaper items. Under sustained cheaper traffic, a skipped item and
+the cheaper work dispatched ahead of it therefore get roughly equal shares of
+the dispatched cost. Each nonempty batch counts at least 1, so an item with
+older batchable items of costs `c_1 .. c_k` runs within at most
+`sum(max(c, 1) + 1)` over those costs and its own cost, in nonempty batchable
 turns. Existing `runs_alone` turns may interleave, cost/request limits still
 apply, and an individually oversized item still runs alone. This is a
 dispatch-turn bound, not a wall-clock deadline. Cancellation and worker
@@ -771,8 +776,10 @@ real rows attend only to their own tokens, as eagerly. The adapter's head
 eagerly on the real rows. Forwards past a token bound run eagerly: 2,048
 tokens for encoders up to 384 wide, 1,024 up to 768, 512 wider. Past that,
 the GPU rather than kernel launches bounds a forward, and padding to the
-bucket costs more than a graph saves. A model with LoRA adapters loaded runs
-eagerly, because its forward depends on which adapter is active.
+bucket costs more than a graph saves. A request with a LoRA adapter active
+runs eagerly and records no graph, because its forward depends on that
+adapter. Loaded adapters that no request selects run only their base layers,
+so base requests keep replaying graphs.
 
 Speed on an NVIDIA L4 with 8 vCPUs, eager and graphs in one process with
 their requests interleaved (median latency, and items per second over the

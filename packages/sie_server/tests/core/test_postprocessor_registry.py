@@ -115,6 +115,17 @@ class TestPostprocessorTransform:
         assert len(output.sparse) == 2
         assert all(0 < v.indices.size <= 5 * 4 for v in output.sparse)
 
+    def test_transform_sync_skips_a_target_the_adapter_filled(
+        self, registry: PostprocessorRegistry, muvera_postprocessor: MuveraPostprocessor
+    ) -> None:
+        registry.register("test-model", {"muvera": muvera_postprocessor})
+        on_device = np.ones((1, muvera_postprocessor.target_dim), dtype=np.float32)
+        output = EncodeOutput(multivector=[np.ones((4, 8), dtype=np.float32)], dense=on_device, batch_size=1)
+
+        registry.transform_sync("test-model", output, {"muvera": {}})
+
+        assert output.dense is on_device
+
     def test_transform_sync_skips_when_option_null(
         self, registry: PostprocessorRegistry, muvera_postprocessor: MuveraPostprocessor
     ) -> None:
@@ -181,11 +192,11 @@ class TestPostprocessorTransform:
     @pytest.mark.asyncio
     async def test_transform_async_passes_is_query(self, registry: PostprocessorRegistry) -> None:
         """Test that is_query is passed to postprocessor."""
-        mock_postprocessor = MagicMock()
+        mock_postprocessor = MagicMock(target_field="dense")
         mock_postprocessor.transform = MagicMock()
         registry.register("test-model", {"muvera": mock_postprocessor})
 
-        output = EncodeOutput(dense=np.zeros((1, 10)))
+        output = EncodeOutput(multivector=[np.zeros((2, 10))])
 
         await registry.transform("test-model", output, {"muvera": {}}, is_query=True)
 

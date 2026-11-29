@@ -50,7 +50,9 @@ class PostprocessorRegistry:
 
     Postprocessors are keyed by option name (e.g., "muvera", "quantize").
     When transform() is called, it checks the options dict for these keys
-    and applies the matching postprocessor if the value is not None.
+    and applies the matching postprocessor if the value is not None, unless
+    the adapter already filled the postprocessor's target field (an adapter
+    may compute MUVERA on the model's device).
 
     Usage:
         # Create with shared executor
@@ -177,7 +179,7 @@ class PostprocessorRegistry:
         for option_key, postprocessor in model_postprocessors.items():
             if option_key in options:
                 config = options[option_key]
-                if config is not None:
+                if config is not None and getattr(output, postprocessor.target_field) is None:
                     to_apply.append((option_key, postprocessor, config))
 
         # Check for global quantization
@@ -240,7 +242,7 @@ class PostprocessorRegistry:
         for option_key, postprocessor in model_postprocessors.items():
             if option_key in options:
                 config = options[option_key]
-                if config is not None:
+                if config is not None and getattr(output, postprocessor.target_field) is None:
                     to_apply.append((option_key, postprocessor, config))
 
         # Check for global quantization
