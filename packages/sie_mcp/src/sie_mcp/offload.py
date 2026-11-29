@@ -451,12 +451,15 @@ def redact_text(text: str, entities: Sequence[Mapping[str, Any]]) -> tuple[str, 
     # are caught too. Other spellings of a value (a phone number in another format, a
     # surname on its own) are not. Longer values go first so a shorter one cannot
     # claim part of a longer one; a copy that overlaps an already-masked span is left
-    # to that span. Word edges hold so "Al" never masks "Also".
+    # to that span. Word edges hold so "Al" never masks "Also". A one-word value of
+    # letters matches only its own spelling or capitals, so "Will" never masks "will".
     for value, placeholder in sorted(value_placeholders.items(), key=lambda item: -len(item[0])):
         if not value.strip():
             continue
         for match in re.finditer(_whole_value_pattern(value), text, flags=re.IGNORECASE):
             start, end = match.start(), match.end()
+            if value.isalpha() and match.group() not in (value, value.upper()):
+                continue
             if any(start < taken_end and end > taken_start for taken_start, taken_end in taken):
                 continue
             replacements.append((start, end, placeholder))

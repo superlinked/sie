@@ -376,6 +376,14 @@ def test_redact_text_masks_copies_in_other_case_and_across_lines() -> None:
     assert count == 3
 
 
+def test_redact_text_masks_a_one_word_value_only_in_its_own_spelling_or_capitals() -> None:
+    text = "Will signed. WILL SMITH will call, and Will will too."
+    redacted, _, count = offload.redact_text(text, [{"label": "person", "start": 0, "end": 4, "score": 0.9}])
+
+    assert redacted == "[PERSON_1] signed. [PERSON_1] SMITH will call, and [PERSON_1] will too."
+    assert count == 3
+
+
 def test_redact_text_does_not_mask_a_detected_value_inside_a_longer_address() -> None:
     text = "Write to a@b.com, not a@b.com.au or ops@b.com"
     redacted, _, count = offload.redact_text(
