@@ -438,8 +438,8 @@ next section for the `RESOURCE_EXHAUSTED` budget):
   the target model. Retried until `provision_timeout_s`; raises
   `ModelLoadingError` if the budget is exhausted.
 - `LORA_LOADING` — the requested LoRA adapter is still loading. Retried
-  a bounded number of times; raises `LoraLoadingError` when the retry
-  budget is exhausted.
+  a bounded number of times within `provision_timeout_s`; raises
+  `LoraLoadingError` when the retry budget is exhausted.
 - `RESOURCE_EXHAUSTED` — the server ran out of GPU memory and exhausted
   its internal recovery. Retried with bounded backoff; raises
   `ResourceExhaustedError` when retries run out. Pass

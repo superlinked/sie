@@ -6,6 +6,7 @@ import json
 import shutil
 import socket
 import threading
+import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -26,7 +27,6 @@ from peft import LoraConfig, PeftModel
 from peft.tuners.lora.layer import Linear as LoraLinear
 from safetensors.torch import load_file, save_file
 from sie_sdk import SIEClient
-from sie_sdk.client.errors import ServerError
 from sie_server.adapters import _peft_lora_runtime
 from sie_server.adapters.gliner2 import _lora
 from sie_server.adapters.gliner2.adapter import GLiNER2Adapter
@@ -1219,16 +1219,21 @@ def test_real_sdk_cold_load_and_concurrent_named_base_isolation(raw_model, tmp_p
 
             expected = {None: request(None)}
             fetch.assert_not_called()
+            caller = threading.current_thread()
+            real_sleep = time.sleep
+
+            def finish_loads_while_waiting(delay):
+                if threading.current_thread() is caller:
+                    transport.portal.call(finish_loads)
+                else:
+                    real_sleep(delay)
+
             for name in paths:
-                # Existing extract SDK behavior is a ServerError. Make a new
-                # call after readiness, without changing its retry policy.
-                with pytest.raises(ServerError) as loading:
-                    request(name)
-                assert loading.value.status_code == 503
-                assert loading.value.code == "LORA_LOADING"
-                assert loading.value.retry_after > 0
-                transport.portal.call(finish_loads)
-                expected[name] = request(name)
+                start = len(statuses)
+                with monkeypatch.context() as waiting:
+                    waiting.setattr("sie_sdk.client.sync.time.sleep", finish_loads_while_waiting)
+                    expected[name] = request(name)
+                assert statuses[start:] == [503, 200]
             assert statuses == [200, 503, 200, 503, 200]
             assert expected["a"] != expected[None]
             assert expected["b"] != expected[None]
