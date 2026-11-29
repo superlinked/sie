@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+import yaml
 
 from tools.ci import cpu_stack_smoke, live_sdk, rust_tests
 
@@ -47,6 +50,34 @@ def test_rust_runs_real_nats_opt_in_and_cloud_feature_without_benchmarks(monkeyp
     process.terminate.assert_called_once()
 
 
+def test_rust_runs_only_the_named_suites(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(rust_tests.shutil, "which", lambda _: "/test/bin")
+    monkeypatch.setattr(rust_tests, "wait_for_jetstream", Mock())
+    monkeypatch.setattr(rust_tests.subprocess, "Popen", Mock(return_value=Mock()))
+    run = Mock()
+    monkeypatch.setattr(rust_tests.subprocess, "run", run)
+    rust_tests.main(("sidecar-cloud-storage", "candle"))
+    assert [call.args[0] for call in run.call_args_list] == [
+        ["cargo", "test", "--locked", "-p", "sie-server-sidecar", "--features", "cloud-storage"],
+        ["cargo", "test", "--locked", "--manifest-path", "packages/sie_server_rust/Cargo.toml"],
+    ]
+    with pytest.raises(ValueError, match="Unknown Rust test suites: gateway"):
+        rust_tests.main(("workspace", "gateway"))
+
+
+def test_ci_rust_test_legs_run_every_suite_once():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    job = workflow["jobs"]["rust-tests"]
+    assert job["strategy"]["fail-fast"] is False
+    legs = job["strategy"]["matrix"]["include"]
+    assert sorted(suite for leg in legs for suite in leg["suites"].split()) == sorted(rust_tests.SUITES)
+    commands = [step["run"] for step in job["steps"] if "rust_tests.py" in step.get("run", "")]
+    assert commands == [
+        "mise exec -- uv run --frozen --project . --no-sync python tools/ci/rust_tests.py ${{ matrix.suites }}"
+    ]
+
+
 def test_live_sdk_fails_when_server_exits():
     process = Mock()
     process.poll.return_value = 1
@@ -77,15 +108,33 @@ def test_docker_host_override_cannot_hide_remote_endpoint(monkeypatch):
         cpu_stack_smoke.require_local_docker()
 
 
-def test_cpu_builds_all_six_images_without_publish(monkeypatch):
-    run = Mock()
+def test_cpu_builds_all_six_images_without_publish(monkeypatch, tmp_path):
+    run = Mock(return_value=Mock(returncode=0))
     monkeypatch.setattr(cpu_stack_smoke.subprocess, "run", run)
-    cpu_stack_smoke.build_images("local/test", "a" * 40)
-    assert len(run.call_args_list) == 6
+    cpu_stack_smoke.build_images("local/test", "a" * 40, tmp_path)
     commands = [call.args[0] for call in run.call_args_list]
-    assert all(command[:4] == ["mise", "run", "docker", "--"] for command in commands)
+    assert len(commands) == 6
+    assert all(command[:3] == [sys.executable, "-m", "tools.mise_tasks.docker_task"] for command in commands)
     assert all("--push" not in command for command in commands)
-    assert [command[command.index("--service") + 1] for command in commands[1:]] == list(cpu_stack_smoke.SERVICES)
+    assert sum(command[3] == "build-server" for command in commands) == 1
+    services = [command[command.index("--service") + 1] for command in commands if command[3] == "build-service"]
+    assert sorted(services) == sorted(cpu_stack_smoke.SERVICES)
+    assert sorted(path.name for path in tmp_path.iterdir()) == sorted(
+        f"build-{name}.log" for name in ("sie-server", *cpu_stack_smoke.SERVICES)
+    )
+
+
+def test_cpu_build_failures_name_each_image_after_every_build_ran(monkeypatch, tmp_path):
+    def run(command, **_kwargs):
+        if "sie-config" in command:
+            raise subprocess.TimeoutExpired(command, 3600)
+        return Mock(returncode=int("sie-gateway" in command))
+
+    calls = Mock(side_effect=run)
+    monkeypatch.setattr(cpu_stack_smoke.subprocess, "run", calls)
+    with pytest.raises(RuntimeError, match="Docker build failed for sie-config, sie-gateway$"):
+        cpu_stack_smoke.build_images("local/test", "a" * 40, tmp_path)
+    assert calls.call_count == 6
 
 
 def test_cpu_stack_task_wraps_one_harness_and_docker_flag_delegates():

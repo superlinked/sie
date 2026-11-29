@@ -27,6 +27,10 @@ DEFAULT_DOCKER_PLATFORM = "linux/amd64"
 SOURCE_REVISION = re.compile(r"[0-9a-f]{40}")
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?")
 SERVER_RUST_SUFFIX = "cuda12-sm89"
+# Loads the image into Docker like --load. Docker stores layers uncompressed,
+# so gzip only shrinks the tarball in transit: the fastest level is enough.
+# Uncompressed layers do not fit the runner disk for the largest images.
+LOAD_IMAGE = ("--output", "type=docker,compression=gzip,compression-level=1")
 SINGLETON_DOCKERFILES = {
     "sie-gateway": ROOT / "packages/sie_gateway/Dockerfile",
     "sie-config": ROOT / "packages/sie_config/Dockerfile",
@@ -218,7 +222,7 @@ def build_server_command(
         "org.opencontainers.image.source=https://github.com/superlinked/sie",
         "--tag",
         server_image(registry, version, target),
-        "--load",
+        *LOAD_IMAGE,
         ".",
     ]
     return command
@@ -258,7 +262,7 @@ def build_service_command(
         [
             "--tag",
             singleton_image(registry, version, service),
-            "--load",
+            *LOAD_IMAGE,
             ".",
         ]
     )
@@ -290,7 +294,16 @@ def inspect_loaded(image: str, source_revision: str) -> dict[str, str]:
     return {"image": image, "image_id": record["Id"], "os": "linux", "architecture": "amd64"}
 
 
-def smoke_image(image: str, *, bundle: str | None = None) -> None:
+# FlashInfer refuses a jit-cache whose version differs from flashinfer-python at
+# import, so a mismatched image would compile every module at its first boot.
+_FLASHINFER_JIT_CACHE_CHECK = (
+    "import importlib.metadata, pathlib, flashinfer_jit_cache; "
+    "assert flashinfer_jit_cache.__version__.split('+')[0] == importlib.metadata.version('flashinfer-python'); "
+    "assert (pathlib.Path(flashinfer_jit_cache.get_jit_cache_dir()) / 'sampling' / 'sampling.so').is_file(); "
+)
+
+
+def smoke_image(image: str, *, bundle: str | None = None, platform: str | None = None) -> None:
     if bundle in cuda13_image_smoke.ALLOWED_BUNDLES:
         # GPU engine imports need a host driver; use the same qualified CPU checks as PR image CI.
         for command in cuda13_image_smoke.docker_commands(bundle, image):
@@ -303,6 +316,8 @@ def smoke_image(image: str, *, bundle: str | None = None) -> None:
             imports += "import ctranslate2; "
         elif bundle in {"sglang", "sglang-embedding", "sglang-vision-extract"}:
             imports += "import sglang; "
+            if platform == "cuda12":
+                imports += _FLASHINFER_JIT_CACHE_CHECK
         imports += "print('release image imports passed')"
         command.extend(["--entrypoint", "python", image, "-c", imports])
     else:
@@ -607,8 +622,10 @@ def main() -> int:
             )
             if args.command == "build-service" and args.service == "sie-server-rust":
                 rust_cuda_image_smoke.validate(image, source_revision=args.source_revision)
+            elif args.command == "build-server":
+                smoke_image(image, bundle=args.bundle, platform=args.platform)
             else:
-                smoke_image(image, bundle=args.bundle if args.command == "build-server" else None)
+                smoke_image(image)
             if args.command == "build-server" and args.platform != "cpu":
                 engine_launch_contract.check(image, args.bundle)
             export_image(

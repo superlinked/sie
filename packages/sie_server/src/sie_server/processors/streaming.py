@@ -80,6 +80,7 @@ from sie_server.adapters.remote.sie import SieUpstreamAdapter
 from sie_server.api.helpers import oom_retry_after_from_registry
 from sie_server.config.model import validate_chat_template_kwargs
 from sie_server.core.grammar_routing import resolve_grammar_serving_model
+from sie_server.core.reasoning_effort import AppliedReasoningEffort, apply_reasoning_effort, parse_reasoning_effort
 from sie_server.core.runtime_options import apply_generation_runtime_options
 from sie_server.core.text_tokens import estimate_tokens_from_chars
 from sie_server.core.tokenizer import image_first_chat_message, load_image_token_id, load_tokenizer
@@ -103,13 +104,23 @@ from sie_server.processors.schema_prompt import (
     starts_with_system_message,
     with_response_format,
 )
-from sie_server.processors.strict_grammar import enforce_strict_grammar
+from sie_server.processors.strict_grammar import enforce_strict_grammar, enforce_strict_tool_arguments
 from sie_server.processors.tool_call_grammar import (
+    StrictToolError,
     ToolChoiceError,
+    build_strict_tool_grammar,
     build_tool_choice_grammar,
+    check_strict_tools,
+    has_strict_tools,
     normalize_tool_choice,
+    request_constrains_decoding,
+    strict_tool_schemas,
 )
-from sie_server.processors.tool_call_parser import ToolCallFormat, parse_tool_call_stream
+from sie_server.processors.tool_call_parser import (
+    ToolCallFormat,
+    parse_tool_call_stream,
+    tool_call_format_for_parser,
+)
 from sie_server.types.grammar import (
     OUTLINES_JSON_SCHEMA_TYPE_MESSAGE,
     GrammarSpec,
@@ -832,6 +843,9 @@ class _GenerateRequestParams:
     # ``reasoning_delta`` chunks instead of dropping it. Honoured only for a
     # model whose config declares reasoning.
     include_reasoning: bool = False
+    # Chat ``reasoning_effort``: one of OpenAI's values, resolved against the
+    # serving profile's declaration before rendering or the upstream call.
+    reasoning_effort: str | None = None
     # Set only by the native ``/v1/generate`` route: a remote-backed model on
     # a chat-only upstream receives the prompt as one user message. Other
     # routes' prompts are raw continuations.
@@ -873,13 +887,15 @@ def _remote_chat_parameters(
     *,
     images: bool = False,
     chat_template_kwargs: Mapping[str, Any] | None = None,
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     """Project validated queue parameters onto the upstream chat contract.
 
     ``images`` admits message images, sent as base64 data-URI ``image_url``
     parts. ``chat_template_kwargs`` are the model's own template kwargs, sent
-    for the upstream to render with. Every refusal precedes image encoding,
-    which decodes each image and so runs off the event loop.
+    for the upstream to render with. ``reasoning_effort`` is the value the
+    remote profile declares for the request's value. Every refusal precedes
+    image encoding, which decodes each image and so runs off the event loop.
     """
     assert isinstance(params.input, _MessagesInput)
     for field in ("top_k", "repetition_penalty", "min_tokens", "chat_template_kwargs", "lora_adapter"):
@@ -917,6 +933,8 @@ def _remote_chat_parameters(
     }
     if chat_template_kwargs:
         body["chat_template_kwargs"] = dict(chat_template_kwargs)
+    if reasoning_effort is not None:
+        body["reasoning_effort"] = reasoning_effort
     for field in ("stop", "frequency_penalty", "presence_penalty", "seed", "logit_bias", "top_logprobs"):
         value = getattr(params, field)
         if value is not None:
@@ -1389,11 +1407,10 @@ class StreamingProcessor:
         Drives format selection from a single source of truth — the
         adapter's ``tool_call_parser`` (the same value passed to SGLang's
         ``--tool-call-parser`` launch flag) — instead of guessing per
-        block from the model output. ``qwen25`` (Qwen2.5-style Hermes JSON)
-        and ``hermes`` → ``hermes_json``; ``qwen3_coder`` (and any other
-        ``qwen*`` parser) → ``qwen_xml``; ``glm*`` → ``glm_xml``; ``muse`` →
-        ``muse_atem``; anything unknown / missing → ``auto`` (keep the runtime heuristic so
-        out-of-tree models still work).
+        block from the model output. The name-to-format mapping lives in
+        :func:`tool_call_format_for_parser`; a missing config or parser
+        resolves to ``auto`` (keep the runtime heuristic so out-of-tree
+        models still work).
         """
         try:
             config = self._registry.get_config(model_id)
@@ -1403,19 +1420,29 @@ class StreamingProcessor:
         loadtime = getattr(resolved, "loadtime", {})
         if not hasattr(loadtime, "get"):
             return "auto"
-        parser = loadtime.get("tool_call_parser")
-        if not isinstance(parser, str):
-            return "auto"
-        parser_l = parser.lower()
-        if parser_l == "qwen25" or "hermes" in parser_l:
-            return "hermes_json"
-        if parser_l.startswith("qwen"):
-            return "qwen_xml"
-        if parser_l.startswith("glm"):
-            return "glm_xml"
-        if parser_l == "muse":
-            return "muse_atem"
-        return "auto"
+        return tool_call_format_for_parser(loadtime.get("tool_call_parser"))
+
+    @staticmethod
+    def _strict_tool_grammar(
+        adapter: GenerationAdapter,
+        params: _GenerateRequestParams,
+        tools: tuple[dict[str, Any], ...],
+        tool_call_format: ToolCallFormat,
+    ) -> GrammarSpec | None:
+        """Build the grammar for a request with ``strict`` tools.
+
+        Strict arguments are guaranteed by the end-of-turn validation, which
+        runs on every backend and tool-call format. The structural tag only
+        steers generation and needs XGrammar and the whole decode, so without
+        XGrammar, or beside a ``response_format`` grammar, the request keeps
+        the grammar a non-strict request gets.
+        """
+        if params.grammar is None and getattr(adapter, "_grammar_backend", None) == "xgrammar":
+            return build_strict_tool_grammar(
+                tools, params.tool_choice, tool_call_format, parallel_tool_calls=params.parallel_tool_calls
+            )
+        check_strict_tools(tools)
+        return build_tool_choice_grammar(tools, params.tool_choice, tool_call_format)
 
     @staticmethod
     def _grammar_backend_for_model_config(config: Any) -> str | None:
@@ -1833,7 +1860,10 @@ class StreamingProcessor:
             )
             return
 
-        if (self._extract_generate_params(wi) or {}).get("grammar") is not None:
+        raw_params = self._extract_generate_params(wi) or {}
+        if request_constrains_decoding(
+            raw_params.get("grammar"), raw_params.get("tools"), raw_params.get("tool_choice")
+        ):
             try:
                 model_id = resolve_grammar_serving_model(self._registry, model_id)
             except GenerationError as exc:
@@ -1994,6 +2024,31 @@ class StreamingProcessor:
                 msg=msg,
             )
             return
+        effort: AppliedReasoningEffort | None = None
+        try:
+            if params.reasoning_effort is not None and not isinstance(params.input, _MessagesInput):
+                raise GenerationUnsupportedFieldError(
+                    "reasoning_effort", "'reasoning_effort' needs a chat messages request"
+                )
+            effort = apply_reasoning_effort(
+                config,
+                params.reasoning_effort,
+                model=model_id,
+                grammar=request_constrains_decoding(params.grammar, params.tools, params.tool_choice)
+                and isinstance(params.input, _MessagesInput),
+            )
+        except GenerationError as exc:
+            await self._terminal_error_then_settle(
+                reply_subject,
+                request_id=request_id,
+                attempt_id=attempt_id,
+                seq=0,
+                code=exc.code,
+                message=str(exc),
+                param=exc.param,
+                msg=msg,
+            )
+            return
         suppress_thinking = thinking_blocks_must_be_hidden(config)
         keep_reasoning = params.include_reasoning and suppress_thinking
         reasoning_format = resolve_reasoning_format(config, adapter)
@@ -2016,8 +2071,9 @@ class StreamingProcessor:
             and (
                 (config is not None and config.remote_backed)
                 or params.grammar is not None
+                or (effort is not None and effort.upstream is not None)
                 or tool_choice_mode in ("required", "named")
-                or any(tool.get("function", {}).get("strict") is True for tool in effective_tools or ())
+                or has_strict_tools(effective_tools)
                 or (params.n is not None and params.n > 1)
                 or (
                     isinstance(adapter, OpenAIUpstreamAdapter)
@@ -2052,6 +2108,7 @@ class StreamingProcessor:
                 chat_template_kwargs=(
                     generate_task.chat_template_kwargs if counted_upstream and generate_task is not None else None
                 ),
+                reasoning_effort=effort.upstream if effort is not None else None,
             )
             try:
                 assert isinstance(params.input, _MessagesInput)
@@ -2183,6 +2240,7 @@ class StreamingProcessor:
                 effective_tools,
                 request_kwargs=params.chat_template_kwargs,
                 response_format=params.grammar if params.schema_in_prompt else None,
+                level_kwargs=effort.chat_template_kwargs if effort is not None else None,
             )
             if isinstance(rendered, _ValidationError):
                 await self._terminal_error_then_settle(
@@ -2292,15 +2350,20 @@ class StreamingProcessor:
         forcing_grammar: GrammarSpec | None = None
         if effective_tools and not remote_chat:
             try:
-                forcing_grammar = build_tool_choice_grammar(effective_tools, params.tool_choice, tool_call_format)
-            except ToolChoiceError as exc:
+                if has_strict_tools(effective_tools):
+                    forcing_grammar = self._strict_tool_grammar(adapter, params, effective_tools, tool_call_format)
+                else:
+                    forcing_grammar = build_tool_choice_grammar(effective_tools, params.tool_choice, tool_call_format)
+            except (StrictToolError, ToolChoiceError) as exc:
+                param = exc.param if isinstance(exc, StrictToolError) else None
                 await self._terminal_error_then_settle(
                     reply_subject,
                     request_id=request_id,
                     attempt_id=attempt_id,
                     seq=0,
-                    code="invalid_request",
+                    code="invalid_request" if param is None else "unsupported_field",
                     message=str(exc),
+                    param=param,
                     msg=msg,
                 )
                 return
@@ -2584,6 +2647,9 @@ class StreamingProcessor:
                 parallel_tool_calls=parallel_tool_calls,
                 tools=tools,
             )
+            # The grammar constrains strict tool arguments while they are
+            # generated; this guarantees each call against its full schema.
+            chunks_iter = enforce_strict_tool_arguments(chunks_iter, strict_tool_schemas(tools))
         chunks_iter = enforce_strict_grammar(chunks_iter, grammar)
 
         # Bounded chunk queue + a single publisher task drains it. If the
@@ -2622,8 +2688,7 @@ class StreamingProcessor:
         # H6: separate flag for "the terminal we published was
         # ``transport_failure``" — even when the terminal lands on the
         # wire successfully, we MUST withhold the JetStream ACK so the
-        # message is redelivered (per ADR-0001 supported-primitive
-        # contract). ``terminal_sent`` stays True so the publisher loop
+        # message is redelivered. ``terminal_sent`` stays True so the publisher loop
         # drains cleanly; the ACK gate at the bottom of run_one() reads
         # both flags.
         transport_failure_published = False
@@ -3117,7 +3182,7 @@ class StreamingProcessor:
         # H6: withhold ACK when the terminal we published was a
         # ``transport_failure`` — required content was dropped on the
         # backpressure path and JetStream redelivery is the recovery
-        # mechanism (per ADR-0001 supported-primitive contract). The
+        # mechanism. The
         # gateway forwards the transport_failure terminal to the client
         # so the surface error is still visible; redelivery gives the
         # request a second chance on a healthy worker.
@@ -3686,6 +3751,10 @@ class StreamingProcessor:
         if include_reasoning_raw is not None and not isinstance(include_reasoning_raw, bool):
             return _ValidationError(code="invalid_request", message="'include_reasoning' must be a boolean")
         include_reasoning = bool(include_reasoning_raw)
+        try:
+            reasoning_effort = parse_reasoning_effort(params.get("reasoning_effort"))
+        except GenerationInvalidRequestError as exc:
+            return _ValidationError(code="invalid_request", message=str(exc))
         native_prompt_raw = params.get("native_prompt")
         if native_prompt_raw is not None and not isinstance(native_prompt_raw, bool):
             return _ValidationError(code="invalid_request", message="'native_prompt' must be a boolean")
@@ -3836,6 +3905,7 @@ class StreamingProcessor:
             stream=stream,
             lora_adapter=lora_adapter,
             include_reasoning=include_reasoning,
+            reasoning_effort=reasoning_effort,
             native_prompt=bool(native_prompt_raw),
         )
 
@@ -3911,6 +3981,7 @@ class StreamingProcessor:
         tools: tuple[dict[str, Any], ...] | None = None,
         request_kwargs: dict[str, Any] | None = None,
         response_format: GrammarSpec | None = None,
+        level_kwargs: Mapping[str, str] | None = None,
     ) -> str | _ValidationError:
         """Render a chat-message list into a prompt string via the tokenizer's
         chat template. Returns the rendered string or a validation error
@@ -3930,6 +4001,10 @@ class StreamingProcessor:
         reasoning on a one-off basis). The YAML wins on conflict —
         operator config is authoritative; per-request overrides only
         fill in keys the YAML didn't set.
+
+        ``level_kwargs`` are the template kwargs the model's
+        ``reasoning_effort`` declaration names for the request's value. They
+        are operator configuration too, and are applied last.
 
         ``response_format`` is a ``json_schema`` grammar to show the model:
         it is written into the system message as a ``# Response Formats``
@@ -3967,6 +4042,8 @@ class StreamingProcessor:
             raw_kwargs = config.tasks.generate.chat_template_kwargs
             if isinstance(raw_kwargs, dict):
                 kwargs.update(raw_kwargs)
+        if level_kwargs:
+            kwargs.update(level_kwargs)
 
         # Reject pathologically large message lists before the CPU-bound
         # render: ``apply_chat_template`` is input-sized and runs on the

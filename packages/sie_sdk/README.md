@@ -231,6 +231,24 @@ answer = client.chat_completions(
 print(answer["choices"][0]["message"]["content"])
 ```
 
+`responses` and `stream_responses` take the OpenAI Responses shape and keep
+no state: send the whole conversation in `input` every turn, including earlier
+`output` items and the `function_call_output` or `custom_tool_call_output`
+items that answer tool calls. Both take `instructions`, function and custom
+`tools`, `tool_choice`, `reasoning` (`effort`), `text` (`format`), and base64
+`data:` `input_image` parts. `stream_responses` yields typed events and raises
+`ServerError` on `response.failed`:
+
+```python
+for event in client.stream_responses(
+    "Qwen/Qwen3-4B-Instruct-2507",
+    "Write a haiku about the sea.",
+    instructions="Answer in English.",
+):
+    if event["type"] == "response.output_text.delta":
+        print(event["delta"], end="")
+```
+
 Requests that constrain decoding with a grammar (`response_format` with a
 `json_schema` or `json_object` type, the Responses `text.format`, or a native
 `grammar`) default to greedy decoding: temperature, `presence_penalty`, and
@@ -247,8 +265,11 @@ different dimension does not change that setting. Its configured threshold
 produces `Yes` (unsafe) or `No` (safe). A missing or invalid verdict returns
 `invalid_guard_verdict`; never treat an error or an empty response as safe.
 Private reasoning is hidden on both input surfaces. If it consumes the entire
-generation budget without usable output, the request fails with
-`empty_model_output`.
+generation budget, the answer is empty with `finish_reason` `"length"`; raise
+`max_tokens` to leave room for the answer. A tool call the budget cuts short is
+dropped the same way: the choice ends with `finish_reason` `"length"` and
+carries only the calls that completed. A model that stops without usable
+output fails with `empty_model_output`.
 
 ## Connecting to SIE Serverless or a managed gateway
 
@@ -424,11 +445,20 @@ next section for the `RESOURCE_EXHAUSTED` budget):
   `ResourceExhaustedError` when retries run out. Pass
   `max_oom_retries=0` to disable these retries and fail fast.
 
-Admission rejections happen before any work is dispatched, so every call
-retries them within `provision_timeout_s`, honouring `Retry-After`:
-`429 RATE_LIMIT`, `503 QUEUE_FULL`, and the gateway's queue backpressure,
-a `503 QUEUE_UNAVAILABLE` that carries `Retry-After`. A
-`QUEUE_UNAVAILABLE` without `Retry-After` is terminal.
+Admission rejections happen before any work is dispatched, so every
+inference call retries them within `provision_timeout_s`, honouring
+`Retry-After` (`estimate()` raises them without retrying):
+`429 RATE_LIMIT`, `503 QUEUE_FULL`, `503 BILLING_CAPACITY_UNAVAILABLE`,
+the gateway's queue backpressure, a `503 QUEUE_UNAVAILABLE` that
+carries `Retry-After`, and a `503 KEY_STATE_UNAVAILABLE` that carries
+`Retry-After`. Either code without `Retry-After` is terminal. On SIE
+Cloud, `429 RATE_LIMIT` means the API key or its account has reached its
+limit on requests in flight or per second,
+`503 BILLING_CAPACITY_UNAVAILABLE` means the gateway could not reserve
+billing capacity for the request in time, and
+`503 KEY_STATE_UNAVAILABLE` means the gateway has not yet decided whether
+the API key is valid, as on the first request with a key created moments
+ago. None of them means the credit balance ran out, and none is billed.
 [`packages/wire-fixtures/retry_classification.json`](../wire-fixtures/retry_classification.json)
 lists how each response is classified; the Python and TypeScript SDKs
 both test against it.
@@ -466,10 +496,11 @@ the dropped items when every submitted item carried an `id`.
 
 Two generation-specific errors are terminal and never retried:
 
-- `empty_model_output` — the generation finished nominally but produced
-  no visible output text (for example, private reasoning consumed the
-  whole token budget). Tokens were genuinely consumed, so the request
-  is not re-run. Surfaces as `ServerError` with
+- `empty_model_output` — the generation stopped but produced no visible
+  output text (for example, the model emitted only private reasoning).
+  Tokens were genuinely consumed, so the request is not re-run. A
+  budget that runs out during reasoning is not this error: the answer
+  is empty with `finish_reason` `"length"`. Surfaces as `ServerError` with
   `code == "empty_model_output"`; on streaming calls it is raised
   mid-stream with the gateway request id attached for correlation.
 - `MODEL_OUTPUT_PARSE_ERROR` — a strict grammar (`grammar.strict` or
