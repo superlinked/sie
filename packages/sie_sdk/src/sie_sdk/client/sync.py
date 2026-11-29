@@ -1569,13 +1569,14 @@ class SIEClient:
                             request=parse_request_metadata(response.headers),
                         )
 
+                    elapsed = time.monotonic() - start_time
+                    if elapsed >= timeout:
+                        msg = f"Provision timeout ({timeout:.1f}s) exceeded while a LoRA for '{model}' was loading"
+                        raise ProvisioningError(msg, gpu=resolved_gpu, request=parse_request_metadata(response.headers))
+
                     # Wait and retry
                     retry_after = get_retry_after(response)
-                    delay = retry_after_or_default(retry_after, LORA_LOADING_DEFAULT_DELAY_S)
-                    remaining = timeout - (time.monotonic() - start_time)
-                    if remaining <= 0:
-                        continue
-                    delay = min(delay, remaining)
+                    delay = min(retry_after_or_default(retry_after, LORA_LOADING_DEFAULT_DELAY_S), timeout - elapsed)
                     logger.debug(
                         "LoRA loading, retrying in %.1fs (attempt %d/%d)",
                         delay,
@@ -1584,6 +1585,7 @@ class SIEClient:
                     )
                     self._record_retry()
                     time.sleep(delay)
+                    after_capacity_wait = True
                     continue
 
                 if error_code == MODEL_LOADING_ERROR_CODE:
@@ -2507,13 +2509,14 @@ class SIEClient:
                             request=parse_request_metadata(response.headers),
                         )
 
+                    elapsed = time.monotonic() - start_time
+                    if elapsed >= timeout:
+                        msg = f"Provision timeout ({timeout:.1f}s) exceeded while a LoRA for '{model}' was loading"
+                        raise ProvisioningError(msg, gpu=resolved_gpu, request=parse_request_metadata(response.headers))
+
                     # Wait and retry
                     retry_after = get_retry_after(response)
-                    delay = retry_after_or_default(retry_after, LORA_LOADING_DEFAULT_DELAY_S)
-                    remaining = timeout - (time.monotonic() - start_time)
-                    if remaining <= 0:
-                        continue
-                    delay = min(delay, remaining)
+                    delay = min(retry_after_or_default(retry_after, LORA_LOADING_DEFAULT_DELAY_S), timeout - elapsed)
                     logger.debug(
                         "LoRA loading, retrying in %.1fs (attempt %d/%d)",
                         delay,
@@ -2522,6 +2525,7 @@ class SIEClient:
                     )
                     self._record_retry()
                     time.sleep(delay)
+                    after_capacity_wait = True
                     continue
 
                 if error_code == MODEL_LOADING_ERROR_CODE:
@@ -3978,13 +3982,14 @@ class SIEClient:
                             request=parse_request_metadata(response.headers),
                         )
 
+                    elapsed = time.monotonic() - start_time
+                    if elapsed >= timeout:
+                        msg = f"Provision timeout ({timeout:.1f}s) exceeded while a LoRA for '{model}' was loading"
+                        raise ProvisioningError(msg, gpu=resolved_gpu, request=parse_request_metadata(response.headers))
+
                     # Wait and retry
                     retry_after = get_retry_after(response)
-                    delay = retry_after_or_default(retry_after, LORA_LOADING_DEFAULT_DELAY_S)
-                    remaining = timeout - (time.monotonic() - start_time)
-                    if remaining <= 0:
-                        continue
-                    delay = min(delay, remaining)
+                    delay = min(retry_after_or_default(retry_after, LORA_LOADING_DEFAULT_DELAY_S), timeout - elapsed)
                     logger.debug(
                         "LoRA loading, retrying in %.1fs (attempt %d/%d)",
                         delay,
@@ -3993,6 +3998,7 @@ class SIEClient:
                     )
                     self._record_retry()
                     time.sleep(delay)
+                    after_capacity_wait = True
                     continue
 
                 if error_code == MODEL_LOADING_ERROR_CODE:

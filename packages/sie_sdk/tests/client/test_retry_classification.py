@@ -261,9 +261,9 @@ async def test_async_client_follows_shared_retry_table(stub: _StubServer, case: 
             assert client.last_retry_count == 0
 
 
-def _lora_loading(retry_after: str = "1") -> _Reply:
+def _lora_loading(retry_after: str = "1", headers: dict[str, str] | None = None) -> _Reply:
     body = {"detail": {"code": "LORA_LOADING", "message": "The selected LoRA is loading; retry the request"}}
-    return _Reply(503, json.dumps(body).encode(), {**_JSON_HEADERS, "Retry-After": retry_after})
+    return _Reply(503, json.dumps(body).encode(), {**_JSON_HEADERS, "Retry-After": retry_after, **(headers or {})})
 
 
 @pytest.mark.usefixtures("no_sleep")
@@ -314,18 +314,22 @@ async def test_async_lora_loading_budget_raises_lora_loading_error(stub: _StubSe
     assert len(stub.paths) == LORA_LOADING_MAX_RETRIES + 1
 
 
+_LORA_FINAL_HEADERS = {"X-SIE-Request-ID": "req-final"}
+
+
 @pytest.mark.parametrize("operation", _LORA_OPERATIONS)
 def test_sync_lora_loading_wait_stops_at_the_provision_budget(
     stub: _StubServer, budget_clock: _BudgetClock, operation: str
 ) -> None:
-    stub.replies = [_lora_loading("300")]
+    stub.replies = [_lora_loading("300", {"X-SIE-Request-ID": "req-first"}), _lora_loading("300", _LORA_FINAL_HEADERS)]
     client = SIEClient(stub.url)
     try:
-        with pytest.raises(ProvisioningError):
+        with pytest.raises(ProvisioningError) as excinfo:
             _call_sync(client, operation, options={"lora": "adapter-a"}, provision_timeout_s=30.0)
     finally:
         client.close()
-    assert len(stub.paths) == 1
+    assert excinfo.value.request == {"id": "req-final"}
+    assert len(stub.paths) == 2
     assert budget_clock.now == 30.0
 
 
@@ -333,11 +337,12 @@ def test_sync_lora_loading_wait_stops_at_the_provision_budget(
 async def test_async_lora_loading_wait_stops_at_the_provision_budget(
     stub: _StubServer, budget_clock: _BudgetClock, operation: str
 ) -> None:
-    stub.replies = [_lora_loading("300")]
+    stub.replies = [_lora_loading("300", {"X-SIE-Request-ID": "req-first"}), _lora_loading("300", _LORA_FINAL_HEADERS)]
     async with SIEAsyncClient(stub.url) as client:
-        with pytest.raises(ProvisioningError):
+        with pytest.raises(ProvisioningError) as excinfo:
             await _call_async(client, operation, options={"lora": "adapter-a"}, provision_timeout_s=30.0)
-    assert len(stub.paths) == 1
+    assert excinfo.value.request == {"id": "req-final"}
+    assert len(stub.paths) == 2
     assert budget_clock.now == 30.0
 
 
