@@ -453,7 +453,7 @@ def redact_text(text: str, entities: Sequence[Mapping[str, Any]]) -> tuple[str, 
     # to that span. Word edges hold so "Al" never masks "Also". A one-word value of
     # letters matches only its own spelling or capitals, so "Will" never masks "will".
     run_starts = _word_run_starts(text, value_placeholders)
-    for value, placeholder in sorted(value_placeholders.items(), key=lambda item: -len(item[0])):
+    for value, placeholder in sorted(value_placeholders.items(), key=lambda item: -len(" ".join(item[0].split()))):
         word = value.strip()
         if not word:
             continue

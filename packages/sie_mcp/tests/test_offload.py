@@ -439,6 +439,18 @@ def test_redact_text_keeps_word_edges_for_a_value_with_surrounding_whitespace() 
     assert count == 2
 
 
+def test_redact_text_orders_copies_by_the_value_without_padding() -> None:
+    text = "Al    \nAl Li\nAl Li"
+    entities = [
+        {"label": "person", "start": 0, "end": 7, "score": 0.9},
+        {"label": "person", "start": 7, "end": 12, "score": 0.9},
+    ]
+    redacted, _, count = offload.redact_text(text, entities)
+
+    assert redacted == "[PERSON_1][PERSON_2]\n[PERSON_2]"
+    assert count == 3
+
+
 def test_redact_text_keeps_the_case_rule_for_a_value_with_surrounding_whitespace() -> None:
     text = "Will \nwill call. WILL did."
     redacted, _, count = offload.redact_text(text, [{"label": "person", "start": 0, "end": 6, "score": 0.9}])
