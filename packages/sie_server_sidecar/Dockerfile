@@ -73,7 +73,7 @@ COPY --from=planner /build/recipe.json recipe.json
 # Warm cargo's target cache with JUST the dependency graph. This keeps
 # iteration fast when only worker source changes (deps hash unchanged).
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/build/target \
+    --mount=type=cache,id=sie-server-sidecar-target,target=/build/target,sharing=locked \
     cargo chef cook --release \
         --package sie-server-sidecar \
         --features "${FEATURES}" \
@@ -96,7 +96,7 @@ COPY packages/sie_telemetry/ packages/sie_telemetry/
 # catches regressions where the restore step is reordered and a stub binary
 # reaches the runtime image.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/build/target \
+    --mount=type=cache,id=sie-server-sidecar-target,target=/build/target,sharing=locked \
     cargo build --locked --release --package sie-server-sidecar --bin sie-server-sidecar --features "${FEATURES}" \
     && ls -lh target/release/sie-server-sidecar \
     && test "$(wc -c < target/release/sie-server-sidecar)" -gt 5000000 \

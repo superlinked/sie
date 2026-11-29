@@ -303,13 +303,13 @@ class EngineConfig(BaseSettings):
         Field(
             ge=0.0,
             description=(
-                "Accumulation window for the FIRST batch after a worker was "
-                "idle (#2874). An idle worker used to dispatch immediately "
-                "with whatever was pending, shredding bursty arrivals into a "
-                "train of small serialized forwards. With this window the "
+                "Tail window for a burst that reaches an idle worker "
+                "(#2874, #373). A lone pending request is dispatched "
+                "immediately, however many items it carries. When two or "
+                "more requests are pending on the selected batcher, the "
                 "batcher coalesces until arrivals have been quiet for this "
-                "long (bounded by max_batch_wait_ms), so a lone request waits "
-                "at most this window. 0 restores immediate idle dispatch."
+                "long (bounded by max_batch_wait_ms). 0 dispatches every "
+                "idle arrival immediately."
             ),
         ),
     ] = 3.0

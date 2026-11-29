@@ -771,8 +771,10 @@ real rows attend only to their own tokens, as eagerly. The adapter's head
 eagerly on the real rows. Forwards past a token bound run eagerly: 2,048
 tokens for encoders up to 384 wide, 1,024 up to 768, 512 wider. Past that,
 the GPU rather than kernel launches bounds a forward, and padding to the
-bucket costs more than a graph saves. A model with LoRA adapters loaded runs
-eagerly, because its forward depends on which adapter is active.
+bucket costs more than a graph saves. A request with a LoRA adapter active
+runs eagerly and records no graph, because its forward depends on that
+adapter. Loaded adapters that no request selects run only their base layers,
+so base requests keep replaying graphs.
 
 Speed on an NVIDIA L4 with 8 vCPUs, eager and graphs in one process with
 their requests interleaved (median latency, and items per second over the
