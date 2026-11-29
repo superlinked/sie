@@ -145,6 +145,8 @@ def _is_called_module(module_path: str, called_module_names: Collection[str]) ->
 def _lora_layer_changes_output(layer: Any, adapter_name: str) -> bool:
     if adapter_name in layer.lora_variant:
         return True
+    if layer.scaling[adapter_name] == 0:
+        return False
     if adapter_name in layer.lora_B:
         down, up = layer.lora_A[adapter_name], layer.lora_B[adapter_name]
         if up.bias is not None and bool(up.bias.any()):

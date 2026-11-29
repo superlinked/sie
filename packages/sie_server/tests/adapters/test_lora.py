@@ -1842,5 +1842,18 @@ class TestValidateLoraHasEffect:
             model.base_model.model.query.lora_B["default"].bias.fill_(1.0)
         validate_lora_has_effect("org/lora", model, "default", None)
 
+    @pytest.mark.parametrize("target", ["query", "emb"])
+    def test_zero_lora_alpha_is_refused_even_with_trained_factors(self, target: str) -> None:
+        model = self._attached(target_modules=[target], lora_alpha=0, init_lora_weights=False)
+        with pytest.raises(ValueError, match="cannot change any output"):
+            validate_lora_has_effect("org/lora", model, "default", None)
+
+    def test_zero_lora_alpha_is_refused_with_a_lora_bias(self) -> None:
+        model = self._attached(target_modules=["query"], lora_alpha=0, lora_bias=True)
+        with torch.no_grad():
+            model.base_model.model.query.lora_B["default"].bias.fill_(1.0)
+        with pytest.raises(ValueError, match="cannot change any output"):
+            validate_lora_has_effect("org/lora", model, "default", None)
+
     def test_dora_counts_as_changing_its_module(self) -> None:
         validate_lora_has_effect("org/lora", self._attached(target_modules=["query"], use_dora=True), "default", None)
