@@ -28,7 +28,9 @@ from transformers import BertForSequenceClassification, XLMRobertaForSequenceCla
 
 from sie_server.adapters._lora_source import resolve_lora_source
 from sie_server.adapters.lora import LoraRuntimeConfig, LoraStateUncertainError, LoraUnavailableError
-from sie_server.adapters.peft_lora_mixin import PEFTLoRAMixin
+from sie_server.adapters.peft_lora_mixin import PEFTLoRAMixin, tolerate_incompatible_torchao
+
+tolerate_incompatible_torchao()
 
 _FILES = ("adapter_config.json", "adapter_model.safetensors")
 _ENCODER_PREFIXES: dict[type[torch.nn.Module], str] = {

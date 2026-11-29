@@ -43,6 +43,7 @@ from sie_server.adapters._multivector import maxsim_scores
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._transformers_compat import install_transformers_security_fixes
 from sie_server.adapters._types import ComputePrecision
+from sie_server.adapters.peft_lora_mixin import tolerate_incompatible_torchao
 from sie_server.core.inference_output import EncodeOutput
 from sie_server.core.postprocessor import MuveraConfig, MuveraPostprocessor
 from sie_server.types.inputs import decode_image
@@ -180,6 +181,7 @@ class ColSmolAdapter(BaseAdapter):
         from peft import PeftConfig, PeftModel
         from transformers import Idefics3Config, Idefics3Processor
 
+        tolerate_incompatible_torchao()
         self._device = device
 
         dtype = self._resolve_dtype()

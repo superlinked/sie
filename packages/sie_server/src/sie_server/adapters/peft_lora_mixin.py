@@ -25,7 +25,7 @@ from safetensors import safe_open
 from sie_server.adapters._lora_source import resolve_lora_source
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Callable, Collection
 
     from peft import PeftConfig, PeftModel
 
@@ -43,6 +43,36 @@ _ADAPTER_WEIGHTS_FILE = "adapter_model.safetensors"
 # name would overwrite the base model.
 _ADAPTER_WEIGHT_SUFFIXES = frozenset({("lora_A", "weight"), ("lora_B", "weight"), ("lora_B", "bias")})
 _ADAPTER_WEIGHT_PARAMETERS = frozenset({"lora_embedding_A", "lora_embedding_B", "lora_magnitude_vector"})
+
+
+_TOLERANT_TORCHAO_CHECK: dict[str, Callable[[], bool]] = {}
+
+
+def tolerate_incompatible_torchao() -> None:
+    """Make PEFT treat an installed torchao it refuses as absent.
+
+    PEFT checks torchao each time it wraps a layer and raises ``ImportError``
+    when the installed version is below its minimum, which fails every LoRA
+    load in an environment that pins an older torchao for another package.
+    That check only matters for torchao-quantized base layers, which no SIE
+    adapter wraps. Idempotent; a no-op without PEFT.
+    """
+    try:
+        from peft.tuners.lora import torchao as lora_torchao
+    except ImportError:
+        return
+    check = lora_torchao.is_torchao_available
+    if check is _TOLERANT_TORCHAO_CHECK.get("installed"):
+        return
+
+    def is_torchao_available() -> bool:
+        try:
+            return check()
+        except ImportError:
+            return False
+
+    _TOLERANT_TORCHAO_CHECK["installed"] = is_torchao_available
+    lora_torchao.is_torchao_available = is_torchao_available  # ty: ignore[invalid-assignment]
 
 
 def is_lora_weight_key(key: str) -> bool:
@@ -395,6 +425,7 @@ class PEFTLoRAMixin:
         except ImportError as e:
             msg = "PEFT is required for LoRA support. Install with: pip install peft"
             raise RuntimeError(msg) from e
+        tolerate_incompatible_torchao()
 
         logger.info("Loading LoRA adapter: %s", lora_path)
 
