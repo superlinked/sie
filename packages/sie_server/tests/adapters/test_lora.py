@@ -1848,6 +1848,22 @@ class TestValidateLoraHasEffect:
         with pytest.raises(ValueError, match="cannot change any output"):
             validate_lora_has_effect("org/lora", model, "default", None)
 
+    @pytest.mark.parametrize("target", ["query", "emb"])
+    def test_nonzero_factors_whose_product_is_zero_are_refused(self, target: str) -> None:
+        model = self._attached(target_modules=[target], init_lora_weights=False)
+        layer = getattr(model.base_model.model, target)
+        with torch.no_grad():
+            if target == "query":
+                down, up = layer.lora_A["default"].weight, layer.lora_B["default"].weight
+            else:
+                down, up = layer.lora_embedding_A["default"], layer.lora_embedding_B["default"]
+            down.zero_()
+            down[0, 0] = 1.0
+            up.zero_()
+            up[:, 1] = 1.0
+        with pytest.raises(ValueError, match="cannot change any output"):
+            validate_lora_has_effect("org/lora", model, "default", None)
+
     def test_zero_lora_alpha_is_refused_with_a_lora_bias(self) -> None:
         model = self._attached(target_modules=["query"], lora_alpha=0, lora_bias=True)
         with torch.no_grad():

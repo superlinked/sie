@@ -142,6 +142,13 @@ def _is_called_module(module_path: str, called_module_names: Collection[str]) ->
     return any(module_path == name or module_path.endswith(f".{name}") for name in called_module_names)
 
 
+def _product_is_nonzero(up: Any, down: Any) -> bool:
+    # ``up @ down`` is zero exactly when ``up @ (down @ down.T)`` is, which
+    # needs only an r x r Gram matrix instead of the full update.
+    up, down = up.flatten(1).float(), down.flatten(1).float()
+    return bool((up @ (down @ down.T)).any())
+
+
 def _lora_layer_changes_output(layer: Any, adapter_name: str) -> bool:
     if adapter_name in layer.lora_variant:
         return True
@@ -151,8 +158,8 @@ def _lora_layer_changes_output(layer: Any, adapter_name: str) -> bool:
         down, up = layer.lora_A[adapter_name], layer.lora_B[adapter_name]
         if up.bias is not None and bool(up.bias.any()):
             return True
-        return bool(down.weight.any()) and bool(up.weight.any())
-    return bool(layer.lora_embedding_A[adapter_name].any()) and bool(layer.lora_embedding_B[adapter_name].any())
+        return _product_is_nonzero(up.weight, down.weight)
+    return _product_is_nonzero(layer.lora_embedding_B[adapter_name], layer.lora_embedding_A[adapter_name])
 
 
 def validate_lora_has_effect(
@@ -163,9 +170,9 @@ def validate_lora_has_effect(
 ) -> None:
     """Reject a LoRA whose attached weights cannot change any module the serving forward calls.
 
-    A LoRA module adds ``B @ A`` (plus ``B``'s bias, if it has one) to its
-    base module's output, so it changes nothing when either factor is all
-    zero. PEFT initializes ``lora_B`` to zero, so an adapter exported before
+    A LoRA module adds ``B @ A`` (plus ``B``'s bias, if it has one), scaled
+    by ``lora_alpha / r``, to its base module's output, so it changes nothing
+    when that product or the scaling is zero. PEFT initializes ``lora_B`` to zero, so an adapter exported before
     training is a no-op, and so is one trained only on modules the serving
     forward never calls, such as ``pooler.dense`` under a manual flash
     forward. Both can pass :func:`validate_lora_target_modules`, which reads
