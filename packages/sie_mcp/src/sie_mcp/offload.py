@@ -454,11 +454,12 @@ def redact_text(text: str, entities: Sequence[Mapping[str, Any]]) -> tuple[str, 
     # letters matches only its own spelling or capitals, so "Will" never masks "will".
     run_starts = _word_run_starts(text, value_placeholders)
     for value, placeholder in sorted(value_placeholders.items(), key=lambda item: -len(item[0])):
-        if not value.strip():
+        word = value.strip()
+        if not word:
             continue
         for match in _copies(text, value, run_starts):
             start, end = match.start(), match.end()
-            if value.isalpha() and match.group() not in (value, value.upper()):
+            if word.isalpha() and match.group() not in (word, word.upper()):
                 continue
             if _claim(masked, start, end):
                 replacements.append((start, end, placeholder))
