@@ -1681,7 +1681,9 @@ contain the generated tokens.
 > default to `values-gke.yaml`. Non-GKE releases upgraded with `--reuse-values`
 > keep the old default selector; upgrade with `--reset-then-reuse-values` (Helm
 > 3.14 or later) or `-f`, and pass the updated cloud overlay or your own
-> `dcgm-exporter.nodeSelector`.
+> `dcgm-exporter.nodeSelector`. A plain `-f` upgrade keeps none of the release's
+> stored values, so pass every value the release depends on again, such as
+> `config.auth.adminTokenSecretName`.
 > GKE releases installed without `values-gke.yaml` must now pass it, or set
 > `dcgm-exporter.nodeSelector`, or the exporter also runs on CPU nodes.
 
