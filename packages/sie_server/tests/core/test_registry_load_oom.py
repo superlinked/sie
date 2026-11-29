@@ -414,6 +414,32 @@ async def test_cancelling_the_load_while_the_attempt_is_released_still_unloads_i
     assert registry.loaded_model_names == ["pinned", "cold"]
 
 
+async def test_cancelling_the_load_before_the_release_starts_still_unloads_the_attempt() -> None:
+    device = _Device(total_bytes=10 * GIB)
+    registry = await _registry(
+        device,
+        {"pinned": 3 * GIB, "cold": 3 * GIB, "new": 5 * GIB},
+        pinned=["pinned"],
+        resident=["pinned", "cold"],
+    )
+    load = asyncio.ensure_future(registry.load_now("new", "cpu"))
+    is_oom_error = registry._is_oom_error
+
+    def cancel_while_the_oom_is_handled(error: RuntimeError) -> bool:
+        load.cancel()
+        return is_oom_error(error)
+
+    with (
+        patch.object(registry, "_is_oom_error", cancel_while_the_oom_is_handled),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await load
+
+    device.adapters["new"][0].unload.assert_called_once()
+    assert not any(device.stranded_bytes)
+    assert registry.loaded_model_names == ["pinned", "cold"]
+
+
 async def test_load_that_starts_during_an_eviction_waits_for_its_memory() -> None:
     device = _Device(total_bytes=10 * GIB)
     registry = await _registry(

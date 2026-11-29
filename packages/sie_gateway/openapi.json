@@ -2891,32 +2891,6 @@
         ],
         "type": "object"
       },
-      "ModelNotFoundDetail": {
-        "properties": {
-          "code": {
-            "type": "string"
-          },
-          "message": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "code",
-          "message"
-        ],
-        "type": "object"
-      },
-      "ModelNotFoundResponse": {
-        "properties": {
-          "detail": {
-            "$ref": "#/components/schemas/ModelNotFoundDetail"
-          }
-        },
-        "required": [
-          "detail"
-        ],
-        "type": "object"
-      },
       "ModelReasoningWire": {
         "description": "``capabilities.reasoning`` on a ``GET /v1/models`` entry.",
         "properties": {
@@ -4422,7 +4396,7 @@
             "description": "``auto``, ``none``, ``required``, or ``{\"type\": \"function\" |\n\"custom\", \"name\"}`` naming a declared tool."
           },
           "tools": {
-            "description": "``function`` tools (``name``, ``description``, ``parameters``,\n``strict`` only ``false``) and ``custom`` tools (``name``,\n``description``, ``format``, which is not enforced), at most 64,\nnames matching ``^[a-zA-Z0-9_-]{1,64}$``. Hosted tool types are\nrefused."
+            "description": "``function`` tools (``name``, ``description``, ``parameters``,\n``strict``, which the chat route enforces) and ``custom`` tools\n(``name``, ``description``, ``format``, which is not enforced), at most 64,\nnames matching ``^[a-zA-Z0-9_-]{1,64}$``. Hosted tool types are\nrefused."
           },
           "top_p": {
             "description": "Checked as on ``/v1/chat/completions``.",
@@ -4971,7 +4945,7 @@
       "url": "https://www.apache.org/licenses/LICENSE-2.0.html"
     },
     "title": "SIE Gateway",
-    "version": "0.11.1"
+    "version": "0.11.3"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -5323,7 +5297,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StandardApiError"
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -5353,14 +5327,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/OpenAIErrorEnvelope"
-                    },
-                    {
-                      "$ref": "#/components/schemas/StandardApiError"
-                    }
-                  ]
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -5632,7 +5599,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StandardApiError"
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -5662,14 +5629,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/OpenAIErrorEnvelope"
-                    },
-                    {
-                      "$ref": "#/components/schemas/StandardApiError"
-                    }
-                  ]
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -5852,7 +5812,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StandardApiError"
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -5872,14 +5832,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/OpenAIErrorEnvelope"
-                    },
-                    {
-                      "$ref": "#/components/schemas/StandardApiError"
-                    }
-                  ]
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -6748,7 +6701,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StandardApiError"
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -6788,14 +6741,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/OpenAIErrorEnvelope"
-                    },
-                    {
-                      "$ref": "#/components/schemas/StandardApiError"
-                    }
-                  ]
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -8284,7 +8230,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StandardApiError"
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -8294,7 +8240,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StandardApiError"
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -8335,7 +8281,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StandardApiError"
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -8345,7 +8291,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ModelNotFoundResponse"
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -8355,7 +8301,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StandardApiError"
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -8378,7 +8324,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StandardApiError"
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -8388,7 +8334,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StandardApiError"
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -9068,7 +9014,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StandardApiError"
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -9098,14 +9044,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/OpenAIErrorEnvelope"
-                    },
-                    {
-                      "$ref": "#/components/schemas/StandardApiError"
-                    }
-                  ]
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
