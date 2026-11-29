@@ -146,7 +146,7 @@ def test_kind_sie_takes_no_openai_field(field: dict[str, Any]) -> None:
         )
 
 
-@pytest.mark.parametrize("value", [0, -1, 129, True, 1.0, "1"])
+@pytest.mark.parametrize("value", [0, -1, 129, 1.5, 0.0, True, "1"])
 def test_max_choices_is_an_integer_from_1_to_128(value: object) -> None:
     with pytest.raises(ValidationError, match="max_choices"):
         Upstream.model_validate(
@@ -158,6 +158,21 @@ def test_max_choices_is_an_integer_from_1_to_128(value: object) -> None:
                 "max_choices": value,
             }
         )
+
+
+def test_a_whole_number_max_choices_is_read_as_an_integer() -> None:
+    upstream = Upstream.model_validate(
+        {
+            "kind": "openai",
+            "base_url": "https://api.example.com/v1",
+            "endpoints": ["chat"],
+            "rate_cap": RATE_CAP,
+            "max_choices": 1.0,
+        }
+    )
+
+    assert type(upstream.max_choices) is int
+    assert upstream.max_choices == 1
 
 
 def test_the_model_and_the_caller_input_are_reserved() -> None:

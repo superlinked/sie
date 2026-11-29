@@ -313,6 +313,14 @@ class Upstream(BaseModel):
             _refuse_repeats(value, field=str(info.field_name))
         return value
 
+    @field_validator("max_choices", mode="before")
+    @classmethod
+    def _whole_number_choices(cls, value: object) -> object:
+        # Helm decodes 1 and 1.0 alike, so the chart cannot refuse 1.0.
+        if type(value) is float and value.is_integer():
+            return int(value)
+        return value
+
     @field_validator("set_params")
     @classmethod
     def _set_params(cls, value: dict[str, Any]) -> dict[str, Any]:

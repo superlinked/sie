@@ -114,6 +114,7 @@ definitions:
   - {accepted: true, upstream: {kind: openai, endpoints: [chat], max_choices: 1}}
   - {accepted: true, upstream: {kind: openai, endpoints: [chat], max_choices: 8}}
   - {accepted: true, upstream: {kind: openai, endpoints: [chat], max_choices: 128}}
+  - {accepted: true, upstream: {kind: openai, endpoints: [chat], max_choices: 1.0}}
   - {accepted: false, upstream: {kind: openai, endpoints: [chat], max_choices: 129}}
   - {accepted: false, upstream: {kind: openai, endpoints: [chat], max_choices: 9223372036854775808}}
   - {accepted: true, upstream: {kind: openai, endpoints: [chat], max_choices: null}}
