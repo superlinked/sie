@@ -1238,8 +1238,8 @@ export interface GenerateOptions {
   /** Opaque privacy-preserving safety identifier. */
   safetyIdentifier?: string;
   /**
-   * Served LoRA adapter name. Explicit `null` selects the base model; omission
-   * keeps the profile's default adapter.
+   * Served LoRA adapter name. Explicit `null` and omission both select the
+   * base model: generation applies no profile default adapter.
    */
   loraAdapter?: string | null;
   /**
@@ -1478,10 +1478,11 @@ export interface ChatCompletionRequest {
   safety_identifier?: string;
   /**
    * Multi-LoRA: served-name of the adapter to apply on the worker (SIE
-   * extension). A non-empty string selects an adapter, explicit `null`
-   * selects the base model, and omission keeps the profile's default adapter
-   * (the base model when the profile declares none). Unknown names are
-   * rejected by the gateway with 400 `unknown_lora`.
+   * extension). A non-empty string selects an adapter; explicit `null` and
+   * omission both select the base model, because chat applies no profile
+   * default adapter (unlike the `lora_adapter` option of encode, score and
+   * extract). Unknown names are rejected by the gateway with 400
+   * `unknown_lora`.
    */
   lora_adapter?: string | null;
   /** SIE-native routing affinity hint. */
