@@ -89,6 +89,8 @@ jobs:
           install_args: --jobs=1
           cache: true
       - run: mise run sync
+      # sync verified uv.lock; the later tasks in this job skip their own check.
+      - run: echo "SIE_LOCK_VERIFIED=1" >> "$GITHUB_ENV"
       - run: mise run lint
       - run: mise run typecheck
       # The server tests run in the python-server-tests job.
@@ -146,7 +148,9 @@ jobs:
 
   python-server-tests:
     name: CI / Python server tests (${{ matrix.shard }})
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    # Not 2 vCPU: test_registry_load_oom.py failed there in one of four runs
+    # and in none of 21 on 4 vCPU.
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -271,9 +275,17 @@ jobs:
       - run: mise exec -- cargo clippy --manifest-path packages/sie_server_rust/Cargo.toml --locked --all-targets -- -D warnings
 
   rust-tests:
-    name: CI / Rust tests
+    name: CI / Rust tests (${{ matrix.name }})
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: workspace
+            suites: workspace
+          - name: variants
+            suites: sidecar-cloud-storage candle
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
@@ -294,12 +306,12 @@ jobs:
           cache_key_prefix: mise-rust
           cache: true
       - run: mise run sync
-      - run: mise exec -- uv run --frozen --project . --no-sync python tools/ci/rust_tests.py
+      - run: mise exec -- uv run --frozen --project . --no-sync python tools/ci/rust_tests.py ${{ matrix.suites }}
       - name: Preserve diagnostics
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: rust-logs
+          name: rust-logs-${{ matrix.name }}
           path: .cache/ci-logs/
           retention-days: 30
           if-no-files-found: ignore
@@ -320,6 +332,8 @@ jobs:
           install_args: --jobs=1
           cache: true
       - run: mise run sync
+      # sync verified uv.lock; the later tasks in this job skip their own check.
+      - run: echo "SIE_LOCK_VERIFIED=1" >> "$GITHUB_ENV"
       - run: mise run openapi
       - run: >-
           git diff --exit-code --
@@ -438,6 +452,8 @@ jobs:
           sha256: 3aaab5c05a8a94a93b42b4f581779bbd5c44ddb251e7f3639fc671ec5c6aab8a
           install_args: --jobs=1
           cache: true
+      # Keeps image layers and build caches between runs.
+      - uses: useblacksmith/setup-docker-builder@9309da73a81f66976a6d750572e221508b1e2682 # v1
       - run: mise run cpu-stack
       - name: Preserve diagnostics
         if: always()

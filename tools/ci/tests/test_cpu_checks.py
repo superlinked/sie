@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+import yaml
 
 from tools.ci import cpu_stack_smoke, live_sdk, rust_tests
 
@@ -47,6 +48,34 @@ def test_rust_runs_real_nats_opt_in_and_cloud_feature_without_benchmarks(monkeyp
         assert call.kwargs["env"]["SIE_RUN_NATS_PUBLISHER_TEST"] == "1"
         assert not any("BENCHMARK" in key for key in call.kwargs["env"])
     process.terminate.assert_called_once()
+
+
+def test_rust_runs_only_the_named_suites(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(rust_tests.shutil, "which", lambda _: "/test/bin")
+    monkeypatch.setattr(rust_tests, "wait_for_jetstream", Mock())
+    monkeypatch.setattr(rust_tests.subprocess, "Popen", Mock(return_value=Mock()))
+    run = Mock()
+    monkeypatch.setattr(rust_tests.subprocess, "run", run)
+    rust_tests.main(("sidecar-cloud-storage", "candle"))
+    assert [call.args[0] for call in run.call_args_list] == [
+        ["cargo", "test", "--locked", "-p", "sie-server-sidecar", "--features", "cloud-storage"],
+        ["cargo", "test", "--locked", "--manifest-path", "packages/sie_server_rust/Cargo.toml"],
+    ]
+    with pytest.raises(ValueError, match="Unknown Rust test suites: gateway"):
+        rust_tests.main(("workspace", "gateway"))
+
+
+def test_ci_rust_test_legs_run_every_suite_once():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    job = workflow["jobs"]["rust-tests"]
+    assert job["strategy"]["fail-fast"] is False
+    legs = job["strategy"]["matrix"]["include"]
+    assert sorted(suite for leg in legs for suite in leg["suites"].split()) == sorted(rust_tests.SUITES)
+    commands = [step["run"] for step in job["steps"] if "rust_tests.py" in step.get("run", "")]
+    assert commands == [
+        "mise exec -- uv run --frozen --project . --no-sync python tools/ci/rust_tests.py ${{ matrix.suites }}"
+    ]
 
 
 def test_live_sdk_fails_when_server_exits():

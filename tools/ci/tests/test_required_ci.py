@@ -364,6 +364,27 @@ def test_helm_render_tests_run_after_chart_dependencies():
     assert any("--ignore tools/ci/tests/test_helm_render.py" in command for command in python_commands)
 
 
+def test_tasks_after_sync_skip_their_own_lock_check():
+    """A job verifies uv.lock once, in sync, before it tells the later tasks to skip the check."""
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    marker = 'echo "SIE_LOCK_VERIFIED=1" >> "$GITHUB_ENV"'
+    marked = 0
+    for name, job in workflow["jobs"].items():
+        commands = [step.get("run", "") for step in job.get("steps", [])]
+        if marker in commands:
+            marked += 1
+            assert commands[commands.index(marker) - 1] == "mise run sync", name
+    assert marked == 2
+    assert "SIE_LOCK_VERIFIED" not in workflow.get("env", {})
+    sync = (ROOT / "tools/mise_tasks/sync.bash").read_text()
+    assert "\nmise exec -- uv lock --check --project .\n" in sync
+    for task in ("lint", "typecheck", "test", "test-integrations", "openapi"):
+        script = (ROOT / f"tools/mise_tasks/{task}.bash").read_text()
+        checks = [line.strip() for line in script.splitlines() if "uv lock --check" in line]
+        assert len(checks) == 1, task
+        assert checks[0].startswith('[[ -n "${SIE_LOCK_VERIFIED:-}" ]] || mise exec '), task
+
+
 def test_cpu_lane_uses_cpu_stack_task():
     workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
     commands = [step.get("run") for step in workflow["jobs"]["cpu-stack"]["steps"] if "run" in step]

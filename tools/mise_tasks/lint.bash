@@ -14,7 +14,7 @@ PUBLIC_PATHS=(
     integrations
 )
 
-mise exec -- uv lock --check --project .
+[[ -n "${SIE_LOCK_VERIFIED:-}" ]] || mise exec -- uv lock --check --project .
 
 if [[ "${usage_fix:-}" == "true" ]]; then
     echo "## Running ruff fix and format"
