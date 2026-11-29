@@ -22,7 +22,7 @@ at a time while keeping its application name.
 ## Optional bounded batch progress
 
 Model profiles can opt into `bounded_batch_progress: true`. The default is
-`false`; no shipped profile enables it. An extending profile inherits the
+`false`; the shipped GLiClass profiles enable it. An extending profile inherits the
 parent's setting when the field is omitted or `null`, and an explicit `false`
 disables it for that child.
 

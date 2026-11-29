@@ -67,19 +67,29 @@ class TestBatchableProgress:
         assert "heavy" in served[1]
         assert all(name.startswith("cheap-") for name in served[2])
 
+    @pytest.mark.parametrize(
+        "documents",
+        [
+            (("long7", 22_355), ("long8", 25_554)),
+            (("medium7", 12_914), ("medium8", 13_794), ("long7", 22_355), ("long8", 25_554)),
+        ],
+    )
     @pytest.mark.parametrize("cap", [None, 1, 3])
     @pytest.mark.asyncio
-    async def test_two_heavy_documents_make_bounded_progress(self, cap: int | None) -> None:
-        """All 48 individually oversized rows progress under continuous cheap arrivals."""
+    async def test_heavy_documents_make_bounded_progress(
+        self, cap: int | None, documents: tuple[tuple[str, int], ...]
+    ) -> None:
+        """Fitting and oversized 24-row documents progress under continuous cheap arrivals."""
         batcher: ProgressBatchFormer[ExtractPreparedItem, str] = ProgressBatchFormer(BatchConfig(max_batch_cost=16_384))
         heavy = [
-            (ExtractPreparedItem(cost, index), f"long{labels}/{index}")
-            for labels, cost in ((7, 22_355), (8, 25_554))
+            (ExtractPreparedItem(cost, index), f"{document}/{index}")
+            for document, cost in documents
             for index in range(24)
         ]
         await batcher.submit_many(heavy)
         served: list[str] = []
-        for turn in range(96):
+        turns = 2 * len(heavy)
+        for turn in range(turns):
             await batcher.submit_many(
                 [(ExtractPreparedItem(83, index), f"cheap/{turn}/{index}") for index in range(64)]
             )
@@ -96,7 +106,7 @@ class TestBatchableProgress:
         assert all(served.count(name) == 1 for _, name in heavy)
         assert any(name.startswith("cheap/") for name in served)
         remaining = batcher.drain_pending()
-        assert len(served + remaining) == len(set(served + remaining)) == 48 + 96 * 64
+        assert len(served + remaining) == len(set(served + remaining)) == len(heavy) + turns * 64
 
     def test_reserved_suffix_packs_peers_without_wrapping_to_cheaper_items(self) -> None:
         batcher: ProgressBatchFormer[_Audio, str] = ProgressBatchFormer(BatchConfig(max_batch_cost=10))
