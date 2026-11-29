@@ -16,6 +16,9 @@ from sie_server.core.postprocessor_registry import PostprocessorRegistry
 from sie_server.core.preprocessor_registry import PreprocessorRegistry
 from sie_server.core.progress_batcher import ProgressBatchFormer
 
+_SHIPPED_MODELS = Path(__file__).resolve().parents[2] / "models"
+_GLICLASS_ADAPTER = "sie_server.adapters.gliclass:GLiClassAdapter"
+
 
 def _payload(parent: object = None, child: object = None) -> dict:
     return {
@@ -53,7 +56,11 @@ def test_inheritance_and_yaml_variants_reach_real_worker(
     configs = load_model_configs(tmp_path)
     variant = configs["example/model:child"]
     assert variant.resolve_profile("default").bounded_batch_progress is expected
+    _assert_worker_batchers(configs, variant.sie_id, expected=expected)
 
+
+def _assert_worker_batchers(configs: dict[str, ModelConfig], sie_id: str, *, expected: bool) -> None:
+    variant = configs[sie_id]
     pool = ThreadPoolExecutor(max_workers=1)
     loader = ModelLoader(PreprocessorRegistry(), PostprocessorRegistry(pool), configs)
     adapter = MagicMock()
@@ -80,6 +87,21 @@ def test_inheritance_and_yaml_variants_reach_real_worker(
         loader._load_executor.shutdown(wait=True)
         loader._download_executor.shutdown(wait=True)
         pool.shutdown(wait=True)
+
+
+def test_shipped_gliclass_profiles_enable_bounded_progress() -> None:
+    configs = load_model_configs(_SHIPPED_MODELS)
+    gliclass = {
+        sie_id: config
+        for sie_id, config in configs.items()
+        if config.resolve_profile("default").adapter_path == _GLICLASS_ADAPTER
+    }
+    assert len({config.hf_id for config in gliclass.values()}) == 20
+    for config in gliclass.values():
+        for name in config.profiles:
+            assert config.resolve_profile(name).bounded_batch_progress is True, (config.sie_id, name)
+    _assert_worker_batchers(configs, "knowledgator/gliclass-large-v1.0", expected=True)
+    _assert_worker_batchers(configs, "knowledgator/gliclass-base-v3.0:multi-label", expected=True)
 
 
 @pytest.mark.parametrize("invalid", [0, 1, -1, 0.0, 1.0, "true", "false", "yes", "", [], {}])

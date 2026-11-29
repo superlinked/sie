@@ -22,7 +22,7 @@ at a time while keeping its application name.
 ## Optional bounded batch progress
 
 Model profiles can opt into `bounded_batch_progress: true`. The default is
-`false`; no shipped profile enables it. An extending profile inherits the
+`false`; the shipped GLiClass profiles enable it. An extending profile inherits the
 parent's setting when the field is omitted or `null`, and an explicit `false`
 disables it for that child.
 
@@ -38,9 +38,14 @@ profiles:
 
 This option applies to the Python worker's batcher for each base model or
 LoRA selection. After an ordinary cost-sorted batch skips the oldest batchable
-item, the next batchable turn starts at that item and packs its cost-sorted
-suffix. It does not wrap around to cheaper items. An item with `k` older
-batchable items therefore runs within at most `2 * (k + 1)` nonempty batchable
+item, ordinary batches continue until the cost they dispatch, counting the
+batch that skipped it, reaches that item's own cost. The next batchable turn
+then starts at that item and packs its cost-sorted suffix. It does not wrap
+around to cheaper items. Under sustained cheaper traffic, a skipped item and
+the cheaper work dispatched ahead of it therefore get roughly equal shares of
+the dispatched cost. Each nonempty batch counts at least 1, so an item with
+older batchable items of costs `c_1 .. c_k` runs within at most
+`sum(max(c, 1) + 1)` over those costs and its own cost, in nonempty batchable
 turns. Existing `runs_alone` turns may interleave, cost/request limits still
 apply, and an individually oversized item still runs alone. This is a
 dispatch-turn bound, not a wall-clock deadline. Cancellation and worker
