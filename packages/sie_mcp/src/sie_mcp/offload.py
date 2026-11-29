@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import bisect
+import asyncio
 import re
-from collections import Counter
-from collections.abc import Mapping, Sequence
+import string
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
 from sie_mcp.config import DEFAULT_EXTRACT_MODEL, DEFAULT_PII_MODEL
@@ -384,7 +385,7 @@ async def redact_pii(
     entities = await _gliner_entities(
         client, content=content, labels=resolved_labels, model=model, gpu=gpu, threshold=MIN_PII_SCORE
     )
-    redacted, placeholder_map, span_count = redact_text(content, entities)
+    redacted, placeholder_map, span_count = await asyncio.to_thread(redact_text, content, entities)
     return {
         "redacted_text": redacted,
         "metadata": {
@@ -418,13 +419,10 @@ def redact_text(text: str, entities: Sequence[Mapping[str, Any]]) -> tuple[str, 
     spans.sort(key=lambda entity: (-float(entity.get("score", 0.0)), int(entity["start"])))
 
     chosen: list[Mapping[str, Any]] = []
-    taken: list[tuple[int, int]] = []
+    masked = bytearray(len(text))
     for span in spans:
-        start, end = int(span["start"]), int(span["end"])
-        if _overlaps_taken(taken, start, end):
-            continue
-        chosen.append(span)
-        bisect.insort(taken, (start, end))
+        if _claim(masked, int(span["start"]), int(span["end"])):
+            chosen.append(span)
 
     placeholder_map: dict[str, str] = {}
     label_counters: dict[str, int] = {}
@@ -454,19 +452,16 @@ def redact_text(text: str, entities: Sequence[Mapping[str, Any]]) -> tuple[str, 
     # claim part of a longer one; a copy that overlaps an already-masked span is left
     # to that span. Word edges hold so "Al" never masks "Also". A one-word value of
     # letters matches only its own spelling or capitals, so "Will" never masks "will".
+    run_starts = _word_run_starts(text, value_placeholders)
     for value, placeholder in sorted(value_placeholders.items(), key=lambda item: -len(item[0])):
         if not value.strip():
             continue
-        copies: list[tuple[int, int]] = []
-        for match in re.finditer(_whole_value_pattern(value), text, flags=re.IGNORECASE):
+        for match in _copies(text, value, run_starts):
             start, end = match.start(), match.end()
             if value.isalpha() and match.group() not in (value, value.upper()):
                 continue
-            if _overlaps_taken(taken, start, end):
-                continue
-            replacements.append((start, end, placeholder))
-            copies.append((start, end))
-        taken = sorted(taken + copies)
+            if _claim(masked, start, end):
+                replacements.append((start, end, placeholder))
 
     pieces: list[str] = []
     position = 0
@@ -479,10 +474,64 @@ def redact_text(text: str, entities: Sequence[Mapping[str, Any]]) -> tuple[str, 
     return "".join(pieces), placeholder_map, len(replacements)
 
 
-def _overlaps_taken(taken: Sequence[tuple[int, int]], start: int, end: int) -> bool:
-    """Whether ``[start, end)`` overlaps an interval of ``taken``, a sorted list of disjoint intervals."""
-    index = bisect.bisect_left(taken, (end,))
-    return index > 0 and taken[index - 1][1] > start
+def _claim(masked: bytearray, start: int, end: int) -> bool:
+    """Mark ``text[start:end]`` as masked, unless any character of it already is."""
+    if masked.find(1, start, end) != -1:
+        return False
+    masked[start:end] = b"\x01" * len(masked[start:end])
+    return True
+
+
+def _first_ascii_run(value: str) -> str | None:
+    """The lower-cased leading word run of an ASCII value that starts with one, else ``None``."""
+    run = re.match(r"\w+", value.strip())
+    return run.group().lower() if run and value.isascii() else None
+
+
+def _word_run_starts(text: str, values: Iterable[str]) -> dict[str, list[int]]:
+    """Start offsets of the word runs of ``text`` that can begin a copy of an ASCII value, by run.
+
+    A copy of an ASCII value that starts with a word character begins at a word run
+    of ``text`` that matches the value's leading run under ``re.IGNORECASE``. Besides
+    ASCII case, that flag matches a few non-ASCII letters to ASCII ones (``ſ`` to
+    ``s``, the Kelvin sign to ``k``), so those are folded before comparing.
+    """
+    wanted = {run for run in map(_first_ascii_run, values) if run}
+    starts: dict[str, list[int]] = defaultdict(list)
+    if not wanted:
+        return starts
+    folds: dict[int, str] = {}
+    for char in set(text):
+        if not char.isascii() and re.fullmatch(r"[a-z]", char, flags=re.IGNORECASE):
+            folds[ord(char)] = next(
+                letter for letter in string.ascii_lowercase if re.fullmatch(letter, char, flags=re.IGNORECASE)
+            )
+    for run in re.finditer(r"\w+", text):
+        key = run.group().translate(folds).lower()
+        if key in wanted:
+            starts[key].append(run.start())
+    return starts
+
+
+def _copies(text: str, value: str, run_starts: Mapping[str, list[int]]) -> Iterator[re.Match[str]]:
+    """The matches ``re.finditer`` would give for ``value``'s whole-value pattern.
+
+    An ASCII value that starts with a word run is matched only at the offsets in
+    ``run_starts``, so the text is not rescanned for every value.
+    """
+    pattern = re.compile(_whole_value_pattern(value), flags=re.IGNORECASE)
+    run = _first_ascii_run(value)
+    if run is None:
+        yield from pattern.finditer(text)
+        return
+    resume = 0
+    for start in run_starts.get(run, []):
+        if start < resume:
+            continue
+        match = pattern.match(text, start)
+        if match:
+            resume = match.end()
+            yield match
 
 
 def _whole_value_pattern(value: str) -> str:
@@ -494,6 +543,7 @@ def _whole_value_pattern(value: str) -> str:
     inside ``user@example.com`` or ``my-example.com``. Sentence punctuation that is not
     followed by a word, such as a final "." or ",", still ends a match.
     """
+    value = value.strip()
     body = r"\s+".join(re.escape(word) for word in value.split())
     prefix = r"(?<!\w)(?<!\w[.+\-@])" if re.match(r"\w", value) else ""
     suffix = r"(?!\w)(?![.+\-@]\w)" if re.search(r"\w\Z", value) else ""

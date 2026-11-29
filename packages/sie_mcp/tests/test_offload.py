@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import re
+import threading
 from itertools import pairwise
 from typing import Any
 
@@ -428,3 +429,65 @@ def test_redact_text_masks_many_copies_of_a_value() -> None:
     assert redacted == "[EMAIL_1] " * copies
     assert placeholder_map == {"[EMAIL_1]": "a@b.co"}
     assert count == copies
+
+
+def test_redact_text_keeps_word_edges_for_a_value_with_surrounding_whitespace() -> None:
+    text = "Al \nAlso Al."
+    redacted, _, count = offload.redact_text(text, [{"label": "person", "start": 0, "end": 4, "score": 0.9}])
+
+    assert redacted == "[PERSON_1]Also [PERSON_1]."
+    assert count == 2
+
+
+def test_redact_text_masks_copies_of_many_distinct_values() -> None:
+    emails = [f"u{index}@x.io" for index in range(2_000)]
+    block = " ".join(emails)
+    text = "\n".join([block] * 3)
+    entities = []
+    at = 0
+    for email in emails:
+        entities.append({"label": "email", "start": at, "end": at + len(email), "score": 0.9})
+        at += len(email) + 1
+
+    redacted, placeholder_map, count = offload.redact_text(text, entities)
+
+    placeholders = " ".join(f"[EMAIL_{index + 1}]" for index in range(len(emails)))
+    assert redacted == "\n".join([placeholders] * 3)
+    assert len(placeholder_map) == len(emails)
+    assert count == 3 * len(emails)
+
+
+@pytest.mark.parametrize(
+    ("value", "text"),
+    [
+        ("aa aa", "aa aa aa aa aa"),
+        ("Kelvin Brown", "Kelvin Brown, \u212aelvin brown and kelvin-Brown"),
+        ("José Núñez", "José Núñez and JOSÉ NÚÑEZ"),
+        ("(555) 010-6621", "(555) 010-6621 or (555) 010-6621x"),
+        ("a@b.com", "a@b.com, ops+a@b.com, A@B.COM."),
+        ("Al \n", "Al, Also al"),
+    ],
+)
+def test_copies_match_a_full_scan(value: str, text: str) -> None:
+    run_starts = offload._word_run_starts(text, [value])
+    pattern = offload._whole_value_pattern(value)
+
+    found = [match.span() for match in offload._copies(text, value, run_starts)]
+
+    assert found == [match.span() for match in re.finditer(pattern, text, flags=re.IGNORECASE)]
+    assert found
+
+
+async def test_redact_pii_masks_off_the_event_loop_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    threads: list[threading.Thread] = []
+
+    def _recording_redact_text(text: str, entities: Any) -> tuple[str, dict[str, str], int]:
+        threads.append(threading.current_thread())
+        return text, {}, 0
+
+    monkeypatch.setattr(offload, "redact_text", _recording_redact_text)
+
+    await offload.redact_pii(_FakeOffloadClient(), content="Alice Example can be reached at alice@example.com.")
+
+    assert threads
+    assert threads[0] is not threading.current_thread()
