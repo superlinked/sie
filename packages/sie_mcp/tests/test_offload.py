@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import re
+import threading
 from itertools import pairwise
 from typing import Any
 
@@ -178,6 +179,33 @@ def test_redact_text_drops_overlapping_lower_score_spans() -> None:
     assert count == 1
 
 
+def test_redact_text_masks_every_occurrence_of_a_detected_value() -> None:
+    # The model found the name and the fax number only once each, but both appear
+    # again elsewhere; every copy must get the same placeholder.
+    text = (
+        "FAX FROM (555) 010-6621\n"
+        "Provider: Lucas Brennan, PA-C\n"
+        "Signed, Lucas Brennan. Call back on (555) 010-6621. Lucas Brennanson is someone else."
+    )
+    name_at = text.index("Lucas Brennan.")
+    phone_at = text.rindex("(555) 010-6621")
+    redacted, placeholder_map, count = offload.redact_text(
+        text,
+        [
+            {"label": "person", "start": name_at, "end": name_at + 13, "score": 0.9},
+            {"label": "phone number", "start": phone_at, "end": phone_at + 14, "score": 0.8},
+        ],
+    )
+
+    assert redacted == (
+        "FAX FROM [PHONE_NUMBER_1]\n"
+        "Provider: [PERSON_1], PA-C\n"
+        "Signed, [PERSON_1]. Call back on [PHONE_NUMBER_1]. Lucas Brennanson is someone else."
+    )
+    assert placeholder_map == {"[PERSON_1]": "Lucas Brennan", "[PHONE_NUMBER_1]": "(555) 010-6621"}
+    assert count == 4
+
+
 @pytest.mark.parametrize(
     ("content", "labels"),
     [
@@ -338,3 +366,161 @@ async def test_extraction_rejects_content_over_cap(tool: str) -> None:
             await offload.extract_entities(client, content=oversized, labels=["person"], model="g")
         else:
             await offload.redact_pii(client, content=oversized, labels=["person"], model="g")
+
+
+def test_redact_text_masks_copies_in_other_case_and_across_lines() -> None:
+    text = "LUCAS BRENNAN\nSigned, Lucas\nBrennan. Notes by Lucas Brennan."
+    at = text.rindex("Lucas Brennan")
+    redacted, _, count = offload.redact_text(text, [{"label": "person", "start": at, "end": at + 13, "score": 0.9}])
+
+    assert redacted == "[PERSON_1]\nSigned, [PERSON_1]. Notes by [PERSON_1]."
+    assert count == 3
+
+
+def test_redact_text_masks_a_one_word_value_only_in_its_own_spelling_or_capitals() -> None:
+    text = "Will signed. WILL SMITH will call, and Will will too."
+    redacted, _, count = offload.redact_text(text, [{"label": "person", "start": 0, "end": 4, "score": 0.9}])
+
+    assert redacted == "[PERSON_1] signed. [PERSON_1] SMITH will call, and [PERSON_1] will too."
+    assert count == 3
+
+
+def test_redact_text_does_not_mask_a_detected_value_inside_a_longer_address() -> None:
+    text = "Write to a@b.com, not a@b.com.au or ops@b.com"
+    redacted, _, count = offload.redact_text(
+        text,
+        [
+            {"label": "email", "start": 9, "end": 16, "score": 0.9},
+            {"label": "domain", "start": text.rindex("b.com"), "end": len(text), "score": 0.9},
+        ],
+    )
+
+    assert redacted == "Write to [EMAIL_1], not a@b.com.au or ops@[DOMAIN_1]"
+    assert count == 2
+
+
+@pytest.mark.parametrize(
+    ("text", "label", "value", "expected"),
+    [
+        ("a@b.com, ops+a@b.com", "email", "a@b.com", "[EMAIL_1], ops+a@b.com"),
+        ("example.com and my-example.com", "domain", "example.com", "[DOMAIN_1] and my-example.com"),
+        (
+            "Mail a@b.com. Or (a@b.com); a@b.com!",
+            "email",
+            "a@b.com",
+            "Mail [EMAIL_1]. Or ([EMAIL_1]); [EMAIL_1]!",
+        ),
+    ],
+)
+def test_redact_text_copy_boundaries_for_addresses(text: str, label: str, value: str, expected: str) -> None:
+    at = text.index(value)
+    redacted, _, _ = offload.redact_text(text, [{"label": label, "start": at, "end": at + len(value), "score": 0.9}])
+
+    assert redacted == expected
+
+
+def test_redact_text_masks_many_copies_of_a_value() -> None:
+    copies = 50_000
+    text = "a@b.co " * copies
+    redacted, placeholder_map, count = offload.redact_text(
+        text, [{"label": "email", "start": 0, "end": 6, "score": 0.9}]
+    )
+
+    assert redacted == "[EMAIL_1] " * copies
+    assert placeholder_map == {"[EMAIL_1]": "a@b.co"}
+    assert count == copies
+
+
+def test_redact_text_masks_a_copy_after_copies_that_overlap_the_detection() -> None:
+    text = "John John John John John"
+    redacted, placeholder_map, count = offload.redact_text(
+        text, [{"label": "person", "start": 5, "end": 14, "score": 0.9}]
+    )
+
+    assert redacted == "John [PERSON_1] [PERSON_1]"
+    assert placeholder_map == {"[PERSON_1]": "John John"}
+    assert count == 2
+
+
+def test_redact_text_keeps_word_edges_for_a_value_with_surrounding_whitespace() -> None:
+    text = "Al \nAlso Al."
+    redacted, _, count = offload.redact_text(text, [{"label": "person", "start": 0, "end": 4, "score": 0.9}])
+
+    assert redacted == "[PERSON_1]Also [PERSON_1]."
+    assert count == 2
+
+
+def test_redact_text_orders_copies_by_the_value_without_padding() -> None:
+    text = "Al    \nAl Li\nAl Li"
+    entities = [
+        {"label": "person", "start": 0, "end": 7, "score": 0.9},
+        {"label": "person", "start": 7, "end": 12, "score": 0.9},
+    ]
+    redacted, _, count = offload.redact_text(text, entities)
+
+    assert redacted == "[PERSON_1][PERSON_2]\n[PERSON_2]"
+    assert count == 3
+
+
+def test_redact_text_keeps_the_case_rule_for_a_value_with_surrounding_whitespace() -> None:
+    text = "Will \nwill call. WILL did."
+    redacted, _, count = offload.redact_text(text, [{"label": "person", "start": 0, "end": 6, "score": 0.9}])
+
+    assert redacted == "[PERSON_1]will call. [PERSON_1] did."
+    assert count == 2
+
+
+def test_redact_text_masks_copies_of_many_distinct_values() -> None:
+    emails = [f"u{index}@x.io" for index in range(2_000)]
+    block = " ".join(emails)
+    text = "\n".join([block] * 3)
+    entities = []
+    at = 0
+    for email in emails:
+        entities.append({"label": "email", "start": at, "end": at + len(email), "score": 0.9})
+        at += len(email) + 1
+
+    redacted, placeholder_map, count = offload.redact_text(text, entities)
+
+    placeholders = " ".join(f"[EMAIL_{index + 1}]" for index in range(len(emails)))
+    assert redacted == "\n".join([placeholders] * 3)
+    assert len(placeholder_map) == len(emails)
+    assert count == 3 * len(emails)
+
+
+@pytest.mark.parametrize(
+    ("value", "text"),
+    [
+        ("aa aa", "aa aa aa aa aa"),
+        ("Kelvin Brown", "Kelvin Brown, \u212aelvin brown and kelvin-Brown"),
+        ("José Núñez", "José Núñez and JOSÉ NÚÑEZ"),
+        ("(555) 010-6621", "(555) 010-6621 or (555) 010-6621x"),
+        ("a@b.com", "a@b.com, ops+a@b.com, A@B.COM."),
+        ("Al \n", "Al, Also al"),
+    ],
+)
+def test_copies_match_a_full_scan(value: str, text: str) -> None:
+    run_starts = offload._word_run_starts(text, [value])
+    pattern = offload._whole_value_pattern(value)
+
+    found = [match.span() for match in offload._copies(text, value, run_starts)]
+
+    compiled = re.compile(pattern, flags=re.IGNORECASE)
+    every_start = [match.span() for start in range(len(text) + 1) if (match := compiled.match(text, start))]
+    assert found == every_start
+    assert found
+
+
+async def test_redact_pii_masks_off_the_event_loop_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    threads: list[threading.Thread] = []
+
+    def _recording_redact_text(text: str, entities: Any) -> tuple[str, dict[str, str], int]:
+        threads.append(threading.current_thread())
+        return text, {}, 0
+
+    monkeypatch.setattr(offload, "redact_text", _recording_redact_text)
+
+    await offload.redact_pii(_FakeOffloadClient(), content="Alice Example can be reached at alice@example.com.")
+
+    assert threads
+    assert threads[0] is not threading.current_thread()
