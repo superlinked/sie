@@ -62,6 +62,26 @@ class _MuveraRandomCache:
     count_sketch_signs: np.ndarray | None
 
 
+@dataclass(frozen=True, slots=True)
+class _MuveraDeviceCache:
+    """The random structures of one MUVERA instance as torch tensors on one device.
+
+    ``simhash`` holds every repetition's SimHash matrix side by side in float64. The
+    AMS matrices have one ``±1`` per row, kept as that column and sign per repetition.
+    """
+
+    simhash: Any
+    ams_columns: Any | None
+    ams_signs: Any | None
+    count_sketch_indices: Any | None
+    count_sketch_signs: Any | None
+
+
+# Upper bound on one group's per-partition accumulators ([items, intermediate_dim]
+# float32, plus the signed copy the final Count Sketch adds).
+_MUVERA_DEVICE_GROUP_BYTES = 256 * 1024 * 1024
+
+
 class Postprocessor(Protocol):
     """Protocol for output postprocessors.
 
@@ -341,6 +361,8 @@ class MuveraPostprocessor:
         # process-wide executor or charging unused model profiles for the cache.
         self._random_cache: _MuveraRandomCache | None = None
         self._random_cache_lock = threading.Lock()
+        self._device_caches: dict[Any, _MuveraDeviceCache] = {}
+        self._device_cache_lock = threading.Lock()
 
     def _build_random_cache(self) -> _MuveraRandomCache:
         """Build all random structures locally, preserving legacy RNG calls."""
@@ -409,6 +431,42 @@ class MuveraPostprocessor:
                     self._random_cache = cache
         return cache
 
+    def _get_device_cache(self, device: Any) -> _MuveraDeviceCache:
+        """Return the random structures on ``device``, building them once per device."""
+        cache = self._device_caches.get(device)
+        if cache is None:
+            with self._device_cache_lock:
+                cache = self._device_caches.get(device)
+                if cache is None:
+                    cache = self._build_device_cache(device)
+                    self._device_caches = {**self._device_caches, device: cache}
+        return cache
+
+    def _build_device_cache(self, device: Any) -> _MuveraDeviceCache:
+        """Copy the cached random structures to ``device``."""
+        import torch
+
+        random_cache = self._get_random_cache()
+        simhash = torch.from_numpy(np.concatenate(random_cache.simhash_matrices, axis=1))
+        ams_columns = ams_signs = None
+        if random_cache.ams_projection_matrices:
+            matrices = np.stack(random_cache.ams_projection_matrices)
+            columns = np.abs(matrices).argmax(axis=2)
+            signs = np.take_along_axis(matrices, columns[..., None], axis=2)[..., 0]
+            ams_columns = torch.from_numpy(columns).to(device)
+            ams_signs = torch.from_numpy(np.ascontiguousarray(signs)).to(device)
+        count_sketch_indices = count_sketch_signs = None
+        if random_cache.count_sketch_indices is not None and random_cache.count_sketch_signs is not None:
+            count_sketch_indices = torch.from_numpy(random_cache.count_sketch_indices.astype(np.int64)).to(device)
+            count_sketch_signs = torch.from_numpy(random_cache.count_sketch_signs.astype(np.float32)).to(device)
+        return _MuveraDeviceCache(
+            simhash=simhash.to(device=device, dtype=torch.float64),
+            ams_columns=ams_columns,
+            ams_signs=ams_signs,
+            count_sketch_indices=count_sketch_indices,
+            count_sketch_signs=count_sketch_signs,
+        )
+
     def _build_gray_lut(self, num_bits: int) -> np.ndarray:
         """Build lookup table for binary -> Gray code conversion.
 
@@ -456,6 +514,89 @@ class MuveraPostprocessor:
 
         output.dense = fde_batch
         output.dense_dim = self.target_dim
+
+    def encode_device(self, multivectors: Sequence[Any], *, is_query: bool) -> Any:
+        """Encode torch token matrices on their own device, a batch at a time.
+
+        Uses the seeds and random structures of ``transform``, so an item's encoding
+        matches it, and does not depend on the rest of the batch, to float32 rounding
+        (CUDA scatter-adds sum in no fixed order), except for a token whose SimHash
+        projection is within float32 rounding of zero: ``transform`` takes that sign
+        from a float32 product, this path from a float64 one, so the token can land
+        in a different partition for that repetition. The projections run in float64
+        because under TF32 many more near-zero projections would change sign. Not for
+        MPS, which has no float64.
+
+        Args:
+            multivectors: Per-item ``[num_tokens, token_dim]`` tensors on one device.
+            is_query: If True, sum each partition's tokens. If False, average them.
+
+        Returns:
+            ``[len(multivectors), target_dim]`` float32 tensor on that device.
+        """
+        import torch
+
+        for tokens in multivectors:
+            if tokens.ndim != 2 or (tokens.shape[0] and tokens.shape[1] != self.token_dim):
+                msg = f"MUVERA expects [num_tokens, {self.token_dim}] token embeddings, got shape {tuple(tokens.shape)}"
+                raise ValueError(msg)
+        device = multivectors[0].device if multivectors else torch.device("cpu")
+        if not multivectors:
+            return torch.zeros((0, self.target_dim), dtype=torch.float32, device=device)
+        cache = self._get_device_cache(device)
+        items_per_group = max(1, _MUVERA_DEVICE_GROUP_BYTES // (8 * self._intermediate_dim))
+        fde = torch.cat(
+            [
+                self._encode_device_group(multivectors[start : start + items_per_group], cache, is_query=is_query)
+                for start in range(0, len(multivectors), items_per_group)
+            ]
+        )
+        if self.config.normalize:
+            norms = torch.linalg.vector_norm(fde, dim=1, keepdim=True)
+            fde = fde / torch.where(norms > 0, norms, torch.ones_like(norms))
+        return fde
+
+    def _encode_device_group(self, multivectors: Sequence[Any], cache: _MuveraDeviceCache, *, is_query: bool) -> Any:
+        """Encode a group of items together: one SimHash projection over all their tokens."""
+        import torch
+
+        config = self.config
+        reps, bits, partitions = config.num_repetitions, config.num_simhash_projections, config.num_partitions
+        device = cache.simhash.device
+        batch = len(multivectors)
+        lengths = torch.tensor([int(tokens.shape[0]) for tokens in multivectors])
+        tokens = torch.cat([tokens.reshape(-1, self.token_dim) for tokens in multivectors]).to(device, torch.float32)
+        owners = torch.repeat_interleave(torch.arange(batch), lengths).to(device, non_blocking=True)
+        if config.center_tokens:
+            totals = torch.zeros((batch, self.token_dim), dtype=torch.float32, device=device)
+            totals.index_add_(0, owners, tokens)
+            counts = lengths.clamp_min(1).to(device, torch.float32, non_blocking=True)
+            tokens = tokens - (totals / counts[:, None])[owners]
+
+        sketches = (tokens.to(torch.float64) @ cache.simhash).view(-1, reps, bits) > 0
+        partition = torch.zeros(sketches.shape[:2], dtype=torch.int64, device=device)
+        for bit in range(bits):
+            partition = (partition << 1) + (sketches[:, :, bit].long() ^ (partition & 1))
+        segments = (owners[:, None] * reps + torch.arange(reps, device=device)) * partitions + partition
+
+        sums = torch.zeros((batch * reps * partitions, self._proj_dim), dtype=torch.float32, device=device)
+        for rep in range(reps):
+            projected = tokens
+            if cache.ams_columns is not None and cache.ams_signs is not None:
+                projected = torch.zeros((tokens.shape[0], self._proj_dim), dtype=torch.float32, device=device)
+                projected.index_add_(1, cache.ams_columns[rep], tokens * cache.ams_signs[rep])
+            sums.index_add_(0, segments[:, rep], projected)
+        if not is_query:
+            flat = segments.reshape(-1)
+            counts = torch.zeros(sums.shape[0], dtype=torch.float32, device=device)
+            counts.index_add_(0, flat, torch.ones(flat.shape, dtype=torch.float32, device=device))
+            sums = sums / counts.clamp_min(1)[:, None]
+
+        fde = sums.view(batch, -1)
+        if cache.count_sketch_indices is not None and cache.count_sketch_signs is not None:
+            sketched = torch.zeros((batch, self.target_dim), dtype=torch.float32, device=device)
+            fde = sketched.index_add_(1, cache.count_sketch_indices, fde * cache.count_sketch_signs)
+        return fde
 
     def _compute_fde_single(self, token_embeddings: np.ndarray, *, is_query: bool) -> np.ndarray:
         """Compute FDE for a single multivector.
