@@ -296,6 +296,8 @@ class Upstream(BaseModel):
     """For kind ``openai``: request fields added to every call, in place of any value the server sends."""
     strip_params: frozenset[str] = frozenset()
     """For kind ``openai``: request fields removed from every call."""
+    max_choices: int | None = Field(default=None, ge=1, le=128, strict=True)
+    """For kind ``openai``: the most choices (``n``), 1 to 128, one generation call may ask for. ``None`` sets no limit."""
     equivalence: EquivalencePolicy | None = Field(default=None, repr=False)
     """For kind ``openai``: local files containing exact-model measured evidence."""
 
@@ -309,6 +311,14 @@ class Upstream(BaseModel):
     def _no_repeats(cls, value: object, info: ValidationInfo) -> object:
         if isinstance(value, list | tuple):
             _refuse_repeats(value, field=str(info.field_name))
+        return value
+
+    @field_validator("max_choices", mode="before")
+    @classmethod
+    def _whole_number_choices(cls, value: object) -> object:
+        # Helm decodes 1 and 1.0 alike, so the chart cannot refuse 1.0.
+        if type(value) is float and value.is_integer():
+            return int(value)
         return value
 
     @field_validator("set_params")
@@ -361,7 +371,9 @@ class Upstream(BaseModel):
         if self.kind is UpstreamKind.SIE:
             if self.equivalence is not None:
                 raise UpstreamConfigError("kind sie uses immutable identity, not OpenAI equivalence records")
-            declared = [name for name in ("endpoints", "set_params", "strip_params") if getattr(self, name)]
+            declared = [
+                name for name in ("endpoints", "set_params", "strip_params", "max_choices") if getattr(self, name)
+            ]
             if declared:
                 raise UpstreamConfigError(f"kind sie takes no {' or '.join(declared)}")
         elif not self.endpoints:

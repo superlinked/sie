@@ -50,6 +50,7 @@ from sie_server.adapters._generation_base import (
     GenerationAdapter,
     GenerationError,
     GenerationInputTooLongError,
+    GenerationInvalidRequestError,
     GenerationUnsupportedFieldError,
     GenerationUpstreamError,
     ReasoningFormat,
@@ -67,6 +68,7 @@ from sie_server.adapters.errors import (
 from sie_server.adapters.fake.adapter import FakeAdapter
 from sie_server.adapters.mlx.generation import MLXGenerationAdapter, normalize_mlx_seed
 from sie_server.adapters.remote._http import RemoteUpstreamError
+from sie_server.adapters.sglang._window import chat_window_refusal_message
 from sie_server.adapters.sglang.generation import SGLangGenerationAdapter
 from sie_server.api.generate import (
     _generation_http_exception,
@@ -92,6 +94,7 @@ from sie_server.config.upstreams import RemoteServingDisabledError
 from sie_server.core.grammar_routing import resolve_grammar_serving_model
 from sie_server.core.inference_output import ScoreOutput
 from sie_server.core.loader import serves_remotely
+from sie_server.core.reasoning_effort import AppliedReasoningEffort, apply_reasoning_effort, parse_reasoning_effort
 from sie_server.core.runtime_options import (
     GenerationTimeoutError,
     grammar_default_sampling,
@@ -123,6 +126,7 @@ from sie_server.processors.strict_grammar import (
     first_output_violation,
     unverifiable_schema_keyword,
 )
+from sie_server.processors.tool_call_grammar import is_strict_tool, tools_require_grammar
 from sie_server.types.grammar import GrammarSpec
 from sie_server.types.inputs import InvalidInputError, InvalidMediaError, Item, decode_image, item_size_error
 from sie_server.types.openapi import OpenAIGenerationErrorResponse
@@ -159,9 +163,18 @@ _ANSWER_FINISH_REASONS = frozenset({"stop", "tool_calls"})
 # Compatibility requests project onto the same native score bound.
 _MAX_RERANK_DOCS = MAX_SCORE_ITEMS
 
+# OpenAI request fields that standard SDK clients send and SIE has no use for.
+# They are type-checked, then dropped before the request reaches an engine.
+_IGNORED_CHAT_FIELDS: dict[str, tuple[type, str]] = {
+    "metadata": (dict, "an object"),
+    "store": (bool, "a boolean"),
+    "service_tier": (str, "a string"),
+    "prompt_cache_key": (str, "a string"),
+}
+
 # Mirror the gateway's public chat field boundary, minus controls that require
-# gateway-owned admission/routing translation (best_of, cache
-# keys). Most importantly this excludes SGLang's backend/DP/custom-processor
+# gateway-owned admission/routing translation (best_of,
+# routing_key). Most importantly this excludes SGLang's backend/DP/custom-processor
 # extensions, so the public body cannot steer the managed child or execute a
 # client-supplied logit processor.
 _CUDA_CHAT_FIELDS = frozenset(
@@ -189,12 +202,14 @@ _CUDA_CHAT_FIELDS = frozenset(
         "response_format",
         "schema_in_prompt",
         "include_reasoning",
+        "reasoning_effort",
         "stream",
         "tools",
         "tool_choice",
         "parallel_tool_calls",
         "stream_options",
         "lora_adapter",
+        *_IGNORED_CHAT_FIELDS,
     }
 )
 
@@ -223,10 +238,12 @@ _MLX_CHAT_FIELDS = frozenset(
         "stream",
         "stream_options",
         "include_reasoning",
+        "reasoning_effort",
         "tools",
         "tool_choice",
         "parallel_tool_calls",
         "role_mapping",
+        *_IGNORED_CHAT_FIELDS,
     }
 )
 
@@ -331,6 +348,24 @@ def _upstream_error_response(
     if reason is not None:
         error["reason"] = reason
     return JSONResponse(status_code=response_status, content={"error": error})
+
+
+def _raise_for_child_window_refusal(upstream_status: int, body: bytes, *, requested_model: str) -> None:
+    """Raise the route's too-long refusal when the child's 400 is a window refusal.
+
+    Raises:
+        HTTPException: The child's 400 carries one of its window refusals.
+    """
+    if upstream_status != status.HTTP_400_BAD_REQUEST:
+        return
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError):
+        return
+    message = payload.get("message") if isinstance(payload, dict) else None
+    refusal = chat_window_refusal_message(message, model=requested_model)
+    if refusal is not None:
+        raise _generation_http_exception(GenerationInputTooLongError(refusal))
 
 
 def _translated_upstream_status(upstream_status: int) -> int:
@@ -558,6 +593,9 @@ def _validate_cuda_chat_body(body: dict[str, Any]) -> None:
 
 
 def _validate_common_chat_body(body: dict[str, Any]) -> None:
+    for field, (expected, description) in _IGNORED_CHAT_FIELDS.items():
+        if body.get(field) is not None and not isinstance(body[field], expected):
+            raise _bad_request(f"'{field}' must be {description}", param=field)
     response_format = body.get("response_format")
     if response_format is not None and not isinstance(response_format, dict):
         raise _bad_request("'response_format' must be an object", param="response_format")
@@ -664,6 +702,24 @@ def _validate_chat_tools(body: dict[str, Any]) -> None:
         raise _bad_request("'tool_choice' must name a declared function", param="tool_choice")
 
 
+def _reject_strict_tools(body: dict[str, Any]) -> None:
+    """Refuse ``strict`` tools on a route whose engine would not enforce them.
+
+    The engine's own chat endpoint parses tool calls without constraining
+    their arguments for these models, so accepting ``strict`` would promise a
+    schema guarantee nothing checks. The queued route enforces it.
+    """
+    if body.get("tool_choice") == "none":
+        return
+    for index, tool in enumerate(body.get("tools") or []):
+        if is_strict_tool(tool):
+            raise _bad_request(
+                "strict function tools are not enforced on this route for this model",
+                param=f"tools[{index}].function.strict",
+                code="unsupported_field",
+            )
+
+
 def _validate_mlx_chat_body(body: dict[str, Any]) -> None:
     unknown_fields = body.keys() - _MLX_CHAT_FIELDS
     if unknown_fields:
@@ -671,6 +727,7 @@ def _validate_mlx_chat_body(body: dict[str, Any]) -> None:
         raise _bad_request(f"field '{unknown}' is not supported", param=unknown, code="unsupported_field")
 
     _validate_common_chat_body(body)
+    _reject_strict_tools(body)
     choice = body.get("tool_choice")
     if choice is not None and choice not in ("auto", "none"):
         raise _bad_request(
@@ -830,6 +887,13 @@ def _merge_stops(request_stop: Any, configured: Any) -> Any:
     return merged
 
 
+def _apply_effort_template_kwargs(proxied: dict[str, Any], effort: AppliedReasoningEffort | None) -> None:
+    """Layer the declared template kwargs of the request's ``reasoning_effort`` over the merged kwargs."""
+    if effort is None or not effort.chat_template_kwargs:
+        return
+    proxied["chat_template_kwargs"] = {**(proxied.get("chat_template_kwargs") or {}), **effort.chat_template_kwargs}
+
+
 def _prepare_chat_body(
     body: dict[str, Any],
     *,
@@ -850,8 +914,11 @@ def _prepare_chat_body(
     # SIE owns these edge-only identifiers; do not send unknown metadata into
     # the engine process.
     proxied.pop("safety_identifier", None)
+    for field in _IGNORED_CHAT_FIELDS:
+        proxied.pop(field, None)
     proxied.pop("schema_in_prompt", None)
     proxied.pop("include_reasoning", None)
+    proxied.pop("reasoning_effort", None)
     proxied.pop("lora_adapter", None)
     if proxied.get("parallel_tool_calls") is None:
         proxied.pop("parallel_tool_calls", None)
@@ -974,6 +1041,7 @@ def _prepare_sglang_body(
             param="tool_choice",
             code="unsupported_field",
         )
+    _reject_strict_tools(body)
     proxied = _prepare_chat_body(
         body,
         config=config,
@@ -1002,6 +1070,9 @@ def _prepare_mlx_body(
 ) -> dict[str, Any]:
     proxied = dict(body)
     proxied.pop("include_reasoning", None)
+    proxied.pop("reasoning_effort", None)
+    for field in _IGNORED_CHAT_FIELDS:
+        proxied.pop(field, None)
     proxied["model"] = adapter.mlx_repo
     requested_cap = max_completion_tokens if max_completion_tokens is not None else max_tokens
     if requested_cap is not None and requested_cap > cap:
@@ -1703,11 +1774,15 @@ async def _chat_completions(
     device = registry.device
     requested_key = denormalize_model_id(model)
     registry_key = requested_key
-    if _response_format_constrains_decoding(body.get("response_format")):
+    constrained = _response_format_constrains_decoding(body.get("response_format"))
+    # A forced tool_choice or a strict tool compiles a grammar too.
+    constrained_decoding = constrained or tools_require_grammar(body.get("tools"), body.get("tool_choice"))
+    if constrained_decoding:
         try:
             registry_key = resolve_grammar_serving_model(registry, registry_key)
         except GenerationUnsupportedFieldError as exc:
-            raise _bad_request(str(exc), param="response_format", code="unsupported_field") from exc
+            param = "response_format" if constrained else "tools"
+            raise _bad_request(str(exc), param=param, code="unsupported_field") from exc
     strict_grammar = _strict_response_format_grammar(body.get("response_format"))
     if strict_grammar is not None and (keyword := unverifiable_schema_keyword(strict_grammar.value)) is not None:
         raise _bad_request(
@@ -1739,6 +1814,12 @@ async def _chat_completions(
             raise _bad_request(
                 f"Model '{model}' does not support tool calling", param="tools", code="unsupported_field"
             )
+        try:
+            reasoning_effort = parse_reasoning_effort(body.get("reasoning_effort"))
+            apply_reasoning_effort(config, reasoning_effort, model=model, grammar=constrained_decoding)
+        except (GenerationInvalidRequestError, GenerationUnsupportedFieldError) as exc:
+            code = "unsupported_field" if isinstance(exc, GenerationUnsupportedFieldError) else None
+            raise _bad_request(str(exc), param=exc.param, code=code) from exc
         adapter_chat = _adapter_answers_chat(config)
         if _has_image_parts(messages) and not (
             (config.inputs.image and str(device).startswith("cuda") and not adapter_chat)
@@ -1785,11 +1866,18 @@ async def _chat_completions(
         registry.touch_lru(route.key)
         await ensure_generation_lora(registry, route.key, lora, n=body.get("n"))
         route_config = registry.get_config(route.key)
+        try:
+            effort = apply_reasoning_effort(route_config, reasoning_effort, model=model, grammar=constrained_decoding)
+        except GenerationUnsupportedFieldError as exc:
+            raise _bad_request(str(exc), param=exc.param, code="unsupported_field") from exc
         if _adapter_answers_chat(route_config) and isinstance(adapter, GenerationAdapter):
             _validate_remote_chat_media(messages, images=_remote_chat_accepts_images(route_config))
+            upstream_effort = (
+                {"reasoning_effort": effort.upstream} if effort is not None and effort.upstream is not None else {}
+            )
             return await _remote_chat_response(
                 adapter,
-                {**prepared_chat, "messages": _remote_chat_messages(prepared_chat["messages"])},
+                {**prepared_chat, "messages": _remote_chat_messages(prepared_chat["messages"]), **upstream_effort},
                 requested_model=model,
                 config=config,
                 stream=bool(stream_opt),
@@ -1813,6 +1901,7 @@ async def _chat_completions(
                 max_tokens=max_tokens,
                 seed=seed,
             )
+            _apply_effort_template_kwargs(proxied, effort)
             try:
                 await adapter.check_chat_window(proxied, requested_model=model)
             except GenerationInputTooLongError as exc:
@@ -1830,6 +1919,7 @@ async def _chat_completions(
                 max_tokens=max_tokens,
                 seed=seed,
             )
+            _apply_effort_template_kwargs(proxied, effort)
             proxied["messages"] = await _messages_showing_response_format(body, config, proxied["messages"])
         else:
             raise _unsupported_chat(model, device)
@@ -1889,12 +1979,14 @@ async def _chat_completions(
                 context="generation child SSE response",
             )
             if upstream.status_code != status.HTTP_200_OK:
+                error_body = b""
                 try:
-                    await _read_upstream_body(upstream)
+                    error_body = await _read_upstream_body(upstream)
                 except (httpx.HTTPError, ValueError):
-                    # The body is intentionally discarded; never log child
-                    # validation details because they can include user input.
+                    # Never log child validation details because they can
+                    # include user input.
                     pass
+                _raise_for_child_window_refusal(upstream.status_code, error_body, requested_model=model)
                 logger.error("generation child chat error status=%d", upstream.status_code)
                 return _upstream_error_response(
                     response_status=_translated_upstream_status(upstream.status_code),
@@ -1953,6 +2045,7 @@ async def _chat_completions(
                 slot.release()
 
         if upstream_status != status.HTTP_200_OK:
+            _raise_for_child_window_refusal(upstream_status, raw, requested_model=model)
             logger.error("generation child chat error status=%d", upstream_status)
             return _upstream_error_response(
                 response_status=_translated_upstream_status(upstream_status),

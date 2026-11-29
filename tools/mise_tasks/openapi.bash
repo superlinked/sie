@@ -10,7 +10,7 @@ if [[ "${usage_server_only:-}" == "true" && "${usage_gateway_only:-}" == "true" 
 fi
 
 if [[ "${usage_gateway_only:-}" != "true" ]]; then
-    mise exec -- uv lock --check --project .
+    [[ -n "${SIE_LOCK_VERIFIED:-}" ]] || mise exec -- uv lock --check --project .
     mise exec -- uv run --frozen --project . --package sie-server \
         sie-server openapi --output packages/sie_server/openapi.json
 fi

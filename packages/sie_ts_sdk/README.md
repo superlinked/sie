@@ -156,12 +156,31 @@ The chat request and response keep the wire's snake_case field names. The
 Python SDK takes the same fields as keyword arguments after `model` and
 `messages`.
 
+`responses` and `streamResponses` take the OpenAI Responses shape and keep no
+state: send the whole conversation in `input` every turn, including earlier
+`output` items and the `function_call_output` or `custom_tool_call_output`
+items that answer tool calls. Both take `instructions`, function and custom
+`tools`, `tool_choice`, `reasoning` (`effort`), `text` (`format`), and base64
+`data:` `input_image` parts. `streamResponses` yields typed events and throws
+`SIEStreamError` on `response.failed`:
+
+```typescript
+for await (const event of client.streamResponses({
+  model: "Qwen/Qwen3-4B-Instruct-2507",
+  instructions: "Answer in English.",
+  input: "Write a haiku about the sea.",
+})) {
+  if (event.type === "response.output_text.delta") process.stdout.write(event.delta);
+}
+```
+
 Granite Guardian's shipped risk dimension is `harm`; requesting another
 dimension in prompt text does not change it. Valid thresholded verdicts are
 `Yes` (unsafe) and `No` (safe); missing or invalid verdicts fail with
 `invalid_guard_verdict`. Never interpret an error or empty output as safe.
-Reasoning remains private; a budget exhausted without usable output fails with
-`empty_model_output`.
+Reasoning remains private. A budget exhausted during reasoning returns an empty
+answer whose finish reason is `"length"`; a model that stops without usable output
+fails with `empty_model_output`.
 
 ```typescript
 // Aggregated result
@@ -234,11 +253,20 @@ Retry semantics for transient `503` codes:
   exponential backoff; throws `ResourceExhaustedError` (a `ServerError`
   subclass) when retries run out.
 
-Admission rejections happen before any work is dispatched, so every call
-retries them within `provisionTimeout`, honouring `Retry-After` (delay
-seconds or an HTTP date): `429 RATE_LIMIT`, `503 QUEUE_FULL`, and the
-gateway's queue backpressure, a `503 QUEUE_UNAVAILABLE` that carries
-`Retry-After`. A `QUEUE_UNAVAILABLE` without `Retry-After` is terminal.
+Admission rejections happen before any work is dispatched, so every
+inference call retries them within `provisionTimeout`, honouring
+`Retry-After` (delay seconds or an HTTP date; `estimate()` throws them
+without retrying): `429 RATE_LIMIT`, `503 QUEUE_FULL`,
+`503 BILLING_CAPACITY_UNAVAILABLE`, the gateway's queue backpressure, a
+`503 QUEUE_UNAVAILABLE` that carries `Retry-After`, and a
+`503 KEY_STATE_UNAVAILABLE` that carries `Retry-After`. Either code without
+`Retry-After` is terminal. On SIE Cloud, `429 RATE_LIMIT` means the API key
+or its account has reached its limit on requests in flight or per second,
+`503 BILLING_CAPACITY_UNAVAILABLE` means the gateway could not reserve
+billing capacity for the request in time, and `503 KEY_STATE_UNAVAILABLE`
+means the gateway has not yet decided whether the API key is valid, as on
+the first request with a key created moments ago. None of them means the
+credit balance ran out, and none is billed.
 [`packages/wire-fixtures/retry_classification.json`](../wire-fixtures/retry_classification.json)
 lists how each response is classified; the TypeScript and Python SDKs
 both test against it.
@@ -258,8 +286,9 @@ retries it. Branch on `.code`:
 Each attempt waits up to `timeoutMs` (default 150000 ms, longer than the
 gateway's default 120 s request deadline) for a response. A timed-out
 request is never retried, because the server may still be processing it.
-`generate` and `chatCompletions` accept a per-call `timeoutMs`; set it to
-at least the model profile's `overall_timeout_s` for long generations.
+`generate`, `chatCompletions` and `responses` accept a per-call
+`timeoutMs`; set it to at least the model profile's `overall_timeout_s`
+for long generations.
 Connection failures are classified by their cause: refused, unreachable
 or reset connections are retried under `waitForCapacity`, while DNS name,
 TLS and certificate failures fail immediately.

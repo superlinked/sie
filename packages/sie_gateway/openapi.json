@@ -395,7 +395,7 @@
         "type": "object"
       },
       "ChatCompletionRequest": {
-        "description": "OpenAI-compatible ``POST /v1/chat/completions`` request.\n\n**Strict allow-list:** unknown top-level fields reject with 400\n``unsupported_field``. Type-invalid values for accepted fields reject\nwith 400 ``invalid_request``.\n\n**Known-rejected fields**:\n- ``functions`` / ``function_call`` — deprecated by OpenAI; use ``tools`` instead.\n- ``modalities``, ``audio``, ``metadata``, ``store``, ``service_tier``,\n  ``prediction``, ``reasoning_effort``, ``verbosity`` — out of scope.\n\n**Streaming:** ``stream: true`` is supported (SSE ``chat.completion.chunk``).\n``n > 1`` streaming fans candidates out as per-``choice_index``-tagged delta\nchunks with a per-choice closure carrying ``finish_reason`` (and a per-choice\n``delta.role:\"assistant\"`` once per choice) before the single global ``[DONE]``.",
+        "description": "OpenAI-compatible ``POST /v1/chat/completions`` request.\n\n**Strict allow-list:** unknown top-level fields reject with 400\n``unsupported_field``. Type-invalid values for accepted fields reject\nwith 400 ``invalid_request``.\n\n**Known-rejected fields**:\n- ``functions`` / ``function_call`` — deprecated by OpenAI; use ``tools`` instead.\n- ``modalities``, ``audio``, ``prediction``, ``verbosity`` — out of scope.\n\n**Accepted and ignored**: ``metadata``, ``store`` and ``service_tier`` are\ntype-checked, never forwarded, and have no effect on the request.\n\n**Streaming:** ``stream: true`` is supported (SSE ``chat.completion.chunk``).\n``n > 1`` streaming fans candidates out as per-``choice_index``-tagged delta\nchunks with a per-choice closure carrying ``finish_reason`` (and a per-choice\n``delta.role:\"assistant\"`` once per choice) before the single global ``[DONE]``.",
         "properties": {
           "best_of": {
             "description": "Generate this many candidates and return the top `n` by cumulative logprob. Integer in [1, 128]. Cross-field rule: `best_of >= n` (otherwise 400 invalid_request). Rejected with 400 unsupported_field when `stream: true` (mirrors OpenAI).",
@@ -486,6 +486,13 @@
             },
             "type": "array"
           },
+          "metadata": {
+            "description": "OpenAI ``metadata`` — accepted and ignored (never forwarded).",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "min_tokens": {
             "description": "SGLang ``sampling_params.min_new_tokens``: integer ``>= 0`` capping\nhow many tokens the model must emit before any stop condition can\nfire. Use to work around models that occasionally emit the stop\ntoken as the very first decoded token (e.g. Qwen3.6 thinking-off\nunder greedy decode). Absent → sampler default (no minimum).",
             "format": "int32",
@@ -523,6 +530,14 @@
           },
           "prompt_cache_key": {
             "description": "Prompt-cache hint; plumbed onto the work envelope and\nignored by the worker on the chat-completions surface.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reasoning_effort": {
+            "description": "OpenAI reasoning effort: ``none``, ``minimal``, ``low``, ``medium``,\n``high``, ``xhigh`` or ``max``. Each model accepts the values listed in\n``capabilities.reasoning.effort`` on ``GET /v1/models``, and any other\nvalue is refused with 400 ``unsupported_field``. A value only listed\nthere instructs the model to reason less or more. A value with an entry\nin ``capabilities.reasoning.budget_tokens`` also caps its reasoning\ntokens. ``max_tokens`` still bounds reasoning and answer together.\n``none`` is accepted on a model that cannot reason. Absent keeps the\nmodel's own default.",
+            "example": "low",
             "type": [
               "string",
               "null"
@@ -589,6 +604,13 @@
               "null"
             ]
           },
+          "service_tier": {
+            "description": "OpenAI ``service_tier`` — accepted and ignored (never forwarded).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "stop": {
             "description": "Either a string or an array of strings, mirroring OpenAI.",
             "oneOf": [
@@ -601,6 +623,13 @@
                 },
                 "type": "array"
               }
+            ]
+          },
+          "store": {
+            "description": "OpenAI ``store`` — accepted and ignored (never forwarded).",
+            "type": [
+              "boolean",
+              "null"
             ]
           },
           "stream": {
@@ -1491,6 +1520,16 @@
           },
           "message": {
             "type": "string"
+          },
+          "suggestions": {
+            "description": "``MODEL_NOT_FOUND`` only: the model ids the message suggests, closest\nfirst, drawn only from ids the caller may list. Absent when there is\nno suggestion.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
@@ -2612,6 +2651,17 @@
               "null"
             ]
           },
+          "reasoning": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ModelReasoningWire",
+                "description": "How ``reasoning_effort`` steers the model's reasoning. ``null`` for a\nmodel without a generate task or one that cannot reason."
+              }
+            ]
+          },
           "sql": {
             "description": "Whether the model targets the SQL path — backs the ``model=\"sql\"``\nalias. Informational only; never request-gated. Precision-sensitive:\nSQL quality can regress sharply under FP8, so this model-level flag is a\nsupport signal, not a per-profile quality guarantee.",
             "type": "boolean"
@@ -2726,8 +2776,17 @@
               },
               {
                 "$ref": "#/components/schemas/ModelCapabilitiesWire",
-                "description": "Advertised model capabilities. Consumers use this to discover\nwhich features the model supports before composing a request.\n\nValidation is profile-scoped per ADR-0001 / M10 — clients\nselecting a specific profile must check\n``capabilities.profile_lora_adapters[profile_name]``, not the\n``capabilities.lora_adapters`` union summary."
+                "description": "Advertised model capabilities. Consumers use this to discover\nwhich features the model supports before composing a request.\n\nValidation is profile-scoped — clients\nselecting a specific profile must check\n``capabilities.profile_lora_adapters[profile_name]``, not the\n``capabilities.lora_adapters`` union summary."
               }
+            ]
+          },
+          "context_length": {
+            "description": "Prompt plus completion tokens this id admits; ``null`` for a model\nwithout a generate task.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
             ]
           },
           "description": {
@@ -2753,6 +2812,15 @@
           "last_error": {},
           "loaded": {
             "type": "boolean"
+          },
+          "max_output_tokens": {
+            "description": "The largest ``max_tokens`` this id admits; ``null`` for a model without\na generate task.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "max_sequence_length": {
             "format": "int64",
@@ -2823,29 +2891,46 @@
         ],
         "type": "object"
       },
-      "ModelNotFoundDetail": {
+      "ModelReasoningWire": {
+        "description": "``capabilities.reasoning`` on a ``GET /v1/models`` entry.",
         "properties": {
-          "code": {
-            "type": "string"
+          "budget_tokens": {
+            "additionalProperties": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "description": "The hard reasoning-token ceiling of each value that has one. Other\nvalues only instruct the model.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
           },
-          "message": {
-            "type": "string"
+          "default_effort": {
+            "description": "The value the model runs at when a request names none; ``null`` when\nthat is not one of the accepted values.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "effort": {
+            "description": "Accepted ``reasoning_effort`` values in OpenAI's order. Empty when the\nmodel refuses the field.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "grammar_effort": {
+            "description": "The value a grammar-constrained request (a ``response_format`` other\nthan ``text``, or a ``grammar``) runs at when it names none; ``null``\nwhen such a request follows ``default_effort``.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
-          "code",
-          "message"
-        ],
-        "type": "object"
-      },
-      "ModelNotFoundResponse": {
-        "properties": {
-          "detail": {
-            "$ref": "#/components/schemas/ModelNotFoundDetail"
-          }
-        },
-        "required": [
-          "detail"
+          "effort",
+          "budget_tokens"
         ],
         "type": "object"
       },
@@ -3307,6 +3392,16 @@
               {
                 "$ref": "#/components/schemas/UpstreamFailureReason"
               }
+            ]
+          },
+          "suggestions": {
+            "description": "``model_not_found`` only: the model ids the message suggests, closest\nfirst, drawn only from ids the caller may list. Absent when there is\nno suggestion.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
             ]
           },
           "type": {
@@ -4165,63 +4260,40 @@
       },
       "ResponsesRequest": {
         "additionalProperties": false,
-        "description": "OpenAI-compatible ``POST /v1/responses`` request (Responses MVP).\n\n**Strict allow-list**: unknown fields reject with 400\n``unsupported_field``. Type-invalid values reject with 400 ``invalid_request``.\n\n**Known-rejected fields**:\n- ``tools`` / ``tool_choice`` — rejected with 400 ``unsupported_field``.\n- ``previous_response_id`` — rejected with 400 ``unsupported_field``\n  (Responses MVP is stateless single-turn).\n- ``reasoning`` — rejected with 400 ``unsupported_field``.\n- ``background`` — rejected with 400 ``unsupported_field``.\n- ``metadata`` — rejected with 400 ``unsupported_field``.\n- ``instructions`` — rejected with 400 ``unsupported_field``.\n- ``stream: true`` — rejected with 400 ``unsupported_field`` (SSE on\n  Responses is deferred; use ``stream: false`` or omit).\n- Multimodal ``image_url`` / ``input_image`` content parts on the array\n  form — rejected with 400 ``unsupported_field``: the Responses surface is\n  text-only. (Vision input is supported on ``/v1/chat/completions``.)",
+        "description": "OpenAI Responses request, as accepted by ``POST /v1/responses``.\n\nThe request is translated into a ``/v1/chat/completions`` request and\nserved by the chat route, so every chat limit and check applies, and a\nchat refusal names the Responses field (``tools[i].name``,\n``max_output_tokens``, ``reasoning.effort``, ``text.format``). A field\nsent as ``null`` is treated as absent.\n\nResponses are not stored: ``store: true`` and a non-null\n``previous_response_id`` or ``conversation`` fail with ``400\nunsupported_field`` and the message ``<field>: SIE does not store\nresponses; send the full conversation in input``. ``background: true``,\na ``truncation`` other than ``disabled`` and an ``include`` entry other\nthan ``reasoning.encrypted_content`` fail the same way. ``prompt``,\n``max_tool_calls``, ``top_logprobs``, ``stream_options`` and every other\nfield outside this set fail with ``<field>: Extra inputs are not\npermitted``. ``client_metadata``, ``reasoning.summary``,\n``reasoning.generate_summary`` and ``text.verbosity`` are accepted and\nhave no effect.",
         "properties": {
+          "background": {
+            "description": "Accepted only ``false``.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "client_metadata": {
+            "description": "Accepted and ignored."
+          },
+          "conversation": {
+            "description": "Accepted only `null`: responses are not stored.",
+            "type": "null"
+          },
+          "include": {
+            "description": "Accepted only with ``reasoning.encrypted_content`` entries, which\nhave no effect.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "input": {
-            "description": "Either a string prompt OR an array of `{role, content}` messages (array-input support). Array form: `role` is one of `\"system\" | \"user\" | \"assistant\" | \"developer\"` (\"developer\" normalizes to \"system\"). `content` is a string or an array of `text`, `input_text`, or `output_text` parts; image parts (`image_url` / `input_image`) reject with 400 unsupported_field. The array must not be empty.",
+            "description": "A string, sent as one user message, or a non-empty list of items: messages (`role` `user`, `assistant`, `system` or `developer`, with string content or `input_text`, `output_text` and `text` parts, and base64 `data:` `input_image` parts in user messages), `function_call`, `custom_tool_call`, their `*_output` items, and `reasoning` items, which do not reach the model. Item `id` and `status` are ignored. Other item and part types are refused.",
             "oneOf": [
               {
                 "type": "string"
               },
               {
                 "items": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "content": {
-                      "oneOf": [
-                        {
-                          "type": "string"
-                        },
-                        {
-                          "items": {
-                            "additionalProperties": false,
-                            "properties": {
-                              "text": {
-                                "type": "string"
-                              },
-                              "type": {
-                                "enum": [
-                                  "text",
-                                  "input_text",
-                                  "output_text"
-                                ],
-                                "type": "string"
-                              }
-                            },
-                            "required": [
-                              "type",
-                              "text"
-                            ],
-                            "type": "object"
-                          },
-                          "type": "array"
-                        }
-                      ]
-                    },
-                    "role": {
-                      "enum": [
-                        "system",
-                        "user",
-                        "assistant",
-                        "developer"
-                      ],
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "role",
-                    "content"
-                  ],
                   "type": "object"
                 },
                 "minItems": 1,
@@ -4229,55 +4301,122 @@
               }
             ]
           },
+          "instructions": {
+            "description": "Prepended to the leading ``system`` and ``developer`` messages as\none system message.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "max_output_tokens": {
-            "description": "Maximum number of generated tokens. Defaults to 16 when absent or null.",
-            "maximum": 4294967295,
+            "description": "Output token limit, at least 1 and at most the serving profile's\n``max_output_tokens``. Absent: the chat route's default.",
+            "format": "int32",
             "minimum": 1,
             "type": [
               "integer",
               "null"
             ]
           },
+          "metadata": {
+            "description": "Passed to the chat route."
+          },
           "model": {
+            "description": "The model id, used as on ``/v1/chat/completions`` (``model`` or\n``model:profile``, or an operator alias).",
             "minLength": 1,
             "type": "string"
           },
+          "parallel_tool_calls": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "previous_response_id": {
+            "description": "Accepted only `null`: responses are not stored.",
+            "type": "null"
+          },
+          "prompt_cache_key": {
+            "description": "Passed to the chat route.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reasoning": {
+            "description": "``effort`` becomes the chat ``reasoning_effort``. Reasoning is not\nreturned."
+          },
+          "safety_identifier": {
+            "description": "Passed to the chat route.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "seed": {
-            "description": "Optional signed 64-bit per-request sampling seed. Reproducibility is best effort, not guaranteed, and depends on the active generation backend and deployment configuration. Non-integer or out-of-range values reject with 400 invalid_request.",
+            "description": "Checked as on ``/v1/chat/completions``.",
             "format": "int64",
-            "maximum": 9223372036854775807,
-            "minimum": -9223372036854775808,
             "type": [
               "integer",
               "null"
             ]
           },
+          "service_tier": {
+            "description": "Passed to the chat route.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "store": {
+            "description": "Accepted only ``false``.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "stream": {
-            "description": "Accepted only as `false` (or absent). `true` rejects with 400 unsupported_field because Responses SSE is not supported yet.",
-            "enum": [
-              false,
-              null
-            ],
+            "description": "Server-sent events: ``response.created``, ``response.in_progress``,\noutput item, content part, text and call-argument events, then\n``response.completed`` or ``response.incomplete`` with the full\nResponse. Every event carries ``sequence_number``. A failure after\nthe stream opened is ``response.failed``, and the stream then ends.",
             "type": [
               "boolean",
               "null"
             ]
           },
           "temperature": {
-            "description": "Sampling temperature representable by the worker runtime.",
-            "format": "float",
-            "maximum": 3.4028234663852886e+38,
-            "minimum": 0,
+            "description": "Checked as on ``/v1/chat/completions``.",
+            "format": "double",
             "type": [
               "number",
               "null"
             ]
           },
+          "text": {
+            "description": "``format`` ``text``, ``json_object`` or ``json_schema`` (``name``,\n``schema``, ``strict``, ``description``) becomes the chat\n``response_format``."
+          },
+          "tool_choice": {
+            "description": "``auto``, ``none``, ``required``, or ``{\"type\": \"function\" |\n\"custom\", \"name\"}`` naming a declared tool."
+          },
+          "tools": {
+            "description": "``function`` tools (``name``, ``description``, ``parameters``,\n``strict``, which the chat route enforces) and ``custom`` tools\n(``name``, ``description``, ``format``, which is not enforced), at most 64,\nnames matching ``^[a-zA-Z0-9_-]{1,64}$``. Hosted tool types are\nrefused."
+          },
           "top_p": {
-            "description": "Nucleus sampling. Finite number in ``(0, 1]``.",
-            "format": "float",
+            "description": "Checked as on ``/v1/chat/completions``.",
+            "format": "double",
             "type": [
               "number",
+              "null"
+            ]
+          },
+          "truncation": {
+            "description": "Accepted only ``disabled``.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "user": {
+            "description": "Passed to the chat route.",
+            "type": [
+              "string",
               "null"
             ]
           }
@@ -4285,6 +4424,104 @@
         "required": [
           "model",
           "input"
+        ],
+        "type": "object"
+      },
+      "ResponsesResponse": {
+        "additionalProperties": false,
+        "description": "Response answered by ``POST /v1/responses`` without ``stream``.",
+        "properties": {
+          "created_at": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "error": {
+            "description": "Always ``null``."
+          },
+          "id": {
+            "description": "``resp-`` followed by the gateway request id.",
+            "type": "string"
+          },
+          "incomplete_details": {
+            "description": "``{\"reason\": \"max_output_tokens\" | \"content_filter\"}`` when\n``incomplete``."
+          },
+          "model": {
+            "description": "The model the request named.",
+            "type": "string"
+          },
+          "object": {
+            "description": "Always ``response``.",
+            "type": "string"
+          },
+          "output": {
+            "description": "A ``message`` item with one ``output_text`` part when the model\nwrote text, then one ``function_call`` or ``custom_tool_call`` item\nper tool call."
+          },
+          "parallel_tool_calls": {
+            "description": "As the request sent it, ``true`` when absent."
+          },
+          "status": {
+            "description": "``completed`` or ``incomplete``.",
+            "type": "string"
+          },
+          "store": {
+            "description": "Always ``false``.",
+            "type": "boolean"
+          },
+          "tool_choice": {
+            "description": "As the request sent it, ``auto`` when absent."
+          },
+          "usage": {
+            "$ref": "#/components/schemas/ResponsesUsage"
+          }
+        },
+        "required": [
+          "id",
+          "object",
+          "created_at",
+          "model",
+          "status",
+          "store",
+          "parallel_tool_calls",
+          "tool_choice",
+          "output",
+          "usage"
+        ],
+        "type": "object"
+      },
+      "ResponsesUsage": {
+        "additionalProperties": false,
+        "description": "Token usage of a Response, from the chat route's usage.",
+        "properties": {
+          "input_tokens": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "input_tokens_details": {
+            "description": "``cached_tokens``: prompt tokens served from the prefix cache."
+          },
+          "output_tokens": {
+            "description": "Includes reasoning tokens.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "output_tokens_details": {
+            "description": "``reasoning_tokens``."
+          },
+          "total_tokens": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "input_tokens",
+          "input_tokens_details",
+          "output_tokens",
+          "output_tokens_details",
+          "total_tokens"
         ],
         "type": "object"
       },
@@ -4708,7 +4945,7 @@
       "url": "https://www.apache.org/licenses/LICENSE-2.0.html"
     },
     "title": "SIE Gateway",
-    "version": "0.11.0"
+    "version": "0.11.3"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -5060,7 +5297,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StandardApiError"
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -5090,14 +5327,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/OpenAIErrorEnvelope"
-                    },
-                    {
-                      "$ref": "#/components/schemas/StandardApiError"
-                    }
-                  ]
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -5369,7 +5599,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StandardApiError"
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -5399,14 +5629,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/OpenAIErrorEnvelope"
-                    },
-                    {
-                      "$ref": "#/components/schemas/StandardApiError"
-                    }
-                  ]
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -5589,7 +5812,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StandardApiError"
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -5609,14 +5832,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/OpenAIErrorEnvelope"
-                    },
-                    {
-                      "$ref": "#/components/schemas/StandardApiError"
-                    }
-                  ]
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -6485,7 +6701,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StandardApiError"
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -6525,14 +6741,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/OpenAIErrorEnvelope"
-                    },
-                    {
-                      "$ref": "#/components/schemas/StandardApiError"
-                    }
-                  ]
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -8021,7 +8230,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StandardApiError"
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -8031,7 +8240,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StandardApiError"
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -8072,7 +8281,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StandardApiError"
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -8082,7 +8291,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ModelNotFoundResponse"
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -8092,7 +8301,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StandardApiError"
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -8115,7 +8324,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StandardApiError"
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -8125,7 +8334,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StandardApiError"
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -8636,9 +8845,33 @@
     },
     "/v1/responses": {
       "post": {
-        "description": "OpenAI Responses API (MVP). Strict allow-list parser: unknown top-level fields reject with 400 `unsupported_field`. `input` is either a string prompt OR an array of `{role, content}` messages. Known-rejected fields: `tools`, `tool_choice`, `previous_response_id`, `reasoning`, `background`, `metadata`, `instructions` — each rejects with 400 `unsupported_field`. `stream: true` is rejected (Responses SSE is deferred). Multimodal image content parts reject with 400 `unsupported_field` on the array form.",
+        "description": "OpenAI Responses API. The request is translated into a /v1/chat/completions request, served by the chat route with all of its limits, and the answer is translated back. Buffered and streaming answers are supported. Function and custom tools are supported; hosted tools are refused. Responses are not stored: previous_response_id, conversation, store: true and background: true are refused, and the /v1/responses/{id} routes are not served.",
         "operationId": "proxy_responses",
         "parameters": [
+          {
+            "description": "Preferred GPU or machine profile",
+            "in": "header",
+            "name": "X-SIE-MACHINE-PROFILE",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Explicit pool routing override",
+            "in": "header",
+            "name": "X-SIE-Pool",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
           {
             "description": "Require local serving through a current worker execution fence. A selected remote profile returns 400; no verified local worker returns retryable 503. Duplicate or other values return 400.",
             "in": "header",
@@ -8667,134 +8900,16 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "created_at": {
-                      "type": "integer"
-                    },
-                    "id": {
-                      "type": "string"
-                    },
-                    "model": {
-                      "type": "string"
-                    },
-                    "object": {
-                      "const": "response",
-                      "type": "string"
-                    },
-                    "output": {
-                      "items": {
-                        "additionalProperties": false,
-                        "properties": {
-                          "content": {
-                            "items": {
-                              "additionalProperties": false,
-                              "properties": {
-                                "annotations": {
-                                  "items": {
-                                    "type": "object"
-                                  },
-                                  "type": "array"
-                                },
-                                "text": {
-                                  "type": "string"
-                                },
-                                "type": {
-                                  "const": "output_text",
-                                  "type": "string"
-                                }
-                              },
-                              "required": [
-                                "type",
-                                "text",
-                                "annotations"
-                              ],
-                              "type": "object"
-                            },
-                            "type": "array"
-                          },
-                          "id": {
-                            "type": "string"
-                          },
-                          "role": {
-                            "const": "assistant",
-                            "type": "string"
-                          },
-                          "status": {
-                            "const": "completed",
-                            "type": "string"
-                          },
-                          "type": {
-                            "const": "message",
-                            "type": "string"
-                          }
-                        },
-                        "required": [
-                          "type",
-                          "id",
-                          "role",
-                          "status",
-                          "content"
-                        ],
-                        "type": "object"
-                      },
-                      "type": "array"
-                    },
-                    "status": {
-                      "const": "completed",
-                      "type": "string"
-                    },
-                    "usage": {
-                      "additionalProperties": false,
-                      "properties": {
-                        "input_tokens": {
-                          "minimum": 0,
-                          "type": "integer"
-                        },
-                        "input_tokens_details": {
-                          "additionalProperties": false,
-                          "properties": {
-                            "cached_tokens": {
-                              "minimum": 0,
-                              "type": "integer"
-                            }
-                          },
-                          "required": [
-                            "cached_tokens"
-                          ],
-                          "type": "object"
-                        },
-                        "output_tokens": {
-                          "minimum": 0,
-                          "type": "integer"
-                        },
-                        "total_tokens": {
-                          "minimum": 0,
-                          "type": "integer"
-                        }
-                      },
-                      "required": [
-                        "input_tokens",
-                        "output_tokens",
-                        "total_tokens"
-                      ],
-                      "type": "object"
-                    }
-                  },
-                  "required": [
-                    "id",
-                    "object",
-                    "created_at",
-                    "model",
-                    "status",
-                    "output",
-                    "usage"
-                  ],
-                  "type": "object"
+                  "$ref": "#/components/schemas/ResponsesResponse"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
                 }
               }
             },
-            "description": "Response object",
+            "description": "Response, or a text/event-stream of Responses events when stream is true",
             "headers": {
               "X-Inference-Time": {
                 "description": "Worker-reported inference time in milliseconds",
@@ -8899,7 +9014,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StandardApiError"
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -8929,14 +9044,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "oneOf": [
-                    {
-                      "$ref": "#/components/schemas/OpenAIErrorEnvelope"
-                    },
-                    {
-                      "$ref": "#/components/schemas/StandardApiError"
-                    }
-                  ]
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
                 }
               }
             },
@@ -8979,7 +9087,6 @@
             }
           }
         },
-        "summary": "`/v1/responses` — OpenAI Responses API (MVP, stateless single-turn).",
         "tags": [
           "inference"
         ]
