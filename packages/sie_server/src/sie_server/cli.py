@@ -63,7 +63,7 @@ from sie_server.config.upstreams import (
     remote_serving_from_env,
 )
 from sie_server.core.data_dir import DATA_DIR_ENV, resolve_data_dir
-from sie_server.core.deps import collect_bundle_deps
+from sie_server.core.deps import bundle_requirements_covered
 from sie_server.core.loader import load_model_configs
 from sie_server.core.logging import configure_logging, is_valid_log_level, valid_log_levels
 from sie_server.core.model_suggestions import suggest_models
@@ -719,20 +719,12 @@ def serve(
                     Path(models_dir_resolved),
                     pool_name=pool_name,
                 )
-            # A dependency-free bundle adds only adapter/config selection; its
-            # code already ships in the base server image. This keeps the
-            # weightless Fake Engine usable in default-image Docker tests
-            # without allowing a dependency-bearing bundle such as
-            # transformers5 to escape the image's baked environment.
-            if selected_bundle:
-                selected_deps = collect_bundle_deps(
-                    selected_bundle,
-                    _DEFAULT_BUNDLES_DIR,
-                    Path(DEFAULT_MODELS_DIR) if model_adapters is not None else Path(models_dir_resolved),
-                    pool_name=pool_name,
-                )
-                if not selected_deps.conflicts and not selected_deps.requirements:
-                    continue
+            # Adapter code ships in every server image; only bundle
+            # dependencies differ. A bundle whose requirements the baked bundle
+            # already declares (none, as for the Fake Engine, or the same
+            # SGLang stack) cannot escape the image's baked environment.
+            if selected_bundle and bundle_requirements_covered(selected_bundle, baked_bundle, _DEFAULT_BUNDLES_DIR):
+                continue
             incompatible.append(selected_model)
         if incompatible:
             if model_adapters is not None:
