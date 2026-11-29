@@ -38,15 +38,23 @@ use crate::state::demand_tracker::PhysicalLane;
 use crate::state::model_registry::{ModelRegistry, ResolveError};
 use crate::state::pool_manager::{normalize_pool_name, PoolManager, DEFAULT_POOL_NAME};
 use crate::state::worker_registry::{QueueRoute, WorkerRegistry};
-use crate::types::model::FallbackTrigger;
+use crate::types::model::{
+    reasoning_effort_malformed_message, FallbackTrigger, REASONING_EFFORT_VALUES,
+};
 use crate::types::AuditEntry;
 
 use crate::middleware::auth::request_token_id;
 
+use super::model_suggestions::{
+    not_found_hint, unknown_model_extra, unknown_model_message, NotFoundHint,
+};
 use super::serving_disclosure::{
     remote_forbidden, DeferredFallbackFinish, FallbackAttempt, ServingDisclosure,
     UnansweredBeforeDeadline,
 };
+
+#[allow(unused_imports)]
+pub use crate::handlers::responses::responses_dispatch_inputs;
 
 const GATEWAY_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -1534,6 +1542,67 @@ pub async fn proxy_generate(state: State<Arc<AppState>>, req: Request) -> impl I
     proxy_request(state, req, "generate").await
 }
 
+/// The one native-surface `MODEL_NOT_FOUND` body.
+///
+/// Three native call sites answer "this model is not here": the #1841
+/// visibility gate, the populated-registry unknown-model arm of
+/// [`resolve_bundle_for_request`], and the #3441 pre-governed ordering check in
+/// [`resolve_routing`]. They must stay **byte-identical** — the no-oracle
+/// property (#2542) is that a hidden model, an absent model, and a model whose
+/// governed route was never compiled are one indistinguishable response — so
+/// they render through this one function instead of three copies that can drift.
+///
+/// `requested` is always the CALLER's string, never a resolved/governed id: a
+/// resolved id can be an alias target in another org's reserved namespace.
+///
+/// `hint` comes from [`not_found_hint`] for the same `requested` string at
+/// every call site, so it depends only on what the caller sent, the operator's
+/// retired-model map, and what the caller may list, and the three responses
+/// stay identical.
+///
+/// Both envelopes carry the "Did you mean" ids as `suggestions` beside the
+/// message (see [`unknown_model_extra`]); the field is absent when there are
+/// none.
+fn unknown_model_response(endpoint: &str, requested: &str, hint: &NotFoundHint) -> Response {
+    let body = if endpoint_uses_openai_envelope(endpoint) {
+        unknown_model_openai_body(requested, hint)
+    } else {
+        json_detail_merge(
+            err_code::MODEL_NOT_FOUND,
+            unknown_model_message(requested, hint),
+            unknown_model_extra(hint),
+        )
+    };
+    (StatusCode::NOT_FOUND, Json(body)).into_response()
+}
+
+/// The OpenAI-envelope `MODEL_NOT_FOUND` body for `requested`, shared by
+/// [`unknown_model_response`] and the body-model routes in
+/// [`resolve_model_and_bundle`] so every OpenAI-shaped 404 stays identical.
+fn unknown_model_openai_body(requested: &str, hint: &NotFoundHint) -> Value {
+    let mut body = json_openai_error(
+        unknown_model_message(requested, hint),
+        oai_type::MODEL_NOT_FOUND,
+        Some("model"),
+        oai_code::MODEL_NOT_FOUND,
+    );
+    if let Some(error) = body.get_mut("error").and_then(Value::as_object_mut) {
+        error.extend(unknown_model_extra(hint));
+    }
+    body
+}
+
+/// Is this id absent from a registry that has models?
+///
+/// The exact condition the populated-registry 404 arm below fires on, named so
+/// the #3441 ordering check in [`resolve_routing`] can ask the same question
+/// ahead of governed lookup without restating it. An EMPTY registry is
+/// deliberately not "absent": that is the pre-bootstrap deployment path, which
+/// falls back to the caller's bundle override rather than 404ing.
+fn absent_from_populated_registry(registry: &ModelRegistry, model_name: &str) -> bool {
+    !registry.model_exists(model_name) && registry.has_any_models()
+}
+
 /// Resolve a request's model id to its serving bundle.
 ///
 /// Extracted from `proxy_request` (#1543) so the model→bundle decision is one
@@ -1550,41 +1619,9 @@ pub async fn proxy_generate(state: State<Arc<AppState>>, req: Request) -> impl I
 /// every caller a read of the alias table — including targets in another org's
 /// reserved namespace. It also makes this 404 byte-identical to the #1841
 /// cross-org one, which is the whole point of answering "not found" there.
-/// The one native-surface `MODEL_NOT_FOUND` body.
 ///
-/// Three native call sites answer "this model is not here": the #1841
-/// visibility gate, the populated-registry unknown-model arm of
-/// [`resolve_bundle_for_request`], and the #3441 pre-governed ordering check in
-/// [`resolve_routing`]. They must stay **byte-identical** — the no-oracle
-/// property (#2542) is that a hidden model, an absent model, and a model whose
-/// governed route was never compiled are one indistinguishable response — so
-/// they render through this one function instead of three copies that can drift.
-///
-/// `requested` is always the CALLER's string, never a resolved/governed id: a
-/// resolved id can be an alias target in another org's reserved namespace.
-fn unknown_model_response(endpoint: &str, requested: &str) -> Response {
-    endpoint_error_response(
-        endpoint,
-        StatusCode::NOT_FOUND,
-        err_code::MODEL_NOT_FOUND,
-        oai_type::MODEL_NOT_FOUND,
-        oai_code::MODEL_NOT_FOUND,
-        Some("model"),
-        format!("Model '{}' not found", requested),
-    )
-}
-
-/// Is this id absent from a registry that has models?
-///
-/// The exact condition the populated-registry 404 arm below fires on, named so
-/// the #3441 ordering check in [`resolve_routing`] can ask the same question
-/// ahead of governed lookup without restating it. An EMPTY registry is
-/// deliberately not "absent": that is the pre-bootstrap deployment path, which
-/// falls back to the caller's bundle override rather than 404ing.
-fn absent_from_populated_registry(registry: &ModelRegistry, model_name: &str) -> bool {
-    !registry.model_exists(model_name) && registry.has_any_models()
-}
-
+/// `hint` supplies the retired note or the "Did you mean" ids for that 404. It
+/// is called with `requested` and only when the 404 is built.
 fn resolve_bundle_for_request(
     registry: &ModelRegistry,
     model_name: &str,
@@ -1592,6 +1629,7 @@ fn resolve_bundle_for_request(
     bundle_override: &str,
     engine_pin: Option<&str>,
     endpoint: &str,
+    hint: &dyn Fn(&str) -> NotFoundHint,
 ) -> Result<String, Box<Response>> {
     let bundle_override_ref = if bundle_override.is_empty() {
         None
@@ -1635,7 +1673,11 @@ fn resolve_bundle_for_request(
             }
         }
     } else if registry.has_any_models() {
-        return Err(Box::new(unknown_model_response(endpoint, requested)));
+        return Err(Box::new(unknown_model_response(
+            endpoint,
+            requested,
+            &hint(requested),
+        )));
     } else if bundle_override.is_empty() {
         "default".to_string()
     } else {
@@ -2193,7 +2235,11 @@ async fn resolve_routing(
         .as_ref()
         .is_some_and(|p| !p.visible(&model_name, ext))
     {
-        return Err(Box::new(unknown_model_response(endpoint, &model)));
+        return Err(Box::new(unknown_model_response(
+            endpoint,
+            &model,
+            &not_found_hint(state, ext, &model),
+        )));
     }
     // #2542 deployment serving policy on the RESOLVED id: the authoritative
     // "we do not serve this model here" verdict (the managed service's §6.5
@@ -2332,7 +2378,22 @@ async fn resolve_routing(
     if generation_intent.is_some()
         && absent_from_populated_registry(&state.model_registry, &model_name)
     {
-        return Err(Box::new(unknown_model_response(endpoint, &model)));
+        return Err(Box::new(unknown_model_response(
+            endpoint,
+            &model,
+            &not_found_hint(state, ext, &model),
+        )));
+    }
+    // A model that does not declare `generate` has no governed route either, and
+    // that miss fails closed as a retryable 503. Refuse the operation first, so
+    // the caller is not told to retry something the model never serves. A model
+    // that declares `generate` but has no compiled route keeps the 503.
+    if generation_intent.is_some() {
+        if let Some(response) =
+            unsupported_operation_response(state, endpoint, "generate", &model_name, &model_name)
+        {
+            return Err(Box::new(response));
+        }
     }
     let governed_route = if let Some(intent) = generation_intent {
         match governed_generation_route(state, &model_name, &dispatch_model, intent) {
@@ -2399,6 +2460,7 @@ async fn resolve_routing(
         effective_bundle_override,
         engine_pin.as_deref(),
         endpoint,
+        &|requested| not_found_hint(state, ext, requested),
     )?;
 
     let engine = state
@@ -3259,6 +3321,13 @@ async fn proxy_request_inner(
         req.extensions_mut().insert(ExplicitProfileSelector);
     }
     ServingDisclosure::record(&state, req.extensions(), &dispatch_model);
+    if matches!(endpoint, "encode" | "score" | "extract" | "generate") {
+        if let Some(response) =
+            unsupported_operation_response(&state, endpoint, endpoint, &dispatch_model, &model_name)
+        {
+            return response;
+        }
+    }
     // A numerical bridge needs the body to detect a caller's profile selector,
     // to check the request against the admission and to replay it remotely.
     // The request is validated before either side counts it. Other encode and
@@ -4218,6 +4287,53 @@ fn worker_metadata_encoded_size(metadata: &rmpv::Value) -> Option<usize> {
         size = size.checked_add(bytes)?;
     }
     Some(size)
+}
+
+/// The `400 INVALID_REQUEST` answer for a request whose operation the model
+/// does not declare, naming the operations it does.
+///
+/// Call only after the model has passed the visibility gate, so a hidden or
+/// unknown model keeps its `MODEL_NOT_FOUND` answer and its capabilities are
+/// never revealed. `None` (the request goes on as before) when the registry
+/// has no entry for `model` or the entry declares no tasks, because the
+/// gateway then has no reliable view of what the model serves.
+///
+/// `score` on a model with a multivector encode output is also left alone:
+/// late-interaction adapters score with their own MaxSim without declaring a
+/// score task, so the worker decides.
+fn unsupported_operation_response(
+    state: &AppState,
+    endpoint: &str,
+    operation: &str,
+    model: &str,
+    display_model: &str,
+) -> Option<Response> {
+    let entry = state.model_registry.get_model_info(model)?;
+    let declared = entry.info_extras.declared_tasks.as_ref()?;
+    if declared.iter().any(|task| task == operation) {
+        return None;
+    }
+    if operation == "score"
+        && entry
+            .info_extras
+            .outputs
+            .iter()
+            .any(|output| output == "multivector")
+    {
+        return None;
+    }
+    Some(endpoint_error_response(
+        endpoint,
+        StatusCode::BAD_REQUEST,
+        err_code::INVALID_REQUEST,
+        oai_type::INVALID_REQUEST,
+        oai_code::INVALID_REQUEST,
+        Some("model"),
+        format!(
+            "Model '{display_model}' does not support {operation}; it supports: {}",
+            declared.join(", ")
+        ),
+    ))
 }
 
 fn validate_native_extract_pre_admission(
@@ -5690,8 +5806,9 @@ pub(crate) async fn run_streaming_generate(
     //   first_chunk : 30s   (cold-start, grammar compile, queue depth)
     //   inter_chunk : 10s   (gap between chunks after streaming starts)
     //   overall     : max_new_tokens/10 + 30, capped at 5 min
-    // Env overrides keep tuning ops-friendly. Per ADR-0003 the
-    // profile/runtime overall_timeout_s is the sole authority for
+    // Env overrides keep tuning ops-friendly. The overall timeout that
+    // `generation_timeout_config` resolves (env override, request option,
+    // profile runtime, default) is the sole authority for
     // generation; the legacy `SIE_GATEWAY_REQUEST_TIMEOUT` ceiling is
     // *not* applied here (it would collapse a 300s profile overall to
     // the default 30s and make the first-chunk policy unreachable).
@@ -6465,6 +6582,9 @@ struct ChatRequestParams {
     /// publish the model's reasoning as ``reasoning_content`` on the
     /// message and on stream deltas. Absent or ``false`` keeps it private.
     include_reasoning: Option<bool>,
+    /// OpenAI ``reasoning_effort``: one of OpenAI's values, checked against the
+    /// route's declaration before publication and resolved by the worker.
+    reasoning_effort: Option<String>,
     /// OpenAI ``stream`` flag. ``true`` switches the handler to the
     /// SSE response branch; ``false`` (default) uses the existing
     /// aggregating path. Parsed by :func:`chat_params_from_json`;
@@ -6480,7 +6600,7 @@ struct ChatRequestParams {
     /// request omitted the field. Each entry is
     /// ``{type: "function", function: {name, description?, parameters?}}``
     /// with the ``function.parameters`` (when present) already
-    /// run through the JSON-Schema safety walker.
+    /// checked by :func:`grammar::validate_tool_parameters`.
     tools: Option<Vec<serde_json::Value>>,
     /// OpenAI ``tool_choice``: one of the literal strings ``"auto"`` /
     /// ``"none"`` / ``"required"`` or
@@ -6515,6 +6635,38 @@ struct ChatRequestParams {
 }
 
 impl ChatRequestParams {
+    /// Whether ``tools`` / ``tool_choice`` make the worker constrain decoding.
+    ///
+    /// A forced ``tool_choice`` (``"required"`` or a named function) compiles
+    /// a forcing grammar, and a ``strict`` function tool compiles a grammar
+    /// over its arguments. Speculative decoding bypasses the grammar backend,
+    /// so either must route to the grammar-safe profile exactly like
+    /// ``response_format``. Mirrors the worker's ``tools_require_grammar``.
+    fn tools_require_grammar(&self) -> bool {
+        let Some(tools) = self.tools.as_ref().filter(|tools| !tools.is_empty()) else {
+            return false;
+        };
+        if tool_choice_forces(self.tool_choice.as_ref()) {
+            return true;
+        }
+        self.tool_choice
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+            != Some("none")
+            && tools.iter().any(|tool| {
+                tool.get("function")
+                    .and_then(|function| function.get("strict"))
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+            })
+    }
+
+    /// Whether the request is grammar-constrained: a ``response_format``
+    /// grammar, a forced ``tool_choice``, or a ``strict`` tool.
+    fn constrains_decoding(&self) -> bool {
+        self.grammar.is_some() || self.tools_require_grammar()
+    }
+
     /// The EXACT `WorkParams` a validated chat body dispatches with.
     ///
     /// Extracted from the handler body (not copied) so the managed
@@ -6549,6 +6701,7 @@ impl ChatRequestParams {
                 grammar: self.grammar,
                 schema_in_prompt: self.schema_in_prompt,
                 include_reasoning: self.include_reasoning,
+                reasoning_effort: self.reasoning_effort,
                 routing_key: self.routing_key.clone(),
                 prompt_cache_key: self.prompt_cache_key.clone(),
                 tools: self.tools,
@@ -6728,8 +6881,9 @@ fn decode_video_data_uri(value: &serde_json::Value) -> Result<(String, String), 
 ///   ``json_object`` (loose JSON) translates to a built-in generic
 ///   schema (``{"type": "object", ...}``).
 /// * ``tools`` / ``tool_choice`` / ``parallel_tool_calls`` — validated and
-///   forwarded; ``function.parameters`` is run through the JSON-Schema
-///   safety walker (see the `ChatRequestParams` field docs above).
+///   forwarded; ``function.parameters`` is checked by
+///   :func:`grammar::validate_tool_parameters` (see the `ChatRequestParams`
+///   field docs above).
 /// * ``logprobs`` / ``top_logprobs`` — validated and forwarded; the worker
 ///   emits per-token log-probabilities via SGLang ``return_logprob`` and
 ///   the gateway plumbs them onto each chunk / the aggregate body.
@@ -6741,6 +6895,9 @@ fn decode_video_data_uri(value: &serde_json::Value) -> Result<(String, String), 
 ///   ``stream`` / ``stream_options``.
 /// * ``user`` (debug-log only), ``safety_identifier`` (silent),
 ///   ``prompt_cache_key`` (plumbed), ``routing_key`` (plumbed)
+/// * ``metadata`` (object), ``store`` (boolean), ``service_tier`` (string) —
+///   accepted for OpenAI SDK compatibility and ignored: type-checked, never
+///   forwarded, no effect on the request.
 ///
 /// Any field outside this set surfaces as 400 with
 /// ``code: "unsupported_field"`` and ``param`` set to the offending field
@@ -7571,6 +7728,29 @@ fn chat_params_from_json(body: &serde_json::Value) -> ChatParamsResult {
     // (decision 0.2 in plan §0). We just acknowledge its presence by
     // not rejecting it.
     let _ = obj.get("safety_identifier");
+    // ``metadata`` / ``store`` / ``service_tier`` — standard OpenAI SDK
+    // clients send these and SIE has no use for them. They are
+    // type-checked, then dropped: never forwarded to the worker.
+    for (fname, well_typed, expected) in [
+        (
+            "metadata",
+            serde_json::Value::is_object as fn(&serde_json::Value) -> bool,
+            "an object",
+        ),
+        ("store", serde_json::Value::is_boolean, "a boolean"),
+        ("service_tier", serde_json::Value::is_string, "a string"),
+    ] {
+        if obj
+            .get(fname)
+            .is_some_and(|v| !v.is_null() && !well_typed(v))
+        {
+            return bad(
+                &format!("'{fname}' must be {expected}"),
+                Some(fname),
+                oai_code::INVALID_REQUEST,
+            );
+        }
+    }
     // ``seed`` — validate once across every generation route and preserve the
     // signed value on the worker wire. ``null`` and absent are both no-ops.
     let seed = match parse_seed_field(obj.get("seed")) {
@@ -7745,11 +7925,7 @@ fn chat_params_from_json(body: &serde_json::Value) -> ChatParamsResult {
         "function_call",
         "modalities",
         "audio",
-        "metadata",
-        "store",
-        "service_tier",
         "prediction",
-        "reasoning_effort",
         "verbosity",
     ] {
         if obj.contains_key(fname) {
@@ -7826,6 +8002,21 @@ fn chat_params_from_json(body: &serde_json::Value) -> ChatParamsResult {
             );
         }
     };
+    let reasoning_effort = match obj.get("reasoning_effort") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(value))
+            if REASONING_EFFORT_VALUES.contains(&value.as_str()) =>
+        {
+            Some(value.clone())
+        }
+        Some(_) => {
+            return bad(
+                &reasoning_effort_malformed_message(),
+                Some("reasoning_effort"),
+                oai_code::INVALID_REQUEST,
+            );
+        }
+    };
     // ``tool_choice`` without ``tools`` is meaningless; OpenAI itself
     // returns a 400 in that case. We mirror the behaviour so SDKs that
     // accidentally send ``tool_choice: "auto"`` on a plain chat call
@@ -7858,12 +8049,7 @@ fn chat_params_from_json(body: &serde_json::Value) -> ChatParamsResult {
     // the combination early with a clear 400 rather than letting the
     // worker silently drop one. ``"auto"`` / ``"none"`` don't force a
     // grammar, so they remain compatible with ``response_format``.
-    let tool_choice_forces = match &tool_choice {
-        Some(serde_json::Value::String(s)) => s == "required",
-        Some(serde_json::Value::Object(_)) => true, // named {type:function,function:{name}}
-        _ => false,
-    };
-    if tool_choice_forces && grammar.is_some() {
+    if tool_choice_forces(tool_choice.as_ref()) && grammar.is_some() {
         return bad(
             "'tool_choice' (\"required\" or a named function) cannot be combined with \
              'response_format' — both constrain decoding",
@@ -7892,6 +8078,9 @@ fn chat_params_from_json(body: &serde_json::Value) -> ChatParamsResult {
         "lora_adapter",
         "user",
         "safety_identifier",
+        "metadata",
+        "store",
+        "service_tier",
         "seed",
         "logprobs",
         "top_logprobs",
@@ -7901,6 +8090,7 @@ fn chat_params_from_json(body: &serde_json::Value) -> ChatParamsResult {
         "response_format",
         "schema_in_prompt",
         "include_reasoning",
+        "reasoning_effort",
         "stream",
         "tools",
         "tool_choice",
@@ -7953,6 +8143,7 @@ fn chat_params_from_json(body: &serde_json::Value) -> ChatParamsResult {
         grammar,
         schema_in_prompt,
         include_reasoning,
+        reasoning_effort,
         stream,
         stream_include_usage,
         tools,
@@ -7977,10 +8168,11 @@ fn chat_params_from_json(body: &serde_json::Value) -> ChatParamsResult {
 ///   description?: string, parameters?: object}}``.
 /// * ``function.name`` must match the OpenAI pattern
 ///   ``^[a-zA-Z0-9_-]{1,64}$``.
-/// * ``function.parameters`` (when present) is run through the shared
-///   JSON-Schema safety walker so the same depth / size / unsupported-
-///   keyword caps that apply to ``response_format.json_schema`` also
-///   apply here.
+/// * ``function.parameters`` (when present) is checked as sent by
+///   :func:`grammar::validate_tool_parameters`: the same size, depth,
+///   node and unsupported-keyword caps as ``response_format.json_schema``,
+///   but without ``$ref`` expansion, since tool schemas are never
+///   compiled into a grammar.
 ///
 /// Returns the original `Vec<Value>` (one entry per tool) on success
 /// so the caller can plumb it verbatim through the wire envelope —
@@ -8081,29 +8273,40 @@ fn validate_chat_tools(v: &serde_json::Value) -> Result<Vec<serde_json::Value>, 
                 ));
             }
         }
+        if let Some(strict) = func.get("strict") {
+            if !strict.is_boolean() && !strict.is_null() {
+                return Err(bad(
+                    format!("tools[{i}].function.strict must be a boolean"),
+                    &format!("tools[{i}].function.strict"),
+                    oai_code::INVALID_REQUEST,
+                ));
+            }
+        }
         if let Some(params) = func.get("parameters") {
             if !params.is_null() {
-                // Re-use the same JSON-Schema safety walker that
-                // ``response_format.json_schema`` runs. We wrap the
-                // schema in the ``{json_schema: <schema>}`` envelope
-                // ``parse_grammar`` expects.
-                let wrapped = serde_json::json!({"json_schema": params});
-                match super::grammar::parse_grammar(&wrapped) {
-                    super::grammar::GrammarParseResult::Ok(_) => {}
-                    super::grammar::GrammarParseResult::Err(_) => {
-                        return Err(bad(
-                            format!(
-                                "tools[{i}].function.parameters failed JSON-Schema safety caps"
-                            ),
-                            &format!("tools[{i}].function.parameters"),
-                            oai_code::INVALID_REQUEST,
-                        ));
-                    }
+                let path = format!("tools[{i}].function.parameters");
+                if let Err(rejection) = super::grammar::validate_tool_parameters(params, &path) {
+                    return Err(bad(
+                        format!("{path}: {}", rejection.message),
+                        &rejection.param,
+                        rejection.code,
+                    ));
                 }
             }
         }
     }
     Ok(arr.clone())
+}
+
+/// Whether a validated OpenAI ``tool_choice`` forces a call: ``"required"`` or a
+/// named function ``{type:"function", function:{name}}``. The worker compiles a
+/// forcing grammar for either.
+fn tool_choice_forces(tool_choice: Option<&serde_json::Value>) -> bool {
+    match tool_choice {
+        Some(serde_json::Value::String(choice)) => choice == "required",
+        Some(serde_json::Value::Object(_)) => true,
+        _ => false,
+    }
 }
 
 /// Validate OpenAI ``tool_choice``: ``"auto"`` / ``"none"`` /
@@ -8156,6 +8359,20 @@ fn validate_chat_tool_choice(v: &serde_json::Value) -> Result<serde_json::Value,
         ));
     }
     Ok(v.clone())
+}
+
+/// Every ``response_format.type`` [`translate_response_format`] accepts, in
+/// the order its refusals list them. Keep in step with its match arms.
+const RESPONSE_FORMAT_TYPES: &[&str] = &["json_schema", "json_object", "regex", "grammar"];
+
+/// [`RESPONSE_FORMAT_TYPES`] as the refusal message lists them:
+/// ``"json_schema", "json_object", "regex", "grammar"``.
+fn supported_response_format_types() -> String {
+    RESPONSE_FORMAT_TYPES
+        .iter()
+        .map(|t| format!("{t:?}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Translate the OpenAI ``response_format`` field into a
@@ -8282,14 +8499,20 @@ fn translate_response_format(
         }
         "" => {
             return Err(bad(
-                "'response_format.type' is required".to_string(),
+                format!(
+                    "'response_format.type' is required; supported types: {}",
+                    supported_response_format_types()
+                ),
                 "response_format.type",
                 oai_code::INVALID_REQUEST,
             ));
         }
         other => {
             return Err(bad(
-                format!("'response_format.type' = {other:?} is not supported"),
+                format!(
+                    "'response_format.type' = {other:?} is not supported; supported types: {}",
+                    supported_response_format_types()
+                ),
                 "response_format.type",
                 oai_code::UNSUPPORTED_FIELD,
             ));
@@ -8326,7 +8549,10 @@ fn translate_response_format(
     if let Some(s) = js.get("strict") {
         wrapped.insert("strict".to_string(), s.clone());
     }
-    match super::grammar::parse_grammar(&serde_json::Value::Object(wrapped)) {
+    match super::grammar::parse_grammar_at(
+        &serde_json::Value::Object(wrapped),
+        "response_format.json_schema.schema",
+    ) {
         super::grammar::GrammarParseResult::Ok(g) => {
             // ``parse_grammar`` builds a :class:`GrammarSpec` from the
             // wrapped form. Re-attach the OpenAI label/strict in case
@@ -8537,11 +8763,9 @@ pub(crate) fn resolve_model_and_bundle(
     {
         return Err((
             StatusCode::NOT_FOUND,
-            Json(json_openai_error(
-                format!("Model '{model_spec}' not found"),
-                oai_type::MODEL_NOT_FOUND,
-                Some("model"),
-                oai_code::MODEL_NOT_FOUND,
+            Json(unknown_model_openai_body(
+                model_spec,
+                &not_found_hint(state, ext, model_spec),
             )),
         )
             .into_response());
@@ -8605,13 +8829,11 @@ pub(crate) fn resolve_model_and_bundle(
     } else if state.model_registry.has_any_models() {
         return Err((
             StatusCode::NOT_FOUND,
-            Json(json_openai_error(
-                // The caller's string, never the resolved one — see the
-                // visibility gate above (#2542).
-                format!("Model '{model_spec}' not found"),
-                oai_type::MODEL_NOT_FOUND,
-                Some("model"),
-                oai_code::MODEL_NOT_FOUND,
+            // The caller's string, never the resolved one — see the
+            // visibility gate above (#2542).
+            Json(unknown_model_openai_body(
+                model_spec,
+                &not_found_hint(state, ext, model_spec),
             )),
         )
             .into_response());
@@ -9509,17 +9731,25 @@ async fn proxy_chat_inner(
     // DISPLAY id (``model_name``) stays the requested model for the response
     // body, success metrics, and audit log. Equal to ``model_name`` unless a
     // grammar is present and a variant exists. See ``route_grammar_to_profile``.
+    // A forced ``tool_choice`` or a ``strict`` tool also compiles a grammar on
+    // the worker (see ``ChatRequestParams::tools_require_grammar``).
     let mut dispatch_model = model_name.clone();
-    if params.grammar.is_some() {
+    let constrains_decoding = params.constrains_decoding();
+    if constrains_decoding {
         if let Err(unavailable) =
             route_grammar_to_profile(&state.model_registry, &mut dispatch_model)
         {
+            let param = if params.grammar.is_some() {
+                "response_format"
+            } else {
+                "tools"
+            };
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json_openai_error(
                     unavailable.message(&model_name),
                     oai_type::INVALID_REQUEST,
-                    Some("response_format"),
+                    Some(param),
                     oai_code::UNSUPPORTED_FIELD,
                 )),
             )
@@ -9527,6 +9757,11 @@ async fn proxy_chat_inner(
         }
     }
     ServingDisclosure::record(&state, &parts.extensions, &dispatch_model);
+    if let Some(response) =
+        unsupported_operation_response(&state, "chat", "generate", &dispatch_model, &model_name)
+    {
+        return response;
+    }
 
     // -- per-request max_output_tokens cap from model config + grammar capability.
     //    Gates resolve against the routed DISPATCH model so the profile-scoped
@@ -9605,6 +9840,20 @@ async fn proxy_chat_inner(
                     .into_response();
             }
         }
+        if let Some(value) = params.reasoning_effort.as_deref() {
+            if let Some(message) = info.reasoning_effort_refusal(value, &model_name) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json_openai_error(
+                        message,
+                        oai_type::INVALID_REQUEST,
+                        Some("reasoning_effort"),
+                        oai_code::UNSUPPORTED_FIELD,
+                    )),
+                )
+                    .into_response();
+            }
+        }
         // Vision capability gate. ``image_url`` content parts were decoded
         // into ``ChatMessage.images`` capability-agnostically (the model
         // wasn't resolved yet); reject here unless the model YAML declares
@@ -9674,6 +9923,17 @@ async fn proxy_chat_inner(
             )),
         )
             .into_response();
+    } else if params.reasoning_effort.is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json_openai_error(
+                format!("Model '{model_name}' does not support reasoning_effort"),
+                oai_type::INVALID_REQUEST,
+                Some("reasoning_effort"),
+                oai_code::UNSUPPORTED_FIELD,
+            )),
+        )
+            .into_response();
     } else if params
         .messages
         .iter()
@@ -9733,7 +9993,7 @@ async fn proxy_chat_inner(
         &params.model,
         &model_name,
         &dispatch_model,
-        if params.grammar.is_some() {
+        if constrains_decoding {
             GenerationRequestIntent::Grammar
         } else {
             GenerationRequestIntent::Default
@@ -10386,6 +10646,11 @@ async fn proxy_completions_inner(state: Arc<AppState>, req: Request) -> Response
             Err(resp) => return resp,
         };
     ServingDisclosure::record(&state, &parts.extensions, &model_name);
+    if let Some(response) =
+        unsupported_operation_response(&state, "chat", "generate", &model_name, &model_name)
+    {
+        return response;
+    }
     let (explicit_bundle_override, _) =
         resolve_model_spec_with_aliases(&state.config.model_aliases, &params.model, |model| {
             state.model_registry.resolve_canonical_model_name(model)
@@ -10516,642 +10781,6 @@ async fn proxy_completions_inner(state: Arc<AppState>, req: Request) -> Response
         event: "proxy_request".to_string(),
         method: "POST".to_string(),
         endpoint: "completions".to_string(),
-        status: 200,
-        token_id,
-        model: model_name.clone(),
-        pool: effective_pool.clone(),
-        gpu: gpu.clone(),
-        worker: format!("queue:{request_id}"),
-        latency_ms: elapsed.as_millis() as u64,
-        body_bytes: content_length,
-    });
-
-    let mut response = Response::builder()
-        .status(StatusCode::OK)
-        .body(Body::from(body_bytes))
-        .unwrap();
-    let h = response.headers_mut();
-    h.insert(
-        HeaderName::from_static("content-type"),
-        HeaderValue::from_static("application/json"),
-    );
-    h.insert(
-        HeaderName::from_static("x-sie-version"),
-        HeaderValue::from_static(GATEWAY_VERSION),
-    );
-    insert_buffered_generation_model_revision_header(
-        h,
-        model_revision.as_deref(),
-        &bundle_config_hash,
-        &outcome,
-    );
-    insert_stream_execution_identity_header(h, &outcome);
-    insert_stream_execution_binding_header(h, &outcome);
-    if let Ok(val) = HeaderValue::from_str(&request_id) {
-        h.insert(HeaderName::from_static("x-sie-request-id"), val);
-    }
-    insert_duration_header(h, "x-queue-publish-time", publish_elapsed);
-    insert_duration_header(h, "x-queue-wait-time", wait_elapsed);
-    response
-}
-
-/// Parsed, validated `/v1/responses` (OpenAI Responses API) request. MVP scope:
-/// a single string `input` (raw prompt continuation), non-streaming.
-struct ResponsesParams {
-    model: String,
-    /// Either a raw string prompt or a list of role/content messages.
-    input: publisher::GenerateInput,
-    max_new_tokens: u32,
-    temperature: Option<f32>,
-    top_p: Option<f32>,
-    seed: Option<i64>,
-}
-
-impl ResponsesParams {
-    /// The EXACT `WorkParams` a validated `/v1/responses` body dispatches with.
-    /// Extracted (not copied) for the same reason as
-    /// [`ChatRequestParams::into_work_params`] — see #2435.
-    fn into_work_params(self) -> publisher::WorkParams {
-        publisher::WorkParams {
-            generate: Some(publisher::GenerateParams {
-                input: self.input,
-                max_new_tokens: self.max_new_tokens,
-                temperature: self.temperature,
-                top_p: self.top_p,
-                seed: self.seed,
-                ..Default::default()
-            }),
-            ..Default::default()
-        }
-    }
-}
-
-enum ResponsesParamsResult {
-    Ok(ResponsesParams),
-    Err(Response),
-}
-
-/// The `(model, WorkParams)` a `/v1/responses` body dispatches with. See
-/// [`chat_completions_dispatch_inputs`], including the `dead_code` note.
-#[allow(clippy::result_large_err, dead_code)]
-pub fn responses_dispatch_inputs(
-    body: &serde_json::Value,
-) -> Result<(String, publisher::WorkParams), Response> {
-    match responses_params_from_json(body) {
-        ResponsesParamsResult::Ok(params) => {
-            let model = params.model.clone();
-            Ok((model, params.into_work_params()))
-        }
-        ResponsesParamsResult::Err(response) => Err(response),
-    }
-}
-
-/// Parse + validate a `/v1/responses` body. MVP: a string `input` or a
-/// list of role/content messages, non-streaming. Out of scope per
-/// ADR-0001: tools, stateful threading (`previous_response_id`), reasoning,
-/// background, metadata, instructions, multimodal content parts.
-///
-/// Validation is strict (H2 hardening): unrecognized top-level fields,
-/// known-out-of-scope fields, missing roles, non-text content parts,
-/// and present-but-wrong-type sampler / token-cap values all surface as
-/// 400 rather than being silently coerced or dropped.
-fn responses_params_from_json(body: &serde_json::Value) -> ResponsesParamsResult {
-    let bad = |msg: &str, param: Option<&str>, code: &'static str| {
-        ResponsesParamsResult::Err(
-            (
-                StatusCode::BAD_REQUEST,
-                Json(json_openai_error(
-                    msg.to_string(),
-                    oai_type::INVALID_REQUEST,
-                    param,
-                    code,
-                )),
-            )
-                .into_response(),
-        )
-    };
-    let Some(obj) = body.as_object() else {
-        return bad(
-            "request body must be a JSON object",
-            None,
-            oai_code::INVALID_REQUEST,
-        );
-    };
-
-    // -- explicit reject-list: known-out-of-scope Responses fields. ADR-0001
-    //    scopes the Responses MVP to a stateless, single-turn, text-only
-    //    surface. Anything else surfaces as ``unsupported_field`` so SDKs
-    //    that target the wider OpenAI Responses spec fail loudly rather
-    //    than silently losing context.
-    for &fname in &[
-        "previous_response_id",
-        "tools",
-        "tool_choice",
-        "reasoning",
-        "background",
-        "metadata",
-        "instructions",
-    ] {
-        if obj.contains_key(fname) {
-            return bad(
-                &format!("'{fname}' is not supported by this endpoint"),
-                Some(fname),
-                oai_code::UNSUPPORTED_FIELD,
-            );
-        }
-    }
-
-    let model = match obj.get("model").and_then(|v| v.as_str()) {
-        Some(m) if !m.is_empty() => m.to_string(),
-        _ => {
-            return bad(
-                "field \"model\" is required",
-                Some("model"),
-                oai_code::INVALID_REQUEST,
-            )
-        }
-    };
-
-    // The stateless Responses MVP accepts ordinary text messages only.
-    // Tool outputs require the wider Responses item/tool contract, which is
-    // explicitly out of scope here. ``developer`` normalizes to ``system``.
-    const ALLOWED_ROLES: &[&str] = &["system", "user", "assistant", "developer"];
-
-    let input = match obj.get("input") {
-        Some(serde_json::Value::String(s)) => {
-            publisher::GenerateInput::Prompt { prompt: s.clone() }
-        }
-        // Responses array input: a list of {role, content} items. content
-        // is a string or a list of text parts; non-text parts reject.
-        Some(serde_json::Value::Array(items)) => {
-            if items.is_empty() {
-                return bad(
-                    "'input' array must not be empty",
-                    Some("input"),
-                    oai_code::INVALID_REQUEST,
-                );
-            }
-            let mut messages: Vec<publisher::ChatMessage> = Vec::with_capacity(items.len());
-            for (i, item) in items.iter().enumerate() {
-                let Some(o) = item.as_object() else {
-                    return bad(
-                        &format!("input[{i}] must be an object"),
-                        Some("input"),
-                        oai_code::INVALID_REQUEST,
-                    );
-                };
-                for key in o.keys() {
-                    if !matches!(key.as_str(), "role" | "content") {
-                        let param = format!("input[{i}].{key}");
-                        return bad(
-                            &format!("'{param}' is not supported by this endpoint"),
-                            Some(&param),
-                            oai_code::UNSUPPORTED_FIELD,
-                        );
-                    }
-                }
-                let role = match o.get("role").and_then(|v| v.as_str()) {
-                    Some("developer") => "system".to_string(),
-                    Some(r) if ALLOWED_ROLES.contains(&r) => r.to_string(),
-                    Some(other) => {
-                        return bad(
-                            &format!(
-                                "input[{i}].role must be one of {ALLOWED_ROLES:?}, got {other:?}"
-                            ),
-                            Some(&format!("input[{i}].role")),
-                            oai_code::INVALID_REQUEST,
-                        );
-                    }
-                    None => {
-                        return bad(
-                            &format!("input[{i}].role is required and must be a string"),
-                            Some(&format!("input[{i}].role")),
-                            oai_code::INVALID_REQUEST,
-                        );
-                    }
-                };
-                let content = match o.get("content") {
-                    Some(serde_json::Value::String(s)) => s.clone(),
-                    Some(serde_json::Value::Array(parts)) => {
-                        // Strict validation: each part must be a text part
-                        // with a string ``text`` field. Non-text parts
-                        // (image_url / input_image / etc.) reject;
-                        // missing-or-non-string ``text`` rejects.
-                        let mut text = String::new();
-                        for (j, p) in parts.iter().enumerate() {
-                            let Some(part_obj) = p.as_object() else {
-                                return bad(
-                                    &format!("input[{i}].content[{j}] must be an object"),
-                                    Some(&format!("input[{i}].content[{j}]")),
-                                    oai_code::INVALID_REQUEST,
-                                );
-                            };
-                            for key in part_obj.keys() {
-                                if !matches!(key.as_str(), "type" | "text") {
-                                    let param = format!("input[{i}].content[{j}].{key}");
-                                    return bad(
-                                        &format!("'{param}' is not supported by this endpoint"),
-                                        Some(&param),
-                                        oai_code::UNSUPPORTED_FIELD,
-                                    );
-                                }
-                            }
-                            let ptype = match part_obj.get("type").and_then(|v| v.as_str()) {
-                                Some(t) => t,
-                                None => {
-                                    return bad(
-                                        &format!(
-                                            "input[{i}].content[{j}].type is required and must be a string"
-                                        ),
-                                        Some(&format!("input[{i}].content[{j}].type")),
-                                        oai_code::INVALID_REQUEST,
-                                    );
-                                }
-                            };
-                            if !matches!(ptype, "text" | "input_text" | "output_text") {
-                                return bad(
-                                    &format!(
-                                        "input[{i}].content[{j}]: unsupported content part type '{ptype}'"
-                                    ),
-                                    Some(&format!("input[{i}].content[{j}].type")),
-                                    oai_code::UNSUPPORTED_FIELD,
-                                );
-                            }
-                            match part_obj.get("text") {
-                                Some(serde_json::Value::String(t)) => text.push_str(t),
-                                Some(_) => {
-                                    return bad(
-                                        &format!("input[{i}].content[{j}].text must be a string"),
-                                        Some(&format!("input[{i}].content[{j}].text")),
-                                        oai_code::INVALID_REQUEST,
-                                    );
-                                }
-                                None => {
-                                    return bad(
-                                        &format!(
-                                            "input[{i}].content[{j}].text is required for text content parts"
-                                        ),
-                                        Some(&format!("input[{i}].content[{j}].text")),
-                                        oai_code::INVALID_REQUEST,
-                                    );
-                                }
-                            }
-                        }
-                        text
-                    }
-                    _ => {
-                        return bad(
-                            &format!("input[{i}].content must be a string or text parts"),
-                            Some(&format!("input[{i}].content")),
-                            oai_code::INVALID_REQUEST,
-                        );
-                    }
-                };
-                messages.push(publisher::ChatMessage {
-                    role,
-                    content,
-                    tool_calls: None,
-                    tool_call_id: None,
-                    // Responses-API path is text-only for now; vision arrives
-                    // via /v1/chat/completions (the cut-your-bill skill surface).
-                    images: None,
-                    content_parts: None,
-                    videos: None,
-                });
-            }
-            publisher::GenerateInput::Messages { messages }
-        }
-        _ => {
-            return bad(
-                "field \"input\" is required (a string or a list of messages)",
-                Some("input"),
-                oai_code::INVALID_REQUEST,
-            );
-        }
-    };
-
-    // ``stream`` must be a boolean when present. ``true`` is rejected
-    // (streaming responses unimplemented); non-bool values reject as
-    // a type error rather than silently coercing.
-    match obj.get("stream") {
-        None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false)) => {}
-        Some(serde_json::Value::Bool(true)) => {
-            return bad(
-                "streaming is not yet supported on /v1/responses; use stream:false",
-                Some("stream"),
-                oai_code::UNSUPPORTED_FIELD,
-            );
-        }
-        Some(_) => {
-            return bad(
-                "'stream' must be a boolean",
-                Some("stream"),
-                oai_code::INVALID_REQUEST,
-            );
-        }
-    }
-
-    // Responses uses ``max_output_tokens``; default to 16 to mirror completions.
-    let max_new_tokens = match obj.get("max_output_tokens") {
-        None | Some(serde_json::Value::Null) => 16u32,
-        Some(v) => match v.as_u64() {
-            Some(n) if (1..=u32::MAX as u64).contains(&n) => n as u32,
-            _ => {
-                return bad(
-                    "'max_output_tokens' must be a positive integer",
-                    Some("max_output_tokens"),
-                    oai_code::INVALID_REQUEST,
-                )
-            }
-        },
-    };
-
-    // -- samplers: reject present-but-invalid values rather than silently
-    //    dropping them on the floor.
-    let temperature = match obj.get("temperature") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(v) => match v.as_f64() {
-            Some(f) if f.is_finite() && f >= 0.0 && f <= f32::MAX as f64 => Some(f as f32),
-            _ => {
-                return bad(
-                    "'temperature' must be a finite number >= 0",
-                    Some("temperature"),
-                    oai_code::INVALID_REQUEST,
-                );
-            }
-        },
-    };
-    let top_p = match obj.get("top_p") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(v) => match v.as_f64() {
-            Some(f) if f.is_finite() && f > 0.0 && f <= 1.0 => Some(f as f32),
-            _ => {
-                return bad(
-                    "'top_p' must be a number in (0, 1]",
-                    Some("top_p"),
-                    oai_code::INVALID_REQUEST,
-                );
-            }
-        },
-    };
-    let seed = match parse_seed_field(obj.get("seed")) {
-        Ok(seed) => seed,
-        Err(resp) => return ResponsesParamsResult::Err(resp),
-    };
-
-    // -- allow-list: anything else surfaces as ``unsupported_field``.
-    const ACCEPTED: &[&str] = &[
-        "model",
-        "input",
-        "max_output_tokens",
-        "temperature",
-        "top_p",
-        "seed",
-        "stream",
-    ];
-    for key in obj.keys() {
-        if !ACCEPTED.contains(&key.as_str()) {
-            return bad(
-                &format!("'{key}' is not supported by this endpoint"),
-                Some(key),
-                oai_code::UNSUPPORTED_FIELD,
-            );
-        }
-    }
-
-    ResponsesParamsResult::Ok(ResponsesParams {
-        model,
-        input,
-        max_new_tokens,
-        temperature,
-        top_p,
-        seed,
-    })
-}
-
-/// Responses-API usage block. `input_tokens_details.cached_tokens` appears
-/// only when the worker reported a prefix-cache count.
-fn responses_usage(usage: &crate::queue::streaming::UsageBlock) -> Value {
-    let mut body = json!({
-        "input_tokens": usage.prompt_tokens,
-        "output_tokens": usage.completion_tokens,
-        "total_tokens": usage.total_tokens,
-    });
-    if let Some(cached) = usage.cached_prompt_tokens() {
-        body["input_tokens_details"] = json!({ "cached_tokens": cached });
-    }
-    body
-}
-
-/// Build the OpenAI Responses `response` body from the aggregated outcome.
-#[allow(clippy::result_large_err)]
-fn build_responses_body(
-    model: &str,
-    request_id: &str,
-    outcome: &crate::queue::streaming::StreamOutcome,
-) -> Result<Vec<u8>, Response> {
-    let Some(usage) = outcome.usage.as_ref() else {
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json_openai_error(
-                "worker terminal chunk omitted required 'usage' block",
-                oai_type::SERVER_ERROR,
-                None,
-                oai_code::MALFORMED_WORKER_RESPONSE,
-            )),
-        )
-            .into_response());
-    };
-    let created = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let body = json!({
-        "id": format!("resp-{}", request_id),
-        "object": "response",
-        "created_at": created,
-        "model": model,
-        "status": "completed",
-        "output": [{
-            "type": "message",
-            "id": format!("msg-{}", request_id),
-            "role": "assistant",
-            "status": "completed",
-            "content": [{
-                "type": "output_text",
-                "text": outcome.text,
-                "annotations": [],
-            }],
-        }],
-        "usage": responses_usage(usage),
-    });
-    Ok(serde_json::to_vec(&body).unwrap_or_default())
-}
-
-#[utoipa::path(
-    post,
-    path = "/v1/responses",
-    tag = "inference",
-    description = "OpenAI Responses API (MVP): string input, non-streaming.",
-    responses(
-        (status = 200, description = "Response object"),
-        (status = 400, description = "Invalid or unsupported request", body = crate::openapi::OpenAIErrorEnvelope),
-        (status = 404, description = "Model not found", body = crate::openapi::OpenAIErrorEnvelope),
-        (status = 413, description = "Request body is too large", body = crate::openapi::OpenAIErrorEnvelope),
-        (status = 500, description = "Worker emitted malformed response", body = crate::openapi::OpenAIErrorEnvelope),
-        (status = 503, description = "Provisioning in progress, queue unavailable, or model loading", body = crate::openapi::OpenAIErrorEnvelope),
-    )
-)]
-/// `/v1/responses` — OpenAI Responses API (MVP). String `input` → raw-prompt
-/// generation via the shared resolve+drive helpers; `response`-shaped body.
-pub async fn proxy_responses(State(state): State<Arc<AppState>>, mut req: Request) -> Response {
-    if let Some(response) = invalid_remote_header_response("generate", req.headers()) {
-        return response;
-    }
-    let disclosure = ServingDisclosure::install(&mut req);
-    let fallback = FallbackAttempt::install(&mut req);
-    let mut response = proxy_responses_inner(state, req).await;
-    disclosure.stamp(response.status(), response.headers_mut());
-    fallback.finish(response)
-}
-
-async fn proxy_responses_inner(state: Arc<AppState>, req: Request) -> Response {
-    check_sdk_version(req.headers());
-    let metric_labels_slot = req
-        .extensions()
-        .get::<telemetry::MetricLabelsSlot>()
-        .cloned();
-
-    let max_responses_body = compat_request_body_limit("/v1/responses");
-    let hdr = req.headers().clone();
-    let (parts, body) = req.into_parts(); // keep extensions (caller identity) for the #1841 gate
-    let body_bytes = match to_bytes(body, max_responses_body).await {
-        Ok(b) => b,
-        Err(e) => {
-            let (status, _, message) = request_body_error(&e, max_responses_body);
-            return (
-                status,
-                Json(json_openai_error(
-                    message,
-                    oai_type::INVALID_REQUEST,
-                    None,
-                    oai_code::INVALID_REQUEST,
-                )),
-            )
-                .into_response();
-        }
-    };
-    let body_json: serde_json::Value = match serde_json::from_slice(&body_bytes) {
-        Ok(v) => v,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json_openai_error(
-                    format!("invalid JSON: {e}"),
-                    oai_type::INVALID_REQUEST,
-                    None,
-                    oai_code::INVALID_REQUEST,
-                )),
-            )
-                .into_response();
-        }
-    };
-
-    let params = match responses_params_from_json(&body_json) {
-        ResponsesParamsResult::Ok(p) => p,
-        ResponsesParamsResult::Err(resp) => return resp,
-    };
-
-    let (model_name, bundle) =
-        match resolve_model_and_bundle(&state, &params.model, &parts.extensions) {
-            Ok(mb) => mb,
-            Err(resp) => return resp,
-        };
-    ServingDisclosure::record(&state, &parts.extensions, &model_name);
-    let (explicit_bundle_override, _) =
-        resolve_model_spec_with_aliases(&state.config.model_aliases, &params.model, |model| {
-            state.model_registry.resolve_canonical_model_name(model)
-        });
-    let ResolvedRoute {
-        dispatch_model,
-        require_execution_authority_v1,
-        fallback_reason,
-        physical_lane,
-        bundle,
-        gpu,
-        engine,
-        admission_pool,
-        effective_pool,
-        effective_machine_profile,
-        bundle_config_hash,
-        model_revision,
-        work_publisher: work_publisher_arc,
-        token_id,
-        content_length,
-    } = match resolve_generation_route(
-        &state,
-        &hdr,
-        &bundle,
-        &params.model,
-        &model_name,
-        &model_name,
-        GenerationRequestIntent::Default,
-        &explicit_bundle_override,
-        &parts.extensions,
-        !native_request_has_profile_selector(&body_bytes, false),
-        (params.max_new_tokens, "max_output_tokens"),
-        metric_labels_slot.as_ref(),
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(resp) => return resp,
-    };
-    let start = Instant::now();
-
-    let requested_model = params.model.clone();
-    let mut work_params = params.into_work_params();
-    work_params.require_execution_authority_v1 = require_execution_authority_v1;
-    work_params.fallback_reason = fallback_reason;
-
-    let driver = run_streaming_generate(
-        &state,
-        work_publisher_arc,
-        &physical_lane,
-        &requested_model,
-        &model_name,
-        &dispatch_model,
-        &bundle,
-        &engine,
-        &effective_machine_profile,
-        &effective_pool,
-        &admission_pool,
-        &bundle_config_hash,
-        &work_params,
-        RouteKind::Compatibility,
-    )
-    .await;
-    let StreamingDriverOk {
-        outcome,
-        request_id,
-        publish_elapsed,
-        wait_elapsed,
-    } = match driver {
-        Ok(ok) => ok,
-        Err(err) => return build_streaming_error_response(&err),
-    };
-    let elapsed = start.elapsed();
-
-    let body_bytes = match build_responses_body(&model_name, &request_id, &outcome) {
-        Ok(b) => b,
-        Err(resp) => return resp,
-    };
-
-    state.registry.record_request("queue").await;
-    emit_audit_log(AuditEntry {
-        event: "proxy_request".to_string(),
-        method: "POST".to_string(),
-        endpoint: "responses".to_string(),
         status: 200,
         token_id,
         model: model_name.clone(),
@@ -11322,7 +10951,7 @@ pub fn generation_timeout_config(
     }
 }
 
-/// ADR-0003 invariant: `overall >= first_chunk`. If a misconfiguration
+/// Invariant: `overall >= first_chunk`. If a misconfiguration
 /// declares the inverse, the first-chunk policy would be dead code (the
 /// overall deadline would fire before first-chunk could). The
 /// pure-function shape keeps the runtime guard testable without
@@ -11346,7 +10975,7 @@ pub(crate) fn enforce_first_chunk_invariant(
             overall_s = overall,
             "generation timeout misconfigured: first_chunk > overall; clamping first_chunk \
              to overall. Adjust the profile or env override so overall_timeout_s >= \
-             first_chunk_timeout_s (ADR-0003)."
+             first_chunk_timeout_s."
         );
         (overall, overall)
     } else {
@@ -11946,7 +11575,7 @@ fn alias_model_target(target: &str, requested_profile: Option<&str>) -> String {
 /// target, else the `__`->`/` form, else verbatim). The addition: an alias
 /// *target* may be a full `bundle:/org/model` spec, so an operator can pin a
 /// precision/profile bundle for a job alias — e.g. map `sql` to a BF16 bundle
-/// that avoids the FP8 SQL-accuracy regression (ADR 0001). An explicit caller
+/// that avoids an FP8 accuracy regression on SQL. An explicit caller
 /// bundle (`somebundle:/sql`) always wins over the alias's bundle.
 /// `pub` because it is THE definition of "which model does this string denote"
 /// for this gateway, and two surfaces outside the route need that definition:
@@ -11979,6 +11608,21 @@ pub fn resolve_model_spec_with_aliases(
         }
     }
     (req_bundle, model_name)
+}
+
+/// Whether `spec` names a configured job/friendly alias, matched exactly as
+/// [`resolve_model_spec_with_aliases`] matches it: a `bundle:/` prefix is
+/// dropped, then [`lookup_alias`] (lower case, then the base before a
+/// `:profile`) runs on the id as given and, when it contains `__`, on its
+/// `/` form. Unlike the resolution, the registry is never consulted, so the
+/// answer depends only on `spec` and the alias names.
+pub(crate) fn names_model_alias(
+    aliases: &std::collections::HashMap<String, String>,
+    spec: &str,
+) -> bool {
+    let (_bundle, model) = parse_model_spec(spec);
+    lookup_alias(aliases, &model).is_some()
+        || (model.contains("__") && lookup_alias(aliases, &model.replace("__", "/")).is_some())
 }
 
 /// `pub` for the same reason as [`resolve_model_spec_with_aliases`]: the
@@ -12305,7 +11949,25 @@ pub(crate) async fn translate_inner_compat_error(resp: Response) -> Response {
         .and_then(|m| m.as_str())
         .unwrap_or("internal server error")
         .to_string();
-    let mut out = (status, Json(embeddings_error(&sie_code, None, message))).into_response();
+    let mut body = embeddings_error(&sie_code, None, message);
+    // The inner `MODEL_NOT_FOUND` was built by this gateway for the same
+    // caller, so its `suggestions` are already limited to ids that caller may
+    // list. Carry them over; anything that is not a list of strings is dropped.
+    if sie_code == err_code::MODEL_NOT_FOUND {
+        let suggestions = parsed
+            .get("detail")
+            .or_else(|| parsed.get("error"))
+            .and_then(|d| d.get("suggestions"))
+            .and_then(Value::as_array)
+            .filter(|ids| !ids.is_empty() && ids.iter().all(Value::is_string));
+        if let (Some(ids), Some(error)) = (
+            suggestions,
+            body.get_mut("error").and_then(Value::as_object_mut),
+        ) {
+            error.insert("suggestions".to_string(), Value::Array(ids.clone()));
+        }
+    }
+    let mut out = (status, Json(body)).into_response();
     // Keep gateway-owned translation faults visible to metered compositions.
     *out.extensions_mut() = parts.extensions;
     for (k, v) in headers.iter() {
@@ -12755,6 +12417,7 @@ fn validate_queue_item_shapes(
             if !matches!(query, rmpv::Value::Map(_)) {
                 return Err("'query' must be an object".to_string().into());
             }
+            validate_item_text(query, "query")?;
         }
     }
 
@@ -12772,9 +12435,75 @@ fn validate_queue_item_shapes(
         }
         if endpoint == "extract" {
             validate_extract_item(item, index)?;
+        } else {
+            validate_item_text(item, &format!("items[{index}]"))?;
+        }
+        if endpoint == "encode" && !item_has_content(item) {
+            return Err(format!(
+                "items[{index}] has no content: set one of {}",
+                ITEM_CONTENT_FIELDS.join(", ")
+            )
+            .into());
         }
     }
 
+    Ok(())
+}
+
+/// Whether an item carries content the worker will keep. An item has content
+/// when `text` or a media field holds a non-null value. The worker reads
+/// `content` as an alias for `text` only when the item has no `text` key, so
+/// `content` counts only then. A MessagePack map may repeat a key and the
+/// worker keeps the last value, so the last entry of each key decides. An
+/// empty value (`""`, `[]`) counts as present and is left to the model to
+/// judge. Only encode is checked: some extractors read an item's `metadata`
+/// alone, and score items are left to the worker.
+fn item_has_content(item: &rmpv::Value) -> bool {
+    let Some(fields) = item.as_map() else {
+        return false;
+    };
+    let kept = |name: &str| {
+        fields
+            .iter()
+            .rev()
+            .find(|(key, _)| rmpv_key_eq(key, name))
+            .map(|(_, value)| value)
+    };
+    let text = match kept("text") {
+        Some(value) => !value.is_nil(),
+        None => kept(ITEM_TEXT_ALIAS).is_some_and(|value| !value.is_nil()),
+    };
+    text || ITEM_CONTENT_FIELDS
+        .iter()
+        .filter(|field| **field != "text")
+        .any(|field| kept(field).is_some_and(|value| !value.is_nil()))
+}
+
+/// Item fields that carry content. A body without `items` (or the `input` /
+/// `inputs` aliases) is read as a single item only when it has one of these;
+/// otherwise there is nothing to run and the request is refused at ingress.
+const ITEM_CONTENT_FIELDS: [&str; 5] = ["text", "images", "audio", "video", "document"];
+
+/// The worker reads `content` as an alias for `text` when `text` is absent, so
+/// it counts as item content wherever `ITEM_CONTENT_FIELDS` does.
+const ITEM_TEXT_ALIAS: &str = "content";
+
+const MISSING_ITEMS_MESSAGE: &str = "field 'items' is required";
+
+/// `Item.text` is `str | None` in the worker contract; any other type would
+/// only fail inside the adapter.
+fn validate_item_text(item: &rmpv::Value, path: &str) -> Result<(), String> {
+    let Some(fields) = item.as_map() else {
+        return Ok(());
+    };
+    // A MessagePack map may repeat a key, and the worker keeps the last value,
+    // so every `text` entry is checked, not only the first.
+    if fields
+        .iter()
+        .any(|(k, v)| rmpv_key_eq(k, "text") && !v.is_nil() && v.as_str().is_none())
+    {
+        return Err(format!("{path}.text must be a string or null"));
+    }
     Ok(())
 }
 
@@ -12934,8 +12663,13 @@ fn parse_queue_request_json(
                 serde_json::Value::Array(arr) => arr,
                 _ => return Err("'inputs' must be an array".to_string().into()),
             }
-        } else {
+        } else if map
+            .keys()
+            .any(|key| key == ITEM_TEXT_ALIAS || ITEM_CONTENT_FIELDS.contains(&key.as_str()))
+        {
             vec![parsed]
+        } else {
+            return Err(MISSING_ITEMS_MESSAGE.to_string().into());
         }
     } else {
         vec![parsed]
@@ -12998,6 +12732,13 @@ fn parse_queue_request_msgpack(
             rmpv::Value::Array(arr) => arr,
             _ => return Err("'inputs' must be an array".to_string().into()),
         }
+    } else if !map.iter().any(|(key, _)| {
+        rmpv_key_eq(key, ITEM_TEXT_ALIAS)
+            || ITEM_CONTENT_FIELDS
+                .iter()
+                .any(|field| rmpv_key_eq(key, field))
+    }) {
+        return Err(MISSING_ITEMS_MESSAGE.to_string().into());
     } else {
         // No recognised items key — treat the remaining map as a
         // single item. Rebuild the map value (the original was
@@ -14249,6 +13990,7 @@ fn generate_params_from_json(
         stream,
         lora_adapter,
         include_reasoning: None,
+        reasoning_effort: None,
         native_prompt: Some(true),
     }))
 }
@@ -14682,6 +14424,7 @@ fn generate_params_from_rmpv(
         stream,
         lora_adapter,
         include_reasoning: None,
+        reasoning_effort: None,
         native_prompt: Some(true),
     }))
 }
@@ -15463,7 +15206,7 @@ fn openai_embedding_items_to_data(
     responses(
         (status = 200, description = "OpenAI-compatible embeddings response", body = crate::openapi::OpenAIEmbeddingsListResponse),
         (status = 400, description = "Invalid request", body = crate::openapi::OpenAIErrorEnvelope),
-        (status = 401, description = "Missing or invalid bearer token", body = crate::openapi::StandardApiError),
+        (status = 401, description = "Missing or invalid bearer token", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 404, description = "Model not found", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 409, description = "Bundle override conflicts with model routing", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 413, description = "Request body too large", body = crate::openapi::OpenAIErrorEnvelope),
@@ -16298,6 +16041,7 @@ pub async fn proxy_moderations() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handlers::responses::proxy_responses;
     use crate::handlers::test_support::{
         TestGateway, HYBRID_GENERATE_MODEL, LOCAL_LANE, REMOTE_LANE,
     };
@@ -16911,9 +16655,16 @@ mod tests {
         let registry = ModelRegistry::new(bundles_dir.path(), models_dir.path(), true);
         assert!(!registry.has_any_models());
 
-        let default =
-            resolve_bundle_for_request(&registry, "org/model", "org/model", "", None, "encode")
-                .expect("empty registry + no override resolves");
+        let default = resolve_bundle_for_request(
+            &registry,
+            "org/model",
+            "org/model",
+            "",
+            None,
+            "encode",
+            &|_| NotFoundHint::Suggestions(Vec::new()),
+        )
+        .expect("empty registry + no override resolves");
         assert_eq!(default, "default");
 
         let overridden = resolve_bundle_for_request(
@@ -16923,6 +16674,7 @@ mod tests {
             "custom-bundle",
             None,
             "encode",
+            &|_| NotFoundHint::Suggestions(Vec::new()),
         )
         .expect("empty registry preserves caller bundle");
         assert_eq!(overridden, "custom-bundle");
@@ -17458,6 +17210,7 @@ mod tests {
             static_queue_pools: Vec::new(),
             model_aliases: std::collections::HashMap::new(),
             published_model_aliases: Default::default(),
+            retired_models: Default::default(),
             bundles_dir: bundles_dir.path().to_string_lossy().to_string(),
             models_dir: models_dir.path().to_string_lossy().to_string(),
             config_service_url: None,
@@ -17910,6 +17663,7 @@ mod tests {
                 max_output_tokens: None,
                 grammar_profile: None,
                 chat_template_kwargs: None,
+                reasoning_effort: None,
                 adapter_path: Some("sie_server.adapters.sentence_transformer:Adapter".to_string()),
                 max_batch_tokens: Some(4096),
                 compute_precision: None,
@@ -18661,6 +18415,198 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chat_reasoning_effort_is_refused_before_publication_or_reaches_the_worker() {
+        use crate::types::model::{ModelConfig, ProfileConfig};
+
+        let (state, probe) = mixed_governed_generation_state(false).await;
+        let body = |value: &str| {
+            json!({
+                "model": "org/g",
+                "messages": [{"role": "user", "content": "hello"}],
+                "max_tokens": 4,
+                "reasoning_effort": value,
+            })
+        };
+        let refused = proxy_chat(
+            State(Arc::clone(&state)),
+            json_request("/v1/chat/completions", body("low")),
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let error: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(refused.into_body(), 1 << 16)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(error["error"]["param"], "reasoning_effort");
+        assert_eq!(error["error"]["code"], "unsupported_field");
+        assert_eq!(
+            error["error"]["message"],
+            "Model 'org/g' does not support reasoning_effort"
+        );
+
+        let profile = ProfileConfig {
+            kv_budget_tokens: None,
+            max_output_tokens: None,
+            grammar_profile: None,
+            chat_template_kwargs: None,
+            reasoning_effort: None,
+            adapter_path: Some("sie_server.adapters.sentence_transformer:Adapter".to_string()),
+            max_batch_tokens: Some(4096),
+            compute_precision: None,
+            adapter_options: None,
+            extends: None,
+        };
+        let mut no_spec = profile.clone();
+        no_spec.adapter_options = Some(json!({"loadtime": {"speculative": {"enabled": false}}}));
+        let tasks: serde_json::Value = serde_saphyr::from_str(
+            "generate:\n  grammar_profile: no-spec\n  capabilities:\n    grammar: [json_schema]\n  reasoning_effort:\n    values:\n      low:\n        chat_template_kwargs:\n          reasoning_effort: low\n",
+        )
+        .unwrap();
+        state
+            .model_registry
+            .add_model_config_authoritative(ModelConfig {
+                name: "org/g".to_string(),
+                hf_revision: None,
+                description: None,
+                release_date: None,
+                routing: None,
+                adapter_module: None,
+                default_bundle: None,
+                pool: None,
+                profiles: [
+                    ("default".to_string(), profile),
+                    ("no-spec".to_string(), no_spec),
+                ]
+                .into_iter()
+                .collect(),
+                inputs: None,
+                max_sequence_length: None,
+                tasks: Some(tasks),
+            })
+            .expect("declared model");
+
+        let undeclared = proxy_chat(
+            State(Arc::clone(&state)),
+            json_request("/v1/chat/completions", body("high")),
+        )
+        .await;
+        assert_eq!(undeclared.status(), StatusCode::BAD_REQUEST);
+
+        *probe.worker_chunks.lock().unwrap() = vec![
+            reasoning_worker_chunk(0, json!({"text_delta": "Hi", "is_first": true})),
+            reasoning_worker_terminal(1, json!({})),
+        ];
+        let accepted = proxy_chat(
+            State(Arc::clone(&state)),
+            json_request("/v1/chat/completions", body("low")),
+        )
+        .await;
+        let status = accepted.status();
+        let text = String::from_utf8(
+            axum::body::to_bytes(accepted.into_body(), 1 << 16)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(
+            probe
+                .take_params()
+                .generate
+                .expect("generate")
+                .reasoning_effort
+                .as_deref(),
+            Some("low")
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_response_format_forwards_a_named_effort_beside_the_grammar_effort() {
+        use crate::types::model::{ModelConfig, ProfileConfig};
+
+        let (state, probe) = mixed_governed_generation_state(false).await;
+        let profile = ProfileConfig {
+            kv_budget_tokens: None,
+            max_output_tokens: None,
+            grammar_profile: None,
+            chat_template_kwargs: None,
+            reasoning_effort: None,
+            adapter_path: Some("sie_server.adapters.sentence_transformer:Adapter".to_string()),
+            max_batch_tokens: Some(4096),
+            compute_precision: None,
+            adapter_options: None,
+            extends: None,
+        };
+        let mut no_spec = profile.clone();
+        no_spec.adapter_options = Some(json!({"loadtime": {"speculative": {"enabled": false}}}));
+        let tasks: serde_json::Value = serde_saphyr::from_str(
+            "generate:\n  grammar_profile: no-spec\n  capabilities:\n    grammar: [json_schema]\n  reasoning_effort:\n    default: high\n    grammar: none\n    values:\n      none:\n        chat_template_kwargs:\n          reasoning_effort: none\n      high: {}\n",
+        )
+        .unwrap();
+        state
+            .model_registry
+            .add_model_config_authoritative(ModelConfig {
+                name: "org/g".to_string(),
+                hf_revision: None,
+                description: None,
+                release_date: None,
+                routing: None,
+                adapter_module: None,
+                default_bundle: None,
+                pool: None,
+                profiles: [
+                    ("default".to_string(), profile),
+                    ("no-spec".to_string(), no_spec),
+                ]
+                .into_iter()
+                .collect(),
+                inputs: None,
+                max_sequence_length: None,
+                tasks: Some(tasks),
+            })
+            .expect("declared model");
+        let body = |value: Option<&str>| {
+            let mut body = json!({
+                "model": "org/g",
+                "messages": [{"role": "user", "content": "hello"}],
+                "max_tokens": 4,
+                "response_format": {"type": "json_object"},
+            });
+            if let Some(value) = value {
+                body["reasoning_effort"] = json!(value);
+            }
+            body
+        };
+
+        for value in [Some("high"), Some("none"), None] {
+            *probe.worker_chunks.lock().unwrap() = vec![
+                reasoning_worker_chunk(0, json!({"text_delta": "{}", "is_first": true})),
+                reasoning_worker_terminal(1, json!({})),
+            ];
+            let accepted = proxy_chat(
+                State(Arc::clone(&state)),
+                json_request("/v1/chat/completions", body(value)),
+            )
+            .await;
+            let status = accepted.status();
+            let text = String::from_utf8(
+                axum::body::to_bytes(accepted.into_body(), 1 << 16)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert_eq!(status, StatusCode::OK, "{value:?}: {text}");
+            let generate = probe.take_params().generate.expect("generate");
+            assert!(generate.grammar.is_some(), "{value:?}");
+            assert_eq!(generate.reasoning_effort.as_deref(), value);
+        }
+    }
+
+    #[tokio::test]
     async fn chat_include_reasoning_keeps_each_candidate_reasoning_on_its_choice() {
         let (state, probe) = mixed_governed_generation_state(false).await;
         *probe.worker_chunks.lock().unwrap() = vec![
@@ -18725,6 +18671,10 @@ mod tests {
             if surface == "extract" {
                 // This transport authority test needs a valid extraction task.
                 raw = raw.replace("tasks:\n", "tasks:\n  extract: {}\n");
+            }
+            if matches!(surface, "score" | "rerank" | "rerank-v2") {
+                // Likewise a valid score task for the score surfaces.
+                raw = raw.replace("tasks:\n", "tasks:\n  score: {}\n");
             }
             if routed {
                 std::fs::write(
@@ -19946,6 +19896,470 @@ mod tests {
             hidden_body,
             String::from_utf8(absent_body.to_vec()).expect("utf8"),
             "hidden and absent must be one response"
+        );
+    }
+
+    /// A registry holding exactly `ids`, in temp dirs the CALLER owns (see
+    /// [`populated_registry`] for why the dirs must outlive the registry).
+    fn registry_with_models(
+        ids: &[&str],
+    ) -> (Arc<ModelRegistry>, tempfile::TempDir, tempfile::TempDir) {
+        let bundles_dir = tempfile::TempDir::new().unwrap();
+        let models_dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            bundles_dir.path().join("default.yaml"),
+            "name: default\nadapters:\n  - module\ndefault: true\n",
+        )
+        .unwrap();
+        for (index, id) in ids.iter().enumerate() {
+            std::fs::write(
+                models_dir.path().join(format!("model-{index}.yaml")),
+                format!(
+                    "sie_id: {id}\nprofiles:\n  default:\n    adapter_path: sie_server.adapters.sentence_transformer:Adapter\n"
+                ),
+            )
+            .unwrap();
+        }
+        let registry = Arc::new(ModelRegistry::new(
+            bundles_dir.path(),
+            models_dir.path(),
+            true,
+        ));
+        for id in ids {
+            assert!(registry.model_exists(id), "{id} must be registered");
+        }
+        (registry, bundles_dir, models_dir)
+    }
+
+    /// Hides every id under one organization prefix and shows the rest: one
+    /// caller's view of a deployment that also holds another tenant's models.
+    struct HidesOrganization(&'static str);
+    impl crate::server::ModelAccessPolicy for HidesOrganization {
+        fn visible(&self, resolved_model: &str, _ext: &axum::http::Extensions) -> bool {
+            !resolved_model.starts_with(self.0)
+        }
+    }
+
+    fn state_with_registry_hiding_org_42(registry: Arc<ModelRegistry>) -> AppState {
+        let pm = Arc::new(PoolManager::new(vec!["l4".to_string()]));
+        let mut state = admission_test_state(pm);
+        state.model_registry = registry;
+        state.model_access_policy = Some(
+            Arc::new(HidesOrganization("org-42/")) as Arc<dyn crate::server::ModelAccessPolicy>
+        );
+        state
+    }
+
+    async fn native_encode_not_found_body(state: &AppState, model: &str) -> String {
+        let response = match resolve_routing(
+            state,
+            &HeaderMap::new(),
+            &axum::http::Extensions::new(),
+            &format!("/v1/encode/{model}"),
+            "encode",
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("{model} must 404"),
+            Err(response) => *response,
+        };
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        String::from_utf8(body.to_vec()).expect("utf8")
+    }
+
+    async fn openai_not_found_body(state: &AppState, model: &str) -> String {
+        let response = match resolve_model_and_bundle(state, model, &axum::http::Extensions::new())
+        {
+            Ok(_) => panic!("{model} must 404"),
+            Err(response) => response,
+        };
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        String::from_utf8(body.to_vec()).expect("utf8")
+    }
+
+    /// The "Did you mean" hint keeps the no-oracle property. The same caller
+    /// sends the same strings to a deployment that holds another tenant's model
+    /// and to one that does not; every body must match on the native and the
+    /// OpenAI routes, and the hidden id must never be the hint.
+    ///
+    /// The strings cover both arms that build this 404. One under the hidden
+    /// organization is stopped by the visibility gate. One without it reaches
+    /// the unknown-model arm, where only the candidate filter keeps the hidden
+    /// id out, so that arm needs a string one edit from the hidden model's name.
+    #[tokio::test]
+    async fn not_found_hint_is_the_same_whether_a_hidden_model_exists_or_not() {
+        const VISIBLE: &str = "vendor/embedder-large";
+        const HIDDEN: &str = "org-42/embedder-large-tuned";
+        let (with_hidden, _b1, _m1) = registry_with_models(&[VISIBLE, HIDDEN]);
+        let (without_hidden, _b2, _m2) = registry_with_models(&[VISIBLE]);
+        let holds_hidden = state_with_registry_hiding_org_42(with_hidden);
+        let lacks_hidden = state_with_registry_hiding_org_42(without_hidden);
+
+        for requested in [
+            // Visibility gate: the hidden id itself, and near misses under the
+            // hidden organization.
+            HIDDEN,
+            "org-42/embedder-large-tune",
+            "org-42/embedder-large",
+            // Unknown-model arm: no organization, or a visible one, so the
+            // gate lets the string through. Each is one edit from the hidden
+            // model's name and not close to any visible id.
+            "embedder-large-tune",
+            "vendor/embedder-large-tune",
+            "acme/embedder-large-tuned",
+        ] {
+            let native = (
+                native_encode_not_found_body(&holds_hidden, requested).await,
+                native_encode_not_found_body(&lacks_hidden, requested).await,
+            );
+            let openai = (
+                openai_not_found_body(&holds_hidden, requested).await,
+                openai_not_found_body(&lacks_hidden, requested).await,
+            );
+            for (route, (hidden_exists, hidden_absent)) in [("native", native), ("openai", openai)]
+            {
+                assert_eq!(
+                    hidden_exists, hidden_absent,
+                    "{route}: '{requested}' must get one response whether or not the hidden model exists"
+                );
+                if requested != HIDDEN {
+                    assert!(
+                        !hidden_exists.contains(HIDDEN),
+                        "{route}: the hidden id must never be suggested: {hidden_exists}"
+                    );
+                }
+            }
+        }
+
+        let hinted = native_encode_not_found_body(&holds_hidden, "org-42/embedder-large").await;
+        assert!(
+            hinted.contains("Did you mean 'vendor/embedder-large'?"),
+            "a visible id close to the request is suggested: {hinted}"
+        );
+        let unhinted = native_encode_not_found_body(&holds_hidden, HIDDEN).await;
+        assert!(
+            !unhinted.contains("Did you mean"),
+            "nothing visible is close to the hidden id: {unhinted}"
+        );
+    }
+
+    /// The native routes and the OpenAI body routes render the hint through one
+    /// function, so the same input reads the same on both.
+    #[tokio::test]
+    async fn not_found_hint_reads_the_same_on_native_and_openai_routes() {
+        let (registry, _bundles, _models) = registry_with_models(&["vendor/embedder-large"]);
+        let state = state_with_registry_hiding_org_42(registry);
+        let expected = "Model 'embedder-large' not found. Did you mean 'vendor/embedder-large'?";
+
+        let native = native_encode_not_found_body(&state, "embedder-large").await;
+        let native: serde_json::Value = serde_json::from_str(&native).expect("error JSON");
+        assert_eq!(native["detail"]["message"], expected);
+
+        let openai = match resolve_model_and_bundle(
+            &state,
+            "embedder-large",
+            &axum::http::Extensions::new(),
+        ) {
+            Ok(_) => panic!("an unknown model must 404"),
+            Err(response) => response,
+        };
+        assert_eq!(openai.status(), StatusCode::NOT_FOUND);
+        let openai = to_bytes(openai.into_body(), 64 * 1024).await.expect("body");
+        let openai: serde_json::Value = serde_json::from_slice(&openai).expect("error JSON");
+        assert_eq!(openai["error"]["message"], expected);
+        assert_eq!(openai["error"]["code"], "model_not_found");
+        assert_eq!(
+            native["detail"]["suggestions"],
+            json!(["vendor/embedder-large"])
+        );
+        assert_eq!(
+            openai["error"]["suggestions"],
+            json!(["vendor/embedder-large"])
+        );
+    }
+
+    /// The "Did you mean" ids are also a `suggestions` list, closest first, in
+    /// both envelopes and in the same order as the message; the message is
+    /// unchanged. No suggestion, or a retired note, means no field at all.
+    #[tokio::test]
+    async fn not_found_suggestions_are_a_list_beside_the_message() {
+        const HIDDEN: &str = "org-42/embedder-large-tuned";
+        let (registry, _bundles, _models) = registry_with_models(&[
+            "vendor/embedder-large",
+            "vendor/embedder-small",
+            "other/unrelated-reranker",
+            HIDDEN,
+        ]);
+        let state = state_with_registry_hiding_org_42(registry);
+
+        let (native, openai) = not_found_bodies(&state, "vendor/embedder").await;
+        let native: serde_json::Value = serde_json::from_str(&native).expect("error JSON");
+        let openai: serde_json::Value = serde_json::from_str(&openai).expect("error JSON");
+        let suggestions = &native["detail"]["suggestions"];
+        assert_eq!(suggestions, &openai["error"]["suggestions"]);
+        let ids: Vec<&str> = suggestions
+            .as_array()
+            .expect("suggestions is a list")
+            .iter()
+            .map(|id| id.as_str().expect("each suggestion is a string"))
+            .collect();
+        assert_eq!(ids, ["vendor/embedder-large", "vendor/embedder-small"]);
+        let message = native["detail"]["message"].as_str().expect("message");
+        assert_eq!(
+            message,
+            "Model 'vendor/embedder' not found. Did you mean one of: \
+             'vendor/embedder-large', 'vendor/embedder-small'?"
+        );
+        for id in &ids {
+            assert!(message.contains(&format!("'{id}'")), "{message} / {id}");
+        }
+        assert_eq!(native["detail"]["code"], "MODEL_NOT_FOUND");
+        assert_eq!(openai["error"]["param"], "model");
+
+        // One edit from the hidden id only: no suggestion and no field.
+        let (native, openai) = not_found_bodies(&state, "embedder-large-tune").await;
+        let native: serde_json::Value = serde_json::from_str(&native).expect("error JSON");
+        let openai: serde_json::Value = serde_json::from_str(&openai).expect("error JSON");
+        assert_eq!(
+            native["detail"]["message"],
+            "Model 'embedder-large-tune' not found"
+        );
+        assert!(native["detail"].get("suggestions").is_none(), "{native}");
+        assert!(openai["error"].get("suggestions").is_none(), "{openai}");
+
+        // A retired note names its replacement in the message only.
+        let retired = with_retired_models(
+            state_with_registry_hiding_org_42(Arc::clone(&state.model_registry)),
+            &[("vendor/embedder", "vendor/embedder-large")],
+        );
+        let (native, openai) = not_found_bodies(&retired, "vendor/embedder").await;
+        let native: serde_json::Value = serde_json::from_str(&native).expect("error JSON");
+        let openai: serde_json::Value = serde_json::from_str(&openai).expect("error JSON");
+        assert!(native["detail"].get("suggestions").is_none(), "{native}");
+        assert!(openai["error"].get("suggestions").is_none(), "{openai}");
+    }
+
+    /// Native generate answers in the OpenAI envelope; its unknown-model 404
+    /// carries the same `suggestions` list.
+    #[tokio::test]
+    async fn native_generate_not_found_carries_suggestions() {
+        let (registry, _bundles, _models) = registry_with_models(&["vendor/embedder-large"]);
+        let state = state_with_registry_hiding_org_42(registry);
+        let response = match resolve_routing(
+            &state,
+            &HeaderMap::new(),
+            &axum::http::Extensions::new(),
+            "/v1/generate/vendor/embedder-lrge",
+            "generate",
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("an unknown model must 404"),
+            Err(response) => *response,
+        };
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("error JSON");
+        assert_eq!(
+            body["error"]["message"],
+            "Model 'vendor/embedder-lrge' not found. Did you mean 'vendor/embedder-large'?"
+        );
+        assert_eq!(
+            body["error"]["suggestions"],
+            json!(["vendor/embedder-large"])
+        );
+    }
+
+    /// `state` with `retired` as the operator's retired-model map.
+    fn with_retired_models(mut state: AppState, retired: &[(&str, &str)]) -> AppState {
+        let mut config = (*state.config).clone();
+        config.retired_models = crate::config::build_retired_models(
+            retired
+                .iter()
+                .map(|(id, replacement)| (id.to_string(), replacement.to_string()))
+                .collect(),
+        );
+        state.config = Arc::new(config);
+        state
+    }
+
+    /// `state` with `aliases` added to the configured job/friendly aliases.
+    fn with_model_aliases(mut state: AppState, aliases: &[(&str, &str)]) -> AppState {
+        let mut config = (*state.config).clone();
+        for (alias, target) in aliases {
+            config
+                .model_aliases
+                .insert(alias.to_ascii_lowercase(), target.to_string());
+        }
+        state.config = Arc::new(config);
+        state
+    }
+
+    #[test]
+    fn names_model_alias_matches_like_the_alias_resolution() {
+        let aliases: std::collections::HashMap<String, String> = [
+            ("old-name".to_string(), "vendor/x".to_string()),
+            ("org/job".to_string(), "vendor/y".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        for spec in [
+            "old-name",
+            "OLD-NAME",
+            "old-name:fast",
+            "fp8:/old-name",
+            "org__job",
+            "Org__Job:fast",
+        ] {
+            assert!(names_model_alias(&aliases, spec), "{spec}");
+        }
+        for spec in ["old-name-2", "old", "vendor/x", "old-name:"] {
+            assert!(!names_model_alias(&aliases, spec), "{spec}");
+        }
+    }
+
+    /// A string that is both an alias and a retired id: the alias wins, so
+    /// when the alias target answers not found (hidden or absent) the body is
+    /// the plain not-found body, with no retired note and no alias target.
+    #[tokio::test]
+    async fn an_alias_named_like_a_retired_id_gets_no_retired_note() {
+        const VISIBLE: &str = "vendor/embedder-large";
+        const HIDDEN: &str = "org-42/embedder-next";
+        let (registry, _bundles, _models) = registry_with_models(&[VISIBLE, HIDDEN]);
+        for target in [HIDDEN, "vendor/embedder-gone"] {
+            let aliased = || {
+                with_model_aliases(
+                    state_with_registry_hiding_org_42(Arc::clone(&registry)),
+                    &[("old-name", target)],
+                )
+            };
+            let plain = not_found_bodies(&aliased(), "old-name").await;
+            let with_entry = with_retired_models(aliased(), &[("old-name", VISIBLE)]);
+            let got = not_found_bodies(&with_entry, "old-name").await;
+            assert_eq!(got, plain, "alias target '{target}'");
+            assert!(!got.0.contains("retired") && !got.1.contains("retired"));
+            assert!(!got.0.contains(target) && !got.1.contains(target));
+        }
+    }
+
+    /// Native and OpenAI 404 bodies for `requested`.
+    async fn not_found_bodies(state: &AppState, requested: &str) -> (String, String) {
+        (
+            native_encode_not_found_body(state, requested).await,
+            openai_not_found_body(state, requested).await,
+        )
+    }
+
+    /// A retired entry the caller may not fully see leaves the 404 exactly as
+    /// it is without the entry: a hidden replacement, a hidden retired id, or a
+    /// replacement the registry does not hold.
+    #[tokio::test]
+    async fn a_retired_note_needs_both_ids_visible_and_the_replacement_registered() {
+        const VISIBLE: &str = "vendor/embedder-large";
+        const HIDDEN: &str = "org-42/embedder-next";
+        let (registry, _bundles, _models) = registry_with_models(&[VISIBLE, HIDDEN]);
+        let plain = state_with_registry_hiding_org_42(Arc::clone(&registry));
+
+        for (requested, retired, replacement) in [
+            // The replacement is hidden from this caller.
+            ("vendor/embedder-old", "vendor/embedder-old", HIDDEN),
+            // The retired id is hidden from this caller.
+            ("org-42/embedder-old", "org-42/embedder-old", VISIBLE),
+            // Declared with a capital letter the case-sensitive policy does
+            // not hide; the lower-cased form is hidden, so no note.
+            ("org-42/embedder-old", "Org-42/embedder-old", VISIBLE),
+            // The replacement is not in the registry.
+            (
+                "vendor/embedder-old",
+                "vendor/embedder-old",
+                "vendor/embedder-gone",
+            ),
+        ] {
+            let with_entry = with_retired_models(
+                state_with_registry_hiding_org_42(Arc::clone(&registry)),
+                &[(retired, replacement)],
+            );
+            let expected = not_found_bodies(&plain, requested).await;
+            let got = not_found_bodies(&with_entry, requested).await;
+            assert_eq!(got, expected, "'{requested}' -> '{replacement}'");
+            assert!(!got.0.contains("retired"), "{}", got.0);
+            assert!(!got.0.contains(HIDDEN) && !got.1.contains(HIDDEN));
+        }
+    }
+
+    /// A retired id whose replacement the caller may list reads the same on a
+    /// native route and an OpenAI route, and replaces the "Did you mean" ids.
+    #[tokio::test]
+    async fn a_retired_note_reads_the_same_on_native_and_openai_routes() {
+        let (registry, _bundles, _models) = registry_with_models(&["vendor/embedder-large"]);
+        let state = with_retired_models(
+            state_with_registry_hiding_org_42(registry),
+            &[("vendor/embedder-larg", "vendor/embedder-large")],
+        );
+        let expected = "Model 'vendor/embedder-larg' was retired. Use 'vendor/embedder-large'.";
+
+        let (native, openai) = not_found_bodies(&state, "vendor/embedder-larg").await;
+        let native: serde_json::Value = serde_json::from_str(&native).expect("error JSON");
+        assert_eq!(native["detail"]["message"], expected);
+        assert_eq!(native["detail"]["code"], "MODEL_NOT_FOUND");
+        let openai: serde_json::Value = serde_json::from_str(&openai).expect("error JSON");
+        assert_eq!(openai["error"]["message"], expected);
+        assert_eq!(openai["error"]["code"], "model_not_found");
+        assert_eq!(openai["error"]["param"], "model");
+    }
+
+    /// The no-oracle property with a retired map in place: the same request
+    /// string gets one body whether or not a hidden model with that id, or
+    /// with the id of its replacement, exists.
+    #[tokio::test]
+    async fn retired_note_is_the_same_whether_a_hidden_model_exists_or_not() {
+        const VISIBLE: &str = "vendor/embedder-large";
+        const HIDDEN: &str = "org-42/embedder-large-tuned";
+        let retired = [
+            (HIDDEN, VISIBLE),
+            ("vendor/embedder-old", HIDDEN),
+            ("vendor/embedder-older", VISIBLE),
+        ];
+        let (with_hidden, _b1, _m1) = registry_with_models(&[VISIBLE, HIDDEN]);
+        let (without_hidden, _b2, _m2) = registry_with_models(&[VISIBLE]);
+        let holds_hidden =
+            with_retired_models(state_with_registry_hiding_org_42(with_hidden), &retired);
+        let lacks_hidden =
+            with_retired_models(state_with_registry_hiding_org_42(without_hidden), &retired);
+
+        for requested in [
+            HIDDEN,
+            "org-42/embedder-large",
+            "vendor/embedder-old",
+            "Vendor__Embedder-Old",
+            "vendor/embedder-older",
+            "embedder-large-tune",
+        ] {
+            let held = not_found_bodies(&holds_hidden, requested).await;
+            let lacked = not_found_bodies(&lacks_hidden, requested).await;
+            assert_eq!(
+                held, lacked,
+                "'{requested}' must get one response whether or not the hidden model exists"
+            );
+            if requested != HIDDEN {
+                assert!(!held.0.contains(HIDDEN) && !held.1.contains(HIDDEN));
+            }
+        }
+
+        let (noted, _) = not_found_bodies(&holds_hidden, "vendor/embedder-older").await;
+        assert!(
+            noted.contains("was retired. Use 'vendor/embedder-large'."),
+            "a visible replacement is named: {noted}"
         );
     }
 
@@ -21460,7 +21874,7 @@ mod tests {
     // accepts (and that the chat route already accepts). Each newly-
     // accepted field gets a forward-path test (the value lands on
     // ``GenerateParams``) and a rejection test (type / range / cross-
-    // field). See ADR-0001 for the canonicality argument.
+    // field).
 
     #[test]
     fn test_generate_params_from_json_forwards_seed() {
@@ -22189,7 +22603,7 @@ mod tests {
         std::env::remove_var(&key);
     }
 
-    // ── ADR-0003: generation timeout authority + invariant ────────
+    // ── Generation timeout authority + invariant ──────────────────
 
     #[test]
     fn test_enforce_first_chunk_invariant_passes_through_when_ok() {
@@ -22294,6 +22708,7 @@ mod tests {
             max_output_tokens: None,
             grammar_profile: None,
             chat_template_kwargs: None,
+            reasoning_effort: None,
             adapter_path: Some("sie_server.adapters.sentence_transformer:Adapter".to_string()),
             max_batch_tokens: None,
             compute_precision: None,
@@ -22331,15 +22746,15 @@ mod tests {
         }
     }
 
-    // H7 contract (ADR-0003): generation streaming does NOT clamp
+    // H7 contract: generation streaming does NOT clamp
     // `timeout_config.overall` with `state.config.request_timeout`. The
     // legacy ceiling continues to bound encode/score/extract, but the
     // two generation call-sites in `proxy.rs::handle_generation_streaming`
     // and `sse.rs::handle_sse_stream` feed `timeout_config.overall`
     // directly into the driver. A textual-contract test was tried here
     // but self-matched its own assertion strings; the contract is
-    // enforced by ADR-0003, the invariant unit tests above, and the
-    // gateway integration tests that exercise long-running generations.
+    // enforced by the invariant unit tests above and the gateway
+    // integration tests that exercise long-running generations.
 
     // ── StreamCancelGuard (streaming cancel-on-drop) ──────────────
     //
@@ -22486,6 +22901,46 @@ mod tests {
         assert_eq!(body["error"]["type"], "server_error");
         assert_eq!(body["error"]["code"], "transport_failure");
         assert_eq!(body["error"]["message"], "pool saturated");
+    }
+
+    /// An inner `MODEL_NOT_FOUND` keeps its `suggestions` list on the OpenAI
+    /// surface; a malformed list, or the field on another code, is dropped.
+    #[tokio::test]
+    async fn test_translate_inner_compat_error_keeps_model_suggestions() {
+        async fn translated(code: &str, status: StatusCode, suggestions: Value) -> Value {
+            let mut extra = Map::new();
+            extra.insert("suggestions".to_string(), suggestions);
+            let resp = (status, Json(json_detail_merge(code, "msg", extra))).into_response();
+            let out = translate_inner_compat_error(resp).await;
+            let bytes = axum::body::to_bytes(out.into_body(), 64 * 1024)
+                .await
+                .expect("read body");
+            serde_json::from_slice(&bytes).expect("valid JSON")
+        }
+        let body = translated(
+            err_code::MODEL_NOT_FOUND,
+            StatusCode::NOT_FOUND,
+            json!(["vendor/a", "vendor/b"]),
+        )
+        .await;
+        assert_eq!(body["error"]["code"], "model_not_found");
+        assert_eq!(
+            body["error"]["suggestions"],
+            json!(["vendor/a", "vendor/b"])
+        );
+
+        for malformed in [json!([]), json!(["vendor/a", 1]), json!("vendor/a")] {
+            let body =
+                translated(err_code::MODEL_NOT_FOUND, StatusCode::NOT_FOUND, malformed).await;
+            assert!(body["error"].get("suggestions").is_none(), "{body}");
+        }
+        let body = translated(
+            err_code::INVALID_REQUEST,
+            StatusCode::BAD_REQUEST,
+            json!(["vendor/a"]),
+        )
+        .await;
+        assert!(body["error"].get("suggestions").is_none(), "{body}");
     }
 
     #[tokio::test]
@@ -24460,10 +24915,13 @@ mod tests {
         let payload: Vec<u8> = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01, 0x02];
         let body_value = rmpv::Value::Map(vec![(
             rmpv::Value::from("items"),
-            rmpv::Value::Array(vec![rmpv::Value::Map(vec![(
-                rmpv::Value::from("blob"),
-                rmpv::Value::Binary(payload.clone()),
-            )])]),
+            rmpv::Value::Array(vec![rmpv::Value::Map(vec![
+                (rmpv::Value::from("text"), rmpv::Value::from("t")),
+                (
+                    rmpv::Value::from("blob"),
+                    rmpv::Value::Binary(payload.clone()),
+                ),
+            ])]),
         )]);
         let body = rmp_serde::to_vec(&body_value).unwrap();
 
@@ -24508,6 +24966,237 @@ mod tests {
                 assert!(s.contains("msgpack map"), "unexpected error: {s}")
             }
             QueueParseError::PreBuilt(_) => panic!("expected generic error"),
+        }
+    }
+
+    /// Parse `body` as JSON and as msgpack and return each generic error.
+    fn queue_parse_errors(body: &serde_json::Value, endpoint: &str) -> [String; 2] {
+        let json_body = serde_json::to_vec(body).unwrap();
+        let msgpack_body = rmp_serde::to_vec(body).unwrap();
+        [(json_body, false), (msgpack_body, true)].map(|(bytes, is_msgpack)| {
+            match parse_queue_request(&bytes, is_msgpack, endpoint) {
+                Err(QueueParseError::Generic(message)) => message,
+                Err(QueueParseError::PreBuilt(_)) => panic!("expected a generic error"),
+                Ok(_) => panic!("{endpoint} body {body} (msgpack={is_msgpack}) was accepted"),
+            }
+        })
+    }
+
+    /// A body without `items` and without any item content used to be read
+    /// as one empty item, dispatched, and failed in the worker with a 500.
+    #[test]
+    fn test_parse_queue_request_requires_items_without_item_content() {
+        for endpoint in ["encode", "extract"] {
+            for body in [
+                json!({"params": {"output_types": ["dense"]}}),
+                json!({}),
+                json!({"id": "a", "metadata": {"k": "v"}}),
+            ] {
+                for message in queue_parse_errors(&body, endpoint) {
+                    assert_eq!(message, "field 'items' is required", "{endpoint} {body}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_missing_items_is_a_400_invalid_request() {
+        let body = serde_json::to_vec(&json!({"params": {"output_types": ["dense"]}})).unwrap();
+        let error = parse_queue_request(&body, false, "encode").unwrap_err();
+        let response = queue_parse_error_response("encode", error);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["detail"]["code"], err_code::INVALID_REQUEST);
+        assert_eq!(
+            body["detail"]["message"],
+            "Failed to parse request body: field 'items' is required"
+        );
+    }
+
+    /// The body-as-one-item form stays accepted when the body carries item
+    /// content, including media-only items.
+    #[test]
+    fn test_parse_queue_request_keeps_single_item_body() {
+        let text = json!({"text": "hello", "params": {"output_types": ["dense"]}});
+        let image = json!({"images": [{"data": "aGVsbG8=", "format": "png"}]});
+        let alias = json!({"content": "hello"});
+        for body in [text, image, alias] {
+            let json_body = serde_json::to_vec(&body).unwrap();
+            let (items, _) = parse_queue_request(&json_body, false, "encode").unwrap();
+            assert_eq!(items.len(), 1, "{body}");
+            let msgpack_body = rmp_serde::to_vec(&body).unwrap();
+            let (items, _) = parse_queue_request(&msgpack_body, true, "encode").unwrap();
+            assert_eq!(items.len(), 1, "{body}");
+        }
+    }
+
+    /// An encode item with no content field holding a value has nothing to
+    /// embed; it is refused at ingress and names the item.
+    #[test]
+    fn test_parse_queue_request_rejects_encode_item_without_content() {
+        let expected = "has no content: set one of text, images, audio, video, document";
+        for item in [
+            json!({}),
+            json!({"text": null}),
+            json!({"text": null, "images": null, "audio": null}),
+            json!({"id": "a", "metadata": {"k": "v"}}),
+            json!({"txt": "hello"}),
+        ] {
+            let body = json!({"items": [item]});
+            for message in queue_parse_errors(&body, "encode") {
+                assert_eq!(message, format!("items[0] {expected}"), "{body}");
+            }
+            let body = json!({"items": [{"text": "first"}, item]});
+            for message in queue_parse_errors(&body, "encode") {
+                assert_eq!(message, format!("items[1] {expected}"), "{body}");
+            }
+        }
+    }
+
+    /// Any content field with a value keeps an encode item, including the
+    /// worker's `content` alias for `text` and empty values, which the model
+    /// judges. Extract and score items without content are not refused here.
+    #[test]
+    fn test_parse_queue_request_keeps_encode_item_with_content() {
+        let media = json!({"data": "aGVsbG8=", "format": "png"});
+        for item in [
+            json!({"text": "hello"}),
+            json!({"text": ""}),
+            json!({"content": "hello"}),
+            json!({"images": [media]}),
+            json!({"images": []}),
+            json!({"text": "caption", "images": [media]}),
+            json!({"audio": {"data": "aGVsbG8=", "format": "wav"}}),
+            json!({"video": {"data": "aGVsbG8=", "format": "mp4"}}),
+            json!({"document": {"data": "aGVsbG8=", "format": "pdf"}}),
+            json!({"id": "a", "text": null, "images": [media]}),
+        ] {
+            let body = json!({"items": [item]});
+            let json_body = serde_json::to_vec(&body).unwrap();
+            let (items, _) = parse_queue_request(&json_body, false, "encode").unwrap();
+            assert_eq!(items.len(), 1, "{body}");
+            let msgpack_body = rmp_serde::to_vec(&body).unwrap();
+            let (items, _) = parse_queue_request(&msgpack_body, true, "encode").unwrap();
+            assert_eq!(items.len(), 1, "{body}");
+        }
+
+        let extract = json!({"items": [{"id": "a", "metadata": {"state": "s"}}]});
+        let score = json!({"query": {}, "items": [{}]});
+        for (body, endpoint) in [(extract, "extract"), (score, "score")] {
+            let json_body = serde_json::to_vec(&body).unwrap();
+            parse_queue_request(&json_body, false, endpoint).unwrap();
+            let msgpack_body = rmp_serde::to_vec(&body).unwrap();
+            parse_queue_request(&msgpack_body, true, endpoint).unwrap();
+        }
+    }
+
+    /// The gate follows what the worker keeps: `content` is the alias for
+    /// `text` only when the item has no `text` key, and a repeated key in a
+    /// MessagePack map resolves to its last value.
+    #[test]
+    fn test_parse_queue_request_content_gate_follows_the_value_the_worker_keeps() {
+        let expected = "items[0] has no content: set one of text, images, audio, video, document";
+        let body = json!({"items": [{"content": "hello", "text": null}]});
+        for message in queue_parse_errors(&body, "encode") {
+            assert_eq!(message, expected);
+        }
+
+        fn encode_body(text_entries: [rmpv::Value; 2]) -> Vec<u8> {
+            let key = |name: &str| rmpv::Value::String(name.into());
+            let [first, second] = text_entries;
+            let item = rmpv::Value::Map(vec![(key("text"), first), (key("text"), second)]);
+            let body = rmpv::Value::Map(vec![(key("items"), rmpv::Value::Array(vec![item]))]);
+            let mut bytes = Vec::new();
+            rmpv::encode::write_value(&mut bytes, &body).unwrap();
+            bytes
+        }
+        let hello = || rmpv::Value::String("hello".into());
+
+        match parse_queue_request(&encode_body([hello(), rmpv::Value::Nil]), true, "encode") {
+            Err(QueueParseError::Generic(message)) => assert_eq!(message, expected),
+            _ => panic!("a trailing null text must be refused"),
+        }
+        let (items, _) =
+            parse_queue_request(&encode_body([rmpv::Value::Nil, hello()]), true, "encode").unwrap();
+        assert_eq!(items.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_queue_request_rejects_non_string_item_text() {
+        for text in [json!(5), json!(true), json!(["a"]), json!({"t": "a"})] {
+            let encode = json!({"items": [{"text": "ok"}, {"text": text}]});
+            for message in queue_parse_errors(&encode, "encode") {
+                assert_eq!(message, "items[1].text must be a string or null");
+            }
+            let score = json!({"query": {"text": "q"}, "items": [{"text": text}]});
+            for message in queue_parse_errors(&score, "score") {
+                assert_eq!(message, "items[0].text must be a string or null");
+            }
+            let query = json!({"query": {"text": text}, "items": [{"text": "a"}]});
+            for message in queue_parse_errors(&query, "score") {
+                assert_eq!(message, "query.text must be a string or null");
+            }
+        }
+    }
+
+    /// A MessagePack map may repeat `text`; the worker keeps the last entry, so
+    /// a later non-string value is refused even after a valid first one.
+    #[test]
+    fn test_parse_queue_request_rejects_repeated_text_key_with_non_string() {
+        fn key(name: &str) -> rmpv::Value {
+            rmpv::Value::String(name.into())
+        }
+        let repeated = rmpv::Value::Map(vec![
+            (key("text"), rmpv::Value::String("ok".into())),
+            (key("text"), rmpv::Value::from(5)),
+        ]);
+        let valid = rmpv::Value::Map(vec![(key("text"), rmpv::Value::String("ok".into()))]);
+
+        let encode = rmpv::Value::Map(vec![(
+            key("items"),
+            rmpv::Value::Array(vec![repeated.clone()]),
+        )]);
+        let mut body = Vec::new();
+        rmpv::encode::write_value(&mut body, &encode).unwrap();
+        match parse_queue_request(&body, true, "encode") {
+            Err(QueueParseError::Generic(message)) => {
+                assert_eq!(message, "items[0].text must be a string or null");
+            }
+            _ => panic!("expected a generic parse error"),
+        }
+
+        let score = rmpv::Value::Map(vec![
+            (key("query"), repeated),
+            (key("items"), rmpv::Value::Array(vec![valid])),
+        ]);
+        let mut body = Vec::new();
+        rmpv::encode::write_value(&mut body, &score).unwrap();
+        match parse_queue_request(&body, true, "score") {
+            Err(QueueParseError::Generic(message)) => {
+                assert_eq!(message, "query.text must be a string or null");
+            }
+            _ => panic!("expected a generic parse error"),
+        }
+    }
+
+    /// String, null and absent `text` (media-only items) keep passing.
+    #[test]
+    fn test_parse_queue_request_accepts_string_null_or_absent_item_text() {
+        let encode = json!({"items": [
+            {"text": "a"},
+            {"text": null, "images": [{"data": "aGVsbG8="}]},
+            {"images": [{"data": "aGVsbG8=", "format": "png"}]},
+            {"text": "caption", "images": [{"data": "aGVsbG8="}]},
+        ]});
+        let score = json!({"query": {"text": null, "images": [{"data": "aGVsbG8="}]}, "items": [{"text": "a"}, {"text": null}]});
+        for (body, endpoint) in [(encode, "encode"), (score, "score")] {
+            let json_body = serde_json::to_vec(&body).unwrap();
+            parse_queue_request(&json_body, false, endpoint).unwrap();
+            let msgpack_body = rmp_serde::to_vec(&body).unwrap();
+            parse_queue_request(&msgpack_body, true, endpoint).unwrap();
         }
     }
 
@@ -25649,6 +26338,7 @@ mod tests {
                 max_output_tokens: None,
                 grammar_profile: None,
                 chat_template_kwargs: None,
+                reasoning_effort: None,
                 adapter_path: Some("sie_server.adapters.sentence_transformer:Adapter".to_string()),
                 max_batch_tokens: Some(4096),
                 compute_precision: None,
@@ -25704,6 +26394,7 @@ mod tests {
             max_output_tokens: None,
             grammar_profile: None,
             chat_template_kwargs: None,
+            reasoning_effort: None,
             adapter_path: Some("sie_server.adapters.sentence_transformer:Adapter".to_string()),
             max_batch_tokens: Some(4096),
             compute_precision: None,
@@ -25803,6 +26494,7 @@ mod tests {
                 max_output_tokens: None,
                 grammar_profile: None,
                 chat_template_kwargs: None,
+                reasoning_effort: None,
                 adapter_path: Some("sie_server.adapters.sentence_transformer:Adapter".to_string()),
                 max_batch_tokens: Some(4096),
                 compute_precision: None,
@@ -25850,6 +26542,7 @@ mod tests {
             max_output_tokens: None,
             grammar_profile: None,
             chat_template_kwargs: None,
+            reasoning_effort: None,
             adapter_path: Some("sie_server.adapters.sentence_transformer:Adapter".to_string()),
             max_batch_tokens: Some(4096),
             compute_precision: None,
@@ -25863,6 +26556,7 @@ mod tests {
             max_output_tokens: None,
             grammar_profile: None,
             chat_template_kwargs: None,
+            reasoning_effort: None,
             adapter_path: Some("sie_server.adapters.sentence_transformer:Adapter".to_string()),
             max_batch_tokens: Some(4096),
             compute_precision: None,
@@ -25933,6 +26627,7 @@ mod tests {
                 max_output_tokens: None,
                 grammar_profile: None,
                 chat_template_kwargs: None,
+                reasoning_effort: None,
                 adapter_path: Some("sie_server.adapters.sentence_transformer:Adapter".to_string()),
                 max_batch_tokens: Some(4096),
                 compute_precision: None,
@@ -26087,6 +26782,75 @@ mod tests {
         assert_eq!(p.max_new_tokens, 32);
     }
 
+    // ── tools: strict function tools and forced tool_choice route like grammars ──
+
+    fn _chat_body_with_tool(strict: serde_json::Value) -> serde_json::Value {
+        let mut body = _chat_body_min("m");
+        body["tools"] = serde_json::json!([{
+            "type": "function",
+            "function": {
+                "name": "search",
+                "strict": strict,
+                "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+            },
+        }]);
+        body
+    }
+
+    #[test]
+    fn test_chat_tools_require_grammar_for_strict_tools_and_forced_choices() {
+        let cases = [
+            (serde_json::json!(true), None, true),
+            (
+                serde_json::json!(true),
+                Some(serde_json::json!("auto")),
+                true,
+            ),
+            (
+                serde_json::json!(true),
+                Some(serde_json::json!("none")),
+                false,
+            ),
+            (serde_json::json!(false), None, false),
+            (
+                serde_json::json!(false),
+                Some(serde_json::json!("auto")),
+                false,
+            ),
+            (
+                serde_json::json!(false),
+                Some(serde_json::json!("required")),
+                true,
+            ),
+            (
+                serde_json::Value::Null,
+                Some(serde_json::json!({"type": "function", "function": {"name": "search"}})),
+                true,
+            ),
+        ];
+        for (strict, tool_choice, expected) in cases {
+            let mut body = _chat_body_with_tool(strict.clone());
+            if let Some(choice) = tool_choice.clone() {
+                body["tool_choice"] = choice;
+            }
+            let params = _expect_chat_ok(body);
+            assert_eq!(
+                params.tools_require_grammar(),
+                expected,
+                "strict={strict} tool_choice={tool_choice:?}"
+            );
+            assert_eq!(params.constrains_decoding(), expected);
+        }
+        assert!(!_expect_chat_ok(_chat_body_min("m")).constrains_decoding());
+    }
+
+    #[tokio::test]
+    async fn test_chat_tools_strict_must_be_boolean() {
+        let err = _expect_chat_err(_chat_body_with_tool(serde_json::json!("yes"))).await;
+        assert_eq!(err["error"]["param"], "tools[0].function.strict");
+        assert_eq!(err["error"]["code"], oai_code::INVALID_REQUEST);
+    }
+
     // ── schema_in_prompt: json_schema response formats shown to the model ──
 
     #[test]
@@ -26164,6 +26928,57 @@ mod tests {
         let generate = _expect_chat_ok(body).into_work_params().generate.unwrap();
         let wire = serde_json::to_value(&generate).unwrap();
         assert_eq!(wire["include_reasoning"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn test_chat_reasoning_effort_is_forwarded_and_absent_by_default() {
+        let mut body = _chat_body_min("m");
+        let generate = _expect_chat_ok(body.clone())
+            .into_work_params()
+            .generate
+            .expect("generate params");
+        assert_eq!(generate.reasoning_effort, None);
+        assert!(serde_json::to_value(&generate)
+            .unwrap()
+            .get("reasoning_effort")
+            .is_none());
+
+        body["reasoning_effort"] = serde_json::Value::Null;
+        let generate = _expect_chat_ok(body.clone())
+            .into_work_params()
+            .generate
+            .unwrap();
+        assert_eq!(generate.reasoning_effort, None);
+
+        for value in REASONING_EFFORT_VALUES {
+            body["reasoning_effort"] = serde_json::json!(value);
+            let generate = _expect_chat_ok(body.clone())
+                .into_work_params()
+                .generate
+                .unwrap();
+            assert_eq!(generate.reasoning_effort.as_deref(), Some(*value));
+            let wire = serde_json::to_value(&generate).unwrap();
+            assert_eq!(wire["reasoning_effort"], serde_json::json!(value));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_chat_reasoning_effort_outside_openais_values_is_malformed() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../conformance/openai_generation/reasoning_effort_vectors.json"
+        ))
+        .unwrap();
+        for value in vectors["malformed"].as_array().unwrap() {
+            let mut body = _chat_body_min("m");
+            body["reasoning_effort"] = value.clone();
+            let err = _expect_chat_err(body).await;
+            assert_eq!(err["error"]["param"], "reasoning_effort", "{value}");
+            assert_eq!(err["error"]["code"], "invalid_request", "{value}");
+            assert_eq!(
+                err["error"]["message"], vectors["malformed_message"],
+                "{value}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -26309,8 +27124,8 @@ mod tests {
     }
 
     /// ``tools[].function.parameters`` runs through the JSON-Schema
-    /// safety walker — a schema with ``$ref`` is rejected with a 400
-    /// keyed on the offending tool index.
+    /// safety walker — an unresolved ``$ref`` is rejected with a 400
+    /// that names the reason and the offending path.
     #[tokio::test]
     async fn test_chat_params_from_json_rejects_invalid_tool_schema() {
         let mut body = _chat_body_min("m");
@@ -26326,10 +27141,31 @@ mod tests {
         }]);
         let v = _expect_chat_err(body).await;
         assert_eq!(v["error"]["code"], "invalid_request");
-        let param = v["error"]["param"].as_str().unwrap_or("");
-        assert!(
-            param.starts_with("tools[0].function.parameters"),
-            "expected param path under tools[0].function.parameters, got {param}"
+        assert_eq!(
+            v["error"]["message"],
+            "tools[0].function.parameters: unresolved internal '$ref' \"#/$defs/Foo\""
+        );
+        assert_eq!(
+            v["error"]["param"],
+            "tools[0].function.parameters.properties.x.$ref"
+        );
+    }
+
+    /// Tool parameters are not compiled into a grammar, so a schema whose
+    /// ``$ref`` expansion would exceed the grammar caps is accepted as long
+    /// as the schema as sent is within them.
+    #[test]
+    fn test_chat_params_from_json_accepts_tool_schema_with_large_ref_expansion() {
+        let parameters = crate::handlers::test_support::schema_with_shared_definition(150, 40, 1);
+        let mut body = _chat_body_min("m");
+        body["tools"] = serde_json::json!([{
+            "type": "function",
+            "function": {"name": "f", "parameters": parameters},
+        }]);
+        let p = _expect_chat_ok(body);
+        assert_eq!(
+            p.tools.as_ref().unwrap()[0]["function"]["parameters"],
+            parameters
         );
     }
 
@@ -26750,15 +27586,150 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_chat_params_from_json_response_format_invalid_schema_returns_400() {
+        let mut body = _chat_body_min("m");
+        body["response_format"] = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "x",
+                "strict": true,
+                "schema": {"type": "object", "properties": {"a": {"type": "objekt"}}},
+            },
+        });
+        let v = _expect_chat_err(body).await;
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+        assert_eq!(v["error"]["code"], "invalid_request");
+        assert_eq!(
+            v["error"]["param"],
+            "response_format.json_schema.schema.properties.a.type"
+        );
+        assert_eq!(
+            v["error"]["message"],
+            "'type' \"objekt\" is not a JSON Schema type; expected one of array, boolean, integer, null, number, object, string"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_chat_params_from_json_tool_invalid_parameters_returns_400() {
+        let mut body = _chat_body_min("m");
+        body["tools"] = serde_json::json!([
+            {"type": "function", "function": {"name": "ok", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "bad", "parameters": {"type": "objekt"}}},
+        ]);
+        let v = _expect_chat_err(body).await;
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+        assert_eq!(v["error"]["code"], "invalid_request");
+        assert_eq!(v["error"]["param"], "tools[1].function.parameters.type");
+        assert_eq!(
+            v["error"]["message"],
+            "tools[1].function.parameters: 'type' \"objekt\" is not a JSON Schema type; expected one of array, boolean, integer, null, number, object, string"
+        );
+
+        let mut body = _chat_body_min("m");
+        body["tools"] = serde_json::json!([
+            {"type": "function", "function": {"name": "bad", "parameters": {
+                "type": "object",
+                "properties": {"a": {"type": "string"}},
+                "required": "a",
+            }}},
+        ]);
+        let v = _expect_chat_err(body).await;
+        assert_eq!(v["error"]["param"], "tools[0].function.parameters.required");
+    }
+
+    #[test]
+    fn test_chat_params_from_json_valid_schemas_still_pass() {
+        let mut body = _chat_body_min("m");
+        body["stream"] = serde_json::json!(true);
+        body["tools"] = serde_json::json!([
+            {"type": "function", "function": {"name": "no_params"}},
+            {"type": "function", "function": {"name": "empty_params", "parameters": {}}},
+            {"type": "function", "function": {"name": "strict_tool", "strict": true, "parameters": {
+                "type": "object",
+                "properties": {
+                    "unit": {"type": ["string", "null"], "enum": ["c", "f", null]},
+                    "where": {"$ref": "#/$defs/Place"},
+                },
+                "required": ["unit", "where"],
+                "additionalProperties": false,
+                "$defs": {"Place": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"], "additionalProperties": false}},
+            }}},
+        ]);
+        body["response_format"] = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "answer": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "place": {"$ref": "#/$defs/Place"},
+                    },
+                    "required": ["answer", "place"],
+                    "additionalProperties": false,
+                    "$defs": {"Place": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"], "additionalProperties": false}},
+                },
+            },
+        });
+        let p = _expect_chat_ok(body);
+        assert_eq!(p.tools.as_ref().map(Vec::len), Some(3));
+        assert!(p.grammar.is_some());
+    }
+
+    #[tokio::test]
     async fn test_chat_params_from_json_response_format_unknown_type_returns_400() {
         let mut body = _chat_body_min("m");
         body["response_format"] = serde_json::json!({"type": "ebnf"});
         let v = _expect_chat_err(body).await;
         assert_eq!(v["error"]["code"], "unsupported_field");
         assert_eq!(v["error"]["param"], "response_format.type");
+        assert_eq!(
+            v["error"]["message"],
+            "'response_format.type' = \"ebnf\" is not supported; supported types: \
+             \"json_schema\", \"json_object\", \"regex\", \"grammar\""
+        );
+        assert_eq!(v["error"]["type"], "invalid_request_error");
     }
 
-    /// The shared safety walker applies to the chat translator too, after
+    /// A missing or non-string `response_format.type` names the same list.
+    #[tokio::test]
+    async fn test_chat_response_format_missing_type_lists_supported_types() {
+        for response_format in [json!({}), json!({"type": 5}), json!({"type": null})] {
+            let mut body = _chat_body_min("m");
+            body["response_format"] = response_format.clone();
+            let v = _expect_chat_err(body).await;
+            assert_eq!(v["error"]["code"], "invalid_request", "{response_format}");
+            assert_eq!(v["error"]["param"], "response_format.type");
+            assert_eq!(
+                v["error"]["message"],
+                "'response_format.type' is required; supported types: \
+                 \"json_schema\", \"json_object\", \"regex\", \"grammar\""
+            );
+        }
+    }
+
+    /// Every type the refusal lists is one the translator accepts.
+    #[test]
+    fn test_chat_response_format_listed_types_are_accepted() {
+        for &kind in RESPONSE_FORMAT_TYPES {
+            let response_format = match kind {
+                "json_schema" => json!({
+                    "type": kind,
+                    "json_schema": {"name": "x", "schema": {"type": "object"}},
+                }),
+                "regex" => json!({"type": kind, "regex": "^(yes|no)$"}),
+                "grammar" => json!({"type": kind, "grammar": "root ::= \"yes\""}),
+                _ => json!({"type": kind}),
+            };
+            let mut body = _chat_body_min("m");
+            body["response_format"] = response_format;
+            let params = _expect_chat_ok(body);
+            assert!(params.grammar.is_some(), "{kind}");
+        }
+    }
+
+    /// The grammar safety walker applies to the chat translator too, after
     /// internal ``$ref`` entries inside ``json_schema.schema`` are inlined.
     #[test]
     fn test_chat_params_from_json_response_format_dereferences_dollar_ref() {
@@ -26898,6 +27869,52 @@ mod tests {
         assert_eq!(p.messages.len(), 3);
         assert!(p.messages[1].tool_calls.is_some());
         assert_eq!(p.messages[2].tool_call_id.as_deref(), Some("call_1"));
+    }
+
+    #[tokio::test]
+    async fn test_chat_params_from_json_ignores_metadata_store_service_tier() {
+        let baseline = format!("{:?}", _expect_chat_ok(_chat_body_min("m")));
+        let mut body = _chat_body_min("m");
+        body["metadata"] = serde_json::json!({"run": "eval-7"});
+        body["store"] = serde_json::json!(true);
+        body["service_tier"] = serde_json::json!("auto");
+        assert_eq!(format!("{:?}", _expect_chat_ok(body)), baseline);
+        // ``null`` is the SDK's "unset" and is accepted too.
+        for fname in ["metadata", "store", "service_tier"] {
+            let mut body = _chat_body_min("m");
+            body[fname] = serde_json::Value::Null;
+            assert_eq!(format!("{:?}", _expect_chat_ok(body)), baseline);
+        }
+
+        for (fname, wrong) in [
+            ("metadata", serde_json::json!("run")),
+            ("store", serde_json::json!("yes")),
+            ("service_tier", serde_json::json!(1)),
+        ] {
+            let mut body = _chat_body_min("m");
+            body[fname] = wrong;
+            let v = _expect_chat_err(body).await;
+            assert_eq!(v["error"]["code"], "invalid_request");
+            assert_eq!(v["error"]["param"], fname);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_chat_params_from_json_still_rejects_out_of_scope_openai_fields() {
+        for fname in [
+            "functions",
+            "function_call",
+            "modalities",
+            "audio",
+            "prediction",
+            "verbosity",
+        ] {
+            let mut body = _chat_body_min("m");
+            body[fname] = serde_json::json!({});
+            let v = _expect_chat_err(body).await;
+            assert_eq!(v["error"]["code"], "unsupported_field");
+            assert_eq!(v["error"]["param"], fname);
+        }
     }
 
     #[tokio::test]
@@ -28188,441 +29205,70 @@ mod tests {
         }
     }
 
-    // ── /v1/responses ────────────────────────────────────────────────
-
-    fn _responses_body_min(model: &str) -> serde_json::Value {
-        serde_json::json!({"model": model, "input": "Tell me a joke"})
-    }
-
-    async fn _responses_err(body: serde_json::Value) -> serde_json::Value {
-        let resp = match responses_params_from_json(&body) {
-            ResponsesParamsResult::Ok(_) => panic!("expected Err"),
-            ResponsesParamsResult::Err(r) => r,
-        };
-        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
-            .await
-            .unwrap();
-        serde_json::from_slice(&bytes).unwrap()
-    }
-
+    /// `temperature` on every generation body parser (chat, completions,
+    /// native generate; streaming and non-streaming share them):
+    /// any finite number >= 0 is accepted, as the worker accepts it, and a
+    /// negative, non-finite-looking or non-numeric value is a 400 naming the
+    /// param and the range.
     #[tokio::test]
-    async fn test_responses_shared_request_conformance_vectors() {
-        let raw = include_str!(
-            "../../../../conformance/openai_generation/responses_request_vectors.json"
-        );
-        let vectors: serde_json::Value = serde_json::from_str(raw).expect("valid conformance JSON");
-
-        for case in vectors["accepted"].as_array().expect("accepted vectors") {
-            let name = case["name"].as_str().expect("case name");
-            let params = match responses_params_from_json(&case["body"]) {
-                ResponsesParamsResult::Ok(params) => params,
-                ResponsesParamsResult::Err(_) => panic!("accepted case {name:?} was rejected"),
-            };
-            let (prompt, messages) = match params.input {
-                publisher::GenerateInput::Prompt { prompt } => {
-                    (Some(prompt), serde_json::Value::Null)
-                }
-                publisher::GenerateInput::Messages { messages } => (
-                    None,
-                    serde_json::Value::Array(
-                        messages
-                            .into_iter()
-                            .map(|message| {
-                                serde_json::json!({
-                                    "role": message.role,
-                                    "content": message.content,
-                                })
-                            })
-                            .collect(),
-                    ),
-                ),
-            };
-            let mut observed = serde_json::json!({
-                "model": params.model,
-                "prompt": prompt,
-                "messages": messages,
-                "max_output_tokens": params.max_new_tokens,
-                "temperature": params.temperature,
-                "top_p": params.top_p,
-                "seed": params.seed,
-            });
-            let mut expected = case["expected"].clone();
-            for field in ["temperature", "top_p"] {
-                match (observed[field].as_f64(), expected[field].as_f64()) {
-                    (Some(left), Some(right)) => assert!(
-                        (left - right).abs() <= f32::EPSILON as f64,
-                        "accepted case {name:?} field {field:?}: {left} != {right}"
-                    ),
-                    (None, None) if observed[field].is_null() && expected[field].is_null() => {}
-                    _ => panic!("accepted case {name:?} field {field:?} differs"),
-                }
-                observed
-                    .as_object_mut()
-                    .expect("observed object")
-                    .remove(field);
-                expected
-                    .as_object_mut()
-                    .expect("expected object")
-                    .remove(field);
-            }
-            assert_eq!(observed, expected, "accepted case {name:?}");
-        }
-
-        for case in vectors["rejected"].as_array().expect("rejected vectors") {
-            let name = case["name"].as_str().expect("case name");
-            let error = _responses_err(case["body"].clone()).await;
-            assert_eq!(
-                error["error"]["param"], case["param"],
-                "rejected case {name:?}"
-            );
-            assert_eq!(
-                error["error"]["code"], case["code"],
-                "rejected case {name:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_responses_params_ok_string_input() {
-        match responses_params_from_json(&_responses_body_min("m")) {
-            ResponsesParamsResult::Ok(p) => {
-                assert_eq!(p.model, "m");
-                assert_eq!(p.max_new_tokens, 16);
-                match p.input {
-                    publisher::GenerateInput::Prompt { prompt } => {
-                        assert_eq!(prompt, "Tell me a joke")
+    async fn test_temperature_range_is_the_same_on_every_generation_parser() {
+        type Accepted = fn(&serde_json::Value) -> Option<f32>;
+        let parsers: [(&str, serde_json::Value, Accepted); 3] =
+            [
+                ("chat", _chat_body_min("m"), |body| {
+                    _expect_chat_ok(body.clone()).temperature
+                }),
+                ("completions", _completions_body_min("m"), |body| {
+                    match completions_params_from_json(body) {
+                        CompletionsParamsResult::Ok(p) => p.temperature,
+                        CompletionsParamsResult::Err(_) => panic!("completions refused {body}"),
                     }
-                    publisher::GenerateInput::Messages { .. } => panic!("expected Prompt"),
+                }),
+                (
+                    "generate",
+                    json!({"prompt": "hi", "max_new_tokens": 8}),
+                    |body| _expect_generate_ok(body).temperature,
+                ),
+            ];
+        for (route, base, accepted) in parsers {
+            for stream in [false, true] {
+                for (value, want) in [
+                    (json!(0), 0.0_f32),
+                    (json!(0.0), 0.0),
+                    (json!(1), 1.0),
+                    (json!(2.0), 2.0),
+                    (json!(100.5), 100.5),
+                ] {
+                    let mut body = base.clone();
+                    body["stream"] = json!(stream);
+                    body["temperature"] = value.clone();
+                    assert_eq!(accepted(&body), Some(want), "{route} {value}");
+                }
+                for value in [
+                    json!(-0.01),
+                    json!(-1),
+                    json!(1e39),
+                    json!("0.5"),
+                    json!(true),
+                    json!([0.5]),
+                ] {
+                    let mut body = base.clone();
+                    body["stream"] = json!(stream);
+                    body["temperature"] = value.clone();
+                    let err = match route {
+                        "chat" => _expect_chat_err(body).await,
+                        "completions" => _completions_err(body).await,
+                        _ => _expect_generate_err(&body).await,
+                    };
+                    assert_eq!(err["error"]["param"], "temperature", "{route} {value}");
+                    assert_eq!(err["error"]["code"], "invalid_request", "{route} {value}");
+                    assert_eq!(
+                        err["error"]["message"], "'temperature' must be a finite number >= 0",
+                        "{route} {value}"
+                    );
                 }
             }
-            ResponsesParamsResult::Err(_) => panic!("expected Ok"),
         }
-    }
-
-    #[tokio::test]
-    async fn test_responses_missing_input() {
-        let v = _responses_err(serde_json::json!({"model": "m"})).await;
-        assert_eq!(v["error"]["param"], "input");
-    }
-
-    #[test]
-    fn test_responses_accepts_array_input_as_messages() {
-        let mut body = _responses_body_min("m");
-        body["input"] = serde_json::json!([
-            {"role": "user", "content": "hi"},
-            {"role": "assistant", "content": [{"type": "output_text", "text": "hello "}, {"type": "output_text", "text": "there"}]},
-        ]);
-        match responses_params_from_json(&body) {
-            ResponsesParamsResult::Ok(p) => match p.input {
-                publisher::GenerateInput::Messages { messages } => {
-                    assert_eq!(messages.len(), 2);
-                    assert_eq!(messages[0].role, "user");
-                    assert_eq!(messages[0].content, "hi");
-                    assert_eq!(messages[1].content, "hello there"); // text parts concatenated
-                }
-                publisher::GenerateInput::Prompt { .. } => panic!("expected Messages"),
-            },
-            ResponsesParamsResult::Err(_) => panic!("expected Ok"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_responses_rejects_empty_array_input() {
-        let mut body = _responses_body_min("m");
-        body["input"] = serde_json::json!([]);
-        let v = _responses_err(body).await;
-        assert_eq!(v["error"]["param"], "input");
-    }
-
-    #[tokio::test]
-    async fn test_responses_rejects_stream() {
-        let mut body = _responses_body_min("m");
-        body["stream"] = serde_json::json!(true);
-        let v = _responses_err(body).await;
-        assert_eq!(v["error"]["param"], "stream");
-    }
-
-    // ── /v1/responses H2 hardening ───────────────────────────────────
-    //
-    // Strict allow-list + present-but-wrong-type rejection. These cases
-    // previously silently coerced or dropped — they must now 400.
-
-    #[tokio::test]
-    async fn test_responses_rejects_previous_response_id() {
-        let mut body = _responses_body_min("m");
-        body["previous_response_id"] = serde_json::json!("resp-abc");
-        let v = _responses_err(body).await;
-        assert_eq!(v["error"]["param"], "previous_response_id");
-        assert_eq!(v["error"]["code"], "unsupported_field");
-    }
-
-    #[tokio::test]
-    async fn test_responses_rejects_tools() {
-        let mut body = _responses_body_min("m");
-        body["tools"] = serde_json::json!([{"type": "function"}]);
-        let v = _responses_err(body).await;
-        assert_eq!(v["error"]["param"], "tools");
-        assert_eq!(v["error"]["code"], "unsupported_field");
-    }
-
-    #[tokio::test]
-    async fn test_responses_rejects_tool_choice() {
-        let mut body = _responses_body_min("m");
-        body["tool_choice"] = serde_json::json!("auto");
-        let v = _responses_err(body).await;
-        assert_eq!(v["error"]["param"], "tool_choice");
-        assert_eq!(v["error"]["code"], "unsupported_field");
-    }
-
-    #[tokio::test]
-    async fn test_responses_rejects_reasoning() {
-        let mut body = _responses_body_min("m");
-        body["reasoning"] = serde_json::json!({"effort": "high"});
-        let v = _responses_err(body).await;
-        assert_eq!(v["error"]["param"], "reasoning");
-        assert_eq!(v["error"]["code"], "unsupported_field");
-    }
-
-    #[tokio::test]
-    async fn test_responses_rejects_background() {
-        let mut body = _responses_body_min("m");
-        body["background"] = serde_json::json!(true);
-        let v = _responses_err(body).await;
-        assert_eq!(v["error"]["param"], "background");
-        assert_eq!(v["error"]["code"], "unsupported_field");
-    }
-
-    #[tokio::test]
-    async fn test_responses_rejects_metadata() {
-        let mut body = _responses_body_min("m");
-        body["metadata"] = serde_json::json!({"k": "v"});
-        let v = _responses_err(body).await;
-        assert_eq!(v["error"]["param"], "metadata");
-        assert_eq!(v["error"]["code"], "unsupported_field");
-    }
-
-    #[tokio::test]
-    async fn test_responses_rejects_instructions() {
-        let mut body = _responses_body_min("m");
-        body["instructions"] = serde_json::json!("be terse");
-        let v = _responses_err(body).await;
-        assert_eq!(v["error"]["param"], "instructions");
-        assert_eq!(v["error"]["code"], "unsupported_field");
-    }
-
-    #[tokio::test]
-    async fn test_responses_rejects_unknown_top_level_field() {
-        let mut body = _responses_body_min("m");
-        body["foo_bar"] = serde_json::json!(1);
-        let v = _responses_err(body).await;
-        assert_eq!(v["error"]["param"], "foo_bar");
-        assert_eq!(v["error"]["code"], "unsupported_field");
-    }
-
-    #[tokio::test]
-    async fn test_responses_rejects_non_bool_stream_string() {
-        let mut body = _responses_body_min("m");
-        body["stream"] = serde_json::json!("true");
-        let v = _responses_err(body).await;
-        assert_eq!(v["error"]["param"], "stream");
-        assert_eq!(v["error"]["code"], "invalid_request");
-    }
-
-    #[tokio::test]
-    async fn test_responses_rejects_non_bool_stream_int() {
-        let mut body = _responses_body_min("m");
-        body["stream"] = serde_json::json!(1);
-        let v = _responses_err(body).await;
-        assert_eq!(v["error"]["param"], "stream");
-    }
-
-    #[tokio::test]
-    async fn test_responses_rejects_input_image_part() {
-        let mut body = _responses_body_min("m");
-        body["input"] = serde_json::json!([
-            {"role": "user", "content": [{"type": "input_image", "image_url": "data:image/png;base64,..."}]},
-        ]);
-        let v = _responses_err(body).await;
-        assert_eq!(v["error"]["code"], "unsupported_field");
-    }
-
-    #[tokio::test]
-    async fn test_responses_rejects_unknown_content_part_type() {
-        let mut body = _responses_body_min("m");
-        body["input"] = serde_json::json!([
-            {"role": "user", "content": [{"type": "audio", "data": "..."}]},
-        ]);
-        let v = _responses_err(body).await;
-        assert_eq!(v["error"]["code"], "unsupported_field");
-    }
-
-    #[tokio::test]
-    async fn test_responses_rejects_missing_text_on_text_part() {
-        let mut body = _responses_body_min("m");
-        body["input"] = serde_json::json!([
-            {"role": "user", "content": [{"type": "input_text"}]},
-        ]);
-        let v = _responses_err(body).await;
-        assert_eq!(v["error"]["code"], "invalid_request");
-    }
-
-    #[tokio::test]
-    async fn test_responses_rejects_non_string_text_on_text_part() {
-        let mut body = _responses_body_min("m");
-        body["input"] = serde_json::json!([
-            {"role": "user", "content": [{"type": "input_text", "text": 42}]},
-        ]);
-        let v = _responses_err(body).await;
-        assert_eq!(v["error"]["code"], "invalid_request");
-    }
-
-    #[tokio::test]
-    async fn test_responses_rejects_missing_role_on_input_message() {
-        let mut body = _responses_body_min("m");
-        body["input"] = serde_json::json!([{"content": "hi"}]);
-        let v = _responses_err(body).await;
-        assert_eq!(v["error"]["code"], "invalid_request");
-        assert!(v["error"]["param"].as_str().unwrap().ends_with(".role"));
-    }
-
-    #[tokio::test]
-    async fn test_responses_rejects_invalid_role_on_input_message() {
-        let mut body = _responses_body_min("m");
-        body["input"] = serde_json::json!([{"role": "alien", "content": "hi"}]);
-        let v = _responses_err(body).await;
-        assert_eq!(v["error"]["code"], "invalid_request");
-    }
-
-    #[test]
-    fn test_responses_accepts_developer_role_as_system() {
-        let mut body = _responses_body_min("m");
-        body["input"] = serde_json::json!([{"role": "developer", "content": "be helpful"}]);
-        match responses_params_from_json(&body) {
-            ResponsesParamsResult::Ok(p) => match p.input {
-                publisher::GenerateInput::Messages { messages } => {
-                    assert_eq!(messages[0].role, "system");
-                }
-                _ => panic!("expected Messages"),
-            },
-            ResponsesParamsResult::Err(_) => panic!("expected Ok"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_responses_rejects_string_temperature() {
-        let mut body = _responses_body_min("m");
-        body["temperature"] = serde_json::json!("0.5");
-        let v = _responses_err(body).await;
-        assert_eq!(v["error"]["param"], "temperature");
-    }
-
-    #[tokio::test]
-    async fn test_responses_rejects_top_p_out_of_range() {
-        let mut body = _responses_body_min("m");
-        body["top_p"] = serde_json::json!(1.5);
-        let v = _responses_err(body).await;
-        assert_eq!(v["error"]["param"], "top_p");
-    }
-
-    #[tokio::test]
-    async fn test_responses_rejects_string_seed() {
-        let mut body = _responses_body_min("m");
-        body["seed"] = serde_json::json!("42");
-        let v = _responses_err(body).await;
-        assert_eq!(v["error"]["param"], "seed");
-    }
-
-    #[test]
-    fn test_responses_preserves_negative_seed() {
-        let mut body = _responses_body_min("m");
-        body["seed"] = serde_json::json!(-1);
-        match responses_params_from_json(&body) {
-            ResponsesParamsResult::Ok(params) => assert_eq!(params.seed, Some(-1)),
-            ResponsesParamsResult::Err(_) => panic!("expected Ok"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_responses_rejects_string_max_output_tokens() {
-        let mut body = _responses_body_min("m");
-        body["max_output_tokens"] = serde_json::json!("16");
-        let v = _responses_err(body).await;
-        assert_eq!(v["error"]["param"], "max_output_tokens");
-    }
-
-    #[test]
-    fn test_responses_accepts_null_temperature() {
-        // Explicit null must not 400 — it is treated as "absent".
-        let mut body = _responses_body_min("m");
-        body["temperature"] = serde_json::Value::Null;
-        match responses_params_from_json(&body) {
-            ResponsesParamsResult::Ok(p) => assert!(p.temperature.is_none()),
-            ResponsesParamsResult::Err(_) => panic!("expected Ok"),
-        }
-    }
-
-    #[test]
-    fn test_build_responses_body_shape() {
-        let outcome = crate::queue::streaming::StreamOutcome {
-            text: "a joke".to_string(),
-            finish_reason: "stop".to_string(),
-            usage: Some(crate::queue::streaming::UsageBlock {
-                upstream_usage: None,
-                gpu_second: None,
-                images: None,
-                prompt_tokens_details: None,
-                prompt_tokens: 5,
-                completion_tokens: 7,
-                total_tokens: 12,
-            }),
-            attempt_id: "att".to_string(),
-            ttft_ms: None,
-            tpot_ms: None,
-            error: None,
-            origin: crate::queue::streaming::StreamOutcomeOrigin::WorkerTerminal,
-            tool_calls: None,
-            logprobs: None,
-            candidates: Vec::new(),
-            executed_bundle_config_hash: None,
-            execution_identity_sha256: None,
-            execution_binding_sha256: None,
-            reasoning: Default::default(),
-        };
-        let bytes = build_responses_body("m", "req-1", &outcome).expect("ok");
-        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(v["object"], "response");
-        assert_eq!(v["status"], "completed");
-        assert!(v["id"].as_str().unwrap().starts_with("resp-"));
-        assert_eq!(v["output"][0]["type"], "message");
-        assert_eq!(v["output"][0]["content"][0]["type"], "output_text");
-        assert_eq!(v["output"][0]["content"][0]["text"], "a joke");
-        assert_eq!(v["usage"]["input_tokens"], 5);
-        assert_eq!(v["usage"]["output_tokens"], 7);
-        assert!(v["usage"].get("input_tokens_details").is_none());
-    }
-
-    #[test]
-    fn test_responses_usage_reports_cached_input_tokens() {
-        let usage = crate::queue::streaming::UsageBlock {
-            upstream_usage: None,
-            gpu_second: None,
-            images: None,
-            prompt_tokens_details: Some(crate::queue::streaming::PromptTokensDetails {
-                cached_tokens: 4,
-            }),
-            prompt_tokens: 5,
-            completion_tokens: 7,
-            total_tokens: 12,
-        };
-        assert_eq!(
-            responses_usage(&usage),
-            serde_json::json!({
-                "input_tokens": 5,
-                "output_tokens": 7,
-                "total_tokens": 12,
-                "input_tokens_details": {"cached_tokens": 4},
-            })
-        );
     }
 
     /// ``n=0`` rejects as invalid_request (must be positive).
@@ -29956,6 +30602,7 @@ profiles:
         let info_extras = ModelInfoExtras {
             inputs: vec!["text".to_string()],
             outputs: vec!["tokens".to_string()],
+            declared_tasks: None,
             dims: std::collections::HashMap::new(),
             max_sequence_length: None,
             revision: None,
@@ -29964,6 +30611,11 @@ profiles:
             routing: None,
             max_output_tokens: None,
             profile_max_output_tokens: std::collections::HashMap::new(),
+            context_length: None,
+            profile_context_length: std::collections::HashMap::new(),
+            reasoning_effort: None,
+            profile_reasoning_effort: std::collections::HashMap::new(),
+            declares_no_reasoning: false,
             grammar_capabilities: None,
             streaming_supported: None,
             grammar_profile: None,
@@ -31193,5 +31845,348 @@ mod governed_bridge_route_tests {
         if let Some(planned) = planned {
             assert_eq!(planned.as_deref(), Some("acme/chat:remote"));
         }
+    }
+}
+
+#[cfg(test)]
+mod unsupported_operation_tests {
+    use super::*;
+    use crate::handlers::responses::proxy_responses;
+    use crate::handlers::test_support::{TestGateway, HYBRID_GENERATE_MODEL, LOCAL_ENCODE_MODEL};
+
+    /// A score-only model.
+    const SCORE_MODEL: &str = "\
+sie_id: acme/rerank
+hf_id: acme/rerank
+tasks:
+  score: {}
+profiles:
+  default:
+    adapter_path: sie_server.adapters.bert_flash:BertFlashAdapter
+    max_batch_tokens: 4096
+";
+
+    /// A late-interaction model: multivector encode output, no score task.
+    const MULTIVECTOR_MODEL: &str = "\
+sie_id: acme/late
+hf_id: acme/late
+tasks:
+  encode:
+    multivector:
+      dim: 128
+profiles:
+  default:
+    adapter_path: sie_server.adapters.bert_flash:BertFlashAdapter
+    max_batch_tokens: 4096
+";
+
+    /// A model whose YAML declares no tasks.
+    const UNDECLARED_MODEL: &str = "\
+sie_id: acme/plain
+hf_id: acme/plain
+profiles:
+  default:
+    adapter_path: sie_server.adapters.bert_flash:BertFlashAdapter
+    max_batch_tokens: 4096
+";
+
+    /// A generation model under an organization the caller cannot see.
+    const HIDDEN_GENERATE_MODEL: &str = "\
+sie_id: org-42/chat
+hf_id: org-42/chat
+tasks:
+  generate: {}
+profiles:
+  default:
+    adapter_path: sie_server.adapters.sglang:SGLangAdapter
+    max_batch_tokens: 8192
+";
+
+    struct HidesOrganization(&'static str);
+
+    impl ModelAccessPolicy for HidesOrganization {
+        fn visible(&self, resolved_model: &str, _ext: &axum::http::Extensions) -> bool {
+            !resolved_model.starts_with(self.0)
+        }
+    }
+
+    async fn gateway() -> TestGateway {
+        let mut gateway = TestGateway::new(&[
+            LOCAL_ENCODE_MODEL,
+            HYBRID_GENERATE_MODEL,
+            SCORE_MODEL,
+            MULTIVECTOR_MODEL,
+            UNDECLARED_MODEL,
+            HIDDEN_GENERATE_MODEL,
+        ])
+        .await;
+        gateway.install_policy(Arc::new(HidesOrganization("org-42/")));
+        gateway.set_request_timeout(0.2);
+        gateway
+    }
+
+    fn request(uri: &str, body: Value) -> Request {
+        Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap()
+    }
+
+    fn native_body(endpoint: &str) -> Value {
+        match endpoint {
+            "generate" => json!({"prompt": "hello", "max_new_tokens": 4}),
+            "score" => json!({"query": {"text": "q"}, "items": [{"text": "d"}]}),
+            _ => json!({"items": [{"text": "hello"}]}),
+        }
+    }
+
+    async fn native(gateway: &TestGateway, endpoint: &str, model: &str) -> (StatusCode, Value) {
+        let response = proxy_request(
+            State(Arc::clone(&gateway.state)),
+            request(&format!("/v1/{endpoint}/{model}"), native_body(endpoint)),
+            endpoint,
+        )
+        .await;
+        body_of(response).await
+    }
+
+    async fn body_of(response: Response) -> (StatusCode, Value) {
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes)
+                .unwrap_or(Value::String(String::from_utf8_lossy(&bytes).into_owned())),
+        )
+    }
+
+    #[tokio::test]
+    async fn native_operation_the_model_does_not_declare_is_refused_with_its_operations() {
+        let gateway = gateway().await;
+        for (endpoint, model, supported) in [
+            ("encode", "acme/chat", "generate"),
+            ("score", "acme/local", "encode"),
+            ("extract", "acme/local", "encode"),
+            ("extract", "acme/rerank", "score"),
+            ("encode", "acme/rerank", "score"),
+        ] {
+            let (status, body) = native(&gateway, endpoint, model).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{endpoint} {model}: {body}"
+            );
+            assert_eq!(body["detail"]["code"], err_code::INVALID_REQUEST);
+            assert_eq!(
+                body["detail"]["message"],
+                format!("Model '{model}' does not support {endpoint}; it supports: {supported}")
+            );
+        }
+        assert!(gateway.dispatcher.dispatched().is_empty());
+    }
+
+    #[tokio::test]
+    async fn generation_routes_refuse_a_model_without_generate() {
+        let gateway = gateway().await;
+        let message = "Model 'acme/local' does not support generate; it supports: encode";
+
+        let (status, body) = native(&gateway, "generate", "acme/local").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], oai_code::INVALID_REQUEST);
+        assert_eq!(body["error"]["param"], "model");
+        assert_eq!(body["error"]["message"], message);
+
+        let state = || State(Arc::clone(&gateway.state));
+        let chat = json!({
+            "model": "acme/local",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 4,
+        });
+        let completions = json!({"model": "acme/local", "prompt": "hello", "max_tokens": 4});
+        let responses = json!({"model": "acme/local", "input": "hello"});
+        for response in [
+            proxy_chat(state(), request("/v1/chat/completions", chat)).await,
+            proxy_completions(state(), request("/v1/completions", completions)).await,
+            proxy_responses(state(), request("/v1/responses", responses)).await,
+        ] {
+            let (status, body) = body_of(response).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["error"]["type"], oai_type::INVALID_REQUEST);
+            assert_eq!(body["error"]["code"], oai_code::INVALID_REQUEST);
+            assert_eq!(body["error"]["param"], "model");
+            assert_eq!(body["error"]["message"], message);
+        }
+        assert!(gateway.dispatcher.dispatched().is_empty());
+    }
+
+    #[tokio::test]
+    async fn compatibility_embeddings_and_rerank_refuse_the_wrong_operation() {
+        let gateway = gateway().await;
+        let state = || State(Arc::clone(&gateway.state));
+        let embeddings = proxy_openai_embeddings(
+            state(),
+            request(
+                "/v1/embeddings",
+                json!({"model": "acme/chat", "input": "hello"}),
+            ),
+        )
+        .await;
+        let (status, body) = body_of(embeddings).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["error"]["message"],
+            "Model 'acme/chat' does not support encode; it supports: generate"
+        );
+
+        let rerank = proxy_rerank(
+            state(),
+            request(
+                "/v1/rerank",
+                json!({"model": "acme/local", "query": "q", "documents": ["d"]}),
+            ),
+        )
+        .await;
+        let (status, body) = body_of(rerank).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["message"],
+            "Model 'acme/local' does not support score; it supports: encode"
+        );
+        assert!(gateway.dispatcher.dispatched().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_declared_operation_is_not_refused() {
+        let gateway = gateway().await;
+        for (endpoint, model) in [
+            ("encode", "acme/local"),
+            ("score", "acme/rerank"),
+            ("generate", "acme/chat"),
+        ] {
+            let (status, body) = native(&gateway, endpoint, model).await;
+            assert_ne!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{endpoint} {model}: {body}"
+            );
+            assert!(!body.to_string().contains("does not support"), "{body}");
+        }
+        let chat = proxy_chat(
+            State(Arc::clone(&gateway.state)),
+            request(
+                "/v1/chat/completions",
+                json!({
+                    "model": "acme/chat",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "max_tokens": 4,
+                }),
+            ),
+        )
+        .await;
+        let (status, body) = body_of(chat).await;
+        assert_ne!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(!body.to_string().contains("does not support"), "{body}");
+    }
+
+    /// Late-interaction adapters score through their own MaxSim without a
+    /// score task, so score on a multivector model is left to the worker.
+    /// Its other undeclared operations are still refused.
+    #[tokio::test]
+    async fn score_on_a_multivector_model_is_left_to_the_worker() {
+        let gateway = gateway().await;
+        let (status, body) = native(&gateway, "score", "acme/late").await;
+        assert_ne!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(!body.to_string().contains("does not support"), "{body}");
+
+        let (status, body) = native(&gateway, "extract", "acme/late").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["detail"]["message"],
+            "Model 'acme/late' does not support extract; it supports: encode"
+        );
+    }
+
+    struct NoCompiledRoutes;
+
+    impl crate::server::GenerationRoutePolicy for NoCompiledRoutes {
+        fn resolve(
+            &self,
+            _customer_model: &str,
+            _intent: GenerationRequestIntent,
+        ) -> Option<GovernedGenerationRoute> {
+            None
+        }
+    }
+
+    struct GovernsGeneration(NoCompiledRoutes);
+
+    impl ModelAccessPolicy for GovernsGeneration {
+        fn visible(&self, _resolved_model: &str, _ext: &axum::http::Extensions) -> bool {
+            true
+        }
+
+        fn generation_route_policy(&self) -> Option<&dyn crate::server::GenerationRoutePolicy> {
+            Some(&self.0)
+        }
+    }
+
+    /// Under a generation route policy, a model without a `generate` task has
+    /// no route. It is refused as an unsupported operation, not answered with
+    /// the retryable 503 a missing route gets. A model that declares
+    /// `generate` and has no route keeps that 503.
+    #[tokio::test]
+    async fn governed_native_generate_refuses_a_model_without_generate_before_the_route_lookup() {
+        let mut gateway = gateway().await;
+        gateway.install_policy(Arc::new(GovernsGeneration(NoCompiledRoutes)));
+
+        let (status, body) = native(&gateway, "generate", "acme/local").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], oai_code::INVALID_REQUEST);
+        assert_eq!(
+            body["error"]["message"],
+            "Model 'acme/local' does not support generate; it supports: encode"
+        );
+
+        let (status, body) = native(&gateway, "generate", "acme/chat").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(gateway.dispatcher.dispatched().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_model_without_declared_tasks_keeps_its_current_answers() {
+        let gateway = gateway().await;
+        for endpoint in ["encode", "score", "generate"] {
+            let (status, body) = native(&gateway, endpoint, "acme/plain").await;
+            assert_ne!(status, StatusCode::BAD_REQUEST, "{endpoint}: {body}");
+            assert!(!body.to_string().contains("does not support"), "{body}");
+        }
+        let (status, body) = native(&gateway, "extract", "acme/plain").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["detail"]["message"],
+            "Model does not support extraction"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hidden_or_unknown_model_is_still_not_found() {
+        let gateway = gateway().await;
+        for model in ["org-42/chat", "acme/absent"] {
+            for endpoint in ["encode", "score", "extract"] {
+                let (status, body) = native(&gateway, endpoint, model).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{endpoint} {model}: {body}");
+                assert_eq!(body["detail"]["code"], err_code::MODEL_NOT_FOUND);
+                assert!(!body.to_string().contains("supports"), "{body}");
+            }
+        }
+        let (status, body) = native(&gateway, "encode", "org-42/chat").await;
+        let (_, absent) = native(&gateway, "encode", "org-42/absent").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            body["detail"]["code"], absent["detail"]["code"],
+            "a hidden model answers like an absent one"
+        );
     }
 }

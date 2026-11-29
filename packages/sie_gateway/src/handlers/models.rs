@@ -172,7 +172,7 @@ fn leave_out_profile(body: &mut Value, profile: &str) {
     params(("model" = String, Path, description = "Model id; percent-encode slashes when using OpenAPI-generated clients")),
     responses(
         (status = 200, description = "Model detail", body = crate::openapi::ModelInfoWire),
-        (status = 404, description = "Model not found", body = crate::openapi::ModelNotFoundResponse)
+        (status = 404, description = "Model not found", body = crate::openapi::OpenAIErrorEnvelope)
     )
 )]
 pub async fn get_model(
@@ -348,6 +348,7 @@ fn worker_only_model_info(name: &str, loaded: bool) -> Value {
         info_extras: ModelInfoExtras {
             inputs: Vec::new(),
             outputs: Vec::new(),
+            declared_tasks: None,
             dims: HashMap::new(),
             max_sequence_length: None,
             revision: None,
@@ -356,6 +357,11 @@ fn worker_only_model_info(name: &str, loaded: bool) -> Value {
             routing: None,
             max_output_tokens: None,
             profile_max_output_tokens: HashMap::new(),
+            context_length: None,
+            profile_context_length: HashMap::new(),
+            reasoning_effort: None,
+            profile_reasoning_effort: HashMap::new(),
+            declares_no_reasoning: false,
             grammar_capabilities: None,
             streaming_supported: None,
             grammar_profile: None,
@@ -431,6 +437,7 @@ mod route_tests {
             static_queue_pools: Vec::new(),
             model_aliases: HashMap::new(),
             published_model_aliases: Default::default(),
+            retired_models: HashMap::new(),
             bundles_dir: bundles_dir.to_string(),
             models_dir: models_dir.to_string(),
             payload_store_url: String::new(),
@@ -504,6 +511,7 @@ mod route_tests {
                 max_output_tokens: None,
                 grammar_profile: None,
                 chat_template_kwargs: None,
+                reasoning_effort: None,
                 adapter_path: Some("module:Adapter".to_string()),
                 max_batch_tokens: Some(4096),
                 compute_precision: None,
@@ -539,6 +547,7 @@ mod route_tests {
                 max_output_tokens: None,
                 grammar_profile: None,
                 chat_template_kwargs: None,
+                reasoning_effort: None,
                 adapter_path: Some("module:Adapter".to_string()),
                 max_batch_tokens: Some(4096),
                 compute_precision: None,
@@ -553,6 +562,7 @@ mod route_tests {
                 max_output_tokens: None,
                 grammar_profile: None,
                 chat_template_kwargs: None,
+                reasoning_effort: None,
                 adapter_path: Some(
                     "sie_server_rust.adapters.candle:CandleEmbeddingAdapter".to_string(),
                 ),
@@ -590,6 +600,7 @@ mod route_tests {
                 max_output_tokens: None,
                 grammar_profile: None,
                 chat_template_kwargs: None,
+                reasoning_effort: None,
                 adapter_path: Some(
                     "sie_server_rust.adapters.candle:CandleEmbeddingAdapter".to_string(),
                 ),
@@ -700,6 +711,7 @@ mod route_tests {
                 max_output_tokens: None,
                 grammar_profile: None,
                 chat_template_kwargs: None,
+                reasoning_effort: None,
                 adapter_path: Some("module:Adapter".to_string()),
                 max_batch_tokens: Some(4096),
                 compute_precision: None,
@@ -721,6 +733,7 @@ mod route_tests {
                 max_output_tokens: None,
                 grammar_profile: None,
                 chat_template_kwargs: None,
+                reasoning_effort: None,
                 adapter_path: Some("module:Adapter".to_string()),
                 max_batch_tokens: Some(8192),
                 compute_precision: None,
@@ -1238,8 +1251,9 @@ mod route_tests {
 
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         let body = body_json(response).await;
-        assert_eq!(body["detail"]["code"], "MODEL_NOT_FOUND");
-        assert!(body["detail"]["message"]
+        assert_eq!(body["error"]["code"], "MODEL_NOT_FOUND");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert!(body["error"]["message"]
             .as_str()
             .unwrap()
             .contains("does/not/exist"));
@@ -1324,8 +1338,9 @@ mod route_tests {
 
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         let body = body_json(response).await;
-        assert_eq!(body["detail"]["code"], "MODEL_NOT_FOUND");
-        assert!(body["detail"]["message"]
+        assert_eq!(body["error"]["code"], "MODEL_NOT_FOUND");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert!(body["error"]["message"]
             .as_str()
             .unwrap()
             .contains("anything"));
@@ -1346,6 +1361,7 @@ mod route_tests {
                 max_output_tokens: None,
                 grammar_profile: None,
                 chat_template_kwargs: None,
+                reasoning_effort: None,
                 adapter_path: Some("sie_server.adapters.remote.sie:SieUpstreamAdapter".to_string()),
                 max_batch_tokens: Some(8192),
                 compute_precision: None,

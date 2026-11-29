@@ -820,6 +820,15 @@ impl ModelRegistry {
         if profile == "default" || profile_kind(profile).is_none() {
             return Err("fallback routing requires a non-default remote profile".into());
         }
+        let (local, remote) = (
+            Self::profile_grammar_effort(entry, "default"),
+            Self::profile_grammar_effort(entry, profile),
+        );
+        if local != remote {
+            return Err(format!(
+                "Profiles 'default' and '{profile}' serve one route, so they must declare the same reasoning_effort grammar value, got {local:?} and {remote:?}"
+            ));
+        }
         Ok(())
     }
 
@@ -881,7 +890,60 @@ impl ModelRegistry {
                 ));
             }
         }
+        for profile_name in entry.profile_configs.keys() {
+            if let Some(target) = Self::grammar_target(entry, profile_name) {
+                Self::validate_grammar_effort_agrees(entry, profile_name, &target)?;
+            }
+        }
         Ok(())
+    }
+
+    /// The sibling profile that serves ``profile``'s grammar-constrained
+    /// requests, ``None`` when ``profile`` serves them itself.
+    fn grammar_target(entry: &ModelEntry, profile: &str) -> Option<String> {
+        let target = if profile == "default" {
+            entry
+                .info_extras
+                .grammar_profile
+                .clone()
+                .filter(|target| !Self::profile_is_grammar_compatible(entry, profile, target))
+        } else if Self::effective_adapter_path_from_entry(entry, profile)
+            .is_some_and(|path| path.starts_with(REMOTE_ADAPTER_MODULE_PREFIX))
+        {
+            None
+        } else {
+            Self::grammar_serving_profile(entry, profile)
+        };
+        target.filter(|target| target != profile && entry.profile_configs.contains_key(target))
+    }
+
+    /// A grammar fallback serves the grammar requests of ``source``, so it runs
+    /// them at the same ``reasoning_effort`` grammar value ``source`` reports.
+    fn validate_grammar_effort_agrees(
+        entry: &ModelEntry,
+        source: &str,
+        target: &str,
+    ) -> Result<(), String> {
+        let (source_grammar, target_grammar) = (
+            Self::profile_grammar_effort(entry, source),
+            Self::profile_grammar_effort(entry, target),
+        );
+        if source_grammar != target_grammar {
+            return Err(format!(
+                "Profile '{target}' serves grammar requests for '{source}', so they must declare the same reasoning_effort grammar value, got {source_grammar:?} and {target_grammar:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The ``reasoning_effort`` grammar value that governs ``profile``.
+    fn profile_grammar_effort(entry: &ModelEntry, profile: &str) -> Option<String> {
+        entry
+            .info_extras
+            .profile_reasoning_effort
+            .get(profile)
+            .or(entry.info_extras.reasoning_effort.as_ref())
+            .and_then(|declaration| declaration.grammar.clone())
     }
 
     fn normalize_model_pool(pool: Option<&str>) -> Result<Option<String>, String> {
@@ -989,6 +1051,7 @@ impl ModelRegistry {
             max_output_tokens: None,
             grammar_profile: None,
             chat_template_kwargs: None,
+            reasoning_effort: None,
             adapter_path: None,
             max_batch_tokens: None,
             compute_precision: None,
@@ -1065,6 +1128,7 @@ impl ModelRegistry {
     fn merge_profiles_for_resolution(
         existing: &HashMap<String, CanonicalProfile>,
         existing_output_caps: &HashMap<String, u32>,
+        existing_reasoning_effort: &HashMap<String, crate::types::model::ReasoningEffortDecl>,
         incoming: &HashMap<String, crate::types::model::ProfileConfig>,
     ) -> HashMap<String, crate::types::model::ProfileConfig> {
         let mut merged: HashMap<String, crate::types::model::ProfileConfig> = existing
@@ -1077,6 +1141,9 @@ impl ModelRegistry {
                         max_output_tokens: existing_output_caps.get(name).copied(),
                         grammar_profile: canon.grammar_profile.clone(),
                         chat_template_kwargs: canon.chat_template_kwargs.clone(),
+                        reasoning_effort: existing_reasoning_effort
+                            .get(name)
+                            .map(crate::types::model::ReasoningEffortDecl::to_yaml_value),
                         adapter_path: canon.adapter_path.clone(),
                         max_batch_tokens: canon.max_batch_tokens,
                         compute_precision: canon.compute_precision.clone(),
@@ -1400,19 +1467,22 @@ impl ModelRegistry {
         }
     }
 
-    /// Whether ``model`` is an explicit ``{base}:{profile}`` variant whose
-    /// profile is served by a remote adapter. The server sends the grammar to
-    /// that upstream and verifies the output, so the named profile is honoured.
+    /// Whether ``model`` names a profile served by a remote adapter: an
+    /// explicit ``{base}:{profile}`` variant, or a base model whose default
+    /// profile is remote. The server sends the grammar to that upstream and
+    /// verifies the output, so the named model is honoured (the worker's
+    /// ``core/grammar_routing.py`` keeps the same ids).
     fn names_remote_profile(snap: &RegistrySnapshot, model: &str) -> bool {
         let Some(canonical) = Self::canonical_model_name(snap, model) else {
             return false;
         };
-        let Some((base, profile)) = canonical.rsplit_once(':') else {
-            return false;
+        let (base, profile) = match canonical.rsplit_once(':') {
+            Some((base, profile)) if snap.models.contains_key(base) => (base, profile),
+            _ => (canonical.as_str(), "default"),
         };
         snap.models
             .get(base)
-            .filter(|entry| entry.profile_configs.contains_key(profile))
+            .filter(|entry| profile == "default" || entry.profile_configs.contains_key(profile))
             .and_then(|entry| Self::effective_adapter_path_from_entry(entry, profile))
             .is_some_and(|path| path.starts_with(REMOTE_ADAPTER_MODULE_PREFIX))
     }
@@ -1437,46 +1507,54 @@ impl ModelRegistry {
         // hint). Strip the trailing ``:profile`` and read the base entry's hint.
         let (base, source_profile) = canonical.rsplit_once(':')?;
         let base_entry = snap.models.get(base)?;
+        Self::grammar_serving_profile(base_entry, source_profile)
+            .map(|target| (base.to_string(), target))
+    }
+
+    /// The profile of ``entry`` that serves grammar-constrained requests for
+    /// its non-default variant ``source_profile``: the profile itself when it
+    /// keeps them, ``None`` when nothing routes them.
+    fn grammar_serving_profile(entry: &ModelEntry, source_profile: &str) -> Option<String> {
         // A declared profile-scoped fallback is already a concrete safe
         // target. Keep it instead of applying the model-wide fallback again.
-        if base_entry
+        if entry
             .profile_configs
             .values()
             .any(|profile| profile.grammar_profile.as_deref() == Some(source_profile))
         {
-            return Some((base.to_string(), source_profile.to_string()));
+            return Some(source_profile.to_string());
         }
-        let scoped = base_entry
+        let scoped = entry
             .profile_configs
             .get(source_profile)
             .and_then(|profile| profile.grammar_profile.clone());
         if let Some(scoped) = scoped {
-            return Some((base.to_string(), scoped));
+            return Some(scoped);
         }
-        let parent_grammar_profile = base_entry
+        let parent_grammar_profile = entry
             .info_extras
             .profile_parents
             .get(source_profile)
-            .and_then(|parent| base_entry.profile_configs.get(parent))
+            .and_then(|parent| entry.profile_configs.get(parent))
             .and_then(|parent| parent.grammar_profile.as_deref());
         if parent_grammar_profile.is_some_and(|parent_grammar_profile| {
-            Self::profile_is_grammar_compatible(base_entry, source_profile, parent_grammar_profile)
+            Self::profile_is_grammar_compatible(entry, source_profile, parent_grammar_profile)
         }) {
-            return Some((base.to_string(), source_profile.to_string()));
+            return Some(source_profile.to_string());
         }
-        let gp = base_entry.info_extras.grammar_profile.clone()?;
-        let target_profile = if base_entry
+        let gp = entry.info_extras.grammar_profile.clone()?;
+        let target_profile = if entry
             .info_extras
             .profile_parents
             .get(source_profile)
             .is_some_and(|parent| parent == &gp)
-            && Self::profile_is_grammar_compatible(base_entry, source_profile, &gp)
+            && Self::profile_is_grammar_compatible(entry, source_profile, &gp)
         {
             source_profile.to_string()
         } else {
             gp
         };
-        Some((base.to_string(), target_profile))
+        Some(target_profile)
     }
 
     fn profile_scoped_grammar_fallback_is_compatible(
@@ -2846,6 +2924,7 @@ impl ModelRegistry {
             let merged_profiles = Self::merge_profiles_for_resolution(
                 &existing.profile_configs,
                 &existing.info_extras.profile_max_output_tokens,
+                &existing.info_extras.profile_reasoning_effort,
                 &config.profiles,
             );
 
@@ -3036,6 +3115,7 @@ impl ModelRegistry {
         }
         if config.tasks.is_some() {
             existing.outputs = refreshed.outputs;
+            existing.declared_tasks = refreshed.declared_tasks;
             existing.dims = refreshed.dims;
             existing.max_output_tokens = refreshed.max_output_tokens;
             // M10 follow-up: grammar+tools capabilities are derived
@@ -3051,6 +3131,8 @@ impl ModelRegistry {
             // reload (otherwise grammar_route_variant keeps routing to the
             // stale profile).
             existing.grammar_profile = refreshed.grammar_profile;
+            existing.context_length = refreshed.context_length;
+            existing.reasoning_effort = refreshed.reasoning_effort.clone();
         }
         if config.max_sequence_length.is_some() {
             existing.max_sequence_length = refreshed.max_sequence_length;
@@ -3076,6 +3158,35 @@ impl ModelRegistry {
             existing.lora_adapters = lora_refreshed.lora_adapters;
             existing.profile_lora_adapters = lora_refreshed.profile_lora_adapters;
             existing.profile_max_output_tokens = lora_refreshed.profile_max_output_tokens;
+            existing.profile_context_length = lora_refreshed.profile_context_length;
+            existing.profile_reasoning_effort = lora_refreshed.profile_reasoning_effort;
+        }
+        // Whether the model can reason at all depends on its generate task and
+        // every profile. A delta without ``tasks`` keeps the known answer and
+        // can only take it away: a ``true`` here accepts ``none`` as a no-op.
+        if config.tasks.is_some() {
+            let mut merged_config = config.clone();
+            merged_config.profiles = merged_profiles.clone();
+            existing.declares_no_reasoning =
+                ModelInfoExtras::from_model_config(&merged_config).declares_no_reasoning;
+        } else if touches_profiles {
+            existing.declares_no_reasoning &= config.profiles.values().all(|profile| {
+                profile.reasoning_effort.is_none()
+                    && profile
+                        .chat_template_kwargs
+                        .as_ref()
+                        .and_then(|kwargs| kwargs.get("enable_thinking"))
+                        .is_none()
+                    && !profile.adapter_path.as_deref().is_some_and(|path| {
+                        path.starts_with(crate::types::model::REMOTE_ADAPTER_MODULE_PREFIX)
+                    })
+                    && profile
+                        .adapter_options
+                        .as_ref()
+                        .and_then(|options| options.get("loadtime"))
+                        .and_then(|loadtime| loadtime.get("reasoning_parser"))
+                        .is_none_or(serde_json::Value::is_null)
+            });
         }
     }
 }
@@ -3109,6 +3220,7 @@ mod tests {
             max_output_tokens: None,
             grammar_profile: None,
             chat_template_kwargs: None,
+            reasoning_effort: None,
             adapter_path: adapter_path.map(str::to_string),
             max_batch_tokens,
             compute_precision: None,
@@ -3339,6 +3451,32 @@ mod tests {
                 .to_model_info_value(false)["routing"]["policy"],
             "remote_only"
         );
+    }
+
+    #[test]
+    fn fallback_routing_requires_the_same_grammar_effort() {
+        let (_dir, registry, _) = remote_routing_fixture();
+        let config = |remote_grammar: &str| -> ModelConfig {
+            serde_json::from_value(serde_json::json!({
+                "sie_id":"acme/hybrid",
+                "tasks":{"generate":{"reasoning_effort":{"grammar":"none", "values":{"none":{}, "high":{}}}}},
+                "profiles":{
+                    "default":{"adapter_path":"sie_server.adapters.bge_m3:BgeM3Adapter"},
+                    "remote":{"adapter_path":"sie_server.adapters.remote.sie:SieUpstreamAdapter",
+                        "adapter_options":{"loadtime":{"upstream":"team-sie", "upstream_model":"acme/hybrid:default"}},
+                        "reasoning_effort":{"grammar":remote_grammar,
+                            "values":{"none":{"upstream":"none"}, "high":{"upstream":"high"}}}}
+                },
+                "routing":{"policy":"fallback", "fallback_profile":"remote"}
+            }))
+            .unwrap()
+        };
+        let error = registry.add_model_config(config("high")).unwrap_err();
+        assert!(
+            error.contains("must declare the same reasoning_effort grammar value"),
+            "{error}"
+        );
+        registry.add_model_config(config("none")).unwrap();
     }
 
     #[test]
@@ -3585,6 +3723,7 @@ mod tests {
                 max_output_tokens: None,
                 grammar_profile: None,
                 chat_template_kwargs: None,
+                reasoning_effort: None,
                 adapter_path: Some("sie_server.adapters.sentence_transformer:Adapter".to_string()),
                 max_batch_tokens: Some(4096),
                 compute_precision: None,
@@ -3629,6 +3768,7 @@ mod tests {
             max_output_tokens: None,
             grammar_profile: None,
             chat_template_kwargs: None,
+            reasoning_effort: None,
             adapter_path: Some("sie_server.adapters.sentence_transformer:Adapter".to_string()),
             max_batch_tokens: Some(4096),
             compute_precision: None,
@@ -3875,6 +4015,21 @@ mod tests {
         }))
         .unwrap();
         registry.add_model_config(remote_backed).unwrap();
+        // A remote-served base model keeps its id even when it declares a
+        // grammar profile, as on the worker.
+        let remote_with_grammar_profile: ModelConfig = serde_json::from_value(serde_json::json!({
+            "sie_id": "org/remote-gp",
+            "tasks": {"generate": {"grammar_profile": "alt"}},
+            "profiles": {"default": remote.clone(), "alt": remote.clone()},
+        }))
+        .unwrap();
+        registry
+            .add_model_config(remote_with_grammar_profile)
+            .unwrap();
+        assert_eq!(
+            registry.grammar_route_variant("org/remote-gp"),
+            GrammarRoute::Keep
+        );
 
         for model in [
             "org/g:relay",
@@ -4336,6 +4491,91 @@ profiles:
     }
 
     #[test]
+    fn test_grammar_target_must_declare_the_sources_grammar_effort() {
+        let config: ModelConfig = serde_saphyr::from_str(
+            r#"
+name: org/grammar-model
+tasks:
+  generate:
+    grammar_profile: safe
+    reasoning_effort:
+      grammar: none
+      values: {none: {}, high: {}}
+profiles:
+  default:
+    adapter_path: sie_server.adapters.sglang.generation:SGLangGenerationAdapter
+  safe:
+    extends: default
+    adapter_options:
+      loadtime:
+        speculative: {enabled: false}
+    reasoning_effort:
+      grammar: high
+      values: {none: {}, high: {}}
+"#,
+        )
+        .unwrap();
+        let error = ModelRegistry::model_entry_from_config(&config).unwrap_err();
+        assert!(
+            error.contains("must declare the same reasoning_effort grammar value"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_a_sibling_on_the_grammar_target_must_declare_its_grammar_effort() {
+        let yaml = |fast_grammar: &str| {
+            format!(
+                r#"
+name: org/grammar-model
+tasks:
+  generate:
+    grammar_profile: safe
+    reasoning_effort:
+      grammar: none
+      values: {{none: {{}}, high: {{}}}}
+profiles:
+  default:
+    adapter_path: sie_server.adapters.sglang.generation:SGLangGenerationAdapter
+  safe:
+    adapter_path: sie_server.adapters.sglang.generation:SGLangGenerationAdapter
+    adapter_options:
+      loadtime:
+        speculative: {{enabled: false}}
+  fast:
+    extends: default
+    adapter_options:
+      loadtime:
+        speculative: {{enabled: true}}
+    reasoning_effort:
+      grammar: {fast_grammar}
+      values: {{none: {{}}, high: {{}}}}
+  child:
+    extends: safe
+    adapter_options:
+      loadtime:
+        speculative: {{enabled: false}}
+    reasoning_effort:
+      grammar: high
+      values: {{none: {{}}, high: {{}}}}
+"#
+            )
+        };
+        let config: ModelConfig = serde_saphyr::from_str(&yaml("high")).unwrap();
+        let error = ModelRegistry::model_entry_from_config(&config).unwrap_err();
+        assert!(
+            error.contains("Profile 'safe' serves grammar requests for 'fast'"),
+            "{error}"
+        );
+        let config: ModelConfig = serde_saphyr::from_str(&yaml("none")).unwrap();
+        let entry = ModelRegistry::model_entry_from_config(&config).unwrap();
+        assert_eq!(
+            ModelRegistry::grammar_serving_profile(&entry, "child").as_deref(),
+            Some("child")
+        );
+    }
+
+    #[test]
     fn test_grammar_route_variant_matching_benign_launch_args() {
         let config: ModelConfig = serde_saphyr::from_str(
             r#"
@@ -4405,6 +4645,7 @@ profiles:
                 max_output_tokens: None,
                 grammar_profile: None,
                 chat_template_kwargs: None,
+                reasoning_effort: None,
                 adapter_path: Some("sie_server.adapters.sentence_transformer:Adapter".to_string()),
                 max_batch_tokens: Some(4096),
                 compute_precision: None,
@@ -4449,6 +4690,7 @@ profiles:
             max_output_tokens: None,
             grammar_profile: None,
             chat_template_kwargs: None,
+            reasoning_effort: None,
             adapter_path: Some("sie_server.adapters.sentence_transformer:Adapter".to_string()),
             max_batch_tokens: Some(4096),
             compute_precision: None,
@@ -4691,6 +4933,7 @@ profiles:
                 max_output_tokens: None,
                 grammar_profile: None,
                 chat_template_kwargs: None,
+                reasoning_effort: None,
                 adapter_path: Some("sie_server.adapters.sentence_transformer:Adapter".to_string()),
                 max_batch_tokens: Some(4096),
                 compute_precision: None,
@@ -4749,6 +4992,7 @@ profiles:
                 max_output_tokens: None,
                 grammar_profile: None,
                 chat_template_kwargs: None,
+                reasoning_effort: None,
                 adapter_path: Some("sie_server.adapters.sentence_transformer:Adapter".to_string()),
                 max_batch_tokens: Some(4096),
                 compute_precision: None,
@@ -4765,6 +5009,7 @@ profiles:
                 max_output_tokens: None,
                 grammar_profile: None,
                 chat_template_kwargs: None,
+                reasoning_effort: None,
                 adapter_path: Some("sie_server.adapters.sentence_transformer:Adapter".to_string()),
                 max_batch_tokens: Some(4096),
                 compute_precision: None,
@@ -4933,6 +5178,7 @@ profiles:
                 max_output_tokens: None,
                 grammar_profile: None,
                 chat_template_kwargs: None,
+                reasoning_effort: None,
                 adapter_path: Some(
                     "sie_server_rust.adapters.candle:CandleEmbeddingAdapter".to_string(),
                 ),
@@ -5422,6 +5668,7 @@ profiles:
                             max_output_tokens: None,
                             grammar_profile: None,
                             chat_template_kwargs: None,
+                            reasoning_effort: None,
                             adapter_path: Some(
                                 "sie_server.adapters.sentence_transformer:Adapter".to_string(),
                             ),
@@ -5704,6 +5951,7 @@ adapters:
                         max_output_tokens: None,
                         grammar_profile: None,
                         chat_template_kwargs: None,
+                        reasoning_effort: None,
                         adapter_path: Some(
                             "sie_server.adapters.sentence_transformer:SentenceTransformerAdapter"
                                 .to_string(),
@@ -5755,6 +6003,7 @@ adapters:
                 max_output_tokens: None,
                 grammar_profile: None,
                 chat_template_kwargs: None,
+                reasoning_effort: None,
                 adapter_path: Some("module:Adapter".to_string()),
                 max_batch_tokens: Some(4096),
                 compute_precision: None,
@@ -5801,6 +6050,7 @@ encode:
                 max_output_tokens: None,
                 grammar_profile: None,
                 chat_template_kwargs: None,
+                reasoning_effort: None,
                 adapter_path: Some("module:Adapter".to_string()),
                 max_batch_tokens: Some(4096),
                 compute_precision: None,
@@ -5815,6 +6065,7 @@ encode:
                 max_output_tokens: None,
                 grammar_profile: None,
                 chat_template_kwargs: None,
+                reasoning_effort: None,
                 adapter_path: Some("module:Adapter".to_string()),
                 max_batch_tokens: Some(2048),
                 compute_precision: None,
@@ -5972,6 +6223,7 @@ encode:
             max_output_tokens: None,
             grammar_profile: None,
             chat_template_kwargs: None,
+            reasoning_effort: None,
             adapter_path: Some("module:Adapter".to_string()),
             max_batch_tokens: Some(4096),
             compute_precision: None,
@@ -6082,6 +6334,7 @@ adapters:
                 max_output_tokens: None,
                 grammar_profile: None,
                 chat_template_kwargs: None,
+                reasoning_effort: None,
                 adapter_path: Some("module:Adapter".to_string()),
                 max_batch_tokens: Some(4096),
                 compute_precision: None,
@@ -6123,6 +6376,7 @@ encode:
                 max_output_tokens: None,
                 grammar_profile: None,
                 chat_template_kwargs: None,
+                reasoning_effort: None,
                 adapter_path: Some("module:Adapter".to_string()),
                 max_batch_tokens: Some(4096),
                 compute_precision: None,
@@ -6137,6 +6391,7 @@ encode:
                 max_output_tokens: None,
                 grammar_profile: None,
                 chat_template_kwargs: None,
+                reasoning_effort: None,
                 adapter_path: Some("module:Adapter".to_string()),
                 max_batch_tokens: Some(2048),
                 compute_precision: None,
@@ -6191,6 +6446,7 @@ encode:
                         max_output_tokens: None,
                         grammar_profile: None,
                         chat_template_kwargs: None,
+                        reasoning_effort: None,
                         adapter_path: Some(adapter_path.to_string()),
                         max_batch_tokens: Some(max_batch_tokens),
                         compute_precision: None,
@@ -6422,6 +6678,7 @@ adapters:
                         max_output_tokens: None,
                         grammar_profile: None,
                         chat_template_kwargs: None,
+                        reasoning_effort: None,
                         compute_precision: None,
                         adapter_options: None,
                         extends: None,
@@ -6753,6 +7010,79 @@ profiles:
         );
     }
 
+    #[test]
+    fn test_profile_delta_keeps_stored_reasoning_effort_declarations() {
+        let (_dir, bundles_dir, models_dir) = create_test_dirs();
+        fs::write(
+            bundles_dir.join("default.yaml"),
+            "name: default\npriority: 10\nadapters:\n  - sie_server.adapters.sentence_transformer\n",
+        )
+        .unwrap();
+        let registry = ModelRegistry::new(&bundles_dir, &models_dir, true);
+        let seed: ModelConfig = serde_saphyr::from_str(
+            r#"
+sie_id: test/model
+tasks: {generate: {context_length: 4096, max_output_tokens: 1024}}
+profiles:
+  default:
+    adapter_path: "sie_server.adapters.sentence_transformer:SentenceTransformerAdapter"
+    max_batch_tokens: 4096
+    reasoning_effort: {default: high, values: {low: {}, high: {}}}
+  parent:
+    adapter_path: "sie_server.adapters.sentence_transformer:SentenceTransformerAdapter"
+    max_batch_tokens: 4096
+    reasoning_effort: {values: {low: {}}}
+"#,
+        )
+        .unwrap();
+        registry.add_model_config(seed).expect("seed");
+
+        let delta: ModelConfig = serde_saphyr::from_str(
+            r#"
+sie_id: test/model
+profiles:
+  child:
+    extends: parent
+    max_batch_tokens: 8192
+"#,
+        )
+        .unwrap();
+        registry
+            .add_model_config(delta)
+            .expect("profile-only delta");
+
+        let accepts = |model: &str, value: &str| {
+            registry
+                .get_model_info(model)
+                .expect(model)
+                .reasoning_effort_refusal(value, model)
+                .is_none()
+        };
+        assert!(
+            accepts("test/model", "high"),
+            "default keeps its declaration"
+        );
+        assert!(!accepts("test/model", "max"));
+        assert_eq!(
+            registry
+                .get_model_info("test/model")
+                .unwrap()
+                .effective_reasoning_effort()
+                .and_then(|declaration| declaration.default.clone())
+                .as_deref(),
+            Some("high"),
+        );
+        assert!(
+            accepts("test/model:parent", "low"),
+            "parent keeps its declaration"
+        );
+        assert!(
+            accepts("test/model:child", "low"),
+            "child inherits the stored parent's"
+        );
+        assert!(!accepts("test/model:child", "high"));
+    }
+
     /// M10 follow-up: a delta-update that adds a profile with new
     /// ``adapter_options.loadtime.lora_paths`` must refresh both the
     /// union (`info_extras.lora_adapters`) and the per-profile map
@@ -6795,6 +7125,7 @@ adapters:
                         max_output_tokens: None,
                         grammar_profile: None,
                         chat_template_kwargs: None,
+                        reasoning_effort: None,
                         adapter_path: Some(
                             "sie_server.adapters.sentence_transformer:SentenceTransformerAdapter"
                                 .to_string(),
@@ -6860,6 +7191,7 @@ adapters:
                         max_output_tokens: None,
                         grammar_profile: None,
                         chat_template_kwargs: None,
+                        reasoning_effort: None,
                         adapter_path: Some(
                             "sie_server.adapters.sentence_transformer:SentenceTransformerAdapter"
                                 .to_string(),
@@ -7668,6 +8000,7 @@ adapters:
                                 max_output_tokens: None,
                                 grammar_profile: None,
                                 chat_template_kwargs: None,
+                                reasoning_effort: None,
                                 adapter_path: Some(
                                     "sie_server.adapters.sentence_transformer:A".to_string(),
                                 ),
