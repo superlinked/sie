@@ -22,8 +22,7 @@ from sie_server.api import openai_local
 from sie_server.api.generate import router as generate_router
 from sie_server.api.openai_completions import router as completions_router
 from sie_server.api.openai_local import _remote_chat_response, router
-from sie_server.api.openai_responses import router as responses_router
-from sie_server.config.model import ModelConfig
+from sie_server.config.model import ModelConfig, ReasoningEffortDeclaration
 from sie_server.config.upstreams import Upstream, install_upstreams
 from sie_server.core.loader import expand_profile_variants
 from sie_server.core.upstream_client import upstream_client
@@ -124,7 +123,6 @@ def remote_chat(
     app.include_router(router)
     app.include_router(generate_router)
     app.include_router(completions_router)
-    app.include_router(responses_router)
     app.state.registry = registry
     requests: list[httpx.Request] = []
     try:
@@ -148,6 +146,23 @@ def answer_with(
 
     assert adapter._upstream is not None
     adapter._async_client = upstream_client(adapter._upstream, transport=httpx.MockTransport(respond))
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_choices_above_the_upstream_limit_are_refused_before_dispatch(remote_chat: tuple, stream: bool) -> None:
+    client, adapter, _, requests = remote_chat
+    if isinstance(adapter, SieUpstreamAdapter):
+        pytest.skip("max_choices is an openai upstream field")
+    adapter._upstream = adapter._upstream.model_copy(update={"max_choices": 1})
+    answer_with(remote_chat, json_response(200, completion()))
+    response = client.post("/v1/chat/completions", json={**BODY, "n": 2, "stream": stream})
+    assert response.status_code == 400, response.text
+    error = response.json()["error"]
+    assert (error["code"], error["param"]) == ("unsupported_field", "n")
+    assert not requests
+    response = client.post("/v1/chat/completions", json={**BODY, "n": 1, "stream": False})
+    assert response.status_code == 200, response.text
+    assert "n" not in json.loads(requests[0].content)
 
 
 def test_cpu_chat_preserves_identity_exact_usage_and_operator_defaults(remote_chat: tuple) -> None:
@@ -391,6 +406,40 @@ def test_strict_json_output_is_verified_after_remote_parsing(remote_chat: tuple,
     else:
         assert result.status_code == 500
         assert result.json()["error"]["code"] == "MODEL_OUTPUT_PARSE_ERROR"
+
+
+def _declare_grammar_effort(config: ModelConfig) -> None:
+    assert config.tasks.generate is not None
+    config.tasks.generate.reasoning_effort = ReasoningEffortDeclaration.model_validate(
+        {"default": "high", "grammar": "none", "values": {"none": {"upstream": "none"}, "high": {"upstream": "high"}}}
+    )
+
+
+@pytest.mark.parametrize(
+    ("changes", "sent_effort"),
+    [
+        ({"response_format": {"type": "json_object"}}, "none"),
+        ({"response_format": {"type": "json_object"}, "reasoning_effort": "none"}, "none"),
+        ({"response_format": {"type": "json_object"}, "reasoning_effort": "high"}, "high"),
+        (
+            {"response_format": {"type": "json_schema", "json_schema": {"name": "a", "schema": {"type": "object"}}}},
+            "none",
+        ),
+        ({"response_format": {"type": "text"}}, None),
+        ({"reasoning_effort": "high"}, "high"),
+        ({}, None),
+    ],
+)
+def test_a_constrained_request_runs_at_the_declared_grammar_effort_unless_it_names_one(
+    remote_chat: tuple, changes: dict[str, Any], sent_effort: str | None
+) -> None:
+    client, _, config, requests = remote_chat
+    _declare_grammar_effort(config)
+    answer_with(remote_chat, json_response(200, completion()))
+    response = client.post("/v1/chat/completions", json={**BODY, **changes})
+    assert response.status_code == 200, response.text
+    assert len(requests) == 1
+    assert json.loads(requests[0].content).get("reasoning_effort") == sent_effort
 
 
 def test_strict_invalid_first_event_preserves_the_buffered_error_before_200(remote_chat: tuple) -> None:
@@ -843,7 +892,6 @@ _GENERATION_SURFACES = [
     ("chat", True),
     ("completions", False),
     ("completions", True),
-    ("responses", False),
 ]
 
 
@@ -878,8 +926,6 @@ def _generation_request(surface: str, *, stream: bool) -> tuple[str, dict[str, A
         return f"/v1/generate/{SAFE_MODEL}", {"prompt": "question", "max_new_tokens": 8, "stream": stream}
     if surface == "chat":
         return "/v1/chat/completions", {**BODY, "stream": stream, "max_tokens": 8}
-    if surface == "responses":
-        return "/v1/responses", {"model": MODEL, "input": "question", "max_output_tokens": 8}
     return "/v1/completions", {"model": MODEL, "prompt": "question", "max_tokens": 8, "stream": stream}
 
 
@@ -952,7 +998,7 @@ def test_remote_forbid_keeps_cold_generation_off_the_bridge(remote_chat: tuple, 
     registry.start_load_async.assert_not_awaited()
 
 
-@pytest.mark.parametrize("surface", ["native", "chat", "completions", "responses"])
+@pytest.mark.parametrize("surface", ["native", "chat", "completions"])
 def test_buffered_generation_bridge_discloses_success_and_warms_local(remote_chat: tuple, surface: str) -> None:
     client, adapter, _, requests = remote_chat
     registry = _cold_generation_bridge(remote_chat)
@@ -1028,9 +1074,7 @@ def test_invalid_generation_never_starts_a_bridge(remote_chat: tuple, surface: s
     registry = _cold_generation_bridge(remote_chat)
     answer_with(remote_chat, json_response(200, completion()))
     path, body = _generation_request(surface, stream=streaming)
-    body[
-        "max_new_tokens" if surface == "native" else "max_output_tokens" if surface == "responses" else "max_tokens"
-    ] = 1000
+    body["max_new_tokens" if surface == "native" else "max_tokens"] = 1000
     response = client.post(path, json=body)
     assert response.status_code == 400, response.text
     assert "X-SIE-Fallback-Reason" not in response.headers
@@ -1275,7 +1319,7 @@ def test_native_upstream_prompt_reasoning_ownership_across_surfaces(remote_chat,
     stream = ChatStream(frames)
     answer_with(remote_chat, httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=stream))
     path, request = _generation_request(surface, stream=streaming)
-    request["input" if surface == "responses" else "prompt"] = "owned prompt<think>"
+    request["prompt"] = "owned prompt<think>"
     response = client.post(path, json=request)
     assert response.status_code == 200, response.text
     assert "answer" in response.text
@@ -1606,7 +1650,6 @@ class HangingStream(ChatStream):
     [
         ("native", False, "first_chunk_timeout"),
         ("completions", False, "first_chunk_timeout"),
-        ("responses", False, "first_chunk_timeout"),
         ("rendered chat", False, "generation_timeout"),
         ("rendered chat", True, "generation_timeout"),
     ],
