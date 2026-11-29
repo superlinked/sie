@@ -280,10 +280,21 @@ def test_max_tokens_cuts_the_answer_with_a_max_tokens_stop(client: TestClient) -
 
 def test_a_translation_refusal_reaches_no_engine(client: TestClient, registry: MagicMock) -> None:
     registry.get.reset_mock()
+    response = _post(client, _body(output_config={"format": {"type": "json_schema"}}))
+
+    assert _error(response, 400, "invalid_request_error") == "output_config.format: Extra inputs are not permitted"
+    assert response.headers["x-sie-error-code"] == "INVALID_REQUEST"
+    registry.get.assert_not_called()
+
+
+def test_an_effort_the_model_does_not_accept_answers_the_recovery_wording(
+    client: TestClient, registry: MagicMock
+) -> None:
+    registry.get.reset_mock()
     response = _post(client, _body(output_config={"effort": "high"}))
 
     assert _error(response, 400, "invalid_request_error") == "output_config.effort: Extra inputs are not permitted"
-    assert response.headers["x-sie-error-code"] == "INVALID_REQUEST"
+    assert response.headers["x-sie-error-code"] == "unsupported_field"
     registry.get.assert_not_called()
 
 
@@ -409,7 +420,7 @@ def test_token_auth_takes_either_header_and_refuses_in_the_anthropic_envelope(
     assert missing.headers["www-authenticate"] == "Bearer"
     assert missing.headers["x-sie-error-code"] == "UNAUTHORIZED"
     assert chat_missing.status_code == 401
-    assert chat_missing.json()["detail"]["code"] == "UNAUTHORIZED"
+    assert chat_missing.json()["error"]["code"] == "UNAUTHORIZED"
     for credentials in (
         {"x-api-key": TOKEN},
         {"authorization": f"Bearer {TOKEN}"},

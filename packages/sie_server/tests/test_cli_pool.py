@@ -333,6 +333,71 @@ def test_serve_allows_explicit_model_from_dependency_free_bundle(
     assert os.environ["SIE_BUNDLE"] == "default"
 
 
+@pytest.mark.parametrize(
+    ("embedding_deps", "allowed"),
+    [
+        ({"sglang": "==0.5.10"}, True),
+        ({"sglang": "==0.5.20"}, False),
+        ({"sglang": "==0.5.10", "sentence-transformers": ">=5"}, False),
+    ],
+)
+def test_serve_admits_explicit_model_only_when_baked_bundle_covers_its_dependencies(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    embedding_deps: dict[str, str],
+    allowed: bool,
+) -> None:
+    _clear_unrelated_serve_env(monkeypatch)
+    bundles_dir = tmp_path / "bundles"
+    models_dir = tmp_path / "models"
+    bundles_dir.mkdir()
+    models_dir.mkdir()
+    _write_bundle(
+        bundles_dir / "sglang.yaml",
+        name="sglang",
+        adapters=["sie_server.adapters.sglang.generation"],
+        deps={"sglang": "==0.5.10", "xgrammar": "==0.1.32"},
+    )
+    _write_bundle(
+        bundles_dir / "sglang-embedding.yaml",
+        name="sglang-embedding",
+        adapters=["sie_server.adapters.sglang.embedding"],
+        deps=embedding_deps,
+    )
+    _write_model(
+        models_dir / "guard.yaml",
+        sie_id="org/guard",
+        adapter="sie_server.adapters.sglang.generation:SGLangGenerationAdapter",
+    )
+    _write_model(
+        models_dir / "embedder.yaml",
+        sie_id="org/embedder",
+        adapter="sie_server.adapters.sglang.embedding:SGLangEmbeddingAdapter",
+    )
+    captured: dict[str, AppStateConfig] = {}
+
+    def fake_run_server(*, config: AppStateConfig, **kwargs: Any) -> None:
+        captured["config"] = config
+
+    monkeypatch.setenv("SIE_BUNDLE", "sglang")
+    monkeypatch.setattr(cli, "_DEFAULT_BUNDLES_DIR", bundles_dir)
+    monkeypatch.setattr(cli, "run_server", fake_run_server)
+
+    result = CliRunner().invoke(
+        cli.app,
+        ["serve", "--device", "cpu", "--models-dir", str(models_dir), "--models", "org/embedder,org/guard"],
+    )
+
+    if allowed:
+        assert result.exit_code == 0, result.output
+        assert captured["config"].model_filter == ["org/embedder", "org/guard"]
+    else:
+        assert result.exit_code == 1
+        assert "Model(s) org/embedder are incompatible with baked bundle 'sglang'" in result.output
+        assert "config" not in captured
+    assert os.environ["SIE_BUNDLE"] == "sglang"
+
+
 def test_serve_allows_explicit_models_compatible_with_baked_bundle(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

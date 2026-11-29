@@ -3,6 +3,8 @@ from __future__ import annotations
 import io
 import logging
 import math
+import re
+import unicodedata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -42,6 +44,55 @@ def _processed_page_count(result: Any) -> int:
     except Exception:  # noqa: BLE001 — metering must never fail the parse
         return 0
     return 0
+
+
+# docling-parse emits a font glyph name it cannot map to Unicode as literal
+# ``/name`` text, joined to its neighbours without a separator. A non-standard
+# ``<word>sign`` name (``/dollarsign``) names the Unicode ``<WORD> SIGN``
+# character when one exists.
+_LEAKED_SIGN_GLYPH_NAME = re.compile(r"/(?P<word>[A-Za-z]+?)sign")
+
+
+# An Adobe Glyph List ``u`` name (``/u1D465``) spells its code point in uppercase
+# hex, and a leaked name runs into the text that follows it, so its length is a
+# guess. Five digits are read only inside Mathematical Alphanumeric Symbols
+# (U+1D400 to U+1D7FF), the block of the leaked math letters; any other name is
+# four digits, so ``/u20132`` is an en dash followed by ``2`` and ``/u1ECCC`` is
+# U+1ECC followed by ``C``.
+_LEAKED_UNICODE_GLYPH_NAME = re.compile(r"/u(?P<digits>[0-9A-F]{4,5})")
+
+
+def _sign_character(match: re.Match[str]) -> str:
+    try:
+        character = unicodedata.lookup(f"{match.group('word')} SIGN")
+    except KeyError:
+        return match.group(0)
+    return character if len(character) == 1 else match.group(0)
+
+
+def _unicode_character(match: re.Match[str]) -> str:
+    digits = match.group("digits")
+    if len(digits) == 5 and 0x1D400 <= int(digits, 16) <= 0x1D7FF:
+        return chr(int(digits, 16))
+    code = int(digits[:4], 16)
+    if 0xD800 <= code <= 0xDFFF:
+        return match.group(0)
+    return chr(code) + digits[4:]
+
+
+def _restore_glyph_text(text: str) -> str:
+    text = _LEAKED_SIGN_GLYPH_NAME.sub(_sign_character, text)
+    return _LEAKED_UNICODE_GLYPH_NAME.sub(_unicode_character, text)
+
+
+def _restore_glyph_names(doc: Any) -> None:
+    """Replace leaked glyph names in the document's text and table cells with their characters."""
+    for item in doc.texts:
+        item.text = _restore_glyph_text(item.text)
+        item.orig = _restore_glyph_text(item.orig)
+    for table in doc.tables:
+        for cell in table.data.table_cells:
+            cell.text = _restore_glyph_text(cell.text)
 
 
 _ERR_REQUIRES_DOCUMENT = "Document or image input is required"
@@ -355,7 +406,11 @@ class DoclingAdapter(BaseAdapter):
         *,
         format_hint: str | None,
     ) -> tuple[dict[str, Any], int, ExtractItemError | None]:
-        from docling.datamodel.base_models import ConversionStatus, DocumentStream  # ty: ignore[unresolved-import]
+        from docling.datamodel.base_models import (  # ty: ignore[unresolved-import]
+            ConversionStatus,
+            DocumentStream,
+            InputFormat,
+        )
 
         # Docling auto-detects format from bytes; the hint becomes the source name
         # (used for logging + extension-based fallback when sniffing is ambiguous).
@@ -379,6 +434,8 @@ class DoclingAdapter(BaseAdapter):
             )
         doc = result.document
         try:
+            if result.input.format == InputFormat.PDF:
+                _restore_glyph_names(doc)
             payload = {
                 "text": doc.export_to_text(traverse_pictures=True),
                 "markdown": doc.export_to_markdown(traverse_pictures=True),

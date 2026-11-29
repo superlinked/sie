@@ -7,11 +7,18 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+SUITES = {
+    "workspace": ["test", "--locked", "--workspace"],
+    "sidecar-cloud-storage": ["test", "--locked", "-p", "sie-server-sidecar", "--features", "cloud-storage"],
+    "candle": ["test", "--locked", "--manifest-path", "packages/sie_server_rust/Cargo.toml"],
+}
 
 
 def free_port() -> int:
@@ -35,7 +42,11 @@ def wait_for_jetstream(url: str, process: subprocess.Popen, timeout: float = 30)
     raise RuntimeError("Mandatory JetStream broker did not become ready")
 
 
-def main() -> None:
+def main(suites: tuple[str, ...] = ()) -> None:
+    """Run the named suites, or every suite when none is named."""
+    unknown = sorted(set(suites) - set(SUITES))
+    if unknown:
+        raise ValueError(f"Unknown Rust test suites: {', '.join(unknown)}")
     if shutil.which("nats-server") is None:
         raise RuntimeError("nats-server is required; run mise install")
     if shutil.which("mise") is None:
@@ -55,12 +66,8 @@ def main() -> None:
             for key in tuple(env):
                 if "BENCHMARK" in key:
                     env.pop(key)
-            for args in (
-                ["test", "--locked", "--workspace"],
-                ["test", "--locked", "-p", "sie-server-sidecar", "--features", "cloud-storage"],
-                ["test", "--locked", "--manifest-path", "packages/sie_server_rust/Cargo.toml"],
-            ):
-                subprocess.run(["cargo", *args], env=env, check=True, timeout=2700)
+            for suite in suites or SUITES:
+                subprocess.run(["cargo", *SUITES[suite]], env=env, check=True, timeout=2700)
                 wait_for_jetstream(f"http://127.0.0.1:{monitor}/jsz", process)
         finally:
             process.terminate()
@@ -72,4 +79,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main(tuple(sys.argv[1:]))

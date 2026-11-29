@@ -38,15 +38,24 @@ trigger normal CI. No PR build is a publication job.
 
 ## Published outputs
 
-The Python train contains 13 distributions:
+The Python train contains 14 distributions:
 
 - `sie-sdk`, `sie-server`, `sie-config`, and `sie-mcp`;
 - `sie-langchain`, `sie-llamaindex`, `sie-haystack`, `sie-dspy`,
-  `sie-crewai`, `sie-chroma`, `sie-lancedb`, `sie-qdrant`, and
-  `sie-weaviate`.
+  `sie-crewai`, `sie-chroma`, `sie-lancedb`, `sie-qdrant`,
+  `sie-weaviate`, and `sie-cognee`.
 
-The npm train contains five packages under `@superlinked`: `sie-sdk`,
-`sie-chroma`, `sie-langchain`, `sie-llamaindex`, and `sie-lancedb`.
+`sie-cognee` first ships in the release containing its integration. Its initial
+source version follows the train; it is not an additional artifact of an
+earlier published release.
+
+The npm train contains six packages under `@superlinked`: `sie-sdk`,
+`sie-chroma`, `sie-cognee`, `sie-langchain`, `sie-llamaindex`, and `sie-lancedb`.
+
+`@superlinked/sie-cognee` first ships in the release containing its integration.
+It follows the same version, packed-consumer checks and publication gates as
+the other npm integrations. Its first upload also requires the
+[new npm package bootstrap](#new-npm-package-bootstrap).
 
 The GHCR image names are `sie-server`, `sie-gateway`, `sie-config`, `sie-mcp`,
 `sie-server-sidecar`, and `sie-server-rust`, under `ghcr.io/superlinked`.
@@ -109,12 +118,27 @@ be published with the later run's provenance. The App credential is required
 because its events trigger workflows; a release created with `GITHUB_TOKEN`
 does not provide that handoff. Publication does not depend on a tag-push event.
 
-Release work is serialized with GitHub's `queue: max` concurrency mode and no
-in-progress cancellation, so newer events do not replace pending releases. The
-queue has GitHub's documented bound of 100 pending runs. The current actionlint
-schema does not recognize `queue`; CI exempts only that diagnostic and separately
-checks the required queue setting. See [workflow
+Publication and manual recovery runs are serialized in the `public-release-main`
+group with GitHub's `queue: max` concurrency mode and no in-progress cancellation,
+so newer events do not replace pending releases. The queue has GitHub's documented
+bound of 100 pending runs. The current actionlint schema does not recognize
+`queue`; CI exempts only that diagnostic and separately checks the required queue
+setting. See [workflow
 concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency).
+
+Push runs stay out of that queue, because each one needs `release-automation`
+approval and would hold the queue while it waits. A push run has a group of its
+own, and its `release-please` job joins the separate `public-release-authoring`
+group, where a newer push cancels the older job. GitHub does not allow `queue: max`
+with in-progress cancellation, so that group uses the default single queue. No
+release is lost when a job is replaced: the next approved job reads the repository
+state, finds any merged release PR still awaiting its release, and rebuilds the open
+release PR.
+
+Authoring is therefore not serialized against publication. A release PR merged while
+an earlier release is publishing can create the newer release before that run ends.
+The newer release's run waits in the queue, and the earlier run leaves the floating
+image aliases for it to move.
 
 PR and candidate builds produce archives without publishing. They use the
 actual package versions in that source tree. Release builds additionally
@@ -268,7 +292,7 @@ does not extend a token already issued to the first attempt. Recovery verifies
 and skips byte-identical files already uploaded and consumes the same retained
 archives. Audio assets do not need another PyPI registration.
 
-npm supports one trusted publisher per package. Its actual upload job uses a
+npm trusted publishers are configured per package. The upload job uses a
 GitHub-hosted runner and a pinned supported npm version. Ordinary builds and
 tests use Blacksmith. Do not carry a long-lived npm token into the OIDC upload
 job. See [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/).
@@ -309,6 +333,61 @@ capacity have been checked. Build-only paths need neither this setting nor
 registry credentials. Do not enable two competing publishers for the same
 artifact destination.
 
+## New npm package bootstrap
+
+npm requires a package to exist before its trusted publisher can be configured
+(see [npm trust prerequisites](https://docs.npmjs.com/cli/v11/commands/npm-trust/#prerequisites)).
+A new name such as `@superlinked/sie-cognee` therefore needs a separately
+approved first upload. Merging its source or passing package checks does not
+approve that upload. Before enabling publication, verify that the GitHub `npm`
+environment has a required-reviewer protection rule; an environment name alone
+does not pause its jobs. Keep that approval pending until the registry owner
+has completed this bootstrap.
+
+1. Obtain the release owner's explicit approval for the one-time authenticated
+   upload, including its authentication and provenance implications. This is
+   an exception for creating a new package name, not a token fallback in
+   `release.yml`. Require `PUBLIC_RELEASE_PUBLISHING_ENABLED=true` and the
+   same protected-tag and exact-source conditions as `npm-publish`. Without
+   that approval and those conditions, first publication remains blocked.
+2. Use the `npm-distributions` artifact from the original stable release run
+   after `artifacts-ready` succeeds. From that release's exact source revision,
+   run the same `tools.ci.release_artifact check` and
+   `tools/ci/distributions.py verify npm` commands as `npm-publish`, with its
+   version, protected tag, source revision and original run ID. Retain the
+   complete tested archive set. Never upload a PR archive, placeholder version,
+   locally rebuilt package or archive from another run.
+3. The registry owner signs in with interactive npm authentication and 2FA,
+   then publishes only the new package's verified archive with
+   `npm publish PATH_TO_ARCHIVE --access public --ignore-scripts --tag release-vX.Y.Z --registry=https://registry.npmjs.org`,
+   substituting the coordinated release version. Record the artifact integrity
+   and the approved bootstrap action. This upload uses owner authentication;
+   do not claim npm-generated OIDC provenance for a manual upload.
+4. Configure the package's trusted publisher for GitHub organization
+   `superlinked`, repository `sie`, workflow `release.yml`, environment `npm`,
+   allowing direct publication. Compare the registry's `dist.integrity` with
+   the retained archive's SHA-512 integrity, then approve the original run's
+   `npm` job. Its publisher verifies and skips the identical existing version
+   while publishing the remaining packages normally. A mismatch is a stop.
+5. After the full release completes, coordinate promotion with the release
+   owner so no later publisher can change `latest` concurrently. Read the new
+   package's current tag with
+   `npm dist-tag ls @superlinked/sie-cognee --registry=https://registry.npmjs.org`.
+   If `latest` already equals this version, leave it unchanged. If it is a newer
+   semantic version, skip promotion; never move it backwards. Only when the tag
+   is absent or older, set it to the verified version with
+   `npm dist-tag add @superlinked/sie-cognee@X.Y.Z latest --registry=https://registry.npmjs.org`.
+   Stop if the registry state cannot be verified. Check a fresh install.
+   Skipping an identical bootstrap archive does not test the new OIDC connection. npm expires an unused trusted-publisher connection
+   after two days; recheck or recreate it immediately before the first later
+   OIDC publication if necessary (see [configuration expiry](https://docs.npmjs.com/trusted-publishers/#trusted-publisher-configuration-expiry)).
+   Verify that first actual OIDC upload and its provenance before treating the
+   connection as proven. Later versions use the ordinary publisher.
+
+The bootstrap is an account-side prerequisite, not something a source change
+or a successful candidate build can establish. Do not approve the npm publisher
+while the new package's first upload or trusted-publisher setup is incomplete.
+
 ## Recovery
 
 ### Release-PR authoring
@@ -318,17 +397,37 @@ any automation repair through normal review and CI, then approve that commit's
 `release-automation` job. The manual entrypoint below only recovers failed
 publication; it does not refresh release PRs.
 
-Before resuming a waiting authoring run, inspect its source revision and workflow:
-release-please can read current `main`, but the run still executes the workflow
-from its original push. An old run can therefore generate current release files
-using outdated refresh steps. Cancel obsolete queued **push** runs before
-cancelling the old waiting run, then retain the authoring run from the intended
-current source. Do not cancel publication or recovery runs as part of this
+Each push replaces the previous authoring job, so earlier push runs show as
+cancelled and normally only the newest push is waiting for approval. Approve that
+one. If another push lands while the approved job is running, that job is cancelled
+too; approve the newer run. A job cancelled between creating a release and updating
+the release PR's label can leave the next run failing once on the duplicate release.
+That run corrects the label, and the run after it proceeds normally.
+
+release-please reads current `main`, but a run executes the workflow from its
+original push, so an old run could generate current release files using outdated
+refresh steps. GitHub does not guarantee that jobs enter the group in push order,
+and its documentation does not say how in-progress cancellation treats a job
+waiting on an environment. An older job can therefore occasionally replace a newer
+one or stay `waiting` ahead of it. To keep that harmless, the job's first step fails
+before it uses any credentials unless its commit is the newest on `main`.
+
+If an older job is waiting, cancel it rather than approving it. If the newest push
+run was cancelled, rerun that exact push run while GitHub still permits the rerun;
+do not replay older runs. If `main` moved without starting a run, the next push
+starts a current one. Do not cancel publication or recovery runs as part of this
 cleanup. Keep the environment protections and approve the retained run normally.
-If the intended push run was cancelled, rerun that exact push run after checking
-its source and workflow, while GitHub still permits the rerun; do not replay the
-obsolete backlog. Verify the generated PR's source ancestry after refresh, too:
-the approved run's revision does not freeze release-please's reads of `main`.
+Verify the generated PR's source ancestry after refresh, too: the approved run's
+revision does not freeze release-please's reads of `main`.
+
+An unapproved push run does not delay publication. A publication or recovery run
+waiting on an environment approval does hold `public-release-main`, including a
+dispatched recovery run nobody has approved, so resolve those first if publication
+appears stuck. If 100 runs were ever pending there, the queue would be full and
+GitHub would not admit further publication or recovery runs. Each one appears as a
+failed run with zero jobs, and GitHub reports that it likely failed because of a
+workflow file issue. Before debugging the workflow file, look for a `Release` run
+in the `waiting` state.
 
 ### Artifact publication
 

@@ -10,6 +10,7 @@ else
     PATHS_TO_CHECK=(
         packages/sie_config
         packages/sie_mcp
+        packages/sie_placement
         packages/sie_sdk
         packages/sie_server
     )
@@ -22,6 +23,6 @@ echo "## Running ty type checker on ${PATHS_TO_CHECK[*]}"
 # cmake) and ty cannot see into the binary module anyway.
 # `uv run` has no --no-install-package, so sync explicitly first (--inexact
 # preserves uv run's keep-extraneous behavior), then run without re-syncing.
-mise exec --no-deps python@3.12.12 uv@0.5.31 -- uv lock --check --project .
+[[ -n "${SIE_LOCK_VERIFIED:-}" ]] || mise exec --no-deps python@3.12.12 uv@0.5.31 -- uv lock --check --project .
 mise exec --no-deps python@3.12.12 uv@0.5.31 -- uv sync --project . --all-packages --frozen --inexact --no-install-package sie-audio-prep
 mise exec --no-deps python@3.12.12 uv@0.5.31 -- uv run --project . --no-sync ty check "${PATHS_TO_CHECK[@]}"

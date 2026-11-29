@@ -515,7 +515,9 @@ class ModelLoader:
 
         if getattr(adapter, "manages_own_load_timeout", False) is True:
             loop = asyncio.get_running_loop()
-            await loop.run_in_executor(self._load_executor, _deserialize_and_warmup)
+            raised: list[Exception] = []
+            await loop.run_in_executor(self._load_executor, _call_handing_over_error, raised, _deserialize_and_warmup)
+            _raise_handed_over(raised)
         else:
             await self._run_with_timeout(
                 stage="load",
@@ -563,14 +565,19 @@ class ModelLoader:
         loop = asyncio.get_running_loop()
         timeout = self._model_load_timeout_s
         started = time.monotonic()
-        fut = loop.run_in_executor(self._load_executor, func, *args)
+        raised: list[Exception] = []
+        fut = loop.run_in_executor(self._load_executor, _call_handing_over_error, raised, func, *args)
 
         # Disabled: no wait_for wrapper, behave exactly like the pre-PR code.
         if timeout <= 0:
-            return await fut
+            result = await fut
+            _raise_handed_over(raised)
+            return result
 
         try:
-            return await asyncio.wait_for(fut, timeout=timeout)
+            result = await asyncio.wait_for(fut, timeout=timeout)
+            _raise_handed_over(raised)
+            return result
         except TimeoutError as exc:
             elapsed = time.monotonic() - started
             logger.error(
@@ -904,6 +911,28 @@ class ModelLoader:
         """Shutdown the loader's thread pool."""
         self._load_executor.shutdown(wait=False)
         self._download_executor.shutdown(wait=False)
+
+
+def _call_handing_over_error(raised: list[Exception], func: Any, *args: Any) -> Any:
+    """Call ``func(*args)`` on a pool thread, moving an exception it raises into ``raised``.
+
+    A pool thread refers to an exception that left its callable until the
+    thread returns to the pool, which is after the awaiting coroutine has been
+    notified. What a failed load allocated is reachable only through its
+    exception, and the registry frees it from another thread, so the thread
+    that ran the load must hold nothing once it reports. The awaiting
+    coroutine takes the exception with ``_raise_handed_over``.
+    """
+    try:
+        return func(*args)
+    except Exception as exc:  # noqa: BLE001
+        raised.append(exc)
+        return None
+
+
+def _raise_handed_over(raised: list[Exception]) -> None:
+    if raised:
+        raise raised.pop()
 
 
 def _run_load_with_markers(name: str, device: str, adapter: ModelAdapter) -> None:

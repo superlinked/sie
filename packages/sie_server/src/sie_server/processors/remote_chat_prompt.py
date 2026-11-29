@@ -29,8 +29,12 @@ from sie_server.config.model import ModelConfig
 from sie_server.core.runtime_options import bound_generation, resolve_generation_timeouts
 from sie_server.core.tokenizer import load_tokenizer
 from sie_server.processors.remote_chat import _check_tools
-from sie_server.processors.tool_call_grammar import normalize_tool_choice
-from sie_server.processors.tool_call_parser import ToolCallFormat, parse_tool_call_stream
+from sie_server.processors.tool_call_grammar import has_strict_tools, normalize_tool_choice
+from sie_server.processors.tool_call_parser import (
+    ToolCallFormat,
+    parse_tool_call_stream,
+    tool_call_format_for_parser,
+)
 
 _MAX_PROMPT_BYTES = 4_000_000
 
@@ -41,17 +45,7 @@ def _tokenizer(source: str, revision: str | None) -> Any:
 
 
 def _tool_format(config: ModelConfig) -> ToolCallFormat:
-    parser = config.resolve_profile("default").loadtime.get("tool_call_parser")
-    if not isinstance(parser, str):
-        return "auto"
-    parser = parser.lower()
-    if parser == "qwen25" or "hermes" in parser:
-        return "hermes_json"
-    if parser.startswith("qwen"):
-        return "qwen_xml"
-    if parser.startswith("glm"):
-        return "glm_xml"
-    return "auto"
+    return tool_call_format_for_parser(config.resolve_profile("default").loadtime.get("tool_call_parser"))
 
 
 async def prepare_rendered_chat(
@@ -76,13 +70,14 @@ async def prepare_rendered_chat(
         or mode in {"required", "named"}
         or (body.get("n") or 1) > 1
         or response_format.get("type", "text") != "text"
+        or body.get("reasoning_effort") is not None
         or body.get("logprobs")
         or body.get("logit_bias")
         or any(
             body.get(field) is not None
             for field in ("min_p", "repetition_context_size", "role_mapping", "user", "safety_identifier")
         )
-        or (mode != "none" and any(tool.get("function", {}).get("strict") is True for tool in body.get("tools") or []))
+        or (mode != "none" and has_strict_tools(body.get("tools")))
     ):
         return None
     source = config.hf_id or config.weights_path
