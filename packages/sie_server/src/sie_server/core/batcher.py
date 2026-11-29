@@ -237,8 +237,20 @@ class BatchFormer[I: HasCost, T]:
 
     @property
     def pending_count(self) -> int:
-        """Return number of pending requests."""
+        """Return number of pending items.
+
+        One submitted request occupies one entry per item.
+        """
         return len(self._pending)
+
+    @property
+    def pending_request_count(self) -> int:
+        """Return number of distinct pending requests.
+
+        ``submit_many`` appends one entry per item and shares one metadata
+        object across them, so this counts distinct metadata objects.
+        """
+        return len({id(request.metadata) for request in self._pending})
 
     @property
     def pending_cost(self) -> int:

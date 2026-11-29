@@ -17,14 +17,16 @@ from __future__ import annotations
 import logging
 import sys
 import types
+from collections.abc import Callable
 from itertools import pairwise
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 import pytest
 import torch
+from peft import LoraConfig, get_peft_model
+from peft.tuners.tuners_utils import BaseTunerLayer
 from sie_server.adapters import _modernbert_flash_graphs as graphs_module
 from sie_server.adapters._cuda_graphs import RECORDING_LOCK
 from sie_server.adapters._modernbert_flash_graphs import (
@@ -765,16 +767,89 @@ class TestAdapters:
         )
         assert runner.stats.eager == {"too_large": 1}
 
-    def test_a_model_with_lora_adapters_loaded_runs_eagerly(self) -> None:
-        graphed, _, runner = _dense_pair()
-        graphed._peft_model = SimpleNamespace()  # ty: ignore[invalid-assignment]
-        graphed.encode(_texts(2), ["dense"])
-        assert runner.stats.forwards == 0
-
     def test_unload_drops_the_graphs(self) -> None:
         graphed, _, _ = _dense_pair()
         graphed.unload()
         assert graphed._graphs is None
+
+
+def _save_lora(path: Path) -> str:
+    lora = get_peft_model(
+        ModernBertModel(_config()),
+        LoraConfig(r=2, target_modules=["Wqkv", "Wo"], bias="none", init_lora_weights=False),
+    )
+    lora.save_pretrained(str(path))
+    return str(path)
+
+
+def _dense_vectors(adapter: Any, items: list[Item]) -> np.ndarray:
+    return adapter.encode(items, ["dense"]).dense
+
+
+def _token_vectors(adapter: Any, items: list[Item]) -> np.ndarray:
+    return np.concatenate(adapter.encode(items, ["multivector"]).multivector)
+
+
+_GraphedPair = Callable[[], tuple[Any, Any, _Runner]]
+_Vectors = Callable[[Any, list[Item]], np.ndarray]
+
+
+@pytest.mark.usefixtures("reference_flash")
+@pytest.mark.parametrize(
+    ("pair", "vectors"),
+    [
+        pytest.param(_dense_pair, _dense_vectors, id="dense"),
+        pytest.param(_colbert_pair, _token_vectors, id="late_interaction"),
+    ],
+)
+class TestLoRA:
+    def test_base_requests_replay_graphs_while_a_lora_is_loaded(
+        self, pair: _GraphedPair, vectors: _Vectors, tmp_path: Path
+    ) -> None:
+        graphed, eager, runner = pair()
+        before, during = _texts(2), _texts(9, 4)
+        want = vectors(eager, before), vectors(eager, during)
+        vectors(graphed, before)
+        graphed.load_lora(_save_lora(tmp_path))
+        np.testing.assert_allclose(vectors(graphed, before), want[0], atol=1e-5)
+        for _ in range(2):
+            np.testing.assert_allclose(vectors(graphed, during), want[1], atol=1e-5)
+        assert (runner.stats.recorded, runner.stats.replayed) == (2, 2)
+
+    def test_a_request_with_a_lora_active_runs_eagerly_and_records_nothing(
+        self, pair: _GraphedPair, vectors: _Vectors, tmp_path: Path
+    ) -> None:
+        graphed, eager, runner = pair()
+        recorded, unseen = _texts(2), _texts(9, 4)
+        base = vectors(eager, recorded)
+        vectors(graphed, recorded)
+        lora = _save_lora(tmp_path)
+        graphed.load_lora(lora)
+        graphed.set_active_lora(lora)
+        assert not np.allclose(vectors(graphed, recorded), base, atol=1e-3)
+        vectors(graphed, unseen)
+        assert (runner.stats.forwards, runner.stats.recorded, runner.stats.replayed) == (1, 1, 0)
+        graphed.set_active_lora(None)
+        np.testing.assert_allclose(vectors(graphed, recorded), base, atol=1e-5)
+        assert runner.stats.replayed == 1
+
+    def test_base_requests_replay_graphs_after_the_last_lora_unloads(
+        self, pair: _GraphedPair, vectors: _Vectors, tmp_path: Path
+    ) -> None:
+        graphed, eager, runner = pair()
+        before, during = _texts(2), _texts(9, 4)
+        want = vectors(eager, before), vectors(eager, during)
+        vectors(graphed, before)
+        lora = _save_lora(tmp_path)
+        graphed.load_lora(lora)
+        vectors(graphed, during)
+        graphed.set_active_lora(lora)
+        vectors(graphed, before)
+        graphed.unload_lora(lora)
+        assert not any(isinstance(module, BaseTunerLayer) for module in graphed._model.modules())
+        np.testing.assert_allclose(vectors(graphed, before), want[0], atol=1e-5)
+        np.testing.assert_allclose(vectors(graphed, during), want[1], atol=1e-5)
+        assert (runner.stats.recorded, runner.stats.replayed) == (2, 2)
 
 
 class TestOptions:
