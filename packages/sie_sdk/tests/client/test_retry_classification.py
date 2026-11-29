@@ -261,9 +261,9 @@ async def test_async_client_follows_shared_retry_table(stub: _StubServer, case: 
             assert client.last_retry_count == 0
 
 
-def _lora_loading() -> _Reply:
+def _lora_loading(retry_after: str = "1") -> _Reply:
     body = {"detail": {"code": "LORA_LOADING", "message": "The selected LoRA is loading; retry the request"}}
-    return _Reply(503, json.dumps(body).encode(), {**_JSON_HEADERS, "Retry-After": "1"})
+    return _Reply(503, json.dumps(body).encode(), {**_JSON_HEADERS, "Retry-After": retry_after})
 
 
 @pytest.mark.usefixtures("no_sleep")
@@ -312,6 +312,33 @@ async def test_async_lora_loading_budget_raises_lora_loading_error(stub: _StubSe
             await _call_async(client, operation, options={"lora": "adapter-a"})
     assert (excinfo.value.lora, excinfo.value.model) == ("adapter-a", "m")
     assert len(stub.paths) == LORA_LOADING_MAX_RETRIES + 1
+
+
+@pytest.mark.parametrize("operation", _LORA_OPERATIONS)
+def test_sync_lora_loading_wait_stops_at_the_provision_budget(
+    stub: _StubServer, budget_clock: _BudgetClock, operation: str
+) -> None:
+    stub.replies = [_lora_loading("300")]
+    client = SIEClient(stub.url)
+    try:
+        with pytest.raises(ProvisioningError):
+            _call_sync(client, operation, options={"lora": "adapter-a"}, provision_timeout_s=30.0)
+    finally:
+        client.close()
+    assert len(stub.paths) == 1
+    assert budget_clock.now == 30.0
+
+
+@pytest.mark.parametrize("operation", _LORA_OPERATIONS)
+async def test_async_lora_loading_wait_stops_at_the_provision_budget(
+    stub: _StubServer, budget_clock: _BudgetClock, operation: str
+) -> None:
+    stub.replies = [_lora_loading("300")]
+    async with SIEAsyncClient(stub.url) as client:
+        with pytest.raises(ProvisioningError):
+            await _call_async(client, operation, options={"lora": "adapter-a"}, provision_timeout_s=30.0)
+    assert len(stub.paths) == 1
+    assert budget_clock.now == 30.0
 
 
 @pytest.mark.parametrize("case", _RETRY_AFTER_CASES, ids=[repr(case["header"]) for case in _RETRY_AFTER_CASES])

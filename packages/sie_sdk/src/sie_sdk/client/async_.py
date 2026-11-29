@@ -1577,6 +1577,10 @@ class SIEAsyncClient:
                     # Wait and retry
                     retry_after = get_retry_after(response)
                     delay = retry_after_or_default(retry_after, LORA_LOADING_DEFAULT_DELAY_S)
+                    remaining = timeout - (time.monotonic() - start_time)
+                    if remaining <= 0:
+                        continue
+                    delay = min(delay, remaining)
                     logger.debug(
                         "LoRA loading, retrying in %.1fs (attempt %d/%d)",
                         delay,
@@ -2231,6 +2235,10 @@ class SIEAsyncClient:
                     # Wait and retry
                     retry_after = get_retry_after(response)
                     delay = retry_after_or_default(retry_after, LORA_LOADING_DEFAULT_DELAY_S)
+                    remaining = timeout - (time.monotonic() - start_time)
+                    if remaining <= 0:
+                        continue
+                    delay = min(delay, remaining)
                     logger.debug(
                         "LoRA loading, retrying in %.1fs (attempt %d/%d)",
                         delay,
@@ -3492,6 +3500,10 @@ class SIEAsyncClient:
                     # Wait and retry
                     retry_after = get_retry_after(response)
                     delay = retry_after_or_default(retry_after, LORA_LOADING_DEFAULT_DELAY_S)
+                    remaining = timeout - (time.monotonic() - start_time)
+                    if remaining <= 0:
+                        continue
+                    delay = min(delay, remaining)
                     logger.debug(
                         "LoRA loading, retrying in %.1fs (attempt %d/%d)",
                         delay,
