@@ -37,7 +37,7 @@ COPY --from=planner /build/recipe.json recipe.json
 COPY packages/sie_server_rust/vendor/ vendor/
 COPY packages/sie_telemetry/ /sie_telemetry/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/build/target \
+    --mount=type=cache,id=sie-server-rust-cpu-target,target=/build/target,sharing=locked \
     if [ -n "$CARGO_FEATURES" ]; then \
         cargo chef cook --release --features "$CARGO_FEATURES" --recipe-path recipe.json; \
     else \
@@ -50,7 +50,7 @@ COPY packages/sie_telemetry/ /sie_telemetry/
 COPY packages/sie_server_rust/src/ src/
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/build/target \
+    --mount=type=cache,id=sie-server-rust-cpu-target,target=/build/target,sharing=locked \
     if [ -n "$CARGO_FEATURES" ]; then \
         cargo build --locked --release --features "$CARGO_FEATURES" --bin sie-server-rust; \
     else \

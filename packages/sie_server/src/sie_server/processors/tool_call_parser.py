@@ -153,7 +153,7 @@ def tool_parameter_schemas(tools: Sequence[Mapping[str, Any]] | None) -> dict[st
     return schemas
 
 
-def _resolve_ref(schema: Any, root: Mapping[str, Any]) -> Any:
+def resolve_schema_ref(schema: Any, root: Mapping[str, Any]) -> Any:
     """Follow local ``#/...`` JSON pointers. An unresolvable reference yields ``None``."""
     for _ in range(_MAX_SCHEMA_DEPTH):
         if not isinstance(schema, Mapping):
@@ -196,11 +196,28 @@ def _enum_type(values: list[object]) -> str:
     return kinds.pop() if len(kinds) == 1 else "string"
 
 
-def _schema_type(schema: Any, root: Mapping[str, Any], depth: int = 0) -> str | None:
-    """Infer one conversion type from a parameter schema, as SGLang's ``infer_type_from_json_schema`` does."""
-    schema = _resolve_ref(schema, root)
+def schema_conversion_type(
+    schema: Any, root: Mapping[str, Any], depth: int = 0, seen: dict[tuple[int, int], str | None] | None = None
+) -> str | None:
+    """Infer one conversion type from a parameter schema, as SGLang's ``infer_type_from_json_schema`` does.
+
+    ``seen`` holds each resolved schema's result at each depth for one inference. A ``$ref`` lets many
+    variants name one definition, so without it a chain of combinators over shared definitions is walked
+    once per path, exponentially in its depth; with it each schema is inferred at most once per depth.
+    """
+    seen = {} if seen is None else seen
+    schema = resolve_schema_ref(schema, root)
     if not isinstance(schema, Mapping) or depth > _MAX_SCHEMA_DEPTH:
         return None
+    key = (id(schema), depth)
+    if key not in seen:
+        seen[key] = _infer_schema_type(schema, root, depth, seen)
+    return seen[key]
+
+
+def _infer_schema_type(
+    schema: Mapping[str, Any], root: Mapping[str, Any], depth: int, seen: dict[tuple[int, int], str | None]
+) -> str | None:
     declared = schema.get("type")
     if isinstance(declared, str):
         return declared.strip().lower()
@@ -209,7 +226,9 @@ def _schema_type(schema: Any, root: Mapping[str, Any], depth: int = 0) -> str | 
         return non_null[0].strip().lower() if non_null else "string"
     variants = schema.get("anyOf") or schema.get("oneOf")
     if isinstance(variants, list):
-        kinds = [kind for kind in (_schema_type(variant, root, depth + 1) for variant in variants) if kind]
+        kinds = [
+            kind for kind in (schema_conversion_type(variant, root, depth + 1, seen) for variant in variants) if kind
+        ]
         if kinds:
             distinct = set(kinds)
             if len(distinct) == 1:
@@ -223,7 +242,7 @@ def _schema_type(schema: Any, root: Mapping[str, Any], depth: int = 0) -> str | 
     all_of = schema.get("allOf")
     if isinstance(all_of, list):
         for variant in all_of:
-            kind = _schema_type(variant, root, depth + 1)
+            kind = schema_conversion_type(variant, root, depth + 1, seen)
             if kind and kind != "string":
                 return kind
         return "string"
@@ -234,18 +253,31 @@ def _schema_type(schema: Any, root: Mapping[str, Any], depth: int = 0) -> str | 
     return None
 
 
-def _schema_allows_null(schema: Any, root: Mapping[str, Any], depth: int = 0) -> bool:
-    schema = _resolve_ref(schema, root)
+def schema_allows_null(
+    schema: Any, root: Mapping[str, Any], depth: int = 0, seen: dict[tuple[int, int], bool] | None = None
+) -> bool:
+    """Whether a parameter schema admits ``null``; ``seen`` memoizes as in :func:`schema_conversion_type`."""
+    seen = {} if seen is None else seen
+    schema = resolve_schema_ref(schema, root)
     if not isinstance(schema, Mapping) or depth > _MAX_SCHEMA_DEPTH:
         return False
+    key = (id(schema), depth)
+    if key not in seen:
+        seen[key] = _schema_admits_null(schema, root, depth, seen)
+    return seen[key]
+
+
+def _schema_admits_null(
+    schema: Mapping[str, Any], root: Mapping[str, Any], depth: int, seen: dict[tuple[int, int], bool]
+) -> bool:
     declared = schema.get("type")
     if schema.get("nullable") is True or declared == "null" or (isinstance(declared, list) and "null" in declared):
         return True
     enum = schema.get("enum")
-    if isinstance(enum, list) and None in enum:
+    if (isinstance(enum, list) and None in enum) or ("const" in schema and schema["const"] is None):
         return True
     return any(
-        isinstance(variants, list) and any(_schema_allows_null(variant, root, depth + 1) for variant in variants)
+        isinstance(variants, list) and any(schema_allows_null(variant, root, depth + 1, seen) for variant in variants)
         for variants in (schema.get("anyOf"), schema.get("oneOf"))
     )
 
@@ -254,8 +286,11 @@ def _reject_constant(constant: str) -> object:
     raise ValueError(f"non-finite JSON constant {constant}")
 
 
+_JSON_DECODER = json.JSONDecoder(parse_constant=_reject_constant)
+
+
 def _loads_json(text: str) -> object:
-    return json.loads(text, parse_constant=_reject_constant)
+    return _JSON_DECODER.decode(text)
 
 
 def _convert_argument(raw: str, schema: Any, root: Mapping[str, Any]) -> object:
@@ -267,9 +302,9 @@ def _convert_argument(raw: str, schema: Any, root: Mapping[str, Any]) -> object:
     """
     if schema is None:
         return raw
-    kind = _schema_type(schema, root) or "string"
+    kind = schema_conversion_type(schema, root) or "string"
     text = raw.strip()
-    if text.lower() == "null" and (kind not in _STRING_TYPES or _schema_allows_null(schema, root)):
+    if text.lower() == "null" and (kind not in _STRING_TYPES or schema_allows_null(schema, root)):
         return None
     if kind in _STRING_TYPES:
         return raw
@@ -383,6 +418,9 @@ class _ChoiceState:
     # Set once the choice's terminal closure has been emitted so the
     # global terminal does not double-emit.
     closed: bool = False
+    # Set when the token limit ended generation inside an open tool-call
+    # block; the choice then finishes as ``length``.
+    truncated: bool = False
     # Tool-call deltas observed so far (for parallel_tool_calls=false
     # enforcement, currently sufficient as the boolean
     # ``emitted_tool_call`` flag). Reserved field kept implicit.
@@ -513,6 +551,27 @@ def _process_text(
     return out, False
 
 
+def _drop_call_cut_by_length(state: _ChoiceState, finish: str | None) -> bool:
+    """Drop a tool-call block the token limit cut short.
+
+    Returns True when ``state`` was inside an open block and the upstream
+    finish reason is ``length``. The partial call is discarded, not
+    surfaced: its arguments are incomplete, so a client could not run it.
+    The choice finishes as ``length`` so the client knows the output was
+    truncated. An open block under any other finish reason stays a parse
+    error.
+    """
+    if not state.in_tool_call or finish != "length":
+        return False
+    state.in_tool_call = False
+    state.tool_buffer = ""
+    # While a block is open ``text_buffer`` only holds the tail kept back
+    # for a close tag split across deltas; it is part of the dropped call.
+    state.text_buffer = ""
+    state.truncated = True
+    return True
+
+
 def _close_choice(state: _ChoiceState, choice_index: int, fallback_finish: str | None) -> list[GenerationChunk]:
     """Emit the per-choice closure chunk for one candidate.
 
@@ -522,7 +581,7 @@ def _close_choice(state: _ChoiceState, choice_index: int, fallback_finish: str |
     or any choice that did not see a per-choice finish event).
     """
     out: list[GenerationChunk] = []
-    if state.in_tool_call:
+    if state.in_tool_call and not _drop_call_cut_by_length(state, state.pending_finish or fallback_finish):
         out.append(_parse_error_chunk("unterminated <tool_call> block"))
         return out
     if state.text_buffer:
@@ -536,7 +595,9 @@ def _close_choice(state: _ChoiceState, choice_index: int, fallback_finish: str |
         )
         state.text_buffer = ""
     finish: FinishReason = (
-        "tool_calls"
+        "length"
+        if state.truncated
+        else "tool_calls"
         if state.emitted_tool_call
         else cast("FinishReason", state.pending_finish or fallback_finish or "stop")
     )
@@ -657,6 +718,10 @@ async def _parse_tool_call_stream_impl(
             state.pending_completion_tokens = chunk.completion_tokens
             for ev in _close_choice(state, idx, chunk.finish_reason):
                 yield ev
+                if ev.done:
+                    # Parse error: terminal for the whole stream, so the
+                    # global terminal must not close this choice again.
+                    return
 
         if chunk.done:
             # Non-streaming ``n>1`` + tools (H5 non-streaming side): the
@@ -671,12 +736,14 @@ async def _parse_tool_call_stream_impl(
                 any_tool_call = False
                 for cand in chunk.candidates:
                     cand_text = cand.get("text", "") if isinstance(cand, dict) else ""
+                    cut_by_length = isinstance(cand, dict) and cand.get("finish_reason") == "length"
                     try:
-                        parsed_text, parsed_calls = _parse_candidate_text(
+                        parsed_text, parsed_calls, truncated = _parse_candidate_text(
                             cand_text,
                             tool_call_format,
                             schemas,
                             parallel_tool_calls=parallel_tool_calls,
+                            drop_unterminated=cut_by_length,
                         )
                     except _ParallelToolCallsViolatedError:
                         logger.info(
@@ -688,7 +755,14 @@ async def _parse_tool_call_stream_impl(
                         yield _parallel_tool_calls_violation_chunk()
                         return
                     new_cand = dict(cand) if isinstance(cand, dict) else {}
-                    if parsed_calls:
+                    if truncated:
+                        # The token limit cut a later block short: keep
+                        # the complete calls and the candidate's own
+                        # ``length`` so the truncation stays visible.
+                        new_cand["text"] = parsed_text
+                        if parsed_calls:
+                            new_cand["tool_calls"] = parsed_calls
+                    elif parsed_calls:
                         # OpenAI non-streaming shape: message.content=null,
                         # message.tool_calls=[{id, type, function:{name, arguments}}].
                         # The gateway candidate builder surfaces this as
@@ -735,8 +809,10 @@ async def _parse_tool_call_stream_impl(
             for cidx, st in list(states.items()):
                 if st.closed:
                     continue
-                # Mid-tool-call at terminal → error (mirrors prior impl).
-                if st.in_tool_call:
+                # Mid-tool-call at terminal → error, unless the token
+                # limit cut the block: then the stream finishes as
+                # ``length`` without the partial call.
+                if st.in_tool_call and not _drop_call_cut_by_length(st, chunk.finish_reason):
                     yield _parse_error_chunk("unterminated <tool_call> block")
                     return
                 if st.text_buffer:
@@ -756,7 +832,7 @@ async def _parse_tool_call_stream_impl(
             # Single-candidate emitted a tool call? Surface tool_calls
             # on the global terminal too so n=1 behaviour matches the
             # original wrapper exactly.
-            if len(states) == 1 and 0 in states and states[0].emitted_tool_call:
+            if len(states) == 1 and 0 in states and states[0].emitted_tool_call and not states[0].truncated:
                 global_finish = "tool_calls"
             elif global_finish is None:
                 global_finish = "tool_calls" if any(s.emitted_tool_call for s in states.values()) else "stop"
@@ -808,12 +884,17 @@ def _parse_candidate_text(
     schemas: ToolSchemas | None = None,
     *,
     parallel_tool_calls: bool = True,
-) -> tuple[str, list[dict]]:
+    drop_unterminated: bool = False,
+) -> tuple[str, list[dict], bool]:
     """Parse a single candidate's full text for ``<tool_call>`` blocks.
 
-    Returns ``(text_outside_tool_blocks, tool_calls)`` where
+    Returns ``(text_outside_tool_blocks, tool_calls, truncated)`` where
     ``tool_calls`` is the OpenAI non-streaming wire shape:
-    ``[{id, type, function: {name, arguments}}, ...]``.
+    ``[{id, type, function: {name, arguments}}, ...]``. ``truncated`` is
+    True when ``drop_unterminated`` is set (the candidate finished as
+    ``length``) and an unterminated block within the buffer cap was dropped
+    from the text, the rule the streaming path applies to a call the token
+    limit cut short.
 
     Used by the non-streaming ``n>1`` + tools path: the worker's
     multi-candidate adapter ships one terminal carrying the full text
@@ -829,9 +910,10 @@ def _parse_candidate_text(
     """
     open_tag, close_tag = _tool_call_tags(tool_call_format)
     if not text or open_tag not in text:
-        return text, []
+        return text, [], False
     out_text_parts: list[str] = []
     tool_calls: list[dict] = []
+    truncated = False
     cursor = 0
     tool_index = 0
     while cursor < len(text):
@@ -845,6 +927,12 @@ def _parse_candidate_text(
         body_start = open_idx + len(open_tag)
         close_idx = text.find(close_tag, body_start)
         if close_idx == -1:
+            # A block past the buffer cap is not a call the token limit cut
+            # short: the streaming path fails it before the terminal. It
+            # stays in the text like any other malformed block.
+            if drop_unterminated and len(text) - body_start <= _MAX_TOOL_BUFFER_CHARS:
+                truncated = True
+                break
             # Unterminated block: bail; surface the rest as text so the
             # candidate's prose isn't silently lost.
             out_text_parts.append(text[open_idx:])
@@ -873,7 +961,7 @@ def _parse_candidate_text(
             )
         tool_index += 1
         cursor = close_idx + len(close_tag)
-    return "".join(out_text_parts), tool_calls
+    return "".join(out_text_parts), tool_calls, truncated
 
 
 def _tool_call_deltas(
@@ -906,7 +994,9 @@ def _tool_call_deltas(
     if arguments is None:
         arguments = {}
     try:
-        arguments_json = json.dumps(arguments, separators=(",", ":"), ensure_ascii=False)
+        # ``allow_nan=False``: an overflowing number such as ``1e999`` would otherwise
+        # serialise as ``Infinity``, which is not JSON.
+        arguments_json = json.dumps(arguments, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
         size = len(arguments_json.encode())
     except (TypeError, ValueError) as exc:
         raise ValueError(f"tool-call 'arguments' is not JSON-serialisable: {exc}") from exc
@@ -942,10 +1032,11 @@ _XML_FUNC_RE = re.compile(r"<function=([^>\s]+)\s*>")
 # rather than a ``(.*?)...</parameter>`` group, which on a 256 KiB buffer of garbled
 # output (many openers, no closers) is O(n²) and runs INLINE on the event loop.
 _XML_PARAM_OPEN_RE = re.compile(r"<parameter=([^<>]*[^<>\s])\s*>")
-_XML_PARAM_CLOSE = "</parameter>"
+XML_PARAM_CLOSE = "</parameter>"
+_XML_FUNC_CLOSE = "</function>"
 # Hard cap on parameters parsed from one XML tool call. Defends against an
 # adversarial buffer packed with openers; well-formed calls have a handful.
-_MAX_XML_PARAMS = 256
+MAX_XML_PARAMS = 256
 
 
 def _parse_xml_tool_call(raw: str, schemas: ToolSchemas | None = None) -> tuple[str, dict[str, object]]:
@@ -973,22 +1064,60 @@ def _parse_xml_tool_call(raw: str, schemas: ToolSchemas | None = None) -> tuple[
     # ``str.find`` (no regex backtracking). Worst case is O(n) over ``raw``.
     pos = 0
     count = 0
-    while count < _MAX_XML_PARAMS:
+    while count < MAX_XML_PARAMS:
         om = _XML_PARAM_OPEN_RE.search(raw, pos)
         if om is None:
             break
         key = om.group(1)
         val_start = om.end()
-        close_idx = raw.find(_XML_PARAM_CLOSE, val_start)
+        schema, root = _parameter_schema(schemas or {}, name, key)
+        close_idx = _xml_value_end(raw, val_start, schema, root)
         if close_idx == -1:
-            # Unterminated parameter — stop; well-formed input always closes.
+            # An opener that never closes ends the scan with the arguments read
+            # so far, as before; strict calls are then checked against their
+            # schema at the end of the turn.
             break
         val = raw[val_start:close_idx].removeprefix("\n").removesuffix("\n")
-        schema, root = _parameter_schema(schemas or {}, name, key)
         arguments[key] = _convert_argument(val, schema, root)
-        pos = close_idx + len(_XML_PARAM_CLOSE)
+        pos = close_idx + len(XML_PARAM_CLOSE)
         count += 1
     return name, arguments
+
+
+def _xml_value_end(raw: str, start: int, schema: Any, root: Mapping[str, Any]) -> int:
+    """Return the index of the ``</parameter>`` that closes the value starting at ``start``.
+
+    A container value is JSON, and its strings may contain ``</parameter>``, so
+    it is decoded once from ``start`` (linear in its length) and ends at the
+    closing tag right after the decoded value. A ``</parameter>`` inside a JSON
+    string that never terminates means the block was cut at a ``</tool_call>``
+    inside that string, so the tag found belongs to the string and the call
+    fails. ``-1`` means no closing tag at all. Other values, and a container
+    value that is not JSON, end at the first closing tag.
+
+    Raises:
+        ValueError: The block was cut inside a JSON string.
+    """
+    first = raw.find(XML_PARAM_CLOSE, start)
+    kind = schema_conversion_type(schema, root) if schema is not None else None
+    if first == -1 or kind is None or not (kind in _CONTAINER_TYPES or kind.startswith(_CONTAINER_TYPE_PREFIXES)):
+        return first
+    begin = _skip_whitespace(raw, start)
+    try:
+        _, end = _JSON_DECODER.raw_decode(raw, begin)
+    except json.JSONDecodeError as exc:
+        # A closed call ends with ``</function>``; a block cut at a
+        # ``</tool_call>`` inside the string does not, so only that case fails.
+        cut = (
+            exc.msg.startswith("Unterminated string") and exc.pos < first and not raw.rstrip().endswith(_XML_FUNC_CLOSE)
+        )
+        if cut:
+            raise ValueError("malformed XML tool-call: a <parameter> value was cut inside a JSON string") from exc
+        return first
+    except (ValueError, RecursionError):
+        return first
+    close = _skip_whitespace(raw, end)
+    return close if raw.startswith(XML_PARAM_CLOSE, close) else first
 
 
 _GLM_KEY_OPEN = "<arg_key>"
@@ -1017,7 +1146,7 @@ def _parse_glm_tool_call(raw: str, schemas: ToolSchemas | None = None) -> tuple[
     template writes ``<arg_value>{value}</arg_value>`` with nothing around the
     value, so the text is kept verbatim and converted by its declared parameter
     type in ``schemas``. The scan is linear, and a call with more than
-    ``_MAX_XML_PARAMS`` pairs is rejected rather than truncated.
+    ``MAX_XML_PARAMS`` pairs is rejected rather than truncated.
     """
     first_key = raw.find(_GLM_KEY_OPEN)
     name = (raw if first_key == -1 else raw[:first_key]).strip()
@@ -1026,7 +1155,7 @@ def _parse_glm_tool_call(raw: str, schemas: ToolSchemas | None = None) -> tuple[
     arguments: dict[str, object] = {}
     pos = len(raw) if first_key == -1 else first_key
     count = 0
-    while (pos := _skip_whitespace(raw, pos)) < len(raw) and count < _MAX_XML_PARAMS:
+    while (pos := _skip_whitespace(raw, pos)) < len(raw) and count < MAX_XML_PARAMS:
         if not raw.startswith(_GLM_KEY_OPEN, pos):
             raise ValueError("malformed GLM tool-call: expected <arg_key>")
         key_close = raw.find(_GLM_KEY_CLOSE, pos)
@@ -1047,7 +1176,7 @@ def _parse_glm_tool_call(raw: str, schemas: ToolSchemas | None = None) -> tuple[
         pos = value_close + len(_GLM_VALUE_CLOSE)
         count += 1
     if _skip_whitespace(raw, pos) < len(raw):
-        raise ValueError(f"malformed GLM tool-call: more than {_MAX_XML_PARAMS} arguments")
+        raise ValueError(f"malformed GLM tool-call: more than {MAX_XML_PARAMS} arguments")
     return name, arguments
 
 
@@ -1124,8 +1253,8 @@ class _GemmaArgumentParser:
             if key in result:
                 raise _gemma_error(f"duplicate key {key[:64]!r}")
             if top_level:
-                if len(result) >= _MAX_XML_PARAMS:
-                    raise _gemma_error(f"more than {_MAX_XML_PARAMS} arguments")
+                if len(result) >= MAX_XML_PARAMS:
+                    raise _gemma_error(f"more than {MAX_XML_PARAMS} arguments")
                 result[key], pos = self.argument(pos, key)
             else:
                 result[key], pos = self.value(pos, depth)
@@ -1178,7 +1307,7 @@ class _GemmaArgumentParser:
         type.
         """
         schema, root = _parameter_schema(self.schemas, self.name, key)
-        kind = None if schema is None else _schema_type(schema, root)
+        kind = None if schema is None else schema_conversion_type(schema, root)
         if self.text.startswith(_GEMMA_STRING, pos):
             text, end = self.string(pos)
             if kind is None or kind in _STRING_TYPES:

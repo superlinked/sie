@@ -1307,6 +1307,9 @@ token-separation check and the upstream-key collision check read this list.
 {{- with index $root.Subcharts "kube-prometheus-stack" -}}
 {{- with index .Subcharts "grafana" -}}
 {{- if eq (include "grafana.namespace" .) (include "sie-cluster.namespace" $root) -}}
+{{- $readsUser := and (not .Values.env.GF_SECURITY_ADMIN_USER) (not .Values.env.GF_SECURITY_DISABLE_INITIAL_ADMIN_CREATION) -}}
+{{- $readsPassword := and (not .Values.env.GF_SECURITY_ADMIN_PASSWORD) (not .Values.env.GF_SECURITY_ADMIN_PASSWORD__FILE) (not .Values.env.GF_SECURITY_DISABLE_INITIAL_ADMIN_CREATION) -}}
+{{- if or $readsUser $readsPassword -}}
 {{- $existingSecret := toString (default "" .Values.admin.existingSecret) -}}
 {{- if and (contains "{{" $existingSecret) (not (regexMatch `^([a-z0-9. \t\r\n-]|\{\{-?[ \t\r\n]*\$?\.(Release|Values|Chart)(\.[A-Za-z0-9_]+)+[ \t\r\n]*-?\}\})+$` $existingSecret)) -}}
 {{- fail (printf "kube-prometheus-stack.grafana.admin.existingSecret may hold only lowercase letters, digits, '-', '.', whitespace and actions that hold one chain of names on .Release, .Values or .Chart, such as {{ .Release.Name }}, optionally with {{- -}} trim markers or a leading $: the Grafana chart evaluates it in its own templates, so the chart can check the Secret Grafana reads only when it depends on nothing but those objects, got %q" $existingSecret) -}}
@@ -1314,11 +1317,12 @@ token-separation check and the upstream-key collision check read this list.
 {{- $template := ternary $existingSecret "" (contains "{{" $existingSecret) -}}
 {{- $context := merge (dict "Template" $root.Template) . -}}
 {{- $secretName := tpl .Values.admin.existingSecret $context | default (include "grafana.fullname" .) -}}
-{{- if and (not .Values.env.GF_SECURITY_ADMIN_USER) (not .Values.env.GF_SECURITY_DISABLE_INITIAL_ADMIN_CREATION) -}}
+{{- if $readsUser -}}
 {{- $keys = append $keys (dict "owner" "the Grafana admin username" "name" "Grafana admin username" "ref" (include "sie-cluster.secretKeyRef" (dict "unquoted" true "name" $secretName "template" $template "key" (default "admin-user" .Values.admin.userKey) "nameField" "kube-prometheus-stack.grafana.admin.existingSecret" "keyField" "kube-prometheus-stack.grafana.admin.userKey"))) -}}
 {{- end -}}
-{{- if and (not .Values.env.GF_SECURITY_ADMIN_PASSWORD) (not .Values.env.GF_SECURITY_ADMIN_PASSWORD__FILE) (not .Values.env.GF_SECURITY_DISABLE_INITIAL_ADMIN_CREATION) -}}
+{{- if $readsPassword -}}
 {{- $keys = append $keys (dict "owner" "the Grafana admin password" "name" "Grafana admin password" "ref" (include "sie-cluster.secretKeyRef" (dict "unquoted" true "name" $secretName "template" $template "key" (default "admin-password" .Values.admin.passwordKey) "nameField" "kube-prometheus-stack.grafana.admin.existingSecret" "keyField" "kube-prometheus-stack.grafana.admin.passwordKey"))) -}}
+{{- end -}}
 {{- end -}}
 {{- if .Values.smtp.existingSecret -}}
 {{- $smtpSecret := .Values.smtp.existingSecret -}}
@@ -2198,6 +2202,9 @@ the upstream's Secret.
 {{- with $upstream.equivalence -}}
 {{- $_ := set $entry "equivalence" (dict "max_age_s" (int64 .max_age_s) "record_files" .record_files) -}}
 {{- end -}}
+{{- if not (kindIs "invalid" $upstream.max_choices) -}}
+{{- $_ := set $entry "max_choices" (int64 $upstream.max_choices) -}}
+{{- end -}}
 {{- if $upstream.api_key_secret -}}
 {{- $_ := set $entry "api_key_secret" (include "sie-cluster.upstream.keyEnvName" $name) -}}
 {{- end -}}
@@ -2326,12 +2333,22 @@ Args (dict): url, field, requireTls.
 
 {{/*
 Check the fields of an upstream of kind openai the way the server does: the
-endpoints it offers, and the request fields set or stripped on every call.
+endpoints it offers, the request fields set or stripped on every call, and the
+most choices one call may ask for.
 Names that fail the pattern are not repeated. Args (dict): upstream, path.
 */}}
 {{- define "sie-cluster.upstreams.validateOpenaiFields" -}}
 {{- $upstream := .upstream -}}
 {{- $path := .path -}}
+{{- $maxChoices := $upstream.max_choices -}}
+{{- if not (kindIs "invalid" $maxChoices) -}}
+{{- if eq $upstream.kind "sie" -}}
+{{- fail (printf "%s: kind sie takes no max_choices" $path) -}}
+{{- end -}}
+{{- if not (and (or (kindIs "int" $maxChoices) (kindIs "int64" $maxChoices) (kindIs "float64" $maxChoices)) (eq (float64 $maxChoices) (floor (float64 $maxChoices))) (ge (float64 $maxChoices) 1.0) (le (float64 $maxChoices) 128.0)) -}}
+{{- fail (printf "%s.max_choices must be an integer from 1 to 128" $path) -}}
+{{- end -}}
+{{- end -}}
 {{- $reserved := list "documents" "encoding_format" "input" "messages" "model" "n" "prompt" "query" "stream" "stream_options" "top_n" -}}
 {{- $namePattern := "^[A-Za-z_][A-Za-z0-9_]{0,63}$" -}}
 {{- if eq $upstream.kind "sie" -}}
@@ -2465,8 +2482,8 @@ credential pasted as a key would otherwise be printed.
 {{- $fieldPosition := 0 -}}
 {{- range $field, $_ := $upstream -}}
 {{- $fieldPosition = add1 $fieldPosition -}}
-{{- if not (has $field (list "kind" "base_url" "api_key_secret" "rate_cap" "proxy_url" "endpoints" "set_params" "strip_params" "breaker" "equivalence")) -}}
-{{- fail (printf "%s: field %d, counting in name order, is not an upstream field; use kind, base_url, api_key_secret, rate_cap, proxy_url, endpoints, set_params, strip_params, breaker and equivalence" $path $fieldPosition) -}}
+{{- if not (has $field (list "kind" "base_url" "api_key_secret" "rate_cap" "proxy_url" "endpoints" "set_params" "strip_params" "max_choices" "breaker" "equivalence")) -}}
+{{- fail (printf "%s: field %d, counting in name order, is not an upstream field; use kind, base_url, api_key_secret, rate_cap, proxy_url, endpoints, set_params, strip_params, max_choices, breaker and equivalence" $path $fieldPosition) -}}
 {{- end -}}
 {{- end -}}
 {{- if not (has $upstream.kind (list "sie" "openai")) -}}

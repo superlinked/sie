@@ -11,6 +11,10 @@ set -eu -o pipefail
 #
 # SIE_SYNC_NO_EXTRA lists extras to leave out, separated by spaces, for example
 # "flash-attn" on a machine without a GPU. CI sets it; see .github/workflows/ci.yml.
+#
+# Every lock check downloads the pinned flash-attn wheel. A CI job sets
+# SIE_LOCK_VERIFIED once this task has checked the lock, and the lint,
+# typecheck, test, test-integrations and openapi tasks then skip their own.
 no_extra=()
 # shellcheck disable=SC2086 # word splitting on purpose
 for extra in ${SIE_SYNC_NO_EXTRA:-}; do

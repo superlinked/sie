@@ -25,6 +25,8 @@ pub struct ReasoningEffortDecl {
     pub accepted: Vec<String>,
     /// The value the route runs at when a request names none.
     pub default: Option<String>,
+    /// The value a grammar-constrained request runs at when it names none.
+    pub grammar: Option<String>,
 }
 
 impl ReasoningEffortDecl {
@@ -39,26 +41,37 @@ impl ReasoningEffortDecl {
         if accepted.is_empty() {
             return None;
         }
-        let default = declaration
-            .get("default")
-            .and_then(Value::as_str)
-            .filter(|default| accepted.iter().any(|value| value == default))
-            .map(str::to_owned);
-        Some(Self { accepted, default })
+        let declared = |key: &str| {
+            declaration
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|named| accepted.iter().any(|value| value == named))
+                .map(str::to_owned)
+        };
+        let default = declared("default");
+        let grammar = declared("grammar");
+        Some(Self {
+            accepted,
+            default,
+            grammar,
+        })
     }
 
     /// The YAML shape that parses back to this declaration. The gateway keeps
-    /// only the accepted values and the default, so each value's own settings
-    /// are left empty.
+    /// only the accepted values, the default and the grammar value, so each
+    /// value's own settings are left empty.
     pub fn to_yaml_value(&self) -> Value {
         let values: Map<String, Value> = self
             .accepted
             .iter()
             .map(|value| (value.clone(), json!({})))
             .collect();
-        json!({"default": self.default, "values": values})
+        json!({"default": self.default, "grammar": self.grammar, "values": values})
     }
 }
+
+/// The operations a model YAML can declare under ``tasks``.
+pub const MODEL_OPERATIONS: [&str; 4] = ["encode", "score", "extract", "generate"];
 
 /// Fields mirrored from model YAML for ``/v1/models`` wire parity with
 /// ``sie_server`` ``ModelInfo`` (inputs, outputs, dims, profiles, …).
@@ -66,6 +79,13 @@ impl ReasoningEffortDecl {
 pub struct ModelInfoExtras {
     pub inputs: Vec<String>,
     pub outputs: Vec<String>,
+    /// The operations (``encode``, ``score``, ``extract``, ``generate``) the
+    /// model YAML declares under ``tasks``, in that order. A task counts when
+    /// its key is present with a non-null value, the rule the worker applies.
+    /// ``None`` when the YAML declares none: ``outputs`` then holds a
+    /// synthesized ``"dense"`` default, so it says nothing reliable about
+    /// which operations the model serves.
+    pub declared_tasks: Option<Vec<String>>,
     pub dims: HashMap<String, i64>,
     pub max_sequence_length: Option<u64>,
     /// Immutable Hugging Face commit SHA for the model weights. This is part
@@ -521,6 +541,14 @@ impl ModelInfoExtras {
         if extras.outputs.is_empty() && tasks_absent_or_empty {
             extras.outputs.push("dense".to_string());
         }
+        extras.declared_tasks = tasks.and_then(Value::as_object).and_then(|declared| {
+            let operations: Vec<String> = MODEL_OPERATIONS
+                .iter()
+                .filter(|operation| declared.get(**operation).is_some_and(|v| !v.is_null()))
+                .map(|operation| (*operation).to_string())
+                .collect();
+            (!operations.is_empty()).then_some(operations)
+        });
 
         extras
     }
@@ -531,6 +559,7 @@ impl ModelInfoExtras {
             Err(_) => Self {
                 inputs: vec!["text".to_string()],
                 outputs: vec!["dense".to_string()],
+                declared_tasks: None,
                 dims: HashMap::new(),
                 max_sequence_length: config.max_sequence_length,
                 revision: None,
@@ -914,6 +943,7 @@ impl ModelEntry {
         json!({
             "effort": declaration.map(|declaration| declaration.accepted.clone()).unwrap_or_default(),
             "default_effort": declaration.and_then(|declaration| declaration.default.clone()),
+            "grammar_effort": declaration.and_then(|declaration| declaration.grammar.clone()),
             "budget_tokens": {},
         })
     }
@@ -1533,7 +1563,9 @@ profiles:
         for case in vectors["cases"].as_array().unwrap() {
             let model = case["model"].as_str().unwrap();
             let entry = vector_entry(&vectors["models"][model]["config"], model, "default");
-            let refusal = entry.reasoning_effort_refusal(case["value"].as_str().unwrap(), model);
+            let refusal = case["value"]
+                .as_str()
+                .and_then(|value| entry.reasoning_effort_refusal(value, model));
             assert_eq!(
                 refusal.as_deref(),
                 case.get("message").and_then(Value::as_str),
@@ -1687,6 +1719,32 @@ inputs:
 
         let extras = ModelInfoExtras::from_yaml_raw(&raw);
         assert_eq!(extras.outputs, vec!["dense"]);
+        assert_eq!(extras.declared_tasks, None);
+    }
+
+    #[test]
+    fn test_model_info_extras_declared_tasks_follow_the_worker_rule() {
+        for (yaml, expected) in [
+            ("tasks: {}\n", None),
+            ("tasks:\n  encode: null\n", None),
+            ("tasks:\n  generate: {}\n", Some(vec!["generate"])),
+            (
+                "tasks:\n  score: {}\n  encode:\n    dense: {}\n  extract: null\n",
+                Some(vec!["encode", "score"]),
+            ),
+            (
+                "tasks:\n  generate: {}\n  extract: {}\n  score: {}\n  encode:\n    dense:\n      dim: 4\n",
+                Some(vec!["encode", "score", "extract", "generate"]),
+            ),
+        ] {
+            let raw: serde_json::Value = serde_saphyr::from_str(yaml).unwrap();
+            let extras = ModelInfoExtras::from_yaml_raw(&raw);
+            assert_eq!(
+                extras.declared_tasks,
+                expected.map(|tasks| tasks.into_iter().map(String::from).collect::<Vec<_>>()),
+                "{yaml}"
+            );
+        }
     }
 
     #[test]
