@@ -33,6 +33,7 @@ transformers release builds the vision rotary table (5.17 changed it).
 
 from __future__ import annotations
 
+import functools
 import io
 import json
 import logging
@@ -132,6 +133,7 @@ class _Launched:
     vectors: torch.Tensor
     copied: Any
     split: Callable[[torch.Tensor], list[torch.Tensor]]
+    fdes: torch.Tensor | None = None
 
     def rows(self) -> list[torch.Tensor]:
         """One ``[len, dim]`` host tensor per input row; waits for the copy."""
@@ -148,7 +150,7 @@ class TopkEmbedAdapter(BaseAdapter):
         outputs=("multivector", "score"),
         # Discovered at load: the head width, or ``token_dim`` when set.
         multivector_dim=None,
-        unload_fields=("_model", "_head", "_processor", "_tokenizer"),
+        unload_fields=("_model", "_head", "_processor", "_tokenizer", "_muvera"),
         default_preprocessor="image",
     )
 
@@ -215,6 +217,7 @@ class TopkEmbedAdapter(BaseAdapter):
         self._image_batch_size = max(1, int(image_batch_size))
         self._muvera_config = muvera_config
         self._smve_config = smve_config
+        self._muvera: MuveraPostprocessor | None = None
         self._attn_implementation = attn_implementation
         self._packed = packed
         self._packed_text: PackedTextModel | None = None
@@ -500,6 +503,7 @@ class TopkEmbedAdapter(BaseAdapter):
         # after the adapter reads them at full precision (the MUVERA and SMVE postprocessors do).
         half = opts.get("output_dtype") == "float16" and opts.get("muvera") is None and opts.get("smve") is None
         dtype = torch.float16 if half else torch.float32
+        muvera = self._muvera if opts.get("muvera") is not None and self._muvera_on_device() else None
 
         # Items route by modality: a batch of the reference model carries one modality,
         # so text and image items run as separate forward passes. An item with images
@@ -524,16 +528,24 @@ class TopkEmbedAdapter(BaseAdapter):
             else:
                 raise InvalidInputError(_ERR_NO_INPUT)
 
+        # An item of several pages is encoded from their concatenation, so the postprocessor does it.
+        if any(count > 1 for _, count in image_slots):
+            muvera = None
+        fdes: list[np.ndarray | None] = [None] * len(items)
         if texts:
-            vectors, lengths = self._encode_texts(texts, is_query=is_query, normalize=normalize, dtype=dtype)
-            for idx, vector, length in zip(text_slots, vectors, lengths, strict=True):
+            vectors, lengths, text_fdes = self._encode_texts(
+                texts, is_query=is_query, normalize=normalize, dtype=dtype, muvera=muvera
+            )
+            for idx, vector, length, fde in zip(text_slots, vectors, lengths, text_fdes, strict=True):
                 results[idx] = vector
                 token_counts[idx] = length
+                fdes[idx] = fde
         if images:
-            per_image = self._encode_images(images, normalize=normalize, dtype=dtype)
+            per_image, image_fdes = self._encode_images(images, normalize=normalize, dtype=dtype, muvera=muvera)
             cursor = 0
             for idx, count in image_slots:
                 segment = per_image[cursor : cursor + count]
+                fdes[idx] = image_fdes[cursor]
                 cursor += count
                 results[idx] = segment[0] if count == 1 else np.concatenate(segment, axis=0)
 
@@ -545,6 +557,9 @@ class TopkEmbedAdapter(BaseAdapter):
             is_query=is_query,
             multivector_token_dim=self._multivector_dim,
         )
+        if muvera is not None and items:
+            output.dense = np.stack([fde for fde in fdes if fde is not None])
+            output.dense_dim = muvera.target_dim
         # Unit-meter seam (§7.3): the tokens each text item actually ran, template and
         # truncation included. Image items bill through ``images`` and count 0 here.
         if texts:
@@ -552,8 +567,14 @@ class TopkEmbedAdapter(BaseAdapter):
         return output
 
     def _encode_texts(
-        self, texts: list[str], *, is_query: bool, normalize: bool, dtype: torch.dtype = torch.float32
-    ) -> tuple[list[np.ndarray], list[int]]:
+        self,
+        texts: list[str],
+        *,
+        is_query: bool,
+        normalize: bool,
+        dtype: torch.dtype = torch.float32,
+        muvera: MuveraPostprocessor | None = None,
+    ) -> tuple[list[np.ndarray], list[int], list[np.ndarray | None]]:
         if is_query:
             payloads = [self._query_template + (text or "").strip() for text in texts]
             cap = self._query_max_length
@@ -569,16 +590,20 @@ class TopkEmbedAdapter(BaseAdapter):
         ]
 
         vectors: list[np.ndarray | None] = [None] * len(rows)
+        fdes: list[np.ndarray | None] = [None] * len(rows)
 
         def deliver(batch: list[int], launched: _Launched) -> None:
-            for output, i in zip(launched.rows(), batch, strict=True):
+            for j, (output, i) in enumerate(zip(launched.rows(), batch, strict=True)):
                 vectors[i] = output[keeps[i]].numpy()
+                if launched.fdes is not None:
+                    fdes[i] = launched.fdes[j].numpy()
 
         batches = [
             (batch, [rows[i] for i in batch], None) for batch in self._plan_text_batches([len(row) for row in rows])
         ]
-        self._run_batches(batches, normalize=normalize, dtype=dtype, deliver=deliver)
-        return [vector for vector in vectors if vector is not None], [len(row) for row in rows]
+        encode_fdes = None if muvera is None else self._fde_encoder(muvera, keeps, is_query=is_query)
+        self._run_batches(batches, normalize=normalize, dtype=dtype, deliver=deliver, fdes=encode_fdes)
+        return [vector for vector in vectors if vector is not None], [len(row) for row in rows], fdes
 
     def _plan_text_batches(self, lengths: list[int]) -> list[list[int]]:
         """Group rows by length so each batch stays within ``text_batch_tokens``.
@@ -603,25 +628,51 @@ class TopkEmbedAdapter(BaseAdapter):
         return batches
 
     def _encode_images(
-        self, images: list[PILImage.Image], *, normalize: bool, dtype: torch.dtype = torch.float32
-    ) -> list[np.ndarray]:
+        self,
+        images: list[PILImage.Image],
+        *,
+        normalize: bool,
+        dtype: torch.dtype = torch.float32,
+        muvera: MuveraPostprocessor | None = None,
+    ) -> tuple[list[np.ndarray], list[np.ndarray | None]]:
         rows = self._image_rows(images)
         order = sorted(range(len(rows)), key=lambda i: len(rows[i].input_ids))
         vectors: list[np.ndarray | None] = [None] * len(rows)
+        fdes: list[np.ndarray | None] = [None] * len(rows)
+        keeps = [row.input_ids == self._image_token_id for row in rows]
 
         def deliver(batch: list[int], launched: _Launched) -> None:
-            for output, i in zip(launched.rows(), batch, strict=True):
-                vectors[i] = output[rows[i].input_ids == self._image_token_id].numpy()
+            for j, (output, i) in enumerate(zip(launched.rows(), batch, strict=True)):
+                vectors[i] = output[keeps[i]].numpy()
+                if launched.fdes is not None:
+                    fdes[i] = launched.fdes[j].numpy()
 
         batches = []
         for start in range(0, len(order), self._image_batch_size):
             batch = order[start : start + self._image_batch_size]
             batches.append((batch, [rows[i].input_ids for i in batch], [rows[i] for i in batch]))
-        self._run_batches(batches, normalize=normalize, dtype=dtype, deliver=deliver)
+        encode_fdes = None if muvera is None else self._fde_encoder(muvera, keeps, is_query=False)
+        self._run_batches(batches, normalize=normalize, dtype=dtype, deliver=deliver, fdes=encode_fdes)
         # Page batches vary in size; hand the cached blocks back once the request is done.
         if self._device and str(self._device).startswith("cuda"):
             torch.cuda.empty_cache()
-        return [vector for vector in vectors if vector is not None]
+        return [vector for vector in vectors if vector is not None], fdes
+
+    def _muvera_on_device(self) -> bool:
+        return self._device is not None and torch.device(self._device).type in ("cuda", "cpu")
+
+    def _fde_encoder(
+        self, muvera: MuveraPostprocessor, keeps: list[torch.Tensor], *, is_query: bool
+    ) -> Callable[[list[int], list[torch.Tensor]], torch.Tensor]:
+        """MUVERA over a launched batch's device rows, each restricted to its scored tokens."""
+
+        def encode(batch: list[int], outputs: list[torch.Tensor]) -> torch.Tensor:
+            positions = [keeps[i].nonzero().squeeze(1) for i in batch]
+            device_positions = to_device(torch.cat(positions), outputs[0].device).split([len(p) for p in positions])
+            tokens = [output.index_select(0, kept) for output, kept in zip(outputs, device_positions, strict=True)]
+            return muvera.encode_device(tokens, is_query=is_query)
+
+        return encode
 
     # ------------------------------------------------------------------
     # Forward
@@ -634,6 +685,7 @@ class TopkEmbedAdapter(BaseAdapter):
         normalize: bool,
         dtype: torch.dtype,
         deliver: Callable[[list[int], _Launched], None],
+        fdes: Callable[[list[int], list[torch.Tensor]], torch.Tensor] | None = None,
     ) -> None:
         """Run ``(indices, rows, images)`` batches back to back.
 
@@ -642,7 +694,8 @@ class TopkEmbedAdapter(BaseAdapter):
         """
         pending: tuple[list[int], _Launched] | None = None
         for indices, rows, images in batches:
-            launched = self._launch(rows, images=images, normalize=normalize, dtype=dtype)
+            encode = None if fdes is None else functools.partial(fdes, indices)
+            launched = self._launch(rows, images=images, normalize=normalize, dtype=dtype, fdes=encode)
             if pending is not None:
                 deliver(*pending)
             pending = (indices, launched)
@@ -656,14 +709,18 @@ class TopkEmbedAdapter(BaseAdapter):
         images: list[_ImageRow] | None = None,
         normalize: bool,
         dtype: torch.dtype = torch.float32,
+        fdes: Callable[[list[torch.Tensor]], torch.Tensor] | None = None,
     ) -> _Launched:
-        """Run rows through the backbone and head; the vectors come back as ``dtype`` on the host."""
+        """Run rows through the backbone and head; the vectors come back as ``dtype`` on the host.
+
+        ``fdes``, if given, encodes the rows' vectors on the device before they are copied.
+        """
         assert self._model is not None
         assert self._head is not None
         try:
             if self._packed_text is not None:
-                return self._forward_packed(rows, images=images, normalize=normalize, dtype=dtype)
-            return self._forward_padded(rows, images=images, normalize=normalize, dtype=dtype)
+                return self._forward_packed(rows, images=images, normalize=normalize, dtype=dtype, fdes=fdes)
+            return self._forward_padded(rows, images=images, normalize=normalize, dtype=dtype, fdes=fdes)
         except Exception as exc:
             if self._graphs is not None and is_oom_error(exc):
                 # Give the graphs' memory back before the worker's out-of-memory recovery retries.
@@ -673,10 +730,20 @@ class TopkEmbedAdapter(BaseAdapter):
             raise
 
     def _forward_padded(
-        self, rows: list[torch.Tensor], *, images: list[_ImageRow] | None, normalize: bool, dtype: torch.dtype
+        self,
+        rows: list[torch.Tensor],
+        *,
+        images: list[_ImageRow] | None,
+        normalize: bool,
+        dtype: torch.dtype,
+        fdes: Callable[[list[torch.Tensor]], torch.Tensor] | None = None,
     ) -> _Launched:
         device = self._device or "cpu"
         width = max(len(row) for row in rows)
+
+        def split(vectors: torch.Tensor) -> list[torch.Tensor]:
+            return [vectors[i, : len(row)] for i, row in enumerate(rows)]
+
         pad_id = self._tokenizer.pad_token_id
         input_ids = torch.full((len(rows), width), pad_id, dtype=torch.long)
         attention_mask = torch.zeros((len(rows), width), dtype=torch.long)
@@ -700,8 +767,10 @@ class TopkEmbedAdapter(BaseAdapter):
                 position_ids=position_ids,
                 use_cache=False,
             ).last_hidden_state
-            vectors = self._project(hidden, normalize=normalize, dtype=dtype).cpu()
-        return _Launched(vectors, None, lambda host: [host[i, : len(row)] for i, row in enumerate(rows)])
+            vectors = self._project(hidden, normalize=normalize, dtype=dtype)
+            encoded = None if fdes is None else fdes(split(vectors)).cpu()
+            vectors = vectors.cpu()
+        return _Launched(vectors, None, split, encoded)
 
     def _forward_packed(
         self,
@@ -711,6 +780,7 @@ class TopkEmbedAdapter(BaseAdapter):
         normalize: bool,
         dtype: torch.dtype,
         graphs: bool = True,
+        fdes: Callable[[list[torch.Tensor]], torch.Tensor] | None = None,
     ) -> _Launched:
         packed_text = self._packed_text
         assert packed_text is not None
@@ -722,7 +792,7 @@ class TopkEmbedAdapter(BaseAdapter):
                 if hidden is not None:
                     # Rows come back right-padded to the graph's length.
                     vectors = self._project(hidden, normalize=normalize, dtype=dtype)
-                    return self._to_host(vectors, lambda host: [host[i, :n] for i, n in enumerate(lengths)])
+                    return self._to_host(vectors, lambda host: [host[i, :n] for i, n in enumerate(lengths)], fdes)
             ids = torch.cat(rows)
             # Host-to-device copies do not wait for the previous batch still on the GPU.
             input_ids = to_device(ids, device).unsqueeze(0)
@@ -740,7 +810,7 @@ class TopkEmbedAdapter(BaseAdapter):
                 embeds[0].index_copy_(0, slots, image_hidden.to(embeds.dtype))
             hidden = packed_text(embeds, to_device(positions, device), packing)
             vectors = self._project(hidden, normalize=normalize, dtype=dtype)[0]
-            return self._to_host(vectors, lambda host: list(host.split(lengths)))
+            return self._to_host(vectors, lambda host: list(host.split(lengths)), fdes)
 
     def _project(self, hidden: torch.Tensor, *, normalize: bool, dtype: torch.dtype) -> torch.Tensor:
         """Head, truncation to the token dim, L2 normalization in float32, then ``dtype``; on the device."""
@@ -751,15 +821,24 @@ class TopkEmbedAdapter(BaseAdapter):
         return vectors.to(dtype)
 
     @staticmethod
-    def _to_host(vectors: torch.Tensor, split: Callable[[torch.Tensor], list[torch.Tensor]]) -> _Launched:
-        """Start copying ``vectors`` to the host: asynchronously into pinned memory on CUDA."""
+    def _to_host(
+        vectors: torch.Tensor,
+        split: Callable[[torch.Tensor], list[torch.Tensor]],
+        fdes: Callable[[list[torch.Tensor]], torch.Tensor] | None = None,
+    ) -> _Launched:
+        """Start copying ``vectors`` and their ``fdes`` to the host: asynchronously into pinned memory on CUDA."""
+        encoded = None if fdes is None else fdes(split(vectors))
         if vectors.device.type != "cuda":
-            return _Launched(vectors.cpu(), None, split)
+            return _Launched(vectors.cpu(), None, split, None if encoded is None else encoded.cpu())
         host = torch.empty(vectors.shape, dtype=vectors.dtype, pin_memory=True)
         host.copy_(vectors, non_blocking=True)
+        encoded_host = None
+        if encoded is not None:
+            encoded_host = torch.empty(encoded.shape, dtype=encoded.dtype, pin_memory=True)
+            encoded_host.copy_(encoded, non_blocking=True)
         copied = torch.cuda.Event()
         copied.record()
-        return _Launched(host, copied, split)
+        return _Launched(host, copied, split, encoded_host)
 
     def _vision_forward(self, images: list[_ImageRow]) -> torch.Tensor:
         """The reference's packed vision tower: every image in one sequence, attention kept per image."""
@@ -998,8 +1077,9 @@ class TopkEmbedAdapter(BaseAdapter):
         token_dim = self._multivector_dim or 1024
         muvera = MuveraConfig(**self._muvera_config) if self._muvera_config else MuveraConfig()
         smve = SmveConfig(**self._smve_config) if self._smve_config else SmveConfig()
+        self._muvera = MuveraPostprocessor(token_dim=token_dim, config=muvera)
         return {
-            "muvera": MuveraPostprocessor(token_dim=token_dim, config=muvera),
+            "muvera": self._muvera,
             # SMVE projects on the model's device: its matrix multiply is far too large for the CPU here.
             "smve": SmvePostprocessor(token_dim=token_dim, config=smve, device=self._device),
         }

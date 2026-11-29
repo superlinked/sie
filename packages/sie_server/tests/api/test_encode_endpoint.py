@@ -375,7 +375,7 @@ class TestEncodeEndpoint:
                 )
             },
         )
-        muvera = MagicMock()
+        muvera = MagicMock(target_field="dense")
 
         def _postprocess(output: Any, *, is_query: bool) -> None:
             del is_query
@@ -413,7 +413,7 @@ class TestEncodeEndpoint:
                 )
             },
         )
-        smve = MagicMock()
+        smve = MagicMock(target_field="sparse")
 
         def _postprocess(output: Any, *, is_query: bool) -> None:
             del is_query
@@ -462,7 +462,7 @@ class TestEncodeEndpoint:
             output.dense = np.full((output.batch_size, 3), 0.5, dtype=np.float32)
             output.dense_dim = 3
 
-        muvera_postprocessor = MagicMock()
+        muvera_postprocessor = MagicMock(target_field="dense")
         muvera_postprocessor.transform.side_effect = add_dense_output
         mock_registry.postprocessor_registry.register("test-model", {"muvera": muvera_postprocessor})
 
