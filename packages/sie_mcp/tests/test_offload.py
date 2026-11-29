@@ -431,6 +431,17 @@ def test_redact_text_masks_many_copies_of_a_value() -> None:
     assert count == copies
 
 
+def test_redact_text_masks_a_copy_after_copies_that_overlap_the_detection() -> None:
+    text = "John John John John John"
+    redacted, placeholder_map, count = offload.redact_text(
+        text, [{"label": "person", "start": 5, "end": 14, "score": 0.9}]
+    )
+
+    assert redacted == "John [PERSON_1] [PERSON_1]"
+    assert placeholder_map == {"[PERSON_1]": "John John"}
+    assert count == 2
+
+
 def test_redact_text_keeps_word_edges_for_a_value_with_surrounding_whitespace() -> None:
     text = "Al \nAlso Al."
     redacted, _, count = offload.redact_text(text, [{"label": "person", "start": 0, "end": 4, "score": 0.9}])
@@ -494,7 +505,9 @@ def test_copies_match_a_full_scan(value: str, text: str) -> None:
 
     found = [match.span() for match in offload._copies(text, value, run_starts)]
 
-    assert found == [match.span() for match in re.finditer(pattern, text, flags=re.IGNORECASE)]
+    compiled = re.compile(pattern, flags=re.IGNORECASE)
+    every_start = [match.span() for start in range(len(text) + 1) if (match := compiled.match(text, start))]
+    assert found == every_start
     assert found
 
 

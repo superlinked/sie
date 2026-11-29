@@ -515,24 +515,23 @@ def _word_run_starts(text: str, values: Iterable[str]) -> dict[str, list[int]]:
 
 
 def _copies(text: str, value: str, run_starts: Mapping[str, list[int]]) -> Iterator[re.Match[str]]:
-    """The matches ``re.finditer`` would give for ``value``'s whole-value pattern.
+    """Every match of ``value``'s whole-value pattern, one per start offset, overlapping ones included.
 
     An ASCII value that starts with a word run is matched only at the offsets in
     ``run_starts``, so the text is not rescanned for every value.
     """
     pattern = re.compile(_whole_value_pattern(value), flags=re.IGNORECASE)
     run = _first_ascii_run(value)
-    if run is None:
-        yield from pattern.finditer(text)
+    if run is not None:
+        for start in run_starts.get(run, []):
+            match = pattern.match(text, start)
+            if match:
+                yield match
         return
-    resume = 0
-    for start in run_starts.get(run, []):
-        if start < resume:
-            continue
-        match = pattern.match(text, start)
-        if match:
-            resume = match.end()
-            yield match
+    position = 0
+    while match := pattern.search(text, position):
+        yield match
+        position = match.start() + 1
 
 
 def _whole_value_pattern(value: str) -> str:
