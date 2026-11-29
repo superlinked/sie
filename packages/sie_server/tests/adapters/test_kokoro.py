@@ -12,9 +12,14 @@ from typing import Any, ClassVar
 import numpy as np
 import pytest
 import torch
+from sie_sdk.bundle_utils import match_bundle_models
 from sie_server.adapters.kokoro.adapter import SAMPLE_RATE, KokoroAdapter, wav_bytes
+from sie_server.core.loader import load_model_configs, reject_unknown_loadtime_options, resolve_adapter_class
 from sie_server.types.inputs import InvalidInputError, Item
 
+SERVER_ROOT = Path(__file__).resolve().parents[2]
+MODELS = SERVER_ROOT / "models"
+BUNDLES = SERVER_ROOT / "bundles"
 MODEL_ID = "hexgrad/Kokoro-82M"
 # Samples the fake model returns per phoneme at speed 1.0.
 SAMPLES_PER_PHONEME = 240
@@ -249,3 +254,21 @@ def test_wav_bytes_clips_to_pcm16() -> None:
     with wave.open(io.BytesIO(wav_bytes(np.array([-2.0, 0.0, 2.0], dtype=np.float32), SAMPLE_RATE)), "rb") as reader:
         frames = np.frombuffer(reader.readframes(3), dtype="<i2")
     assert frames.tolist() == [-32_767, 0, 32_767]
+
+
+def test_model_config_is_pinned_text_extract_and_routed_by_default_bundle() -> None:
+    config = load_model_configs(MODELS)[MODEL_ID]
+
+    assert config.hf_id == MODEL_ID
+    assert config.hf_revision == "f3ff3571791e39611d31c381e3a41a3af07b4987"
+    assert config.inputs.text is True
+    assert config.inputs.audio is False
+    assert config.tasks.extract is not None
+    assert config.tasks.encode is None
+    assert config.tasks.score is None
+    profile = config.resolve_profile("default")
+    assert profile.adapter_path == "sie_server.adapters.kokoro.adapter:KokoroAdapter"
+    adapter_class = resolve_adapter_class(config, MODELS)
+    assert adapter_class is KokoroAdapter
+    reject_unknown_loadtime_options(adapter_class, profile.loadtime, model_name=MODEL_ID)
+    assert MODEL_ID in match_bundle_models(BUNDLES / "default.yaml", MODELS)
