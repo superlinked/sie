@@ -1864,6 +1864,20 @@ class TestValidateLoraHasEffect:
         with pytest.raises(ValueError, match="cannot change any output"):
             validate_lora_has_effect("org/lora", model, "default", None)
 
+    def test_update_the_float32_gram_form_rounds_to_zero_still_passes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("sie_server.adapters.peft_lora_mixin._PRODUCT_CHUNK_ELEMENTS", 4)
+        model = self._attached(target_modules=["query"], init_lora_weights=False)
+        layer = model.base_model.model.query
+        with torch.no_grad():
+            down, up = layer.lora_A["default"].weight, layer.lora_B["default"].weight
+            down.zero_()
+            down[0, 0], down[0, 1], down[1, 0] = 1.0, 2.0**-13, 1.0
+            up.zero_()
+            up[:, 0], up[:, 1] = 1.0, -1.0
+        assert not (up @ (down @ down.T)).any()
+        assert (up @ down).any()
+        validate_lora_has_effect("org/lora", model, "default", None)
+
     def test_zero_lora_alpha_is_refused_with_a_lora_bias(self) -> None:
         model = self._attached(target_modules=["query"], lora_alpha=0, lora_bias=True)
         with torch.no_grad():

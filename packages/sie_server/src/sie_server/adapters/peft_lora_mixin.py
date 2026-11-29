@@ -142,11 +142,20 @@ def _is_called_module(module_path: str, called_module_names: Collection[str]) ->
     return any(module_path == name or module_path.endswith(f".{name}") for name in called_module_names)
 
 
+_PRODUCT_CHUNK_ELEMENTS = 1 << 24
+
+
 def _product_is_nonzero(up: Any, down: Any) -> bool:
-    # ``up @ down`` is zero exactly when ``up @ (down @ down.T)`` is, which
-    # needs only an r x r Gram matrix instead of the full update.
-    up, down = up.flatten(1).float(), down.flatten(1).float()
-    return bool((up @ (down @ down.T)).any())
+    # In exact arithmetic ``up @ down`` is zero exactly when
+    # ``up @ (down @ down.T)`` is. Rounding can zero the Gram form for a
+    # nonzero update, so only its nonzero answer is trusted; a zero answer is
+    # confirmed on the update itself, in float64 and in bounded chunks.
+    up, down = up.flatten(1), down.flatten(1)
+    if bool((up.float() @ (down.float() @ down.float().T)).any()):
+        return True
+    up = up.double()
+    step = max(1, _PRODUCT_CHUNK_ELEMENTS // max(1, up.shape[0]))
+    return any(bool((up @ down[:, start : start + step].double()).any()) for start in range(0, down.shape[1], step))
 
 
 def _lora_layer_changes_output(layer: Any, adapter_name: str) -> bool:
