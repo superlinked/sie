@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 from sie_sdk.bundle_utils import match_bundle_models
 
 from sie_server.bundle_requirements import resolve_bundle_requirements
@@ -102,6 +104,35 @@ def load_bundle(bundle_path: Path) -> dict:
         data = yaml.safe_load(f) or {}
 
     return data
+
+
+def _active_requirements(bundle_path: Path) -> set[tuple[str, frozenset[str], str, str | None]]:
+    deps = load_bundle(bundle_path).get("deps") or {}
+    active = set()
+    for text in resolve_bundle_requirements(deps):
+        requirement = Requirement(text)
+        if requirement.marker is None or requirement.marker.evaluate():
+            active.add(
+                (
+                    canonicalize_name(requirement.name),
+                    frozenset(requirement.extras),
+                    str(requirement.specifier),
+                    requirement.url,
+                )
+            )
+    return active
+
+
+def bundle_requirements_covered(bundle_name: str, baked_bundle: str, bundles_dir: Path) -> bool:
+    """Whether ``baked_bundle`` declares every requirement ``bundle_name`` has on this platform.
+
+    Requirements are compared after evaluating their environment markers, so a
+    bundle covers another only when the image built from it already installs
+    the same distributions with the same specifiers.
+    """
+    return _active_requirements(bundles_dir / f"{bundle_name}.yaml") <= _active_requirements(
+        bundles_dir / f"{baked_bundle}.yaml"
+    )
 
 
 def collect_bundle_deps(
