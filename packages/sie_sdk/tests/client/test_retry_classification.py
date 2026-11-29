@@ -346,6 +346,39 @@ async def test_async_lora_loading_wait_stops_at_the_provision_budget(
     assert budget_clock.now == 30.0
 
 
+@pytest.mark.parametrize("operation", _LORA_OPERATIONS)
+def test_sync_lora_loading_budget_end_at_the_retry_limit_raises_provisioning_error(
+    stub: _StubServer, budget_clock: _BudgetClock, operation: str
+) -> None:
+    stub.replies = [_lora_loading("1")] * LORA_LOADING_MAX_RETRIES + [_lora_loading("1", _LORA_FINAL_HEADERS)]
+    client = SIEClient(stub.url)
+    try:
+        with pytest.raises(ProvisioningError) as excinfo:
+            _call_sync(
+                client, operation, options={"lora": "adapter-a"}, provision_timeout_s=float(LORA_LOADING_MAX_RETRIES)
+            )
+    finally:
+        client.close()
+    assert excinfo.value.request == {"id": "req-final"}
+    assert len(stub.paths) == LORA_LOADING_MAX_RETRIES + 1
+    assert budget_clock.now == LORA_LOADING_MAX_RETRIES
+
+
+@pytest.mark.parametrize("operation", _LORA_OPERATIONS)
+async def test_async_lora_loading_budget_end_at_the_retry_limit_raises_provisioning_error(
+    stub: _StubServer, budget_clock: _BudgetClock, operation: str
+) -> None:
+    stub.replies = [_lora_loading("1")] * LORA_LOADING_MAX_RETRIES + [_lora_loading("1", _LORA_FINAL_HEADERS)]
+    async with SIEAsyncClient(stub.url) as client:
+        with pytest.raises(ProvisioningError) as excinfo:
+            await _call_async(
+                client, operation, options={"lora": "adapter-a"}, provision_timeout_s=float(LORA_LOADING_MAX_RETRIES)
+            )
+    assert excinfo.value.request == {"id": "req-final"}
+    assert len(stub.paths) == LORA_LOADING_MAX_RETRIES + 1
+    assert budget_clock.now == LORA_LOADING_MAX_RETRIES
+
+
 @pytest.mark.parametrize("case", _RETRY_AFTER_CASES, ids=[repr(case["header"]) for case in _RETRY_AFTER_CASES])
 def test_retry_after_parsing_matches_shared_table(case: dict[str, Any]) -> None:
     parsed = get_retry_after(httpx.Response(503, headers={"Retry-After": case["header"]}))

@@ -1560,6 +1560,11 @@ class SIEAsyncClient:
                     continue
 
                 if error_code == LORA_LOADING_ERROR_CODE:
+                    elapsed = time.monotonic() - start_time
+                    if elapsed >= timeout:
+                        msg = f"Provision timeout ({timeout:.1f}s) exceeded while a LoRA for '{model}' was loading"
+                        raise ProvisioningError(msg, gpu=resolved_gpu, request=parse_request_metadata(response.headers))
+
                     lora_retries += 1
 
                     if lora_retries > LORA_LOADING_MAX_RETRIES:
@@ -1573,11 +1578,6 @@ class SIEAsyncClient:
                             model=model,
                             request=parse_request_metadata(response.headers),
                         )
-
-                    elapsed = time.monotonic() - start_time
-                    if elapsed >= timeout:
-                        msg = f"Provision timeout ({timeout:.1f}s) exceeded while a LoRA for '{model}' was loading"
-                        raise ProvisioningError(msg, gpu=resolved_gpu, request=parse_request_metadata(response.headers))
 
                     # Wait and retry
                     retry_after = get_retry_after(response)
@@ -2220,6 +2220,11 @@ class SIEAsyncClient:
                     continue
 
                 if error_code == LORA_LOADING_ERROR_CODE:
+                    elapsed = time.monotonic() - start_time
+                    if elapsed >= timeout:
+                        msg = f"Provision timeout ({timeout:.1f}s) exceeded while a LoRA for '{model}' was loading"
+                        raise ProvisioningError(msg, gpu=resolved_gpu, request=parse_request_metadata(response.headers))
+
                     lora_retries += 1
 
                     if lora_retries > LORA_LOADING_MAX_RETRIES:
@@ -2233,11 +2238,6 @@ class SIEAsyncClient:
                             model=model,
                             request=parse_request_metadata(response.headers),
                         )
-
-                    elapsed = time.monotonic() - start_time
-                    if elapsed >= timeout:
-                        msg = f"Provision timeout ({timeout:.1f}s) exceeded while a LoRA for '{model}' was loading"
-                        raise ProvisioningError(msg, gpu=resolved_gpu, request=parse_request_metadata(response.headers))
 
                     # Wait and retry
                     retry_after = get_retry_after(response)
@@ -3487,6 +3487,11 @@ class SIEAsyncClient:
                     continue
 
                 if error_code == LORA_LOADING_ERROR_CODE:
+                    elapsed = time.monotonic() - start_time
+                    if elapsed >= timeout:
+                        msg = f"Provision timeout ({timeout:.1f}s) exceeded while a LoRA for '{model}' was loading"
+                        raise ProvisioningError(msg, gpu=resolved_gpu, request=parse_request_metadata(response.headers))
+
                     lora_retries += 1
 
                     if lora_retries > LORA_LOADING_MAX_RETRIES:
@@ -3500,11 +3505,6 @@ class SIEAsyncClient:
                             model=model,
                             request=parse_request_metadata(response.headers),
                         )
-
-                    elapsed = time.monotonic() - start_time
-                    if elapsed >= timeout:
-                        msg = f"Provision timeout ({timeout:.1f}s) exceeded while a LoRA for '{model}' was loading"
-                        raise ProvisioningError(msg, gpu=resolved_gpu, request=parse_request_metadata(response.headers))
 
                     # Wait and retry
                     retry_after = get_retry_after(response)
