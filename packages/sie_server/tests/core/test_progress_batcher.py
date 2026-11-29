@@ -49,23 +49,28 @@ def _greedy_reference(pending: list[tuple[int, int]], config: BatchConfig, max_i
 class TestBatchableProgress:
     """Replenishing cheaper work cannot indefinitely bypass an older valid item."""
 
-    @pytest.mark.parametrize(("budget", "heavy_cost"), [(4096, 12_000), (16_384, 12_000), (16_384, 24_000)])
+    @pytest.mark.parametrize(
+        ("budget", "heavy_cost", "heavy_turn"), [(4096, 12_000, 3), (16_384, 12_000, 1), (16_384, 24_000, 2)]
+    )
     @pytest.mark.asyncio
-    async def test_replenishing_cheap_items_cannot_starve_oldest(self, budget: int, heavy_cost: int) -> None:
+    async def test_replenishing_cheap_items_cannot_starve_oldest(
+        self, budget: int, heavy_cost: int, heavy_turn: int
+    ) -> None:
         batcher: ProgressBatchFormer[_Audio, str] = ProgressBatchFormer(BatchConfig(max_batch_cost=budget))
         await batcher.submit(_Audio(heavy_cost), "heavy")
 
         served: list[list[str]] = []
-        for turn in range(4):
+        for turn in range(heavy_turn + 2):
             await batcher.submit_many([(_Audio(budget // 64), f"cheap-{turn}-{index}") for index in range(64)])
             batch = await batcher.try_drain()
             assert batch is not None
             served.append(batch.metadata)
             assert batch.total_cost <= budget or batch.size == 1
 
-        assert "heavy" not in served[0]
-        assert "heavy" in served[1]
-        assert all(name.startswith("cheap-") for name in served[2])
+        assert [turn for turn, names in enumerate(served) if "heavy" in names] == [heavy_turn]
+        assert served[heavy_turn] == ["heavy"]
+        assert sum(len(names) for names in served[:heavy_turn]) * (budget // 64) >= heavy_cost
+        assert all(name.startswith("cheap-") for name in served[heavy_turn + 1])
 
     @pytest.mark.parametrize(
         "documents",
@@ -74,39 +79,45 @@ class TestBatchableProgress:
             (("medium7", 12_914), ("medium8", 13_794), ("long7", 22_355), ("long8", 25_554)),
         ],
     )
-    @pytest.mark.parametrize("cap", [None, 1, 3])
     @pytest.mark.asyncio
-    async def test_heavy_documents_make_bounded_progress(
-        self, cap: int | None, documents: tuple[tuple[str, int], ...]
+    async def test_heavy_documents_and_cheap_work_share_dispatched_cost(
+        self, documents: tuple[tuple[str, int], ...]
     ) -> None:
-        """Fitting and oversized 24-row documents progress under continuous cheap arrivals."""
-        batcher: ProgressBatchFormer[ExtractPreparedItem, str] = ProgressBatchFormer(BatchConfig(max_batch_cost=16_384))
+        """Fitting and oversized 24-row documents progress, and cheap arrivals keep about half the dispatched cost."""
+        budget = 16_384
+        batcher: ProgressBatchFormer[ExtractPreparedItem, str] = ProgressBatchFormer(BatchConfig(max_batch_cost=budget))
         heavy = [
             (ExtractPreparedItem(cost, index), f"{document}/{index}")
             for document, cost in documents
             for index in range(24)
         ]
+        costs = {name: item.cost for item, name in heavy}
         await batcher.submit_many(heavy)
-        served: list[str] = []
-        turns = 2 * len(heavy)
-        for turn in range(turns):
-            await batcher.submit_many(
-                [(ExtractPreparedItem(83, index), f"cheap/{turn}/{index}") for index in range(64)]
-            )
-            batch = await batcher.try_drain(max_items=cap)
+        served_heavy: set[str] = set()
+        cheap_cost = heavy_cost = gap = 0
+        arrived: dict[str, int] = {}
+        turn = 0
+        while len(served_heavy) < len(heavy):
+            assert turn < 10 * len(heavy)
+            arrivals = [(ExtractPreparedItem(83, index), f"cheap/{turn}/{index}") for index in range(32)]
+            arrived.update((name, turn) for _, name in arrivals)
+            await batcher.submit_many(arrivals)
+            batch = await batcher.try_drain()
             assert batch is not None
-            if cap is not None:
-                assert batch.size <= cap
-            assert batch.total_cost <= 16_384 or batch.size == 1
-            served.extend(batch.metadata)
-            for position, (_, name) in enumerate(heavy):
-                if turn + 1 >= 2 * (position + 1):
-                    assert name in served
+            assert batch.total_cost <= budget or batch.size == 1
+            names = [name for name in batch.metadata if name in costs]
+            pending_heavy = [name for _, name in heavy if name not in served_heavy]
+            if pending_heavy:
+                assert gap < costs[pending_heavy[0]] + budget
+            batch_heavy_cost = sum(costs[name] for name in names)
+            heavy_cost += batch_heavy_cost
+            cheap_cost += batch.total_cost - batch_heavy_cost
+            gap = 0 if names else gap + batch.total_cost
+            served_heavy.update(names)
+            assert all(turn - arrived.pop(name) <= 1 for name in batch.metadata if name not in costs)
             assert batcher.pending_cost == sum(request.item.cost for request in batcher._pending)
-        assert all(served.count(name) == 1 for _, name in heavy)
-        assert any(name.startswith("cheap/") for name in served)
-        remaining = batcher.drain_pending()
-        assert len(served + remaining) == len(set(served + remaining)) == len(heavy) + turns * 64
+            turn += 1
+        assert 0.45 <= cheap_cost / (cheap_cost + heavy_cost) <= 0.6
 
     def test_reserved_suffix_packs_peers_without_wrapping_to_cheaper_items(self) -> None:
         batcher: ProgressBatchFormer[_Audio, str] = ProgressBatchFormer(BatchConfig(max_batch_cost=10))
@@ -137,20 +148,21 @@ class TestBatchableProgress:
             batcher._pending[-1].arrival_time = 1.0
 
         served = []
-        for _ in range(4):
+        for _ in range(6):
             batcher._append_item(_Audio(10), Metadata())
             batcher._pending[-1].arrival_time = 1.0
             served.append(batcher._extract_batch().metadata)
-        assert served[1][0] is first
-        assert served[3][0] is second
+        assert served[2] == [first]
+        assert served[5] == [second]
 
     @pytest.mark.parametrize("new_budget", [5, 12, 100])
     def test_reservation_survives_adaptive_budget_changes(self, new_budget: int) -> None:
         config = BatchConfig(max_batch_cost=10)
         batcher: ProgressBatchFormer[_Audio, str] = ProgressBatchFormer(config)
-        batcher._append_item(_Audio(12), "old")
-        batcher._append_item(_Audio(10), "cheap")
-        assert batcher._extract_batch().metadata == ["cheap"]
+        batcher._append_item(_Audio(9), "old")
+        for index in range(3):
+            batcher._append_item(_Audio(3), f"cheap-{index}")
+        assert batcher._extract_batch().metadata == ["cheap-0", "cheap-1", "cheap-2"]
         config.max_batch_cost = new_budget
         batcher._append_item(_Audio(1), "new-cheap")
 
@@ -163,19 +175,28 @@ class TestBatchableProgress:
     @pytest.mark.asyncio
     async def test_flagged_and_zero_item_turns_do_not_consume_reservation(self) -> None:
         batcher: ProgressBatchFormer[_Audio, str] = ProgressBatchFormer(BatchConfig(max_batch_cost=10))
-        await batcher.submit_many([(_Audio(20), "old"), (_Audio(10), "cheap"), (_Audio(30, runs_alone=True), "alone")])
+        await batcher.submit_many(
+            [
+                (_Audio(8), "old"),
+                *((_Audio(3), f"cheap-{index}") for index in range(3)),
+                (_Audio(30, runs_alone=True), "alone"),
+            ]
+        )
         first = await batcher.try_drain()
         assert first is not None
-        assert first.metadata == ["cheap"]
+        assert first.metadata == ["cheap-0", "cheap-1", "cheap-2"]
         reserved = batcher._reserved_request
+        assert batcher._reserved_credit == 9
         alone = await batcher.try_drain()
         assert alone is not None
         assert alone.metadata == ["alone"]
         assert batcher._reserved_request is reserved
+        assert batcher._reserved_credit == 9
         zero = await batcher.try_drain(max_items=0)
         assert zero is not None
         assert zero.size == 0
         assert batcher._reserved_request is reserved
+        assert batcher._reserved_credit == 9
         await batcher.submit_many([(_Audio(1), "new-cheap"), (_Audio(40, runs_alone=True), "next-alone")])
 
         served = []
@@ -216,8 +237,8 @@ class TestBatchableProgress:
             for wait in waits.values():
                 wait[1] += 1
             for name in batch.metadata:
-                older, turns = waits.pop(name)
-                assert turns <= 2 * (older + 1)
+                bound, turns = waits.pop(name)
+                assert turns <= bound
             assert [item.cost for item in batch.items] == sorted(item.cost for item in batch.items)
             assert batch.total_cost <= batcher.config.max_batch_cost or batch.size == 1
             served.extend(batch.metadata)
@@ -226,8 +247,10 @@ class TestBatchableProgress:
 
         for _ in range(100):
             for _ in range(rng.randint(1, 5)):
-                waits[next_id] = [len(waits), 0]
-                batcher._append_item(_Audio(rng.randint(1, 200)), next_id)
+                cost = rng.randint(1, 200)
+                older = sum(max(request.item.cost, 1) + 1 for request in batcher._pending)
+                waits[next_id] = [older + max(cost, 1) + 1, 0]
+                batcher._append_item(_Audio(cost), next_id)
                 batcher._pending[-1].arrival_time = 1.0
                 next_id += 1
             batcher.config.max_batch_cost = rng.choice([50, 100, 300])

@@ -12,7 +12,22 @@ logger = logging.getLogger(__name__)
 
 
 class ProgressBatchFormer[I: HasCost, T](BatchFormer[I, T]):
-    """Reserve a bypassed oldest item for the next batchable turn.
+    """Reserve a bypassed oldest item until cheaper work has used its cost.
+
+    When a nonempty batchable turn leaves the oldest pending batchable item
+    ``O`` undispatched, ``O`` is reserved and that turn credits it with its
+    dispatched cost. Each later nonempty batchable turn that excludes ``O``
+    adds its dispatched cost; every nonempty turn credits at least 1. The
+    first batchable turn that starts with credit at least ``O.cost`` begins
+    at ``O`` and packs its cost-sorted suffix. Hence the batchable cost
+    dispatched from the bypassing turn until ``O`` runs is less than
+    ``O.cost`` plus the cost of the last of those turns, and ``O`` runs within
+    ``max(O.cost, 1) + 1`` nonempty batchable turns, counting the bypassing
+    turn. An item
+    whose older pending batchable items are ``o_1 .. o_k`` therefore runs
+    within ``sum(max(c, 1) + 1 for c in (o_1.cost, .., o_k.cost, own cost))``
+    nonempty batchable turns of arriving. ``runs_alone`` and zero-item turns
+    neither consume nor earn credit.
 
     The insertion-ordered identity map contains only pending requests. Neither
     this map nor the reservation exists on an ordinary ``BatchFormer``.
@@ -22,6 +37,7 @@ class ProgressBatchFormer[I: HasCost, T](BatchFormer[I, T]):
         super().__init__(config)
         self._arrivals: dict[int, PendingRequest[I, T]] = {}
         self._reserved_request: PendingRequest[I, T] | None = None
+        self._reserved_credit = 0
 
     def _append_item(self, item: I, metadata: T) -> None:
         super()._append_item(item, metadata)
@@ -50,7 +66,12 @@ class ProgressBatchFormer[I: HasCost, T](BatchFormer[I, T]):
         else:
             self._pending.sort(key=lambda request: request.item.cost)
 
-        reserved_turn = self._reserved_request is not None and bool(self._pending) and not self._pending[0].runs_alone
+        reserved_turn = (
+            self._reserved_request is not None
+            and self._reserved_credit >= self._reserved_request.item.cost
+            and bool(self._pending)
+            and not self._pending[0].runs_alone
+        )
         reserved_limit = len(self._pending)
         if reserved_turn:
             reserved_index = next(
@@ -94,12 +115,16 @@ class ProgressBatchFormer[I: HasCost, T](BatchFormer[I, T]):
         if take_count > 0:
             self._last_batch_alone = lane == "alone"
             if lane == "batched":
-                if reserved_turn:
+                taken = self._pending[:take_count]
+                if reserved_turn or any(request is self._reserved_request for request in taken):
                     self._reserved_request = None
+                elif self._reserved_request is not None:
+                    self._reserved_credit += max(batch_cost, 1)
                 elif take_count < len(self._pending):
                     oldest = next(request for request in self._arrivals.values() if not request.runs_alone)
-                    if all(request is not oldest for request in self._pending[:take_count]):
+                    if all(request is not oldest for request in taken):
                         self._reserved_request = oldest
+                        self._reserved_credit = max(batch_cost, 1)
 
         for request in self._pending[:take_count]:
             del self._arrivals[id(request)]
