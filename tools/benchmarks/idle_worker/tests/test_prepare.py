@@ -9,10 +9,17 @@ import pytest
 from tools.benchmarks.idle_worker import prepare
 
 
-def test_diff_describes_snapshots_when_input_branch_moves(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_diff_describes_snapshots_when_input_branch_moves(
+    tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(prepare, "ROOT", tmp_path)
     monkeypatch.setattr(prepare, "INPUTS", tmp_path / "_inputs")
     git = prepare.git
+    decoy = tmp_path_factory.mktemp("decoy")
+    git("init", "--quiet", str(decoy))
+    monkeypatch.setenv("GIT_DIR", str(decoy / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(decoy))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(decoy / ".git" / "index"))
     git("init", "--quiet")
     (tmp_path / "uv.lock").write_text("same lock\n")
     for directory in prepare.PATHS:
@@ -57,3 +64,4 @@ def test_diff_describes_snapshots_when_input_branch_moves(tmp_path: Path, monkey
     assert manifest["candidate"]["commit"] == candidate
     assert git("rev-parse", "candidate").decode().strip() == moved_candidate
     assert manifest["source_diff"] == expected_diff
+    assert not (decoy / ".git" / "index").exists()

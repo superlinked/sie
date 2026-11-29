@@ -1,8 +1,10 @@
 """Snapshot two Git revisions for a same-machine idle-worker comparison."""
 
 import argparse
+import functools
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -13,10 +15,19 @@ PATHS = ("packages/sie_server/src", "packages/sie_server/models", "packages/sie_
 GIT = shutil.which("git")
 
 
+@functools.cache
+def repository_location_variables() -> frozenset[str]:
+    if GIT is None:
+        raise RuntimeError("git is required")
+    return frozenset(subprocess.check_output([GIT, "rev-parse", "--local-env-vars"], text=True).split())  # noqa: S603 — fixed Git query, no shell.
+
+
 def git(*args: str) -> bytes:
     if GIT is None:
         raise RuntimeError("git is required")
-    return subprocess.check_output([GIT, *args], cwd=ROOT)  # noqa: S603 — local Git revisions, no shell.
+    excluded = repository_location_variables()
+    environment = {key: value for key, value in os.environ.items() if key not in excluded}
+    return subprocess.check_output([GIT, *args], cwd=ROOT, env=environment)  # noqa: S603 — local Git revisions, no shell.
 
 
 def main() -> None:

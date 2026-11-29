@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import socket
 from pathlib import Path
 
 import httpx
@@ -60,6 +61,9 @@ def test_failed_trial_preserves_completed_phases_and_stops_server(
     class Process:
         returncode = None
 
+        def poll(self) -> None:
+            return None
+
         def terminate(self) -> None:
             stopped.append("terminate")
 
@@ -67,6 +71,7 @@ def test_failed_trial_preserves_completed_phases_and_stops_server(
             stopped.append(timeout)
 
     monkeypatch.setattr(run.subprocess, "Popen", lambda *args, **kwargs: Process())
+    monkeypatch.setattr(run, "ensure_port_free", lambda port: None)
     monkeypatch.setattr(run, "wait_for_server", lambda *args: None)
     real_client = httpx.Client
 
@@ -131,3 +136,87 @@ def test_failed_trial_preserves_completed_phases_and_stops_server(
     assert trace.read_text() == trace_record
     if persistence_fails:
         assert any("disk unavailable" in note for note in caught.value.__notes__)
+
+
+def test_occupied_port_is_rejected_before_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    launched = []
+    monkeypatch.setattr(run.subprocess, "Popen", lambda *args, **kwargs: launched.append(args))
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupant:
+        occupant.bind(("127.0.0.1", 0))
+        occupant.listen()
+        args = argparse.Namespace(model="probe", port=occupant.getsockname()[1], device="cpu", sequential=1, duration=1)
+        with pytest.raises(RuntimeError, match="already in use"):
+            run.trial(args, "candidate", 0, tmp_path, tmp_path)
+    assert launched == []
+
+
+def test_readiness_requires_the_launched_server_to_stay_alive(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Process:
+        returncode = 1
+
+        def __init__(self) -> None:
+            self.polls = 0
+
+        def poll(self) -> int | None:
+            self.polls += 1
+            return None if self.polls == 1 else self.returncode
+
+    monkeypatch.setattr(run.time, "sleep", lambda seconds: None)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupant:
+        occupant.bind(("127.0.0.1", 0))
+        occupant.listen()
+        with pytest.raises(RuntimeError, match="Server exited with 1"):
+            run.wait_for_server(Process(), occupant.getsockname()[1])  # ty: ignore[invalid-argument-type]
+
+
+def test_server_exit_before_shutdown_fails_the_trial(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Process:
+        returncode = 1
+
+        def poll(self) -> int:
+            return self.returncode
+
+        def terminate(self) -> None:
+            pass
+
+        def wait(self, timeout: int) -> None:
+            pass
+
+    def response_for(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            request=request,
+            headers={
+                "X-Queue-Time": "0.12",
+                "X-Inference-Time": "20",
+                "X-Total-Time": "21",
+                "Content-Type": "application/msgpack",
+            },
+            content=packb(
+                {
+                    "model": "probe",
+                    "items": [{"id": "probe", "entities": [], "classifications": [{"label": "billing", "score": 0.9}]}],
+                }
+            ),
+        )
+
+    def measure(client: SIEClient, model: str, phase: str, concurrency: int, **kwargs) -> dict:
+        if phase == "sequential":
+            client.extract(model, Item(text="Refund please", id="probe"), labels=["billing"])
+        return {"phase": phase}
+
+    real_client = httpx.Client
+    monkeypatch.setattr(run.subprocess, "Popen", lambda *args, **kwargs: Process())
+    monkeypatch.setattr(run, "ensure_port_free", lambda port: None)
+    monkeypatch.setattr(run, "wait_for_server", lambda *args: None)
+    monkeypatch.setattr(run, "measure", measure)
+    monkeypatch.setattr(run.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(
+        run.httpx,
+        "Client",
+        lambda *args, **kwargs: real_client(*args, **kwargs, transport=httpx.MockTransport(response_for)),
+    )
+    args = argparse.Namespace(model="probe", port=8373, device="cpu", sequential=1, duration=1)
+    with pytest.raises(RuntimeError, match="Server exited with 1"):
+        run.trial(args, "candidate", 0, tmp_path, tmp_path)
+    assert json.loads((tmp_path / "00-candidate.json").read_text())["status"] == "failed"

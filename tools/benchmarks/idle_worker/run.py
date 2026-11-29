@@ -104,16 +104,33 @@ def measure(
     }
 
 
+def ensure_port_free(port: int) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError as error:
+            raise RuntimeError(f"Port {port} is already in use") from error
+
+
+def ensure_server_running(process: subprocess.Popen) -> None:
+    if process.poll() is not None:
+        raise RuntimeError(f"Server exited with {process.returncode}")
+
+
 def wait_for_server(process: subprocess.Popen, port: int) -> None:
     deadline = time.monotonic() + 300
     while time.monotonic() < deadline:
-        if process.poll() is not None:
-            raise RuntimeError(f"Server exited with {process.returncode}")
+        ensure_server_running(process)
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=1):
-                return
+                pass
         except OSError:
             time.sleep(0.25)
+            continue
+        time.sleep(1)
+        ensure_server_running(process)
+        return
     raise TimeoutError("Server did not bind within 300 seconds")
 
 
@@ -165,6 +182,7 @@ def trial(args: argparse.Namespace, arm: str, trial_index: int, source: Path, ou
         phases.append(phase)
         persist_result()
 
+    ensure_port_free(args.port)
     with (output / f"{name}-server.log").open("w") as log:
         process = subprocess.Popen(argv, env=environment, stdout=log, stderr=subprocess.STDOUT)  # noqa: S603 — fixed local server, no shell.
         try:
@@ -198,6 +216,7 @@ def trial(args: argparse.Namespace, arm: str, trial_index: int, source: Path, ou
                     record_phase(
                         measure(client, args.model, f"throughput{concurrency}", concurrency, duration=args.duration)
                     )
+            ensure_server_running(process)
         except BaseException as error:
             result["status"] = "failed"
             try:
