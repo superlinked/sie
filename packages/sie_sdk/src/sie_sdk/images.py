@@ -90,7 +90,7 @@ def to_jpeg_bytes(
 
     Supports:
     - PIL.Image → JPEG bytes
-    - np.ndarray (H,W) or (H,W,C), uint8 or bool → PIL → JPEG bytes
+    - np.ndarray (H,W) uint8 or bool, or (H,W,C) uint8 with C in 2-4 → PIL → JPEG bytes
     - bytes (JPEG/PNG) → pass through as-is
     - str/Path → read file → JPEG bytes
 
