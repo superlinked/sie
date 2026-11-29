@@ -19,17 +19,23 @@ adapters:
 # Perplexity's native calibrated decision readout (Qwen3.8/Qwen3.5 architecture).
 - sie_server.adapters.pplx_decider.adapter
 - sie_server.adapters.pplx_decider.runtime_lora
+- sie_server.adapters.decision.qwen
 # SAM 3 open-vocabulary detection (Sam3Model / Sam3Processor exist only in transformers 5.x).
 - sie_server.adapters.sam3.adapter
+# EmbeddingGemma 2 text embeddings (EmbeddingGemma2Model). The class first
+# shipped in transformers 5.19.0; see models/google__embeddinggemma-2.yaml.
+- sie_server.adapters.embedding_gemma2.adapter
 deps:
   # Transformers 5.x for models requiring newer architecture support
   # (e.g., LightOnOCR-2-1B needs LightOnOcrForConditionalGeneration,
   # GLM-OCR needs GlmOcrForConditionalGeneration). Floor raised to 5.14
   # for the visual-SPLADE family (custom modeling code built on 5.13+),
-  # then 5.17 for Perplexity's pinned native Qwen decision checkpoint;
-  # installs already resolved to the latest 5.x, so the floor is the
-  # guarantee, not a version change in practice.
-  transformers: '>=5.17,<6'
+  # then 5.17 for Perplexity's pinned native Qwen decision checkpoint, then
+  # 5.19: Parakeet-TDT refuses to load below 5.18 (padded rows turn into NaN
+  # under eager attention), EmbeddingGemma2Model first shipped in 5.19.0, and
+  # 5.19.0 is the version the v0.10.x images already ship. The saved locks
+  # pin this floor exactly.
+  transformers: '>=5.19,<6'
   # Includes multimodal SparseEncoder (image documents), with the local-code
   # trust boundary validated against this exact release.
   sentence-transformers: '==5.7.0'
@@ -71,5 +77,5 @@ deps:
     marker: sys_platform == 'linux'
   # The prebuilt wheel the default bundle uses (torch 2.9, CUDA 12.9, cp312).
   flash-attn:
-    url: https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.7.11/flash_attn-2.7.4+cu129torch2.9-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl
+    url: https://huggingface.co/superlinked/sie-wheels/resolve/43a7ce6286d60d5b8feaad1417e20a412b4b761e/flash_attn-2.7.4+cu129torch2.9-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl
     marker: sys_platform == 'linux'

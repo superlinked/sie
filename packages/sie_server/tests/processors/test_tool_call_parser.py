@@ -511,21 +511,21 @@ def test_xml_param_scan_stops_at_unterminated_parameter() -> None:
 
 def test_xml_param_scan_bounds_param_count() -> None:
     """Adversarial buffer with a huge number of openers parses at most
-    ``_MAX_XML_PARAMS`` and returns in linear time (no O(n^2) backtracking).
+    ``MAX_XML_PARAMS`` and returns in linear time (no O(n^2) backtracking).
     """
     import time
 
-    from sie_server.processors.tool_call_parser import _MAX_XML_PARAMS, _parse_xml_tool_call
+    from sie_server.processors.tool_call_parser import MAX_XML_PARAMS, _parse_xml_tool_call
 
     # Far more params than the cap, each well-formed.
-    n = _MAX_XML_PARAMS + 5_000
+    n = MAX_XML_PARAMS + 5_000
     body = "".join(f"<parameter=p{i}>\n{i}\n</parameter>" for i in range(n))
     raw = "<function=f>" + body + "</function>"
     t0 = time.monotonic()
     name, args = _parse_xml_tool_call(raw)
     elapsed = time.monotonic() - t0
     assert name == "f"
-    assert len(args) == _MAX_XML_PARAMS
+    assert len(args) == MAX_XML_PARAMS
     # Generous ceiling: linear parse of this buffer is milliseconds.
     assert elapsed < 2.0
 
@@ -547,6 +547,42 @@ def test_xml_param_scan_garbled_openers_no_close_is_fast() -> None:
     assert name == "f"
     assert args == {}  # no closer found for any opener
     assert elapsed < 2.0
+
+
+@pytest.mark.parametrize(
+    "garbage",
+    [
+        "<parameter=" * (256 * 1024 // len("<parameter=")),
+        "<parameter=a b " * (256 * 1024 // len("<parameter=a b ")),
+        "<parameter=" + " " * (256 * 1024),
+    ],
+    ids=["openers-only", "openers-with-spaces", "one-opener-then-spaces"],
+)
+def test_xml_param_scan_openers_that_never_end_are_fast(garbage: str) -> None:
+    """An opener with no ``>`` must not rescan the buffer for every opener."""
+    import time
+
+    from sie_server.processors.tool_call_parser import _parse_xml_tool_call
+
+    t0 = time.monotonic()
+    parsed = _parse_xml_tool_call("<function=f>" + garbage)
+    elapsed = time.monotonic() - t0
+    assert parsed == ("f", {})
+    assert elapsed < 2.0
+
+
+def test_xml_param_name_may_contain_spaces() -> None:
+    """JSON Schema allows such a name, and failing to read it loses the argument silently."""
+    from sie_server.processors.tool_call_parser import _parse_xml_tool_call
+
+    raw = "<function=f><parameter=first name>\nAda\n</parameter><parameter=city >\nParis\n</parameter></function>"
+    assert _parse_xml_tool_call(raw) == ("f", {"first name": "Ada", "city": "Paris"})
+
+
+def test_xml_param_opener_needs_a_visible_name() -> None:
+    from sie_server.processors.tool_call_parser import _parse_xml_tool_call
+
+    assert _parse_xml_tool_call("<function=f><parameter= >\nv\n</parameter></function>") == ("f", {})
 
 
 # ── GLM argument tags ──────────────────────────────────────────────────
@@ -661,20 +697,20 @@ async def test_glm_xml_misplaced_tags_are_terminal_parse_errors(raw: str, reason
 def test_glm_argument_scan_bounds_argument_count() -> None:
     import time
 
-    from sie_server.processors.tool_call_parser import _MAX_XML_PARAMS, _parse_glm_tool_call
+    from sie_server.processors.tool_call_parser import MAX_XML_PARAMS, _parse_glm_tool_call
 
-    n = _MAX_XML_PARAMS + 5_000
+    n = MAX_XML_PARAMS + 5_000
     raw = "f" + "".join(f"<arg_key>p{i}</arg_key><arg_value>{i}</arg_value>" for i in range(n))
     t0 = time.monotonic()
-    with pytest.raises(ValueError, match=f"more than {_MAX_XML_PARAMS} arguments"):
+    with pytest.raises(ValueError, match=f"more than {MAX_XML_PARAMS} arguments"):
         _parse_glm_tool_call(raw)
     elapsed = time.monotonic() - t0
     assert elapsed < 2.0
 
-    at_cap = "f" + "".join(f"<arg_key>p{i}</arg_key><arg_value>{i}</arg_value>" for i in range(_MAX_XML_PARAMS))
+    at_cap = "f" + "".join(f"<arg_key>p{i}</arg_key><arg_value>{i}</arg_value>" for i in range(MAX_XML_PARAMS))
     name, args = _parse_glm_tool_call(at_cap)
     assert name == "f"
-    assert len(args) == _MAX_XML_PARAMS
+    assert len(args) == MAX_XML_PARAMS
 
 
 # ── Per-choice (n>1) streaming (H5) ──────────────────────────────────────
@@ -955,6 +991,33 @@ def test_self_referencing_schema_does_not_loop() -> None:
     assert _parse_xml_tool_call("<function=f><parameter=v>\n1\n</parameter></function>", schemas) == ("f", {"v": "1"})
 
 
+@pytest.mark.parametrize("combinator", ["anyOf", "allOf"])
+def test_shared_definitions_under_combinators_are_inferred_once(combinator: str) -> None:
+    """Each definition names the next twice, so a walk without memoization visits 2**25 paths."""
+    definitions = {f"D{i}": {combinator: [{"$ref": f"#/$defs/D{i + 1}"}] * 2} for i in range(25)}
+    definitions["D25"] = {"type": "integer"}
+    schemas = {"f": {"$defs": definitions, "properties": {"v": {"$ref": "#/$defs/D0"}}}}
+
+    call = "<function=f><parameter=v>\n7\n</parameter></function>"
+    assert tool_call_parser._parse_xml_tool_call(call, schemas) == ("f", {"v": 7})
+
+
+@pytest.mark.parametrize("combinator", ["anyOf", "allOf"])
+def test_a_definition_first_reached_at_the_depth_limit_is_inferred_again_nearer_the_root(combinator: str) -> None:
+    """The long chain reaches ``Shared`` at the depth limit, where its variants are cut off; the short path does not."""
+    depth = tool_call_parser._MAX_SCHEMA_DEPTH
+    definitions: dict[str, object] = {f"C{i}": {combinator: [{"$ref": f"#/$defs/C{i + 1}"}]} for i in range(depth - 2)}
+    definitions[f"C{depth - 2}"] = {combinator: [{"$ref": "#/$defs/Shared"}]}
+    definitions["Shared"] = {"anyOf": [{"$ref": "#/$defs/Leaf"}]}
+    root = {"$defs": definitions}
+    parameter = {combinator: [{"$ref": "#/$defs/C0"}, {"$ref": "#/$defs/Shared"}]}
+
+    definitions["Leaf"] = {"type": "integer"}
+    assert tool_call_parser.schema_conversion_type(parameter, root) == "integer"
+    definitions["Leaf"] = {"type": "null"}
+    assert tool_call_parser.schema_allows_null({"anyOf": parameter[combinator]}, root)
+
+
 @pytest.mark.asyncio
 async def test_non_streaming_candidates_keep_a_malformed_block_as_text() -> None:
     import json
@@ -1052,3 +1115,93 @@ async def test_arguments_too_large_for_one_queue_message_end_with_a_parse_error(
     assert out[-1].error_code == "MODEL_OUTPUT_PARSE_ERROR"
     assert "bytes, exceeds" in (out[-1].error_message or "")
     assert not _deltas(out)
+
+
+def _hermes_call(name: str, **values: str) -> str:
+    return "<tool_call>" + json.dumps({"name": name, "arguments": values}) + "</tool_call>"
+
+
+_CANDIDATE_FORMATS = [
+    pytest.param("hermes_json", _hermes_call, id="hermes_json"),
+    pytest.param("qwen_xml", _qwen_call, id="qwen_xml"),
+]
+
+
+async def _parse_candidates(
+    texts: list[str], tool_call_format: str, *, parallel_tool_calls: bool
+) -> list[GenerationChunk]:
+    candidates = tuple({"text": text, "finish_reason": "stop", "logprobs": None} for text in texts)
+    return [
+        item
+        async for item in parse_tool_call_stream(
+            _chunks([GenerationChunk(text_delta="", done=True, finish_reason="stop", candidates=candidates)]),
+            tool_call_format=tool_call_format,
+            parallel_tool_calls=parallel_tool_calls,
+            tools=[_EDIT_TOOL],
+        )
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tool_call_format", "call"), _CANDIDATE_FORMATS)
+async def test_non_streaming_candidate_with_a_second_call_violates_parallel_tool_calls(
+    tool_call_format: str, call
+) -> None:
+    out = await _parse_candidates(
+        [call("edit_file", path="a"), call("edit_file", path="b") + call("edit_file", path="c")],
+        tool_call_format,
+        parallel_tool_calls=False,
+    )
+
+    terminal = out[-1]
+    assert terminal.done is True
+    assert terminal.finish_reason == "error"
+    assert terminal.error_code == "parallel_tool_calls_violated"
+    assert not terminal.candidates
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tool_call_format", "call"), _CANDIDATE_FORMATS)
+async def test_non_streaming_candidates_with_one_call_each_pass_parallel_tool_calls_false(
+    tool_call_format: str, call
+) -> None:
+    out = await _parse_candidates(
+        [call("edit_file", path="a"), "Calling " + call("edit_file", path="b") + " done"],
+        tool_call_format,
+        parallel_tool_calls=False,
+    )
+
+    terminal = out[-1]
+    assert terminal.error_code is None
+    assert terminal.finish_reason == "tool_calls"
+    assert [len(candidate["tool_calls"]) for candidate in terminal.candidates] == [1, 1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tool_call_format", "call"), _CANDIDATE_FORMATS)
+async def test_non_streaming_candidate_keeps_every_call_when_parallel_tool_calls_is_true(
+    tool_call_format: str, call
+) -> None:
+    out = await _parse_candidates(
+        [call("edit_file", path="a") + call("edit_file", path="b")],
+        tool_call_format,
+        parallel_tool_calls=True,
+    )
+
+    (candidate,) = out[-1].candidates
+    assert [json.loads(tc["function"]["arguments"])["path"] for tc in candidate["tool_calls"]] == ["a", "b"]
+
+
+@pytest.mark.asyncio
+async def test_non_streaming_candidate_with_a_malformed_first_block_keeps_one_call_under_parallel_false() -> None:
+    malformed = "<tool_call>{not json</tool_call>"
+    out = await _parse_candidates(
+        [malformed + _hermes_call("edit_file", path="a")],
+        "hermes_json",
+        parallel_tool_calls=False,
+    )
+
+    (candidate,) = out[-1].candidates
+    assert out[-1].error_code is None
+    assert candidate["text"] == malformed
+    assert [tc["function"]["name"] for tc in candidate["tool_calls"]] == ["edit_file"]

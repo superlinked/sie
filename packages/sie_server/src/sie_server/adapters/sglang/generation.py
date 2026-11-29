@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 import httpx
+import orjson
 
 from sie_server.adapters._generation_base import (
     REASONING_CONTROL_TOKENS,
@@ -45,8 +46,10 @@ from sie_server.adapters._generation_base import (
     GenerationAdapter,
     GenerationChunk,
     GenerationError,
+    GenerationInputTooLongError,
     GenerationInvalidRequestError,
     GenerationResult,
+    GenerationUnsupportedFieldError,
     ReasoningFormat,
     reasoning_expected_after_prompt,
     reasoning_starts_in_prompt,
@@ -60,6 +63,7 @@ from sie_server.adapters.sglang._compat.sie_thinking_budget import PARAM as THIN
 from sie_server.adapters.sglang._compat.sie_thinking_budget import PROCESSOR_REFERENCE as THINKING_BUDGET_PROCESSOR
 from sie_server.adapters.sglang._lora import SGLangLoraManager, SGLangLoraMixin, leased_generation
 from sie_server.adapters.sglang._memory import SGLangMemoryBudget
+from sie_server.adapters.sglang._window import window_refusal_message
 from sie_server.observability.generation_diagnostics import GenerationStreamTimer
 from sie_server.types.grammar import (
     OUTLINES_JSON_SCHEMA_TYPE_DIAGNOSTIC,
@@ -98,6 +102,14 @@ _ABORT_REQUEST_TIMEOUT_S = float(os.environ.get("SIE_SGLANG_ABORT_REQUEST_TIMEOU
 # distribution. The first-three-position scan keeps serving aligned with the
 # evaluation convention for locating the verdict.
 _GUARD_VERDICT_SCAN_POSITIONS = 3
+# FlashInfer builds its sampling kernels on the first request that samples, and
+# the engine serves nothing until the build ends. SGLang's startup warmup is
+# greedy, so only a sampled request moves that build ahead of readiness.
+_SAMPLING_WARMUP_BODY: dict[str, Any] = {
+    "text": "Hello",
+    "sampling_params": {"max_new_tokens": 1, "temperature": 0.7, "top_p": 0.8, "top_k": 20},
+    "stream": False,
+}
 
 
 def _resolve_read_timeout() -> float | None:
@@ -314,6 +326,12 @@ def _raise_for_media_load_error(message: object) -> None:
         )
 
 
+def _raise_for_window_refusal(message: object) -> None:
+    refusal = window_refusal_message(message)
+    if refusal is not None:
+        raise GenerationInputTooLongError(refusal)
+
+
 def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
@@ -352,7 +370,22 @@ async def _raise_for_sglang_http_error(
             ):
                 raise GenerationInvalidRequestError("grammar", OUTLINES_JSON_SCHEMA_TYPE_MESSAGE)
             _raise_for_media_load_error(message)
+            _raise_for_window_refusal(message)
+            if (
+                grammar is not None
+                and grammar.kind == "structural_tag"
+                and isinstance(message, str)
+                and "structural_tag" in message
+            ):
+                raise _strict_tool_unsupported()
     response.raise_for_status()
+
+
+def _strict_tool_unsupported() -> GenerationUnsupportedFieldError:
+    """A strict tool schema the backend cannot compile is unsupported, as OpenAI reports it."""
+    return GenerationUnsupportedFieldError(
+        "tools", "The generation backend cannot enforce a strict tool's parameters schema"
+    )
 
 
 def _raise_for_sglang_event_error(
@@ -363,7 +396,9 @@ def _raise_for_sglang_event_error(
         raise GenerationError("SGLang /generate returned an invalid event")
     if "error" in event:
         error = event["error"]
-        _raise_for_media_load_error(error.get("message") if isinstance(error, dict) else None)
+        message = error.get("message") if isinstance(error, dict) else None
+        _raise_for_media_load_error(message)
+        _raise_for_window_refusal(message)
         raise GenerationError("SGLang /generate returned an in-band error")
     meta = event.get("meta_info")
     finish = meta.get("finish_reason") if isinstance(meta, dict) else None
@@ -372,6 +407,7 @@ def _raise_for_sglang_event_error(
         raise GenerationError("SGLang /generate returned a malformed finish reason")
     if kind == "abort":
         if isinstance(finish, dict) and type(finish.get("status_code")) is int and finish["status_code"] == 400:
+            _raise_for_window_refusal(finish.get("message"))
             if grammar is not None:
                 if (
                     grammar_backend == "outlines"
@@ -379,6 +415,10 @@ def _raise_for_sglang_event_error(
                     and finish.get("message") == _JSON_SCHEMA_TYPE_DIAGNOSTIC
                 ):
                     raise GenerationInvalidRequestError("grammar", OUTLINES_JSON_SCHEMA_TYPE_MESSAGE)
+                if grammar.kind == "structural_tag":
+                    # Built from strict tool schemas; the only 400 abort for a
+                    # grammar request that is not a window refusal is its compile.
+                    raise _strict_tool_unsupported()
                 raise GenerationInvalidRequestError(
                     "grammar", f"The generation backend rejected the requested {grammar.kind} grammar"
                 )
@@ -885,6 +925,15 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
             self._abort_failed_load()
             raise
 
+    def warmup(self) -> None:
+        self._check_loaded()
+        url = f"{self._server_url}/generate"
+        try:
+            response = httpx.post(url, json=_SAMPLING_WARMUP_BODY, timeout=self._startup_timeout_s)
+            response.raise_for_status()
+        except httpx.HTTPError as exc:
+            logger.warning("SGLang sampling warmup failed for %s: %s", self._served_model_name, exc)
+
     def _start_server(self, *, port: int, device_indices: list[int], server_url: str) -> None:
         """Launch the SGLang child and block until it serves the model.
 
@@ -1147,6 +1196,8 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
         - ``NGRAM`` (model-independent; the documented fallback that
           works for any base model — the speculative-decoding investigation
           chose this for the Qwen3-4B-Instruct-2507 side-cell).
+        - ``DFLASH`` (requires the external draft model a vendor publishes
+          for it; Muse Glimmer's serves as published).
 
         Recognised keys:
 
@@ -1154,7 +1205,7 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
             Top-level gate. When False (or block missing), returns
             ``[]`` — caller still gets the unchanged baseline command.
         ``algorithm`` (str, required when enabled)
-            One of ``nextn``, ``eagle``, ``eagle3``, ``ngram`` (case-insensitive).
+            One of ``nextn``, ``eagle``, ``eagle3``, ``ngram``, ``dflash`` (case-insensitive).
             Surfaced verbatim to SGLang's ``--speculative-algorithm``.
         ``num_steps`` (int, optional)
             ``--speculative-num-steps``. Qwen3.5-4B's documented
@@ -1193,10 +1244,10 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
             )
             return []
         algorithm = algorithm_raw.strip().upper()
-        if algorithm not in {"NEXTN", "EAGLE", "EAGLE3", "NGRAM"}:
+        if algorithm not in {"NEXTN", "EAGLE", "EAGLE3", "NGRAM", "DFLASH"}:
             logger.warning(
                 "speculative.algorithm=%r is not in the recognised set "
-                "{NEXTN, EAGLE, EAGLE3, NGRAM}; forwarding to SGLang anyway "
+                "{NEXTN, EAGLE, EAGLE3, NGRAM, DFLASH}; forwarding to SGLang anyway "
                 "(it will reject if unsupported).",
                 algorithm_raw,
             )
@@ -1579,15 +1630,15 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
             "temperature": temperature,
             "top_p": top_p,
         }
-        if self._reasoning_parser == "gemma4":
-            # Gemma 4's private reasoning boundary uses special channel
-            # tokens. SGLang's default detokenization drops those tokens from
-            # the native /generate text while leaving the ordinary
-            # ``thought\n`` label and reasoning body visible, so SIE's
-            # family-aware privacy filter can no longer identify the block.
-            # Preserve the markers at this internal boundary; every public
-            # generation surface removes the complete reasoning block before
-            # returning content to the caller.
+        if self._reasoning_parser in ("gemma4", "muse"):
+            # Gemma 4's and Muse Glimmer's private reasoning boundaries use
+            # special channel tokens. SGLang's default detokenization drops
+            # those tokens from the native /generate text while leaving the
+            # ordinary labels and reasoning body visible, so SIE's family-aware
+            # privacy filter can no longer identify the block. Preserve the
+            # markers at this internal boundary; every public generation
+            # surface removes the complete reasoning block before returning
+            # content to the caller.
             sampling_params["skip_special_tokens"] = False
         # SGLang accepts ``top_k`` (int) and ``repetition_penalty`` (float)
         # natively under ``sampling_params``. Forward only when the gateway
@@ -1678,6 +1729,10 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
                 # The gateway has size-capped the source via ``MAX_EBNF_LEN``;
                 # further compile-time validation happens inside the backend.
                 sampling_params["ebnf"] = grammar.value
+            elif grammar.kind == "structural_tag":
+                # Built by the worker for ``strict`` function tools and only on
+                # an XGrammar backend, which compiles SGLang's ``structural_tag``.
+                sampling_params["structural_tag"] = orjson.dumps(grammar.value).decode()
 
         thinking_budget = self._thinking_budget_spec(prompt) if require_reasoning else None
         if thinking_budget is not None:

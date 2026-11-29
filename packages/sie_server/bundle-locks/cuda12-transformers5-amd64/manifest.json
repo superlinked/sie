@@ -1,17 +1,18 @@
 {
   "completed_artifact_hashes": [],
-  "exceptions_sha256": "539c12f58e63826dbe46b14ae71e3274b8f38feeb4596bb36e84db9f71ab0db8",
+  "exceptions_sha256": "1127239b58dc40175653e72a35c9761a1f87a5dc803a4ed09681d66d72f4b42a",
   "exclude_newer": "2026-10-18T00:00:00Z",
   "indexes": [
     "--default-index",
     "https://pypi.org/simple"
   ],
   "inputs": {
-    "requirements_sha256": "09de69f6e9247a6e45234bf584c6689c964fc472380a02e21d1e4f511b2ccbeb",
-    "uv_lock_sha256": "75848a1dc0e423ddb313eda2d12208568628efcae6d0eea7b6d99be5edc45d8f"
+    "requirements_sha256": "687af01a6fcb60cac60310c97162355e981781188602840f7cb7f01789222b50",
+    "root_versions_sha256": "baaee3f4ed167d22897e99edc787077a74b2ce56dbbf986ebc4e1a80bdde6f24"
   },
-  "lock_sha256": "b1c1101c295e2283084a6bd7d893508c1733e611458a164d94d3b6e389665a56",
-  "policy_sha256": "dbc9ef2b65ea54bebe46021a7813897c378207508e4d84caf45e93d31faf15d4",
+  "lock_sha256": "5b2d53892ce0814a0719f063f84a8ccfb9b7ca727d4aa053845b02d7c6f99270",
+  "policy_sha256": "63f7cb65d9bcfc5ce9d06397da86a90d8d50e05db0eb367824d599eba0459590",
+  "root_exclude_newer": "2026-11-06T20:00:00Z",
   "schema_version": 1,
   "source_pins_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
   "target": {

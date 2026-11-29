@@ -63,7 +63,7 @@ from sie_server.config.upstreams import (
     remote_serving_from_env,
 )
 from sie_server.core.data_dir import DATA_DIR_ENV, resolve_data_dir
-from sie_server.core.deps import collect_bundle_deps
+from sie_server.core.deps import bundle_requirements_covered
 from sie_server.core.loader import load_model_configs
 from sie_server.core.logging import configure_logging, is_valid_log_level, valid_log_levels
 from sie_server.core.model_suggestions import suggest_models
@@ -445,7 +445,6 @@ def openapi_export(
     from sie_server.api.models import router as models_router
     from sie_server.api.openai_compat import router as openai_router
     from sie_server.api.openai_completions import router as openai_completions_router
-    from sie_server.api.openai_responses import router as openai_responses_router
     from sie_server.api.openapi import setup_custom_openapi_schema
     from sie_server.api.root import router as root_router
     from sie_server.api.score import router as score_router
@@ -456,8 +455,8 @@ def openapi_export(
     # init, model registry, telemetry, or NATS). NOTE: the direct-container convenience routes
     # are intentionally excluded from the committed openapi.json — the ``openai_local`` router
     # (/v1/chat/completions + /v1/rerank) proxies managed MLX/SGLang children for single-node
-    # serving, and /v1/messages is translated onto it, while the Rust gateway owns the
-    # published production chat and Messages contracts. The
+    # serving, and /v1/messages and /v1/responses are translated onto it, while the Rust
+    # gateway owns the published production chat, Messages and Responses contracts. The
     # SIE-native ``generate`` route is part of the worker contract and is published here.
     app_ = FastAPI(
         title="SIE Server",
@@ -475,7 +474,6 @@ def openapi_export(
     app_.include_router(openai_audio_router)
     app_.include_router(openai_router)
     app_.include_router(openai_completions_router)
-    app_.include_router(openai_responses_router)
     app_.include_router(systemone_router)
     app_.include_router(decisions_router)
     setup_custom_openapi_schema(app_)
@@ -721,20 +719,12 @@ def serve(
                     Path(models_dir_resolved),
                     pool_name=pool_name,
                 )
-            # A dependency-free bundle adds only adapter/config selection; its
-            # code already ships in the base server image. This keeps the
-            # weightless Fake Engine usable in default-image Docker tests
-            # without allowing a dependency-bearing bundle such as
-            # transformers5 to escape the image's baked environment.
-            if selected_bundle:
-                selected_deps = collect_bundle_deps(
-                    selected_bundle,
-                    _DEFAULT_BUNDLES_DIR,
-                    Path(DEFAULT_MODELS_DIR) if model_adapters is not None else Path(models_dir_resolved),
-                    pool_name=pool_name,
-                )
-                if not selected_deps.conflicts and not selected_deps.requirements:
-                    continue
+            # Adapter code ships in every server image; only bundle
+            # dependencies differ. A bundle whose requirements the baked bundle
+            # already declares (none, as for the Fake Engine, or the same
+            # SGLang stack) cannot escape the image's baked environment.
+            if selected_bundle and bundle_requirements_covered(selected_bundle, baked_bundle, _DEFAULT_BUNDLES_DIR):
+                continue
             incompatible.append(selected_model)
         if incompatible:
             if model_adapters is not None:

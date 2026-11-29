@@ -69,13 +69,14 @@ pip install sie-server
   ```
 
 - **Transformers 5 bundle** (LightOnOCR, GLM-OCR, GLiGuard, GLiNER2.5 entity and Decide models, Privacy Filter, and the TopK-Embed-V1
-  multi-vector models, and Perplexity decisions) — requires `transformers` 5.x, and is served with `-b transformers5`. The GLiNER2.5-Decide
+  multi-vector models, Perplexity decisions, and EmbeddingGemma 2) — requires `transformers` 5.x, and is served with `-b transformers5`.
+  `google/embeddinggemma-2` needs `EmbeddingGemma2Model`, which first shipped in `transformers` 5.19.0. The GLiNER2.5-Decide
   and entity models also need `gliner2` 2.x. `sie-server` itself asks for `gliner2<2`, which the default bundle's GLiNER2
   models need, so pip reports that conflict when the second command below installs 2.x; the transformers5
   bundle's GLiNER2 models are pinned to 2.0.0:
 
   ```bash
-  pip install sie-server "transformers>=5.17,<6"
+  pip install sie-server "transformers>=5.19,<6"
   pip install "gliner2==2.0.0"  # for the GLiNER2.5 and GLiNER2 PII models
   sie-server serve -b transformers5
   ```
@@ -1123,6 +1124,15 @@ as a Bearer token. Repeated headers differ from the gateway until 0.13.0: the
 server reads every value of a repeated header, skips empty ones, and refuses
 values that carry different tokens, while the gateway reads only the first
 `Authorization` value and uses `x-api-key` when that value is empty or blank.
+
+A refused request gets `401` with `WWW-Authenticate: Bearer` and the code
+`UNAUTHORIZED`, on the server and the gateway alike. On the OpenAI-compatible
+routes (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`,
+`/v1/embeddings`, `/v1/audio/transcriptions`, and on the gateway also
+`/v1/models` and `/v1/moderations`) the body is the OpenAI error envelope,
+`{"error": {"message", "type": "authentication_error", "param": null, "code"}}`,
+so OpenAI clients read it; `/v1/messages` answers in the Anthropic envelope and
+the other routes in `{"detail": {"code", "message"}}`.
 
 Token auth covers the HTTP port. The other listeners are local: the IPC socket
 that a worker sidecar uses (`SIE_IPC_SOCKET_PATH`, mode `0600`) and the
