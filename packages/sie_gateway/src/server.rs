@@ -1,4 +1,5 @@
 use axum::extract::DefaultBodyLimit;
+use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
 use axum::routing::{delete, get, post};
 use axum::Router;
 use std::collections::{HashMap, HashSet};
@@ -656,6 +657,22 @@ pub fn create_router_core(
         .route("/v1/extract/{*model}", post(proxy::proxy_extract))
         .route("/v1/generate/{*model}", post(proxy::proxy_generate));
 
+    // JSON bodies for an unknown path (404) and an unsupported method (405).
+    // Both fallbacks sit inside every layer below, so auth still answers
+    // first and the envelope layers give each route family its error shape.
+    let allow_probe = allow_probe(&router, &state);
+    let router = router
+        .method_not_allowed_fallback(move |method: Method, uri: Uri| {
+            let probe = allow_probe.clone();
+            async move {
+                let allow = allowed_methods(probe, &method, &uri).await;
+                crate::http_error::method_not_allowed(&method, uri.path(), allow.as_ref())
+            }
+        })
+        .fallback(|method: Method, uri: Uri| async move {
+            crate::http_error::route_not_found(&method, uri.path())
+        });
+
     let router = match audit {
         AuditPlacement::Core => router.layer(AuditLayer::new()),
         AuditPlacement::Composition => router,
@@ -670,6 +687,38 @@ pub fn create_router_core(
             crate::http_error::openai_error_envelope,
         ))
         .with_state(state)
+}
+
+/// A copy of the route table whose every endpoint, handler and fallback
+/// alike, answers an empty `204` without running.
+///
+/// axum adds `Allow` outside every router layer, after a custom method
+/// fallback has already rendered its body, so the fallback cannot read the
+/// header from its own response. axum also adds it to this copy's answer
+/// whenever the request's method fell through to the route's method
+/// fallback. Re-routing the same method and URI through the copy therefore
+/// recovers the header from the same table, with no second list of methods
+/// to keep in step, and nothing the request names is ever executed here.
+fn allow_probe(routes: &Router<Arc<AppState>>, state: &Arc<AppState>) -> Router {
+    routes
+        .clone()
+        .layer(axum::middleware::from_fn(
+            |_request: axum::extract::Request, _next: axum::middleware::Next| async {
+                StatusCode::NO_CONTENT
+            },
+        ))
+        .with_state(Arc::clone(state))
+}
+
+/// The `Allow` header the route table gives `method uri`, if any.
+async fn allowed_methods(mut probe: Router, method: &Method, uri: &Uri) -> Option<HeaderValue> {
+    let request = axum::extract::Request::builder()
+        .method(method.clone())
+        .uri(uri.clone())
+        .body(axum::body::Body::empty())
+        .ok()?;
+    let response = tower::Service::call(&mut probe, request).await.ok()?;
+    response.headers().get(header::ALLOW).cloned()
 }
 
 #[cfg(test)]
@@ -1213,32 +1262,28 @@ mod capacity_snapshot_tests {
 }
 
 #[cfg(test)]
-mod flat_404_tests {
-    //! Flat-404 wire contract for unregistered compatibility routes.
+mod route_fallback_tests {
+    //! Wire contract for unregistered routes and unsupported methods.
     //!
     //! The Files, Batches, batch-cancel, and file-upload surfaces
     //! (`/v1/files*`, `/v1/batches*`, `/v1/batches/{id}/cancel`,
-    //! `POST /v1/files`) are OpenAI-compatible routes that compatible
-    //! `.files`/`.batches` clients may call. The inference gateway does
-    //! not implement them. Because they are not registered in
-    //! [`create_router`] and there is no custom `.fallback()`, axum's
-    //! default fallback answers them with a **flat 404**: status
-    //! `404 Not Found` and an **empty body**.
+    //! `POST /v1/files`) are routes that compatible `.files`/`.batches`
+    //! clients may call. The inference gateway does not implement them, so
+    //! the router's fallback answers them with `404 NOT_FOUND` and a JSON
+    //! body that names only the method and path the caller sent — never a
+    //! 500 and never a handler's answer.
     //!
-    //! That is the contract these tests pin: an unregistered compatibility
-    //! route returns a clean 404 with no body — never a leaky or verbose
-    //! error envelope and never a 500. Contrast `config_api`'s
-    //! `test_post_model_config_returns_405_method_not_allowed`, which
-    //! covers a *registered* path hit with an unbacked method (405); an
-    //! entirely unregistered path 404s instead, which is what these
-    //! routes must do.
+    //! A registered path hit with a method it does not serve answers
+    //! `405 METHOD_NOT_ALLOWED` with a JSON body that lists the allowed
+    //! methods, and keeps axum's `Allow` header. Both fallbacks run inside
+    //! the auth layer, so an unauthenticated caller still gets `401` first.
 
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
 
     use axum::body::{to_bytes, Body};
-    use axum::http::{Request, StatusCode};
+    use axum::http::{HeaderMap, Request, StatusCode};
     use axum::Router;
     use tower::ServiceExt;
 
@@ -1337,41 +1382,187 @@ mod flat_404_tests {
         (router, bundles_dir, models_dir)
     }
 
-    /// Drive `method uri` (with `body`) through the real router and assert
-    /// the flat-404 contract: status `404 Not Found` with an empty body.
+    /// Send `method uri` (with `body` and optional `bearer`) through the real
+    /// router and return status, headers and the parsed JSON body.
     /// `app` is cloned per call so one test can probe several routes.
-    async fn assert_flat_404(app: &Router, method: &str, uri: &str, body: Body) {
+    async fn send(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        body: Body,
+        bearer: Option<&str>,
+    ) -> (StatusCode, HeaderMap, serde_json::Value) {
+        let mut request = Request::builder().method(method).uri(uri);
+        if let Some(token) = bearer {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
         let response = app
             .clone()
-            .oneshot(
-                Request::builder()
-                    .method(method)
-                    .uri(uri)
-                    .body(body)
-                    .unwrap(),
-            )
+            .oneshot(request.body(body).unwrap())
             .await
             .unwrap();
-
         let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            panic!(
+                "{method} {uri} must answer JSON, got {:?}",
+                String::from_utf8_lossy(&bytes)
+            )
+        });
+        (status, headers, body)
+    }
+
+    /// Assert the unregistered-route contract: `404` with the native JSON
+    /// body naming the method and the path (never the query string).
+    async fn assert_json_404(app: &Router, method: &str, uri: &str, body: Body) {
+        let (status, headers, body) = send(app, method, uri, body, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
         assert_eq!(
-            status,
-            StatusCode::NOT_FOUND,
-            "{method} {uri} must return a flat 404 (unregistered compatibility route), got {status}",
+            headers["content-type"], "application/json",
+            "{method} {uri}"
         );
-        // Explicitly guard against a 5xx masquerading — the route must be
-        // rejected by the fallback, never reach a handler that could 500.
-        assert!(
-            !status.is_server_error(),
-            "{method} {uri} returned a server error {status}; must be a flat 404",
+        let path = uri.split('?').next().unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"detail": {
+                "code": "NOT_FOUND",
+                "message": format!("No route matches {method} {path}."),
+            }}),
+            "{method} {uri}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unknown_native_path_answers_json_404() {
+        let (app, _bundles_dir, _models_dir) = build_router();
+        assert_json_404(&app, "GET", "/v1/nope", Body::empty()).await;
+        assert_json_404(&app, "POST", "/v1/encodes/BAAI/bge-m3", Body::empty()).await;
+    }
+
+    #[tokio::test]
+    async fn test_unknown_openai_path_answers_the_openai_envelope() {
+        let (app, _bundles_dir, _models_dir) = build_router();
+        let (status, headers, body) =
+            send(&app, "POST", "/v1/chat/completions/x", Body::empty(), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(headers["content-type"], "application/json");
+        assert_eq!(
+            body,
+            serde_json::json!({"error": {
+                "message": "No route matches POST /v1/chat/completions/x.",
+                "type": "invalid_request_error",
+                "param": null,
+                "code": "NOT_FOUND",
+            }})
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wrong_method_on_native_path_answers_json_405_and_keeps_allow() {
+        let (app, _bundles_dir, _models_dir) = build_router();
+        let (status, headers, body) =
+            send(&app, "GET", "/v1/encode/BAAI/bge-m3", Body::empty(), None).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(headers["allow"], "POST");
+        assert_eq!(headers["content-type"], "application/json");
+        assert_eq!(
+            body,
+            serde_json::json!({"detail": {
+                "code": "METHOD_NOT_ALLOWED",
+                "message": "Method GET is not allowed on /v1/encode/BAAI/bge-m3. Allowed methods: POST.",
+            }})
         );
 
-        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        assert!(
-            bytes.is_empty(),
-            "{method} {uri} flat 404 must have an empty body (no leaky/verbose error), got {} bytes: {:?}",
-            bytes.len(),
-            String::from_utf8_lossy(&bytes),
+        // A path with two registered methods lists both, in `Allow` order.
+        let (status, headers, body) =
+            send(&app, "PUT", "/v1/pools/bench", Body::empty(), None).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        let allow = headers["allow"].to_str().unwrap().to_string();
+        let listed = allow.split(',').collect::<Vec<_>>().join(", ");
+        assert_eq!(
+            body["detail"]["message"],
+            format!("Method PUT is not allowed on /v1/pools/bench. Allowed methods: {listed}.")
+        );
+        for method in ["GET", "HEAD", "DELETE"] {
+            assert!(allow.contains(method), "{allow}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_wrong_method_on_openai_path_answers_the_openai_envelope() {
+        let (app, _bundles_dir, _models_dir) = build_router();
+        let (status, headers, body) =
+            send(&app, "GET", "/v1/embeddings", Body::empty(), None).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(headers["allow"], "POST");
+        assert_eq!(headers["content-type"], "application/json");
+        assert_eq!(
+            body,
+            serde_json::json!({"error": {
+                "message": "Method GET is not allowed on /v1/embeddings. Allowed methods: POST.",
+                "type": "invalid_request_error",
+                "param": null,
+                "code": "METHOD_NOT_ALLOWED",
+            }})
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wrong_method_never_runs_a_handler() {
+        // The `Allow` probe re-routes the request; a pool must not be deleted
+        // or created by it. POST on a GET/DELETE path leaves the pool list as
+        // it was.
+        let (app, _bundles_dir, _models_dir) = build_router();
+        let (before, _) = list_pools(&app).await;
+        let (status, _, _) = send(&app, "POST", "/v1/pools/default", Body::empty(), None).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        let (after, _) = list_pools(&app).await;
+        assert_eq!(before, after);
+    }
+
+    async fn list_pools(app: &Router) -> (serde_json::Value, StatusCode) {
+        let (status, _, body) = send(app, "GET", "/v1/pools", Body::empty(), None).await;
+        (body, status)
+    }
+
+    #[tokio::test]
+    async fn test_auth_still_answers_before_the_fallbacks() {
+        let (app, _bundles_dir, _models_dir) = build_router_with(|config| {
+            config.auth_mode = "token".to_string();
+            config.auth_tokens = vec!["secret".to_string()];
+        });
+        // Unauthenticated: an unknown path and a wrong method both stay 401,
+        // with the auth refusal as the whole body.
+        for (method, uri, body_key) in [
+            ("GET", "/v1/nope", "detail"),
+            ("GET", "/v1/embeddings", "error"),
+        ] {
+            let (status, _, body) = send(&app, method, uri, Body::empty(), None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+            assert_eq!(body[body_key]["code"], "UNAUTHORIZED", "{method} {uri}");
+            assert_eq!(
+                body[body_key]["message"], "Missing Authorization or x-api-key header",
+                "{method} {uri}"
+            );
+        }
+        // Authenticated: the JSON 404 and 405.
+        let (status, _, body) = send(&app, "GET", "/v1/nope", Body::empty(), Some("secret")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["detail"]["code"], "NOT_FOUND");
+        let (status, headers, body) =
+            send(&app, "GET", "/v1/embeddings", Body::empty(), Some("secret")).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(headers["allow"], "POST");
+        assert_eq!(body["error"]["code"], "METHOD_NOT_ALLOWED");
+        // An auth-exempt probe path answers a wrong method without a token,
+        // as before; the body repeats only what `Allow` already says.
+        let (status, headers, body) = send(&app, "POST", "/healthz", Body::empty(), None).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(headers["allow"], "GET,HEAD");
+        assert_eq!(
+            body["detail"]["message"],
+            "Method POST is not allowed on /healthz. Allowed methods: GET, HEAD."
         );
     }
 
@@ -1425,34 +1616,34 @@ mod flat_404_tests {
     }
 
     #[tokio::test]
-    async fn test_files_routes_return_flat_404() {
+    async fn test_files_routes_return_json_404() {
         let (app, _bundles_dir, _models_dir) = build_router();
         // list, retrieve, download-content, delete — none are backed here.
-        assert_flat_404(&app, "GET", "/v1/files", Body::empty()).await;
-        assert_flat_404(&app, "GET", "/v1/files/file-nonexistent", Body::empty()).await;
-        assert_flat_404(
+        assert_json_404(&app, "GET", "/v1/files", Body::empty()).await;
+        assert_json_404(&app, "GET", "/v1/files/file-nonexistent", Body::empty()).await;
+        assert_json_404(
             &app,
             "GET",
             "/v1/files/file-nonexistent/content",
             Body::empty(),
         )
         .await;
-        assert_flat_404(&app, "DELETE", "/v1/files/file-nonexistent", Body::empty()).await;
+        assert_json_404(&app, "DELETE", "/v1/files/file-nonexistent", Body::empty()).await;
     }
 
     #[tokio::test]
-    async fn test_batches_routes_return_flat_404() {
+    async fn test_batches_routes_return_json_404() {
         let (app, _bundles_dir, _models_dir) = build_router();
         // list + retrieve — the batch store is not fronted by the gateway.
-        assert_flat_404(&app, "GET", "/v1/batches", Body::empty()).await;
-        assert_flat_404(&app, "GET", "/v1/batches/batch-nonexistent", Body::empty()).await;
+        assert_json_404(&app, "GET", "/v1/batches", Body::empty()).await;
+        assert_json_404(&app, "GET", "/v1/batches/batch-nonexistent", Body::empty()).await;
     }
 
     #[tokio::test]
-    async fn test_batch_cancel_route_returns_flat_404() {
+    async fn test_batch_cancel_route_returns_json_404() {
         let (app, _bundles_dir, _models_dir) = build_router();
         // POST /v1/batches/{id}/cancel — the OpenAI-parity cancel verb.
-        assert_flat_404(
+        assert_json_404(
             &app,
             "POST",
             "/v1/batches/batch-nonexistent/cancel",
@@ -1462,12 +1653,12 @@ mod flat_404_tests {
     }
 
     #[tokio::test]
-    async fn test_file_upload_route_returns_flat_404() {
+    async fn test_file_upload_route_returns_json_404() {
         let (app, _bundles_dir, _models_dir) = build_router();
         // POST /v1/files — the upload verb. A well-formed body still gets a
-        // flat 404 because the route is unregistered (rejected before any
+        // 404 because the route is unregistered (rejected before any
         // handler / body parsing runs).
-        assert_flat_404(
+        assert_json_404(
             &app,
             "POST",
             "/v1/files?purpose=batch",
@@ -1485,7 +1676,7 @@ mod openai_error_envelope_tests {
     use serde_json::{json, Value};
     use tower::ServiceExt;
 
-    use super::flat_404_tests::build_router_with;
+    use super::route_fallback_tests::build_router_with;
 
     async fn refuse(app: &Router, method: Method, uri: &str) -> (StatusCode, String, Value) {
         let response = app

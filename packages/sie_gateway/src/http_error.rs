@@ -13,9 +13,10 @@
 
 use axum::body::{to_bytes, Body, HttpBody};
 use axum::extract::Request;
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
 use serde_json::{json, Map, Value};
 
 /// Response-extension marker: this error response is a fault the GATEWAY owns,
@@ -80,6 +81,7 @@ pub mod code {
     pub const UNAUTHORIZED: &str = "UNAUTHORIZED";
     pub const FORBIDDEN: &str = "FORBIDDEN";
     pub const NOT_FOUND: &str = "NOT_FOUND";
+    pub const METHOD_NOT_ALLOWED: &str = "METHOD_NOT_ALLOWED";
     pub const RATE_LIMIT: &str = "RATE_LIMIT";
     pub const GATEWAY_AUTH_MISCONFIGURED: &str = "GATEWAY_AUTH_MISCONFIGURED";
     pub const DEFAULT_POOL_DELETE_FORBIDDEN: &str = "DEFAULT_POOL_DELETE_FORBIDDEN";
@@ -96,6 +98,52 @@ pub fn json_detail(code: &str, message: impl Into<String>) -> Value {
             "message": message.into(),
         }
     })
+}
+
+/// `404 NOT_FOUND` for a request whose path no route serves.
+///
+/// The router installs it as its fallback, inside the auth layer, so only a
+/// caller that auth already admitted reaches it. The message names the
+/// method and path the caller sent. On an OpenAI-compatible or Messages path
+/// the outer envelope layers re-render it in that family's shape.
+pub fn route_not_found(method: &Method, path: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json_detail(
+            code::NOT_FOUND,
+            format!("No route matches {method} {path}."),
+        )),
+    )
+        .into_response()
+}
+
+/// `405 METHOD_NOT_ALLOWED` for a path that is served, but not for `method`.
+///
+/// `allow` is the route's `Allow` header value (`GET,HEAD`); the message
+/// lists those methods. The caller keeps the `Allow` header on the response.
+pub fn method_not_allowed(method: &Method, path: &str, allow: Option<&HeaderValue>) -> Response {
+    let allowed = allow
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|method| !method.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .filter(|allowed| !allowed.is_empty());
+    let message = match allowed {
+        Some(allowed) => {
+            format!("Method {method} is not allowed on {path}. Allowed methods: {allowed}.")
+        }
+        None => format!("Method {method} is not allowed on {path}."),
+    };
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        Json(json_detail(code::METHOD_NOT_ALLOWED, message)),
+    )
+        .into_response()
 }
 
 /// ``{"detail": { "code", "message", ...extra }}`` — merge extra keys into ``detail``.
