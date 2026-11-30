@@ -182,7 +182,10 @@ Reasoning remains private. A budget exhausted during reasoning returns an empty
 answer whose finish reason is `"length"`, and chat usage reports the reasoning
 share of `completion_tokens` as `completion_tokens_details.reasoning_tokens`
 when the server knows it; a model that stops without usable output
-fails with `empty_model_output`.
+fails with `empty_model_output`. Stop sequences apply to the answer, never to
+the private reasoning: the answer ends before the first match with finish reason
+`"stop"`, and usage counts every token the model generated. With `tool_choice`
+`"none"` the model is not shown the tools.
 
 ```typescript
 // Aggregated result
