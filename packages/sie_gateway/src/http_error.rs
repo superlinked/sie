@@ -472,6 +472,43 @@ pub async fn openai_error_envelope(request: Request, next: Next) -> Response {
     openai_error_response(next.run(request).await).await
 }
 
+/// Middleware that gives every error answer an `X-SIE-Request-Id` header, so
+/// a caller can quote it and an operator can find the request in the logs.
+///
+/// An answer that already carries the header, such as a refusal from work the
+/// gateway dispatched, keeps its id. Any other 4xx or 5xx answer (an auth
+/// refusal, an unknown route, a request refused before it was queued) gets a
+/// new id, logged with the method, path and status. Successful answers pass
+/// through untouched.
+///
+/// Apply it inside `anthropic_error_envelope`, which copies the header into
+/// the Anthropic envelope's `request_id` field.
+pub async fn request_id_on_error(request: Request, next: Next) -> Response {
+    let method = request.method().clone();
+    let uri = request.uri().clone();
+    let mut response = next.run(request).await;
+    let status = response.status();
+    if !(status.is_client_error() || status.is_server_error())
+        || response.headers().contains_key(REQUEST_ID_HEADER)
+    {
+        return response;
+    }
+    let request_id = uuid::Uuid::now_v7().to_string();
+    tracing::info!(
+        request_id = %request_id,
+        method = %method,
+        path = %uri.path(),
+        status = status.as_u16(),
+        "error response"
+    );
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        response.headers_mut().insert(REQUEST_ID_HEADER, value);
+    }
+    response
+}
+
+const REQUEST_ID_HEADER: header::HeaderName = header::HeaderName::from_static("x-sie-request-id");
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1013,5 +1050,104 @@ mod tests {
                 assert_untouched(path, missing_token, "missing token").await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod request_id_on_error_tests {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    use axum::routing::get;
+    use axum::Router;
+    use tower::ServiceExt;
+    use tracing::instrument::WithSubscriber;
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn app() -> Router {
+        Router::new()
+            .route(
+                "/dispatched",
+                get(|| async {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [("x-sie-request-id", "req-1")],
+                        "busy",
+                    )
+                }),
+            )
+            .route(
+                "/refused",
+                get(|| async { (StatusCode::BAD_REQUEST, "bad") }),
+            )
+            .layer(axum::middleware::from_fn(request_id_on_error))
+    }
+
+    async fn get_path(path: &str) -> Response {
+        app()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_existing_request_id_is_kept() {
+        let response = get_path("/dispatched").await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let ids: Vec<_> = response
+            .headers()
+            .get_all("x-sie-request-id")
+            .iter()
+            .collect();
+        assert_eq!(ids, ["req-1"]);
+    }
+
+    #[tokio::test]
+    async fn an_assigned_request_id_is_logged() {
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(captured.clone())
+            .finish();
+        let response = get_path("/refused?token=x")
+            .with_subscriber(subscriber)
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let id = response.headers()["x-sie-request-id"].to_str().unwrap();
+
+        let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let records: Vec<Value> = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .map(|record| record["fields"].clone())
+            .filter(|fields| fields["request_id"] == id)
+            .collect();
+        assert_eq!(records.len(), 1, "{text}");
+        assert_eq!(records[0]["method"], "GET");
+        assert_eq!(records[0]["path"], "/refused");
+        assert_eq!(records[0]["status"], 400);
     }
 }
