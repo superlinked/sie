@@ -114,7 +114,7 @@ def textract(image: Image.Image) -> dict[str, Any]:
 
     return sie_client.extract(
         SIE_OCR_MODEL,
-        Item(images=[{"data": image, "format": "png"}]),
+        Item(images=[image]),
         options={"task": "<OCR_WITH_REGION>"},
         gpu=OCR_GPU,
         wait_for_capacity=OCR_WAIT_FOR_CAPACITY,
