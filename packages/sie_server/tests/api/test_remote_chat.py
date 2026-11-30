@@ -823,6 +823,99 @@ def test_remote_reasoning_is_not_exposed_in_logprobs(remote_chat: tuple, streami
     assert "PRIVATE_REASONING" not in response.text
 
 
+ANSWER_LOGPROBS = {"content": [{"token": "answer", "logprob": -0.25, "bytes": None, "top_logprobs": []}]}
+REASONING_LOGPROBS = {"content": [{"token": "PRIVATE_REASONING", "logprob": -0.5, "bytes": None, "top_logprobs": []}]}
+
+
+def _streamed_logprobs(response: httpx.Response) -> list[dict]:
+    payloads = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+    return [choice["logprobs"] for payload in payloads for choice in payload["choices"] if choice.get("logprobs")]
+
+
+@pytest.mark.parametrize("include_reasoning", [False, True])
+@pytest.mark.parametrize("top_logprobs", [None, 2])
+def test_buffered_logprobs_for_a_reasoning_model_are_refused_before_dispatch(
+    remote_chat: tuple, include_reasoning: bool, top_logprobs: int | None
+) -> None:
+    client, adapter, config, requests = remote_chat
+    config.tasks.generate.chat_template_kwargs = {"enable_thinking": True}
+    raw = completion()
+    raw["choices"][0]["logprobs"] = ANSWER_LOGPROBS
+    answer_with(remote_chat, json_response(200, raw))
+    body = {**BODY, "logprobs": True, "include_reasoning": include_reasoning}
+    if top_logprobs is not None:
+        body["top_logprobs"] = top_logprobs
+
+    response = client.post("/v1/chat/completions", json=body)
+
+    if isinstance(adapter, SieUpstreamAdapter):
+        # An SIE upstream applies these rules itself and answers with the visible answer's logprobs.
+        assert response.status_code == 200, response.text
+        assert response.json()["choices"][0]["logprobs"] == ANSWER_LOGPROBS
+        return
+    assert response.status_code == 400, response.text
+    error = response.json()["error"]
+    assert (error["code"], error["param"]) == ("unsupported_field", "logprobs")
+    assert "'stream': true" in error["message"]
+    assert not requests
+
+
+def test_top_logprobs_without_logprobs_is_refused_before_dispatch(remote_chat: tuple) -> None:
+    client, _, config, requests = remote_chat
+    config.tasks.generate.chat_template_kwargs = {"enable_thinking": True}
+    answer_with(remote_chat, json_response(200, completion()))
+    response = client.post("/v1/chat/completions", json={**BODY, "top_logprobs": 2})
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == "top_logprobs"
+    assert not requests
+
+
+def test_streamed_logprobs_for_a_reasoning_model_cover_only_the_answer(remote_chat: tuple) -> None:
+    client, _, config, requests = remote_chat
+    config.tasks.generate.chat_template_kwargs = {"enable_thinking": True}
+    chunks = events()
+    reasoning = {"index": 0, "delta": {"reasoning_content": "PRIVATE_REASONING"}, "finish_reason": None}
+    chunks.insert(0, {"choices": [{**reasoning, "logprobs": REASONING_LOGPROBS}]})
+    chunks[1]["choices"][0]["logprobs"] = ANSWER_LOGPROBS
+    answer_with(
+        remote_chat, httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=ChatStream(chunks))
+    )
+
+    response = client.post("/v1/chat/completions", json={**BODY, "stream": True, "logprobs": True})
+
+    assert response.status_code == 200, response.text
+    assert "PRIVATE_REASONING" not in response.text
+    assert _streamed_logprobs(response) == [ANSWER_LOGPROBS]
+    assert json.loads(requests[0].content)["logprobs"] is True
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_logprobs_for_a_model_without_reasoning_are_unchanged(remote_chat: tuple, streaming: bool) -> None:
+    client, _, _, requests = remote_chat
+    if streaming:
+        chunks = events()
+        chunks[0]["choices"][0]["logprobs"] = ANSWER_LOGPROBS
+        answer_with(
+            remote_chat, httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=ChatStream(chunks))
+        )
+    else:
+        raw = completion()
+        raw["choices"][0]["logprobs"] = ANSWER_LOGPROBS
+        answer_with(remote_chat, json_response(200, raw))
+
+    response = client.post(
+        "/v1/chat/completions", json={**BODY, "stream": streaming, "logprobs": True, "top_logprobs": 2}
+    )
+
+    assert response.status_code == 200, response.text
+    if streaming:
+        assert _streamed_logprobs(response) == [ANSWER_LOGPROBS]
+    else:
+        assert response.json()["choices"][0]["logprobs"] == ANSWER_LOGPROBS
+    sent = json.loads(requests[0].content)
+    assert (sent["logprobs"], sent["top_logprobs"]) == (True, 2)
+
+
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("declares_reasoning", [False, True])
 def test_include_reasoning_publishes_remote_reasoning_only_for_a_reasoning_model(
