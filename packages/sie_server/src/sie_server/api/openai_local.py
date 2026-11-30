@@ -147,6 +147,7 @@ _PROXY_TIMEOUT = httpx.Timeout(connect=10.0, read=_PROXY_READ_TIMEOUT_S, write=1
 # Same cadence as the gateway's SSE keep-alive, so client idle limits see bytes
 # while the child is silent.
 _SSE_KEEPALIVE_S = 15.0
+_SSE_KEEPALIVE = b": keepalive\n\n"
 # Cap the request body so a huge messages/documents array can't be buffered/forwarded
 # unbounded (the gateway caps prod ingress; these local routes must cap themselves).
 _MAX_BODY_BYTES = int(os.environ.get("SIE_CHAT_MAX_BODY_BYTES", str(8 * 1024 * 1024)))
@@ -1292,7 +1293,8 @@ async def _sanitize_sse_stream(
             wait_s = _SSE_KEEPALIVE_S if deadline is None else min(_SSE_KEEPALIVE_S, deadline - loop.time())
             done, _ = await asyncio.wait({next_chunk}, timeout=wait_s)
             if not done:
-                yield b": keepalive\n\n"
+                if not saw_done:
+                    yield _SSE_KEEPALIVE
                 continue
             chunk = next_chunk.result()
             next_chunk = None
@@ -1471,8 +1473,24 @@ async def _remote_chat_events(
     delivered = False
     received = 0
     include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
+    loop = asyncio.get_running_loop()
+    quiet_until = 0.0
+    pending: asyncio.Future[dict[str, Any] | None] | None = None
     try:
-        async for payload in iterator:
+        while True:
+            pending = pending or asyncio.ensure_future(anext(iterator, None))
+            # Before the first event the response is not committed, so a
+            # pre-output refusal can still become an HTTP error.
+            wait_s = max(quiet_until - loop.time(), 0.0) if delivered else None
+            done, _ = await asyncio.wait({pending}, timeout=wait_s)
+            if not done:
+                yield _SSE_KEEPALIVE
+                quiet_until = loop.time() + _SSE_KEEPALIVE_S
+                continue
+            arrived, pending = pending, None
+            payload = arrived.result()
+            if payload is None:
+                break
             _check_remote_chat_usage(payload, body, config)
             _check_remote_chat_tools(payload, body, calls)
             sanitized = _sanitize_chat_payload(
@@ -1507,6 +1525,7 @@ async def _remote_chat_events(
                 raise RemoteUpstreamError("upstream chat response exceeded the byte limit")
             delivered = True
             yield b"data: " + encoded + b"\n\n"
+            quiet_until = loop.time() + _SSE_KEEPALIVE_S
         yield b"data: [DONE]\n\n"
     except (RemoteUpstreamError, UpstreamUnavailableError, GenerationError, GenerationTimeoutError) as exc:
         if not delivered:
@@ -1519,6 +1538,11 @@ async def _remote_chat_events(
             else _upstream_error_event(UPSTREAM_FAILURE_MESSAGES[reason], reason=reason)
         )
     finally:
+        if pending is not None:
+            pending.cancel()
+            await asyncio.wait({pending})
+            if not pending.cancelled():
+                pending.exception()
         await aclose_with_error_precedence(iterator, outcome_selected=True, context="remote chat adapter")
 
 

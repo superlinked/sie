@@ -22,7 +22,12 @@ terminal usage. Single-node and queued `/v1/chat/completions` serving also forwa
 SIE upstream's chat endpoint. OpenAI profiles require the corresponding
 `chat` or `completions` endpoint declaration. Both generation modes require
 exact final usage and bounded responses; streaming cancellation closes the
-upstream call. Queued remote-backed chat uses the upstream chat endpoint without
+upstream call. A single-node streamed chat answer sends an SSE comment line,
+`: keepalive`, whenever it has written nothing for 15 seconds after its first
+event, as the gateway's streams do, so a proxy with an idle timeout keeps a
+stream open while the upstream model works silently. The comments stop at
+`data: [DONE]` and leave events and usage unchanged, and the upstream read
+timeout still ends a stream whose upstream stops sending. Queued remote-backed chat uses the upstream chat endpoint without
 loading a local tokenizer. Single-node and queued onboarded models prefer their
 local chat template and tool parser through native SIE generation or declared
 OpenAI raw completions. Strict JSON Schema requests, strict tool schemas,

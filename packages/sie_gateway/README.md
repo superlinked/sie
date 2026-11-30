@@ -158,6 +158,8 @@ Generation is a supported fourth primitive. Strict allow-list parsing on the Ope
 | POST | `/v1/responses` | OpenAI Responses API, translated onto chat completions (streaming + non-streaming, function and custom tools, `text.format`, `reasoning.effort`; stateless: `previous_response_id`, `store: true` and hosted tools are refused) |
 | POST | `/v1/generate/{*model}` | SIE-native generate (full `GenerateParams` envelope, streaming + non-streaming) |
 
+A streamed chat, completions or generate response (`stream: true`) sends an SSE comment line, `: keepalive`, whenever it has written nothing for 15 seconds, for example while a reasoning model works before its first visible token with reasoning hidden. Proxies and clients that close idle connections see traffic; SSE parsers, including the SIE SDKs and OpenAI-compatible clients, ignore comment lines. The comments stop at `data: [DONE]`, change no event, usage or token count, and do not count as worker output: the first-chunk and inter-chunk timeouts still end a stream whose worker stops sending chunks. Non-streaming responses are unchanged.
+
 Common headers:
 
 - `X-SIE-MACHINE-PROFILE`
