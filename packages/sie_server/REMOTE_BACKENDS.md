@@ -160,9 +160,15 @@ Queued generation for a model with local weights, served by an `openai`
 upstream, is counted as if it had run locally. The worker renders the model's
 chat template and counts the prompt with the model's tokenizer. It counts the
 completion from every text the upstream returned, private reasoning included,
-with the same tokenizer. The terminal chunk reports that count without cached
-tokens, and carries the upstream's own counts in `usage.upstream_usage`. The
-gateway decodes that field for consumers of its stream outcome and never
+with the same tokenizer. The terminal chunk reports that count, and carries the
+upstream's own counts in `usage.upstream_usage`. When the upstream reports
+cached prompt tokens, the usage reports them as
+`usage.prompt_tokens_details.cached_tokens`, on a stream's final usage chunk
+and on a buffered response; when it reports none, the field is absent. That
+figure is the upstream's own count in its own tokens, while `prompt_tokens`
+stays the worker's count, so a cached count above the worker's prompt count is
+clamped to it and `0 <= cached_tokens <= prompt_tokens` always holds. The
+gateway decodes `usage.upstream_usage` for consumers of its stream outcome and never
 returns it to a caller. A request whose messages the local template cannot
 render, or whose counted prompt exceeds the context length, fails before it is
 sent. For a request with images, the image part of the count is the

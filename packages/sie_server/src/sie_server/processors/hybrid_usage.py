@@ -3,8 +3,9 @@
 Such a model is counted as if it had run locally. The worker renders the
 model's chat template and counts the prompt with the model's tokenizer. This
 wrapper counts every generated text the upstream returned, private reasoning
-included, with the same tokenizer. The terminal chunk then reports that count,
-and the upstream's own counts ride beside it in ``upstream_usage``.
+included, with the same tokenizer. The terminal chunk then reports that count
+with the upstream's cached prompt tokens, and the upstream's own counts ride
+beside it in ``upstream_usage``.
 """
 
 from __future__ import annotations
@@ -48,8 +49,11 @@ async def count_hybrid_usage(
     """Report the worker's count on the terminal chunk and drop private reasoning.
 
     A terminal that carries the upstream's counts is reported with
-    ``count.prompt_tokens``, the counted completion, no cached tokens, and the
-    upstream's counts in ``upstream_usage``. A completion the upstream counted
+    ``count.prompt_tokens``, the counted completion, the upstream's cached
+    prompt tokens, and the upstream's counts in ``upstream_usage``. The cached
+    figure is in the upstream's tokens, so it is clamped to the counted prompt
+    to keep ``0 <= cached_tokens <= prompt_tokens``; it stays absent when the
+    upstream reported none. A completion the upstream counted
     but that returned no text counts as one token, and no completion counts
     above ``count.completion_limit``. Any other terminal passes through.
     ``keep_reasoning`` leaves the counted reasoning on the chunks; otherwise a
@@ -82,7 +86,7 @@ async def count_hybrid_usage(
                     chunk,
                     prompt_tokens=prompt,
                     completion_tokens=min(completion, count.completion_limit),
-                    cached_tokens=None,
+                    cached_tokens=None if chunk.cached_tokens is None else min(chunk.cached_tokens, prompt),
                     image_tokens=None,
                     upstream_usage=UpstreamTokenUsage(
                         prompt_tokens=chunk.prompt_tokens,
