@@ -1,10 +1,13 @@
 """Kokoro-82M text-to-speech adapter implemented on the native extract primitive.
 
 ``hexgrad/Kokoro-82M`` turns text into 24 kHz mono speech. Each text item is
-one utterance: the ``kokoro`` pipeline converts it to phonemes with ``misaki``
-(spaCy tagging plus a lexicon, with espeak-ng for out-of-lexicon words), splits
-the phonemes into chunks of at most 510, and synthesizes each chunk with
-``KModel``. The adapter joins the chunks' audio and returns, per item::
+one utterance: ``misaki`` converts it to phonemes (spaCy tagging plus a
+lexicon), the pipeline splits the phonemes into chunks of at most 510, and
+``KModel`` synthesizes each chunk. Words outside the lexicon are read by
+``g2p_fallback``: symbols and short consonant-only words are handled there, the
+rest by the ``cisco-ai/mini-bart-g2p`` letter-to-sound model (Apache-2.0). The
+model and pipeline code is adapted from the ``kokoro`` package (see ``NOTICE``).
+The adapter joins the chunks' audio and returns, per item::
 
     {"audio": <base64 PCM16 WAV>, "format": "wav", "sample_rate": 24000,
      "duration_ms": ..., "voice": ...}
@@ -27,8 +30,11 @@ below 1.0), or whose audio would exceed ``max_audio_ms``, fails on its own with
 ``INPUT_TOO_LONG``; the rest of the batch is synthesized. The defaults keep one
 item under four minutes of audio, about 15 MB once base64-encoded.
 
-Weights, config and voices come from one pinned snapshot; the adapter never
-downloads anything after ``load()``.
+Kokoro's weights, config and voices come from one pinned snapshot, and the
+letter-to-sound model from a second one (loadtime options ``g2p_model`` and
+``g2p_revision``). Both are resolved in ``load()`` under the server's cache
+policy; the adapter never downloads anything after ``load()``. The
+letter-to-sound model runs on CPU.
 """
 
 from __future__ import annotations
@@ -47,6 +53,9 @@ from sie_server.adapters._base_adapter import BaseAdapter
 from sie_server.adapters._checkpoint import resolve_checkpoint
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._types import ERR_NOT_LOADED
+from sie_server.adapters.kokoro.g2p_fallback import LetterToSound
+from sie_server.adapters.kokoro.model import KModel
+from sie_server.adapters.kokoro.pipeline import EnglishPipeline
 from sie_server.core.inference_output import EncodeOutput, ExtractItemError, ExtractOutput
 from sie_server.types.inputs import InvalidInputError
 from sie_server.types.responses import ErrorCode
@@ -66,8 +75,18 @@ MAX_SPEED = 2.0
 
 _CHECKPOINT_FILES = ("config.json", "kokoro-v1_0.pth", "voices/*.pt")
 _WEIGHTS_FILE = "kokoro-v1_0.pth"
-_REPO_ID = "hexgrad/Kokoro-82M"
-# Kokoro language codes this adapter serves, with the aliases ``kokoro`` accepts.
+DEFAULT_G2P_MODEL = "cisco-ai/mini-bart-g2p"
+DEFAULT_G2P_REVISION = "0fbbf8c590f9db920939a2bc4befbaac26eebc4c"
+_G2P_FILES = (
+    "config.json",
+    "generation_config.json",
+    "model.safetensors",
+    "special_tokens_map.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "vocab.json",
+)
+# Kokoro language codes this adapter serves, with their aliases.
 _LANGS = {"a": "a", "b": "b", "en-us": "a", "en-gb": "b"}
 _RUNTIME_OPTIONS = frozenset({"voice", "speed", "lang"})
 # ``KModel.forward`` wraps every chunk's phoneme ids in one start and one end id.
@@ -92,6 +111,8 @@ class KokoroAdapter(BaseAdapter):
         revision: str | None = None,
         max_chars_per_item: int = DEFAULT_MAX_CHARS_PER_ITEM,
         max_audio_ms: int = DEFAULT_MAX_AUDIO_MS,
+        g2p_model: str = DEFAULT_G2P_MODEL,
+        g2p_revision: str | None = DEFAULT_G2P_REVISION,
         **kwargs: Any,
     ) -> None:
         del kwargs
@@ -105,17 +126,18 @@ class KokoroAdapter(BaseAdapter):
         self._revision = revision
         self._max_chars_per_item = max_chars_per_item
         self._max_audio_ms = max_audio_ms
+        self._g2p_model = g2p_model
+        self._g2p_revision = g2p_revision
         self._model: Any = None
         self._pipelines: dict[str, Any] | None = None
         self._voices: dict[str, Path] | None = None
         self._device: str | None = None
 
     def load(self, device: str) -> None:
-        from kokoro import KModel, KPipeline  # ty: ignore[unresolved-import]
-
         directory = resolve_checkpoint(
             self._model_name_or_path, revision=self._revision, allow_patterns=_CHECKPOINT_FILES
         )
+        g2p_directory = resolve_checkpoint(self._g2p_model, revision=self._g2p_revision, allow_patterns=_G2P_FILES)
         voices = {path.stem: path for path in sorted((directory / "voices").glob("*.pt"))}
         if DEFAULT_VOICE not in voices:
             msg = f"Kokoro checkpoint {directory} has no voices/{DEFAULT_VOICE}.pt"
@@ -123,17 +145,18 @@ class KokoroAdapter(BaseAdapter):
         logger.info(
             "Loading Kokoro model %s on device=%s with %d voices", self._model_name_or_path, device, len(voices)
         )
-        model = KModel(
-            repo_id=_REPO_ID,
-            config=str(directory / "config.json"),
-            model=str(directory / _WEIGHTS_FILE),
-        )
+        model = KModel(config=directory / "config.json", model=directory / _WEIGHTS_FILE)
         self._model = model.to(device).eval()
         self._device = device
         self._voices = voices
-        # One G2P pipeline per language, sharing the model. Building one loads
-        # spaCy, so both are built here rather than on a first request.
-        self._pipelines = {code: KPipeline(lang_code=code, repo_id=_REPO_ID, model=self._model) for code in ("a", "b")}
+        # One G2P pipeline per language, sharing the model and the letter-to-sound
+        # model. Building one loads spaCy, so both are built here rather than on a
+        # first request.
+        letter_to_sound = LetterToSound(g2p_directory)
+        self._pipelines = {
+            code: EnglishPipeline(self._model, british=code == "b", letter_to_sound=letter_to_sound)
+            for code in ("a", "b")
+        }
 
     def encode(
         self,
