@@ -264,6 +264,12 @@ pub fn openai_error_from_detail_code(code: &str) -> (&'static str, &'static str)
             (openai_type::SERVER_ERROR, openai_code::TRANSPORT_FAILURE)
         }
         "PROVISIONING" => (openai_type::SERVER_ERROR, openai_code::PROVISIONING),
+        // 503 — retryable refusals keep the SIE code, as on the chat routes,
+        // so clients can tell them apart and honour `Retry-After`.
+        "MODEL_LOADING" => (openai_type::SERVER_ERROR, "MODEL_LOADING"),
+        "LORA_LOADING" => (openai_type::SERVER_ERROR, "LORA_LOADING"),
+        "RESOURCE_EXHAUSTED" => (openai_type::SERVER_ERROR, "RESOURCE_EXHAUSTED"),
+        "QUEUE_FULL" => (openai_type::SERVER_ERROR, "QUEUE_FULL"),
         // 504 — overall deadline blown.
         "GATEWAY_TIMEOUT" => (openai_type::SERVER_ERROR, openai_code::OVERALL_TIMEOUT),
         // 429 — forward-compatible with Tier 0 rate limiting.
@@ -570,6 +576,10 @@ mod tests {
                 "transport_failure",
             ),
             (code::PROVISIONING, "server_error", "provisioning"),
+            ("MODEL_LOADING", "server_error", "MODEL_LOADING"),
+            ("LORA_LOADING", "server_error", "LORA_LOADING"),
+            ("RESOURCE_EXHAUSTED", "server_error", "RESOURCE_EXHAUSTED"),
+            ("QUEUE_FULL", "server_error", "QUEUE_FULL"),
             (code::GATEWAY_TIMEOUT, "server_error", "overall_timeout"),
             ("RATE_LIMIT", "rate_limit_error", "rate_limit_exceeded"),
             (code::INTERNAL_ERROR, "server_error", "transport_failure"),
