@@ -310,31 +310,36 @@ class ColQwen2Adapter(BaseAdapter):
             multivector_list = [multivector for multivector, _ in encoded]
             fdes = [fde for _, fde in encoded]
         else:
-            # Collect all image items for batched encoding
-            image_items: list[Item] = []
-            text_items: list[Item] = []
-            for item in items:
+            # An item of several pages is encoded from their concatenation, so the postprocessor does it.
+            if any(item.images is not None and len(item.images) > 1 for item in items):
+                muvera = None
+
+            results: list[np.ndarray | None] = [None] * len(items)
+            fdes = [None] * len(items)
+            all_images: list[Image.Image] = []
+            image_slots: list[tuple[int, int]] = []  # (item_idx, image_count)
+            for idx, item in enumerate(items):
                 has_images = item.images is not None and len(item.images) > 0
                 if has_images:
-                    image_items.append(item)
+                    images = self._load_images(item)
+                    all_images.extend(images)
+                    image_slots.append((idx, len(images)))
                 elif item.text is not None:
-                    text_items.append(item)
+                    results[idx], fdes[idx] = self._encode_text(item.text, is_query=False, muvera=muvera)
                 else:
                     raise ValueError(_ERR_NO_INPUT)
 
-            multivector_list: list[np.ndarray] = []
-            if image_items:
-                all_images: list[Image.Image] = []
-                for item in image_items:
-                    all_images.extend(self._load_images(item))
+            if all_images:
                 image_mvs, image_fdes = self._encode_images_batched(all_images, muvera=muvera)
-                multivector_list.extend(image_mvs)
-                fdes.extend(image_fdes)
-            for item in text_items:
-                assert item.text is not None
-                multivector, fde = self._encode_text(item.text, is_query=False, muvera=muvera)
-                multivector_list.append(multivector)
-                fdes.append(fde)
+                cursor = 0
+                for idx, count in image_slots:
+                    segment = image_mvs[cursor : cursor + count]
+                    fdes[idx] = image_fdes[cursor]
+                    cursor += count
+                    results[idx] = segment[0] if count == 1 else np.concatenate(segment, axis=0)
+
+            multivector_list = [mv for mv in results if mv is not None]
+            assert len(multivector_list) == len(items)
 
         output = EncodeOutput(
             multivector=multivector_list,
