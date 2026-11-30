@@ -30,6 +30,7 @@ from pydantic.json_schema import SkipJsonSchema
 
 from sie_server.adapters.errors import InputTooLongError, UpstreamUnavailableError
 from sie_server.api.helpers import (
+    INPUT_TRUNCATED_HEADER,
     WORKER_DRAINED_RETRY_AFTER_S,
     ModelStateChecker,
     check_sdk_version,
@@ -329,7 +330,18 @@ def _build_embeddings_response(
     "/embeddings",
     response_model=OpenAIEmbeddingResponse,
     responses={
-        200: {"description": "Embeddings generated successfully"},
+        200: {
+            "description": "Embeddings generated successfully",
+            "headers": {
+                INPUT_TRUNCATED_HEADER: {
+                    "description": (
+                        "Present with the value ``true`` only when at least one input was longer than "
+                        "the model's input window and was cut to fit before encoding."
+                    ),
+                    "schema": {"type": "string", "enum": ["true"]},
+                }
+            },
+        },
         400: {"description": "Invalid request"},
         404: {"description": "Model not found"},
         502: {
@@ -691,4 +703,6 @@ async def _create_embeddings(
                 units=units,
             )
         response.headers.update(route.headers())
+        if timing.input_truncated is not None and any(timing.input_truncated):
+            response.headers[INPUT_TRUNCATED_HEADER] = "true"
         return _build_embeddings_response(results, texts, model, encoding_format, timing)

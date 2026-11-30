@@ -55,6 +55,13 @@ class RequestTiming:
     # from ``EncodeOutput.extra["input_image_counts"]``.
     input_image_counts: list[int] | None = field(default=None, repr=False)
 
+    # Per-item "this text was longer than the model's input window and was
+    # cut to fit", aligned with the request's item order. ``None`` when the
+    # adapter cannot tell (no in-process tokenizer or no declared window).
+    # Set by ``EncodePipeline.run_encode``; surfaced as ``truncated: true``
+    # on the affected response items only.
+    input_truncated: list[bool] | None = field(default=None, repr=False)
+
     def start_tokenization(self) -> None:
         """Mark tokenization start."""
         self._tokenize_start = time.monotonic()

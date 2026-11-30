@@ -108,6 +108,11 @@ SDK_VERSION_HEADER = "X-SIE-SDK-Version"
 # Remote-serving disclosure
 SERVED_BY_HEADER = "X-SIE-Served-By"
 UPSTREAM_HEADER = "X-SIE-Upstream"
+# Set to ``true`` on an OpenAI-compatible embeddings response when at least one
+# input was longer than the model's input window and was cut to fit. The
+# OpenAI body has no place for it; the native encode route reports the same
+# fact per item as ``truncated: true``.
+INPUT_TRUNCATED_HEADER = "X-SIE-Input-Truncated"
 
 
 def queue_full_exception(error: QueueFullError) -> HTTPException:

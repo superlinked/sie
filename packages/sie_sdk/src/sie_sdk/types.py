@@ -305,6 +305,9 @@ class EncodeResult(TypedDict, total=False):
             supplied by the gateway.
         gateway_timing: Optional terminal response-header durations,
             distinct from the response body's timing breakdown.
+        truncated: Present and ``True`` only when the item's text was longer
+            than the model's input window and was cut to fit before encoding.
+            Absent otherwise, including from servers that cannot report it.
     """
 
     model: str
@@ -312,6 +315,7 @@ class EncodeResult(TypedDict, total=False):
     dense: NDArray[np.float32]
     sparse: SparseResult
     multivector: NDArray[np.float16] | NDArray[np.float32]
+    truncated: bool
     timing: TimingInfo
     gateway_timing: GatewayTimingInfo
     request: RequestMetadata
