@@ -108,13 +108,10 @@ deps:
   # Pinned to the compatibility pair of the immutable artifact revision in
   # models/docling.yaml; see packages/sie_server/pyproject.toml (#2872).
   docling: '>=2.99,<2.100'
-  # kokoro (Kokoro-82M text-to-speech). kokoro requires misaki[en]; the
-  # packages of that extra the adapter imports are listed with their own ranges.
-  kokoro: '==0.9.4'
+  # kokoro (Kokoro-82M text-to-speech). The adapter carries the model code and
+  # its own out-of-lexicon fallback, so it needs misaki's English G2P only:
+  # misaki without extras, plus the English packages misaki.en imports.
   misaki: '==0.9.4'
-  # Ships the espeak-ng library and data that misaki's fallback G2P loads.
-  espeakng-loader: '>=0.2.4,<0.3'
-  phonemizer-fork: '>=3.3.2,<4'
   num2words: '>=0.5.14,<1'
   # 3.8.16 and later need click>=8.2.1, above the root lock's click.
   spacy: '>=3.8,<3.8.16'
