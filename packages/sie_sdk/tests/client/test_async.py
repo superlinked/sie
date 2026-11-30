@@ -391,6 +391,21 @@ class TestAsyncEncode:
         assert "1 embedding(s) for 2 input item(s)" in str(excinfo.value)
         await client.close()
 
+    @pytest.mark.asyncio
+    async def test_encode_keeps_response_model(self) -> None:
+        """Every result carries the model identity returned by the server."""
+        mock_response = _make_msgpack_response({"model": "resolved-model", "items": [{"id": "one"}, {"id": "one"}]})
+
+        with (
+            patch("sie_sdk.client.async_.aiohttp.ClientSession"),
+            patch("sie_sdk.client.async_.aiohttp.TCPConnector"),
+        ):
+            client = SIEAsyncClient("http://localhost:8080")
+            with patch.object(client, "_post", AsyncMock(return_value=mock_response)):
+                results = await client.encode("requested-model", [{"text": "a"}, {"text": "b"}])
+
+        assert [result["model"] for result in results] == ["resolved-model", "resolved-model"]
+
 
 class TestAsyncListModels:
     """Tests for async list_models() method."""
@@ -583,6 +598,23 @@ class TestAsyncExtract:
         assert wire_doc["format"] is None
         assert result["data"] == {"document": {"pages": []}}
         await client.close()
+
+    @pytest.mark.asyncio
+    async def test_extract_keeps_response_model(self) -> None:
+        """Every result carries the model identity returned by the server."""
+        mock_response = _make_msgpack_response(
+            {"model": "resolved-model", "items": [{"id": "one", "entities": []}, {"id": "one", "entities": []}]}
+        )
+
+        with (
+            patch("sie_sdk.client.async_.aiohttp.ClientSession"),
+            patch("sie_sdk.client.async_.aiohttp.TCPConnector"),
+        ):
+            client = SIEAsyncClient("http://localhost:8080")
+            with patch.object(client, "_post", AsyncMock(return_value=mock_response)):
+                results = await client.extract("requested-model", [{"text": "a"}, {"text": "b"}], labels=["person"])
+
+        assert [result["model"] for result in results] == ["resolved-model", "resolved-model"]
 
 
 class TestAsyncContextManager:
