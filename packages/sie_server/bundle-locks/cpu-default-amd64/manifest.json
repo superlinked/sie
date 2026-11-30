@@ -23,7 +23,7 @@
   ],
   "inputs": {
     "requirements_sha256": "9a6c8aad1198407cf99b917428d559547ba2d8e500b7651fc6759d6e7612ae4c",
-    "root_versions_sha256": "baaee3f4ed167d22897e99edc787077a74b2ce56dbbf986ebc4e1a80bdde6f24"
+    "root_versions_sha256": "0c75653ad255191b3135e7beceae78a7e22d3bcba566b5dd98100aedc1dcabf7"
   },
   "lock_sha256": "4ad5b63580b4ea239d7e4d6a70d69baa86bd1887bba3b75317c64118856891b3",
   "policy_sha256": "63f7cb65d9bcfc5ce9d06397da86a90d8d50e05db0eb367824d599eba0459590",
