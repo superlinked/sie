@@ -1,5 +1,42 @@
 # Changelog
 
+## [0.11.4](https://github.com/superlinked/sie/compare/v0.11.3...v0.11.4) (2026-11-30)
+
+
+### Features
+
+* **server:** add an RTX PRO 6000 32K thinking-bounded profile for recursive-language-model calls on Qwen3.8-27B-FP8 ([#949](https://github.com/superlinked/sie/issues/949)) ([3eb6ef1](https://github.com/superlinked/sie/commit/3eb6ef1397624e9b27e2b6ca61a42b186584d9ae))
+* **server:** read Kokoro-82M out-of-lexicon words with a letter-to-sound model ([#1063](https://github.com/superlinked/sie/issues/1063)) ([7e48ef2](https://github.com/superlinked/sie/commit/7e48ef2f054ba2d7a9e49de2b91b2fc2979bd5eb))
+* **server:** refuse more choices than an OpenAI upstream's max_choices ([#1041](https://github.com/superlinked/sie/issues/1041)) ([938f8b5](https://github.com/superlinked/sie/commit/938f8b5f38ae7d891b1e569fcaf6caeb6403f743))
+* **server:** serve Kokoro-82M text-to-speech through extract ([#1060](https://github.com/superlinked/sie/issues/1060)) ([a2a3874](https://github.com/superlinked/sie/commit/a2a3874730795ea1fc3d4a8b79fada9c609f1350))
+
+
+### Bug Fixes
+
+* **adapters:** accept cache-owned shared blobs in the LoRA resolver ([#1022](https://github.com/superlinked/sie/issues/1022)) ([5401b69](https://github.com/superlinked/sie/commit/5401b69115aedb3e905c9b55777705433a07f44a)), closes [#1001](https://github.com/superlinked/sie/issues/1001)
+* **gateway:** answer unknown paths and wrong methods with JSON errors ([#1061](https://github.com/superlinked/sie/issues/1061)) ([1acdbc9](https://github.com/superlinked/sie/commit/1acdbc955e1137b9e4cc9fc727205fac5ed934de))
+* **helm:** schedule dcgm-exporter on GPU nodes outside GKE ([#810](https://github.com/superlinked/sie/issues/810)) ([0e6d746](https://github.com/superlinked/sie/commit/0e6d746c8aa3fb8415c4d415979a66014ffe546f))
+* keep encoded, unbounded and failing error answers intact in the OpenAI envelope layers ([#1031](https://github.com/superlinked/sie/issues/1031)) ([112d8f2](https://github.com/superlinked/sie/commit/112d8f2410dc51d756c084c2dc3651de5ab959c5))
+* **mcp:** make sie-mcp work against SIE Serverless and redact every copy of a PII value ([#936](https://github.com/superlinked/sie/issues/936)) ([3edbb33](https://github.com/superlinked/sie/commit/3edbb337b70c71ec7081cc4eebc51cfe67c564d6))
+* **mcp:** summarize documents through chat completions ([#1037](https://github.com/superlinked/sie/issues/1037)) ([93fe32b](https://github.com/superlinked/sie/commit/93fe32bc1bfdfa50aa3840a760dc59c7b53ee9c2))
+* **models:** remove the bge-m3 banking profile, whose LoRA has no effect ([#948](https://github.com/superlinked/sie/issues/948)) ([96684b0](https://github.com/superlinked/sie/commit/96684b023bf0b2aed30bb37e6309932073d8e5af))
+* **sdk:** refuse non-uint8 image arrays instead of sending a black or white JPEG ([#876](https://github.com/superlinked/sie/issues/876)) ([732f186](https://github.com/superlinked/sie/commit/732f186e058b8d231dcfce70e553a1d8c205b348))
+* **sdk:** reject unresolved routes when selecting a bundle ([#1052](https://github.com/superlinked/sie/issues/1052)) ([510833f](https://github.com/superlinked/sie/commit/510833f887726b84060ff70bcc01991fcd37111c))
+* **sdk:** retry 503 LORA_LOADING on score and extract, like encode ([#883](https://github.com/superlinked/sie/issues/883)) ([e4f23cf](https://github.com/superlinked/sie/commit/e4f23cf8169b26417c55d046d073dcc62d907b71))
+* **server:** bound GLiClass queue waits with cost-weighted batch progress ([#1057](https://github.com/superlinked/sie/issues/1057)) ([cf04e32](https://github.com/superlinked/sie/commit/cf04e32fc92f2cab64f15f07b09f1b78c9b7112f))
+* **server:** dispatch a lone idle request without the coalesce window ([#1054](https://github.com/superlinked/sie/issues/1054)) ([256ad2e](https://github.com/superlinked/sie/commit/256ad2eee57e6b0112e11065c9ecf5829bf00b47))
+* **server:** hand a failed load's error over from the load thread ([#1050](https://github.com/superlinked/sie/issues/1050)) ([5519aa3](https://github.com/superlinked/sie/commit/5519aa3417ffa3eb23d05ccead2dab189fd5d0f4))
+* **server:** let a baked image serve models whose bundle dependencies it already ships ([#1049](https://github.com/superlinked/sie/issues/1049)) ([2bceca0](https://github.com/superlinked/sie/commit/2bceca044165653f1248a331d81c4a848ac02fa9))
+* **server:** load LoRAs when an installed torchao is too old for PEFT ([#1058](https://github.com/superlinked/sie/issues/1058)) ([0649cc6](https://github.com/superlinked/sie/commit/0649cc66efc32dd3a86b6c2ee15e494494ed5e57))
+* **server:** refuse a LoRA that cannot change any served output ([#968](https://github.com/superlinked/sie/issues/968)) ([8144b40](https://github.com/superlinked/sie/commit/8144b4045e4070d19db40c10806d7fb5f9c601e5))
+* **server:** release a failed load after the task step that delivered its error ([#1039](https://github.com/superlinked/sie/issues/1039)) ([4a55858](https://github.com/superlinked/sie/commit/4a55858a30282795b982ff1d90ff84559c8263db))
+
+
+### Performance Improvements
+
+* **server:** compute MUVERA on the model device for TopK-Embed ([#1056](https://github.com/superlinked/sie/issues/1056)) ([e9b32bc](https://github.com/superlinked/sie/commit/e9b32bcf3ccf2e419db0d5b35ca29ea296e32df2))
+* **server:** keep CUDA graph replay for base requests while a LoRA is loaded ([#1053](https://github.com/superlinked/sie/issues/1053)) ([8f9df91](https://github.com/superlinked/sie/commit/8f9df91a7998fb4dd045d0c8ae32da3de1852be9)), closes [#840](https://github.com/superlinked/sie/issues/840)
+
 ## [0.11.3](https://github.com/superlinked/sie/compare/v0.11.2...v0.11.3) (2026-11-27)
 
 
