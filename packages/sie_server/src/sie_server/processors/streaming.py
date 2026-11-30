@@ -66,6 +66,7 @@ from sie_server.adapters._generation_base import (
     ToolCallDelta,
     UpstreamTokenUsage,
     aclose_with_error_precedence,
+    apply_visible_stop,
     client_safe_generation_error_code,
     client_safe_generation_error_message,
     client_safe_generation_error_param,
@@ -73,6 +74,7 @@ from sie_server.adapters._generation_base import (
     resolve_reasoning_format,
     suppress_thinking_blocks,
     thinking_blocks_must_be_hidden,
+    thinking_mode_is_enabled,
 )
 from sie_server.adapters.errors import UpstreamFailureReason
 from sie_server.adapters.remote.openai import OpenAIUpstreamAdapter
@@ -941,11 +943,12 @@ def _remote_chat_parameters(
             body[field] = value
     if params.logprobs:
         body["logprobs"] = True
-    if params.tools:
+    # ``tool_choice: "none"`` withholds the tools, as a locally rendered prompt does.
+    if params.tools and normalize_tool_choice(params.tool_choice)[0] != "none":
         body["tools"] = list(params.tools)
         body["parallel_tool_calls"] = params.parallel_tool_calls
-    if params.tool_choice is not None:
-        body["tool_choice"] = params.tool_choice
+        if params.tool_choice is not None:
+            body["tool_choice"] = params.tool_choice
     if params.grammar is not None:
         grammar = params.grammar
         name = grammar.label if grammar.label and _UPSTREAM_SCHEMA_NAME.fullmatch(grammar.label) else "response"
@@ -2051,6 +2054,10 @@ class StreamingProcessor:
             return
         suppress_thinking = thinking_blocks_must_be_hidden(config)
         keep_reasoning = params.include_reasoning and suppress_thinking
+        # An engine would match ``stop`` inside the private reasoning too.
+        visible_stop = params.stop if thinking_mode_is_enabled(config) else None
+        if visible_stop:
+            params = replace(params, stop=None)
         reasoning_format = resolve_reasoning_format(config, adapter)
 
         # Resolve ``tool_choice`` mode up front. When the caller set
@@ -2534,6 +2541,7 @@ class StreamingProcessor:
                 thinking_starts_in_prompt=thinking_starts_in_prompt,
                 reasoning_format=reasoning_format,
                 keep_reasoning=keep_reasoning,
+                visible_stop=visible_stop,
                 grammar=effective_grammar,
                 tools=effective_tools,
                 enable_tool_parser=enable_tool_parser,
@@ -2580,6 +2588,7 @@ class StreamingProcessor:
         thinking_starts_in_prompt: bool = False,
         reasoning_format: ReasoningFormat = "qwen3",
         keep_reasoning: bool = False,
+        visible_stop: list[str] | None = None,
         grammar: GrammarSpec | None = None,
         tools: tuple[dict[str, Any], ...] | None = None,
         enable_tool_parser: bool | None = None,
@@ -2631,6 +2640,8 @@ class StreamingProcessor:
                 reasoning_format=reasoning_format,
                 keep_reasoning=keep_reasoning,
             )
+        if visible_stop:
+            chunks_iter = apply_visible_stop(chunks_iter, visible_stop)
         # OpenAI tools: when enabled, wrap the adapter iterator with the
         # tool-call parser so ``<tool_call>{...}</tool_call>`` blocks
         # emitted by the chat template surface as ``ToolCallDelta``s on

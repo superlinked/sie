@@ -886,6 +886,110 @@ async def suppress_thinking_blocks(
         )
 
 
+def _first_stop(text: str, stop: tuple[str, ...]) -> int:
+    """Return where the earliest stop sequence starts in ``text``, or ``-1``."""
+    found = [at for sequence in stop if (at := text.find(sequence)) >= 0]
+    return min(found, default=-1)
+
+
+def _partial_stop_length(text: str, stop: tuple[str, ...]) -> int:
+    """Return the length of the longest suffix of ``text`` that starts a stop sequence."""
+    for length in range(min(max(map(len, stop)) - 1, len(text)), 0, -1):
+        if any(sequence.startswith(text[-length:]) for sequence in stop):
+            return length
+    return 0
+
+
+async def apply_visible_stop(
+    chunks: AsyncIterator[GenerationChunk],
+    stop: list[str],
+) -> AsyncIterator[GenerationChunk]:
+    """Apply the request's stop sequences to the visible answer only.
+
+    An engine matches stop sequences against everything it generates, private
+    reasoning included, so a reasoning model would end inside reasoning the
+    caller never sees. The worker therefore withholds ``stop`` from such an
+    engine and applies it here, after reasoning has been separated: each
+    choice's visible text is cut before the earliest match, the stop sequence
+    itself is not returned, and the choice finishes with ``stop``. The engine's
+    terminal still arrives with its usage, so the generation is drained rather
+    than aborted. Text that may begin a stop sequence is held until the next
+    chunk decides it.
+    """
+    sequences = tuple(sequence for sequence in stop if sequence)
+    if not sequences:
+        async for chunk in chunks:
+            yield chunk
+        return
+    held: dict[int, str] = {}
+    stopped: set[int] = set()
+    seen: set[int] = set()
+    emitted_text = False
+    outcome_selected = False
+    try:
+        async for chunk in chunks:
+            index = chunk.choice_index
+            seen.add(index)
+            closing = chunk.done or chunk.finish_reason is not None
+            text = chunk.text_delta
+            logprobs = chunk.logprobs
+            tool_call_delta = chunk.tool_call_delta
+            if index in stopped:
+                text, logprobs, tool_call_delta = "", None, None
+            else:
+                buffer = held.pop(index, "") + text
+                match = _first_stop(buffer, sequences)
+                if match >= 0:
+                    text = buffer[:match]
+                    stopped.add(index)
+                    tool_call_delta = None
+                else:
+                    keep = 0 if closing else _partial_stop_length(buffer, sequences)
+                    text = buffer[: len(buffer) - keep]
+                    if keep:
+                        held[index] = buffer[len(buffer) - keep :]
+                if text != chunk.text_delta:
+                    logprobs = None
+            finish_reason = chunk.finish_reason
+            if finish_reason in ("length", "tool_calls") and (
+                (not chunk.done and index in stopped) or (chunk.done and seen <= stopped)
+            ):
+                finish_reason = "stop"
+            candidates = chunk.candidates
+            if candidates is not None:
+                candidates = tuple(_stop_candidate(candidate, sequences) for candidate in candidates)
+            if chunk.done:
+                # A choice that never sent its own finish still owns its held text.
+                for other, rest in sorted(held.items()):
+                    yield GenerationChunk(text_delta=rest, is_first=not emitted_text, choice_index=other)
+                    emitted_text = True
+                held.clear()
+            rewritten = replace(
+                chunk,
+                text_delta=text,
+                is_first=bool(text) and not emitted_text,
+                logprobs=logprobs,
+                tool_call_delta=tool_call_delta,
+                finish_reason=finish_reason,
+                candidates=candidates,
+            )
+            emitted_text = emitted_text or bool(text)
+            outcome_selected = outcome_selected or rewritten.done
+            yield rewritten
+    finally:
+        await aclose_with_error_precedence(chunks, outcome_selected=outcome_selected, context="visible stop sequences")
+
+
+def _stop_candidate(candidate: dict[str, Any], stop: tuple[str, ...]) -> dict[str, Any]:
+    text = candidate.get("text")
+    if not isinstance(text, str) or (match := _first_stop(text, stop)) < 0:
+        return candidate
+    item = dict(candidate, text=text[:match], logprobs=None, finish_reason="stop")
+    if item.get("tool_calls"):
+        item["tool_calls"] = None
+    return item
+
+
 def thinking_blocks_must_be_hidden(config: Any) -> bool:
     """Return whether the resolved config declares hidden thinking semantics.
 

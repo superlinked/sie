@@ -626,3 +626,106 @@ async def test_request_text_carrying_the_image_token_is_refused_before_dispatch(
     assert chunks[-1]["error"]["code"] == "invalid_request"
     assert chunks[-1]["error"]["message"] == "request text must not contain the model's image placeholder token"
     assert hybrid[3] == []
+
+
+WEATHER_TOOL = {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}
+COUNT_USAGE = {"prompt_tokens": 20, "completion_tokens": 12, "total_tokens": 32}
+
+
+def _reasoning_model(proc: StreamingProcessor) -> None:
+    data = proc._registry.get_config.return_value.model_dump()
+    data["tasks"]["generate"]["chat_template_kwargs"] = {"enable_thinking": True}
+    proc._registry.get_config.return_value = ModelConfig.model_validate(data)
+
+
+def _respond_with(hybrid: tuple, message: dict[str, Any], *, streaming: bool) -> None:
+    if not streaming:
+        choice = {"index": 0, "message": {"role": "assistant", **message}, "finish_reason": "stop"}
+        respond(hybrid, payload={"choices": [choice], "usage": COUNT_USAGE})
+        return
+    frames: list[dict | str] = [
+        {"choices": [{"index": 0, "delta": {field: message[field]}, "finish_reason": None}]}
+        for field in ("reasoning_content", "content")
+        if message.get(field)
+    ]
+    frames += [
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {"choices": [], "usage": COUNT_USAGE},
+        "[DONE]",
+    ]
+    respond(hybrid, frames=frames)
+
+
+@pytest.mark.parametrize("include_reasoning", [False, True])
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_a_reasoning_model_applies_stop_to_the_answer_not_the_reasoning(
+    hybrid: tuple, streaming: bool, include_reasoning: bool
+) -> None:
+    _reasoning_model(hybrid[1])
+    _respond_with(
+        hybrid, {"reasoning_content": "Count 1, 2, 3, 4, 5.", "content": "1\n2\n3\n4\n5\n6\n"}, streaming=streaming
+    )
+
+    chunks = await run(hybrid, stream=streaming, stop=["5"], max_new_tokens=64, include_reasoning=include_reasoning)
+
+    assert "stop" not in json.loads(hybrid[3][0].content)
+    assert "".join(chunk.get("text_delta", "") for chunk in chunks) == "1\n2\n3\n4\n"
+    reasoning = "".join(chunk.get("reasoning_delta", "") for chunk in chunks)
+    assert reasoning == ("Count 1, 2, 3, 4, 5." if include_reasoning else "")
+    assert chunks[-1]["finish_reason"] == "stop"
+    assert "error" not in chunks[-1]
+    generated = "Count 1, 2, 3, 4, 5." + "1\n2\n3\n4\n5\n6\n"
+    assert chunks[-1]["usage"]["completion_tokens"] == len(generated.split())
+
+
+async def test_a_model_without_private_reasoning_forwards_stop_to_the_upstream(hybrid: tuple) -> None:
+    respond(hybrid)
+
+    await run(hybrid, stop=["5"])
+
+    assert json.loads(hybrid[3][0].content)["stop"] == ["5"]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_tool_choice_none_withholds_the_tools_from_the_upstream(hybrid: tuple, streaming: bool) -> None:
+    _reasoning_model(hybrid[1])
+    _respond_with(
+        hybrid, {"reasoning_content": "No tool may be used.", "content": "I cannot check."}, streaming=streaming
+    )
+
+    chunks = await run(hybrid, stream=streaming, max_new_tokens=64, tools=[WEATHER_TOOL], tool_choice="none")
+
+    sent = json.loads(hybrid[3][0].content)
+    assert not {"tools", "tool_choice", "parallel_tool_calls"} & sent.keys()
+    assert "".join(chunk.get("text_delta", "") for chunk in chunks) == "I cannot check."
+    assert chunks[-1]["finish_reason"] == "stop"
+
+
+async def test_tool_choice_auto_still_sends_the_tools(hybrid: tuple) -> None:
+    respond(hybrid)
+
+    await run(hybrid, tools=[WEATHER_TOOL], tool_choice="auto")
+
+    sent = json.loads(hybrid[3][0].content)
+    assert (sent["tools"], sent["tool_choice"], sent["parallel_tool_calls"]) == ([WEATHER_TOOL], "auto", True)
+
+
+@pytest.mark.parametrize("include_reasoning", [False, True])
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    "request_fields",
+    [{"stop": ["5"]}, {"tools": [WEATHER_TOOL], "tool_choice": "none"}],
+    ids=["stop", "tool_choice_none"],
+)
+async def test_an_upstream_answer_with_only_reasoning_still_fails_as_empty_output(
+    hybrid: tuple, streaming: bool, include_reasoning: bool, request_fields: dict[str, Any]
+) -> None:
+    _reasoning_model(hybrid[1])
+    _respond_with(hybrid, {"reasoning_content": "Thinking, then nothing.", "content": None}, streaming=streaming)
+
+    chunks = await run(
+        hybrid, stream=streaming, max_new_tokens=64, include_reasoning=include_reasoning, **request_fields
+    )
+
+    assert not any(chunk.get("text_delta") for chunk in chunks)
+    assert chunks[-1]["error"]["code"] == "empty_model_output"
