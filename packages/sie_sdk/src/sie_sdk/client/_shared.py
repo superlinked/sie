@@ -2059,6 +2059,11 @@ def parse_encode_results(items: list[dict[str, Any]]) -> list[EncodeResult]:
             assert isinstance(values, np.ndarray), "Expected numpy array from msgpack-numpy"
             result["multivector"] = values
 
+        # Only an explicit ``True`` is reported; absence means the server did
+        # not report truncation for this item.
+        if item.get("truncated") is True:
+            result["truncated"] = True
+
         results.append(result)
 
     return results

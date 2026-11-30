@@ -1320,6 +1320,13 @@ class QueueExecutor:
                 token_counts = timing.input_token_counts
                 if token_counts is not None and len(token_counts) != len(good_group):
                     token_counts = None  # misaligned — never mis-attribute counts
+                # Items whose text was cut to the model's window carry
+                # ``truncated: true``. Rare by construction, so they take the
+                # Python-framed path below, which can add the field; every
+                # other item keeps the Rust-framed fast path unchanged.
+                truncated_flags = timing.input_truncated
+                if truncated_flags is not None and len(truncated_flags) != len(good_group):
+                    truncated_flags = None
                 # Authoritative per-image counts for the §7 "$ per image"
                 # dimension: any vision adapter (CLIP/SigLIP) inherits the
                 # base ``count_input_images`` hook, so an image-input encode
@@ -1340,6 +1347,7 @@ class QueueExecutor:
                 for idx, bi in enumerate(good_group):
                     raw_output: RawOutput | None = None
                     result_msgpack: bytes | None = None
+                    item_truncated = truncated_flags is not None and truncated_flags[idx]
                     # Dispatch by the single declared output type —
                     # the v1 wire contract is exactly one variant
                     # per ``RawOutput``. Multi-output items (no
@@ -1347,7 +1355,9 @@ class QueueExecutor:
                     # don't pass the per-helper safety rules drop
                     # to the legacy ``_wrap_encode_output`` path
                     # below.
-                    if response_output_types == ["dense"]:
+                    if item_truncated:
+                        raw_output = None
+                    elif response_output_types == ["dense"]:
                         raw_output = _maybe_dense_raw_output(
                             formatted_outputs[idx],
                             config,
@@ -1381,6 +1391,8 @@ class QueueExecutor:
                         item_id = server_items[idx].id
                         if item_id is not None:
                             output = {"id": item_id, **output}
+                        if item_truncated:
+                            output["truncated"] = True
                         result_msgpack = pack_msgpack(output, use_bin_type=True)
                     outcomes[bi.work_item_id] = ItemOutcome(
                         work_item_id=bi.work_item_id,

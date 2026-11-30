@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import gc
 import logging
 import threading
@@ -127,6 +128,7 @@ class BaseAdapter(ModelAdapter):
                 setattr(self, attr, None)
 
         self._device = None
+        self._truncation_tokenizer_copy = None
 
         gc.collect()
 
@@ -324,6 +326,87 @@ class BaseAdapter(ModelAdapter):
                 doc_texts,
                 expected_len=len(docs),
             )
+
+    # -- Input-window overflow detection --------------------------------------
+
+    def _truncation_tokenizer(self) -> Any | None:
+        """Tokenizer used to tell whether a text exceeded the input window.
+
+        Defaults to the metering tokenizer. Adapters whose tokenizer lives
+        elsewhere (for example inside a wrapped library model) override this
+        hook instead of the metering one, so detection never changes billing.
+        """
+        return self._metering_tokenizer()
+
+    def _truncation_max_length(self) -> int | None:
+        """Token window the forward pass truncates every text to, or ``None``.
+
+        Defaults to the metering cap (``_max_seq_length`` / ``_max_length``).
+        """
+        return self._metering_max_length()
+
+    def input_window(self) -> int | None:
+        """Public view of :meth:`_truncation_max_length` for the encode pipeline."""
+        return self._truncation_max_length()
+
+    def texts_exceeding_window(self, texts: list[str]) -> list[bool] | None:
+        """Return, per text, whether it alone tokenizes past the input window.
+
+        The text is tokenized with the adapter's own tokenizer, special tokens
+        included, capped one token past the window, so a ``True`` means the
+        forward pass (which truncates at the window) dropped part of it. A
+        query or document template applied by the adapter only adds tokens,
+        so this never reports ``True`` for a text the model read whole.
+
+        Tokenizes a private copy of the tokenizer: a fast tokenizer must not
+        be called from two threads at once, and not every adapter's encode
+        path takes ``_tokenizer_guard()``.
+
+        Best-effort: ``None`` when there is no tokenizer or window, or the
+        tokenizer raises. Never raises.
+        """
+        window = self._truncation_max_length()
+        if window is None:
+            return None
+        if not texts:
+            return []
+        tokenizer = self._private_truncation_tokenizer()
+        if tokenizer is None:
+            return None
+        try:
+            with self._truncation_tokenizer_lock:
+                encoded = tokenizer(texts, truncation=True, max_length=window + 1)
+            lengths = [len(ids) for ids in encoded["input_ids"]]
+        except Exception:  # noqa: BLE001 - a missing signal must never fail inference
+            logger.debug("input window check failed for %s", type(self).__name__, exc_info=True)
+            return None
+        if len(lengths) != len(texts):
+            return None
+        return [length > window for length in lengths]
+
+    def _private_truncation_tokenizer(self) -> Any | None:
+        """Lazily build and cache a private copy of the truncation tokenizer."""
+        cached = getattr(self, "_truncation_tokenizer_copy", None)
+        if cached is not None:
+            return cached
+        source = self._truncation_tokenizer()
+        if source is None:
+            return None
+        try:
+            # Copying reads the shared tokenizer, so it takes the same guard
+            # as metering. It happens once per loaded adapter.
+            with self._tokenizer_guard():
+                copied = copy.deepcopy(source)
+        except Exception:  # noqa: BLE001 - detection is optional
+            logger.debug("cannot copy tokenizer for %s", type(self).__name__, exc_info=True)
+            return None
+        with BaseAdapter._tokenizer_lock_init:
+            cached = getattr(self, "_truncation_tokenizer_copy", None)
+            if cached is None:
+                self._truncation_tokenizer_lock = threading.Lock()
+                self._truncation_tokenizer_copy = copied
+                cached = copied
+        return cached
 
     def _token_counts_or_none(
         self,

@@ -22,6 +22,14 @@ from sie_server.core.inference_output import EncodeOutput, SparseVector
 from sie_server.types.inputs import Item
 
 
+def _library_max_seq_length(model: Any) -> int | None:
+    """Window a loaded sentence-transformers model truncates every input to."""
+    value = getattr(model, "max_seq_length", None) if model is not None else None
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
 class SentenceTransformerDenseAdapter(BaseAdapter):
     """Adapter for dense sentence-transformers models.
 
@@ -95,6 +103,15 @@ class SentenceTransformerDenseAdapter(BaseAdapter):
             self._model.max_seq_length = self._max_seq_length
 
         self._dense_dim = self._model.get_embedding_dimension()
+
+    # The wrapped library model owns the tokenizer and the window it
+    # truncates to; expose both for input-window detection only. Metering
+    # hooks stay untouched, so usage reporting does not change.
+    def _truncation_tokenizer(self) -> Any | None:
+        return getattr(self._model, "tokenizer", None) if self._model is not None else None
+
+    def _truncation_max_length(self) -> int | None:
+        return _library_max_seq_length(self._model)
 
     def warmup(self) -> None:
         if self._model is None:
@@ -257,6 +274,15 @@ class SentenceTransformerSparseAdapter(BaseAdapter):
 
         # Sparse dim is vocabulary size
         self._sparse_dim = self._model.get_embedding_dimension()
+
+    # The wrapped library model owns the tokenizer and the window it
+    # truncates to; expose both for input-window detection only. Metering
+    # hooks stay untouched, so usage reporting does not change.
+    def _truncation_tokenizer(self) -> Any | None:
+        return getattr(self._model, "tokenizer", None) if self._model is not None else None
+
+    def _truncation_max_length(self) -> int | None:
+        return _library_max_seq_length(self._model)
 
     def encode(
         self,

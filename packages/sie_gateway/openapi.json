@@ -1465,6 +1465,13 @@
                 "$ref": "#/components/schemas/SparseVector"
               }
             ]
+          },
+          "truncated": {
+            "description": "Present and `true` only when the item's text was longer than the\nmodel's input window and was cut to fit before encoding. Absent\notherwise, including when the serving backend cannot report it.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -6645,6 +6652,12 @@
                 "description": "Worker-origin SHA-256 identity of the immutable release and realized serving resources, when available on buffered responses. SSE carries optional execution evidence in the successful terminal event instead of headers.",
                 "schema": {
                   "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                }
+              },
+              "X-SIE-Input-Truncated": {
+                "description": "Present with the value `true` only when at least one input was longer than the model's input window and was cut to fit before encoding.",
+                "schema": {
                   "type": "string"
                 }
               },

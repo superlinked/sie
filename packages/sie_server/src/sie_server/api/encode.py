@@ -155,6 +155,7 @@ def _build_response_items(
     items: list[Item],
     results: list[dict[str, Any]],
     config: ModelConfig,
+    truncated: list[bool] | None = None,
 ) -> list[EncodeResult]:
     """Build response items from adapter results.
 
@@ -162,6 +163,8 @@ def _build_response_items(
         items: Input items (for preserving IDs).
         results: Raw adapter results (already quantized by postprocessor).
         config: Model configuration (for dims).
+        truncated: Per item, whether its text was cut to the model's input
+            window. Only ``True`` entries add ``truncated: true`` to the item.
 
     Returns:
         List of EncodeResult items with formatted embeddings.
@@ -181,6 +184,8 @@ def _build_response_items(
             result_dict["sparse"] = _format_sparse(adapter_result["sparse"], config)
         if "multivector" in adapter_result:
             result_dict["multivector"] = _format_multivector(adapter_result["multivector"], config)
+        if truncated is not None and len(truncated) == len(items) and truncated[i]:
+            result_dict["truncated"] = True
 
         response_items.append(EncodeResult(**result_dict))
 
@@ -368,7 +373,9 @@ async def encode(
             raise error_handler.handle_inference_error(e, "Encoding") from e
 
         # Build response (quantization already done by postprocessor)
-        response_items = _build_response_items(items, results, config)
+        response_items = _build_response_items(
+            items, results, config, timing.input_truncated if timing is not None else None
+        )
 
         # Get timing info (if timing was tracked)
         timing_info: TimingInfo | None = None

@@ -85,9 +85,12 @@ class EncodeResult(TypedDict, total=False):
         dense: Dense embedding.
         sparse: Sparse embedding.
         multivector: Multi-vector embedding.
+        truncated: Present and ``True`` only when the item's text was longer
+            than the model's input window and was cut to fit before encoding.
     """
 
     id: str
     dense: DenseVector
     sparse: SparseVector
     multivector: MultiVector
+    truncated: bool

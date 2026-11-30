@@ -217,6 +217,12 @@ export interface EncodeResult {
   sparse?: SparseResult;
   /** Multi-vector embedding for late interaction models, shape [numTokens][tokenDims] */
   multivector?: Float32Array[];
+  /**
+   * `true` only when the item's text was longer than the model's input window
+   * and was cut to fit before encoding. Absent otherwise, including from
+   * servers that cannot report it.
+   */
+  truncated?: true;
   /** Server-side timing breakdown */
   timing?: TimingInfo;
   /** Request-scoped usage and settled debit, when supplied by the gateway. */
