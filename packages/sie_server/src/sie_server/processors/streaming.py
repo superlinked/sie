@@ -4982,13 +4982,23 @@ def _text_token_counter(tok: TokenizerLike) -> Callable[[str], Awaitable[int]]:
     """Count a generated text with ``tok``, without special tokens, off the event loop.
 
     The count runs on the default executor, never the grammar-compile pool, so a
-    terminal never waits behind grammar compiles.
+    terminal never waits behind grammar compiles. One counter serves one
+    request: after a count fails, every later count fails too, so a stage that
+    counts after a failed stage cannot report a partial figure as known.
     """
+    failed = False
 
     async def count_tokens(text: str) -> int:
+        nonlocal failed
+        if failed:
+            raise RuntimeError("an earlier token count of this request failed")
         if not text:
             return 0
-        return await asyncio.to_thread(lambda: len(tok.encode(text, add_special_tokens=False)))
+        try:
+            return await asyncio.to_thread(lambda: len(tok.encode(text, add_special_tokens=False)))
+        except Exception:
+            failed = True
+            raise
 
     return count_tokens
 

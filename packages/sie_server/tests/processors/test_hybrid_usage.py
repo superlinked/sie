@@ -787,6 +787,32 @@ async def test_queued_upstream_chat_reports_the_counted_reasoning_tokens(
     assert published == ("think one two " if include_reasoning else "")
 
 
+class _ReasoningRefusingTokenizer(WordTokenizer):
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        if text == "think one two ":
+            raise ValueError("cannot encode")
+        return super().encode(text, add_special_tokens)
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+async def test_a_failed_reasoning_count_stays_unknown_through_the_reasoning_wrapper(
+    hybrid: tuple, monkeypatch: pytest.MonkeyPatch, streaming: bool
+) -> None:
+    _declare(hybrid[1], chat_template_kwargs={"enable_thinking": True})
+    monkeypatch.setattr(hybrid[1], "_get_tokenizer", AsyncMock(return_value=_ReasoningRefusingTokenizer()))
+    if streaming:
+        respond(hybrid)
+    else:
+        respond(hybrid, payload=_answer())
+
+    chunks = await run(hybrid, stream=streaming)
+
+    assert chunks[-1]["finish_reason"] == "stop"
+    usage = chunks[-1]["usage"]
+    assert (usage["prompt_tokens"], usage["completion_tokens"]) == (2, 5)
+    assert "completion_tokens_details" not in usage
+
+
 async def test_queued_upstream_chat_for_a_reasoning_model_reports_zero_without_reasoning(hybrid: tuple) -> None:
     _declare(hybrid[1], chat_template_kwargs={"enable_thinking": True})
     respond(hybrid, frames=[*_frames()[1:]])
