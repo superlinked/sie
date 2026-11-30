@@ -479,6 +479,9 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
         try:
             self._post_embedding_batch([_WARMUP_TEXT], "default", None, timeout=self._startup_timeout_s)
         except requests.RequestException as exc:
+            # The engine may have exited during the request; an exited engine
+            # fails the load, a live one keeps it.
+            self._check_loaded()
             logger.warning("SGLang embedding warmup failed for %s: %s", self._model_name_or_path, exc)
 
     def _abort_failed_load(self) -> None:
