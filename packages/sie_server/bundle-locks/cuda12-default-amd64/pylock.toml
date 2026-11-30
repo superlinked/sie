@@ -437,6 +437,11 @@ sdist = { url = "https://files.pythonhosted.org/packages/d6/54/cfe61301667036ec9
 wheels = [{ url = "https://files.pythonhosted.org/packages/b3/38/89ba8ad64ae25be8de66a6d463314cf1eb366222074cfda9ee839c56a4b4/mdurl-0.1.2-py3-none-any.whl", upload-time = 2022-08-14T12:40:09Z, size = 9979, hashes = { sha256 = "84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8" } }]
 
 [[packages]]
+name = "mini-bart-g2p-snapshot"
+version = "1.0.0+0fbbf8c5"
+archive = { url = "https://huggingface.co/superlinked/sie-wheels/resolve/86d5c99b73c3574bf86a145e11185360f5e83d1b/mini_bart_g2p_snapshot-1.0.0+0fbbf8c5-py3-none-any.whl", hashes = { sha256 = "1f24568899c541796c37c10b146994c6682073fd61384507e016fa8907408194" } }
+
+[[packages]]
 name = "misaki"
 version = "0.9.4"
 sdist = { url = "https://files.pythonhosted.org/packages/1a/c7/fb01370a76585b46595a01b52f18e65c8ba6d7a313a05e5d9fff0a8e1c69/misaki-0.9.4.tar.gz", upload-time = 2025-04-05T21:57:14Z, size = 3756765, hashes = { sha256 = "3960fa3e6de179a90ee8e628446a4a4f6b8c730b6e3410999cf396189f4d9c40" } }
