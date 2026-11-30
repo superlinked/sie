@@ -131,7 +131,7 @@ class TestDenseMatchesThePostprocessor:
         assert adapter.encode(_DOCUMENTS, ["multivector"], options={"muvera": None}).dense is None
 
 
-@pytest.mark.parametrize("name", ["colqwen3", "colsmol"])
+@pytest.mark.parametrize("name", ["colqwen2", "colqwen3", "colsmol"])
 def test_a_multi_page_item_leaves_muvera_to_the_postprocessor(name: str) -> None:
     adapter, _ = _make(name, "identity-sketch")
     items = [Item(images=[_page(4), _page(6)]), Item(images=[_page(5)])]

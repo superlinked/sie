@@ -297,6 +297,92 @@ class TestColQwen2Adapter:
         assert max_active == 1
 
 
+def _seed_png(seed: int) -> dict[str, Any]:
+    """A one-pixel page whose red channel carries ``seed``."""
+    buffer = io.BytesIO()
+    PILImage.new("RGB", (1, 1), (seed, 0, 0)).save(buffer, format="PNG")
+    return {"data": buffer.getvalue(), "format": "png"}
+
+
+def _seed_processor(*, text: list[str], images: list[Any] | None = None, **_: Any) -> dict[str, torch.Tensor]:
+    if images is not None:
+        seeds = [float(image.getpixel((0, 0))[0]) for image in images]
+        return {
+            "input_ids": torch.zeros((len(seeds), 1), dtype=torch.long),
+            "pixel_values": torch.tensor([[seed] for seed in seeds]),
+            "image_grid_thw": torch.ones((len(seeds), 3), dtype=torch.long),
+        }
+    return {"input_ids": torch.tensor([[ord(c) for c in text[0]]], dtype=torch.long)}
+
+
+def _seed_forward(**batch: Any) -> torch.Tensor:
+    """Three token rows per page derived from its seed; one row per text id, negated."""
+    if "pixel_values" in batch:
+        pixels = batch["pixel_values"]
+        seeds = pixels.reshape(len(pixels), -1)[:, 0]
+        rows = torch.arange(3, dtype=torch.float32).reshape(1, 3, 1)
+        return seeds.reshape(-1, 1, 1) + rows / 10 + torch.zeros(1, 1, 4)
+    ids = batch["input_ids"][0].float()
+    return (-ids).reshape(1, -1, 1).expand(1, len(ids), 4).clone()
+
+
+class TestColQwen2DocumentBatches:
+    """Document batches through the real ``encode`` with a stub processor and model."""
+
+    @pytest.fixture
+    def adapter(self) -> ColQwen2Adapter:
+        adapter = ColQwen2Adapter("vidore/colqwen2.5-v0.2", token_dim=4)
+        adapter._device = "cpu"
+        adapter._multivector_dim = 4
+        adapter._processor = _seed_processor
+        adapter._model = _seed_forward
+        return adapter
+
+    @staticmethod
+    def _alone(adapter: ColQwen2Adapter, item: Item, *, is_query: bool = False) -> np.ndarray:
+        output = adapter.encode([item], ["multivector"], is_query=is_query)
+        assert output.multivector is not None
+        return output.multivector[0]
+
+    def _assert_positional(self, adapter: ColQwen2Adapter, items: list[Item], *, is_query: bool = False) -> None:
+        output = adapter.encode(items, ["multivector"], is_query=is_query)
+        assert output.multivector is not None
+        assert len(output.multivector) == len(items)
+        for item, vectors in zip(items, output.multivector, strict=True):
+            np.testing.assert_array_equal(vectors, self._alone(adapter, item, is_query=is_query))
+
+    def test_mixed_batch_returns_each_item_at_its_position(self, adapter: ColQwen2Adapter) -> None:
+        items = [
+            Item(images=[_seed_png(7)]),
+            Item(text="a text page"),
+            Item(images=[_seed_png(3)]),
+            Item(text="b"),
+        ]
+        self._assert_positional(adapter, items)
+
+    def test_item_with_two_images_returns_one_multivector(self, adapter: ColQwen2Adapter) -> None:
+        items = [Item(images=[_seed_png(4), _seed_png(6)]), Item(text="c"), Item(images=[_seed_png(5)])]
+        output = adapter.encode(items, ["multivector"])
+        assert output.multivector is not None
+        assert len(output.multivector) == len(items)
+        first, second = (
+            self._alone(adapter, Item(images=[_seed_png(4)])),
+            self._alone(adapter, Item(images=[_seed_png(6)])),
+        )
+        np.testing.assert_array_equal(output.multivector[0], np.concatenate([first, second]))
+        np.testing.assert_array_equal(output.multivector[1], self._alone(adapter, items[1]))
+        np.testing.assert_array_equal(output.multivector[2], self._alone(adapter, items[2]))
+
+    def test_image_only_batch_is_unchanged(self, adapter: ColQwen2Adapter) -> None:
+        self._assert_positional(adapter, [Item(images=[_seed_png(seed)]) for seed in (9, 2, 6)])
+
+    def test_text_only_document_batch_is_unchanged(self, adapter: ColQwen2Adapter) -> None:
+        self._assert_positional(adapter, [Item(text="first"), Item(text="second page")])
+
+    def test_query_batch_is_unchanged(self, adapter: ColQwen2Adapter) -> None:
+        self._assert_positional(adapter, [Item(text="where"), Item(text="is the table")], is_query=True)
+
+
 class TestColQwen3Adapter:
     """Tests for ColQwen3Adapter with mocked model."""
 
