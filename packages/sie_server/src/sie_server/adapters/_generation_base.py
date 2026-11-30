@@ -937,7 +937,8 @@ async def apply_visible_stop(
             if index in stopped:
                 text, logprobs, tool_call_delta = "", None, None
             else:
-                buffer = held.pop(index, "") + text
+                prior = held.pop(index, "")
+                buffer = prior + text
                 match = _first_stop(buffer, sequences)
                 # A partial sequence that starts before the match may still complete and win.
                 undecided = len(buffer) - (0 if closing else _partial_stop_length(buffer, sequences))
@@ -949,7 +950,7 @@ async def apply_visible_stop(
                     text = buffer[:undecided]
                     if undecided < len(buffer):
                         held[index] = buffer[undecided:]
-                if text != chunk.text_delta:
+                if prior or text != chunk.text_delta:
                     logprobs = None
             finish_reason = chunk.finish_reason
             if finish_reason in ("length", "tool_calls") and (
@@ -962,8 +963,12 @@ async def apply_visible_stop(
             if chunk.done:
                 # A choice that never sent its own finish still owns its held text.
                 for other, rest in sorted(held.items()):
-                    yield GenerationChunk(text_delta=rest, is_first=not emitted_text, choice_index=other)
-                    emitted_text = True
+                    if (match := _first_stop(rest, sequences)) >= 0:
+                        rest = rest[:match]
+                        stopped.add(other)
+                    if rest:
+                        yield GenerationChunk(text_delta=rest, is_first=not emitted_text, choice_index=other)
+                        emitted_text = True
                 held.clear()
             rewritten = replace(
                 chunk,

@@ -951,3 +951,28 @@ async def test_visible_stop_without_a_sequence_passes_through_and_closes_the_sou
 
     assert first.text_delta == "answer"
     assert source.closed
+
+
+@pytest.mark.asyncio
+async def test_visible_stop_drops_logprobs_when_held_text_is_released() -> None:
+    out = await _visible_stop(
+        GenerationChunk(text_delta="x", logprobs=({"token": "x1"},)),
+        GenerationChunk(text_delta="x", logprobs=({"token": "x2"},)),
+        _done(),
+        stop=["xy"],
+    )
+
+    assert [(chunk.text_delta, chunk.logprobs) for chunk in out[:2]] == [("", None), ("x", None)]
+    assert "".join(chunk.text_delta for chunk in out) == "xx"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("held", "expected"), [("ab", "a"), ("a", "a")])
+async def test_visible_stop_resolves_another_choice_held_text_at_the_terminal(held: str, expected: str) -> None:
+    out = await _visible_stop(
+        GenerationChunk(text_delta=held, choice_index=1),
+        _done(),
+        stop=["abc", "b"],
+    )
+
+    assert "".join(chunk.text_delta for chunk in out if chunk.choice_index == 1) == expected
