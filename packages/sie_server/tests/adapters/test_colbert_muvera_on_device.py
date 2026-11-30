@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -195,3 +196,31 @@ def test_expanded_queries_match_the_postprocessor(name: str, variant: str) -> No
     # Every query is padded to the same length with expansion tokens, which are kept.
     assert len({len(vectors) for vectors in output.multivector}) == 1
     _assert_matches_postprocessor(output, muvera, is_query=True)
+
+
+@pytest.mark.parametrize("name", sorted(_ADAPTERS))
+def test_scoring_does_not_encode_muvera(name: str) -> None:
+    adapter, muvera = _make(name, "ams8")
+    documents = [Item(text=text) for text in _DOCUMENTS]
+    expected = adapter.score(Item(text=_QUERIES[0]), documents)
+
+    with patch.object(muvera, "encode_device", wraps=muvera.encode_device) as encode_device:
+        scores = adapter.score(Item(text=_QUERIES[0]), documents, options={"muvera": {}})
+        pairs = adapter.score_pairs([Item(text=_QUERIES[0])] * len(documents), documents, options={"muvera": {}})
+
+    encode_device.assert_not_called()
+    np.testing.assert_array_equal(scores, expected)
+    np.testing.assert_array_equal(pairs.scores, expected)
+
+
+def test_scoring_ignores_muvera_sized_for_another_token_width() -> None:
+    """Without a projection, the output keeps the hidden width; MUVERA is built for ``token_dim``."""
+    adapter = _colbert(flash=False, expansion=False, variant="ams8")
+    adapter._linear = None
+    adapter._actual_token_dim = _HIDDEN
+    adapter.get_postprocessors()
+    documents = [Item(text=text) for text in _DOCUMENTS]
+
+    scores = adapter.score(Item(text=_QUERIES[0]), documents, options={"muvera": {}})
+
+    np.testing.assert_array_equal(scores, adapter.score(Item(text=_QUERIES[0]), documents))

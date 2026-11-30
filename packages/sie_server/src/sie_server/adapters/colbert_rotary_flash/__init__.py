@@ -461,6 +461,8 @@ class ColBERTRotaryFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
             List of MaxSim scores, one per item.
         """
         self._check_loaded()
+        # MaxSim reads only the multivectors, so the encodes skip MUVERA.
+        options = {**(options or {}), "muvera": None}
 
         # Encode query
         query_output = self.encode(

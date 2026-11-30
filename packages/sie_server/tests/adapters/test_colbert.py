@@ -970,8 +970,8 @@ class TestColBERTScorePairsOptions:
         with patch.object(adapter, "encode", side_effect=[query_output, doc_output]) as encode:
             adapter.score(Item(text="q"), [Item(text="d")], options=_ENCODE_OPTIONS)
 
-        assert encode.call_args_list[0].kwargs["options"] == _ENCODE_OPTIONS
-        assert encode.call_args_list[1].kwargs["options"] == _ENCODE_OPTIONS
+        assert encode.call_args_list[0].kwargs["options"] == {**_ENCODE_OPTIONS, "muvera": None}
+        assert encode.call_args_list[1].kwargs["options"] == {**_ENCODE_OPTIONS, "muvera": None}
 
     def test_rotary_flash_runtime_lengths_are_capacity_bounded(self) -> None:
         adapter = ColBERTRotaryFlashAdapter(
