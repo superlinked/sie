@@ -27,7 +27,7 @@ import numpy as np
 import torch
 
 from sie_server.adapters._base_adapter import BaseAdapter
-from sie_server.adapters._multivector import maxsim_scores
+from sie_server.adapters._multivector import maxsim_scores, muvera_on_device
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._transformers_compat import install_transformers_security_fixes
 from sie_server.adapters._types import ComputePrecision
@@ -60,7 +60,7 @@ class ColPaliAdapter(BaseAdapter):
         inputs=("text", "image"),
         outputs=("multivector", "score"),
         multivector_dim=128,
-        unload_fields=("_model", "_processor"),
+        unload_fields=("_model", "_processor", "_muvera"),
         default_preprocessor="image",
     )
 
@@ -102,6 +102,7 @@ class ColPaliAdapter(BaseAdapter):
 
         self._model: ColPaliForRetrieval | None = None
         self._processor: ColPaliProcessor | None = None
+        self._muvera: MuveraPostprocessor | None = None
         # from_pretrained kwargs captured at load() so the preprocessor factory
         # can rebuild an identical processor per pool thread (#2098).
         self._processor_load_kwargs: dict[str, Any] = {}
@@ -317,32 +318,43 @@ class ColPaliAdapter(BaseAdapter):
 
         self._validate_output_types(output_types)
 
+        muvera = muvera_on_device(self._muvera, self._device, options)
+
         # Check if we have preprocessed items with pixel_values
         if prepared_items and not is_query and self._has_prepared_pixel_values(prepared_items):
-            return self._encode_prepared_batch(items, prepared_items, is_query=is_query)
+            return self._encode_prepared_batch(items, prepared_items, is_query=is_query, muvera=muvera)
 
         # Fallback: process items individually (original behavior)
         multivector_list = []
+        fdes = []
         for item in items:
-            embedding = self._encode_single_item(item, is_query=is_query)
+            embedding, fde = self._encode_single_item(item, is_query=is_query, muvera=muvera)
             multivector_list.append(embedding)
+            fdes.append(fde)
 
-        return EncodeOutput(
+        output = EncodeOutput(
             multivector=multivector_list,
             batch_size=len(items),
             is_query=is_query,
             multivector_token_dim=self._multivector_dim,
         )
+        if muvera is not None and items:
+            output.dense = np.stack([fde for fde in fdes if fde is not None])
+            output.dense_dim = muvera.target_dim
+        return output
 
-    def _encode_single_item(self, item: Any, *, is_query: bool) -> np.ndarray:
+    def _encode_single_item(
+        self, item: Any, *, is_query: bool, muvera: MuveraPostprocessor | None = None
+    ) -> tuple[np.ndarray, np.ndarray | None]:
         """Encode a single item (text or image).
 
         Args:
             item: Item with text or images.
             is_query: Whether this is a query (text) or document (image).
+            muvera: If given, also encode the item's MUVERA vector on the model's device.
 
         Returns:
-            Numpy array of shape [num_tokens, 128].
+            Numpy array of shape [num_tokens, 128], and the MUVERA vector or None.
         """
         # Item is a TypedDict (dict) - no instance check needed
         has_text = item.text is not None
@@ -354,11 +366,11 @@ class ColPaliAdapter(BaseAdapter):
         # For queries, prefer text; for documents, prefer images. The top guard
         # guarantees has_text once we get past has_images.
         if is_query and has_text:
-            return self._encode_text(item.text)
+            return self._encode_text(item.text, is_query=is_query, muvera=muvera)
         if has_images:
             pil_images = self._load_images(item)
-            return self._encode_images(pil_images)
-        return self._encode_text(item.text)
+            return self._encode_images(pil_images, is_query=is_query, muvera=muvera)
+        return self._encode_text(item.text, is_query=is_query, muvera=muvera)
 
     def _load_images(self, item: Any) -> list[Image.Image]:
         """Load images from item into PIL Images.
@@ -373,15 +385,20 @@ class ColPaliAdapter(BaseAdapter):
         # non-bytes or undecodable payloads, and converts to RGB.
         return [decode_image(img_input, image_index=j) for j, img_input in enumerate(item.images or [])]
 
-    def _encode_images(self, images: list[Image.Image]) -> np.ndarray:
+    def _encode_images(
+        self, images: list[Image.Image], *, is_query: bool = False, muvera: MuveraPostprocessor | None = None
+    ) -> tuple[np.ndarray, np.ndarray | None]:
         """Encode document images into multi-vector embeddings.
 
         Args:
             images: List of PIL Images (document pages).
+            is_query: Whether the item is a query (MUVERA sums rather than averages).
+            muvera: If given, also encode the MUVERA vector on the model's device.
 
         Returns:
             Numpy array of shape [num_patches, 128] for first image.
             If multiple images, returns concatenated patches.
+            Also the MUVERA vector of those patches, or None.
         """
         assert self._model is not None
         assert self._processor is not None
@@ -401,35 +418,33 @@ class ColPaliAdapter(BaseAdapter):
             if self._normalize:
                 embeddings = functional.normalize(embeddings, p=2, dim=-1)
 
-        # For single image, return [num_patches, 128]
-        # For multiple images, concatenate patches
-        if len(images) == 1:
-            result = embeddings[0].float().cpu().numpy()
-        else:
-            # Concatenate all image patches
-            all_patches = []
-            for i in range(len(images)):
-                all_patches.append(embeddings[i].float().cpu().numpy())
-            result = np.concatenate(all_patches, axis=0)
+        # One image gives [num_patches, 128]; several give their patches concatenated.
+        patches = embeddings.flatten(0, 1).float()
+        result = patches.cpu().numpy()
+        fde = None if muvera is None else muvera.encode_device([patches], is_query=is_query)[0].cpu().numpy()
 
         # Free GPU memory from intermediate tensors to prevent OOM on
         # subsequent batches (L4 22GB GPUs are tight for VLM models).
         # `outputs` must be dropped too: it pins embeddings (and any
         # past_key_values), making empty_cache a no-op otherwise (#2144).
-        del outputs, embeddings, batch
+        del outputs, embeddings, batch, patches
         if self._device and self._device.startswith("cuda"):
             torch.cuda.empty_cache()
 
-        return result
+        return result, fde
 
-    def _encode_text(self, text: str) -> np.ndarray:
+    def _encode_text(
+        self, text: str, *, is_query: bool = True, muvera: MuveraPostprocessor | None = None
+    ) -> tuple[np.ndarray, np.ndarray | None]:
         """Encode text query into multi-vector embeddings.
 
         Args:
             text: Query text string.
+            is_query: Whether the item is a query (MUVERA sums rather than averages).
+            muvera: If given, also encode the MUVERA vector on the model's device.
 
         Returns:
-            Numpy array of shape [num_tokens, 128].
+            Numpy array of shape [num_tokens, 128], and its MUVERA vector or None.
         """
         assert self._model is not None
         assert self._processor is not None
@@ -449,11 +464,13 @@ class ColPaliAdapter(BaseAdapter):
             if self._normalize:
                 embeddings = functional.normalize(embeddings, p=2, dim=-1)
 
-        result = embeddings[0].float().cpu().numpy()
+        tokens = embeddings[0].float()
+        result = tokens.cpu().numpy()
+        fde = None if muvera is None else muvera.encode_device([tokens], is_query=is_query)[0].cpu().numpy()
         # Drop the ModelOutput before returning so no KV cache / activation
         # tensors outlive the request (#2144).
-        del outputs, embeddings, batch
-        return result
+        del outputs, embeddings, batch, tokens
+        return result, fde
 
     def _has_prepared_pixel_values(self, prepared_items: list[Any]) -> bool:
         """Check if prepared items have valid pixel_values for batched inference.
@@ -484,6 +501,7 @@ class ColPaliAdapter(BaseAdapter):
         prepared_items: list[Any],
         *,
         is_query: bool,
+        muvera: MuveraPostprocessor | None = None,
     ) -> EncodeOutput:
         """Encode a batch of images using preprocessed pixel_values.
 
@@ -494,6 +512,7 @@ class ColPaliAdapter(BaseAdapter):
             items: Original Item objects (for IDs).
             prepared_items: PreparedItem objects with ImagePayload.pixel_values.
             is_query: Whether items are queries.
+            muvera: If given, also encode the MUVERA vectors on the model's device.
 
         Returns:
             EncodeOutput with multivector embeddings.
@@ -538,17 +557,16 @@ class ColPaliAdapter(BaseAdapter):
                 embeddings = functional.normalize(embeddings, p=2, dim=-1)
 
         # Build multivector list for each item
-        multivector_list = []
-        for i in range(len(items)):
-            emb = embeddings[i].float().cpu().numpy()
-            multivector_list.append(emb)
+        tokens = [embeddings[i].float() for i in range(len(items))]
+        multivector_list = [emb.cpu().numpy() for emb in tokens]
+        dense = None if muvera is None else muvera.encode_device(tokens, is_query=is_query).cpu().numpy()
 
         # Free GPU memory from intermediate tensors to prevent OOM on
         # subsequent batches (L4 22GB GPUs are tight for VLM models).
         # `outputs` must be in the del: the ModelOutput pins embeddings (and
         # any past_key_values), so empty_cache reclaimed nothing while it was
         # live — the ~92 GiB accumulation of #2144.
-        del outputs, embeddings, batch_pixel_values, input_ids, attention_mask
+        del outputs, embeddings, batch_pixel_values, input_ids, attention_mask, tokens
         if self._device and self._device.startswith("cuda"):
             torch.cuda.empty_cache()
 
@@ -557,6 +575,8 @@ class ColPaliAdapter(BaseAdapter):
             batch_size=len(items),
             is_query=is_query,
             multivector_token_dim=self._multivector_dim,
+            dense=dense,
+            dense_dim=None if muvera is None else muvera.target_dim,
         )
 
     def score(
@@ -616,7 +636,8 @@ class ColPaliAdapter(BaseAdapter):
     def get_postprocessors(self) -> dict[str, Any]:
         """Return the configured MUVERA multivector-to-dense postprocessor."""
         config = MuveraConfig(**self._muvera_config) if self._muvera_config else MuveraConfig()
-        return {"muvera": MuveraPostprocessor(token_dim=self._multivector_dim, config=config)}
+        self._muvera = MuveraPostprocessor(token_dim=self._multivector_dim, config=config)
+        return {"muvera": self._muvera}
 
     def get_preprocessor(self) -> Any:
         """Return text AND image preprocessors (registered by modality).

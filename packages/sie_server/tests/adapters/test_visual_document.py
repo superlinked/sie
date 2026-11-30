@@ -427,11 +427,13 @@ class TestColQwen3Adapter:
         def fake_load_images(item: Any) -> list[Any]:
             return [f"img-{item.text}"] * (1 if item.images else 0)
 
-        def fake_encode_images(images: list[Any]) -> list[np.ndarray]:
-            return [np.full((2, 4), float(i + 100), dtype=np.float32) for i, _ in enumerate(images)]
+        def fake_encode_images(images: list[Any], **_: Any) -> tuple[list[np.ndarray], list[None]]:
+            return [np.full((2, 4), float(i + 100), dtype=np.float32) for i, _ in enumerate(images)], [None] * len(
+                images
+            )
 
-        def fake_encode_text(text: str) -> tuple[np.ndarray, int]:
-            return np.full((1, 4), float(hash(text) % 1000), dtype=np.float32), len(text) + 10
+        def fake_encode_text(text: str, **_: Any) -> tuple[np.ndarray, int, None]:
+            return np.full((1, 4), float(hash(text) % 1000), dtype=np.float32), len(text) + 10, None
 
         adapter._load_images = fake_load_images  # type: ignore[method-assign]
         adapter._encode_images = fake_encode_images  # type: ignore[method-assign]
@@ -468,7 +470,7 @@ class TestColQwen3Adapter:
             np.full((5, 4), 2.0, dtype=np.float32),
             np.full((7, 4), 3.0, dtype=np.float32),
         ]
-        adapter._encode_images = lambda images: per_image  # type: ignore[method-assign]
+        adapter._encode_images = lambda images, **_: (per_image, [None] * len(per_image))  # type: ignore[method-assign]
 
         items = [Item(images=[{"data": b"x", "format": "png"}] * 3)]
         out = adapter.encode(items, output_types=["multivector"])
@@ -485,7 +487,7 @@ class TestColQwen3Adapter:
     def test_captioned_images_do_not_process_text(self, processed_adapter: ColQwen3Adapter) -> None:
         processed_adapter._load_images = MagicMock(return_value=[MagicMock()])
         image_vectors = np.ones((7, 4), dtype=np.float32)
-        processed_adapter._encode_images = MagicMock(return_value=[image_vectors])
+        processed_adapter._encode_images = MagicMock(return_value=([image_vectors], [None]))
         out = processed_adapter.encode([Item(text="ignored caption", images=[{"data": b"x"}])], ["multivector"])
         assert out.extra["input_token_counts"] == [0]
         assert out.multivector is not None
@@ -641,11 +643,13 @@ class TestColSmolAdapter:
 
         adapter._load_images = lambda item: ["img"] * (1 if item.images else 0)  # type: ignore[method-assign]
 
-        def fake_encode_images(images: list[Any]) -> list[np.ndarray]:
-            return [np.full((2, 4), float(i + 100), dtype=np.float32) for i, _ in enumerate(images)]
+        def fake_encode_images(images: list[Any], **_: Any) -> tuple[list[np.ndarray], list[None]]:
+            return [np.full((2, 4), float(i + 100), dtype=np.float32) for i, _ in enumerate(images)], [None] * len(
+                images
+            )
 
-        def fake_encode_text(text: str) -> np.ndarray:
-            return np.full((1, 4), float(hash(text) % 1000), dtype=np.float32)
+        def fake_encode_text(text: str, **_: Any) -> tuple[np.ndarray, None]:
+            return np.full((1, 4), float(hash(text) % 1000), dtype=np.float32), None
 
         adapter._encode_images = fake_encode_images  # type: ignore[method-assign]
         adapter._encode_text = fake_encode_text  # type: ignore[method-assign]

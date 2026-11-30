@@ -39,7 +39,7 @@ import torch
 from torch.nn import functional as F
 
 from sie_server.adapters._base_adapter import BaseAdapter
-from sie_server.adapters._multivector import maxsim_scores
+from sie_server.adapters._multivector import maxsim_scores, muvera_on_device
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._transformers_compat import install_transformers_security_fixes
 from sie_server.adapters._types import ComputePrecision
@@ -125,7 +125,7 @@ class ColSmolAdapter(BaseAdapter):
         inputs=("text", "image"),
         outputs=("multivector", "score"),
         multivector_dim=128,
-        unload_fields=("_model", "_processor"),
+        unload_fields=("_model", "_processor", "_muvera"),
         default_preprocessor="image",
     )
 
@@ -174,6 +174,7 @@ class ColSmolAdapter(BaseAdapter):
         self._tokenizer_lock = threading.Lock()
         self._device: str | None = None
         self._muvera_config = muvera_config
+        self._muvera: MuveraPostprocessor | None = None
         self._multivector_dim: int = token_dim
 
     def load(self, device: str) -> None:
@@ -273,19 +274,30 @@ class ColSmolAdapter(BaseAdapter):
     ) -> EncodeOutput:
         self._check_loaded()
         self._validate_output_types(output_types)
+        muvera = muvera_on_device(self._muvera, self._device, options)
+        fdes: list[np.ndarray | None] = [None] * len(items)
 
         if is_query:
             multivector_list: list[np.ndarray] = []
-            for item in items:
+            for idx, item in enumerate(items):
                 if item.text is None:
                     raise ValueError(_ERR_NO_INPUT)
-                multivector_list.append(self._encode_text(item.text))
-            return EncodeOutput(
+                multivector, fdes[idx] = self._encode_text(item.text, is_query=True, muvera=muvera)
+                multivector_list.append(multivector)
+            output = EncodeOutput(
                 multivector=multivector_list,
                 batch_size=len(items),
                 is_query=is_query,
                 multivector_token_dim=self._multivector_dim,
             )
+            if muvera is not None and items:
+                output.dense = np.stack([fde for fde in fdes if fde is not None])
+                output.dense_dim = muvera.target_dim
+            return output
+
+        # An item of several pages is encoded from their concatenation, so the postprocessor does it.
+        if any(item.images is not None and len(item.images) > 1 for item in items):
+            muvera = None
 
         # Preallocate by index so output order matches input order regardless of
         # text/image mix, and so multi-image items collapse to one multivector.
@@ -299,27 +311,32 @@ class ColSmolAdapter(BaseAdapter):
                 all_images.extend(images)
                 image_slots.append((idx, len(images)))
             elif item.text is not None:
-                results[idx] = self._encode_text(item.text)
+                results[idx], fdes[idx] = self._encode_text(item.text, is_query=False, muvera=muvera)
             else:
                 raise ValueError(_ERR_NO_INPUT)
 
         if all_images:
-            per_image_mvs = self._encode_images(all_images)
+            per_image_mvs, per_image_fdes = self._encode_images(all_images, muvera=muvera)
             cursor = 0
             for idx, count in image_slots:
                 segment = per_image_mvs[cursor : cursor + count]
+                fdes[idx] = per_image_fdes[cursor]
                 cursor += count
                 results[idx] = segment[0] if count == 1 else np.concatenate(segment, axis=0)
 
         multivector_list = [mv for mv in results if mv is not None]
         assert len(multivector_list) == len(items)
 
-        return EncodeOutput(
+        output = EncodeOutput(
             multivector=multivector_list,
             batch_size=len(items),
             is_query=is_query,
             multivector_token_dim=self._multivector_dim,
         )
+        if muvera is not None and items:
+            output.dense = np.stack([fde for fde in fdes if fde is not None])
+            output.dense_dim = muvera.target_dim
+        return output
 
     # ------------------------------------------------------------------
     # Image encoding
@@ -330,8 +347,10 @@ class ColSmolAdapter(BaseAdapter):
         # non-bytes or undecodable payloads, and converts to RGB.
         return [decode_image(img_input, image_index=j) for j, img_input in enumerate(item.images or [])]
 
-    def _encode_images(self, images: list[PILImage.Image]) -> list[np.ndarray]:
-        """Encode a batch of images and return per-image multi-vectors."""
+    def _encode_images(
+        self, images: list[PILImage.Image], *, muvera: MuveraPostprocessor | None = None
+    ) -> tuple[list[np.ndarray], list[np.ndarray | None]]:
+        """Encode a batch of images and return per-image multi-vectors, and their MUVERA vectors if ``muvera``."""
         assert self._model is not None
         assert self._processor is not None
 
@@ -350,22 +369,28 @@ class ColSmolAdapter(BaseAdapter):
             if self._normalize:
                 embeddings = F.normalize(embeddings, p=2, dim=-1)
 
-        results = [embeddings[i].float().cpu().numpy() for i in range(embeddings.shape[0])]
+        tokens = [embeddings[i].float() for i in range(embeddings.shape[0])]
+        results = [row.cpu().numpy() for row in tokens]
+        fdes: list[np.ndarray | None] = [None] * len(tokens)
+        if muvera is not None:
+            fdes = list(muvera.encode_device(tokens, is_query=False).cpu().numpy())
 
         # Free GPU memory between batches to prevent OOM on subsequent calls
         # (L4 22GB GPUs are tight for VLM models).
-        del embeddings, batch
+        del embeddings, batch, tokens
         if self._device and self._device.startswith("cuda"):
             torch.cuda.empty_cache()
 
-        return results
+        return results, fdes
 
     # ------------------------------------------------------------------
     # Text encoding
     # ------------------------------------------------------------------
 
-    def _encode_text(self, text: str) -> np.ndarray:
-        """Encode a single text query with the query-augmentation suffix."""
+    def _encode_text(
+        self, text: str, *, is_query: bool = True, muvera: MuveraPostprocessor | None = None
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        """Encode a single text with the query-augmentation suffix, and its MUVERA vector if ``muvera``."""
         assert self._model is not None
         assert self._processor is not None
 
@@ -383,13 +408,15 @@ class ColSmolAdapter(BaseAdapter):
             if self._normalize:
                 embeddings = F.normalize(embeddings, p=2, dim=-1)
 
-        result = embeddings[0].float().cpu().numpy()
+        tokens = embeddings[0].float()
+        result = tokens.cpu().numpy()
+        fde = None if muvera is None else muvera.encode_device([tokens], is_query=is_query)[0].cpu().numpy()
 
-        del embeddings, batch
+        del embeddings, batch, tokens
         if self._device and self._device.startswith("cuda"):
             torch.cuda.empty_cache()
 
-        return result
+        return result, fde
 
     # ------------------------------------------------------------------
     # Scoring
@@ -438,7 +465,8 @@ class ColSmolAdapter(BaseAdapter):
     def get_postprocessors(self) -> dict[str, Any]:
         """Return the configured MUVERA multivector-to-dense postprocessor."""
         config = MuveraConfig(**self._muvera_config) if self._muvera_config else MuveraConfig()
-        return {"muvera": MuveraPostprocessor(token_dim=self._multivector_dim, config=config)}
+        self._muvera = MuveraPostprocessor(token_dim=self._multivector_dim, config=config)
+        return {"muvera": self._muvera}
 
     def get_preprocessor(self) -> Any:
         # ColSmol uses the Idefics3Processor, which requires the visual prompt
