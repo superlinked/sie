@@ -12,10 +12,12 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
+import requests
 from sie_server.adapters.sglang import _memory, _server
 from sie_server.adapters.sglang._server import STARTUP_TIMEOUT_S as _STARTUP_TIMEOUT_S
 from sie_server.adapters.sglang._server import parse_device_index
 from sie_server.adapters.sglang.embedding import SGLangEmbeddingAdapter
+from sie_server.core.model_loader import _run_load_with_markers
 from sie_server.types.inputs import Item
 
 # Create a random generator for tests
@@ -203,6 +205,90 @@ class TestSGLangEmbeddingAdapter:
         call_kwargs = mock_popen.call_args[1]
         env = call_kwargs.get("env", {})
         assert env.get("CUDA_VISIBLE_DEVICES") == "1"
+
+    @patch("sie_server.adapters.sglang.embedding.load_tokenizer")
+    @patch("sie_server.adapters.sglang.embedding.requests.post")
+    @patch("sie_server.adapters.sglang._server.subprocess.Popen")
+    @patch("sie_server.adapters.sglang._server.requests.get")
+    @patch("sie_server.adapters.sglang._server.find_free_port")
+    def test_model_load_embeds_once_before_ready(
+        self,
+        mock_find_port: MagicMock,
+        mock_requests_get: MagicMock,
+        mock_popen: MagicMock,
+        mock_post: MagicMock,
+        mock_load_tokenizer: MagicMock,
+    ) -> None:
+        """The first request's one-time set-up runs inside the model load."""
+        mock_find_port.return_value = 30000
+        mock_popen.return_value.poll.return_value = None
+        mock_requests_get.return_value = MagicMock(status_code=200)
+        mock_post.return_value = MagicMock(status_code=200, json=lambda: {"data": [{"embedding": [1.0], "index": 0}]})
+
+        adapter = SGLangEmbeddingAdapter("test-model", normalize=False, embed_concurrency=1)
+        _run_load_with_markers("test-model", "cuda:0", adapter)
+
+        mock_load_tokenizer.assert_called_once()
+        mock_post.assert_called_once()
+        assert mock_post.call_args.args[0] == "http://localhost:30000/v1/embeddings"
+        assert mock_post.call_args.kwargs["json"]["model"] == "default"
+        assert mock_post.call_args.kwargs["timeout"] == adapter._startup_timeout_s
+
+        adapter.encode([Item(text="hello")], output_types=["dense"])
+
+        mock_load_tokenizer.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "outcome",
+        [
+            requests.ConnectionError("refused"),
+            requests.ReadTimeout("slow"),
+            MagicMock(status_code=500, text="boom", raise_for_status=MagicMock(side_effect=requests.HTTPError("500"))),
+        ],
+    )
+    @patch("sie_server.adapters.sglang.embedding.load_tokenizer")
+    @patch("sie_server.adapters.sglang.embedding.requests.post")
+    @patch("sie_server.adapters.sglang._server.subprocess.Popen")
+    @patch("sie_server.adapters.sglang._server.requests.get")
+    @patch("sie_server.adapters.sglang._server.find_free_port")
+    def test_model_load_survives_a_failed_warmup(
+        self,
+        mock_find_port: MagicMock,
+        mock_requests_get: MagicMock,
+        mock_popen: MagicMock,
+        mock_post: MagicMock,
+        mock_load_tokenizer: MagicMock,
+        outcome: object,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        mock_find_port.return_value = 30000
+        mock_popen.return_value.poll.return_value = None
+        mock_requests_get.return_value = MagicMock(status_code=200)
+        if isinstance(outcome, Exception):
+            mock_post.side_effect = outcome
+        else:
+            mock_post.return_value = outcome
+
+        adapter = SGLangEmbeddingAdapter("test-model", embed_concurrency=1)
+        with caplog.at_level("WARNING", logger="sie_server.adapters.sglang.embedding"):
+            _run_load_with_markers("test-model", "cuda:0", adapter)
+
+        mock_load_tokenizer.assert_called_once()
+        mock_post.assert_called_once()
+        assert adapter._server_url == "http://localhost:30000"
+        assert "embedding warmup failed" in caplog.text
+
+    @patch("sie_server.adapters.sglang.embedding.requests.post")
+    def test_warmup_refuses_an_exited_engine(self, mock_post: MagicMock) -> None:
+        adapter = SGLangEmbeddingAdapter("test-model")
+        adapter._server_url = "http://localhost:30000"
+        adapter._process = MagicMock()
+        adapter._process.poll.return_value = 1
+
+        with pytest.raises(RuntimeError):
+            adapter.warmup()
+
+        mock_post.assert_not_called()
 
     @patch("sie_server.adapters.sglang.embedding.requests.post")
     def test_encode(self, mock_post: MagicMock) -> None:

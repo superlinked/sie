@@ -60,6 +60,8 @@ _EMBED_CONCURRENCY_ENV = "SIE_SGLANG_EMBED_CONCURRENCY"
 _DEFAULT_EMBED_CONCURRENCY = 8
 
 
+_WARMUP_TEXT = "Hello"
+
 _EMBED_READ_TIMEOUT_S = 60.0
 """Read cap for one embedding POST.
 
@@ -297,7 +299,7 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
         self._output_file: tempfile._TemporaryFileWrapper | None = None
         # Lazy, weights-free tokenizer used ONLY for exact §7.3 input-token
         # metering (see ``_get_metering_tokenizer`` / ``_stamp_input_token_counts``).
-        # Loaded on first ``encode`` and cached; a load failure leaves the
+        # Loaded by ``warmup`` (or the first ``encode``) and cached; a load failure leaves the
         # counts absent rather than failing inference.
         self._metering_tokenizer_obj: Any = None
         self._metering_tokenizer_loaded: bool = False
@@ -465,6 +467,19 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
             self._server_url,
             self._embed_concurrency,
         )
+
+    def warmup(self) -> None:
+        self._check_loaded()
+        # SGLang's own startup warmup posts to /encode, never to the
+        # /v1/embeddings route this adapter serves, and the token-count
+        # tokenizer loads on first use. Both would otherwise land on the first
+        # request after the model reports ready.
+        with self._tokenizer_guard():
+            self._get_metering_tokenizer()
+        try:
+            self._post_embedding_batch([_WARMUP_TEXT], "default", None, timeout=self._startup_timeout_s)
+        except requests.RequestException as exc:
+            logger.warning("SGLang embedding warmup failed for %s: %s", self._model_name_or_path, exc)
 
     def _abort_failed_load(self) -> None:
         """Tear down a partially-started child + reset state after a failed load.
@@ -767,6 +782,8 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
         texts: list[str],
         model_name: str,
         session: requests.Session | None,
+        *,
+        timeout: float | None = None,
     ) -> np.ndarray:
         """POST one (possibly sharded) batch of texts and return its embeddings."""
         poster = session.post if session is not None else requests.post
@@ -777,7 +794,7 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
                 "input": texts,
                 "encoding_format": "float",
             },
-            timeout=self._request_read_timeout_s,
+            timeout=self._request_read_timeout_s if timeout is None else timeout,
         )
         if response.status_code != 200:
             _raise_for_window_refusal(response)
