@@ -789,15 +789,16 @@ class CudaGraphRunner:
 
 
 def segment_ids(input_ids: torch.Tensor, config: Any) -> torch.Tensor:
-    """The segment ids of gliclass ``_create_segment_ids``, without host reads.
+    """The segment ids of a gliclass uni-encoder row, without host reads.
 
-    gliclass marks the text from its first text token with 1 and, when a row
-    has an example token, everything from ``argmin`` of the example mask with
-    2 (``argmin`` finds the first position that is not an example token,
-    usually 0). This reproduces that exactly with tensor operations.
+    Labels are 0, the text from its first text token 1 and, when a row has an
+    example token, everything from the first example token 2. gliclass
+    ``_create_segment_ids`` takes ``argmin`` of the example mask, the first
+    position that is not an example token, usually 0, and so marks the whole
+    row 2; the adapter uses these ids in its place.
     """
     example_mask = input_ids == config.example_token_index
-    example_start = example_mask.int().argmin(dim=-1)
+    example_start = example_mask.int().argmax(dim=-1)
     has_example = example_mask.any(dim=-1)
     text_start = (input_ids == config.text_token_index).int().argmax(dim=-1)
     positions = torch.arange(input_ids.shape[1], device=input_ids.device).unsqueeze(0)
