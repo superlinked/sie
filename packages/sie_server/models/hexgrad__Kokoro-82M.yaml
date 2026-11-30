@@ -1,0 +1,23 @@
+sie_id: hexgrad/Kokoro-82M
+hf_id: hexgrad/Kokoro-82M
+hf_revision: f3ff3571791e39611d31c381e3a41a3af07b4987
+inputs:
+  text: true
+  image: false
+  audio: false
+  video: false
+tasks:
+  encode: null
+  score: null
+  extract: {}
+profiles:
+  default:
+    # Characters per extract call. The adapter synthesizes items one at a time,
+    # so this bounds how long one batch holds the GPU: about two items at the
+    # per-item cap of 3,000 characters, or roughly six minutes of speech.
+    max_batch_tokens: 6000
+    compute_precision: float32
+    adapter_path: sie_server.adapters.kokoro.adapter:KokoroAdapter
+    adapter_options:
+      loadtime: {}
+      runtime: {}
