@@ -126,7 +126,9 @@ _ITEM_FAILED = "the upstream could not extract from this item"
 _ERROR_CODE_REASONS: dict[str, UpstreamFailureReason] = {
     "MODEL_LOADING": "upstream_not_ready",
     "RESOURCE_EXHAUSTED": "upstream_busy",
+    "rate_limit_exceeded": "upstream_busy",
 }
+_BUSY_ERROR_CODES = frozenset({"RESOURCE_EXHAUSTED", "rate_limit_exceeded"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -767,8 +769,8 @@ def _terminal_chunk(event: _GenerationEvent, *, yielded: bool, seen_text: bool) 
     generation error. Any other upstream error ends the generation with an
     allowlisted code and fixed text. An ``inference_error`` carries the class
     the upstream named for its own upstream's failure, else
-    ``upstream_unavailable``, and ``MODEL_LOADING`` or ``RESOURCE_EXHAUSTED``
-    carries ``upstream_not_ready`` or ``upstream_busy``.
+    ``upstream_unavailable``, ``MODEL_LOADING`` carries ``upstream_not_ready``,
+    and ``RESOURCE_EXHAUSTED`` or ``rate_limit_exceeded`` carries ``upstream_busy``.
     """
     if event.error_code is not None:
         logger.warning(
@@ -793,7 +795,7 @@ def _terminal_chunk(event: _GenerationEvent, *, yielded: bool, seen_text: bool) 
                 retry_after_s=event.retry_after_s,
                 upstream_reason="upstream_not_ready",
             )
-        if event.error_code == "RESOURCE_EXHAUSTED":
+        if event.error_code in _BUSY_ERROR_CODES:
             raise GenerationCapacityError(
                 "the upstream is busy, please retry", retry_after_s=event.retry_after_s, upstream_reason="upstream_busy"
             )

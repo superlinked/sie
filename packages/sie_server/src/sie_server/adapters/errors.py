@@ -85,3 +85,8 @@ class UpstreamRefusedError(UpstreamUnavailableError):
         kind, reason = _REFUSAL_TEXT[refusal]
         super().__init__(upstream, kind, retry_after_s=retry_after_s, reason=reason)
         self.refusal: UpstreamRefusal = refusal
+
+    @property
+    def rate_limited(self) -> bool:
+        """Whether a rate or concurrency cap, rather than the circuit breaker, refused the call."""
+        return self.refusal != "breaker_open"

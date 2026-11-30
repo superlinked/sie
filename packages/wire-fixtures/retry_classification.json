@@ -154,6 +154,14 @@
       "generation": "retry"
     },
     {
+      "name": "upstream_rate_cap",
+      "status": 429,
+      "headers": {"Retry-After": "3", "X-SIE-Error-Code": "RATE_LIMIT"},
+      "body": {"error": {"message": "the request rate cap for the upstream is reached, please retry", "type": "rate_limit_error", "param": null, "code": "rate_limit_exceeded", "reason": "upstream_busy"}},
+      "idempotent": "retry",
+      "generation": "retry"
+    },
+    {
       "name": "gateway_timeout",
       "status": 504,
       "headers": {"Retry-After": "5"},

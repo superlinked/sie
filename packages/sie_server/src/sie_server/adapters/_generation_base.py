@@ -140,6 +140,16 @@ class GenerationDrainingError(GenerationCapacityError):
     code = "MODEL_LOADING"
 
 
+class GenerationRateLimitedError(GenerationCapacityError):
+    """This server's request rate or concurrency cap for a remote upstream is reached.
+
+    A reached limit answers ``429`` with ``Retry-After``, not ``503``: the
+    upstream is not unavailable, and the same request may succeed after the wait.
+    """
+
+    code = "rate_limit_exceeded"
+
+
 class GenerationUpstreamError(GenerationError):
     """A remote upstream failed the generation, and the same request would fail again.
 
@@ -193,6 +203,7 @@ _CLIENT_PASSTHROUGH_GENERATION_ERROR_CODES = frozenset(
         "grammar_invalid",
         "invalid_request",
         "parallel_tool_calls_violated",
+        "rate_limit_exceeded",
         "tool_call_parse_error",
         "unsupported_field",
     }

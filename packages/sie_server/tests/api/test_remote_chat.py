@@ -1678,7 +1678,12 @@ def test_a_failure_the_upstream_reports_in_its_answer_tells_the_caller_its_reaso
 @pytest.mark.parametrize("remote_chat", ["sie"], indirect=True)
 @pytest.mark.parametrize(("surface", "streaming"), [entry for entry in _REASON_SURFACES if entry[0] != "chat"])
 @pytest.mark.parametrize(
-    ("code", "reason"), [("RESOURCE_EXHAUSTED", "upstream_busy"), ("MODEL_LOADING", "upstream_not_ready")]
+    ("code", "reason"),
+    [
+        ("RESOURCE_EXHAUSTED", "upstream_busy"),
+        ("rate_limit_exceeded", "upstream_busy"),
+        ("MODEL_LOADING", "upstream_not_ready"),
+    ],
 )
 def test_a_retryable_terminal_event_before_output_tells_the_caller_its_reason(
     remote_chat: tuple, monkeypatch: pytest.MonkeyPatch, surface: str, streaming: bool, code: str, reason: str
@@ -1697,7 +1702,8 @@ def test_a_retryable_terminal_event_before_output_tells_the_caller_its_reason(
     assert response.status_code == 503, response.text
     assert response.headers["retry-after"] == "7"
     error = _error(response)
-    assert (error["code"], error["reason"]) == (code, reason)
+    busy_code = "RESOURCE_EXHAUSTED" if code == "rate_limit_exceeded" else code
+    assert (error["code"], error["reason"]) == (busy_code, reason)
     assert len(requests) == 1
 
 
@@ -1826,3 +1832,90 @@ def test_an_upstream_failure_after_output_ends_the_stream_with_its_reason(
         assert private not in response.text
     assert len(requests) == 1
     assert all(stream.closed for stream in streams)
+
+
+def _reach(limit: str) -> None:
+    limiter = upstream_limiter("chat-api")
+    if limit == "rate_cap":
+        limiter._tokens = -0.5 * limiter._capacity
+        limiter._refilled_at = limiter._clock()
+    elif limit == "concurrency_cap":
+        limiter._in_flight = limiter._max_in_flight
+    else:
+        limiter._open_until = limiter._clock() + 30
+
+
+_CAP_MESSAGES = {
+    "rate_cap": "the request rate cap for the upstream is reached, please retry",
+    "concurrency_cap": "the concurrency cap for the upstream is reached, please retry",
+}
+
+
+@pytest.mark.parametrize(("surface", "streaming"), _REASON_SURFACES)
+@pytest.mark.parametrize("limit", ["rate_cap", "concurrency_cap"])
+def test_a_reached_cap_answers_429_with_its_wait_and_sends_nothing(
+    remote_chat: tuple, monkeypatch: pytest.MonkeyPatch, surface: str, streaming: bool, limit: str
+) -> None:
+    client, _, config, requests = remote_chat
+    config.profiles["default"].adapter_options.runtime.clear()
+    answer_with(remote_chat, lambda: pytest.fail("a refused call must not reach the upstream"))
+    path, body = _reason_request(remote_chat, monkeypatch, surface, stream=streaming)
+    _reach(limit)
+
+    response = client.post(path, json=body)
+
+    assert response.status_code == 429, response.text
+    wait = int(response.headers["retry-after"])
+    assert wait == 1 if limit == "concurrency_cap" else 25 <= wait <= 31
+    error = _error(response)
+    assert (error["code"], error["reason"]) == ("rate_limit_exceeded", "upstream_busy")
+    assert error["message"] == _CAP_MESSAGES[limit]
+    if "type" in error:
+        assert error["type"] == "rate_limit_error"
+    if surface == "chat":
+        assert response.headers["X-SIE-Served-By"] == "remote"
+    for private in _UPSTREAM_IDENTIFIERS:
+        assert private not in response.text
+    assert not requests
+
+
+@pytest.mark.parametrize(("surface", "streaming"), _REASON_SURFACES)
+def test_an_open_circuit_breaker_still_answers_503(
+    remote_chat: tuple, monkeypatch: pytest.MonkeyPatch, surface: str, streaming: bool
+) -> None:
+    client, _, config, requests = remote_chat
+    config.profiles["default"].adapter_options.runtime.clear()
+    answer_with(remote_chat, lambda: pytest.fail("a refused call must not reach the upstream"))
+    path, body = _reason_request(remote_chat, monkeypatch, surface, stream=streaming)
+    _reach("breaker_open")
+
+    response = client.post(path, json=body)
+
+    assert response.status_code == 503, response.text
+    assert 1 <= int(response.headers["retry-after"]) <= 30
+    error = _error(response)
+    assert error["code"] == ("QUEUE_FULL" if surface == "chat" else "RESOURCE_EXHAUSTED")
+    assert error["reason"] == "upstream_unavailable"
+    assert not requests
+
+
+@pytest.mark.parametrize(("surface", "streaming"), _GENERATION_SURFACES)
+@pytest.mark.parametrize("limit", ["rate_cap", "concurrency_cap"])
+def test_a_cap_refused_bridge_restores_the_local_refusal(
+    remote_chat: tuple, surface: str, streaming: bool, limit: str
+) -> None:
+    client, _, _, requests = remote_chat
+    _cold_generation_bridge(remote_chat)
+    answer_with(remote_chat, lambda: pytest.fail("a refused call must not reach the upstream"))
+    path, body = _generation_request(surface, stream=streaming)
+    _reach(limit)
+
+    response = client.post(path, json=body)
+
+    assert response.status_code == 503, response.text
+    assert _error(response)["code"] == "MODEL_LOADING"
+    assert response.headers["retry-after"] == "5"
+    assert response.headers["X-SIE-Served-By"] == "local"
+    assert response.headers["X-SIE-Fallback-Reason"] == "model_loading"
+    assert response.headers["X-SIE-Fallback-Error"] == "RESOURCE_EXHAUSTED"
+    assert not requests

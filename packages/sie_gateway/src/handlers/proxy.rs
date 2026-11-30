@@ -430,6 +430,10 @@ const LORA_LOADING_RETRY_AFTER: &str = RetryAfter::DEFAULT.lora_loading;
 /// worker's ``retry_after_s`` when it gave one.
 const QUEUE_FULL_ERROR_CODE: &str = "QUEUE_FULL";
 const QUEUE_FULL_RETRY_AFTER: &str = RetryAfter::DEFAULT.queue_full;
+/// `Retry-After` for a `rate_limit_exceeded` worker error without a usable
+/// worker hint. A remote worker whose own rate or concurrency cap for its
+/// upstream is reached sends the limiter's wait instead.
+const RATE_LIMIT_EXCEEDED_RETRY_AFTER: &str = "1";
 /// The code a remote worker answers when its numerical admission check
 /// refuses an admitted item before calling the upstream.
 const INFERENCE_ERROR_ERROR_CODE: &str = "INFERENCE_ERROR";
@@ -6207,6 +6211,10 @@ fn worker_error_retry_after(
         LORA_LOADING_ERROR_CODE => Some((
             LORA_LOADING_RETRY_AFTER.to_string(),
             LORA_LOADING_ERROR_CODE,
+        )),
+        oai_code::RATE_LIMIT_EXCEEDED => Some((
+            worker_hint().unwrap_or_else(|| RATE_LIMIT_EXCEEDED_RETRY_AFTER.to_string()),
+            err_code::RATE_LIMIT,
         )),
         _ => None,
     }
@@ -29707,6 +29715,10 @@ mod tests {
             .get("retry-after")
             .and_then(|v| v.to_str().ok());
         assert_eq!(retry, Some("1"), "missing Retry-After header on 429");
+        assert_eq!(
+            resp.headers().get("x-sie-error-code").unwrap(),
+            err_code::RATE_LIMIT
+        );
         let body = axum::body::to_bytes(resp.into_body(), 16 * 1024)
             .await
             .unwrap();
@@ -29720,6 +29732,40 @@ mod tests {
         // SIE-native attempt_id is preserved alongside the envelope so
         // SIE-aware SDKs can correlate retries.
         assert_eq!(err_obj["attempt_id"], "att-rl-1");
+    }
+
+    /// A remote worker whose rate or concurrency cap for its upstream is
+    /// reached answers `rate_limit_exceeded` with the limiter's wait and the
+    /// `upstream_busy` class: a 429 that keeps both.
+    #[tokio::test]
+    async fn test_upstream_cap_refusal_returns_429_with_the_workers_wait() {
+        let err = StreamingDriverErr::WorkerError {
+            code: oai_code::RATE_LIMIT_EXCEEDED.to_string(),
+            message: "the request rate cap for the upstream is reached, please retry".to_string(),
+            param: None,
+            retry_after_s: Some(9),
+            request_id: "req-cap-1".to_string(),
+            attempt_id: "att-cap-1".to_string(),
+            reason: Some(UpstreamFailureReason::Busy),
+        };
+        let resp = build_streaming_error_response(&err);
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(resp.headers().get("retry-after").unwrap(), "9");
+        assert_eq!(
+            resp.headers().get("x-sie-error-code").unwrap(),
+            err_code::RATE_LIMIT
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"]["type"], oai_type::RATE_LIMIT);
+        assert_eq!(v["error"]["code"], oai_code::RATE_LIMIT_EXCEEDED);
+        assert_eq!(v["error"]["reason"], "upstream_busy");
+        assert_eq!(
+            v["error"]["message"],
+            "the request rate cap for the upstream is reached, please retry"
+        );
     }
 
     #[tokio::test]
@@ -30180,6 +30226,19 @@ mod tests {
             )),
             "only the codes that take a worker hint use it"
         );
+        assert_eq!(
+            worker_error_retry_after(oai_code::RATE_LIMIT_EXCEEDED, Some(12)),
+            Some(("12".to_string(), err_code::RATE_LIMIT))
+        );
+        for hint in [None, Some(0), Some(61)] {
+            assert_eq!(
+                worker_error_retry_after(oai_code::RATE_LIMIT_EXCEEDED, hint),
+                Some((
+                    RATE_LIMIT_EXCEEDED_RETRY_AFTER.to_string(),
+                    err_code::RATE_LIMIT
+                ))
+            );
+        }
         assert_eq!(
             worker_error_http_status(QUEUE_FULL_ERROR_CODE),
             StatusCode::SERVICE_UNAVAILABLE

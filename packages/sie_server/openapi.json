@@ -413,6 +413,16 @@
               }
             }
           },
+          "429": {
+            "description": "A remote upstream's request rate or concurrency cap is reached; retry after Retry-After",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenerateErrorResponse"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Generation failed",
             "content": {
@@ -970,6 +980,16 @@
           },
           "413": {
             "description": "Request body or prompt is too large"
+          },
+          "429": {
+            "description": "A remote upstream's request rate or concurrency cap is reached; retry after Retry-After",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIGenerationErrorResponse"
+                }
+              }
+            }
           },
           "500": {
             "description": "Generation failed",
@@ -3778,7 +3798,7 @@
               }
             ],
             "default": null,
-            "description": "Authoritative retry hint in seconds for RESOURCE_EXHAUSTED only; null for other terminal errors",
+            "description": "Authoritative retry hint in seconds for RESOURCE_EXHAUSTED and rate_limit_exceeded only; null for other terminal errors",
             "title": "Retry After S"
           },
           "reason": {

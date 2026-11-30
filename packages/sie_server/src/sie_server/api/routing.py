@@ -41,6 +41,8 @@ _ERROR_CODES = frozenset(code.value for code in ErrorCode)
 _OPENAI_ERROR_CODES = {
     "server_overloaded": ErrorCode.QUEUE_FULL.value,
     "invalid_request": ErrorCode.INVALID_INPUT.value,
+    "rate_limit_exceeded": ErrorCode.RESOURCE_EXHAUSTED.value,
+    "RATE_LIMIT": ErrorCode.RESOURCE_EXHAUSTED.value,
 }
 # A remote route whose capacity is still starting gave no answer.
 _UNANSWERED_ERROR_CODES = {"PROVISIONING": ErrorCode.QUEUE_FULL.value}

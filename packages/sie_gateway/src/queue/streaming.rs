@@ -344,10 +344,11 @@ impl ChunkError {
     }
 
     /// Accept only the server config's validated 1..=60 second domain and
-    /// only on the RESOURCE_EXHAUSTED error class that owns this hint.
+    /// only on the RESOURCE_EXHAUSTED and rate_limit_exceeded error classes
+    /// that own this hint.
     pub(crate) fn validated_retry_after_s(&self) -> Option<u16> {
         match (self.code.as_str(), self.retry_after_s) {
-            ("RESOURCE_EXHAUSTED", Some(value @ 1..=60)) => Some(value),
+            ("RESOURCE_EXHAUSTED" | "rate_limit_exceeded", Some(value @ 1..=60)) => Some(value),
             _ => None,
         }
     }
@@ -363,10 +364,11 @@ impl ChunkError {
     /// on an error code a remote upstream's failure can produce.
     pub(crate) fn client_safe_reason(&self) -> Option<UpstreamFailureReason> {
         match self.code.as_str() {
-            "inference_error" | "RESOURCE_EXHAUSTED" | "MODEL_LOADING" => self
-                .reason
-                .as_deref()
-                .and_then(UpstreamFailureReason::parse),
+            "inference_error" | "RESOURCE_EXHAUSTED" | "rate_limit_exceeded" | "MODEL_LOADING" => {
+                self.reason
+                    .as_deref()
+                    .and_then(UpstreamFailureReason::parse)
+            }
             _ => None,
         }
     }
@@ -1533,6 +1535,12 @@ mod tests {
 
         let valid = decode(serde_json::json!(12), "RESOURCE_EXHAUSTED").expect("valid hint");
         assert_eq!(valid.error.unwrap().validated_retry_after_s(), Some(12));
+        let rate_limited =
+            decode(serde_json::json!(12), "rate_limit_exceeded").expect("valid hint");
+        assert_eq!(
+            rate_limited.error.unwrap().validated_retry_after_s(),
+            Some(12)
+        );
 
         for value in [serde_json::json!(0), serde_json::json!(61)] {
             let decoded = decode(value, "RESOURCE_EXHAUSTED").expect("typed but out-of-range hint");
@@ -1858,6 +1866,18 @@ mod tests {
         assert_eq!(
             busy.client_safe_message(),
             "the upstream is busy, please retry"
+        );
+        let capped = ChunkError {
+            message: "the concurrency cap for the upstream is reached, please retry".to_string(),
+            ..error("rate_limit_exceeded", "upstream_busy")
+        };
+        assert_eq!(
+            capped.client_safe_reason(),
+            Some(UpstreamFailureReason::Busy)
+        );
+        assert_eq!(
+            capped.client_safe_message(),
+            "the concurrency cap for the upstream is reached, please retry"
         );
         for code in ["invalid_request", "unsupported_field", "INPUT_TOO_LONG"] {
             assert_eq!(

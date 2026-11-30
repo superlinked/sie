@@ -268,6 +268,7 @@ _CHUNK_PUT_TIMEOUT_S = 0.1
 # Matches the validated EngineConfig.oom_recovery.retry_after_s domain and
 # the gateway's independent trust-boundary check.
 _RESOURCE_EXHAUSTED_RETRY_AFTER_MAX_S = 60
+_RETRY_HINT_ERROR_CODES = frozenset({"RESOURCE_EXHAUSTED", "rate_limit_exceeded"})
 
 # Longer timeout for enqueuing the ``transport_failure`` terminal itself.
 # Reached only after a content-chunk enqueue already gave up: the publisher
@@ -5027,7 +5028,7 @@ def _encode_chunk(
         if error_param is not None:
             error["param"] = error_param
         if (
-            safe_error_code == "RESOURCE_EXHAUSTED"
+            safe_error_code in _RETRY_HINT_ERROR_CODES
             and isinstance(error_retry_after_s, int)
             and not isinstance(error_retry_after_s, bool)
             and 1 <= error_retry_after_s <= _RESOURCE_EXHAUSTED_RETRY_AFTER_MAX_S
