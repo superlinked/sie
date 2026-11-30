@@ -469,20 +469,27 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
         )
 
     def warmup(self) -> None:
-        self._check_loaded()
-        # SGLang's own startup warmup posts to /encode, never to the
-        # /v1/embeddings route this adapter serves, and the token-count
-        # tokenizer loads on first use. Both would otherwise land on the first
-        # request after the model reports ready.
-        with self._tokenizer_guard():
-            self._get_metering_tokenizer()
+        # A raise here fails the load, and the registry calls unload() on a
+        # failed load only before an out-of-memory retry, so the adapter
+        # releases what load() acquired. unload() is idempotent.
         try:
-            self._post_embedding_batch([_WARMUP_TEXT], "default", None, timeout=self._startup_timeout_s)
-        except requests.RequestException as exc:
-            # The engine may have exited during the request; an exited engine
-            # fails the load, a live one keeps it.
             self._check_loaded()
-            logger.warning("SGLang embedding warmup failed for %s: %s", self._model_name_or_path, exc)
+            # SGLang's own startup warmup posts to /encode, never to the
+            # /v1/embeddings route this adapter serves, and the token-count
+            # tokenizer loads on first use. Both would otherwise land on the
+            # first request after the model reports ready.
+            with self._tokenizer_guard():
+                self._get_metering_tokenizer()
+            try:
+                self._post_embedding_batch([_WARMUP_TEXT], "default", None, timeout=self._startup_timeout_s)
+            except requests.RequestException as exc:
+                # The engine may have exited during the request; an exited
+                # engine fails the load, a live one keeps it.
+                self._check_loaded()
+                logger.warning("SGLang embedding warmup failed for %s: %s", self._model_name_or_path, exc)
+        except BaseException:
+            self.unload()
+            raise
 
     def _abort_failed_load(self) -> None:
         """Tear down a partially-started child + reset state after a failed load.

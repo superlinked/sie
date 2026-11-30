@@ -279,6 +279,8 @@ class TestSGLangEmbeddingAdapter:
         assert adapter._server_url == "http://localhost:30000"
         assert "embedding warmup failed" in caplog.text
 
+    @patch("sie_server.adapters.sglang._server.os.getpgid")
+    @patch("sie_server.adapters.sglang._server.os.killpg")
     @patch("sie_server.adapters.sglang.embedding.load_tokenizer")
     @patch("sie_server.adapters.sglang.embedding.requests.post")
     @patch("sie_server.adapters.sglang._server.subprocess.Popen")
@@ -291,10 +293,15 @@ class TestSGLangEmbeddingAdapter:
         mock_popen: MagicMock,
         mock_post: MagicMock,
         mock_load_tokenizer: MagicMock,
+        mock_killpg: MagicMock,
+        mock_getpgid: MagicMock,
     ) -> None:
+        """The failed load hands back the port, the log, the session and the child."""
         mock_find_port.return_value = 30000
         process = mock_popen.return_value
+        process.pid = 12345
         process.poll.return_value = None
+        mock_getpgid.return_value = 12345
         mock_requests_get.return_value = MagicMock(status_code=200)
 
         def engine_exits(*_args: object, **_kwargs: object) -> None:
@@ -302,24 +309,44 @@ class TestSGLangEmbeddingAdapter:
             raise requests.ConnectionError("refused")
 
         mock_post.side_effect = engine_exits
+        real_log = _server.open_output_log(prefix="sie_test_sglang_")
+        log_path = Path(real_log.name)
 
-        adapter = SGLangEmbeddingAdapter("test-model", embed_concurrency=1)
-        with pytest.raises(EngineExitedError):
+        adapter = SGLangEmbeddingAdapter("test-model", embed_concurrency=2)
+        with (
+            patch("sie_server.adapters.sglang._server.open_output_log", return_value=real_log),
+            patch("sie_server.adapters.sglang._server.release_port") as mock_release,
+            pytest.raises(EngineExitedError),
+        ):
             _run_load_with_markers("test-model", "cuda:0", adapter)
 
         mock_post.assert_called_once()
+        mock_killpg.assert_called()
+        mock_release.assert_called_once_with(30000)
+        assert adapter._process is None
+        assert adapter._session is None
+        assert adapter._post_executor is None
+        assert adapter._port is None
+        assert adapter._server_url is None
+        assert adapter._output_file is None
+        assert not log_path.exists()
 
+    @patch("sie_server.adapters.sglang._server.terminate_process")
     @patch("sie_server.adapters.sglang.embedding.requests.post")
-    def test_warmup_refuses_an_exited_engine(self, mock_post: MagicMock) -> None:
+    def test_warmup_refuses_an_exited_engine(self, mock_post: MagicMock, mock_terminate: MagicMock) -> None:
         adapter = SGLangEmbeddingAdapter("test-model")
         adapter._server_url = "http://localhost:30000"
-        adapter._process = MagicMock()
-        adapter._process.poll.return_value = 1
+        process = MagicMock()
+        process.poll.return_value = 1
+        adapter._process = process
 
-        with pytest.raises(RuntimeError):
+        with pytest.raises(EngineExitedError):
             adapter.warmup()
 
         mock_post.assert_not_called()
+        mock_terminate.assert_called_once_with(process)
+        assert adapter._process is None
+        assert adapter._server_url is None
 
     @patch("sie_server.adapters.sglang.embedding.requests.post")
     def test_encode(self, mock_post: MagicMock) -> None:
