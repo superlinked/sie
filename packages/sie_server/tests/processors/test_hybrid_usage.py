@@ -87,9 +87,24 @@ async def test_terminal_reports_the_worker_count_and_keeps_the_upstream_figure_b
     assert [chunk.text_delta for chunk in out] == ["", "answer here", ""]
     assert all(not chunk.reasoning_delta for chunk in out)
     terminal = out[-1]
-    assert (terminal.prompt_tokens, terminal.completion_tokens, terminal.cached_tokens) == (2, 5, None)
+    assert (terminal.prompt_tokens, terminal.completion_tokens) == (2, 5)
     assert terminal.upstream_usage == UpstreamTokenUsage(prompt_tokens=37, completion_tokens=9, cached_tokens=30)
     assert source.closed
+
+
+@pytest.mark.parametrize(
+    ("upstream_cached", "local_prompt", "reported"),
+    [(30, 40, 30), (0, 40, 0), (None, 40, None), (30, 2, 2)],
+    ids=["reported", "zero", "absent", "clamped-to-the-counted-prompt"],
+)
+async def test_terminal_reports_the_upstream_cached_tokens_within_the_counted_prompt(
+    upstream_cached: int | None, local_prompt: int, reported: int | None
+) -> None:
+    out, _ = await _drain([_terminal(cached_tokens=upstream_cached)], _count(prompt_tokens=local_prompt))
+    terminal = out[-1]
+    assert (terminal.prompt_tokens, terminal.cached_tokens) == (local_prompt, reported)
+    assert terminal.upstream_usage is not None
+    assert terminal.upstream_usage.cached_tokens == upstream_cached
 
 
 async def test_reasoning_on_a_visible_chunk_is_counted_and_stripped() -> None:
@@ -312,10 +327,52 @@ async def test_queued_upstream_chat_reports_the_worker_count(hybrid: tuple, stre
         "prompt_tokens": 2,
         "completion_tokens": 5,
         "total_tokens": 7,
+        "prompt_tokens_details": {"cached_tokens": 2},
         "upstream_usage": {"prompt_tokens": 37, "completion_tokens": 9, "cached_tokens": 30},
     }
     sent = json.loads(hybrid[3][0].content)
     assert sent["messages"] == [{"role": "user", "content": "question"}]
+
+
+def _with_cached(details: dict | None) -> dict:
+    usage = {key: value for key, value in UPSTREAM_USAGE.items() if key != "prompt_tokens_details"}
+    return usage if details is None else {**usage, "prompt_tokens_details": details}
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+@pytest.mark.parametrize(
+    ("details", "prompt_words", "expected"),
+    [
+        ({"cached_tokens": 30}, 40, {"cached_tokens": 30}),
+        (None, 40, None),
+        ({}, 40, None),
+        ({"cached_tokens": 0}, 40, {"cached_tokens": 0}),
+        ({"cached_tokens": 30}, 12, {"cached_tokens": 12}),
+    ],
+    ids=["reported", "not-reported", "empty-details", "zero", "more-than-the-counted-prompt"],
+)
+async def test_queued_upstream_chat_reports_the_upstream_cached_tokens(
+    hybrid: tuple,
+    monkeypatch: pytest.MonkeyPatch,
+    streaming: bool,
+    details: dict | None,
+    prompt_words: int,
+    expected: dict | None,
+) -> None:
+    monkeypatch.setattr(hybrid[1], "_get_tokenizer", AsyncMock(return_value=WordTokenizer(words=prompt_words)))
+    usage = _with_cached(details)
+    if streaming:
+        respond(hybrid, frames=[*_frames()[:3], {"choices": [], "usage": usage}, "[DONE]"])
+    else:
+        respond(hybrid, payload={**_answer(), "usage": usage})
+    chunks = await run(hybrid, stream=streaming)
+    reported = chunks[-1]["usage"]
+    assert (reported["prompt_tokens"], reported["completion_tokens"]) == (prompt_words, 5)
+    assert reported.get("prompt_tokens_details") == expected
+    upstream = {"prompt_tokens": 37, "completion_tokens": 9}
+    if details and "cached_tokens" in details:
+        upstream["cached_tokens"] = details["cached_tokens"]
+    assert reported["upstream_usage"] == upstream
 
 
 async def test_private_upstream_reasoning_keeps_the_queued_stream_publishing(
