@@ -416,8 +416,7 @@ pub async fn build_sse_response(params: SseParams<'_>) -> Response {
         }
     }
 
-    let stream = ReceiverStream::new(event_rx);
-    let sse = Sse::new(stream).keep_alive(KeepAlive::default());
+    let sse = sse_body(event_rx);
 
     // Build the response and stamp the SIE-specific headers that
     // the non-SSE path also emits.
@@ -448,6 +447,29 @@ pub async fn build_sse_response(params: SseParams<'_>) -> Response {
         rid_header,
     );
     response
+}
+
+/// How long a stream may write nothing before it sends an SSE comment.
+///
+/// Proxies and clients in front of the stream commonly close a connection that
+/// has been idle for a minute or less, while a model can work for longer than
+/// that between two events. The comment counts as traffic for them; SSE parsers
+/// ignore it. It is generated on the client side of the event channel, so it
+/// never reaches the first-chunk or inter-chunk deadlines, which watch the
+/// worker's chunks.
+const SSE_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// The client-facing SSE body: the driver's events, plus a `: keepalive`
+/// comment whenever nothing was written for [`SSE_KEEP_ALIVE_INTERVAL`]. The
+/// body ends when the driver closes the channel, which `send_done` does.
+fn sse_body(
+    events: tokio::sync::mpsc::Receiver<Result<Event, Infallible>>,
+) -> Sse<axum::response::sse::KeepAliveStream<ReceiverStream<Result<Event, Infallible>>>> {
+    Sse::new(ReceiverStream::new(events)).keep_alive(
+        KeepAlive::new()
+            .interval(SSE_KEEP_ALIVE_INTERVAL)
+            .text("keepalive"),
+    )
 }
 
 /// What ended a stream before its first output event: the status and error
@@ -757,7 +779,7 @@ async fn run_sse_driver_with_lifecycle(
                 "Generation aborted: overall timeout",
             )
             .await;
-            send_done(&event_tx).await;
+            send_done(event_tx).await;
             record_wait!(telemetry::QueueResultOutcome::Timeout);
             cancel_guard.defuse();
             publisher.publish_cancel(&request_id).await;
@@ -843,7 +865,7 @@ async fn run_sse_driver_with_lifecycle(
                 "Generation aborted: first_chunk timeout",
             )
             .await;
-            send_done(&event_tx).await;
+            send_done(event_tx).await;
             record_wait!(telemetry::QueueResultOutcome::Timeout);
             cancel_guard.defuse();
             publisher.publish_cancel(&request_id).await;
@@ -865,7 +887,7 @@ async fn run_sse_driver_with_lifecycle(
                     "Generation aborted: inter_chunk timeout",
                 )
                 .await;
-                send_done(&event_tx).await;
+                send_done(event_tx).await;
                 record_wait!(telemetry::QueueResultOutcome::Timeout);
                 cancel_guard.defuse();
                 publisher.publish_cancel(&request_id).await;
@@ -903,7 +925,7 @@ async fn run_sse_driver_with_lifecycle(
                             &format!("Queue durability confirmation failed: {error}"),
                         )
                         .await;
-                        send_done(&event_tx).await;
+                        send_done(event_tx).await;
                         record_wait!(telemetry::QueueResultOutcome::DurabilityError);
                         cancel_guard.defuse();
                         return;
@@ -922,7 +944,7 @@ async fn run_sse_driver_with_lifecycle(
                             "Queue durability monitor stopped before completion",
                         )
                         .await;
-                        send_done(&event_tx).await;
+                        send_done(event_tx).await;
                         record_wait!(telemetry::QueueResultOutcome::DurabilityError);
                         cancel_guard.defuse();
                         return;
@@ -993,7 +1015,7 @@ async fn run_sse_driver_with_lifecycle(
                                 &err,
                             )
                             .await;
-                            send_done(&event_tx).await;
+                            send_done(event_tx).await;
                             record_wait!(telemetry::QueueResultOutcome::WorkerError);
                             cancel_guard.defuse();
                             publisher.drop_pending_stream(&request_id);
@@ -1061,7 +1083,7 @@ async fn run_sse_driver_with_lifecycle(
                     "SSE consumer fell behind; response is incomplete",
                 )
                 .await;
-                send_done(&event_tx).await;
+                send_done(event_tx).await;
                 record_wait!(telemetry::QueueResultOutcome::WorkerError);
                 cancel_guard.defuse();
                 // Only cancel the worker if the generation is still in flight.
@@ -1096,7 +1118,7 @@ async fn run_sse_driver_with_lifecycle(
                         "Result channel closed",
                     )
                     .await;
-                    send_done(&event_tx).await;
+                    send_done(event_tx).await;
                 }
                 record_wait!(if stream_succeeded {
                     telemetry::QueueResultOutcome::Success
@@ -1161,7 +1183,7 @@ async fn run_sse_driver_with_lifecycle(
                         &format!("Queue durability confirmation failed: {error}"),
                     )
                     .await;
-                    send_done(&event_tx).await;
+                    send_done(event_tx).await;
                     record_wait!(telemetry::QueueResultOutcome::DurabilityError);
                     cancel_guard.defuse();
                     // Tear the stream down like the sibling durability arm
@@ -1188,7 +1210,7 @@ async fn run_sse_driver_with_lifecycle(
                         "Queue durability monitor stopped before completion",
                     )
                     .await;
-                    send_done(&event_tx).await;
+                    send_done(event_tx).await;
                     record_wait!(telemetry::QueueResultOutcome::DurabilityError);
                     cancel_guard.defuse();
                     publisher.publish_cancel(&request_id).await;
@@ -1227,7 +1249,7 @@ async fn run_sse_driver_with_lifecycle(
                         "Generation aborted: overall timeout",
                     )
                     .await;
-                    send_done(&event_tx).await;
+                    send_done(event_tx).await;
                     record_wait!(telemetry::QueueResultOutcome::Timeout);
                     cancel_guard.defuse();
                     publisher.publish_cancel(&request_id).await;
@@ -1362,7 +1384,7 @@ async fn run_sse_driver_with_lifecycle(
             ) {
                 let _ = send_event(&event_tx, Event::default().data(body.to_string())).await;
             }
-            send_done(&event_tx).await;
+            send_done(event_tx).await;
             record_wait!(if chunk.error.is_some() {
                 telemetry::QueueResultOutcome::WorkerError
             } else if chunk.finish_reason.as_deref() == Some("cancelled") {
@@ -1842,7 +1864,9 @@ async fn send_synthetic_error_chunk(
     let _ = tx.send(Ok(Event::default().data(body.to_string()))).await;
 }
 
-async fn send_done(tx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>) {
+/// Send the ``[DONE]`` terminator and close the event channel, so the
+/// response body ends there and its keep-alive comments end with it.
+async fn send_done(tx: tokio::sync::mpsc::Sender<Result<Event, Infallible>>) {
     // The literal ``[DONE]`` terminator. axum's Event::data already
     // emits the trailing ``\n\n`` separator.
     let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
@@ -3529,7 +3553,7 @@ mod tests {
                 };
                 let (tx, mut rx) = tokio::sync::mpsc::channel(4);
                 send_synthetic_error_chunk(&tx, &endpoint, "cmpl-1", 1, "m", "req-1", &error).await;
-                send_done(&tx).await;
+                send_done(tx).await;
 
                 let error_event = rx.recv().await.expect("error event").expect("valid event");
                 let value: Value = serde_json::from_str(&_event_data(error_event).await)
@@ -3560,7 +3584,7 @@ mod tests {
     #[tokio::test]
     async fn test_sse_done_terminator_literal() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        send_done(&tx).await;
+        send_done(tx).await;
         let evt = rx.recv().await.expect("event").expect("ok");
         assert_eq!(_event_data(evt).await, "[DONE]");
     }
@@ -4210,6 +4234,8 @@ mod tests {
 
     struct DrivenStream {
         payloads: Vec<String>,
+        /// Every frame of the client body, with its time since the start.
+        frames: Vec<(Duration, String)>,
         local_successes: usize,
         bridge: Option<Result<(), PreOutputFailure>>,
     }
@@ -4218,7 +4244,8 @@ mod tests {
     /// timeline: each chunk is applied after its delay and numbered in order.
     /// A terminal resolves the outcome; a timeline without one drops the
     /// collector. With `bridge`, the driver holds a first-output gate the way
-    /// a remote bridge does.
+    /// a remote bridge does. The events are read through the client body
+    /// [`sse_body`] builds; `payloads` are its `data:` values.
     async fn drive_worker_timeline(
         timeline: Vec<(Duration, ChunkEnvelope)>,
         bridge: bool,
@@ -4252,7 +4279,7 @@ mod tests {
         durability_tx
             .send(Ok::<(), String>(()))
             .expect("durability receiver is live");
-        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(8);
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(8);
         let (gate_tx, mut gate_rx) = tokio::sync::oneshot::channel();
         let local_successes = Arc::new(AtomicUsize::new(0));
         let recorded = Arc::clone(&local_successes);
@@ -4302,14 +4329,30 @@ mod tests {
             }
         });
 
-        let mut payloads = Vec::new();
-        while let Some(event) = event_rx.recv().await {
-            payloads.push(_event_data(event.expect("infallible event")).await);
+        let start = tokio::time::Instant::now();
+        let mut body = sse_body(event_rx)
+            .into_response()
+            .into_body()
+            .into_data_stream();
+        let mut frames = Vec::new();
+        while let Some(frame) = futures_util::StreamExt::next(&mut body).await {
+            let frame = String::from_utf8(frame.expect("body frame").to_vec()).expect("utf8 frame");
+            frames.push((start.elapsed(), frame));
         }
         driver.await.expect("driver task");
         worker.abort();
+        let payloads = frames
+            .iter()
+            .filter_map(|(_, frame)| frame.strip_prefix("data: "))
+            .map(|data| {
+                data.strip_suffix("\n\n")
+                    .expect("one event per frame")
+                    .to_string()
+            })
+            .collect();
         DrivenStream {
             payloads,
+            frames,
             local_successes: local_successes.load(Ordering::SeqCst),
             bridge: bridge.then(|| gate_rx.try_recv().expect("bridge gate resolved")),
         }
@@ -4385,6 +4428,86 @@ mod tests {
             "Writing the file now.\n"
         );
         assert_eq!(events[1]["error"]["code"], "inter_chunk_timeout");
+    }
+
+    const KEEPALIVE: &str = ": keepalive\n\n";
+
+    fn keepalive_times(driven: &DrivenStream) -> Vec<Duration> {
+        driven
+            .frames
+            .iter()
+            .filter(|(_, frame)| frame.as_str() == KEEPALIVE)
+            .map(|(at, _)| *at)
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_stream_sends_keepalive_comments_between_events() {
+        let second = Duration::from_secs(1);
+        let driven = drive_worker_timeline(
+            vec![
+                (Duration::ZERO, _delta_chunk(0, "thinking done:")),
+                (Duration::from_secs(25), _delta_chunk(0, " answer")),
+                (second, _terminal_chunk("stop", None)),
+            ],
+            false,
+        )
+        .await;
+
+        assert_eq!(keepalive_times(&driven), vec![SSE_KEEP_ALIVE_INTERVAL]);
+        let events = chat_events(&driven.payloads);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[1]["choices"][0]["delta"]["content"], " answer");
+        assert_eq!(events[2]["choices"][0]["finish_reason"], "stop");
+        assert_eq!(
+            driven.frames.last().map(|(_, frame)| frame.as_str()),
+            Some("data: [DONE]\n\n")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_comments_never_delay_the_inter_chunk_deadline() {
+        let inter_chunk_timeout = Duration::from_secs(30);
+        let driven = drive_worker_timeline(long_tool_call_timeline(None, "{}"), false).await;
+
+        let keepalives = keepalive_times(&driven);
+        assert!(!keepalives.is_empty());
+        assert!(keepalives
+            .iter()
+            .all(|at| at.as_secs() % SSE_KEEP_ALIVE_INTERVAL.as_secs() == 0));
+        let (failed_at, failed) = driven
+            .frames
+            .iter()
+            .find(|(_, frame)| frame.contains("inter_chunk_timeout"))
+            .expect("inter-chunk timeout event");
+        assert!(failed.starts_with("data: "));
+        assert_eq!(*failed_at, inter_chunk_timeout);
+        let (done_at, done) = driven.frames.last().expect("frames");
+        assert_eq!(done, "data: [DONE]\n\n");
+        assert_eq!(*done_at, inter_chunk_timeout);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_done_terminator_ends_the_client_body() {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(Ok(Event::default().data("{}")))
+            .await
+            .expect("event");
+        let body = tokio::spawn(async move {
+            let mut body = sse_body(rx).into_response().into_body().into_data_stream();
+            let mut frames = Vec::new();
+            while let Some(frame) = futures_util::StreamExt::next(&mut body).await {
+                frames.push(String::from_utf8(frame.expect("frame").to_vec()).expect("utf8"));
+            }
+            frames
+        });
+        tokio::time::sleep(SSE_KEEP_ALIVE_INTERVAL * 2 + Duration::from_secs(1)).await;
+        send_done(tx).await;
+
+        assert_eq!(
+            body.await.expect("body task"),
+            vec!["data: {}\n\n", KEEPALIVE, KEEPALIVE, "data: [DONE]\n\n"]
+        );
     }
 
     #[tokio::test(start_paused = true)]

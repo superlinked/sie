@@ -3,7 +3,11 @@ import base64
 import io
 import json
 import logging
+import threading
+import time
 from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -14,7 +18,9 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
+from sie_sdk.client._sse import iter_sse_payloads
 from sie_server.adapters.errors import UPSTREAM_FAILURE_MESSAGES
+from sie_server.adapters.remote import sie as sie_remote
 from sie_server.adapters.remote._limits import upstream_limiter
 from sie_server.adapters.remote.openai import OpenAIUpstreamAdapter
 from sie_server.adapters.remote.sie import SieUpstreamAdapter
@@ -35,13 +41,18 @@ USAGE = {"prompt_tokens": 37, "completion_tokens": 2, "total_tokens": 39}
 
 
 class ChatStream(httpx.AsyncByteStream):
-    def __init__(self, events: list[dict | str], *, disconnect: bool = False) -> None:
+    def __init__(
+        self, events: list[dict | str], *, disconnect: bool = False, pauses: dict[int, float] | None = None
+    ) -> None:
         self.events = events
         self.disconnect = disconnect
+        self.pauses = pauses or {}
         self.closed = False
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
-        for event in self.events:
+        for index, event in enumerate(self.events):
+            if index in self.pauses:
+                await asyncio.sleep(self.pauses[index])
             data = event if isinstance(event, str) else json.dumps(event)
             yield b"data: " + data.encode() + b"\n\n"
         if self.disconnect:
@@ -344,6 +355,109 @@ async def test_disconnect_before_body_delivery_closes_the_primed_upstream(remote
     with pytest.raises(asyncio.CancelledError):
         await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
     assert stream.closed
+    assert upstream_limiter("chat-api")._in_flight == 0
+
+
+_KEEPALIVE_S = 0.05
+_SILENT_S = 6 * _KEEPALIVE_S
+_KEEPALIVE_LINE = ": keepalive"
+
+
+def _keepalive_lines_after(text: str, last_line: str) -> int:
+    lines = text.splitlines()
+    return lines[lines.index(last_line) + 1 :].count(_KEEPALIVE_LINE)
+
+
+def test_a_silent_remote_stream_sends_keepalive_comments_between_events(
+    remote_chat: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _, _, _ = remote_chat
+    monkeypatch.setattr(openai_local, "_SSE_KEEPALIVE_S", _KEEPALIVE_S)
+    stream = ChatStream(events(), pauses={1: _SILENT_S})
+    answer_with(remote_chat, httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=stream))
+    response = client.post("/v1/chat/completions", json={**BODY, "stream": True})
+
+    assert response.status_code == 200
+    lines = response.text.splitlines()
+    first_data = next(index for index, line in enumerate(lines) if line.startswith("data: "))
+    assert _KEEPALIVE_LINE not in lines[:first_data]
+    assert lines.count(_KEEPALIVE_LINE) >= 2
+    assert _keepalive_lines_after(response.text, "data: [DONE]") == 0
+    payloads = [json.loads(payload) for payload in iter_sse_payloads(lines)]
+    assert [choice["delta"].get("content") for payload in payloads for choice in payload["choices"]] == [
+        "answer",
+        None,
+    ]
+    assert upstream_limiter("chat-api")._in_flight == 0
+
+
+def test_no_keepalive_comment_precedes_the_first_remote_event(
+    remote_chat: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _, _, _ = remote_chat
+    monkeypatch.setattr(openai_local, "_SSE_KEEPALIVE_S", _KEEPALIVE_S)
+    stream = ChatStream(events(), pauses={0: _SILENT_S})
+    answer_with(remote_chat, httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=stream))
+    response = client.post("/v1/chat/completions", json={**BODY, "stream": True})
+
+    assert response.status_code == 200
+    assert response.text.startswith("data: ")
+    assert _KEEPALIVE_LINE not in response.text.splitlines()
+
+
+@contextmanager
+def _loopback_upstream(head: bytes, silence_s: float) -> Iterator[str]:
+    """Answer chat over real loopback HTTP: send ``head``, then stay silent for ``silence_s``."""
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(head)
+                self.wfile.flush()
+                time.sleep(silence_s)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+
+        def log_message(self, *_args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_keepalive_comments_never_mask_a_dead_upstream(remote_chat: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, adapter, _, _ = remote_chat
+    if not isinstance(adapter, SieUpstreamAdapter):
+        pytest.skip("the sie adapter's generation read timeout is the configurable one")
+    read_timeout_s = 4 * _SILENT_S
+    monkeypatch.setattr(openai_local, "_SSE_KEEPALIVE_S", _KEEPALIVE_S)
+    monkeypatch.setattr(sie_remote, "GENERATION_READ_TIMEOUT_S", read_timeout_s)
+    head = b"data: " + json.dumps(events()[0]).encode() + b"\n\n"
+    with _loopback_upstream(head, silence_s=3 * read_timeout_s) as url:
+        adapter._async_client = upstream_client(adapter._upstream.model_copy(update={"base_url": f"{url}/prefix"}))
+        started = time.monotonic()
+        response = client.post("/v1/chat/completions", json={**BODY, "stream": True})
+        elapsed = time.monotonic() - started
+
+    assert response.status_code == 200
+    assert '"content":"answer"' in response.text
+    assert response.text.splitlines().count(_KEEPALIVE_LINE) >= 2
+    data = [line.removeprefix("data: ") for line in response.text.splitlines() if line.startswith("data: ")]
+    assert data[-1] == "[DONE]"
+    assert json.loads(data[-2])["error"]["type"] == "upstream_error"
+    assert _keepalive_lines_after(response.text, "data: [DONE]") == 0
+    assert read_timeout_s <= elapsed < 2.5 * read_timeout_s
     assert upstream_limiter("chat-api")._in_flight == 0
 
 
