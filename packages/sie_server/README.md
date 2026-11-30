@@ -784,9 +784,13 @@ as a rare name or an invented word, is read by the `cisco-ai/mini-bart-g2p`
 letter-to-sound model (Apache-2.0, 16 MB), so it is spoken, though less reliably
 than a dictionary word. Tokens with digits or symbols, such as `5:30`, `km/h` or
 an e-mail address, are split and read piece by piece, and short words without
-vowels, such as `mg`, are spelled. The model is loaded at a pinned revision
-alongside the Kokoro checkpoint (loadtime options `g2p_model` and
-`g2p_revision`), so a server without Hub access needs both in its cache.
+vowels, such as `mg`, are spelled. The model is pinned to a revision
+(loadtime options `g2p_model` and `g2p_revision`). The default bundle installs
+that revision as the `mini-bart-g2p-snapshot` data wheel (about 16 MB), and the
+adapter reads it from there when the configured model and revision match, so a
+server without Hub access needs only the Kokoro checkpoint in its cache. Without
+the data wheel, or with another model or revision configured, the model is
+resolved from the Hub or its cache like the Kokoro checkpoint.
 
 ### ModernBERT CUDA graphs
 
