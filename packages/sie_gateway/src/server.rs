@@ -690,7 +690,8 @@ pub fn create_router_core(
 }
 
 /// A copy of the route table whose every endpoint, handler and fallback
-/// alike, answers an empty `204` without running.
+/// alike, answers an empty `405` without running. (A non-success status:
+/// axum skips `Allow` on a successful `CONNECT` answer.)
 ///
 /// axum adds `Allow` outside every router layer, after a custom method
 /// fallback has already rendered its body, so the fallback cannot read the
@@ -704,7 +705,7 @@ fn allow_probe(routes: &Router<Arc<AppState>>, state: &Arc<AppState>) -> Router 
         .clone()
         .layer(axum::middleware::from_fn(
             |_request: axum::extract::Request, _next: axum::middleware::Next| async {
-                StatusCode::NO_CONTENT
+                StatusCode::METHOD_NOT_ALLOWED
             },
         ))
         .with_state(Arc::clone(state))
@@ -1505,6 +1506,16 @@ mod route_fallback_tests {
                 "param": null,
                 "code": "METHOD_NOT_ALLOWED",
             }})
+        );
+
+        // CONNECT too: the message still lists the allowed methods.
+        let (status, headers, body) =
+            send(&app, "CONNECT", "/v1/embeddings", Body::empty(), None).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(headers["allow"], "POST");
+        assert_eq!(
+            body["error"]["message"],
+            "Method CONNECT is not allowed on /v1/embeddings. Allowed methods: POST."
         );
     }
 
