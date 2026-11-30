@@ -725,6 +725,27 @@ async def test_terminal_reports_the_counted_reasoning_within_the_counted_complet
     assert terminal.reasoning_tokens is None or terminal.reasoning_tokens <= terminal.completion_tokens
 
 
+async def test_a_failed_reasoning_count_keeps_the_finished_generation() -> None:
+    async def count_tokens(text: str) -> int:
+        if text == "think one two ":
+            raise ValueError("cannot encode")
+        return len(text.split())
+
+    out, _ = await _drain(
+        [
+            GenerationChunk(text_delta="", reasoning_delta="think one two "),
+            GenerationChunk(text_delta="a b"),
+            _terminal(),
+        ],
+        HybridCount(prompt_tokens=2, completion_limit=100, count_tokens=count_tokens),
+    )
+
+    terminal = out[-1]
+    assert (terminal.finish_reason, terminal.error_code, terminal.reasoning_tokens) == ("stop", None, None)
+    assert (terminal.prompt_tokens, terminal.cached_tokens) == (2, 2)
+    assert terminal.upstream_usage == UpstreamTokenUsage(prompt_tokens=37, completion_tokens=9, cached_tokens=30)
+
+
 async def test_reasoning_of_every_choice_is_counted() -> None:
     out, _ = await _drain(
         [

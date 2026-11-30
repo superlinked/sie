@@ -10,12 +10,15 @@ upstream's own counts ride beside it in ``upstream_usage``.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import Any
 
 from sie_server.adapters._generation_base import GenerationChunk, UpstreamTokenUsage, aclose_with_error_precedence
 from sie_server.adapters.remote._http import RemoteUpstreamError, generation_error
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,7 +61,8 @@ async def count_hybrid_usage(
     above ``count.completion_limit``. The reasoning the upstream returned
     separately is counted with the same tokenizer and clamped to the counted
     completion, replacing any reasoning count the upstream reported; it stays
-    absent when the upstream returned no reasoning and reported no count.
+    absent when the upstream returned no reasoning and reported no count, or
+    when counting the reasoning fails.
     Any other terminal passes through.
     ``keep_reasoning`` leaves the counted reasoning on the chunks; otherwise a
     chunk that carried only reasoning stays in the stream, empty, as progress.
@@ -92,10 +96,14 @@ async def count_hybrid_usage(
                 completion = min(completion, count.completion_limit)
                 reasoning_tokens = None
                 if reasoning or chunk.reasoning_tokens is not None:
-                    reasoning_tokens = 0
-                    for parts in reasoning.values():
-                        reasoning_tokens += await count.count_tokens("".join(parts))
-                    reasoning_tokens = min(reasoning_tokens, completion)
+                    try:
+                        counted = 0
+                        for parts in reasoning.values():
+                            counted += await count.count_tokens("".join(parts))
+                    except Exception:  # noqa: BLE001 - an uncountable reasoning text leaves the count unknown
+                        logger.debug("Reasoning token count failed; reporting no reasoning count", exc_info=True)
+                    else:
+                        reasoning_tokens = min(counted, completion)
                 chunk = replace(
                     chunk,
                     prompt_tokens=prompt,
