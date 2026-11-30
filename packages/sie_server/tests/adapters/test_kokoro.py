@@ -388,11 +388,22 @@ def _tiny_checkpoint(directory: Path) -> Path:
         },
     }
     (directory / "config.json").write_text(json.dumps(config))
-    # No tensors: every parameter keeps its random initialisation.
-    torch.save({}, directory / "kokoro-v1_0.pth")
+    torch.save(_random_state(config), directory / "kokoro-v1_0.pth")
     (directory / "voices").mkdir()
     torch.save(torch.randn(128, 1, 256), directory / "voices" / "af_heart.pt")
     return directory
+
+
+def _random_state(config: dict[str, Any]) -> dict[str, dict[str, torch.Tensor]]:
+    """One randomly initialised state dict per Kokoro component."""
+    model_module = importlib.import_module("sie_server.adapters.kokoro.model")
+
+    class _Unloaded(model_module.KModel):
+        def _load_checkpoint(self, model: str | Path) -> None:
+            pass
+
+    built = _Unloaded(config, "unused")
+    return {key: getattr(built, key).state_dict() for key in model_module._COMPONENTS}
 
 
 _ARPABET = ("AA1", "AE1", "AH0", "AH1", "AO1", "AW1", "AY1", "EH1", "ER0", "ER1", "EY1", "IH1", "IY0", "IY1", "OW1",
@@ -433,3 +444,100 @@ def test_adapter_loads_and_speaks_without_the_espeak_packages(monkeypatch: pytes
     assert output.input_token_counts is not None
     assert output.input_token_counts[0] > 10
     assert not any(name in sys.modules for name in _ESPEAK_MODULES)
+
+
+def _tiny_model_files(tmp_path: Path) -> tuple[ModuleType, dict[str, Any], dict[str, dict[str, torch.Tensor]], Path]:
+    directory = _tiny_checkpoint(tmp_path)
+    config = json.loads((directory / "config.json").read_text())
+    return importlib.import_module("sie_server.adapters.kokoro.model"), config, _random_state(config), directory
+
+
+def test_model_loads_a_prefixed_checkpoint_without_instance_norm_parameters(tmp_path: Path) -> None:
+    # The released checkpoint has DataParallel names and no instance-norm affine parameters.
+    module, config, state, directory = _tiny_model_files(tmp_path)
+    released = {
+        key: {
+            f"module.{name}": value for name, value in component.items() if not name.endswith(module._UNSAVED_SUFFIXES)
+        }
+        for key, component in state.items()
+    }
+    assert any(len(released[key]) < len(state[key]) for key in state)
+    torch.save(released, directory / "released.pth")
+
+    model = module.KModel(config, directory / "released.pth")
+
+    assert torch.equal(model.bert_encoder.weight, state["bert_encoder"]["weight"])
+
+
+def test_model_rejects_a_checkpoint_without_a_component(tmp_path: Path) -> None:
+    module, config, state, directory = _tiny_model_files(tmp_path)
+    del state["decoder"]
+    torch.save(state, directory / "partial.pth")
+
+    with pytest.raises(ValueError, match=r"missing components \['decoder'\]"):
+        module.KModel(config, directory / "partial.pth")
+
+
+def test_model_rejects_a_component_with_missing_or_unknown_parameters(tmp_path: Path) -> None:
+    module, config, state, directory = _tiny_model_files(tmp_path)
+    missing = {**state, "bert_encoder": {"module.bias": state["bert_encoder"]["bias"]}}
+    torch.save(missing, directory / "missing.pth")
+    with pytest.raises(ValueError, match="bert_encoder"):
+        module.KModel(config, directory / "missing.pth")
+
+    unknown = {**state, "bert_encoder": {**state["bert_encoder"], "extra": torch.zeros(1)}}
+    torch.save(unknown, directory / "unknown.pth")
+    with pytest.raises(ValueError, match="bert_encoder"):
+        module.KModel(config, directory / "unknown.pth")
+
+
+def _token(phonemes: str, *, space: bool = True) -> SimpleNamespace:
+    return SimpleNamespace(text=phonemes, phonemes=phonemes, whitespace=" " if space else "")
+
+
+def test_chunks_count_the_space_after_a_punctuation_split() -> None:
+    pipeline = importlib.import_module("sie_server.adapters.kokoro.pipeline")
+    # A period, 85 five-phoneme words and a last one-phoneme word: the split after the
+    # period keeps 84 words, and the space before the 85th has to be counted.
+    tokens = [_token("."), *[_token("abcde") for _ in range(85)], _token("f", space=False)]
+
+    chunks = [phonemes for _, phonemes in pipeline._chunks(tokens)]
+
+    assert all(len(phonemes) <= pipeline.MAX_PHONEMES for phonemes in chunks)
+    assert "".join(chunks).replace(" ", "") == "." + "abcde" * 85 + "f"
+
+
+def test_a_token_longer_than_one_pass_is_read_in_pieces(monkeypatch: pytest.MonkeyPatch) -> None:
+    pipeline = importlib.import_module("sie_server.adapters.kokoro.pipeline")
+    long_token = "a" * (2 * pipeline.MAX_PHONEMES + 7)
+    speaker = pipeline.EnglishPipeline.__new__(pipeline.EnglishPipeline)
+    read: list[str] = []
+    speaker.model = lambda ps, ref, speed: read.append(ps) or torch.zeros(1)
+    speaker.model.device = "cpu"  # ty: ignore[unresolved-attribute]
+    speaker.g2p = lambda text: ("", [_token(long_token, space=False)])
+    speaker.fallback = SimpleNamespace(prefetch=lambda texts: None)
+    speaker._voices = {"voice": torch.zeros(pipeline.MAX_PHONEMES, 1, 4)}
+
+    results = list(speaker("text", "voice"))
+
+    assert [len(ps) for ps in read] == [pipeline.MAX_PHONEMES, pipeline.MAX_PHONEMES, 7]
+    assert "".join(result.phonemes for result in results) == long_token
+
+
+def test_paragraphs_are_prefetched_in_groups_the_parse_cache_can_hold() -> None:
+    pipeline = importlib.import_module("sie_server.adapters.kokoro.pipeline")
+    speaker = pipeline.EnglishPipeline.__new__(pipeline.EnglishPipeline)
+    events: list[tuple[str, int]] = []
+    speaker.model = lambda ps, ref, speed: torch.zeros(1)
+    speaker.model.device = "cpu"  # ty: ignore[unresolved-attribute]
+    speaker.g2p = lambda text: (events.append(("g2p", 1)) or "", [_token("a")])
+    speaker.fallback = SimpleNamespace(prefetch=lambda texts: events.append(("prefetch", len(texts))))
+    speaker._voices = {"voice": torch.zeros(pipeline.MAX_PHONEMES, 1, 4)}
+    count = pipeline.PARSE_CACHE_SIZE + 1
+
+    list(speaker("\n".join(f"line {index}" for index in range(count)), "voice"))
+
+    # The first group is prefetched and spoken before the second group is prefetched.
+    assert events[0] == ("prefetch", pipeline.PARSE_CACHE_SIZE)
+    assert events[pipeline.PARSE_CACHE_SIZE + 1] == ("prefetch", 1)
+    assert sum(1 for kind, _ in events if kind == "g2p") == count

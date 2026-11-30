@@ -21,7 +21,7 @@ from typing import Any
 
 import torch
 
-from sie_server.adapters.kokoro.g2p_fallback import Fallback, LetterToSound
+from sie_server.adapters.kokoro.g2p_fallback import PARSE_CACHE_SIZE, Fallback, LetterToSound
 from sie_server.adapters.kokoro.model import KModel
 
 #: Longest phoneme string ``KModel`` reads in one forward pass (512 ids minus the two boundary ids).
@@ -62,15 +62,20 @@ class EnglishPipeline:
     def __call__(self, text: str, voice: str | Path, speed: float = 1) -> Iterator[Result]:
         pack = self.load_voice(voice).to(self.model.device)
         paragraphs = [graphemes for graphemes in re.split(r"\n+", text.strip()) if graphemes.strip()]
-        self.fallback.prefetch(paragraphs)
-        for graphemes in paragraphs:
-            _, tokens = self.g2p(graphemes)
-            for gs, ps in _chunks(tokens):
-                if not ps:
-                    continue
-                ps = ps[:MAX_PHONEMES]
-                audio = self.model(ps, pack[len(ps) - 1], speed)
-                yield Result(graphemes=gs, phonemes=ps, audio=audio)
+        # Prefetch in groups no larger than the parse cache, so every parse made
+        # while collecting is still there when the same paragraph is phonemized.
+        for start in range(0, len(paragraphs), PARSE_CACHE_SIZE):
+            group = paragraphs[start : start + PARSE_CACHE_SIZE]
+            self.fallback.prefetch(group)
+            for graphemes in group:
+                _, tokens = self.g2p(graphemes)
+                for gs, chunk in _chunks(tokens):
+                    # One token can be longer than a forward pass (a long pronunciation
+                    # override): read it in consecutive pieces instead of dropping its tail.
+                    for at in range(0, len(chunk), MAX_PHONEMES):
+                        ps = chunk[at : at + MAX_PHONEMES]
+                        audio = self.model(ps, pack[len(ps) - 1], speed)
+                        yield Result(graphemes=gs, phonemes=ps, audio=audio)
 
 
 def _tokens_to_ps(tokens: list[Any]) -> str:
@@ -107,7 +112,9 @@ def _chunks(tokens: list[Any]) -> Iterator[tuple[str, str]]:
             z = _waterfall_last(tks, next_pcount)
             yield _tokens_to_text(tks[:z]), _tokens_to_ps(tks[:z])
             tks = tks[z:]
-            pcount = len(_tokens_to_ps(tks))
+            # ``_tokens_to_ps`` strips the space after the last kept token, which the
+            # next token will follow.
+            pcount = len(_tokens_to_ps(tks)) + (1 if tks and tks[-1].whitespace else 0)
             if not tks:
                 next_ps = next_ps.lstrip()
         tks.append(t)

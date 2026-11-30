@@ -20,6 +20,11 @@ from sie_server.adapters.kokoro.istftnet import Decoder
 from sie_server.adapters.kokoro.modules import CustomAlbert, ProsodyPredictor, TextEncoder
 
 _MODULE_PREFIX = "module."
+#: Components a Kokoro checkpoint must hold, one state dict each.
+_COMPONENTS = ("bert", "bert_encoder", "predictor", "text_encoder", "decoder")
+#: The released checkpoint does not store the affine parameters of the instance
+#: norms inside its adaptive normalization layers; they keep their constructor values.
+_UNSAVED_SUFFIXES = (".norm.weight", ".norm.bias")
 
 
 class KModel(nn.Module):
@@ -50,7 +55,15 @@ class KModel(nn.Module):
         self.decoder = Decoder(
             dim_in=config["hidden_dim"], style_dim=config["style_dim"], dim_out=config["n_mels"], **config["istftnet"]
         )
+        self._load_checkpoint(model)
+
+    def _load_checkpoint(self, model: str | Path) -> None:
+        """Load every component's weights, refusing a checkpoint that does not fit the model."""
         checkpoint = torch.load(str(model), map_location="cpu", weights_only=True)
+        absent = [key for key in _COMPONENTS if key not in checkpoint]
+        if absent:
+            msg = f"Kokoro checkpoint is missing components {absent}"
+            raise ValueError(msg)
         for key, state_dict in checkpoint.items():
             module = getattr(self, key, None)
             if not isinstance(module, nn.Module):
@@ -61,7 +74,14 @@ class KModel(nn.Module):
             except RuntimeError:
                 # The released checkpoint stores DataParallel names ("module." prefix).
                 stripped = {k.removeprefix(_MODULE_PREFIX): v for k, v in state_dict.items()}
-                module.load_state_dict(stripped, strict=False)
+                result = module.load_state_dict(stripped, strict=False)
+                missing = [name for name in result.missing_keys if not name.endswith(_UNSAVED_SUFFIXES)]
+                if missing or result.unexpected_keys:
+                    msg = (
+                        f"Kokoro checkpoint component {key!r} does not match the model: "
+                        f"missing {missing[:5]}, unexpected {result.unexpected_keys[:5]}"
+                    )
+                    raise ValueError(msg) from None
 
     @property
     def device(self) -> torch.device:

@@ -81,7 +81,7 @@ MAX_TOKEN_PHONEMES = 400
 _BATCH_SIZE = 256
 _CACHE_SIZE = 4096
 # spaCy parses kept between the collecting pass and the real pass.
-_PARSE_CACHE_SIZE = 64
+PARSE_CACHE_SIZE = 64
 
 # Symbols said as words inside a token. misaki has words for % & + @ too, but
 # spaCy sometimes tags a lone one as punctuation, and misaki then drops it.
@@ -159,7 +159,7 @@ class _RecentParses:
         doc = self._nlp(text)
         with self._lock:
             self._docs[text] = doc
-            while len(self._docs) > _PARSE_CACHE_SIZE:
+            while len(self._docs) > PARSE_CACHE_SIZE:
                 self._docs.popitem(last=False)
         return doc
 
