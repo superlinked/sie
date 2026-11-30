@@ -856,7 +856,7 @@ async def test_suppress_thinking_blocks_adds_the_hidden_reasoning_to_a_count_the
 
 
 @pytest.mark.asyncio
-async def test_suppress_thinking_blocks_keeps_the_terminal_count_when_counting_fails() -> None:
+async def test_suppress_thinking_blocks_reports_no_count_when_counting_fails() -> None:
     async def failing(text: str) -> int:
         raise ValueError("cannot encode")
 
@@ -870,7 +870,8 @@ async def test_suppress_thinking_blocks_keeps_the_terminal_count_when_counting_f
     out = [chunk async for chunk in suppress_thinking_blocks(source, count_tokens=failing)]
 
     assert "".join(chunk.text_delta for chunk in out) == "answer"
-    assert (out[-1].finish_reason, out[-1].error_code, out[-1].reasoning_tokens) == ("stop", None, 4)
+    assert (out[-1].finish_reason, out[-1].error_code, out[-1].reasoning_tokens) == ("stop", None, None)
+    assert (out[-1].prompt_tokens, out[-1].completion_tokens) == (3, 9)
 
 
 @pytest.mark.asyncio

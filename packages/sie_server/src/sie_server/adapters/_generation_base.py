@@ -810,7 +810,8 @@ async def suppress_thinking_blocks(
     ``reasoning_tokens``: the hidden reasoning of every choice counted with it,
     added to any count the terminal already carries, and clamped to
     ``completion_tokens``. The reasoning is counted whether or not it is kept;
-    a count that fails leaves the terminal's count unchanged. Without
+    a count that fails leaves the count unknown, dropping any partial count the
+    terminal carried, and keeps the rest of the terminal. Without
     ``report_zero`` (a model whose reasoning is disabled) the count is reported
     only when some reasoning was hidden or the terminal already carries one.
 
@@ -914,8 +915,9 @@ async def suppress_thinking_blocks(
                 try:
                     for texts in hidden.values():
                         counted += await count_tokens("".join(texts))
-                except Exception:  # noqa: BLE001 - an uncountable text leaves the count as it was
-                    logger.debug("Reasoning token count failed; keeping the terminal's count", exc_info=True)
+                except Exception:  # noqa: BLE001 - an uncountable text leaves the count unknown
+                    logger.debug("Reasoning token count failed; reporting no reasoning count", exc_info=True)
+                    rewritten = replace(rewritten, reasoning_tokens=None)
                 else:
                     if report_zero or counted or rewritten.reasoning_tokens is not None:
                         rewritten = replace(rewritten, reasoning_tokens=min(counted, rewritten.completion_tokens))
