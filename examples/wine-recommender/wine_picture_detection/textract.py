@@ -103,6 +103,17 @@ def _require_sie_sdk():
     return SIEClient, Item
 
 
+def flatten_transparency(image: Image.Image) -> Image.Image:
+    # The SDK sends PIL images as JPEG, which drops alpha: transparent areas
+    # would turn black and hide dark label text.
+    has_transparency = image.mode in ("RGBA", "LA", "PA") or "transparency" in image.info
+    if not has_transparency:
+        return image
+    rgba = image.convert("RGBA")
+    background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+    return Image.alpha_composite(background, rgba).convert("RGB")
+
+
 def textract(image: Image.Image) -> dict[str, Any]:
     if not CLUSTER_URL:
         raise ValueError(
@@ -114,7 +125,7 @@ def textract(image: Image.Image) -> dict[str, Any]:
 
     return sie_client.extract(
         SIE_OCR_MODEL,
-        Item(images=[image]),
+        Item(images=[flatten_transparency(image)]),
         options={"task": "<OCR_WITH_REGION>"},
         gpu=OCR_GPU,
         wait_for_capacity=OCR_WAIT_FOR_CAPACITY,
