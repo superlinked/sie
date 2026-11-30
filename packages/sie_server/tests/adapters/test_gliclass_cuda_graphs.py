@@ -762,16 +762,32 @@ class TestRecordingHooks:
 
 
 @pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        ([[0, 5, 8, 5, 5, 2]], [[0, 0, 1, 1, 1, 1]]),  # text token, no examples
+        ([[1, 5, 5, 8, 4, 4, 9, 4, 9, 4]], [[0, 0, 0, 1, 1, 1, 2, 2, 2, 2]]),  # text then examples
+        ([[0, 9, 9, 8, 5, 2]], [[0, 2, 2, 2, 2, 2]]),  # examples first
+        ([[0, 5, 5, 5, 5, 2]], [[1, 1, 1, 1, 1, 1]]),  # neither
+        ([[0, 8, 5, 9, 5, 2], [0, 5, 5, 8, 5, 2]], [[0, 1, 1, 2, 2, 2], [0, 0, 0, 1, 1, 1]]),  # rows differ
+    ],
+)
+def test_segment_ids_mark_examples_from_the_first_example_token(
+    rows: list[list[int]], expected: list[list[int]]
+) -> None:
+    config = SimpleNamespace(example_token_index=9, text_token_index=8)
+
+    assert segment_ids(torch.tensor(rows), config).tolist() == expected
+
+
+@pytest.mark.parametrize(
     "rows",
     [
         [[0, 5, 8, 5, 5, 2]],  # text token, no examples
-        [[0, 5, 8, 5, 9, 5, 2]],  # text then an example
-        [[0, 9, 9, 8, 5, 2]],  # examples first
         [[0, 5, 5, 5, 5, 2]],  # neither
-        [[0, 8, 5, 9, 5, 2], [0, 5, 5, 8, 5, 2]],  # rows differ
+        [[0, 8, 5, 5, 2], [0, 5, 8, 5, 2]],  # rows differ
     ],
 )
-def test_segment_ids_are_the_libraries_own(rows: list[list[int]]) -> None:
+def test_segment_ids_without_examples_are_the_libraries_own(rows: list[list[int]]) -> None:
     config = SimpleNamespace(example_token_index=9, text_token_index=8)
     input_ids = torch.tensor(rows)
 

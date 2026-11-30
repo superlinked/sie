@@ -681,6 +681,9 @@ pub fn create_router_core(
     router
         .layer(AuthLayer::new(config))
         .layer(axum::middleware::from_fn(
+            crate::http_error::request_id_on_error,
+        ))
+        .layer(axum::middleware::from_fn(
             messages::anthropic_error_envelope,
         ))
         .layer(axum::middleware::from_fn(
@@ -1771,5 +1774,128 @@ mod openai_error_envelope_tests {
         let (status, _, body) = refuse(&app, Method::POST, "/v1/score/m").await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(body["detail"]["code"], "GATEWAY_AUTH_MISCONFIGURED");
+    }
+}
+
+#[cfg(test)]
+mod request_id_on_error_tests {
+    //! Every error answer from the route stack carries `X-SIE-Request-Id`,
+    //! including refusals that never reach a worker: auth, unknown routes,
+    //! wrong methods and requests refused before they are queued.
+
+    use std::collections::HashSet;
+
+    use axum::body::{to_bytes, Body};
+    use axum::http::{HeaderMap, Method, Request, StatusCode};
+    use axum::Router;
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    use super::route_fallback_tests::build_router_with;
+
+    async fn send(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        body: &str,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (
+            status,
+            headers,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    fn request_id(headers: &HeaderMap, label: &str) -> String {
+        let id = headers
+            .get("x-sie-request-id")
+            .unwrap_or_else(|| panic!("{label}: error answer has no x-sie-request-id"))
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(uuid::Uuid::parse_str(&id).is_ok(), "{label}: {id:?}");
+        id
+    }
+
+    #[tokio::test]
+    async fn auth_refusals_carry_a_request_id_on_every_route_family() {
+        let (app, _bundles_dir, _models_dir) = build_router_with(|config| {
+            config.auth_mode = "token".to_string();
+            config.auth_tokens = vec!["secret".to_string()];
+        });
+        let mut seen = HashSet::new();
+        for uri in ["/v1/encode/BAAI/bge-m3", "/v1/embeddings", "/v1/messages"] {
+            let (status, headers, body) = send(&app, Method::POST, uri, "{}").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+            let id = request_id(&headers, uri);
+            assert!(seen.insert(id.clone()), "{uri}: ids must be unique");
+            if uri == "/v1/messages" {
+                assert_eq!(body["request_id"], id.as_str());
+                assert_eq!(headers["request-id"], id.as_str());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn refusals_before_dispatch_carry_a_request_id() {
+        // No worker and no model are configured, so every request below is
+        // refused by the gateway itself.
+        let (app, _bundles_dir, _models_dir) = build_router_with(|_| {});
+        let cases = [
+            (Method::GET, "/v1/nope", ""),
+            (Method::GET, "/v1/embeddings", ""),
+            (
+                Method::POST,
+                "/v1/encode/BAAI/bge-m3",
+                r#"{"items":[{"text":"hello"}]}"#,
+            ),
+            (Method::POST, "/v1/encode/BAAI/bge-m3", "{}"),
+            (
+                Method::POST,
+                "/v1/embeddings",
+                r#"{"model":"BAAI/bge-m3","input":"hello"}"#,
+            ),
+            (Method::POST, "/v1/embeddings", "{"),
+            (Method::POST, "/v1/chat/completions", "{}"),
+            (Method::POST, "/v1/messages", "{}"),
+        ];
+        let mut seen = HashSet::new();
+        for (method, uri, body) in cases {
+            let label = format!("{method} {uri} {body}");
+            let (status, headers, _) = send(&app, method, uri, body).await;
+            assert!(
+                status.is_client_error() || status.is_server_error(),
+                "{label}: {status}"
+            );
+            assert!(
+                seen.insert(request_id(&headers, &label)),
+                "{label}: ids must be unique"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_answers_are_unchanged() {
+        let (app, _bundles_dir, _models_dir) = build_router_with(|_| {});
+        for uri in ["/healthz", "/v1/pools"] {
+            let (status, headers, _) = send(&app, Method::GET, uri, "").await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert!(headers.get("x-sie-request-id").is_none(), "{uri}");
+        }
     }
 }
