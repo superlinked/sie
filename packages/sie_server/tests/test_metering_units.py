@@ -356,7 +356,9 @@ class TestColQwen3ProcessorUsage:
         adapter._model = MagicMock(return_value=MagicMock(embeddings=torch.ones((1, 2, 4))))
         adapter._device = "cpu"
         adapter._load_images = MagicMock(return_value=[MagicMock()])
-        adapter._encode_images = MagicMock(side_effect=lambda images: [np.ones((7, 4)) for _ in images])
+        adapter._encode_images = MagicMock(
+            side_effect=lambda images, **_: ([np.ones((7, 4)) for _ in images], [None] * len(images))
+        )
         fallback = MagicMock(
             side_effect=AssertionError("processed text must not be retokenized")
             if expected_tokens is not None

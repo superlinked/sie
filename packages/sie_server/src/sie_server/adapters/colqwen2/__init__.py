@@ -31,7 +31,7 @@ import torch
 from torch import nn
 
 from sie_server.adapters._base_adapter import BaseAdapter
-from sie_server.adapters._multivector import maxsim_scores
+from sie_server.adapters._multivector import maxsim_scores, muvera_on_device
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._transformers_compat import install_transformers_security_fixes
 from sie_server.adapters._types import ComputePrecision
@@ -141,7 +141,7 @@ class ColQwen2Adapter(BaseAdapter):
         inputs=("text", "image"),
         outputs=("multivector", "score"),
         multivector_dim=128,
-        unload_fields=("_model", "_processor"),
+        unload_fields=("_model", "_processor", "_muvera"),
         default_preprocessor="image",
     )
 
@@ -194,6 +194,7 @@ class ColQwen2Adapter(BaseAdapter):
         self._forward_lock = threading.Lock()
         self._device: str | None = None
         self._muvera_config = muvera_config
+        self._muvera: MuveraPostprocessor | None = None
         self._multivector_dim: int = token_dim
 
     def load(self, device: str) -> None:
@@ -300,10 +301,14 @@ class ColQwen2Adapter(BaseAdapter):
     ) -> EncodeOutput:
         self._check_loaded()
         self._validate_output_types(output_types)
+        muvera = muvera_on_device(self._muvera, self._device, options)
 
         # Separate text-only queries from image items for batched processing
+        fdes: list[np.ndarray | None] = []
         if is_query:
-            multivector_list = [self._encode_text(item.text) for item in items if item.text is not None]
+            encoded = [self._encode_text(item.text, muvera=muvera) for item in items if item.text is not None]
+            multivector_list = [multivector for multivector, _ in encoded]
+            fdes = [fde for _, fde in encoded]
         else:
             # Collect all image items for batched encoding
             image_items: list[Item] = []
@@ -322,17 +327,25 @@ class ColQwen2Adapter(BaseAdapter):
                 all_images: list[Image.Image] = []
                 for item in image_items:
                     all_images.extend(self._load_images(item))
-                multivector_list.extend(self._encode_images_batched(all_images))
+                image_mvs, image_fdes = self._encode_images_batched(all_images, muvera=muvera)
+                multivector_list.extend(image_mvs)
+                fdes.extend(image_fdes)
             for item in text_items:
                 assert item.text is not None
-                multivector_list.append(self._encode_text(item.text))
+                multivector, fde = self._encode_text(item.text, is_query=False, muvera=muvera)
+                multivector_list.append(multivector)
+                fdes.append(fde)
 
-        return EncodeOutput(
+        output = EncodeOutput(
             multivector=multivector_list,
             batch_size=len(items),
             is_query=is_query,
             multivector_token_dim=self._multivector_dim,
         )
+        if muvera is not None and multivector_list:
+            output.dense = np.stack([fde for fde in fdes if fde is not None])
+            output.dense_dim = muvera.target_dim
+        return output
 
     def _encode_single_item(self, item: Any, *, is_query: bool) -> np.ndarray:
         has_text = item.text is not None
@@ -342,11 +355,11 @@ class ColQwen2Adapter(BaseAdapter):
             raise ValueError(_ERR_NO_INPUT)
 
         if is_query and has_text:
-            return self._encode_text(item.text)
+            return self._encode_text(item.text)[0]
         if has_images:
             return self._encode_images(self._load_images(item))
         # The top guard guarantees has_text once we get here.
-        return self._encode_text(item.text)
+        return self._encode_text(item.text)[0]
 
     # ------------------------------------------------------------------
     # Image encoding
@@ -401,8 +414,10 @@ class ColQwen2Adapter(BaseAdapter):
 
         return result
 
-    def _encode_images_batched(self, images: list[Image.Image]) -> list[np.ndarray]:
-        """Encode multiple images in a single batched forward pass."""
+    def _encode_images_batched(
+        self, images: list[Image.Image], *, muvera: MuveraPostprocessor | None = None
+    ) -> tuple[list[np.ndarray], list[np.ndarray | None]]:
+        """Encode multiple images in a single batched forward pass, with their MUVERA vectors if ``muvera``."""
         assert self._model is not None
         assert self._processor is not None
 
@@ -428,22 +443,28 @@ class ColQwen2Adapter(BaseAdapter):
         with self._forward_lock, torch.inference_mode():
             embeddings = self._model(**batch)  # (batch, seq, 128)
 
-        results = [embeddings[i].float().cpu().numpy() for i in range(len(images))]
+        tokens = [embeddings[i].float() for i in range(len(images))]
+        results = [row.cpu().numpy() for row in tokens]
+        fdes: list[np.ndarray | None] = [None] * len(tokens)
+        if muvera is not None:
+            fdes = list(muvera.encode_device(tokens, is_query=False).cpu().numpy())
 
         # Free GPU memory from intermediate tensors to prevent OOM on
         # subsequent encode calls (L4 22GB GPUs are tight for VLM models).
-        del embeddings, batch
+        del embeddings, batch, tokens
         if self._device and self._device.startswith("cuda"):
             torch.cuda.empty_cache()
 
-        return results
+        return results, fdes
 
     # ------------------------------------------------------------------
     # Text encoding
     # ------------------------------------------------------------------
 
-    def _encode_text(self, text: str) -> np.ndarray:
-        """Encode query text with augmentation suffix."""
+    def _encode_text(
+        self, text: str, *, is_query: bool = True, muvera: MuveraPostprocessor | None = None
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        """Encode query text with augmentation suffix, and its MUVERA vector if ``muvera``."""
         assert self._model is not None
         assert self._processor is not None
 
@@ -461,7 +482,9 @@ class ColQwen2Adapter(BaseAdapter):
         with self._forward_lock, torch.inference_mode():
             embeddings = self._model(**batch)  # (1, seq, 128)
 
-        return embeddings[0].float().cpu().numpy()
+        tokens = embeddings[0].float()
+        fde = None if muvera is None else muvera.encode_device([tokens], is_query=is_query)[0].cpu().numpy()
+        return tokens.cpu().numpy(), fde
 
     # ------------------------------------------------------------------
     # Scoring
@@ -500,7 +523,8 @@ class ColQwen2Adapter(BaseAdapter):
     def get_postprocessors(self) -> dict[str, Any]:
         """Return the configured MUVERA multivector-to-dense postprocessor."""
         config = MuveraConfig(**self._muvera_config) if self._muvera_config else MuveraConfig()
-        return {"muvera": MuveraPostprocessor(token_dim=self._multivector_dim, config=config)}
+        self._muvera = MuveraPostprocessor(token_dim=self._multivector_dim, config=config)
+        return {"muvera": self._muvera}
 
     def get_preprocessor(self) -> Any:
         # ColQwen2.5 handles image processing internally via _encode_images()
