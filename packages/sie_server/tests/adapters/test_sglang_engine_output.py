@@ -179,3 +179,41 @@ def test_a_split_never_cuts_a_multibyte_character(
     assert len(texts) > 4, "the long line must be split into several records"
     assert texts[-1] == "bad \ufffd byte"
     assert all(len(text.encode()) <= limit for text in texts)
+
+
+_MIXED_UNIT = "\u00e9".encode() + b"\xff" + "\u20ac".encode() + b"\xfe" + "\U0001f600".encode() + b"a"
+
+
+@pytest.mark.parametrize(
+    ("unit", "count"),
+    [
+        pytest.param(b"\xff", _server.ENGINE_OUTPUT_MAX_LINE_BYTES, id="one-record-of-invalid-bytes"),
+        pytest.param(b"\xff", 2 * _server.ENGINE_OUTPUT_READ_BYTES, id="invalid-bytes-cut-while-pending"),
+        pytest.param(
+            _MIXED_UNIT, 2 * _server.ENGINE_OUTPUT_READ_BYTES // len(_MIXED_UNIT), id="mixed-valid-and-invalid"
+        ),
+    ],
+)
+def test_the_byte_cap_holds_for_the_logged_text_after_replacement(
+    unit: bytes,
+    count: int,
+    output_file: tempfile._TemporaryFileWrapper,
+    readers: dict[int, list[threading.Thread]],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger=_ENGINE_LOGGER)
+    limit = _server.ENGINE_OUTPUT_MAX_LINE_BYTES
+    script = (
+        f"import sys\nsys.stdout.buffer.write(bytes.fromhex({unit.hex()!r}) * {count} + b'\\n')\nsys.stdout.flush()\n"
+    )
+
+    process = _launch(script, output_file)
+    assert process.wait(timeout=30) == 0
+    reader = _output_reader(readers, process)
+    reader.join(timeout=10)
+
+    assert not reader.is_alive()
+    prefix = f"SGLang engine pid={process.pid}: "
+    texts = [line.removeprefix(prefix) for line in _engine_lines(caplog)]
+    assert "".join(texts) == unit.decode("utf-8", errors="replace") * count
+    assert all(len(text.encode()) <= limit for text in texts)

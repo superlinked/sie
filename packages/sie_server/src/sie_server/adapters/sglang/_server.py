@@ -665,10 +665,16 @@ def _forward_engine_output(process: subprocess.Popen[bytes], log_path: str) -> N
 
 
 def _log_engine_line(pid: int, line: bytes) -> None:
+    """Log ``line`` as records whose text is at most ``ENGINE_OUTPUT_MAX_LINE_BYTES`` in UTF-8.
+
+    The cap applies after decoding: a replacement character takes three bytes,
+    so a run of invalid bytes grows threefold and is split again.
+    """
+    data = line.decode("utf-8", errors="replace").encode()
     start = 0
-    while start < len(line):
-        end = _utf8_boundary(line, start + ENGINE_OUTPUT_MAX_LINE_BYTES)
-        text = line[start:end].decode("utf-8", errors="replace").rstrip("\r")
+    while start < len(data):
+        end = _utf8_boundary(data, start + ENGINE_OUTPUT_MAX_LINE_BYTES)
+        text = data[start:end].decode().rstrip("\r")
         if text:
             engine_output_logger.info("SGLang engine pid=%s: %s", pid, text)
         start = end
