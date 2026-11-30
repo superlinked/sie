@@ -9,7 +9,7 @@ from torch.nn import functional
 from sie_server.adapters._colbert_projection import load_standalone_colbert_projection
 from sie_server.adapters._colbert_utils import punctuation_token_ids
 from sie_server.adapters._flash_base import FlashBaseAdapter
-from sie_server.adapters._multivector import maxsim_scores_batched
+from sie_server.adapters._multivector import maxsim_scores_batched, muvera_on_device
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._transformers_compat import install_transformers_security_fixes
 from sie_server.adapters._types import ERR_NOT_LOADED, ERR_REQUIRES_TEXT, ComputePrecision
@@ -20,6 +20,7 @@ from sie_server.adapters._utils import (
 )
 from sie_server.adapters.peft_lora_mixin import PEFTLoRAMixin
 from sie_server.core.inference_output import EncodeOutput, ScoreOutput
+from sie_server.core.postprocessor import MuveraPostprocessor
 from sie_server.types.inputs import Item
 
 if TYPE_CHECKING:
@@ -52,7 +53,7 @@ class ColBERTRotaryFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
     spec = AdapterSpec(
         inputs=("text",),
         outputs=("multivector", "score"),
-        unload_fields=("_model", "_tokenizer", "_linear", "_expansion_token_id"),
+        unload_fields=("_model", "_tokenizer", "_linear", "_expansion_token_id", "_muvera"),
     )
 
     def __init__(
@@ -122,6 +123,7 @@ class ColBERTRotaryFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
         self._device: str | None = None
         self._expansion_token_id: int | None = None  # Set during load() if query_expansion
         self._doc_skiplist_ids: set[int] = set()
+        self._muvera: MuveraPostprocessor | None = None
 
     def load(self, device: str) -> None:
         """Load the model onto the specified device.
@@ -413,13 +415,14 @@ class ColBERTRotaryFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
             hidden = self._project_and_normalize(hidden)
 
             # Split back into per-item results
-            multivectors = self._split_embeddings(
+            multivectors, dense = self._split_embeddings(
                 hidden,
                 cu_seqlens,
                 seq_lengths,
                 input_ids_packed,
                 keep_mask=use_expansion,
                 is_query=is_query,
+                muvera=muvera_on_device(self._muvera, self._device, opts),
             )
 
         return EncodeOutput(
@@ -427,6 +430,7 @@ class ColBERTRotaryFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
             batch_size=len(items),
             is_query=is_query,
             multivector_token_dim=self._token_dim,
+            dense=dense,
         )
 
     def _project_and_normalize(self, hidden: torch.Tensor) -> torch.Tensor:
@@ -457,6 +461,8 @@ class ColBERTRotaryFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
             List of MaxSim scores, one per item.
         """
         self._check_loaded()
+        # MaxSim reads only the multivectors, so the encodes skip MUVERA.
+        options = {**(options or {}), "muvera": None}
 
         # Encode query
         query_output = self.encode(
@@ -642,7 +648,8 @@ class ColBERTRotaryFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
         *,
         keep_mask: bool = False,
         is_query: bool = True,
-    ) -> list[np.ndarray]:
+        muvera: MuveraPostprocessor | None = None,
+    ) -> tuple[list[np.ndarray], np.ndarray | None]:
         """Split packed embeddings back into per-item arrays.
 
         Args:
@@ -652,6 +659,10 @@ class ColBERTRotaryFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
             input_ids: Input token IDs.
             keep_mask: If True, keep MASK tokens (for query expansion).
             is_query: Whether the embeddings belong to queries rather than documents.
+            muvera: If given, also encode the items' MUVERA vectors on the device of ``hidden``.
+
+        Returns:
+            Per-item token vectors, and their MUVERA vectors or None.
         """
         results = []
         num_seqs = len(seq_lengths)
@@ -684,8 +695,17 @@ class ColBERTRotaryFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
         else:
             keep_mask_all = None
 
-        # Transfer to CPU in bulk
         offsets = cu_seqlens.tolist()
+        dense = None
+        if muvera is not None:
+            rows = []
+            for i in range(num_seqs):
+                start, end = offsets[i], offsets[i + 1]
+                row = hidden[start:end]
+                rows.append((row if keep_mask_all is None else row[keep_mask_all[start:end]]).float())
+            dense = muvera.encode_device(rows, is_query=is_query).cpu().numpy()
+
+        # Transfer to CPU in bulk
         hidden_cpu = hidden.float().cpu().numpy()
         if keep_mask_all is not None:
             mask_cpu = keep_mask_all.cpu().numpy()
@@ -697,7 +717,7 @@ class ColBERTRotaryFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
                 seq_hidden = seq_hidden[mask_cpu[start:end]]
             results.append(seq_hidden)
 
-        return results
+        return results, dense
 
     def _extract_texts(self, items: list[Item], instruction: str | None, *, is_query: bool) -> list[str]:
         """Extract texts from items, applying prefixes.
@@ -734,11 +754,12 @@ class ColBERTRotaryFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
         Returns:
             Dict with "muvera" key mapping to MuveraPostprocessor instance.
         """
-        from sie_server.core.postprocessor import MuveraConfig, MuveraPostprocessor
+        from sie_server.core.postprocessor import MuveraConfig
 
         # Build MuveraConfig from loadtime options or use defaults
         if self._muvera_config:
             config = MuveraConfig(**self._muvera_config)
         else:
             config = MuveraConfig()
-        return {"muvera": MuveraPostprocessor(token_dim=self._token_dim, config=config)}
+        self._muvera = MuveraPostprocessor(token_dim=self._token_dim, config=config)
+        return {"muvera": self._muvera}

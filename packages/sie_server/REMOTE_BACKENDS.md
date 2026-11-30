@@ -240,6 +240,17 @@ completion request asking for more choices than `max_choices` is then refused
 with `400 unsupported_field` (param `n`) before anything is sent upstream.
 Without `max_choices`, the server sets no limit.
 
+Chat `logprobs` from an upstream's chat endpoint never include reasoning
+tokens. A non-streaming answer carries one list for every generated token,
+reasoning included, which cannot be aligned with the visible answer. So for a
+model that declares `chat_template_kwargs.enable_thinking: true`, a
+non-streaming chat request with `logprobs: true` answered by a `kind: openai`
+upstream's chat endpoint is refused with `400 unsupported_field` (param
+`logprobs`) before anything is sent upstream, with or without
+`include_reasoning`. A streamed answer carries log-probabilities per delta, so
+`stream: true` returns them for the answer's deltas and omits them for
+reasoning deltas.
+
 ## Context window of a remote profile
 
 A generation model with local weights can declare a different window for its

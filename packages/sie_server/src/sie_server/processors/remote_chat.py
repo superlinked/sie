@@ -12,11 +12,13 @@ from sie_server.adapters._generation_base import (
     GenerationDrainingError,
     GenerationInputTooLongError,
     GenerationInvalidRequestError,
+    GenerationUnsupportedFieldError,
     ToolCallDelta,
     aclose_with_error_precedence,
 )
 from sie_server.adapters.errors import InputTooLongError, UpstreamUnavailableError
 from sie_server.adapters.remote._http import RemoteUpstreamError, generation_error
+from sie_server.adapters.remote.openai import OpenAIUpstreamAdapter
 from sie_server.config.upstreams import RemoteServingDisabledError
 from sie_server.processors.tool_call_grammar import normalize_tool_choice
 from sie_server.types.inputs import InvalidInputError
@@ -38,6 +40,30 @@ def _logprobs(choice: dict[str, Any], body: dict[str, Any]) -> tuple[dict[str, A
     if body.get("logprobs") and probabilities is not None:
         return tuple(probabilities.get("content") or ()) or None
     return None
+
+
+def refuse_buffered_reasoning_logprobs(adapter: object, config: Any, *, logprobs: bool, stream: bool) -> None:
+    """Refuse ``logprobs`` on a non-streaming OpenAI-compatible chat answer for a model that reasons.
+
+    Such an answer carries one probability list for every generated token, its
+    private reasoning included, so the list cannot be aligned with the visible
+    answer and is never published. A streamed answer carries probabilities per
+    delta, so the answer's deltas keep theirs.
+    """
+    generate = getattr(getattr(config, "tasks", None), "generate", None)
+    kwargs = getattr(generate, "chat_template_kwargs", None)
+    if (
+        logprobs
+        and not stream
+        and isinstance(adapter, OpenAIUpstreamAdapter)
+        and isinstance(kwargs, dict)
+        and kwargs.get("enable_thinking") is True
+    ):
+        raise GenerationUnsupportedFieldError(
+            "logprobs",
+            "'logprobs' is not available on a non-streaming request for this model, whose answer includes "
+            "reasoning tokens; set 'stream': true to receive the answer's logprobs",
+        )
 
 
 def _check_tools(calls: dict[int, str], body: dict[str, Any], *, finished: bool) -> None:

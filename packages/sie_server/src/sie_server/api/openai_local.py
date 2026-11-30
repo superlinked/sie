@@ -112,7 +112,7 @@ from sie_server.core.video_frames import (
     sniff_video_container,
 )
 from sie_server.observability.tracing import tracer
-from sie_server.processors.remote_chat import _check_tools
+from sie_server.processors.remote_chat import _check_tools, refuse_buffered_reasoning_logprobs
 from sie_server.processors.remote_chat_prompt import collect_rendered_chat, prepare_rendered_chat
 from sie_server.processors.schema_prompt import (
     json_schema_response_format,
@@ -1907,6 +1907,12 @@ async def _chat_completions(
             raise _bad_request(str(exc), param=exc.param, code="unsupported_field") from exc
         if _adapter_answers_chat(route_config) and isinstance(adapter, GenerationAdapter):
             _validate_remote_chat_media(messages, images=_remote_chat_accepts_images(route_config))
+            try:
+                refuse_buffered_reasoning_logprobs(
+                    adapter, route_config, logprobs=body.get("logprobs") is True, stream=bool(stream_opt)
+                )
+            except GenerationUnsupportedFieldError as exc:
+                raise _bad_request(str(exc), param=exc.param, code="unsupported_field") from exc
             upstream_effort = (
                 {"reasoning_effort": effort.upstream} if effort is not None and effort.upstream is not None else {}
             )
