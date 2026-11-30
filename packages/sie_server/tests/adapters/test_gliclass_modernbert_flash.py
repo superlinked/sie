@@ -289,6 +289,39 @@ def test_truncated_long_documents_score_like_the_gliclass_forward(rig: _Rig, ref
     assert not rig.runner.stats.eager
 
 
+@pytest.mark.parametrize("path", ["eager", "flash"])
+def test_few_shot_examples_are_tagged_from_the_first_example_token(reference_flash: None, path: str) -> None:
+    # Segment 0 holds the labels, 1 the instruction and text from the first
+    # text token, 2 the examples from the first example token.
+    rig = _Rig("instruct")
+    inner = rig.model.model
+    seen: dict[str, list[torch.Tensor]] = {"ids": [], "segments": []}
+    hooks = [
+        inner.encoder_model.get_input_embeddings().register_forward_hook(
+            lambda module, args, output: seen["ids"].append(args[0].flatten())
+        ),
+        inner.segment_embeddings.register_forward_hook(
+            lambda module, args, output: seen["segments"].append(args[0].flatten())
+        ),
+    ]
+    try:
+        getattr(rig, path).extract([Item(text=_TEXTS[0])], instruction=_INSTRUCTION, **_REQUESTS["examples"])
+    finally:
+        for hook in hooks:
+            hook.remove()
+
+    assert seen["segments"]
+    config = rig.model.config
+    for ids, segments in zip(seen["ids"], seen["segments"], strict=True):
+        text_start = int((ids == config.text_token_index).nonzero()[0])
+        example_start = int((ids == config.example_token_index).nonzero()[0])
+        assert 0 < text_start < example_start
+        expected = torch.zeros_like(ids)
+        expected[text_start:example_start] = 1
+        expected[example_start:] = 2
+        assert segments.tolist() == expected.tolist()
+
+
 def test_the_scoring_head_reads_zeros_at_padded_positions(reference_flash: None) -> None:
     rig = _Rig("edge")
     head = rig.model.model.process_encoder_output
