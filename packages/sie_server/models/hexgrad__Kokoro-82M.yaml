@@ -19,5 +19,8 @@ profiles:
     compute_precision: float32
     adapter_path: sie_server.adapters.kokoro.adapter:KokoroAdapter
     adapter_options:
-      loadtime: {}
+      loadtime:
+        # Letter-to-sound model for words outside misaki's lexicon.
+        g2p_model: cisco-ai/mini-bart-g2p
+        g2p_revision: 0fbbf8c590f9db920939a2bc4befbaac26eebc4c
       runtime: {}

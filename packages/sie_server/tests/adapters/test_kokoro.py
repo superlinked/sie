@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import base64
+import importlib
+import importlib.abc
 import io
 import json
+import re
 import sys
 import wave
 from pathlib import Path
@@ -13,7 +16,9 @@ import numpy as np
 import pytest
 import torch
 from sie_sdk.bundle_utils import match_bundle_models
+from sie_server.adapters.kokoro import adapter as kokoro_adapter
 from sie_server.adapters.kokoro.adapter import SAMPLE_RATE, KokoroAdapter, wav_bytes
+from sie_server.adapters.kokoro.g2p_fallback import arpabet_to_misaki
 from sie_server.core.loader import load_model_configs, reject_unknown_loadtime_options, resolve_adapter_class
 from sie_server.types.inputs import InvalidInputError, Item
 
@@ -29,8 +34,7 @@ VOCAB = {letter: index for index, letter in enumerate("abcdefghijklmnopqrstuvwxy
 class _FakeKModel:
     instances: ClassVar[list[_FakeKModel]] = []
 
-    def __init__(self, repo_id: str | None = None, config: str | None = None, model: str | None = None) -> None:
-        self.repo_id = repo_id
+    def __init__(self, config: Path, model: Path) -> None:
         self.config = config
         self.model = model
         self.vocab = VOCAB
@@ -45,15 +49,28 @@ class _FakeKModel:
         return self
 
 
-class _FakeKPipeline:
-    instances: ClassVar[list[_FakeKPipeline]] = []
+class _FakeLetterToSound:
+    """Reads a chunk as "K AE1 T" (``kˈæt``) once per three letters."""
 
-    def __init__(self, lang_code: str, repo_id: str | None = None, model: Any = True) -> None:
-        self.lang_code = lang_code
-        self.repo_id = repo_id
+    instances: ClassVar[list[_FakeLetterToSound]] = []
+
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+        _FakeLetterToSound.instances.append(self)
+
+    def arpabet(self, chunks: list[str]) -> list[tuple[str, ...]]:
+        return [("K", "AE1", "T") * max(1, len(chunk) // 3) for chunk in chunks]
+
+
+class _FakeEnglishPipeline:
+    instances: ClassVar[list[_FakeEnglishPipeline]] = []
+
+    def __init__(self, model: Any, *, british: bool, letter_to_sound: Any) -> None:
+        self.lang_code = "b" if british else "a"
         self.model = model
+        self.letter_to_sound = letter_to_sound
         self.calls: list[tuple[str, str, float]] = []
-        _FakeKPipeline.instances.append(self)
+        _FakeEnglishPipeline.instances.append(self)
 
     def __call__(self, text: str, voice: str, speed: float = 1.0) -> Any:
         # One chunk per sentence; the "phonemes" are the sentence's characters,
@@ -69,33 +86,36 @@ class _FakeKPipeline:
 
 @pytest.fixture
 def kokoro_module(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
-    module = ModuleType("kokoro")
-    module.KModel = _FakeKModel  # type: ignore[attr-defined]
-    module.KPipeline = _FakeKPipeline  # type: ignore[attr-defined]
+    monkeypatch.setattr(kokoro_adapter, "KModel", _FakeKModel)
+    monkeypatch.setattr(kokoro_adapter, "EnglishPipeline", _FakeEnglishPipeline)
+    monkeypatch.setattr(kokoro_adapter, "LetterToSound", _FakeLetterToSound)
     _FakeKModel.instances.clear()
-    _FakeKPipeline.instances.clear()
-    monkeypatch.setitem(sys.modules, "kokoro", module)
-    return module
+    _FakeEnglishPipeline.instances.clear()
+    _FakeLetterToSound.instances.clear()
+    return kokoro_adapter
 
 
 @pytest.fixture
 def checkpoint(tmp_path: Path) -> Path:
-    (tmp_path / "config.json").write_text(json.dumps({"vocab": VOCAB}))
-    (tmp_path / "kokoro-v1_0.pth").write_bytes(b"")
-    (tmp_path / "voices").mkdir()
+    directory = tmp_path / "kokoro"
+    (directory / "voices").mkdir(parents=True)
+    (directory / "config.json").write_text(json.dumps({"vocab": VOCAB}))
+    (directory / "kokoro-v1_0.pth").write_bytes(b"")
     for voice in ("af_heart", "bf_emma"):
-        (tmp_path / "voices" / f"{voice}.pt").write_bytes(b"")
-    return tmp_path
+        (directory / "voices" / f"{voice}.pt").write_bytes(b"")
+    # A local directory stands in for the letter-to-sound snapshot.
+    (tmp_path / "g2p").mkdir()
+    return directory
 
 
 def _loaded(checkpoint: Path, **kwargs: Any) -> KokoroAdapter:
-    adapter = KokoroAdapter(checkpoint, **kwargs)
+    adapter = KokoroAdapter(checkpoint, g2p_model=str(checkpoint.parent / "g2p"), **kwargs)
     adapter.load("cpu")
     return adapter
 
 
-def _pipeline(lang: str) -> _FakeKPipeline:
-    return next(pipeline for pipeline in _FakeKPipeline.instances if pipeline.lang_code == lang)
+def _pipeline(lang: str) -> _FakeEnglishPipeline:
+    return next(pipeline for pipeline in _FakeEnglishPipeline.instances if pipeline.lang_code == lang)
 
 
 def _decode_wav(entry: dict[str, Any]) -> tuple[wave._wave_params, np.ndarray]:
@@ -111,15 +131,41 @@ def test_load_builds_the_model_from_local_files_and_one_pipeline_per_english(
     adapter = _loaded(checkpoint)
 
     (model,) = _FakeKModel.instances
-    assert model.config == str(checkpoint / "config.json")
-    assert model.model == str(checkpoint / "kokoro-v1_0.pth")
+    assert model.config == checkpoint / "config.json"
+    assert model.model == checkpoint / "kokoro-v1_0.pth"
     assert model.device == "cpu"
-    assert sorted(pipeline.lang_code for pipeline in _FakeKPipeline.instances) == ["a", "b"]
-    assert all(pipeline.model is model for pipeline in _FakeKPipeline.instances)
+    assert sorted(pipeline.lang_code for pipeline in _FakeEnglishPipeline.instances) == ["a", "b"]
+    assert all(pipeline.model is model for pipeline in _FakeEnglishPipeline.instances)
+    # Both pipelines share one letter-to-sound model.
+    (letter_to_sound,) = _FakeLetterToSound.instances
+    assert letter_to_sound.directory == checkpoint.parent / "g2p"
+    assert all(pipeline.letter_to_sound is letter_to_sound for pipeline in _FakeEnglishPipeline.instances)
 
     adapter.unload()
     with pytest.raises(RuntimeError, match="Model not loaded"):
         adapter.extract([Item(text="Hello.")])
+
+
+def test_load_resolves_both_pinned_checkpoints_once(
+    kokoro_module: ModuleType, checkpoint: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, str | None, tuple[str, ...]]] = []
+
+    def resolve(name: str, *, revision: str | None, allow_patterns: Any) -> Path:
+        calls.append((str(name), revision, tuple(allow_patterns)))
+        return checkpoint if name == MODEL_ID else checkpoint.parent / "g2p"
+
+    monkeypatch.setattr(kokoro_module, "resolve_checkpoint", resolve)
+    adapter = KokoroAdapter(MODEL_ID, revision="f3ff3571791e39611d31c381e3a41a3af07b4987")
+    adapter.load("cpu")
+    adapter.extract([Item(text="Hello.")])
+
+    assert [(name, revision) for name, revision, _ in calls] == [
+        (MODEL_ID, "f3ff3571791e39611d31c381e3a41a3af07b4987"),
+        ("cisco-ai/mini-bart-g2p", "0fbbf8c590f9db920939a2bc4befbaac26eebc4c"),
+    ]
+    assert "model.safetensors" in calls[1][2]
+    assert not any(pattern.startswith("onnx") for pattern in calls[1][2])
 
 
 def test_load_requires_the_default_voice(kokoro_module: ModuleType, checkpoint: Path) -> None:
@@ -275,4 +321,115 @@ def test_model_config_is_pinned_text_extract_and_routed_by_default_bundle() -> N
     adapter_class = resolve_adapter_class(config, MODELS)
     assert adapter_class is KokoroAdapter
     reject_unknown_loadtime_options(adapter_class, profile.loadtime, model_name=MODEL_ID)
+    assert profile.loadtime == {
+        "g2p_model": "cisco-ai/mini-bart-g2p",
+        "g2p_revision": "0fbbf8c590f9db920939a2bc4befbaac26eebc4c",
+    }
     assert MODEL_ID in match_bundle_models(BUNDLES / "default.yaml", MODELS)
+
+
+_ESPEAK_MODULES = ("misaki.espeak", "phonemizer", "espeakng_loader")
+
+
+class _BlockEspeak(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> None:
+        if fullname in _ESPEAK_MODULES or fullname.startswith(tuple(f"{name}." for name in _ESPEAK_MODULES)):
+            raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
+
+
+class _LexiconlessG2P:
+    """Stands in for ``misaki.en.G2P``: every word goes to the fallback."""
+
+    def __init__(self, trf: bool, british: bool, fallback: Any, unk: str) -> None:
+        assert trf is False
+        assert unk == ""
+        self.fallback = fallback
+        self.lexicon = SimpleNamespace(get_NNP=lambda word: (None, None))
+
+    def __call__(self, text: str) -> tuple[str, list[Any]]:
+        tokens = []
+        for word in text.split():
+            token = SimpleNamespace(text=word, whitespace=" ", phonemes=None)
+            token.phonemes, _ = self.fallback(token)
+            tokens.append(token)
+        return "", tokens
+
+
+def _tiny_checkpoint(directory: Path) -> Path:
+    """A Kokoro-shaped checkpoint with random weights and a small encoder."""
+    phonemes = sorted(set("".join(arpabet_to_misaki([p], british=b) for p in _ARPABET for b in (False, True))))
+    vocab = {p: index for index, p in enumerate(phonemes, start=1)}
+    config = {
+        "vocab": vocab,
+        "n_token": len(vocab) + 1,
+        "hidden_dim": 512,
+        "style_dim": 128,
+        "n_layer": 1,
+        "max_dur": 8,
+        "dropout": 0.2,
+        "text_encoder_kernel_size": 5,
+        "n_mels": 80,
+        "plbert": {
+            "hidden_size": 32,
+            "num_attention_heads": 2,
+            "intermediate_size": 64,
+            "max_position_embeddings": 128,
+            "num_hidden_layers": 1,
+            "embedding_size": 16,
+        },
+        "istftnet": {
+            "upsample_kernel_sizes": [20, 12],
+            "upsample_rates": [10, 6],
+            "gen_istft_hop_size": 5,
+            "gen_istft_n_fft": 20,
+            "resblock_dilation_sizes": [[1, 3, 5]],
+            "resblock_kernel_sizes": [3],
+            "upsample_initial_channel": 512,
+        },
+    }
+    (directory / "config.json").write_text(json.dumps(config))
+    # No tensors: every parameter keeps its random initialisation.
+    torch.save({}, directory / "kokoro-v1_0.pth")
+    (directory / "voices").mkdir()
+    torch.save(torch.randn(128, 1, 256), directory / "voices" / "af_heart.pt")
+    return directory
+
+
+_ARPABET = ("AA1", "AE1", "AH0", "AH1", "AO1", "AW1", "AY1", "EH1", "ER0", "ER1", "EY1", "IH1", "IY0", "IY1", "OW1",
+            "OY1", "UH1", "UW1", "B", "CH", "D", "DH", "F", "G", "HH", "JH", "K", "L", "M", "N", "NG", "P", "R", "S",
+            "SH", "T", "TH", "V", "W", "Y", "Z", "ZH", "AA2")  # fmt: skip
+
+
+def test_adapter_loads_and_speaks_without_the_espeak_packages(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # Import the adapter afresh with the espeak-based modules unimportable and a
+    # misaki whose English G2P has no lexicon, so every word uses the fallback.
+    for name in [name for name in sys.modules if name.startswith(("sie_server.adapters.kokoro", *_ESPEAK_MODULES))]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setattr(sys, "meta_path", [_BlockEspeak(), *sys.meta_path])
+    misaki = ModuleType("misaki")
+    english = ModuleType("misaki.en")
+    english.G2P = _LexiconlessG2P  # ty: ignore[unresolved-attribute]
+    english.subtokenize = lambda text: re.findall(r"\w+|[^\w\s]", text)  # ty: ignore[unresolved-attribute]
+    misaki.en = english  # ty: ignore[unresolved-attribute]
+    monkeypatch.setitem(sys.modules, "misaki", misaki)
+    monkeypatch.setitem(sys.modules, "misaki.en", english)
+    for name in _ESPEAK_MODULES:
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module(name)
+
+    module = importlib.import_module("sie_server.adapters.kokoro.adapter")
+    monkeypatch.setattr(module, "LetterToSound", _FakeLetterToSound)
+    (tmp_path / "g2p").mkdir()
+    (tmp_path / "kokoro").mkdir()
+    adapter = module.KokoroAdapter(_tiny_checkpoint(tmp_path / "kokoro"), g2p_model=str(tmp_path / "g2p"))
+    adapter.load("cpu")
+    torch.manual_seed(0)
+    output = adapter.extract([Item(text="Zorvexa quibbleberry")])
+
+    assert output.errors is None
+    assert output.data is not None
+    assert output.data[0]["duration_ms"] > 0
+    # Both invented words were spelled: more than the two boundary ids were read.
+    assert output.input_token_counts is not None
+    assert output.input_token_counts[0] > 10
+    assert not any(name in sys.modules for name in _ESPEAK_MODULES)
