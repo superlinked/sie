@@ -176,7 +176,7 @@ class KokoroAdapter(BaseAdapter):
             raise RuntimeError(ERR_NOT_LOADED)
         if labels:
             raise InvalidInputError("Kokoro text-to-speech does not accept labels")
-        if output_schema:
+        if output_schema is not None:
             raise InvalidInputError("Kokoro text-to-speech does not accept output_schema")
         voice, speed, lang = _parse_options(options, self._voices)
         pipeline = self._pipelines[lang]
@@ -213,6 +213,7 @@ class KokoroAdapter(BaseAdapter):
                         message=f"speech would be longer than {self._max_audio_ms} ms",
                     )
                 )
+                # A refused item counts nothing, like every other INPUT_TOO_LONG item.
                 token_counts.append(0)
                 continue
             data.append(

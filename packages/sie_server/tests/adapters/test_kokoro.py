@@ -193,6 +193,8 @@ def test_labels_and_output_schema_are_rejected(kokoro_module: ModuleType, checkp
         adapter.extract([Item(text="Hello")], labels=["person"])
     with pytest.raises(InvalidInputError, match="output_schema"):
         adapter.extract([Item(text="Hello")], output_schema={"type": "object"})
+    with pytest.raises(InvalidInputError, match="output_schema"):
+        adapter.extract([Item(text="Hello")], output_schema={})
 
 
 def test_item_over_the_character_cap_fails_alone(kokoro_module: ModuleType, checkpoint: Path) -> None:
@@ -236,6 +238,8 @@ def test_audio_longer_than_the_cap_fails_alone(kokoro_module: ModuleType, checkp
     assert output.errors[0] is not None
     assert output.errors[0].code == "INPUT_TOO_LONG"
     assert output.errors[1] is None
+    # A refused item counts nothing, although the model read its phoneme ids.
+    assert output.input_token_counts == [0, 1 + 2]
 
 
 def test_extract_item_costs_are_characters(checkpoint: Path) -> None:

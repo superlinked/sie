@@ -776,7 +776,8 @@ option is an `INVALID_INPUT` error; `labels` and `output_schema` are rejected.
 One item may hold up to 3,000 characters at speed 1.0, fewer below it, and its
 audio may last up to four minutes; a longer item fails alone with
 `INPUT_TOO_LONG` while the rest of the request is synthesized. Usage is the
-number of phoneme ids the model read. Items are synthesized one at a time.
+number of phoneme ids the model read for the items that returned audio; a
+refused item counts nothing. Items are synthesized one at a time.
 
 ### ModernBERT CUDA graphs
 
