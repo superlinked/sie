@@ -976,3 +976,24 @@ async def test_visible_stop_resolves_another_choice_held_text_at_the_terminal(he
     )
 
     assert "".join(chunk.text_delta for chunk in out if chunk.choice_index == 1) == expected
+
+
+@pytest.mark.asyncio
+async def test_visible_stop_reports_stop_when_the_terminal_resolves_the_last_choice() -> None:
+    out = await _visible_stop(
+        GenerationChunk(text_delta="answer b", choice_index=0),
+        GenerationChunk(text_delta="ab", choice_index=1),
+        _done("length"),
+        stop=["abc", "b"],
+    )
+
+    assert out[-1].finish_reason == "stop"
+
+    unmatched = await _visible_stop(
+        GenerationChunk(text_delta="answer b", choice_index=0),
+        GenerationChunk(text_delta="a", choice_index=1),
+        _done("length"),
+        stop=["abc", "b"],
+    )
+
+    assert unmatched[-1].finish_reason == "length"

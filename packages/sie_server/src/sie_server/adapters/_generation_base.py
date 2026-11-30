@@ -952,11 +952,6 @@ async def apply_visible_stop(
                         held[index] = buffer[undecided:]
                 if prior or text != chunk.text_delta:
                     logprobs = None
-            finish_reason = chunk.finish_reason
-            if finish_reason in ("length", "tool_calls") and (
-                (not chunk.done and index in stopped) or (chunk.done and seen <= stopped)
-            ):
-                finish_reason = "stop"
             candidates = chunk.candidates
             if candidates is not None:
                 candidates = tuple(_stop_candidate(candidate, sequences) for candidate in candidates)
@@ -970,6 +965,11 @@ async def apply_visible_stop(
                         yield GenerationChunk(text_delta=rest, is_first=not emitted_text, choice_index=other)
                         emitted_text = True
                 held.clear()
+            finish_reason = chunk.finish_reason
+            if finish_reason in ("length", "tool_calls") and (
+                (not chunk.done and index in stopped) or (chunk.done and seen <= stopped)
+            ):
+                finish_reason = "stop"
             rewritten = replace(
                 chunk,
                 text_delta=text,
