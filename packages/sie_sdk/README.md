@@ -269,7 +269,10 @@ generation budget, the answer is empty with `finish_reason` `"length"`; raise
 `max_tokens` to leave room for the answer. A tool call the budget cuts short is
 dropped the same way: the choice ends with `finish_reason` `"length"` and
 carries only the calls that completed. A model that stops without usable
-output fails with `empty_model_output`.
+output fails with `empty_model_output`. Stop sequences apply to the answer,
+never to the private reasoning: the answer ends before the first match with
+`finish_reason` `"stop"`, and usage counts every token the model generated.
+With `tool_choice` `"none"` the model is not shown the tools.
 
 ## Connecting to SIE Serverless or a managed gateway
 
@@ -500,7 +503,8 @@ Two generation-specific errors are terminal and never retried:
   output text (for example, the model emitted only private reasoning).
   Tokens were genuinely consumed, so the request is not re-run. A
   budget that runs out during reasoning is not this error: the answer
-  is empty with `finish_reason` `"length"`. Surfaces as `ServerError` with
+  is empty with `finish_reason` `"length"`, and neither is a stop
+  sequence, which ends only the visible answer. Surfaces as `ServerError` with
   `code == "empty_model_output"`; on streaming calls it is raised
   mid-stream with the gateway request id attached for correlation.
 - `MODEL_OUTPUT_PARSE_ERROR` — a strict grammar (`grammar.strict` or

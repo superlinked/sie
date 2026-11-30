@@ -59,6 +59,7 @@ class _FakeGenAdapter(GenerationAdapter):
         self._script = script
         self._hold = hold_event
         self.close_calls = 0
+        self.stops: list[list[str] | None] = []
 
     def load(self, device: str) -> None:  # pragma: no cover — registry-mocked
         self._device = device
@@ -81,7 +82,8 @@ class _FakeGenAdapter(GenerationAdapter):
         stop: list[str] | None = None,
         **kwargs: Any,
     ) -> AsyncIterator[GenerationChunk]:
-        _ = (prompt, max_new_tokens, temperature, top_p, stop, kwargs)
+        _ = (prompt, max_new_tokens, temperature, top_p, kwargs)
+        self.stops.append(stop)
         try:
             for chunk in self._script:
                 if self._hold is not None:
@@ -5324,3 +5326,45 @@ async def test_queued_chat_include_reasoning_reports_truncated_reasoning_as_leng
     assert decoded[-1]["done"] is True
     assert decoded[-1]["finish_reason"] == "length"
     assert "error" not in decoded[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_reasoning", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_queued_chat_applies_stop_to_the_visible_answer_of_a_reasoning_model(
+    monkeypatch: pytest.MonkeyPatch, stream: bool, include_reasoning: bool
+) -> None:
+    script = [
+        GenerationChunk(text_delta="Count 1, 2, 3, 4, 5.</think>1\n2\n3\n4\n", is_first=True),
+        GenerationChunk(text_delta="5\n6\n"),
+        GenerationChunk(text_delta="", done=True, finish_reason="stop", prompt_tokens=1, completion_tokens=8),
+    ]
+    nc, proc = _reasoning_processor(monkeypatch, script)
+    adapter = proc._registry.get("Qwen/Qwen3.5-4B")
+
+    work = _reasoning_work(stream=stream, stop=["5"])
+    work["generate"]["include_reasoning"] = include_reasoning
+
+    await proc.process(_make_msg(work), "Qwen/Qwen3.5-4B")
+
+    decoded = _decode_chunks(nc)
+    assert adapter.stops == [None]
+    assert "".join(chunk.get("text_delta", "") for chunk in decoded) == "1\n2\n3\n4\n"
+    assert decoded[-1]["finish_reason"] == "stop"
+    assert "error" not in decoded[-1]
+    assert decoded[-1]["usage"]["completion_tokens"] == 8
+
+
+@pytest.mark.asyncio
+async def test_queued_chat_forwards_stop_to_a_model_without_private_reasoning() -> None:
+    nc = AsyncMock()
+    adapter = _FakeGenAdapter(
+        [GenerationChunk(text_delta="", done=True, finish_reason="stop", prompt_tokens=1, completion_tokens=1)]
+    )
+    proc = StreamingProcessor(nc=nc, registry=_make_registry(adapter), worker_id="w1")
+    work_item = _make_work_item()
+    work_item["generate"]["stop"] = ["5"]
+
+    await proc.process(_make_msg(work_item), "m")
+
+    assert adapter.stops == [["5"]]
