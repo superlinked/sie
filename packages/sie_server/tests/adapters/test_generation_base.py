@@ -909,3 +909,45 @@ async def test_reasoning_that_contains_the_stop_sequence_keeps_the_visible_answe
 
     assert "".join(chunk.text_delta for chunk in out) == "1\n2\n3\n4\n"
     assert (out[-1].finish_reason, out[-1].error_code) == ("stop", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("layout", [["abc"], ["ab", "c"], ["a", "b", "c"]])
+async def test_visible_stop_prefers_the_earliest_match_however_the_text_is_split(layout: list[str]) -> None:
+    out = await _visible_stop(
+        *(GenerationChunk(text_delta=part) for part in ["x", *layout, "d"]),
+        _done(),
+        stop=["abc", "b"],
+    )
+
+    assert "".join(chunk.text_delta for chunk in out) == "x"
+    assert out[-1].finish_reason == "stop"
+
+
+@pytest.mark.asyncio
+async def test_visible_stop_without_a_sequence_passes_through_and_closes_the_source() -> None:
+    class Source:
+        closed = False
+
+        def __init__(self) -> None:
+            self._chunks = iter([GenerationChunk(text_delta="answer"), _done()])
+
+        def __aiter__(self) -> Source:
+            return self
+
+        async def __anext__(self) -> GenerationChunk:
+            try:
+                return next(self._chunks)
+            except StopIteration:
+                raise StopAsyncIteration from None
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    source = Source()
+    wrapper = apply_visible_stop(source, [""])
+    first = await anext(wrapper)
+    await wrapper.aclose()
+
+    assert first.text_delta == "answer"
+    assert source.closed

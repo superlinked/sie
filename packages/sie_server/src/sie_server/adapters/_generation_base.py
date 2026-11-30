@@ -917,10 +917,6 @@ async def apply_visible_stop(
     chunk decides it.
     """
     sequences = tuple(sequence for sequence in stop if sequence)
-    if not sequences:
-        async for chunk in chunks:
-            yield chunk
-        return
     held: dict[int, str] = {}
     stopped: set[int] = set()
     seen: set[int] = set()
@@ -928,6 +924,10 @@ async def apply_visible_stop(
     outcome_selected = False
     try:
         async for chunk in chunks:
+            if not sequences:
+                outcome_selected = outcome_selected or chunk.done
+                yield chunk
+                continue
             index = chunk.choice_index
             seen.add(index)
             closing = chunk.done or chunk.finish_reason is not None
@@ -939,15 +939,16 @@ async def apply_visible_stop(
             else:
                 buffer = held.pop(index, "") + text
                 match = _first_stop(buffer, sequences)
-                if match >= 0:
+                # A partial sequence that starts before the match may still complete and win.
+                undecided = len(buffer) - (0 if closing else _partial_stop_length(buffer, sequences))
+                if match >= 0 and match <= undecided:
                     text = buffer[:match]
                     stopped.add(index)
                     tool_call_delta = None
                 else:
-                    keep = 0 if closing else _partial_stop_length(buffer, sequences)
-                    text = buffer[: len(buffer) - keep]
-                    if keep:
-                        held[index] = buffer[len(buffer) - keep :]
+                    text = buffer[:undecided]
+                    if undecided < len(buffer):
+                        held[index] = buffer[undecided:]
                 if text != chunk.text_delta:
                     logprobs = None
             finish_reason = chunk.finish_reason
