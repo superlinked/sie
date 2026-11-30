@@ -2955,6 +2955,23 @@ def test_cuda_chat_stream_without_tools_still_ends_at_the_byte_gap(monkeypatch: 
     assert '"lo"' not in response.text
 
 
+def test_cuda_chat_stream_sends_no_keepalive_after_done(monkeypatch: pytest.MonkeyPatch) -> None:
+    wire = _sse_wire([_stream_event({"role": "assistant", "content": "Hello"}, finish_reason="stop")])
+    with _loopback_child(
+        before_headers_s=0, content_type="text/event-stream", parts=[(0, wire), (_SILENCE_S, b"")]
+    ) as url:
+        client = _child_chat_client(monkeypatch, url)
+        response = client.post(
+            "/v1/chat/completions",
+            json={"model": "Qwen/Qwen3-0.6B", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+        )
+
+    assert response.status_code == 200
+    assert "".join(delta.get("content") or "" for delta in _sse_deltas(response.text)) == "Hello"
+    assert response.text.endswith("data: [DONE]\n\n")
+    assert ": keepalive" not in response.text
+
+
 def test_cuda_chat_blocking_waits_out_a_silent_generation(monkeypatch: pytest.MonkeyPatch) -> None:
     payload = _reasoning_child_payload("a long answer")
     with _loopback_child(
