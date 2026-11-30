@@ -651,9 +651,12 @@ def _forward_engine_output(process: subprocess.Popen[bytes], log_path: str) -> N
                 *lines, pending = (pending + chunk).split(b"\n")
                 for line in lines:
                     _log_engine_line(pid, line)
-                while len(pending) >= ENGINE_OUTPUT_MAX_LINE_BYTES:
-                    _log_engine_line(pid, pending[:ENGINE_OUTPUT_MAX_LINE_BYTES])
-                    pending = pending[ENGINE_OUTPUT_MAX_LINE_BYTES:]
+                # Strictly longer, so the byte after the cut is known and the
+                # cut never separates a character from bytes not yet read.
+                while len(pending) > ENGINE_OUTPUT_MAX_LINE_BYTES:
+                    cut = _utf8_boundary(pending, ENGINE_OUTPUT_MAX_LINE_BYTES)
+                    _log_engine_line(pid, pending[:cut])
+                    pending = pending[cut:]
                 continue
             if exited or os.fstat(log.fileno()).st_nlink == 0:
                 break
@@ -662,10 +665,28 @@ def _forward_engine_output(process: subprocess.Popen[bytes], log_path: str) -> N
 
 
 def _log_engine_line(pid: int, line: bytes) -> None:
-    for start in range(0, len(line), ENGINE_OUTPUT_MAX_LINE_BYTES):
-        text = line[start : start + ENGINE_OUTPUT_MAX_LINE_BYTES].decode("utf-8", errors="replace").rstrip("\r")
+    start = 0
+    while start < len(line):
+        end = _utf8_boundary(line, start + ENGINE_OUTPUT_MAX_LINE_BYTES)
+        text = line[start:end].decode("utf-8", errors="replace").rstrip("\r")
         if text:
             engine_output_logger.info("SGLang engine pid=%s: %s", pid, text)
+        start = end
+
+
+def _utf8_boundary(data: bytes, limit: int) -> int:
+    """Return the last offset at or before ``limit`` that does not split a UTF-8 character.
+
+    Each record is decoded on its own, so a cut inside a character would turn it
+    into replacement characters. A UTF-8 character has at most three
+    continuation bytes; a longer run is invalid input and is cut at ``limit``.
+    """
+    if limit >= len(data):
+        return len(data)
+    cut = limit
+    while cut > limit - 3 and data[cut] & 0xC0 == 0x80:
+        cut -= 1
+    return cut if data[cut] & 0xC0 != 0x80 else limit
 
 
 def wait_for_server(
