@@ -712,6 +712,39 @@ describe("generation cached prompt tokens", () => {
   });
 });
 
+describe("generation reasoning tokens", () => {
+  it.each([0, 32])("surfaces completion_tokens_details.reasoning_tokens (%j)", (reasoning) => {
+    const result = parseGenerateResult({
+      model: "m",
+      text: "",
+      usage: {
+        prompt_tokens: 9,
+        completion_tokens: 40,
+        total_tokens: 49,
+        completion_tokens_details: { reasoning_tokens: reasoning },
+      },
+    });
+    expect(result.usage.reasoningTokens).toBe(reasoning);
+    expect(result.usage.completionTokens).toBe(40);
+  });
+
+  it.each([
+    undefined,
+    {},
+    { reasoning_tokens: -1 },
+    { reasoning_tokens: 1.5 },
+    { reasoning_tokens: "32" },
+    [32],
+  ])("omits an absent or malformed count (%j)", (details) => {
+    const result = parseGenerateResult({
+      model: "m",
+      text: "ok",
+      usage: { prompt_tokens: 9, completion_tokens_details: details },
+    });
+    expect(result.usage).not.toHaveProperty("reasoningTokens");
+  });
+});
+
 describe("authoritative generation image usage", () => {
   it.each([1, 2])("preserves %i observed images", (images) => {
     const result = parseGenerateResult({ model: "m", text: "ok", usage: { images } });

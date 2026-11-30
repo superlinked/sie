@@ -234,6 +234,11 @@ pub struct UsageBlock {
     /// engine does not report prefix-cache hits (and from older workers).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_tokens_details: Option<PromptTokensDetails>,
+    /// OpenAI-compatible completion-token breakdown. Absent when the worker
+    /// does not know how many completion tokens went to reasoning (and from
+    /// older workers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_tokens_details: Option<CompletionTokensDetails>,
     /// The upstream's own counts for a generation it served, when the counts
     /// above are the worker's count with the model's tokenizer. Never
     /// serialized, so no response surface shows it.
@@ -267,8 +272,8 @@ impl UsageBlock {
 }
 
 /// The usage block exactly as a worker sent it. Decoding goes through this so
-/// the cached count is clamped to `prompt_tokens` once, before any surface
-/// serializes the block back out.
+/// the cached count is clamped to `prompt_tokens`, and the reasoning count to
+/// `completion_tokens`, once, before any surface serializes the block back out.
 #[derive(Deserialize)]
 struct WorkerUsageBlock {
     #[serde(default)]
@@ -284,6 +289,8 @@ struct WorkerUsageBlock {
     #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
     #[serde(default)]
+    completion_tokens_details: Option<CompletionTokensDetails>,
+    #[serde(default)]
     upstream_usage: Option<UpstreamTokenUsage>,
 }
 
@@ -294,6 +301,11 @@ impl From<WorkerUsageBlock> for UsageBlock {
             .map(|details| PromptTokensDetails {
                 cached_tokens: details.cached_tokens.min(raw.prompt_tokens),
             });
+        let completion_tokens_details =
+            raw.completion_tokens_details
+                .map(|details| CompletionTokensDetails {
+                    reasoning_tokens: details.reasoning_tokens.min(raw.completion_tokens),
+                });
         let upstream_usage = raw.upstream_usage.map(|upstream| UpstreamTokenUsage {
             cached_tokens: upstream
                 .cached_tokens
@@ -307,6 +319,7 @@ impl From<WorkerUsageBlock> for UsageBlock {
             images: raw.images,
             gpu_second: raw.gpu_second,
             prompt_tokens_details,
+            completion_tokens_details,
             upstream_usage,
         }
     }
@@ -316,6 +329,14 @@ impl From<WorkerUsageBlock> for UsageBlock {
 pub struct PromptTokensDetails {
     #[serde(default)]
     pub cached_tokens: u32,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CompletionTokensDetails {
+    /// Completion tokens the model spent on reasoning. Never exceeds
+    /// `completion_tokens`.
+    #[serde(default)]
+    pub reasoning_tokens: u32,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1421,6 +1442,7 @@ mod tests {
                     gpu_second: None,
                     images: None,
                     prompt_tokens_details: None,
+                    completion_tokens_details: None,
                     prompt_tokens: 5,
                     completion_tokens: 3,
                     total_tokens: 8,
@@ -2116,6 +2138,7 @@ mod tests {
             gpu_second: None,
             images: None,
             prompt_tokens_details: None,
+            completion_tokens_details: None,
             prompt_tokens: 1,
             completion_tokens: 4,
             total_tokens: 5,

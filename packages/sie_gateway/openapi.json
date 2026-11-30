@@ -830,6 +830,17 @@
             "minimum": 0,
             "type": "integer"
           },
+          "completion_tokens_details": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CompletionTokensDetails",
+                "description": "Omitted when the server does not know how many completion tokens went\nto reasoning."
+              }
+            ]
+          },
           "images": {
             "description": "Number of input images observed by the worker after successful execution.",
             "format": "int32",
@@ -917,6 +928,21 @@
           "gpu_count",
           "models_loaded",
           "total_qps"
+        ],
+        "type": "object"
+      },
+      "CompletionTokensDetails": {
+        "description": "Breakdown of the completion tokens in one generation request.",
+        "properties": {
+          "reasoning_tokens": {
+            "description": "Completion tokens the model spent on reasoning, whether or not the\nrequest asked for the reasoning text. Included in `completion_tokens`\nand never exceeds it.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "reasoning_tokens"
         ],
         "type": "object"
       },
@@ -2106,6 +2132,17 @@
             "format": "int32",
             "minimum": 0,
             "type": "integer"
+          },
+          "completion_tokens_details": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CompletionTokensDetails",
+                "description": "Omitted when the server does not know how many completion tokens went\nto reasoning."
+              }
+            ]
           },
           "images": {
             "description": "Number of input images observed by the worker after successful execution.",

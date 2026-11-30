@@ -17523,6 +17523,7 @@ mod tests {
                     gpu_second: None,
                     images: None,
                     prompt_tokens_details: None,
+                    completion_tokens_details: None,
                     prompt_tokens: 1,
                     completion_tokens: 1,
                     total_tokens: 2,
@@ -22778,6 +22779,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 5,
                 completion_tokens: 3,
                 total_tokens: 8,
@@ -28444,6 +28446,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 5,
                 completion_tokens: 9,
                 total_tokens: 14,
@@ -28506,6 +28509,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 6,
                 completion_tokens: 12,
                 total_tokens: 18,
@@ -28580,6 +28584,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 3,
                 completion_tokens: 4,
                 total_tokens: 7,
@@ -28968,6 +28973,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 4,
                 completion_tokens: 16,
                 total_tokens: 20,
@@ -29312,6 +29318,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 5,
                 completion_tokens: 3,
                 total_tokens: 8,
@@ -29408,6 +29415,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 1,
                 completion_tokens: 1,
                 total_tokens: 2,
@@ -29450,6 +29458,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 1,
                 completion_tokens: 1,
                 total_tokens: 2,
@@ -29472,6 +29481,51 @@ mod tests {
         assert!(v["choices"][0]["logprobs"].is_null());
     }
 
+    /// The buffered chat body reports the worker's reasoning count whether or
+    /// not the request asked for the reasoning text, and leaves the counts
+    /// that settle a request untouched.
+    #[test]
+    fn test_build_chat_completion_body_reports_reasoning_tokens() {
+        let usage: crate::queue::streaming::UsageBlock = serde_json::from_value(json!({
+            "prompt_tokens": 4,
+            "completion_tokens": 9,
+            "total_tokens": 13,
+            "completion_tokens_details": {"reasoning_tokens": 6},
+        }))
+        .expect("decodes");
+        let outcome = crate::queue::streaming::StreamOutcome {
+            text: "Hi".to_string(),
+            finish_reason: "length".to_string(),
+            usage: Some(usage),
+            attempt_id: "a".to_string(),
+            ttft_ms: None,
+            tpot_ms: None,
+            error: None,
+            origin: crate::queue::streaming::StreamOutcomeOrigin::WorkerTerminal,
+            tool_calls: None,
+            logprobs: None,
+            candidates: Vec::new(),
+            executed_bundle_config_hash: None,
+            execution_identity_sha256: None,
+            execution_binding_sha256: None,
+            reasoning: Default::default(),
+        };
+        for include_reasoning in [false, true] {
+            let bytes =
+                build_chat_completion_body("m", "r", &outcome, include_reasoning).expect("ok");
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                v["usage"],
+                json!({
+                    "prompt_tokens": 4,
+                    "completion_tokens": 9,
+                    "total_tokens": 13,
+                    "completion_tokens_details": {"reasoning_tokens": 6},
+                })
+            );
+        }
+    }
+
     #[test]
     fn test_build_chat_completion_body_surfaces_reasoning_only_when_collected() {
         use crate::queue::streaming::CandidateData;
@@ -29483,6 +29537,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 1,
                 completion_tokens: 1,
                 total_tokens: 2,
@@ -29563,6 +29618,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 7,
                 completion_tokens: 11,
                 total_tokens: 18,
@@ -30286,6 +30342,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 1,
                 completion_tokens: 1,
                 total_tokens: 2,

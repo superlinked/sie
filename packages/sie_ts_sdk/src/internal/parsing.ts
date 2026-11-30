@@ -910,6 +910,7 @@ export function parseExtractResults(data: unknown[]): ExtractResult[] {
 interface WireUsageBlock {
   images?: unknown;
   prompt_tokens_details?: unknown;
+  completion_tokens_details?: unknown;
   prompt_tokens?: number;
   completion_tokens?: number;
   total_tokens?: number;
@@ -992,6 +993,16 @@ export function cachedPromptTokensField(usage: unknown): { cachedPromptTokens?: 
   return { cachedPromptTokens: cached };
 }
 
+/** `usage.completion_tokens_details.reasoning_tokens`, or an empty object when absent or malformed. */
+export function reasoningTokensField(usage: unknown): { reasoningTokens?: number } {
+  if (typeof usage !== "object" || usage === null || Array.isArray(usage)) return {};
+  const details = (usage as Record<string, unknown>).completion_tokens_details;
+  if (typeof details !== "object" || details === null || Array.isArray(details)) return {};
+  const reasoning = (details as Record<string, unknown>).reasoning_tokens;
+  if (typeof reasoning !== "number" || !Number.isSafeInteger(reasoning) || reasoning < 0) return {};
+  return { reasoningTokens: reasoning };
+}
+
 function coerceTokenCount(v: unknown): number {
   return typeof v === "number" && Number.isFinite(v) ? Math.trunc(v) : 0;
 }
@@ -1026,6 +1037,7 @@ export function parseGenerateResult(data: Record<string, unknown>): GenerateResu
       totalTokens: coerceTokenCount(usage.total_tokens),
       ...(isPositiveSafeInteger(usage.images) ? { images: usage.images } : {}),
       ...cachedPromptTokensField(usage),
+      ...reasoningTokensField(usage),
       // #2434: the gateway merges the settled charge into this same block, so
       // rebuilding it field-by-field must carry the charge across. Absence
       // stays absence — a request that committed no debit gets neither key.

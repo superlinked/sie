@@ -1098,6 +1098,23 @@ def cached_prompt_tokens_from_usage(usage: Any) -> int | None:
     return cached
 
 
+def reasoning_tokens_from_usage(usage: Any) -> int | None:
+    """Completion tokens the model spent on reasoning, or ``None``.
+
+    Reads ``usage.completion_tokens_details.reasoning_tokens``. Anything
+    malformed is treated as absent.
+    """
+    if not isinstance(usage, Mapping):
+        return None
+    details = usage.get("completion_tokens_details")
+    if not isinstance(details, Mapping):
+        return None
+    reasoning = details.get("reasoning_tokens")
+    if not isinstance(reasoning, int) or isinstance(reasoning, bool) or reasoning < 0:
+        return None
+    return reasoning
+
+
 def _settled_charge_from_body(body: Any) -> tuple[int, str] | None:
     """The settled charge from a response envelope's ``usage`` block (#2434)."""
     if not isinstance(body, Mapping):

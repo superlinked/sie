@@ -19,7 +19,7 @@ import gc
 import logging
 import sys
 from abc import abstractmethod
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Any, ClassVar, Literal, cast
@@ -520,6 +520,9 @@ class GenerationChunk:
     # Terminal chunk only: the image tokens an upstream reported within its
     # ``prompt_tokens``. ``None`` when it reported none.
     image_tokens: int | None = None
+    # Terminal chunk only: the tokens within ``completion_tokens`` that the
+    # model spent on reasoning. ``None`` when the count is unknown.
+    reasoning_tokens: int | None = None
     tool_call_delta: ToolCallDelta | None = None
     error_code: str | None = None
     error_message: str | None = None
@@ -595,18 +598,27 @@ class ThinkingBlockStripper:
     partial tag nor its body can escape before the closing tag arrives.
     """
 
-    __slots__ = ("_buffer", "_close", "_inside", "_keep", "_open", "_parts")
+    __slots__ = ("_buffer", "_close", "_collect", "_hidden", "_inside", "_keep", "_open", "_parts")
 
     def __init__(
-        self, inside: bool = False, *, reasoning_format: ReasoningFormat = "qwen3", keep_reasoning: bool = False
+        self,
+        inside: bool = False,
+        *,
+        reasoning_format: ReasoningFormat = "qwen3",
+        keep_reasoning: bool = False,
+        collect_hidden: bool = False,
     ) -> None:
         self._buffer = ""
         self._inside = inside
         self._open, self._close = _REASONING_BOUNDARIES[reasoning_format]
         self._keep = keep_reasoning
         self._parts: list[tuple[str, str]] = []
+        self._collect = collect_hidden
+        self._hidden: list[str] = []
 
     def _hide(self, text: str) -> None:
+        if self._collect and text:
+            self._hidden.append(text)
         if self._keep and text:
             if self._parts and not self._parts[-1][1]:
                 self._parts[-1] = (self._parts[-1][0] + text, "")
@@ -696,6 +708,11 @@ class ThinkingBlockStripper:
         """Return the reasoning hidden since the previous call; empty unless kept."""
         return "".join(reasoning for reasoning, _ in self.take_parts())
 
+    def take_hidden(self) -> str:
+        """Return the reasoning hidden since the previous call; empty unless collected."""
+        hidden, self._hidden = "".join(self._hidden), []
+        return hidden
+
 
 def _split_thinking_blocks(
     text: str,
@@ -768,6 +785,8 @@ async def suppress_thinking_blocks(
     start_inside: bool = False,
     reasoning_format: ReasoningFormat = "qwen3",
     keep_reasoning: bool = False,
+    count_tokens: Callable[[str], Awaitable[int]] | None = None,
+    report_zero: bool = True,
 ) -> AsyncIterator[GenerationChunk]:
     """Hide model reasoning blocks while preserving generation metadata.
 
@@ -785,6 +804,16 @@ async def suppress_thinking_blocks(
     ``keep_reasoning`` the hidden text rides on ``reasoning_delta`` (and
     ``reasoning_content`` on candidates) instead of being dropped, for a
     caller that opted into public reasoning.
+
+    ``count_tokens`` is the tokenizer count behind the terminal's
+    ``completion_tokens``. With it, a terminal that reports usage also reports
+    ``reasoning_tokens``: the hidden reasoning of every choice counted with it,
+    added to any count the terminal already carries, and clamped to
+    ``completion_tokens``. The reasoning is counted whether or not it is kept;
+    a count that fails leaves the count unknown, dropping any partial count the
+    terminal carried, and keeps the rest of the terminal. Without
+    ``report_zero`` (a model whose reasoning is disabled) the count is reported
+    only when some reasoning was hidden or the terminal already carries one.
 
     Closing the wrapper eagerly closes the upstream adapter iterator so client
     cancellation still reaches SGLang's ``/abort_request`` cleanup.
@@ -804,6 +833,7 @@ async def suppress_thinking_blocks(
     emitted_meaningful_text = False
     emitted_tool_call = False
     hid_reasoning = False
+    hidden: dict[int, list[str]] = {}
     terminal_outcome_selected = False
     try:
         async for chunk in chunks:
@@ -825,13 +855,18 @@ async def suppress_thinking_blocks(
                             hid_reasoning = True
                         if keep_reasoning and reasoning:
                             item["reasoning_content"] = reasoning
+                        if count_tokens is not None:
+                            hidden.setdefault(len(candidate_items), []).append(reasoning)
                     candidate_items.append(item)
                 rewritten_candidates = tuple(candidate_items)
 
             state = states.setdefault(
                 chunk.choice_index,
                 ThinkingBlockStripper(
-                    inside=start_inside, reasoning_format=reasoning_format, keep_reasoning=keep_reasoning
+                    inside=start_inside,
+                    reasoning_format=reasoning_format,
+                    keep_reasoning=keep_reasoning,
+                    collect_hidden=count_tokens is not None,
                 ),
             )
             was_inside = state.inside
@@ -839,6 +874,8 @@ async def suppress_thinking_blocks(
             text_changed = visible_delta != chunk.text_delta
             if chunk.done or chunk.finish_reason is not None:
                 visible_delta += state.finish()
+            if count_tokens is not None:
+                hidden.setdefault(chunk.choice_index, []).append(state.take_hidden())
             reasoning_delta = chunk.reasoning_delta
             parts = state.take_parts()
             for reasoning, text in parts[:-1]:
@@ -868,6 +905,22 @@ async def suppress_thinking_blocks(
                 candidates=rewritten_candidates,
                 reasoning_delta=reasoning_delta,
             )
+            if (
+                count_tokens is not None
+                and rewritten.done
+                and rewritten.prompt_tokens is not None
+                and rewritten.completion_tokens is not None
+            ):
+                counted = rewritten.reasoning_tokens or 0
+                try:
+                    for texts in hidden.values():
+                        counted += await count_tokens("".join(texts))
+                except Exception:  # noqa: BLE001 - an uncountable text leaves the count unknown
+                    logger.debug("Reasoning token count failed; reporting no reasoning count", exc_info=True)
+                    rewritten = replace(rewritten, reasoning_tokens=None)
+                else:
+                    if report_zero or counted or rewritten.reasoning_tokens is not None:
+                        rewritten = replace(rewritten, reasoning_tokens=min(counted, rewritten.completion_tokens))
 
             if (
                 rewritten.done

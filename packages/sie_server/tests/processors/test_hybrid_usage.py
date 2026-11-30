@@ -328,6 +328,7 @@ async def test_queued_upstream_chat_reports_the_worker_count(hybrid: tuple, stre
         "completion_tokens": 5,
         "total_tokens": 7,
         "prompt_tokens_details": {"cached_tokens": 2},
+        "completion_tokens_details": {"reasoning_tokens": 3},
         "upstream_usage": {"prompt_tokens": 37, "completion_tokens": 9, "cached_tokens": 30},
     }
     sent = json.loads(hybrid[3][0].content)
@@ -615,6 +616,7 @@ async def test_an_image_prompt_counts_the_render_without_its_placeholder_plus_th
         "completion_tokens": 5,
         "total_tokens": 130,
         "images": 1,
+        "completion_tokens_details": {"reasoning_tokens": 3},
         "upstream_usage": {"prompt_tokens": 160, "completion_tokens": 9},
     }
     sent = json.loads(hybrid[3][0].content)
@@ -683,6 +685,183 @@ async def test_request_text_carrying_the_image_token_is_refused_before_dispatch(
     assert chunks[-1]["error"]["code"] == "invalid_request"
     assert chunks[-1]["error"]["message"] == "request text must not contain the model's image placeholder token"
     assert hybrid[3] == []
+
+
+@pytest.mark.parametrize(
+    ("chunks", "upstream_reasoning", "completion_limit", "reported"),
+    [
+        (
+            [GenerationChunk(text_delta="", reasoning_delta="think one two "), GenerationChunk(text_delta="a b")],
+            None,
+            100,
+            3,
+        ),
+        (
+            [GenerationChunk(text_delta="", reasoning_delta="think one two "), GenerationChunk(text_delta="a b")],
+            7,
+            100,
+            3,
+        ),
+        ([GenerationChunk(text_delta="a b")], 7, 100, 0),
+        ([GenerationChunk(text_delta="a b")], None, 100, None),
+        (
+            [GenerationChunk(text_delta="", reasoning_delta="think one two "), GenerationChunk(text_delta="a b")],
+            None,
+            2,
+            2,
+        ),
+    ],
+    ids=["counted", "local-count-over-the-upstream-figure", "none-returned", "unknown", "clamped-to-completion"],
+)
+async def test_terminal_reports_the_counted_reasoning_within_the_counted_completion(
+    chunks: list[GenerationChunk], upstream_reasoning: int | None, completion_limit: int, reported: int | None
+) -> None:
+    out, _ = await _drain(
+        [*chunks, _terminal(reasoning_tokens=upstream_reasoning)], _count(completion_limit=completion_limit)
+    )
+    terminal = out[-1]
+    assert terminal.reasoning_tokens == reported
+    assert terminal.completion_tokens == min(5 if len(chunks) == 2 else 2, completion_limit)
+    assert terminal.reasoning_tokens is None or terminal.reasoning_tokens <= terminal.completion_tokens
+
+
+async def test_a_failed_reasoning_count_keeps_the_finished_generation() -> None:
+    async def count_tokens(text: str) -> int:
+        if text == "think one two ":
+            raise ValueError("cannot encode")
+        return len(text.split())
+
+    out, _ = await _drain(
+        [
+            GenerationChunk(text_delta="", reasoning_delta="think one two "),
+            GenerationChunk(text_delta="a b"),
+            _terminal(),
+        ],
+        HybridCount(prompt_tokens=2, completion_limit=100, count_tokens=count_tokens),
+    )
+
+    terminal = out[-1]
+    assert (terminal.finish_reason, terminal.error_code, terminal.reasoning_tokens) == ("stop", None, None)
+    assert (terminal.prompt_tokens, terminal.cached_tokens) == (2, 2)
+    assert terminal.upstream_usage == UpstreamTokenUsage(prompt_tokens=37, completion_tokens=9, cached_tokens=30)
+
+
+async def test_reasoning_of_every_choice_is_counted() -> None:
+    out, _ = await _drain(
+        [
+            GenerationChunk(text_delta="", choice_index=0, reasoning_delta="one two "),
+            GenerationChunk(text_delta="", choice_index=1, reasoning_delta="three "),
+            _terminal(candidates=({"text": "a", "finish_reason": "stop"}, {"text": "b", "finish_reason": "stop"})),
+        ],
+        _count(),
+    )
+    assert (out[-1].completion_tokens, out[-1].reasoning_tokens) == (5, 3)
+
+
+def _with_reasoning(reasoning_tokens: int | None) -> dict:
+    if reasoning_tokens is None:
+        return UPSTREAM_USAGE
+    return {**UPSTREAM_USAGE, "completion_tokens_details": {"reasoning_tokens": reasoning_tokens}}
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+@pytest.mark.parametrize("include_reasoning", [False, True])
+@pytest.mark.parametrize("upstream_reasoning", [None, 2, 50], ids=["not-reported", "reported", "over-completion"])
+async def test_queued_upstream_chat_reports_the_counted_reasoning_tokens(
+    hybrid: tuple, streaming: bool, include_reasoning: bool, upstream_reasoning: int | None
+) -> None:
+    _declare(hybrid[1], chat_template_kwargs={"enable_thinking": True})
+    usage = _with_reasoning(upstream_reasoning)
+    if streaming:
+        respond(hybrid, frames=[*_frames()[:3], {"choices": [], "usage": usage}, "[DONE]"])
+    else:
+        respond(hybrid, payload={**_answer(), "usage": usage})
+
+    chunks = await run(hybrid, stream=streaming, include_reasoning=include_reasoning)
+
+    reported = chunks[-1]["usage"]
+    assert (reported["prompt_tokens"], reported["completion_tokens"], reported["total_tokens"]) == (2, 5, 7)
+    assert reported["completion_tokens_details"] == {"reasoning_tokens": 3}
+    assert reported["upstream_usage"] == {"prompt_tokens": 37, "completion_tokens": 9, "cached_tokens": 30}
+    published = "".join(chunk.get("reasoning_delta", "") for chunk in chunks)
+    assert published == ("think one two " if include_reasoning else "")
+
+
+class _ReasoningRefusingTokenizer(WordTokenizer):
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        if text == "think one two ":
+            raise ValueError("cannot encode")
+        return super().encode(text, add_special_tokens)
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+async def test_a_failed_reasoning_count_stays_unknown_through_the_reasoning_wrapper(
+    hybrid: tuple, monkeypatch: pytest.MonkeyPatch, streaming: bool
+) -> None:
+    _declare(hybrid[1], chat_template_kwargs={"enable_thinking": True})
+    monkeypatch.setattr(hybrid[1], "_get_tokenizer", AsyncMock(return_value=_ReasoningRefusingTokenizer()))
+    if streaming:
+        respond(hybrid)
+    else:
+        respond(hybrid, payload=_answer())
+
+    chunks = await run(hybrid, stream=streaming)
+
+    assert chunks[-1]["finish_reason"] == "stop"
+    usage = chunks[-1]["usage"]
+    assert (usage["prompt_tokens"], usage["completion_tokens"]) == (2, 5)
+    assert "completion_tokens_details" not in usage
+
+
+async def test_queued_upstream_chat_for_a_reasoning_model_reports_zero_without_reasoning(hybrid: tuple) -> None:
+    _declare(hybrid[1], chat_template_kwargs={"enable_thinking": True})
+    respond(hybrid, frames=[*_frames()[1:]])
+
+    chunks = await run(hybrid)
+
+    assert chunks[-1]["usage"]["completion_tokens"] == 2
+    assert chunks[-1]["usage"]["completion_tokens_details"] == {"reasoning_tokens": 0}
+
+
+@pytest.mark.parametrize("declared", [None, {"enable_thinking": False}], ids=["no-channel", "reasoning-disabled"])
+async def test_queued_upstream_chat_without_reasoning_reports_no_reasoning_tokens(
+    hybrid: tuple, declared: dict | None
+) -> None:
+    if declared is not None:
+        _declare(hybrid[1], chat_template_kwargs=declared)
+    respond(hybrid, frames=[*_frames()[1:]])
+
+    chunks = await run(hybrid)
+
+    assert chunks[-1]["usage"]["completion_tokens"] == 2
+    assert "completion_tokens_details" not in chunks[-1]["usage"]
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+@pytest.mark.parametrize("include_reasoning", [False, True])
+@pytest.mark.parametrize(
+    ("upstream_reasoning", "expected"),
+    [(None, None), (4, {"reasoning_tokens": 4}), (0, {"reasoning_tokens": 0}), (50, {"reasoning_tokens": 9})],
+    ids=["not-reported", "reported", "zero", "over-completion"],
+)
+async def test_a_remote_backed_model_reports_the_upstream_reasoning_tokens(
+    hybrid: tuple, streaming: bool, include_reasoning: bool, upstream_reasoning: int | None, expected: dict | None
+) -> None:
+    data = hybrid[1]._registry.get_config.return_value.model_dump()
+    data.update(remote_backed=True, hf_id=None, hf_revision=None)
+    hybrid[1]._registry.get_config.return_value = ModelConfig.model_validate(data)
+    hybrid[1]._get_tokenizer.side_effect = AssertionError("a remote-backed model has no local tokenizer")
+    usage = _with_reasoning(upstream_reasoning)
+    if streaming:
+        respond(hybrid, frames=[*_frames()[:3], {"choices": [], "usage": usage}, "[DONE]"])
+    else:
+        respond(hybrid, payload={**_answer(), "usage": usage})
+
+    chunks = await run(hybrid, stream=streaming, include_reasoning=include_reasoning)
+
+    reported = chunks[-1]["usage"]
+    assert (reported["prompt_tokens"], reported["completion_tokens"], reported["total_tokens"]) == (37, 9, 46)
+    assert reported.get("completion_tokens_details") == expected
 
 
 WEATHER_TOOL = {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}

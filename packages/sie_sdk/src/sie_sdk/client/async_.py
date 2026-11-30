@@ -175,6 +175,7 @@ from ._shared import (
     raise_if_input_too_long,
     raise_if_model_load_failed,
     read_timeout_message,
+    reasoning_tokens_from_usage,
     request_matches_base_url_origin,
     resolve_api_key,
     resolve_base_url,
@@ -308,6 +309,9 @@ def _parse_generate_result_async(
         cached = cached_prompt_tokens_from_usage(usage)
         if cached is not None:
             parsed_usage["prompt_tokens_details"] = {"cached_tokens": cached}
+        reasoning = reasoning_tokens_from_usage(usage)
+        if reasoning is not None:
+            parsed_usage["completion_tokens_details"] = {"reasoning_tokens": reasoning}
         settled = settled_charge_from_usage(usage)
         if settled is not None:
             parsed_usage["credits_charged"], parsed_usage["rate_book_version"] = settled

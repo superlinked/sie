@@ -2367,6 +2367,28 @@ def test_encode_chunk_reports_cached_prompt_tokens() -> None:
     assert "prompt_tokens_details" not in usage(prompt_tokens=100, completion_tokens=4)
 
 
+def test_encode_chunk_reports_reasoning_tokens_within_the_completion() -> None:
+    from sie_server.processors.streaming import _encode_chunk
+
+    def usage(**kwargs: Any) -> dict[str, Any]:
+        payload = _encode_chunk(kind="chunk", request_id="r", attempt_id="a", seq=3, text_delta="", done=True, **kwargs)
+        return msgpack.unpackb(payload, raw=False)["usage"]
+
+    assert usage(prompt_tokens=10, completion_tokens=8, reasoning_tokens=5) == {
+        "prompt_tokens": 10,
+        "completion_tokens": 8,
+        "total_tokens": 18,
+        "completion_tokens_details": {"reasoning_tokens": 5},
+    }
+    assert usage(prompt_tokens=10, completion_tokens=8, reasoning_tokens=0)["completion_tokens_details"] == {
+        "reasoning_tokens": 0
+    }
+    assert usage(prompt_tokens=10, completion_tokens=8, reasoning_tokens=50)["completion_tokens_details"] == {
+        "reasoning_tokens": 8
+    }
+    assert "completion_tokens_details" not in usage(prompt_tokens=10, completion_tokens=8)
+
+
 @pytest.mark.asyncio
 async def test_grammar_malformed_payload_surfaces_invalid_request() -> None:
     """Worker-side guard: ``grammar.kind`` outside the allowed set
@@ -5125,6 +5147,7 @@ async def test_queued_chat_publishes_reasoning_only_when_asked(
     )
     proc = StreamingProcessor(nc=nc, registry=registry, worker_id="w1")
     monkeypatch.setattr(proc, "_check_context_length", AsyncMock(return_value=None))
+    monkeypatch.setattr(proc, "_get_tokenizer", AsyncMock(return_value=_WordTokenizer()))
     monkeypatch.setattr(proc, "_render_chat_template", AsyncMock(return_value="rendered prompt<think>"))
     monkeypatch.setattr("sie_server.processors.streaming._FLUSH_INTERVAL_S", 0)
     work = _make_work_item(messages=[{"role": "user", "content": "Hello"}])
@@ -5150,6 +5173,7 @@ async def test_queued_chat_publishes_reasoning_only_when_asked(
         assert "private" not in str(decoded)
     assert decoded[-1]["done"] is True
     assert decoded[-1]["usage"]["completion_tokens"] == 8
+    assert decoded[-1]["usage"]["completion_tokens_details"] == {"reasoning_tokens": 2}
 
 
 @pytest.mark.asyncio
@@ -5193,6 +5217,11 @@ async def test_queued_chat_rejects_a_non_boolean_include_reasoning() -> None:
     assert adapter.close_calls == 0
 
 
+class _WordTokenizer:
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        return [1] * len(text.split())
+
+
 def _reasoning_processor(
     monkeypatch: pytest.MonkeyPatch, script: list[GenerationChunk], *, prompt: str = "rendered prompt<think>"
 ) -> tuple[AsyncMock, StreamingProcessor]:
@@ -5206,6 +5235,7 @@ def _reasoning_processor(
     proc = StreamingProcessor(nc=nc, registry=registry, worker_id="w1")
     monkeypatch.setattr(proc, "_check_context_length", AsyncMock(return_value=None))
     monkeypatch.setattr(proc, "_render_chat_template", AsyncMock(return_value=prompt))
+    monkeypatch.setattr(proc, "_get_tokenizer", AsyncMock(return_value=_WordTokenizer()))
     monkeypatch.setattr("sie_server.processors.streaming._FLUSH_INTERVAL_S", 0)
     return nc, proc
 
@@ -5329,6 +5359,98 @@ async def test_queued_chat_include_reasoning_reports_truncated_reasoning_as_leng
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("include_reasoning", [False, True])
+async def test_queued_chat_reports_the_reasoning_tokens_it_separates(
+    monkeypatch: pytest.MonkeyPatch, stream: bool, include_reasoning: bool
+) -> None:
+    nc, proc = _reasoning_processor(
+        monkeypatch,
+        [
+            GenerationChunk(text_delta="private reasoning in", is_first=True),
+            GenerationChunk(text_delta=" five words</think>Visible answer"),
+            GenerationChunk(text_delta="", done=True, finish_reason="stop", prompt_tokens=1, completion_tokens=8),
+        ],
+    )
+
+    work = _reasoning_work(stream=stream)
+    work["generate"]["include_reasoning"] = include_reasoning
+
+    await proc.process(_make_msg(work), "Qwen/Qwen3.5-4B")
+
+    decoded = _decode_chunks(nc)
+    assert "".join(chunk.get("text_delta", "") for chunk in decoded) == "Visible answer"
+    assert bool("".join(chunk.get("reasoning_delta", "") for chunk in decoded)) is include_reasoning
+    assert decoded[-1]["usage"] == {
+        "prompt_tokens": 1,
+        "completion_tokens": 8,
+        "total_tokens": 9,
+        "completion_tokens_details": {"reasoning_tokens": 5},
+    }
+
+
+@pytest.mark.asyncio
+async def test_queued_chat_without_a_tokenizer_reports_no_reasoning_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+    nc, proc = _reasoning_processor(
+        monkeypatch,
+        [
+            GenerationChunk(text_delta="private</think>Visible answer", is_first=True),
+            GenerationChunk(text_delta="", done=True, finish_reason="stop", prompt_tokens=1, completion_tokens=4),
+        ],
+    )
+    monkeypatch.setattr(proc, "_get_tokenizer", AsyncMock(side_effect=RuntimeError("no tokenizer")))
+
+    await proc.process(_make_msg(_reasoning_work()), "Qwen/Qwen3.5-4B")
+
+    usage = _decode_chunks(nc)[-1]["usage"]
+    assert usage["completion_tokens"] == 4
+    assert "completion_tokens_details" not in usage
+
+
+@pytest.mark.asyncio
+async def test_queued_chat_for_a_model_without_reasoning_reports_no_reasoning_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    nc = AsyncMock()
+    adapter = _FakeGenAdapter(
+        [
+            GenerationChunk(text_delta="Plain answer", is_first=True),
+            GenerationChunk(text_delta="", done=True, finish_reason="stop", prompt_tokens=1, completion_tokens=2),
+        ]
+    )
+    proc = StreamingProcessor(
+        nc=nc, registry=_make_registry_with_chat_config(adapter, chat_template_kwargs={}), worker_id="w1"
+    )
+    monkeypatch.setattr(proc, "_check_context_length", AsyncMock(return_value=None))
+    monkeypatch.setattr(proc, "_get_tokenizer", AsyncMock(side_effect=AssertionError("nothing to count")))
+    work = _make_work_item()
+    work["generate"]["include_reasoning"] = True
+
+    await proc.process(_make_msg(work), "test/model")
+
+    usage = _decode_chunks(nc)[-1]["usage"]
+    assert usage == {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}
+
+
+@pytest.mark.asyncio
+async def test_queued_chat_tool_call_keeps_the_reasoning_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+    nc, proc = _reasoning_processor(
+        monkeypatch,
+        [
+            GenerationChunk(text_delta="plan the call</think>", is_first=True),
+            GenerationChunk(text_delta='<tool_call>{"name": "lookup", "arguments": {}}</tool_call>'),
+            GenerationChunk(text_delta="", done=True, finish_reason="stop", prompt_tokens=1, completion_tokens=9),
+        ],
+    )
+    tool = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
+
+    await proc.process(_make_msg(_reasoning_work(tools=[tool])), "Qwen/Qwen3.5-4B")
+
+    terminal = _decode_chunks(nc)[-1]
+    assert terminal["finish_reason"] == "tool_calls"
+    assert terminal["usage"]["completion_tokens_details"] == {"reasoning_tokens": 3}
+
+
 @pytest.mark.parametrize("include_reasoning", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
 async def test_queued_chat_applies_stop_to_the_visible_answer_of_a_reasoning_model(

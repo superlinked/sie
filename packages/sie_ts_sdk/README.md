@@ -179,7 +179,9 @@ dimension in prompt text does not change it. Valid thresholded verdicts are
 `Yes` (unsafe) and `No` (safe); missing or invalid verdicts fail with
 `invalid_guard_verdict`. Never interpret an error or empty output as safe.
 Reasoning remains private. A budget exhausted during reasoning returns an empty
-answer whose finish reason is `"length"`; a model that stops without usable output
+answer whose finish reason is `"length"`, and chat usage reports the reasoning
+share of `completion_tokens` as `completion_tokens_details.reasoning_tokens`
+when the server knows it; a model that stops without usable output
 fails with `empty_model_output`. Stop sequences apply to the answer, never to
 the private reasoning: the answer ends before the first match with finish reason
 `"stop"`, and usage counts every token the model generated. With `tool_choice`

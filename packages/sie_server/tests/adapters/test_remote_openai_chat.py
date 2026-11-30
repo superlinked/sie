@@ -315,6 +315,30 @@ def test_valid_unicode_remains_wire_encodable() -> None:
     assert "🌤 Budapest".encode() in json.dumps(result, ensure_ascii=False).encode()
 
 
+@pytest.mark.parametrize(
+    ("details", "expected"),
+    [
+        ({"reasoning_tokens": 1, "secret": "discard"}, {"reasoning_tokens": 1}),
+        ({"reasoning_tokens": 0}, {"reasoning_tokens": 0}),
+        ({"reasoning_tokens": 5}, {"reasoning_tokens": 2}),
+        ({"reasoning_tokens": None}, None),
+        ({"reasoning_tokens": -1}, None),
+        ({"reasoning_tokens": True}, None),
+        ({"reasoning_tokens": "3"}, None),
+        ({}, None),
+        (None, None),
+        ("malformed", None),
+    ],
+    ids=["reported", "zero", "over-completion", "null", "negative", "bool", "string", "empty", "absent", "malformed"],
+)
+def test_reasoning_tokens_are_kept_within_the_completion(details: object, expected: dict | None) -> None:
+    result = ChatStreamParser("model").completion(
+        wire([choice()], usage={**USAGE, "completion_tokens_details": details})
+    )
+    assert result["usage"].get("completion_tokens_details") == expected
+    assert {key: result["usage"][key] for key in USAGE} == USAGE
+
+
 def test_nullable_cache_count_is_omitted() -> None:
     result = ChatStreamParser("model").completion(
         wire([choice()], usage={**USAGE, "prompt_tokens_details": {"cached_tokens": None}})
