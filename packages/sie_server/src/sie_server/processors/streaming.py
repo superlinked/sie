@@ -95,7 +95,7 @@ from sie_server.processors.generate_params import extract_generate_params
 from sie_server.processors.grammar_cache import GrammarLRU
 from sie_server.processors.grammar_compile import compile_outlines
 from sie_server.processors.hybrid_usage import HybridCount, count_hybrid_usage
-from sie_server.processors.remote_chat import remote_chat_chunks
+from sie_server.processors.remote_chat import refuse_buffered_reasoning_logprobs, remote_chat_chunks
 from sie_server.processors.schema_prompt import (
     profile_schema_in_prompt,
     renders_system_role,
@@ -2112,6 +2112,7 @@ class StreamingProcessor:
             )
             try:
                 assert isinstance(params.input, _MessagesInput)
+                refuse_buffered_reasoning_logprobs(adapter, config, logprobs=params.logprobs, stream=params.stream)
                 remote_body = (
                     await asyncio.get_running_loop().run_in_executor(_GRAMMAR_EXECUTOR, build_remote_body)
                     if any(message.images for message in params.input.messages)
