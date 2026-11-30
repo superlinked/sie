@@ -1,4 +1,4 @@
-"""Shared multivector (late-interaction) MaxSim scoring for ColBERT-style adapters.
+"""Shared multivector (late-interaction) helpers for ColBERT-style adapters.
 
 ColBERT / ColPali / ColQwen-style adapters score a query against documents with
 MaxSim: for each query token take the max dot product over the document's
@@ -12,7 +12,23 @@ no device of their own — the result follows ``query.device``.
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
+
+from sie_server.core.postprocessor import MuveraPostprocessor
+
+
+def muvera_on_device(
+    muvera: MuveraPostprocessor | None, device: str | None, options: dict[str, Any] | None
+) -> MuveraPostprocessor | None:
+    """``muvera`` when the request asks for MUVERA and ``device`` can run ``encode_device``.
+
+    MPS has no float64, so MUVERA stays with the postprocessor there.
+    """
+    if muvera is None or device is None or (options or {}).get("muvera") is None:
+        return None
+    return muvera if torch.device(device).type in ("cuda", "cpu") else None
 
 
 def maxsim_scores(query: torch.Tensor, docs: list[torch.Tensor]) -> list[float]:
