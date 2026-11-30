@@ -775,19 +775,29 @@ spec:
             - name: SIE_RUST_PIPELINE_DEPTH
               value: {{ $rs.pipelineDepth | quote }}
             {{- end }}
-            {{- if $rs.batcher }}
-            {{- if $rs.batcher.coalesceMs }}
+            {{- $batcher := deepCopy (default (dict) $rs.batcher) }}
+            {{- range $key, $value := (dig "workerSidecar" "batcher" (dict) $bundleCfg) }}
+            {{- $_ := set $batcher $key $value }}
+            {{- end }}
+            {{- if and (hasKey $batcher "coalesceMs") (not (kindIs "invalid" (index $batcher "coalesceMs"))) }}
+            {{- $coalesceMs := toString $batcher.coalesceMs }}
+            {{- if not (regexMatch "^[+]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$" $coalesceMs) }}
+            {{- fail (printf "workers.pools.%s.bundles.%s: workerSidecar.batcher.coalesceMs must be a non-negative number, got %q" $poolName $bundleName $coalesceMs) }}
+            {{- end }}
             - name: SIE_BATCHER_COALESCE_MS
-              value: {{ $rs.batcher.coalesceMs | quote }}
+              value: {{ $coalesceMs | quote }}
             {{- end }}
-            {{- if $rs.batcher.maxBatchRequests }}
+            {{- if and (hasKey $batcher "maxBatchRequests") (not (kindIs "invalid" (index $batcher "maxBatchRequests"))) }}
+            {{- $maxBatchRequests := toString $batcher.maxBatchRequests }}
+            {{- if not (regexMatch "^[+]?0*[1-9][0-9]*$" $maxBatchRequests) }}
+            {{- fail (printf "workers.pools.%s.bundles.%s: workerSidecar.batcher.maxBatchRequests must be a whole number of at least 1, got %q" $poolName $bundleName $maxBatchRequests) }}
+            {{- end }}
             - name: SIE_BATCHER_MAX_BATCH_REQUESTS
-              value: {{ $rs.batcher.maxBatchRequests | quote }}
+              value: {{ $maxBatchRequests | quote }}
             {{- end }}
-            {{- if hasKey $rs.batcher "idleBypassEnabled" }}
+            {{- if hasKey $batcher "idleBypassEnabled" }}
             - name: SIE_BATCHER_IDLE_BYPASS_ENABLED
-              value: {{ $rs.batcher.idleBypassEnabled | quote }}
-            {{- end }}
+              value: {{ $batcher.idleBypassEnabled | quote }}
             {{- end }}
             {{- if $rs.adaptive }}
             {{- if $rs.adaptive.minQuantumMs }}

@@ -5138,6 +5138,74 @@ def test_readme_envelope_example_renders(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
 
 
+LANE_SIDECAR_BATCHER = ("SIE_BATCHER_COALESCE_MS", "SIE_BATCHER_MAX_BATCH_REQUESTS", "SIE_BATCHER_IDLE_BYPASS_ENABLED")
+
+
+def sidecar_batcher_env(docs: list[dict], lane: str) -> tuple[str | None, ...]:
+    env = container_env(docs, f"sie-sie-cluster-worker-{lane}", "worker-sidecar")
+    return tuple(env[name]["value"] if name in env else None for name in LANE_SIDECAR_BATCHER)
+
+
+def test_worker_sidecar_batcher_defaults_reach_every_lane(tmp_path: Path) -> None:
+    docs = rendered_documents(tmp_path, L4_POOL)
+    assert sidecar_batcher_env(docs, "l4-default") == ("5", "12", "true")
+    assert not set(LANE_SIDECAR_BATCHER) & set(container_env(docs, "sie-sie-cluster-worker-l4-default", "worker"))
+
+
+def test_lane_worker_sidecar_batcher_overrides_only_that_lane(tmp_path: Path) -> None:
+    lane_batcher = {"workerSidecar": {"batcher": {"maxBatchRequests": 256, "idleBypassEnabled": False}}}
+    other_lane = {"enabled": True, "minReplicas": 1, "maxReplicas": 1}
+    values = {
+        "workers": {"pools": {"l4": {"enabled": True, "bundles": {"default": lane_batcher, "sglang": other_lane}}}}
+    }
+    docs = rendered_documents(tmp_path, values)
+    assert sidecar_batcher_env(docs, "l4-default") == ("5", "256", "false")
+    assert sidecar_batcher_env(docs, "l4-sglang") == ("5", "12", "true")
+
+
+def lane_batcher_values(batcher: dict) -> dict:
+    return {
+        "workers": {"pools": {"l4": {"enabled": True, "bundles": {"default": {"workerSidecar": {"batcher": batcher}}}}}}
+    }
+
+
+def test_lane_worker_sidecar_batcher_renders_a_zero_coalesce_window(tmp_path: Path) -> None:
+    docs = rendered_documents(tmp_path, lane_batcher_values({"coalesceMs": 0}))
+    assert sidecar_batcher_env(docs, "l4-default") == ("0", "12", "true")
+
+
+def test_unset_worker_sidecar_batcher_keys_render_nothing(tmp_path: Path) -> None:
+    values = {"workers": {"common": {"workerSidecar": {"batcher": None}}, **L4_POOL["workers"]}}
+    docs = rendered_documents(tmp_path, values)
+    assert sidecar_batcher_env(docs, "l4-default") == (None, None, None)
+
+
+@pytest.mark.parametrize("cap", [0, -1, 1.5, "many", "000", "1e3"])
+def test_lane_worker_sidecar_batcher_rejects_an_item_cap_that_is_not_a_positive_whole_number(
+    tmp_path: Path, cap: object
+) -> None:
+    error = render_error(tmp_path, lane_batcher_values({"maxBatchRequests": cap}))
+    assert "workers.pools.l4.bundles.default: workerSidecar.batcher.maxBatchRequests must be a whole number" in error
+
+
+@pytest.mark.parametrize("window", [-1, "soon", "-1e0", "inf", "nan"])
+def test_lane_worker_sidecar_batcher_rejects_a_coalesce_window_that_is_not_a_non_negative_number(
+    tmp_path: Path, window: object
+) -> None:
+    error = render_error(tmp_path, lane_batcher_values({"coalesceMs": window}))
+    assert "workers.pools.l4.bundles.default: workerSidecar.batcher.coalesceMs must be a non-negative number" in error
+
+
+@pytest.mark.parametrize(
+    ("window", "cap"), [(2.5, "64"), ("1e0", "064"), ("1.5E+2", "+8"), (".5", 1000), ("5.", "0012")]
+)
+def test_lane_worker_sidecar_batcher_renders_every_value_the_sidecar_parses(
+    tmp_path: Path, window: object, cap: object
+) -> None:
+    docs = rendered_documents(tmp_path, lane_batcher_values({"coalesceMs": window, "maxBatchRequests": cap}))
+    assert sidecar_batcher_env(docs, "l4-default") == (str(window), str(cap), "true")
+
+
 GKE_ACCELERATOR_LABEL = "cloud.google.com/gke-accelerator-count"
 
 

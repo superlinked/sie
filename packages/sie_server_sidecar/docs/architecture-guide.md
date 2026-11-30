@@ -627,6 +627,13 @@ the long-recording lane. It is off by default because whether one large batch
 beats several smaller ones is the adapter's property: one that pads a batch to
 its longest row can be slower on the whole request.
 
+The item cap counts items, not cost. Twelve text items of about ten tokens use
+under 1% of the 16,384-token default cost budget, so a lane that serves very
+short items reaches the item cap long before the cost cap. In the Helm chart,
+`workers.common.workerSidecar.batcher` sets these knobs for every lane, and a
+lane's own `workerSidecar.batcher` replaces any of `coalesceMs`,
+`maxBatchRequests` and `idleBypassEnabled` for that lane's sidecars only.
+
 ### When a batch leaves
 
 An engine that runs one batch at a time is the scarce thing on its lane. A batch
