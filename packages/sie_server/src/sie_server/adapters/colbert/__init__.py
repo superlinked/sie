@@ -36,13 +36,14 @@ from sie_server.adapters._base_adapter import BaseAdapter
 from sie_server.adapters._colbert_projection import load_standalone_colbert_projection
 from sie_server.adapters._colbert_utils import punctuation_token_ids
 from sie_server.adapters._flash_pack import build_position_ids
-from sie_server.adapters._multivector import maxsim_scores_batched
+from sie_server.adapters._multivector import maxsim_scores_batched, muvera_on_device
 from sie_server.adapters._pylate_dense import apply_dense_chain, load_pylate_dense_chain
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._transformers_compat import install_transformers_security_fixes
 from sie_server.adapters._types import ERR_NOT_LOADED, ERR_REQUIRES_TEXT, ComputePrecision
 from sie_server.adapters._utils import grouped_score_pairs
 from sie_server.core.inference_output import EncodeOutput, ScoreOutput
+from sie_server.core.postprocessor import MuveraPostprocessor
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -80,7 +81,7 @@ class ColBERTAdapter(BaseAdapter):
     spec = AdapterSpec(
         inputs=("text",),
         outputs=("multivector", "score"),
-        unload_fields=("_model", "_tokenizer", "_linear", "_actual_token_dim", "_dense_chain"),
+        unload_fields=("_model", "_tokenizer", "_linear", "_actual_token_dim", "_dense_chain", "_muvera"),
     )
 
     @staticmethod
@@ -195,6 +196,7 @@ class ColBERTAdapter(BaseAdapter):
         self._query_prefix_id: int | None = None  # Set during load() for special token prefixes
         self._doc_prefix_id: int | None = None  # Set during load() for special token prefixes
         self._doc_skiplist_ids: set[int] = set()  # Set during load(): punctuation token IDs to skip in docs
+        self._muvera: MuveraPostprocessor | None = None
 
     def load(self, device: str) -> None:
         """Load the model onto the specified device.
@@ -600,19 +602,25 @@ class ColBERTAdapter(BaseAdapter):
 
         # Get prefix token ID (for special tokens like [unused0])
         prefix_id = self._query_prefix_id if is_query else self._doc_prefix_id
+        muvera = muvera_on_device(self._muvera, self._device, opts)
 
         if self._is_cuda and not self._native_mode:
             # Manual flash attention mode: use packed varlen sequences (CUDA only)
-            multivectors = self._encode_manual_flash(texts, max_length, use_expansion, prefix_id, is_query=is_query)
+            multivectors, dense = self._encode_manual_flash(
+                texts, max_length, use_expansion, prefix_id, is_query=is_query, muvera=muvera
+            )
         else:
             # Native mode: use model's forward pass with padding (works on any device)
-            multivectors = self._encode_native(texts, max_length, use_expansion, prefix_id, is_query=is_query)
+            multivectors, dense = self._encode_native(
+                texts, max_length, use_expansion, prefix_id, is_query=is_query, muvera=muvera
+            )
 
         return EncodeOutput(
             multivector=multivectors,
             batch_size=len(items),
             is_query=is_query,
             multivector_token_dim=self._actual_token_dim,
+            dense=dense,
         )
 
     def _encode_native(
@@ -623,7 +631,8 @@ class ColBERTAdapter(BaseAdapter):
         prefix_id: int | None = None,
         *,
         is_query: bool = True,
-    ) -> list[np.ndarray]:
+        muvera: MuveraPostprocessor | None = None,
+    ) -> tuple[list[np.ndarray], np.ndarray | None]:
         """Encode using model's native forward pass (for rotary/custom models).
 
         Args:
@@ -632,6 +641,10 @@ class ColBERTAdapter(BaseAdapter):
             use_expansion: Whether to use query expansion (MASK padding to max_length).
             prefix_id: Optional prefix token ID to insert after [CLS].
             is_query: Whether these are queries (affects skiplist filtering).
+            muvera: If given, also encode the MUVERA vectors on the model's device.
+
+        Returns:
+            Per-item token vectors, and their MUVERA vectors or None.
         """
         # Called from encode() which checks these
         assert self._model is not None
@@ -711,7 +724,7 @@ class ColBERTAdapter(BaseAdapter):
             # regardless of attention_mask.  For documents, attention_mask
             # filters out actual PAD tokens, and the skiplist removes
             # punctuation.
-            multivectors = []
+            tokens = []
             attention_mask = batch["attention_mask"]
             input_ids = batch["input_ids"]
 
@@ -740,9 +753,11 @@ class ColBERTAdapter(BaseAdapter):
                         is_document=not is_query,
                     )
 
-                multivectors.append(seq_hidden.float().cpu().numpy())
+                tokens.append(seq_hidden.float())
 
-        return multivectors
+            dense = None if muvera is None else muvera.encode_device(tokens, is_query=is_query).cpu().numpy()
+
+        return [vectors.cpu().numpy() for vectors in tokens], dense
 
     def _encode_manual_flash(
         self,
@@ -752,7 +767,8 @@ class ColBERTAdapter(BaseAdapter):
         prefix_id: int | None = None,
         *,
         is_query: bool = True,
-    ) -> list[np.ndarray]:
+        muvera: MuveraPostprocessor | None = None,
+    ) -> tuple[list[np.ndarray], np.ndarray | None]:
         """Encode using manual flash attention varlen (for standard BERT models).
 
         Args:
@@ -761,6 +777,10 @@ class ColBERTAdapter(BaseAdapter):
             use_expansion: Whether to use query expansion (MASK padding to max_length).
             prefix_id: Optional prefix token ID to insert after [CLS].
             is_query: Whether these are queries (affects skiplist filtering).
+            muvera: If given, also encode the MUVERA vectors on the model's device.
+
+        Returns:
+            Per-item token vectors, and their MUVERA vectors or None.
         """
         # Called from encode() which checks these
         assert self._model is not None
@@ -873,11 +893,15 @@ class ColBERTAdapter(BaseAdapter):
                 hidden = functional.normalize(hidden, p=2, dim=-1)
 
             # Split back into per-item results
-            multivectors = self._split_embeddings(
-                hidden, cu_seqlens, seq_lengths, input_ids_packed, keep_mask=use_expansion, is_query=is_query
+            return self._split_embeddings(
+                hidden,
+                cu_seqlens,
+                seq_lengths,
+                input_ids_packed,
+                keep_mask=use_expansion,
+                is_query=is_query,
+                muvera=muvera,
             )
-
-        return multivectors
 
     def _filter_special_tokens(
         self,
@@ -1135,7 +1159,8 @@ class ColBERTAdapter(BaseAdapter):
         *,
         keep_mask: bool = False,
         is_query: bool = True,
-    ) -> list[np.ndarray]:
+        muvera: MuveraPostprocessor | None = None,
+    ) -> tuple[list[np.ndarray], np.ndarray | None]:
         """Split packed embeddings back into per-item arrays.
 
         Optionally filters out special tokens ([CLS], [SEP], [PAD]) and,
@@ -1148,6 +1173,10 @@ class ColBERTAdapter(BaseAdapter):
             input_ids: Input token IDs.
             keep_mask: If True, keep MASK tokens (for query expansion).
             is_query: Whether these are queries (affects skiplist filtering).
+            muvera: If given, also encode the items' MUVERA vectors on the device of ``hidden``.
+
+        Returns:
+            Per-item token vectors, and their MUVERA vectors or None.
         """
         assert self._tokenizer is not None
 
@@ -1183,6 +1212,15 @@ class ColBERTAdapter(BaseAdapter):
         # Transfer cu_seqlens to CPU once
         offsets = cu_seqlens.tolist()
 
+        dense = None
+        if muvera is not None:
+            rows = []
+            for i in range(len(seq_lengths)):
+                start, end = offsets[i], offsets[i + 1]
+                row = hidden[start:end]
+                rows.append((row if keep_mask_all is None else row[keep_mask_all[start:end]]).float())
+            dense = muvera.encode_device(rows, is_query=is_query).cpu().numpy()
+
         # Transfer all hidden states to CPU in one go
         hidden_cpu = hidden.float().cpu().numpy()
         if keep_mask_all is not None:
@@ -1198,7 +1236,7 @@ class ColBERTAdapter(BaseAdapter):
 
             results.append(seq_hidden)
 
-        return results
+        return results, dense
 
     def _validate_output_types(self, output_types: list[str]) -> None:
         """Validate that output types are supported."""
@@ -1248,7 +1286,7 @@ class ColBERTAdapter(BaseAdapter):
         Returns:
             Dict with "muvera" and "smve" keys mapping to the postprocessor instances.
         """
-        from sie_server.core.postprocessor import MuveraConfig, MuveraPostprocessor, SmveConfig, SmvePostprocessor
+        from sie_server.core.postprocessor import MuveraConfig, SmveConfig, SmvePostprocessor
 
         # Build MuveraConfig from loadtime options or use defaults
         if self._muvera_config:
@@ -1256,8 +1294,9 @@ class ColBERTAdapter(BaseAdapter):
         else:
             config = MuveraConfig()
         smve = SmveConfig(**self._smve_config) if self._smve_config else SmveConfig()
+        self._muvera = MuveraPostprocessor(token_dim=self._token_dim, config=config)
         return {
-            "muvera": MuveraPostprocessor(token_dim=self._token_dim, config=config),
+            "muvera": self._muvera,
             # SMVE's anchors must match the vectors this checkpoint actually emits.
             "smve": SmvePostprocessor(
                 token_dim=self._actual_token_dim or self._token_dim, config=smve, device=self._device

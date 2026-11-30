@@ -25,7 +25,7 @@ from sie_server.adapters._modernbert_flash_graphs import (
     modernbert_encoder,
     parse_graph_mode,
 )
-from sie_server.adapters._multivector import maxsim_scores_batched
+from sie_server.adapters._multivector import maxsim_scores_batched, muvera_on_device
 from sie_server.adapters._pylate_dense import apply_dense_chain, load_pylate_dense_chain
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._transformers_compat import install_transformers_security_fixes
@@ -36,6 +36,7 @@ from sie_server.adapters._utils import (
 )
 from sie_server.adapters.peft_lora_mixin import PEFTLoRAMixin
 from sie_server.core.inference_output import EncodeOutput, ScoreOutput
+from sie_server.core.postprocessor import MuveraPostprocessor
 from sie_server.types.inputs import Item
 
 if TYPE_CHECKING:
@@ -74,7 +75,7 @@ class ColBERTModernBERTFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
     spec = AdapterSpec(
         inputs=("text",),
         outputs=("multivector", "score"),
-        unload_fields=("_model", "_tokenizer", "_dense_chain", "_graphs"),
+        unload_fields=("_model", "_tokenizer", "_dense_chain", "_graphs", "_muvera"),
     )
 
     def __init__(
@@ -156,6 +157,7 @@ class ColBERTModernBERTFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
         self._device: str | None = None
         self._dense_chain: list[torch.Tensor] | None = None
         self._doc_skiplist_ids: set[int] = set()
+        self._muvera: MuveraPostprocessor | None = None
         # Replays the encoder as CUDA graphs, when the operator enabled them.
         self._graphs: VarlenGraphRunner | None = None
 
@@ -345,21 +347,24 @@ class ColBERTModernBERTFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
         seq_lengths = [len(ids) for ids in token_ids]
         flat_ids = np.fromiter(itertools.chain.from_iterable(token_ids), dtype=np.int64, count=sum(seq_lengths))
 
-        multivectors = self._encode_graphed(flat_ids, seq_lengths, is_query=is_query)
-        if multivectors is None:
-            multivectors = self._encode_eager(flat_ids, seq_lengths, is_query=is_query)
+        muvera = muvera_on_device(self._muvera, self._device, opts)
+        encoded = self._encode_graphed(flat_ids, seq_lengths, is_query=is_query, muvera=muvera)
+        if encoded is None:
+            encoded = self._encode_eager(flat_ids, seq_lengths, is_query=is_query, muvera=muvera)
+        multivectors, dense = encoded
 
         return EncodeOutput(
             multivector=multivectors,
             batch_size=len(items),
             is_query=is_query,
             multivector_token_dim=self._token_dim,
+            dense=dense,
             extra={"input_token_counts": [int(length) for length in seq_lengths]},
         )
 
     def _encode_graphed(
-        self, flat_ids: np.ndarray, seq_lengths: list[int], *, is_query: bool
-    ) -> list[np.ndarray] | None:
+        self, flat_ids: np.ndarray, seq_lengths: list[int], *, is_query: bool, muvera: MuveraPostprocessor | None = None
+    ) -> tuple[list[np.ndarray], np.ndarray | None] | None:
         """Token vectors from a replayed CUDA graph; None when the forward runs eagerly.
 
         A request with a LoRA adapter active runs eagerly, and records no
@@ -369,15 +374,17 @@ class ColBERTModernBERTFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
         if self._graphs is None or self._active_lora is not None:
             return None
 
-        def head(packed: PackedForward) -> list[np.ndarray]:
+        def head(packed: PackedForward) -> tuple[list[np.ndarray], np.ndarray | None]:
             return self._token_vectors(
-                packed.hidden, packed.cu_seqlens, seq_lengths, packed.input_ids.long(), is_query=is_query
+                packed.hidden, packed.cu_seqlens, seq_lengths, packed.input_ids.long(), is_query=is_query, muvera=muvera
             )
 
         with torch.inference_mode():
             return self._graphs.run(flat_ids, seq_lengths, head)
 
-    def _encode_eager(self, flat_ids: np.ndarray, seq_lengths: list[int], *, is_query: bool) -> list[np.ndarray]:
+    def _encode_eager(
+        self, flat_ids: np.ndarray, seq_lengths: list[int], *, is_query: bool, muvera: MuveraPostprocessor | None = None
+    ) -> tuple[list[np.ndarray], np.ndarray | None]:
         """Token vectors from an eager forward over the packed rows."""
         # Build packed representation
         total_tokens = sum(seq_lengths)
@@ -416,7 +423,9 @@ class ColBERTModernBERTFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
             if hasattr(self._model, "final_norm"):
                 hidden = self._model.final_norm(hidden)
 
-            return self._token_vectors(hidden, cu_seqlens, seq_lengths, input_ids_packed, is_query=is_query)
+            return self._token_vectors(
+                hidden, cu_seqlens, seq_lengths, input_ids_packed, is_query=is_query, muvera=muvera
+            )
 
     def _token_vectors(
         self,
@@ -426,8 +435,12 @@ class ColBERTModernBERTFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
         input_ids: torch.Tensor,
         *,
         is_query: bool,
-    ) -> list[np.ndarray]:
-        """Project, normalize and split final-normed packed hidden states into per-item token vectors."""
+        muvera: MuveraPostprocessor | None = None,
+    ) -> tuple[list[np.ndarray], np.ndarray | None]:
+        """Project, normalize and split final-normed packed hidden states into per-item token vectors.
+
+        Also their MUVERA vectors, encoded on the device, if ``muvera`` is given.
+        """
         # Apply the trained pylate Dense chain (if the checkpoint ships one)
         # then Matryoshka-truncate to token_dim; see #1680.
         hidden = self._project(hidden)
@@ -443,6 +456,7 @@ class ColBERTModernBERTFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
             seq_lengths,
             input_ids,
             is_query=is_query,
+            muvera=muvera,
         )
 
     def _tokenize_inputs(self, texts: list[str], max_length: int) -> list[list[int]]:
@@ -680,8 +694,9 @@ class ColBERTModernBERTFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
         input_ids: torch.Tensor,
         *,
         is_query: bool = True,
-    ) -> list[np.ndarray]:
-        """Split packed embeddings back into per-item arrays."""
+        muvera: MuveraPostprocessor | None = None,
+    ) -> tuple[list[np.ndarray], np.ndarray | None]:
+        """Split packed embeddings back into per-item arrays, and their MUVERA vectors if ``muvera``."""
         results = []
         num_seqs = len(seq_lengths)
 
@@ -709,8 +724,17 @@ class ColBERTModernBERTFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
         else:
             keep_mask_all = None
 
-        # Transfer to CPU in bulk
         offsets = cu_seqlens.tolist()
+        dense = None
+        if muvera is not None:
+            rows = []
+            for i in range(num_seqs):
+                start, end = offsets[i], offsets[i + 1]
+                row = hidden[start:end]
+                rows.append((row if keep_mask_all is None else row[keep_mask_all[start:end]]).float())
+            dense = muvera.encode_device(rows, is_query=is_query).cpu().numpy()
+
+        # Transfer to CPU in bulk
         hidden_cpu = hidden.float().cpu().numpy()
         if keep_mask_all is not None:
             mask_cpu = keep_mask_all.cpu().numpy()
@@ -722,7 +746,7 @@ class ColBERTModernBERTFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
                 seq_hidden = seq_hidden[mask_cpu[start:end]]
             results.append(seq_hidden)
 
-        return results
+        return results, dense
 
     def _extract_texts(self, items: list[Item], instruction: str | None, *, is_query: bool) -> list[str]:
         """Extract texts from items, applying prefixes."""
@@ -751,7 +775,7 @@ class ColBERTModernBERTFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
         Returns:
             Dict with "muvera" and "smve" keys mapping to the postprocessor instances.
         """
-        from sie_server.core.postprocessor import MuveraConfig, MuveraPostprocessor, SmveConfig, SmvePostprocessor
+        from sie_server.core.postprocessor import MuveraConfig, SmveConfig, SmvePostprocessor
 
         # Build both configs from loadtime options or use defaults
         if self._muvera_config:
@@ -759,7 +783,8 @@ class ColBERTModernBERTFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
         else:
             config = MuveraConfig()
         smve = SmveConfig(**self._smve_config) if self._smve_config else SmveConfig()
+        self._muvera = MuveraPostprocessor(token_dim=self._token_dim, config=config)
         return {
-            "muvera": MuveraPostprocessor(token_dim=self._token_dim, config=config),
+            "muvera": self._muvera,
             "smve": SmvePostprocessor(token_dim=self._token_dim, config=smve, device=self._device),
         }

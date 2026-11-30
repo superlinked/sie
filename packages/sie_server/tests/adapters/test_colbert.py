@@ -470,11 +470,11 @@ class TestColBERTAdapter:
         adapter._tokenizer = MagicMock(return_value=batch)
         adapter._model = MagicMock(return_value=SimpleNamespace(last_hidden_state=hidden))
 
-        out = adapter._encode_native(["q one two", "q"], max_length=4, use_expansion=False, is_query=True)
+        out, _ = adapter._encode_native(["q one two", "q"], max_length=4, use_expansion=False, is_query=True)
         assert out[0].shape[0] == 4  # all real tokens kept
         assert out[1].shape[0] == 2  # PAD rows dropped
 
-        out_expanded = adapter._encode_native(["q one two", "q"], max_length=4, use_expansion=True, is_query=True)
+        out_expanded, _ = adapter._encode_native(["q one two", "q"], max_length=4, use_expansion=True, is_query=True)
         assert out_expanded[0].shape[0] == 4
         assert out_expanded[1].shape[0] == 4  # expansion keeps all rows
 
@@ -507,7 +507,7 @@ class TestColBERTAdapter:
         adapter._actual_token_dim = 128
         adapter._is_cuda = False
         adapter._native_mode = True
-        adapter._encode_native = MagicMock(return_value=[np.ones((1, 128), dtype=np.float32)])
+        adapter._encode_native = MagicMock(return_value=([np.ones((1, 128), dtype=np.float32)], None))
 
         adapter.encode(
             [Item(text="query")],
@@ -923,8 +923,8 @@ class TestColBERTScorePairsOptions:
         offsets = torch.tensor([0, 3], dtype=torch.int32)
         input_ids = torch.tensor([1, 7, 2])
 
-        query = adapter._split_embeddings(hidden, offsets, [3], input_ids, is_query=True)
-        document = adapter._split_embeddings(hidden, offsets, [3], input_ids, is_query=False)
+        query, _ = adapter._split_embeddings(hidden, offsets, [3], input_ids, is_query=True)
+        document, _ = adapter._split_embeddings(hidden, offsets, [3], input_ids, is_query=False)
 
         assert query[0].shape == (3, 4)
         assert document[0].shape == (2, 4)
@@ -1041,8 +1041,8 @@ class TestColBERTScorePairsOptions:
         offsets = torch.tensor([0, 3], dtype=torch.int32)
         input_ids = torch.tensor([1, 7, 2])
 
-        query = adapter._split_embeddings(hidden, offsets, [3], input_ids, is_query=True)
-        document = adapter._split_embeddings(hidden, offsets, [3], input_ids, is_query=False)
+        query, _ = adapter._split_embeddings(hidden, offsets, [3], input_ids, is_query=True)
+        document, _ = adapter._split_embeddings(hidden, offsets, [3], input_ids, is_query=False)
 
         assert query[0].shape == (3, 4)
         assert document[0].shape == (2, 4)
@@ -1232,7 +1232,7 @@ class TestColBERTManualFlashExpansionMask:
         adapter._run_embeddings = MagicMock(return_value=hidden)
         adapter._run_transformer_flash = MagicMock(return_value=hidden)
 
-        output = adapter._encode_manual_flash(
+        output, _ = adapter._encode_manual_flash(
             ["a", "one two three"],
             max_length=32,
             use_expansion=True,
@@ -1368,7 +1368,7 @@ class TestColBERTTokenizerConcurrencyGuard:
                 for _ in range(40):
                     if stop.is_set():
                         return
-                    out = adapter._encode_native(texts, max_length=64, use_expansion=False, is_query=False)
+                    out, _ = adapter._encode_native(texts, max_length=64, use_expansion=False, is_query=False)
                     assert len(out) == len(texts)
             except BaseException as e:  # noqa: BLE001
                 errors.append(e)
@@ -1477,7 +1477,7 @@ class TestColBERTRaggedMultivectorBatch:
 
         # Ragged: very short and long inputs mixed.
         texts = ["a", "one two three four five", "x", "a b", "the fox ran quickly over"]
-        out = adapter._encode_native(texts, max_length=64, use_expansion=False, is_query=False)
+        out, _ = adapter._encode_native(texts, max_length=64, use_expansion=False, is_query=False)
 
         # Exactly one vector-set per input, in order.
         assert len(out) == len(texts)
