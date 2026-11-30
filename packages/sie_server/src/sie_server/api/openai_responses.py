@@ -105,6 +105,7 @@ class _ResponsesStream(StreamingResponse):
         400: {"description": "Invalid or unsupported request"},
         404: {"description": "Model not found"},
         413: {"description": "Request body is too large"},
+        429: {"description": "A remote upstream's request rate or concurrency cap is reached; retry after Retry-After"},
         500: {"description": "Generation failed"},
         502: {"description": "The generation backend failed the request"},
         503: {"description": "Model loading or temporarily unavailable; retry after Retry-After"},

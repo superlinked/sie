@@ -1887,7 +1887,7 @@
             ]
           },
           "retry_after_s": {
-            "description": "Authoritative retry hint in seconds for RESOURCE_EXHAUSTED only; null\nfor other terminal errors.",
+            "description": "Authoritative retry hint in seconds for RESOURCE_EXHAUSTED and\nrate_limit_exceeded only; null for other terminal errors.",
             "format": "int32",
             "maximum": 60,
             "minimum": 1,

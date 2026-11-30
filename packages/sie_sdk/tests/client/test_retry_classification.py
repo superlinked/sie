@@ -779,3 +779,35 @@ async def test_async_key_state_unavailable_is_raised_when_its_wait_would_end_the
     assert excinfo.value.code == "KEY_STATE_UNAVAILABLE"
     assert len(stub.paths) == 1
     assert budget_clock.now == 0.0
+
+
+_UPSTREAM_RATE_CAP = next(case for case in _RESPONSE_CASES if case["name"] == "upstream_rate_cap")
+_UPSTREAM_RATE_CAP_RETRY_AFTER_S = float(_UPSTREAM_RATE_CAP["headers"]["Retry-After"])
+_GENERATION_OPERATIONS = ("generate", "chat_completions", "responses", "stream_generate")
+
+
+@pytest.mark.parametrize("operation", _GENERATION_OPERATIONS)
+def test_sync_upstream_rate_cap_is_retried_after_its_wait(
+    stub: _StubServer, budget_clock: _BudgetClock, operation: str
+) -> None:
+    stub.replies = [_fixture_reply(_UPSTREAM_RATE_CAP), _success(operation)]
+    client = SIEClient(stub.url)
+    try:
+        _call_sync(client, operation, provision_timeout_s=30.0)
+        assert client.last_retry_count == 1
+    finally:
+        client.close()
+    assert len(stub.paths) == 2
+    assert budget_clock.now == _UPSTREAM_RATE_CAP_RETRY_AFTER_S
+
+
+@pytest.mark.parametrize("operation", _GENERATION_OPERATIONS)
+async def test_async_upstream_rate_cap_is_retried_after_its_wait(
+    stub: _StubServer, budget_clock: _BudgetClock, operation: str
+) -> None:
+    stub.replies = [_fixture_reply(_UPSTREAM_RATE_CAP), _success(operation)]
+    async with SIEAsyncClient(stub.url) as client:
+        await _call_async(client, operation, provision_timeout_s=30.0)
+        assert client.last_retry_count == 1
+    assert len(stub.paths) == 2
+    assert budget_clock.now == _UPSTREAM_RATE_CAP_RETRY_AFTER_S

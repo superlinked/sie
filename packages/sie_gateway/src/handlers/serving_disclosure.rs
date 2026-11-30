@@ -153,7 +153,8 @@ const SIE_ERROR_CODES: [&str; 11] = [
 /// `X-SIE-Fallback-Error` for a failed remote attempt that answered with
 /// `status` and error `code`, as the single server's `_fallback_error`
 /// (`sie_server.api.routing`) derives it. A remote route still provisioning
-/// gave no answer, which is `QUEUE_FULL`.
+/// gave no answer, which is `QUEUE_FULL`, and a rate-limited one was out of
+/// capacity, which is `RESOURCE_EXHAUSTED`.
 fn fallback_error(status: StatusCode, code: Option<&str>) -> &'static str {
     if let Some(code) = code {
         let upper = code.to_uppercase();
@@ -163,6 +164,7 @@ fn fallback_error(status: StatusCode, code: Option<&str>) -> &'static str {
         match code {
             "server_overloaded" | "PROVISIONING" => return "QUEUE_FULL",
             "invalid_request" => return "INVALID_INPUT",
+            "rate_limit_exceeded" | "RATE_LIMIT" => return "RESOURCE_EXHAUSTED",
             _ => {}
         }
     }
@@ -1436,7 +1438,8 @@ mod tests {
             (504, Some("first_chunk_timeout"), "INFERENCE_ERROR"),
             (503, Some("transport_failure"), "INFERENCE_ERROR"),
             (413, Some("PAYLOAD_TOO_LARGE"), "INVALID_INPUT"),
-            (429, Some("rate_limit_exceeded"), "INVALID_INPUT"),
+            (429, Some("rate_limit_exceeded"), "RESOURCE_EXHAUSTED"),
+            (429, Some("RATE_LIMIT"), "RESOURCE_EXHAUSTED"),
             (400, Some("context_exceeded"), "INVALID_INPUT"),
             (502, None, "INFERENCE_ERROR"),
             (500, None, "INFERENCE_ERROR"),

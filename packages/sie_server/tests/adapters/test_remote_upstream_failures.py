@@ -23,7 +23,9 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from sie_sdk import SIEClient
-from sie_server.adapters.errors import UpstreamRefusedError, UpstreamUnavailableError
+from sie_server.adapters._generation_base import GenerationCapacityError, GenerationRateLimitedError
+from sie_server.adapters.errors import UpstreamRefusal, UpstreamRefusedError, UpstreamUnavailableError
+from sie_server.adapters.remote._http import generation_error
 from sie_server.api.helpers import upstream_unavailable_exception
 from sie_server.config.upstreams import Upstream, install_upstreams
 from sie_server.core.registry import ModelRegistry
@@ -345,3 +347,32 @@ def test_a_refused_item_carries_the_upstreams_own_wait_whatever_the_redelivery_d
 
     assert_answered_at_once(outcome, error)
     assert outcome.retry_after_s == retry_after_s
+
+
+@pytest.mark.parametrize("refusal", ["rate_cap", "concurrency_cap"])
+def test_a_reached_cap_is_a_rate_limited_generation_error(refusal: UpstreamRefusal) -> None:
+    error = generation_error(UpstreamRefusedError("team", refusal, retry_after_s=7))
+
+    assert type(error) is GenerationRateLimitedError
+    assert (error.code, error.retry_after_s, error.upstream_reason) == ("rate_limit_exceeded", 7, "upstream_busy")
+    assert "team" not in str(error)
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        (UpstreamRefusedError("team", "breaker_open", retry_after_s=7), "upstream_unavailable"),
+        (UpstreamUnavailableError("team", "busy", retry_after_s=7, reason="answered 429"), "upstream_busy"),
+        (
+            UpstreamUnavailableError("team", "unavailable", retry_after_s=7, reason="answered 503"),
+            "upstream_unavailable",
+        ),
+    ],
+)
+def test_an_open_breaker_or_an_upstream_refusal_stays_a_capacity_error(
+    failure: UpstreamUnavailableError, reason: str
+) -> None:
+    error = generation_error(failure)
+
+    assert type(error) is GenerationCapacityError
+    assert (error.code, error.retry_after_s, error.upstream_reason) == ("RESOURCE_EXHAUSTED", 7, reason)
