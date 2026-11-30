@@ -2047,6 +2047,7 @@ mod tests {
                     gpu_second: None,
                     images: None,
                     prompt_tokens_details: None,
+                    completion_tokens_details: None,
                     prompt_tokens: 5,
                     completion_tokens,
                     total_tokens: 5 + completion_tokens,
@@ -2360,6 +2361,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 3,
                 completion_tokens: 2,
                 total_tokens: 5,
@@ -2387,6 +2389,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 3,
                 completion_tokens: 2,
                 total_tokens: 5,
@@ -3162,6 +3165,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 10,
                 completion_tokens: 7,
                 total_tokens: 17,
@@ -3638,6 +3642,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 2,
                 completion_tokens: 2,
                 total_tokens: 4,
@@ -3677,6 +3682,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 5,
                 completion_tokens: 7,
                 total_tokens: 12,
@@ -3793,6 +3799,63 @@ mod tests {
         );
     }
 
+    /// The worker's reasoning count rides the stream's usage chunk whether
+    /// or not the request asked for the reasoning text, clamped to
+    /// `completion_tokens`, and stays absent when the worker sent none.
+    #[test]
+    fn test_sse_usage_forwards_worker_reasoning_tokens_within_completion() {
+        for (reported, expected) in [(3, 3), (0, 0), (64, 7)] {
+            let usage: UsageBlock = serde_json::from_value(json!({
+                "prompt_tokens": 5,
+                "completion_tokens": 7,
+                "total_tokens": 12,
+                "completion_tokens_details": {"reasoning_tokens": reported},
+            }))
+            .expect("worker usage with completion_tokens_details decodes");
+            let terminal = _terminal_chunk("stop", Some(usage));
+            for include_reasoning in [false, true] {
+                let chat = build_usage_only_chunk_event(
+                    SseEndpoint::Chat {
+                        include_usage: true,
+                        include_reasoning,
+                    },
+                    "cmpl-1",
+                    1700,
+                    "m",
+                    &terminal,
+                    &[],
+                )
+                .expect("usage chunk");
+                assert_eq!(
+                    chat["usage"]["completion_tokens_details"],
+                    json!({"reasoning_tokens": expected})
+                );
+                assert_eq!(chat["usage"]["completion_tokens"], 7);
+                assert_eq!(chat["usage"]["total_tokens"], 12);
+            }
+        }
+
+        let legacy: UsageBlock = serde_json::from_value(json!({
+            "prompt_tokens": 5,
+            "completion_tokens": 7,
+            "total_tokens": 12,
+        }))
+        .expect("usage without a reasoning count decodes");
+        let chat = build_usage_only_chunk_event(
+            SseEndpoint::Chat {
+                include_usage: true,
+                include_reasoning: true,
+            },
+            "cmpl-1",
+            1700,
+            "m",
+            &_terminal_chunk("stop", Some(legacy)),
+            &[],
+        )
+        .expect("usage chunk");
+        assert!(chat["usage"].get("completion_tokens_details").is_none());
+    }
+
     /// No usage chunk without the opt-in, and never a synthesised one: a
     /// terminal that carried no authoritative usage reports nothing.
     #[test]
@@ -3804,6 +3867,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 5,
                 completion_tokens: 7,
                 total_tokens: 12,
@@ -3854,6 +3918,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 5,
                 completion_tokens: 7,
                 total_tokens: 12,
@@ -3925,6 +3990,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 5,
                 completion_tokens: 7,
                 total_tokens: 12,
@@ -3964,6 +4030,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 5,
                 completion_tokens: 7,
                 total_tokens: 12,
@@ -4107,6 +4174,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 1,
                 completion_tokens: 1,
                 total_tokens: 2,

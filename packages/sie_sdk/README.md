@@ -266,7 +266,10 @@ produces `Yes` (unsafe) or `No` (safe). A missing or invalid verdict returns
 `invalid_guard_verdict`; never treat an error or an empty response as safe.
 Private reasoning is hidden on both input surfaces. If it consumes the entire
 generation budget, the answer is empty with `finish_reason` `"length"`; raise
-`max_tokens` to leave room for the answer. A tool call the budget cuts short is
+`max_tokens` to leave room for the answer. Chat usage reports how much of the
+budget went to reasoning as `usage.completion_tokens_details.reasoning_tokens`
+whenever the server knows the count, whether or not the request set
+`include_reasoning`; the count is part of `completion_tokens`. A tool call the budget cuts short is
 dropped the same way: the choice ends with `finish_reason` `"length"` and
 carries only the calls that completed. A model that stops without usable
 output fails with `empty_model_output`.

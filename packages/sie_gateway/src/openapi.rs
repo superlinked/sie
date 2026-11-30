@@ -139,6 +139,7 @@ static OPENAPI_JSON: LazyLock<String> = LazyLock::new(|| {
         UpstreamFailureReason,
         GenerateUsage,
         PromptTokensDetails,
+        CompletionTokensDetails,
         ChatCompletionRequest,
         ChatCompletionMessage,
         ChatTemplateKwargs,
@@ -1900,6 +1901,15 @@ pub struct PromptTokensDetails {
     pub cached_tokens: u32,
 }
 
+/// Breakdown of the completion tokens in one generation request.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct CompletionTokensDetails {
+    /// Completion tokens the model spent on reasoning, whether or not the
+    /// request asked for the reasoning text. Included in `completion_tokens`
+    /// and never exceeds it.
+    pub reasoning_tokens: u32,
+}
+
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct GenerateUsage {
     pub prompt_tokens: u32,
@@ -1912,6 +1922,10 @@ pub struct GenerateUsage {
     /// Omitted when the serving engine does not report prefix-cache hits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_tokens_details: Option<PromptTokensDetails>,
+    /// Omitted when the reasoning token count is unknown: the model does not
+    /// reason, or its upstream reports no count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_tokens_details: Option<CompletionTokensDetails>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -2309,6 +2323,10 @@ pub struct ChatCompletionUsage {
     /// Omitted when the serving engine does not report prefix-cache hits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_tokens_details: Option<PromptTokensDetails>,
+    /// Omitted when the reasoning token count is unknown: the model does not
+    /// reason, or its upstream reports no count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_tokens_details: Option<CompletionTokensDetails>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]

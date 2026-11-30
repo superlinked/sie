@@ -68,6 +68,7 @@ def _terminal(usage: dict[str, Any], reasons: list[str], **kwargs: Any) -> Gener
         completion_tokens=usage["completion_tokens"],
         cached_tokens=details.get("cached_tokens"),
         image_tokens=details.get("image_tokens"),
+        reasoning_tokens=(usage.get("completion_tokens_details") or {}).get("reasoning_tokens"),
         **kwargs,
     )
 

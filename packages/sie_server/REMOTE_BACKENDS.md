@@ -168,6 +168,13 @@ and on a buffered response; when it reports none, the field is absent. That
 figure is the upstream's own count in its own tokens, while `prompt_tokens`
 stays the worker's count, so a cached count above the worker's prompt count is
 clamped to it and `0 <= cached_tokens <= prompt_tokens` always holds. The
+reasoning the upstream returned is counted with the same tokenizer and reported
+as `usage.completion_tokens_details.reasoning_tokens`, clamped to the counted
+completion; the worker's count replaces any reasoning count the upstream
+reports, because the completion it belongs to is the worker's count. When the
+upstream returned no reasoning text but reported a count, the field is `0`:
+reasoning the upstream kept to itself is not in the counted completion either.
+When it did neither, the field is absent. The
 gateway decodes `usage.upstream_usage` for consumers of its stream outcome and never
 returns it to a caller. A request whose messages the local template cannot
 render, or whose counted prompt exceeds the context length, fails before it is
@@ -181,6 +188,16 @@ token fails before it is sent. When the local tokenizer does not load, or has no
 chat request, the upstream's counts are reported instead. An `sie` upstream
 serves the same model and counts with its tokenizer, so its counts are reported
 as they are. Single-node serving reports the upstream's counts.
+
+Where the upstream's counts are reported, an OpenAI-compatible upstream's
+`usage.completion_tokens_details.reasoning_tokens` is reported as it is,
+clamped to `completion_tokens`, and is absent when the upstream reports none or
+a malformed value. Where the worker separates the reasoning itself, for a model
+whose configuration declares a reasoning channel, it counts the separated
+reasoning with the tokenizer behind `completion_tokens` and adds it to any count
+already on the terminal. The count is reported whether or not the request set
+`include_reasoning`: it discloses no reasoning text. It is part of
+`completion_tokens`, so `completion_tokens` and `total_tokens` are unchanged.
 
 The `remote` bundle installs transformers 5, so the worker can load tokenizer
 configs in the transformers-5 format (`tokenizer_class: TokenizersBackend`),

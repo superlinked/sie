@@ -75,6 +75,10 @@ def _usage(value: Any) -> dict[str, Any]:
             clean_details["image_tokens"] = image
         if clean_details:
             clean["prompt_tokens_details"] = clean_details
+    completion_details = value.get("completion_tokens_details")
+    reasoning = completion_details.get("reasoning_tokens") if isinstance(completion_details, dict) else None
+    if isinstance(reasoning, int) and not isinstance(reasoning, bool) and reasoning >= 0:
+        clean["completion_tokens_details"] = {"reasoning_tokens": min(reasoning, completion)}
     return clean
 
 

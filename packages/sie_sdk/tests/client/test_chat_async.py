@@ -126,6 +126,29 @@ async def test_async_chat_completions_parses_and_sends_json() -> None:
 
 
 @pytest.mark.asyncio
+async def test_async_chat_completions_keep_reasoning_tokens_in_usage() -> None:
+    usage = {
+        "prompt_tokens": 9,
+        "completion_tokens": 40,
+        "total_tokens": 49,
+        "completion_tokens_details": {"reasoning_tokens": 40},
+    }
+    payload = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "m",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "length"}],
+        "usage": usage,
+    }
+    client = SIEAsyncClient("http://localhost:8080")
+    _patch_session(client, post_returns=_FakeRaw(status=200, body=payload))
+    out = await client.chat_completions("m", [{"role": "user", "content": "hi"}], max_completion_tokens=40)
+    await client.close()
+    assert out["usage"]["completion_tokens_details"] == {"reasoning_tokens": 40}
+
+
+@pytest.mark.asyncio
 async def test_async_chat_completions_consumes_modal_continuation_without_reposting() -> None:
     payload = {
         "id": "chatcmpl-1",

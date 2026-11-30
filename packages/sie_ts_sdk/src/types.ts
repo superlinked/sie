@@ -1162,6 +1162,8 @@ export interface GenerationUsage {
   images?: number;
   /** Prompt tokens served from the engine's prefix cache instead of being prefilled. */
   cachedPromptTokens?: number;
+  /** Completion tokens the model spent on reasoning; included in `completionTokens`. */
+  reasoningTokens?: number;
   creditsCharged?: number;
   rateBookVersion?: string;
   /** `creditsCharged` with up to six decimals, such as `"0.140000"`, when reported. */
@@ -1516,6 +1518,12 @@ export interface ChatUsage {
   images?: number;
   /** Omitted when the serving engine does not report prefix-cache hits. */
   prompt_tokens_details?: { cached_tokens: number };
+  /**
+   * Completion tokens the model spent on reasoning, included in
+   * `completion_tokens`. Reported whether or not the request set
+   * `include_reasoning`; omitted when the count is unknown.
+   */
+  completion_tokens_details?: { reasoning_tokens: number };
   credits_charged?: number;
   rate_book_version?: string;
   /** `credits_charged` with up to six decimals, such as `"0.140000"`, when reported. */

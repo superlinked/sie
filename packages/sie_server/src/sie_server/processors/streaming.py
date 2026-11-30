@@ -40,7 +40,7 @@ import re
 import sys
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from functools import partial
@@ -2338,6 +2338,18 @@ class StreamingProcessor:
                 )
                 return
             hybrid_count = counted
+        # The tokenizer count behind ``completion_tokens`` also counts the
+        # reasoning the worker separates. A completion an upstream counted
+        # keeps the upstream's reasoning count.
+        reasoning_count: Callable[[str], Awaitable[int]] | None = None
+        if hybrid_count is not None:
+            reasoning_count = hybrid_count.count_tokens
+        elif (
+            suppress_thinking
+            and not remote_chat
+            and not isinstance(adapter, (SieUpstreamAdapter, OpenAIUpstreamAdapter))
+        ):
+            reasoning_count = await self._token_counter(model_id)
 
         # Resolve the on-wire tool-call format once (config-driven, not a
         # per-block heuristic) and, for an enforced tool_choice
@@ -2546,6 +2558,7 @@ class StreamingProcessor:
                 preflight_result=preflight_result,
                 generation_chunks=generation_chunks,
                 hybrid_count=hybrid_count,
+                reasoning_count=reasoning_count,
                 cancel_event=cancel_event,
             )
         finally:
@@ -2592,6 +2605,7 @@ class StreamingProcessor:
         preflight_result: GenerationPreflightResult | None = None,
         generation_chunks: AsyncIterator[GenerationChunk] | None = None,
         hybrid_count: HybridCount | None = None,
+        reasoning_count: Callable[[str], Awaitable[int]] | None = None,
         cancel_event: asyncio.Event,
     ) -> None:
         # ``adapter.generate`` is typed as returning ``AsyncIterator`` on
@@ -2631,6 +2645,7 @@ class StreamingProcessor:
                 start_inside=thinking_starts_in_prompt,
                 reasoning_format=reasoning_format,
                 keep_reasoning=keep_reasoning,
+                count_tokens=reasoning_count,
             )
         # OpenAI tools: when enabled, wrap the adapter iterator with the
         # tool-call parser so ``<tool_call>{...}</tool_call>`` blocks
@@ -3018,6 +3033,7 @@ class StreamingProcessor:
                         prompt_tokens=chunk.prompt_tokens,
                         completion_tokens=chunk.completion_tokens,
                         cached_tokens=chunk.cached_tokens,
+                        reasoning_tokens=chunk.reasoning_tokens,
                         upstream_usage=chunk.upstream_usage,
                         images=image_count if not terminal_has_error and chunk.finish_reason != "cancelled" else None,
                         ttft_ms=_compute_ttft_ms(publish_at, first_text_at),
@@ -4364,19 +4380,21 @@ class StreamingProcessor:
             )
         prompt_tokens = len(ids) - placeholders
 
-        async def count_tokens(text: str) -> int:
-            if not text:
-                return 0
-            return await loop.run_in_executor(
-                _GRAMMAR_EXECUTOR, lambda: len(tok.encode(text, add_special_tokens=False))
-            )
-
         return HybridCount(
             prompt_tokens=prompt_tokens,
             completion_limit=max(0, min(max_new_tokens, context_length - prompt_tokens)) * choices,
-            count_tokens=count_tokens,
+            count_tokens=_text_token_counter(tok),
             upstream_image_tokens=bool(images),
         )
+
+    async def _token_counter(self, model_id: str) -> Callable[[str], Awaitable[int]] | None:
+        """Count generated text with the model's tokenizer; ``None`` when it does not load."""
+        try:
+            tok = await self._get_tokenizer(model_id)
+        except Exception:  # noqa: BLE001 - no local tokenizer leaves the count unknown
+            logger.warning("No local tokenizer to count the reasoning of %s", model_id, exc_info=True)
+            return None
+        return _text_token_counter(tok)
 
     async def _image_token_id(self, model_id: str) -> int | None:
         """The image placeholder token id the model's config declares, cached; ``None`` when unknown."""
@@ -4946,6 +4964,19 @@ def _generation_error_retry_after_s(error: GenerationError, registry: Any) -> in
     return None
 
 
+def _text_token_counter(tok: TokenizerLike) -> Callable[[str], Awaitable[int]]:
+    """Count a generated text with ``tok``, without special tokens, off the event loop."""
+
+    async def count_tokens(text: str) -> int:
+        if not text:
+            return 0
+        return await asyncio.get_running_loop().run_in_executor(
+            _GRAMMAR_EXECUTOR, lambda: len(tok.encode(text, add_special_tokens=False))
+        )
+
+    return count_tokens
+
+
 def _encode_chunk(
     *,
     kind: str,
@@ -4959,6 +4990,7 @@ def _encode_chunk(
     prompt_tokens: int | None = None,
     completion_tokens: int | None = None,
     cached_tokens: int | None = None,
+    reasoning_tokens: int | None = None,
     upstream_usage: UpstreamTokenUsage | None = None,
     images: int | None = None,
     ttft_ms: float | None = None,
@@ -5004,6 +5036,10 @@ def _encode_chunk(
         if cached_tokens is not None:
             usage["prompt_tokens_details"] = {
                 "cached_tokens": min(int(cached_tokens), int(prompt_tokens or 0)),
+            }
+        if reasoning_tokens is not None:
+            usage["completion_tokens_details"] = {
+                "reasoning_tokens": min(int(reasoning_tokens), int(completion_tokens or 0)),
             }
         if upstream_usage is not None:
             upstream: dict[str, int] = {

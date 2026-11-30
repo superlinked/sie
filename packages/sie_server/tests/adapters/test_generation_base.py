@@ -795,3 +795,95 @@ async def test_suppress_thinking_blocks_keeps_text_before_the_reasoning_that_fol
     assert [chunk.is_first for chunk in kept if not chunk.done] == [True, False]
     assert kept[-1].done
     assert kept[-1].error_code is None
+
+
+async def _words(text: str) -> int:
+    return len(text.split())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keep_reasoning", [False, True])
+async def test_suppress_thinking_blocks_counts_the_hidden_reasoning_of_every_choice(keep_reasoning: bool) -> None:
+    source = _chunks(
+        GenerationChunk(text_delta="<think>one two", is_first=True),
+        GenerationChunk(text_delta=" three</think>answer here"),
+        GenerationChunk(text_delta="<think>four</think>other", choice_index=1),
+        GenerationChunk(text_delta="", done=True, finish_reason="stop", prompt_tokens=3, completion_tokens=12),
+    )
+
+    out = [
+        chunk async for chunk in suppress_thinking_blocks(source, keep_reasoning=keep_reasoning, count_tokens=_words)
+    ]
+
+    assert "".join(chunk.text_delta for chunk in out if chunk.choice_index == 0) == "answer here"
+    assert (out[-1].completion_tokens, out[-1].reasoning_tokens) == (12, 4)
+    assert bool("".join(chunk.reasoning_delta for chunk in out)) is keep_reasoning
+
+
+@pytest.mark.asyncio
+async def test_suppress_thinking_blocks_counts_candidate_reasoning_and_clamps_to_the_completion() -> None:
+    terminal = GenerationChunk(
+        text_delta="",
+        done=True,
+        finish_reason="stop",
+        prompt_tokens=3,
+        completion_tokens=3,
+        candidates=(
+            {"text": "<think>a b c</think>one", "finish_reason": "stop", "logprobs": None},
+            {"text": "<think>d e</think>two", "finish_reason": "stop", "logprobs": None},
+        ),
+    )
+
+    [out] = [chunk async for chunk in suppress_thinking_blocks(_chunks(terminal), count_tokens=_words)]
+
+    assert out.reasoning_tokens == 3
+    assert all("reasoning_content" not in candidate for candidate in out.candidates or ())
+
+
+@pytest.mark.asyncio
+async def test_suppress_thinking_blocks_adds_the_hidden_reasoning_to_a_count_the_terminal_carries() -> None:
+    source = _chunks(
+        GenerationChunk(text_delta="<think>one two</think>answer", is_first=True),
+        GenerationChunk(
+            text_delta="", done=True, finish_reason="stop", prompt_tokens=3, completion_tokens=9, reasoning_tokens=4
+        ),
+    )
+
+    out = [chunk async for chunk in suppress_thinking_blocks(source, count_tokens=_words)]
+
+    assert out[-1].reasoning_tokens == 6
+
+
+@pytest.mark.asyncio
+async def test_suppress_thinking_blocks_reports_zero_for_a_reasoning_model_that_did_not_reason() -> None:
+    source = _chunks(
+        GenerationChunk(text_delta="answer", is_first=True),
+        GenerationChunk(text_delta="", done=True, finish_reason="stop", prompt_tokens=3, completion_tokens=1),
+    )
+
+    out = [chunk async for chunk in suppress_thinking_blocks(source, count_tokens=_words)]
+
+    assert out[-1].reasoning_tokens == 0
+
+
+@pytest.mark.asyncio
+async def test_suppress_thinking_blocks_without_a_counter_keeps_the_terminal_reasoning_count() -> None:
+    upstream = GenerationChunk(
+        text_delta="", done=True, finish_reason="stop", prompt_tokens=3, completion_tokens=9, reasoning_tokens=4
+    )
+    counted = [
+        chunk
+        async for chunk in suppress_thinking_blocks(
+            _chunks(GenerationChunk(text_delta="<think>one two</think>answer", is_first=True), upstream)
+        )
+    ]
+    cancelled = GenerationChunk(text_delta="", done=True, finish_reason="cancelled")
+    unknown = [
+        chunk
+        async for chunk in suppress_thinking_blocks(
+            _chunks(GenerationChunk(text_delta="<think>one</think>", is_first=True), cancelled), count_tokens=_words
+        )
+    ]
+
+    assert counted[-1].reasoning_tokens == 4
+    assert unknown[-1].reasoning_tokens is None

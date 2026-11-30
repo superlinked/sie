@@ -740,6 +740,13 @@ class PromptTokensDetails(TypedDict):
     """Prompt tokens served from the engine's prefix cache instead of being prefilled."""
 
 
+class CompletionTokensDetails(TypedDict):
+    """Breakdown of a request's completion tokens."""
+
+    reasoning_tokens: int
+    """Completion tokens the model spent on reasoning; included in ``completion_tokens``."""
+
+
 class GenerationUsage(TypedDict):
     """Token usage for a single generation call.
 
@@ -765,6 +772,7 @@ class GenerationUsage(TypedDict):
     total_tokens: int
     images: NotRequired[int]
     prompt_tokens_details: NotRequired[PromptTokensDetails]
+    completion_tokens_details: NotRequired[CompletionTokensDetails]
     credits_charged: NotRequired[int]
     rate_book_version: NotRequired[str]
     credits_charged_decimal: NotRequired[str]
@@ -920,6 +928,9 @@ class ChatUsage(TypedDict):
     total_tokens: int
     images: NotRequired[int]
     prompt_tokens_details: NotRequired[PromptTokensDetails]
+    completion_tokens_details: NotRequired[CompletionTokensDetails]
+    """Present when the server knows how many completion tokens went to reasoning,
+    whether or not the request set ``include_reasoning``."""
 
 
 class ChatChoice(TypedDict, total=False):
