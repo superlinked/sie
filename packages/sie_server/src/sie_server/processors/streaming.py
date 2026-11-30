@@ -2567,6 +2567,7 @@ class StreamingProcessor:
                 generation_chunks=generation_chunks,
                 hybrid_count=hybrid_count,
                 reasoning_count=reasoning_count,
+                reasoning_enabled=thinking_mode_is_enabled(config),
                 cancel_event=cancel_event,
             )
         finally:
@@ -2615,6 +2616,7 @@ class StreamingProcessor:
         generation_chunks: AsyncIterator[GenerationChunk] | None = None,
         hybrid_count: HybridCount | None = None,
         reasoning_count: Callable[[str], Awaitable[int]] | None = None,
+        reasoning_enabled: bool = True,
         cancel_event: asyncio.Event,
     ) -> None:
         # ``adapter.generate`` is typed as returning ``AsyncIterator`` on
@@ -2655,6 +2657,7 @@ class StreamingProcessor:
                 reasoning_format=reasoning_format,
                 keep_reasoning=keep_reasoning,
                 count_tokens=reasoning_count,
+                report_zero=reasoning_enabled,
             )
         if visible_stop:
             chunks_iter = apply_visible_stop(chunks_iter, visible_stop)
@@ -4403,7 +4406,7 @@ class StreamingProcessor:
         try:
             tok = await self._get_tokenizer(model_id)
         except Exception:  # noqa: BLE001 - no local tokenizer leaves the count unknown
-            logger.warning("No local tokenizer to count the reasoning of %s", model_id, exc_info=True)
+            logger.debug("No local tokenizer to count the reasoning of %s", model_id, exc_info=True)
             return None
         return _text_token_counter(tok)
 
@@ -4976,14 +4979,16 @@ def _generation_error_retry_after_s(error: GenerationError, registry: Any) -> in
 
 
 def _text_token_counter(tok: TokenizerLike) -> Callable[[str], Awaitable[int]]:
-    """Count a generated text with ``tok``, without special tokens, off the event loop."""
+    """Count a generated text with ``tok``, without special tokens, off the event loop.
+
+    The count runs on the default executor, never the grammar-compile pool, so a
+    terminal never waits behind grammar compiles.
+    """
 
     async def count_tokens(text: str) -> int:
         if not text:
             return 0
-        return await asyncio.get_running_loop().run_in_executor(
-            _GRAMMAR_EXECUTOR, lambda: len(tok.encode(text, add_special_tokens=False))
-        )
+        return await asyncio.to_thread(lambda: len(tok.encode(text, add_special_tokens=False)))
 
     return count_tokens
 

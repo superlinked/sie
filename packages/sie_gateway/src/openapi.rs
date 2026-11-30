@@ -1922,8 +1922,8 @@ pub struct GenerateUsage {
     /// Omitted when the serving engine does not report prefix-cache hits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_tokens_details: Option<PromptTokensDetails>,
-    /// Omitted when the reasoning token count is unknown: the model does not
-    /// reason, or its upstream reports no count.
+    /// Omitted when the server does not know how many completion tokens went
+    /// to reasoning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion_tokens_details: Option<CompletionTokensDetails>,
 }
@@ -2323,8 +2323,8 @@ pub struct ChatCompletionUsage {
     /// Omitted when the serving engine does not report prefix-cache hits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_tokens_details: Option<PromptTokensDetails>,
-    /// Omitted when the reasoning token count is unknown: the model does not
-    /// reason, or its upstream reports no count.
+    /// Omitted when the server does not know how many completion tokens went
+    /// to reasoning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion_tokens_details: Option<CompletionTokensDetails>,
 }

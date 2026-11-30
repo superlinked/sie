@@ -837,7 +837,7 @@
               },
               {
                 "$ref": "#/components/schemas/CompletionTokensDetails",
-                "description": "Omitted when the reasoning token count is unknown: the model does not\nreason, or its upstream reports no count."
+                "description": "Omitted when the server does not know how many completion tokens went\nto reasoning."
               }
             ]
           },
@@ -2140,7 +2140,7 @@
               },
               {
                 "$ref": "#/components/schemas/CompletionTokensDetails",
-                "description": "Omitted when the reasoning token count is unknown: the model does not\nreason, or its upstream reports no count."
+                "description": "Omitted when the server does not know how many completion tokens went\nto reasoning."
               }
             ]
           },

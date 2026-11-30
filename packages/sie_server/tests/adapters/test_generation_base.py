@@ -856,6 +856,24 @@ async def test_suppress_thinking_blocks_adds_the_hidden_reasoning_to_a_count_the
 
 
 @pytest.mark.asyncio
+async def test_suppress_thinking_blocks_keeps_the_terminal_count_when_counting_fails() -> None:
+    async def failing(text: str) -> int:
+        raise ValueError("cannot encode")
+
+    source = _chunks(
+        GenerationChunk(text_delta="<think>one two</think>answer", is_first=True),
+        GenerationChunk(
+            text_delta="", done=True, finish_reason="stop", prompt_tokens=3, completion_tokens=9, reasoning_tokens=4
+        ),
+    )
+
+    out = [chunk async for chunk in suppress_thinking_blocks(source, count_tokens=failing)]
+
+    assert "".join(chunk.text_delta for chunk in out) == "answer"
+    assert (out[-1].finish_reason, out[-1].error_code, out[-1].reasoning_tokens) == ("stop", None, 4)
+
+
+@pytest.mark.asyncio
 async def test_suppress_thinking_blocks_reports_zero_for_a_reasoning_model_that_did_not_reason() -> None:
     source = _chunks(
         GenerationChunk(text_delta="answer", is_first=True),
@@ -865,6 +883,26 @@ async def test_suppress_thinking_blocks_reports_zero_for_a_reasoning_model_that_
     out = [chunk async for chunk in suppress_thinking_blocks(source, count_tokens=_words)]
 
     assert out[-1].reasoning_tokens == 0
+
+
+@pytest.mark.asyncio
+async def test_suppress_thinking_blocks_reports_no_count_when_reasoning_is_disabled_and_none_was_hidden() -> None:
+    def source(text: str) -> AsyncIterator[GenerationChunk]:
+        return _chunks(
+            GenerationChunk(text_delta=text, is_first=True),
+            GenerationChunk(text_delta="", done=True, finish_reason="stop", prompt_tokens=3, completion_tokens=4),
+        )
+
+    silent = [c async for c in suppress_thinking_blocks(source("answer"), count_tokens=_words, report_zero=False)]
+    stray = [
+        c
+        async for c in suppress_thinking_blocks(
+            source("<think>one two</think>answer"), count_tokens=_words, report_zero=False
+        )
+    ]
+
+    assert silent[-1].reasoning_tokens is None
+    assert stray[-1].reasoning_tokens == 2
 
 
 @pytest.mark.asyncio

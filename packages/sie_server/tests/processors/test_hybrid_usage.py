@@ -766,7 +766,22 @@ async def test_queued_upstream_chat_reports_the_counted_reasoning_tokens(
     assert published == ("think one two " if include_reasoning else "")
 
 
-async def test_queued_upstream_chat_without_reasoning_reports_no_reasoning_tokens(hybrid: tuple) -> None:
+async def test_queued_upstream_chat_for_a_reasoning_model_reports_zero_without_reasoning(hybrid: tuple) -> None:
+    _declare(hybrid[1], chat_template_kwargs={"enable_thinking": True})
+    respond(hybrid, frames=[*_frames()[1:]])
+
+    chunks = await run(hybrid)
+
+    assert chunks[-1]["usage"]["completion_tokens"] == 2
+    assert chunks[-1]["usage"]["completion_tokens_details"] == {"reasoning_tokens": 0}
+
+
+@pytest.mark.parametrize("declared", [None, {"enable_thinking": False}], ids=["no-channel", "reasoning-disabled"])
+async def test_queued_upstream_chat_without_reasoning_reports_no_reasoning_tokens(
+    hybrid: tuple, declared: dict | None
+) -> None:
+    if declared is not None:
+        _declare(hybrid[1], chat_template_kwargs=declared)
     respond(hybrid, frames=[*_frames()[1:]])
 
     chunks = await run(hybrid)

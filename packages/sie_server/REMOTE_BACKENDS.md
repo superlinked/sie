@@ -174,7 +174,10 @@ completion; the worker's count replaces any reasoning count the upstream
 reports, because the completion it belongs to is the worker's count. When the
 upstream returned no reasoning text but reported a count, the field is `0`:
 reasoning the upstream kept to itself is not in the counted completion either.
-When it did neither, the field is absent. The
+When it did neither, the field is absent, unless the model's configuration
+enables reasoning (`enable_thinking: true`): the worker then counts the
+reasoning it separates from the answer text itself, as described below, and
+reports `0` when there is none. The
 gateway decodes `usage.upstream_usage` for consumers of its stream outcome and never
 returns it to a caller. A request whose messages the local template cannot
 render, or whose counted prompt exceeds the context length, fails before it is
@@ -195,7 +198,8 @@ clamped to `completion_tokens`, and is absent when the upstream reports none or
 a malformed value. Where the worker separates the reasoning itself, for a model
 whose configuration declares a reasoning channel, it counts the separated
 reasoning with the tokenizer behind `completion_tokens` and adds it to any count
-already on the terminal. The count is reported whether or not the request set
+already on the terminal. When that configuration disables reasoning, the field
+is reported only if some reasoning was separated or already counted. The count is reported whether or not the request set
 `include_reasoning`: it discloses no reasoning text. It is part of
 `completion_tokens`, so `completion_tokens` and `total_tokens` are unchanged.
 
