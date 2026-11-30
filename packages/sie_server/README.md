@@ -779,6 +779,15 @@ audio may last up to four minutes; a longer item fails alone with
 number of phoneme ids the model read for the items that returned audio; a
 refused item counts nothing. Items are synthesized one at a time.
 
+Text becomes phonemes through misaki's English lexicon. A word outside it, such
+as a rare name or an invented word, is read by the `cisco-ai/mini-bart-g2p`
+letter-to-sound model (Apache-2.0, 16 MB), so it is spoken, though less reliably
+than a dictionary word. Tokens with digits or symbols, such as `5:30`, `km/h` or
+an e-mail address, are split and read piece by piece, and short words without
+vowels, such as `mg`, are spelled. The model is loaded at a pinned revision
+alongside the Kokoro checkpoint (loadtime options `g2p_model` and
+`g2p_revision`), so a server without Hub access needs both in its cache.
+
 ### ModernBERT CUDA graphs
 
 The ModernBERT flash-attention adapters, for dense embeddings
