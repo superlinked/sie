@@ -2589,6 +2589,41 @@ mod tests {
         }
     }
 
+    /// `/v1/embeddings` names a retryable refusal in its body with the same
+    /// code as `X-SIE-Error-Code` and the native route, as chat does.
+    #[tokio::test]
+    async fn embeddings_names_a_retryable_refusal_with_its_code() {
+        for code in [
+            "MODEL_LOADING",
+            "LORA_LOADING",
+            "RESOURCE_EXHAUSTED",
+            "QUEUE_FULL",
+        ] {
+            let gateway = TestGateway::new(&[REMOTE_ENCODE_MODEL]).await;
+            gateway.add_worker("remote-1", REMOTE_LANE, &[]).await;
+            gateway.dispatcher.refuse_remote_work(code, Some(7));
+            let response = proxy_openai_embeddings(
+                State(Arc::clone(&gateway.state)),
+                json_request(
+                    "/v1/embeddings",
+                    json!({"model": "acme/remote", "input": "hello"}),
+                ),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{code}");
+            assert_eq!(response.headers()["x-sie-error-code"], code);
+            assert!(response.headers().contains_key("retry-after"), "{code}");
+            let body: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 8192)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body["error"]["code"], code, "{body}");
+            assert_eq!(body["error"]["type"], "server_error", "{body}");
+        }
+    }
+
     #[tokio::test]
     async fn generation_routes_name_the_profile_they_dispatch_to() {
         let gateway = gateway().await;
