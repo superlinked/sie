@@ -143,24 +143,32 @@ def _bounded(phonemes: str) -> str:
 
 
 class _RecentParses:
-    """Wraps a spaCy pipeline and returns the same parse for a text seen recently."""
+    """Wraps a spaCy pipeline and returns the same parse for a text seen recently.
 
-    def __init__(self, nlp: Callable[[str], Any]) -> None:
+    Texts parsed while a split token is being read (``nested()`` is true) are kept
+    apart from whole paragraphs, so they cannot push a paragraph's parse out
+    before the paragraph is phonemized.
+    """
+
+    def __init__(self, nlp: Callable[[str], Any], nested: Callable[[], bool]) -> None:
         self._nlp = nlp
-        self._docs: OrderedDict[str, Any] = OrderedDict()
+        self._nested = nested
+        self._paragraphs: OrderedDict[str, Any] = OrderedDict()
+        self._pieces: OrderedDict[str, Any] = OrderedDict()
         self._lock = threading.Lock()
 
     def __call__(self, text: str) -> Any:
+        docs = self._pieces if self._nested() else self._paragraphs
         with self._lock:
-            doc = self._docs.get(text)
+            doc = docs.get(text)
             if doc is not None:
-                self._docs.move_to_end(text)
+                docs.move_to_end(text)
                 return doc
         doc = self._nlp(text)
         with self._lock:
-            self._docs[text] = doc
-            while len(self._docs) > PARSE_CACHE_SIZE:
-                self._docs.popitem(last=False)
+            docs[text] = doc
+            while len(docs) > PARSE_CACHE_SIZE:
+                docs.popitem(last=False)
         return doc
 
 
@@ -234,10 +242,10 @@ class Fallback:
         self.letter_to_sound = letter_to_sound
         self.british = british
         self._subtokenize = subtokenize
-        if hasattr(g2p, "nlp"):
-            g2p.nlp = _RecentParses(g2p.nlp)
         # Re-entry depth and the collecting pass belong to the calling thread.
         self._state = threading.local()
+        if hasattr(g2p, "nlp"):
+            g2p.nlp = _RecentParses(g2p.nlp, nested=lambda: getattr(self._state, "depth", 0) > 0)
 
     def prefetch(self, texts: Iterable[str]) -> None:
         """Read every letter chunk misaki would ask for in ``texts`` in one batched model call."""

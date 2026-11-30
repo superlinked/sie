@@ -509,19 +509,19 @@ def test_chunks_count_the_space_after_a_punctuation_split() -> None:
 
 def test_a_token_longer_than_one_pass_is_read_in_pieces(monkeypatch: pytest.MonkeyPatch) -> None:
     pipeline = importlib.import_module("sie_server.adapters.kokoro.pipeline")
-    long_token = "a" * (2 * pipeline.MAX_PHONEMES + 7)
+    long_phonemes = "a" * (2 * pipeline.MAX_PHONEMES + 7)
     speaker = pipeline.EnglishPipeline.__new__(pipeline.EnglishPipeline)
     read: list[str] = []
     speaker.model = lambda ps, ref, speed: read.append(ps) or torch.zeros(1)
     speaker.model.device = "cpu"  # ty: ignore[unresolved-attribute]
-    speaker.g2p = lambda text: ("", [_token(long_token, space=False)])
+    speaker.g2p = lambda text: ("", [_token(long_phonemes, space=False)])
     speaker.fallback = SimpleNamespace(prefetch=lambda texts: None)
     speaker._voices = {"voice": torch.zeros(pipeline.MAX_PHONEMES, 1, 4)}
 
     results = list(speaker("text", "voice"))
 
     assert [len(ps) for ps in read] == [pipeline.MAX_PHONEMES, pipeline.MAX_PHONEMES, 7]
-    assert "".join(result.phonemes for result in results) == long_token
+    assert "".join(result.phonemes for result in results) == long_phonemes
 
 
 def test_paragraphs_are_prefetched_in_groups_the_parse_cache_can_hold() -> None:

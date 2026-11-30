@@ -224,6 +224,32 @@ def test_the_real_pass_reuses_the_collecting_pass_parse() -> None:
     assert fallback.g2p is g2p
 
 
+class _ParsingG2P(_FakeG2P):
+    """Like misaki, parses every text it is given, nested calls included."""
+
+    def __call__(self, text: str) -> tuple[str, list[Any]]:
+        self.nlp(text)  # ty: ignore[unresolved-attribute]
+        return super().__call__(text)
+
+
+def test_split_tokens_do_not_push_paragraph_parses_out_of_the_cache() -> None:
+    g2p, lts = _ParsingG2P(), _FakeLetterToSound()
+    parsed: list[str] = []
+    g2p.nlp = lambda text: parsed.append(text) or text  # ty: ignore[unresolved-attribute]
+    fallback = Fallback(g2p, lts, british=False, subtokenize=_subtokenize)  # ty: ignore[invalid-argument-type]
+    g2p.fallback = fallback
+    # A full group of paragraphs, each with two split tokens that are parsed on their own.
+    paragraphs = [f"cat {index}:31 cat{index}@example.com" for index in range(g2p_fallback.PARSE_CACHE_SIZE)]
+
+    fallback.prefetch(paragraphs)
+    for paragraph in paragraphs:
+        g2p(paragraph)
+
+    nested = [text for text in parsed if text not in paragraphs]
+    assert len(set(nested)) > g2p_fallback.PARSE_CACHE_SIZE
+    assert all(parsed.count(paragraph) == 1 for paragraph in paragraphs)
+
+
 def test_reentry_depth_is_per_thread() -> None:
     # Defect: the re-entry counter was shared, so another thread inside a split
     # token made this thread's "5:30" skip the split and lose its digits.
