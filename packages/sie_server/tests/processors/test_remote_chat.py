@@ -227,6 +227,34 @@ async def test_remote_refusal_is_single_attempt_and_sanitized(remote: tuple, sta
     msg.ack.assert_awaited_once()
 
 
+@pytest.mark.parametrize(
+    ("limit", "code", "reason"),
+    [
+        ("rate_cap", "rate_limit_exceeded", "upstream_busy"),
+        ("concurrency_cap", "rate_limit_exceeded", "upstream_busy"),
+        ("breaker_open", "RESOURCE_EXHAUSTED", "upstream_unavailable"),
+    ],
+)
+async def test_a_limiter_refusal_ends_at_once_with_its_code_and_wait(
+    remote: tuple, limit: str, code: str, reason: str
+) -> None:
+    respond(remote)
+    limiter = upstream_limiter("queued-chat")
+    if limit == "rate_cap":
+        limiter._tokens = -0.5 * limiter._capacity
+        limiter._refilled_at = limiter._clock()
+    elif limit == "concurrency_cap":
+        limiter._in_flight = limiter._max_in_flight
+    else:
+        limiter._open_until = limiter._clock() + 30
+    msg, chunks = await run(remote)
+    error = chunks[-1]["error"]
+    assert (error["code"], error["reason"]) == (code, reason)
+    assert 1 <= error["retry_after_s"] <= 31
+    assert remote[3] == []
+    msg.ack.assert_awaited_once()
+
+
 @pytest.mark.parametrize("missing", ["done", "usage", "finish"])
 async def test_truncated_chat_never_settles_as_success(remote: tuple, missing: str) -> None:
     frames = events()

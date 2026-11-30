@@ -287,7 +287,8 @@ upstream kind.
 for example `RESOURCE_EXHAUSTED` from a capped or breaker-open generation
 upstream, or `QUEUE_FULL` and `MODEL_LOADING` from an encode or extraction
 upstream that cannot serve now. The OpenAI codes `server_overloaded` and
-`invalid_request` become `QUEUE_FULL` and `INVALID_INPUT`. A remote attempt
+`invalid_request` become `QUEUE_FULL` and `INVALID_INPUT`, and a rate-limited
+attempt (`rate_limit_exceeded` or `RATE_LIMIT`) is `RESOURCE_EXHAUSTED`. A remote attempt
 refused with `PROVISIONING`, because the remote capacity is still starting,
 received no answer, so it is `QUEUE_FULL`. Any other failure is
 `INFERENCE_ERROR` for a server error and `INVALID_INPUT` for a client error.
@@ -313,8 +314,9 @@ The caller's error names the class of a remote generation failure in a
 `reason` field, next to `code` and `message`: in the response's `error`
 object, or in `detail` for native generation on a single node, and in the
 error event of a stream that has already started. A cluster gateway forwards a
-worker's `reason` only on an `inference_error`, `RESOURCE_EXHAUSTED` or
-`MODEL_LOADING` error, and only when it is one of these values:
+worker's `reason` only on an `inference_error`, `RESOURCE_EXHAUSTED`,
+`rate_limit_exceeded` or `MODEL_LOADING` error, and only when it is one of
+these values:
 
 | `reason` | Cause |
 | --- | --- |
@@ -339,9 +341,10 @@ When it is not `upstream_unavailable`, `upstream_busy` or `upstream_not_ready`,
 the failure is final here too. A terminal error event of an SIE upstream with
 the code `inference_error` carries the class that event names, or
 `upstream_unavailable` when it names none. One with `RESOURCE_EXHAUSTED` or
-`MODEL_LOADING` carries `upstream_busy` or `upstream_not_ready`, and one with
-any other code, which describes the request or the model's output, carries no
-`reason`.
+`rate_limit_exceeded` carries `upstream_busy`, one with `MODEL_LOADING`
+carries `upstream_not_ready`, and one with any other code, which describes
+the request or the model's output, carries no `reason`. Before any output,
+either of the first two is a busy upstream and a retryable `503`.
 
 On a single node, the expiry of a remote profile's `first_chunk_timeout_s` or
 `overall_timeout_s` keeps its `504` and code and carries
@@ -356,7 +359,8 @@ The status and `code` do not change. A failure that a retry would not fix is
 native generation, completions, responses and a cluster, and its message is
 fixed text for the reason, for example
 `the upstream account cannot pay for the request`. A retryable failure stays
-a `503` with `Retry-After` and its message. An upstream's refusal of the
+a `503` with `Retry-After` and its message, except a reached rate or
+concurrency cap, which is a `429` as described below. An upstream's refusal of the
 caller's input stays `400` and carries no `reason`. The `reason` and message
 never contain the upstream's name, URL, model id, answer or account; the
 `WARNING` line above keeps that detail for the operator, and `X-SIE-Upstream`
@@ -368,11 +372,24 @@ worker replicas increases the aggregate permitted traffic. Background identity
 refreshes never consume the inference rate cap; they have a smaller budget of
 their own, described under
 [Admitting SIE identity fallback](#admitting-sie-identity-fallback). Under
-`remote_only`, unavailable upstreams, open breakers and reached caps return
-retryable `503` responses with `Retry-After`. In a cluster the remote worker
+`remote_only`, unavailable upstreams and open breakers return retryable `503`
+responses with `Retry-After`. A generation request (native generation,
+completions, chat, Responses or Messages) refused because the upstream's rate
+cap or concurrency cap is reached returns `429` with `Retry-After`, the
+limiter's wait: a reached limit is not an unavailable service. Its error has
+the code `rate_limit_exceeded`, the OpenAI type `rate_limit_error` on the
+OpenAI-compatible routes and the `reason` `upstream_busy`; a cluster gateway
+also sets `X-SIE-Error-Code: RATE_LIMIT`. Both SDKs retry it within their
+admission budget, honouring `Retry-After`, because the server sent the
+upstream nothing. Encode, score and extraction still answer a reached cap
+with `503` `QUEUE_FULL`. An upstream's own `429`, or a busy code it answers
+with, stays a `503`: that limit is the upstream's, often shared by every
+caller of this server, and an upstream also answers `429` when it is
+overloaded. In a cluster the remote worker
 answers such a request at once instead of redelivering it, and the gateway
 returns the worker's code and wait. Under single-node `fallback`, an upstream failure
-returns the original local refusal with its retry delay. A client error is
+returns the original local refusal with its retry delay, and a cap refusal
+still does so, with `X-SIE-Fallback-Error: RESOURCE_EXHAUSTED`. A client error is
 never retried remotely, and fallback cannot replay work after local acceptance
 or after output reaches the caller.
 

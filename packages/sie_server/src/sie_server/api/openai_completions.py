@@ -42,6 +42,7 @@ from sie_server.adapters._generation_base import (
 from sie_server.adapters.remote.sie import SieUpstreamAdapter
 from sie_server.api.generate import _generation_http_exception
 from sie_server.api.helpers import ModelStateChecker, check_sdk_version
+from sie_server.api.openai_errors import openai_type_for_status
 from sie_server.api.routing import fallback_refusal, remote_routing, route_request
 from sie_server.api.streaming_response import prefetched_sse_response
 from sie_server.api.validation import validate_machine_profile_header, validate_signed_i64
@@ -63,6 +64,7 @@ _MAX_PROMPT_BYTES = int(os.environ.get("SIE_GENERATE_MAX_PROMPT_BYTES", str(4 * 
 _MAX_U32 = (1 << 32) - 1
 _MAX_F32 = 3.4028234663852886e38
 _MAX_RETRY_AFTER_S = 60
+_RETRY_HINT_CODES = frozenset({"RESOURCE_EXHAUSTED", "rate_limit_exceeded"})
 _SUPPORTED_FIELDS = frozenset(
     {
         "model",
@@ -100,9 +102,7 @@ class _CompletionError(Exception):
         self.param = param
         self.code = code
         self.reason = reason
-        self.error_type = error_type or (
-            "invalid_request_error" if status_code < status.HTTP_500_INTERNAL_SERVER_ERROR else "server_error"
-        )
+        self.error_type = error_type or openai_type_for_status(status_code)
         self.headers = headers
 
 
@@ -186,7 +186,7 @@ def _generation_timeout_error(error: GenerationTimeoutError, *, remote: bool) ->
 
 def _validated_retry_after_s(error: _CompletionError) -> int | None:
     """Read the trusted direct-route retry authority for in-band SSE use."""
-    if error.code != "RESOURCE_EXHAUSTED" or error.headers is None:
+    if error.code not in _RETRY_HINT_CODES or error.headers is None:
         return None
     raw = error.headers.get("Retry-After")
     if raw is None or not raw.isascii() or not raw.isdecimal():
@@ -644,6 +644,10 @@ async def _collect_completion(chunks: AsyncIterator[GenerationChunk]) -> tuple[s
         400: {"description": "Invalid or unsupported request"},
         404: {"description": "Model not found"},
         413: {"description": "Request body or prompt is too large"},
+        429: {
+            "description": "A remote upstream's request rate or concurrency cap is reached; retry after Retry-After",
+            "model": OpenAIGenerationErrorResponse,
+        },
         500: {"description": "Generation failed", "model": OpenAIGenerationErrorResponse},
         503: {"description": "Model loading or temporarily unavailable", "model": OpenAIGenerationErrorResponse},
         504: {

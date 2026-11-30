@@ -66,6 +66,7 @@ from sie_server.adapters._generation_base import (
     GenerationInputTooLongError,
     GenerationInvalidRequestError,
     GenerationPreflightResult,
+    GenerationRateLimitedError,
     GenerationUnsupportedFieldError,
     ReasoningFormat,
     aclose_with_error_precedence,
@@ -758,7 +759,9 @@ def _generation_http_exception(error: GenerationError, registry: ModelRegistry |
         else:
             retry_after = str(oom_retry_after_from_registry(registry))
         return HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS
+            if isinstance(error, GenerationRateLimitedError)
+            else status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={
                 "code": client_safe_generation_error_code(error.code),
                 "message": client_safe_generation_error_message(error.code, str(error)),
@@ -1103,6 +1106,10 @@ async def _stream_generate_events(
                 "No Retry-After header; clients must not auto-retry."
             ),
             "model": GenerateModelLoadFailedErrorResponse,
+        },
+        429: {
+            "description": "A remote upstream's request rate or concurrency cap is reached; retry after Retry-After",
+            "model": GenerateErrorResponse,
         },
         500: {"description": "Generation failed", "model": GenerateErrorResponse},
         503: {"description": "Model loading or unavailable", "model": GenerateErrorResponse},

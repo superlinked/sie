@@ -1935,8 +1935,8 @@ pub struct GenerateChunkError {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub param: Option<String>,
-    /// Authoritative retry hint in seconds for RESOURCE_EXHAUSTED only; null
-    /// for other terminal errors.
+    /// Authoritative retry hint in seconds for RESOURCE_EXHAUSTED and
+    /// rate_limit_exceeded only; null for other terminal errors.
     #[schema(minimum = 1, maximum = 60)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_s: Option<u16>,

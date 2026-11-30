@@ -63,7 +63,8 @@
     {"status": 503, "code": "PROVISIONING", "fallback_error": "QUEUE_FULL"},
     {"status": 503, "code": "transport_failure", "fallback_error": "INFERENCE_ERROR"},
     {"status": 413, "code": "PAYLOAD_TOO_LARGE", "fallback_error": "INVALID_INPUT"},
-    {"status": 429, "code": "rate_limit_exceeded", "fallback_error": "INVALID_INPUT"},
+    {"status": 429, "code": "rate_limit_exceeded", "fallback_error": "RESOURCE_EXHAUSTED"},
+    {"status": 429, "code": "RATE_LIMIT", "fallback_error": "RESOURCE_EXHAUSTED"},
     {"status": 502, "code": null, "fallback_error": "INFERENCE_ERROR"},
     {"status": 500, "code": null, "fallback_error": "INFERENCE_ERROR"},
     {"status": 422, "code": null, "fallback_error": "INVALID_INPUT"}
