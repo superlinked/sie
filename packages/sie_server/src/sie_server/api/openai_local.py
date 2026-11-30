@@ -63,11 +63,12 @@ from sie_server.adapters.errors import (
     UPSTREAM_FAILURE_MESSAGES,
     InputTooLongError,
     UpstreamFailureReason,
+    UpstreamRefusedError,
     UpstreamUnavailableError,
 )
 from sie_server.adapters.fake.adapter import FakeAdapter
 from sie_server.adapters.mlx.generation import MLXGenerationAdapter, normalize_mlx_seed
-from sie_server.adapters.remote._http import RemoteUpstreamError
+from sie_server.adapters.remote._http import RemoteUpstreamError, generation_error
 from sie_server.adapters.sglang._window import chat_window_refusal_message
 from sie_server.adapters.sglang.generation import SGLangGenerationAdapter
 from sie_server.api.generate import (
@@ -78,6 +79,8 @@ from sie_server.api.generate import (
     _validate_schema_shape,
 )
 from sie_server.api.helpers import (
+    SERVED_BY_HEADER,
+    UPSTREAM_HEADER,
     ModelStateChecker,
     ensure_finite_scores,
     openai_error_response,
@@ -1678,6 +1681,10 @@ async def _remote_chat_response(
         ) from None
     except UpstreamUnavailableError as exc:
         logger.warning("remote chat for %s failed: %s", requested_model, exc)
+        if isinstance(exc, UpstreamRefusedError) and exc.rate_limited:
+            limited = _generation_http_exception(generation_error(exc))
+            limited.headers = {**(limited.headers or {}), SERVED_BY_HEADER: "remote", UPSTREAM_HEADER: exc.upstream}
+            raise limited from exc
         unavailable = upstream_unavailable_exception(exc, requested_model)
         cast("dict[str, Any]", unavailable.detail)["reason"] = exc.upstream_reason
         raise unavailable from exc
@@ -1707,6 +1714,10 @@ async def _remote_chat_response(
     "/chat/completions",
     response_model=None,
     responses={
+        429: {
+            "description": "A remote upstream's request rate or concurrency cap is reached; retry after Retry-After",
+            "model": OpenAIGenerationErrorResponse,
+        },
         500: {"description": "Generation failed", "model": OpenAIGenerationErrorResponse},
         502: {"description": "A remote upstream failed the request", "model": OpenAIGenerationErrorResponse},
         503: {"description": "Model loading or temporarily unavailable", "model": OpenAIGenerationErrorResponse},

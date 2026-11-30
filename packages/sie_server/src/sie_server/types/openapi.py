@@ -719,7 +719,10 @@ class GenerateChunkErrorModel(BaseModel):
         default=None,
         ge=1,
         le=60,
-        description=("Authoritative retry hint in seconds for RESOURCE_EXHAUSTED only; null for other terminal errors"),
+        description=(
+            "Authoritative retry hint in seconds for RESOURCE_EXHAUSTED and rate_limit_exceeded only; "
+            "null for other terminal errors"
+        ),
     )
     reason: UpstreamFailureReason | None = Field(
         default=None,

@@ -48,6 +48,8 @@ from sie_server.adapters.sglang.generation import (
     _raise_for_sglang_http_error,
     _thresholded_verdict,
 )
+from sie_server.core.load_errors import EngineExitedError
+from sie_server.core.model_loader import _run_load_with_markers
 from sie_server.types.grammar import OUTLINES_JSON_SCHEMA_TYPE_MESSAGE, GrammarSpec
 from sie_server.types.inputs import InvalidMediaError
 
@@ -215,14 +217,106 @@ def test_warmup_failure_leaves_the_model_loaded(
     assert "sampling warmup" in caplog.text
 
 
+@patch("sie_server.adapters.sglang._server.terminate_process")
 @patch("sie_server.adapters.sglang.generation.httpx.post")
-def test_warmup_refuses_an_exited_engine(mock_post: MagicMock, adapter) -> None:
-    _loaded(adapter)._process.poll.return_value = 1
+def test_warmup_refuses_an_exited_engine(mock_post: MagicMock, mock_terminate: MagicMock, adapter) -> None:
+    process = _loaded(adapter)._process
+    process.poll.return_value = 1
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(EngineExitedError):
         adapter.warmup()
 
     mock_post.assert_not_called()
+    mock_terminate.assert_called_once_with(process)
+    assert adapter._process is None
+    assert adapter._server_url is None
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        httpx.ConnectError("refused"),
+        httpx.ReadTimeout("slow"),
+        httpx.Response(500, text="boom", request=httpx.Request("POST", "http://x")),
+    ],
+)
+@patch("sie_server.adapters.sglang.generation.httpx.post")
+@patch("sie_server.adapters.sglang._server.subprocess.Popen")
+@patch("sie_server.adapters.sglang._server.requests.get")
+@patch("sie_server.adapters.sglang._server.find_free_port")
+def test_model_load_survives_a_failed_warmup_against_a_live_engine(
+    mock_find_port: MagicMock,
+    mock_requests_get: MagicMock,
+    mock_popen: MagicMock,
+    mock_post: MagicMock,
+    outcome: object,
+    adapter,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    mock_find_port.return_value = 30005
+    mock_popen.return_value.poll.return_value = None
+    mock_requests_get.return_value = MagicMock(status_code=200)
+    if isinstance(outcome, Exception):
+        mock_post.side_effect = outcome
+    else:
+        mock_post.return_value = outcome
+
+    with caplog.at_level("WARNING", logger="sie_server.adapters.sglang.generation"):
+        _run_load_with_markers("Qwen/Qwen3-4B-Instruct", "cuda:0", adapter)
+
+    mock_post.assert_called_once()
+    assert adapter._server_url == "http://localhost:30005"
+    assert adapter._process is mock_popen.return_value
+    assert "sampling warmup failed" in caplog.text
+
+
+@patch("sie_server.adapters.sglang._server.os.getpgid")
+@patch("sie_server.adapters.sglang._server.os.killpg")
+@patch("sie_server.adapters.sglang.generation.httpx.post")
+@patch("sie_server.adapters.sglang._server.subprocess.Popen")
+@patch("sie_server.adapters.sglang._server.requests.get")
+@patch("sie_server.adapters.sglang._server.find_free_port")
+def test_model_load_fails_when_the_engine_exits_during_warmup(
+    mock_find_port: MagicMock,
+    mock_requests_get: MagicMock,
+    mock_popen: MagicMock,
+    mock_post: MagicMock,
+    mock_killpg: MagicMock,
+    mock_getpgid: MagicMock,
+    adapter,
+) -> None:
+    """The failed load hands back the child, the port and the log."""
+    mock_find_port.return_value = 30005
+    process = mock_popen.return_value
+    process.pid = 12345
+    process.poll.return_value = None
+    mock_getpgid.return_value = 12345
+    mock_requests_get.return_value = MagicMock(status_code=200)
+
+    def engine_exits(*_args: object, **_kwargs: object) -> None:
+        process.poll.return_value = 1
+        raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+
+    mock_post.side_effect = engine_exits
+    real_log = _server.open_output_log(prefix="sie_test_sglang_")
+    log_path = Path(real_log.name)
+
+    with (
+        patch("sie_server.adapters.sglang._server.open_output_log", return_value=real_log),
+        patch("sie_server.adapters.sglang._server.release_port") as mock_release,
+        pytest.raises(EngineExitedError),
+    ):
+        _run_load_with_markers("Qwen/Qwen3-4B-Instruct", "cuda:0", adapter)
+
+    mock_post.assert_called_once()
+    mock_killpg.assert_called()
+    mock_release.assert_called_once_with(30005)
+    assert adapter._process is None
+    assert adapter._port is None
+    assert adapter._server_url is None
+    assert adapter._device is None
+    assert adapter._output_file is None
+    assert not log_path.exists()
 
 
 def test_unloaded_generate_raises(adapter) -> None:

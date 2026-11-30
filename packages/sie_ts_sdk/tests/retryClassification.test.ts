@@ -252,6 +252,41 @@ describe("a just-created API key", () => {
   }
 });
 
+describe("a reached upstream rate cap", () => {
+  const rateCap = fixture.responses.find((testCase) => testCase.name === "upstream_rate_cap");
+  if (!rateCap) throw new Error("fixture case missing");
+  const retryAfterMs = Number(rateCap.headers["Retry-After"]) * 1000;
+
+  beforeEach(() => {
+    mockFetch.mockReset();
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  for (const operation of ["generate", "chatCompletions"] as const) {
+    it(`${operation}: the 429 is retried after its Retry-After`, async () => {
+      mockFetch
+        .mockResolvedValueOnce(fixtureResponse(rateCap))
+        .mockResolvedValueOnce(successFor(operation));
+      const client = new SIEClient("http://localhost:8080", { provisionTimeout: 30_000 });
+
+      const outcome = call(client, operation).then(
+        () => ({ ok: true as const }),
+        (error: unknown) => ({ ok: false as const, error }),
+      );
+      await vi.advanceTimersByTimeAsync(retryAfterMs - 1);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+
+      expect(await outcome).toEqual({ ok: true });
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+  }
+});
+
 describe("fetch failure classification", () => {
   beforeEach(() => {
     mockFetch.mockReset();

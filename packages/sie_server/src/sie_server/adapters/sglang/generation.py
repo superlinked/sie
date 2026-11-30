@@ -926,13 +926,23 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
             raise
 
     def warmup(self) -> None:
-        self._check_loaded()
-        url = f"{self._server_url}/generate"
+        # A raise here fails the load, and the registry calls unload() on a
+        # failed load only before an out-of-memory retry, so the adapter
+        # releases what load() acquired. unload() is idempotent.
         try:
-            response = httpx.post(url, json=_SAMPLING_WARMUP_BODY, timeout=self._startup_timeout_s)
-            response.raise_for_status()
-        except httpx.HTTPError as exc:
-            logger.warning("SGLang sampling warmup failed for %s: %s", self._served_model_name, exc)
+            self._check_loaded()
+            url = f"{self._server_url}/generate"
+            try:
+                response = httpx.post(url, json=_SAMPLING_WARMUP_BODY, timeout=self._startup_timeout_s)
+                response.raise_for_status()
+            except httpx.HTTPError as exc:
+                # The engine may have exited during the request; an exited
+                # engine fails the load, a live one keeps it.
+                self._check_loaded()
+                logger.warning("SGLang sampling warmup failed for %s: %s", self._served_model_name, exc)
+        except BaseException:
+            self.unload()
+            raise
 
     def _start_server(self, *, port: int, device_indices: list[int], server_url: str) -> None:
         """Launch the SGLang child and block until it serves the model.

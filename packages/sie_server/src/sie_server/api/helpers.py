@@ -11,6 +11,7 @@ from fastapi import HTTPException, Request, status
 from fastapi.responses import JSONResponse
 
 from sie_server.adapters.errors import InputTooLongError, UpstreamUnavailableError
+from sie_server.api.openai_errors import openai_type_for_status
 from sie_server.api.serialization import MsgPackResponse, _convert_for_json
 from sie_server.core.model_suggestions import suggestion_suffix
 from sie_server.core.oom import is_oom_error
@@ -320,9 +321,7 @@ def openai_error_response(exc: HTTPException) -> JSONResponse:
         message = str(detail)
         code = "invalid_request"
     if not isinstance(error_type, str):
-        error_type = (
-            "invalid_request_error" if exc.status_code < status.HTTP_500_INTERNAL_SERVER_ERROR else "server_error"
-        )
+        error_type = openai_type_for_status(exc.status_code)
     return JSONResponse(
         status_code=exc.status_code,
         content={"error": {"message": message, "type": error_type, "param": param, "code": code, **extras}},

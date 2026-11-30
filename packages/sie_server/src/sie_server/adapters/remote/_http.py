@@ -51,6 +51,7 @@ from sie_server.adapters._generation_base import (
     GenerationCapacityError,
     GenerationDrainingError,
     GenerationError,
+    GenerationRateLimitedError,
     GenerationUpstreamError,
 )
 from sie_server.adapters.errors import (
@@ -58,6 +59,8 @@ from sie_server.adapters.errors import (
     RETRY_AFTER_MIN_S,
     InputTooLongError,
     UpstreamFailureReason,
+    UpstreamRefusal,
+    UpstreamRefusedError,
     UpstreamUnavailableError,
     known_upstream_failure_reason,
 )
@@ -76,6 +79,10 @@ _BUSY_CODES = frozenset({"QUEUE_FULL", "RESOURCE_EXHAUSTED", "BILLING_CAPACITY_U
 _BUSY_WITH_RETRY_AFTER_CODES = frozenset({"QUEUE_UNAVAILABLE", "transport_failure"})
 _TERMINAL_CODES = frozenset({"MODEL_LOAD_FAILED", "ACCOUNT_STATE_UNAVAILABLE", "COLD_START_RATE_LIMITED"})
 _TERMINAL_SERVER_STATUSES = frozenset({501, 505})
+_RATE_LIMITED_MESSAGES: dict[UpstreamRefusal, str] = {
+    "rate_cap": "the request rate cap for the upstream is reached, please retry",
+    "concurrency_cap": "the concurrency cap for the upstream is reached, please retry",
+}
 _KNOWN_ERROR_CODES = (
     _NOT_READY_CODES
     | _BUSY_CODES
@@ -356,13 +363,18 @@ async def sse_data(response: httpx.Response, *, max_event_bytes: int, max_total_
 def generation_error(error: UpstreamUnavailableError | RemoteUpstreamError) -> GenerationError:
     """Map an upstream failure to the generation error that carries its reason.
 
-    A failure the same request may survive becomes a retryable 503 with its
-    wait. Any other becomes a :class:`GenerationUpstreamError`, whose message
-    stays operator-side.
+    A call this server's rate or concurrency cap refused becomes a retryable
+    429 with its wait. Any other failure the same request may survive becomes
+    a retryable 503 with its wait. Any other becomes a
+    :class:`GenerationUpstreamError`, whose message stays operator-side.
     """
     reason = error.upstream_reason
     if isinstance(error, RemoteUpstreamError):
         return GenerationUpstreamError(str(error), upstream_reason=reason)
+    if isinstance(error, UpstreamRefusedError) and error.rate_limited:
+        return GenerationRateLimitedError(
+            _RATE_LIMITED_MESSAGES[error.refusal], retry_after_s=error.retry_after_s, upstream_reason=reason
+        )
     if error.kind == "not_ready":
         return GenerationDrainingError(
             "the upstream is not ready, please retry", retry_after_s=error.retry_after_s, upstream_reason=reason

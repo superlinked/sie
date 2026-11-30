@@ -77,6 +77,14 @@ dependencies = [
     # opencv-python request is suppressed via [tool.uv] override-dependencies
     # in the root pyproject.toml.
     "opencv-python-headless>=4,<5",
+    # Kokoro-82M text-to-speech adapter: misaki's English G2P without extras,
+    # plus the English packages misaki.en imports. Mirrors bundles/default.yaml
+    # `deps`. spaCy 3.8.15 and later require click>=8.2.1, above the root lock's
+    # click. misaki also loads the en_core_web_sm model, a URL wheel the bundle
+    # declares; without it misaki runs `spacy download` at load.
+    "misaki==0.9.4",
+    "num2words>=0.5.14,<1",
+    "spacy>=3.8,<3.8.16",
     "loguru>=0.7,<1",
     # SigLIP (Marqo/marqo-ecommerce-embeddings-B native open_clip loader)
     "open-clip-torch>=2.24",
