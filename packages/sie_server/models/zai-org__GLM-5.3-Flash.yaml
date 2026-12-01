@@ -49,6 +49,17 @@ profiles:
     max_batch_tokens: 16384
     kv_budget_tokens: 16384
     compute_precision: bfloat16
+    # The chat template's reasoning_effort switch renders low or high, and any
+    # other value or none as max, so max names nothing. Low is not accepted:
+    # at low the model can close its reasoning early, write the answer and
+    # then keep reasoning in the visible answer.
+    reasoning_effort:
+      default: max
+      values:
+        high:
+          chat_template_kwargs:
+            reasoning_effort: high
+        max: {}
     adapter_path: sie_server.adapters.sglang.cuda13:SGLangCuda13Adapter
     adapter_options:
       loadtime:

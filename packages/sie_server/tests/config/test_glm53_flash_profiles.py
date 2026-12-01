@@ -2,15 +2,26 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Self
+from typing import Any, Self
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 import yaml
+from pydantic import ValidationError
+from sie_server.adapters._generation_base import GenerationUnsupportedFieldError
 from sie_server.adapters.sglang.cuda13 import SGLangCuda13Adapter
+from sie_server.api.models import _resolve_reasoning
 from sie_server.config.model import ModelConfig
-from sie_server.core.loader import _build_adapter_kwargs
+from sie_server.core.loader import _build_adapter_kwargs, expand_profile_variants
+from sie_server.core.reasoning_effort import apply_reasoning_effort
 from sie_server.processors.remote_chat_prompt import _tool_format
-from sie_server.processors.streaming import StreamingProcessor
+from sie_server.processors.streaming import (
+    StreamingProcessor,
+    _ChatMessage,
+    _GenerateRequestParams,
+    _MessagesInput,
+    _remote_chat_parameters,
+)
 from sie_server.processors.tool_call_grammar import build_tool_choice_grammar
 
 MODEL_FILE = Path(__file__).resolve().parents[2] / "models" / "zai-org__GLM-5.3-Flash.yaml"
@@ -37,6 +48,21 @@ class _OneEventStream:
 
 def _config() -> ModelConfig:
     return ModelConfig.model_validate(yaml.safe_load(MODEL_FILE.read_text()))
+
+
+def _relayed(relay_effort: dict[str, Any]) -> dict[str, Any]:
+    spec = yaml.safe_load(MODEL_FILE.read_text())
+    spec["profiles"]["relay"] = {
+        "max_batch_tokens": 16384,
+        "adapter_path": "sie_server.adapters.remote.openai:OpenAIUpstreamAdapter",
+        "adapter_options": {"loadtime": {"upstream": "acme-openai", "upstream_model": "zai-org/GLM-5.3-Flash"}},
+        "reasoning_effort": relay_effort,
+    }
+    spec["routing"] = {"policy": "fallback", "fallback_profile": "relay"}
+    return spec
+
+
+RELAY_EFFORT = {"default": "max", "values": {"high": {"upstream": "high"}, "max": {}}}
 
 
 def _adapter(config: ModelConfig) -> SGLangCuda13Adapter:
@@ -115,3 +141,77 @@ def test_glm53_flash_local_profile_keeps_its_measured_window() -> None:
     assert config.tasks.generate.max_output_tokens == 4096
     assert config.max_sequence_length == 16384
     assert default.loadtime["max_seq_length"] == 16384
+
+
+def test_glm53_flash_accepts_high_and_max_and_runs_at_max_unless_asked() -> None:
+    config = _config()
+    model = config.sie_id
+
+    assert apply_reasoning_effort(config, None, model=model) is None
+    assert apply_reasoning_effort(config, None, model=model, grammar=True) is None
+    high = apply_reasoning_effort(config, "high", model=model)
+    assert high is not None
+    assert dict(high.chat_template_kwargs) == {"reasoning_effort": "high"}
+    assert high.upstream is None
+    top = apply_reasoning_effort(config, "max", model=model)
+    assert top is not None
+    assert dict(top.chat_template_kwargs) == {}
+    assert top.upstream is None
+
+
+@pytest.mark.parametrize("value", ["none", "minimal", "low", "medium", "xhigh"])
+def test_glm53_flash_refuses_the_values_it_does_not_declare(value: str) -> None:
+    with pytest.raises(GenerationUnsupportedFieldError) as refused:
+        apply_reasoning_effort(_config(), value, model="zai-org/GLM-5.3-Flash")
+
+    assert refused.value.param == "reasoning_effort"
+    assert str(refused.value) == (
+        f"Model 'zai-org/GLM-5.3-Flash' does not support reasoning_effort '{value}'. Supported values: high, max"
+    )
+
+
+def test_glm53_flash_advertises_exactly_the_declared_values() -> None:
+    reasoning = _resolve_reasoning(_config())
+
+    assert reasoning is not None
+    assert reasoning.model_dump() == {
+        "effort": ["high", "max"],
+        "default_effort": "max",
+        "grammar_effort": None,
+        "budget_tokens": {},
+    }
+
+
+def test_glm53_flash_relay_sends_high_upstream_and_leaves_max_unsent() -> None:
+    configs = expand_profile_variants([ModelConfig.model_validate(_relayed(RELAY_EFFORT))])
+    relay = configs["zai-org/GLM-5.3-Flash:relay"]
+    params = _GenerateRequestParams(
+        input=_MessagesInput(messages=(_ChatMessage(role="user", content="Summarize the notes."),)),
+        max_new_tokens=1024,
+    )
+    sent: dict[str | None, Any] = {}
+    for value in ("high", "max", None):
+        effort = apply_reasoning_effort(relay, value, model="zai-org/GLM-5.3-Flash:relay")
+        body = _remote_chat_parameters(params, reasoning_effort=effort.upstream if effort is not None else None)
+        sent[value] = body.get("reasoning_effort")
+
+    assert sent == {"high": "high", "max": None, None: None}
+    with pytest.raises(GenerationUnsupportedFieldError):
+        apply_reasoning_effort(relay, "low", model="zai-org/GLM-5.3-Flash:relay")
+
+
+@pytest.mark.parametrize(
+    ("relay_effort", "match"),
+    [
+        ({"values": {"high": {"upstream": "high"}, "max": {}}}, "the same reasoning_effort default"),
+        ({"default": "max", "values": {"max": {}}}, "the same reasoning_effort values"),
+        (
+            {"default": "max", "values": {"low": {"upstream": "low"}, "high": {"upstream": "high"}, "max": {}}},
+            "the same reasoning_effort values",
+        ),
+        ({**RELAY_EFFORT, "grammar": "high"}, "the same reasoning_effort grammar value"),
+    ],
+)
+def test_glm53_flash_relay_must_match_the_local_declaration(relay_effort: dict[str, Any], match: str) -> None:
+    with pytest.raises(ValidationError, match=match):
+        ModelConfig.model_validate(_relayed(relay_effort))
