@@ -76,6 +76,57 @@ def test_ensure_weights_cached_stages_pinned_speculative_draft(
         cpu_pool.shutdown(wait=True)
 
 
+@pytest.mark.parametrize("ignore_patterns", [None, [], ["*.bin"]])
+def test_ensure_weights_cached_applies_model_ignore_patterns_to_base_weights_only(
+    ignore_patterns: list[str] | None,
+) -> None:
+    config = ModelConfig(
+        sie_id="acme/base",
+        hf_id="acme/base",
+        hf_revision="a" * 40,
+        hf_ignore_patterns=ignore_patterns,
+        tasks=Tasks(),
+        profiles={
+            "default": ProfileConfig(
+                adapter_path="mod:Cls",
+                max_batch_tokens=8192,
+                adapter_options=AdapterOptions(
+                    loadtime={
+                        "speculative": {
+                            "enabled": True,
+                            "algorithm": "nextn",
+                            "draft_model": "acme/draft",
+                            "draft_model_revision": "b" * 40,
+                        }
+                    }
+                ),
+            )
+        },
+    )
+    cpu_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-cpu")
+    loader = ModelLoader(
+        preprocessor_registry=PreprocessorRegistry(),
+        postprocessor_registry=PostprocessorRegistry(cpu_pool),
+        all_configs={},
+    )
+
+    try:
+        with (
+            patch("sie_sdk.cache.get_cache_config", return_value=MagicMock()),
+            patch("sie_sdk.cache.ensure_model_cached", return_value=Path("/cache/model")) as ensure,
+        ):
+            loader.ensure_weights_cached(config)
+
+        base, draft = ensure.call_args_list
+        assert base.args[0] == "acme/base"
+        assert base.kwargs["ignore_patterns"] == ignore_patterns
+        assert draft.args[0] == "acme/draft"
+        assert "ignore_patterns" not in draft.kwargs
+    finally:
+        loader._load_executor.shutdown(wait=True)
+        cpu_pool.shutdown(wait=True)
+
+
 def test_ensure_weights_cached_stages_derived_repo_instead_of_source(tmp_path: Path) -> None:
     source_revision = "a" * 40
     derived_revision = "b" * 40

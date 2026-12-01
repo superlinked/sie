@@ -119,6 +119,8 @@ The configured URL must include the `/models` prefix and be readable by the work
 
 **Other clouds / BYO bucket:** point `workers.common.clusterCache.url` at any `s3://...`, `gs://...`, `abfs://...`, `abfss://...`, or `oss://...` URL the worker workload identity can read, and populate the `/models` prefix with your object-storage tooling or existing cache pipeline. With the default payload store enabled, also grant the gateway workload write access and worker workloads read access to the derived `/payloads` prefix, configure a separate writable `payloadStore.url`, or set `payloadStore.enabled=false`.
 
+Hugging Face Hub downloads skip README and docs files, ONNX exports (`*.onnx`, `onnx/*`) and training checkpoints by default (`sie_sdk.cache.HF_IGNORE_PATTERNS`); the cluster cache is mirrored as uploaded, without that filter. A model YAML can replace the list for its `hf_id` repository with `hf_ignore_patterns` (`[]` downloads every file). `docling` sets `hf_ignore_patterns: []` because its RapidOCR models are ONNX files. Any snapshot of the pinned revision counts as a cache hit, so a cache populated with the default list keeps its incomplete snapshot: delete that model's `models--<org>--<name>` directory from the local and cluster cache and populate it again. Until then an offline worker fails the Docling `ocr` profile with a missing `.onnx` file.
+
 ## SGLang kernel cache
 
 SGLang, FlashInfer, DeepGEMM, Triton, and the CUDA driver can compile kernels

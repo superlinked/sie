@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 from sie_server.config.engine import EngineConfig
+from sie_server.config.equivalence import model_contract_digest
 from sie_server.config.model import (
     AdapterOptions,
     EmbeddingDim,
@@ -259,6 +260,40 @@ class TestModelConfig:
         payload["hf_tokenizer_dependencies"] = invalid_dependencies
 
         with pytest.raises(ValidationError, match="hf_tokenizer_dependencies"):
+            ModelConfig.model_validate(payload)
+
+    @pytest.mark.parametrize("patterns", [None, [], ["*.onnx", "docs/*"]])
+    def test_hf_ignore_patterns_round_trip(self, patterns: list[str] | None) -> None:
+        """Download ignore patterns survive JSON serialization and validation."""
+        payload = _make_config().model_dump(mode="json")
+        payload["hf_ignore_patterns"] = patterns
+        config = ModelConfig.model_validate(payload)
+
+        serialized = config.model_dump(mode="json")
+
+        assert config.hf_ignore_patterns == patterns
+        assert serialized.get("hf_ignore_patterns") == patterns
+        assert ModelConfig.model_validate(serialized).hf_ignore_patterns == patterns
+
+    def test_hf_ignore_patterns_default_preserves_serialized_contract(self) -> None:
+        """Without an override the field stays out of serialized configs and their digests."""
+        config = _make_config()
+        explicit = ModelConfig.model_validate({**config.model_dump(mode="json"), "hf_ignore_patterns": None})
+        overridden = ModelConfig.model_validate({**config.model_dump(mode="json"), "hf_ignore_patterns": []})
+
+        assert config.hf_ignore_patterns is None
+        assert "hf_ignore_patterns" not in config.model_dump()
+        assert "hf_ignore_patterns" not in config.model_dump(mode="json")
+        assert model_contract_digest(explicit) == model_contract_digest(config)
+        assert model_contract_digest(overridden) != model_contract_digest(config)
+
+    @pytest.mark.parametrize("invalid_patterns", ["*.onnx", [""], [123], {"*.onnx": True}])
+    def test_hf_ignore_patterns_rejects_invalid_values(self, invalid_patterns: object) -> None:
+        """Download ignore patterns must be a list of non-empty strings."""
+        payload = _make_config().model_dump(mode="json")
+        payload["hf_ignore_patterns"] = invalid_patterns
+
+        with pytest.raises(ValidationError, match="hf_ignore_patterns"):
             ModelConfig.model_validate(payload)
 
     def test_local_weights(self) -> None:

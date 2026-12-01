@@ -5,6 +5,7 @@ from copy import deepcopy
 from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -73,10 +74,28 @@ def test_alias_and_inheritance_preserve_resolved_identity() -> None:
         ("hf_revision", "b" * 40),
         ("max_sequence_length", 1024),
         ("hf_tokenizer_dependencies", {"tokenizer/model": "b" * 40}),
+        ("hf_ignore_patterns", []),
+        ("hf_ignore_patterns", ["*.bin"]),
     ],
 )
 def test_model_semantics_change_identity(field: str, value: object) -> None:
     assert identity(config()) != identity(config(**{field: value}))
+
+
+def test_default_download_list_keeps_the_version_2_descriptor(monkeypatch: pytest.MonkeyPatch) -> None:
+    descriptors: list[dict] = []
+    real_dumps = json.dumps
+
+    def capture(value: object, **kwargs: Any) -> str:
+        if isinstance(value, dict) and "hf_revision" in value:
+            descriptors.append(value)
+        return real_dumps(value, **kwargs)
+
+    monkeypatch.setattr(profile_identity.json, "dumps", capture)
+    assert identity(config()) is not None
+    assert identity(config(hf_ignore_patterns=[])) != identity(config(hf_ignore_patterns=None))
+    assert "hf_ignore_patterns" not in descriptors[0]
+    assert descriptors[1]["hf_ignore_patterns"] == []
 
 
 @pytest.mark.parametrize(("section", "key", "value"), [("loadtime", "pooling", "cls"), ("runtime", "normalize", False)])
