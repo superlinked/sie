@@ -318,6 +318,44 @@ def test_ensure_weights_cached_restores_declared_tokenizer_dependencies() -> Non
         cpu_pool.shutdown(wait=True)
 
 
+def test_ensure_weights_cached_leaves_an_unrestorable_dependency_to_the_loading_library(tmp_path: Path) -> None:
+    revision = "a" * 40
+    cluster = tmp_path / "cluster"
+    model = cluster / "models--acme--ner" / "snapshots" / revision
+    model.mkdir(parents=True)
+    (model / "pytorch_model.bin").write_bytes(b"weights")
+    local = tmp_path / "local"
+    cache_config = CacheConfig(local_cache=local, cluster_cache=str(cluster), hf_fallback=False)
+    config = ModelConfig(
+        sie_id="acme/ner",
+        hf_id="acme/ner",
+        hf_revision=revision,
+        hf_tokenizer_dependencies={"acme/missing": "c" * 40, "acme/backbone": "d" * 40},
+        tasks=Tasks(),
+        profiles={"default": ProfileConfig(adapter_path="mod:Cls", max_batch_tokens=8192)},
+    )
+    backbone = cluster / "models--acme--backbone" / "snapshots" / ("d" * 40)
+    backbone.mkdir(parents=True)
+    (backbone / "config.json").write_bytes(b"{}")
+    cpu_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-cpu")
+    loader = ModelLoader(
+        preprocessor_registry=PreprocessorRegistry(),
+        postprocessor_registry=PostprocessorRegistry(cpu_pool),
+        all_configs={},
+    )
+
+    try:
+        with patch("sie_sdk.cache.get_cache_config", return_value=cache_config):
+            loader.ensure_weights_cached(config)
+    finally:
+        loader._load_executor.shutdown(wait=True)
+        cpu_pool.shutdown(wait=True)
+
+    assert (local / "models--acme--ner" / "snapshots" / revision / "pytorch_model.bin").is_file()
+    assert not (local / "models--acme--missing").exists()
+    assert (local / "models--acme--backbone" / "refs" / "main").read_text() == "d" * 40
+
+
 def test_ensure_weights_cached_restores_a_dependency_offline_from_the_cluster_cache(tmp_path: Path) -> None:
     revision = "a" * 40
     backbone_revision = "c" * 40

@@ -275,6 +275,8 @@ def ensure_model_cached(
         logger.info("Downloading %s from HuggingFace Hub", model_id)
         try:
             return _download_from_huggingface(model_id, config, revision, allow_patterns=allow_patterns)
+        except GatedModelError:
+            raise
         except Exception as error:
             if not partial:
                 raise
@@ -555,17 +557,24 @@ def bind_default_ref(model_id: str, revision: str, config: CacheConfig | None = 
         return False
 
     # A hard link publishes the complete ref atomically and refuses to replace
-    # a ref another process created in the meantime.
-    with TemporaryDirectory(prefix=".sie-ref-", dir=repository) as temporary:
-        staged_ref = Path(temporary) / "main"
-        staged_ref.write_text(revision)
-        try:
-            os.link(staged_ref, default_ref)
-        except FileExistsError:
-            return False
-        except OSError as error:
-            logger.warning("Could not bind the default ref of %s to %s: %s", model_id, revision, error)
-            return False
+    # a ref another process created in the meantime. A filesystem without hard
+    # links gets an exclusive create, which also never replaces a ref.
+    try:
+        with TemporaryDirectory(prefix=".sie-ref-", dir=repository) as temporary:
+            staged_ref = Path(temporary) / "main"
+            staged_ref.write_text(revision)
+            try:
+                os.link(staged_ref, default_ref)
+            except FileExistsError:
+                return False
+            except OSError:
+                with default_ref.open("x") as ref:
+                    ref.write(revision)
+    except FileExistsError:
+        return False
+    except OSError as error:
+        logger.warning("Could not bind the default ref of %s to %s: %s", model_id, revision, error)
+        return False
     return True
 
 

@@ -378,12 +378,24 @@ class ModelLoader:
                         len(evicted),
                         evicted,
                     )
-            dependency_path = ensure_model_cached(
-                dependency,
-                cache_config,
-                revision=revision,
-                allow_patterns=HF_TOKENIZER_ASSET_PATTERNS,
-            )
+            # The loading library may still fetch these assets itself, so a
+            # dependency no cache tier holds does not decide the load here.
+            try:
+                dependency_path = ensure_model_cached(
+                    dependency,
+                    cache_config,
+                    revision=revision,
+                    allow_patterns=HF_TOKENIZER_ASSET_PATTERNS,
+                )
+            except Exception as error:  # noqa: BLE001 -- any cache-tier failure leaves the load to the library
+                logger.warning(
+                    "Tokenizer dependency %s@%s of model '%s' was not restored: %s",
+                    dependency,
+                    revision,
+                    config.sie_id,
+                    error,
+                )
+                continue
             if is_immutable_revision(revision):
                 bind_default_ref(dependency, revision, cache_config)
             if self._disk_cache is not None:

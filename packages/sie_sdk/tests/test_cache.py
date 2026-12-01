@@ -939,6 +939,15 @@ def test_tokenizer_asset_snapshot_is_used_when_the_hub_download_fails(tmp_path: 
         assert ensure_model_cached("org/model", config, revision=DEPENDENCY_REVISION) == tmp_path / "models--org--model"
 
 
+def test_gated_hub_failure_is_not_hidden_by_a_tokenizer_asset_snapshot(tmp_path: Path) -> None:
+    _snapshot(tmp_path, ASSETS)
+    config = CacheConfig(local_cache=tmp_path, hf_fallback=True)
+    gated = GatedModelError("org/model", OSError("401"))
+
+    with patch("sie_sdk.cache._download_from_huggingface", side_effect=gated), pytest.raises(GatedModelError):
+        ensure_model_cached("org/model", config, revision=DEPENDENCY_REVISION)
+
+
 def test_hub_failure_without_a_cached_snapshot_still_raises(tmp_path: Path) -> None:
     config = CacheConfig(local_cache=tmp_path, hf_fallback=True)
 
@@ -961,6 +970,16 @@ def test_bind_default_ref_lets_an_unpinned_offline_lookup_resolve_the_pinned_sna
     resolved = try_to_load_from_cache("org/model", "config.json", cache_dir=tmp_path)
     assert resolved == str(tmp_path / "models--org--model" / "snapshots" / DEPENDENCY_REVISION / "config.json")
     assert [path.name for path in (tmp_path / "models--org--model").iterdir() if path.name.startswith(".")] == []
+
+
+def test_bind_default_ref_works_without_hard_link_support(tmp_path: Path) -> None:
+    _snapshot(tmp_path, ASSETS)
+    ref = tmp_path / "models--org--model" / "refs" / "main"
+
+    with patch("sie_sdk.cache.os.link", side_effect=OSError("hard links are not supported")):
+        assert bind_default_ref("org/model", DEPENDENCY_REVISION, CacheConfig(local_cache=tmp_path)) is True
+
+    assert ref.read_text() == DEPENDENCY_REVISION
 
 
 def test_bind_default_ref_never_rebinds_an_existing_default_ref(tmp_path: Path) -> None:
