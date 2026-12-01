@@ -1,5 +1,39 @@
 # Changelog
 
+## [0.11.5](https://github.com/superlinked/sie/compare/v0.11.4...v0.11.5) (2026-12-01)
+
+
+### Features
+
+* **api:** report completion_tokens_details.reasoning_tokens on chat usage ([#1084](https://github.com/superlinked/sie/issues/1084)) ([3a079ef](https://github.com/superlinked/sie/commit/3a079ef7c410117f857da97c3f3228ab89230c4b))
+* **helm:** let a worker lane override the sidecar batcher settings ([#1045](https://github.com/superlinked/sie/issues/1045)) ([15e0ea3](https://github.com/superlinked/sie/commit/15e0ea310fe2633160deae57fda454ccbae217e5))
+* **server:** forward SGLang engine output to the server log ([#1071](https://github.com/superlinked/sie/issues/1071)) ([4177a8a](https://github.com/superlinked/sie/commit/4177a8a24590df05fdd0ba6a4f940f1427adfacf))
+* **server:** load the Kokoro letter-to-sound model from a data wheel in the default bundle ([#1068](https://github.com/superlinked/sie/issues/1068)) ([67e439e](https://github.com/superlinked/sie/commit/67e439e395ee7ed7d56bb4f13fe2bf49f9762734))
+* **streaming:** keep idle chat streams alive with SSE comments ([#1083](https://github.com/superlinked/sie/issues/1083)) ([1653443](https://github.com/superlinked/sie/commit/1653443b0b2fb8b63eb9f7cb6d4951f7a2644d0f))
+
+
+### Bug Fixes
+
+* **examples:** make wine-recommender requirements installable ([#1088](https://github.com/superlinked/sie/issues/1088)) ([269b5f5](https://github.com/superlinked/sie/commit/269b5f5474075a0501e0fc26f20b904ea79749c5))
+* **gateway,server:** answer a reached upstream rate or concurrency cap with 429 ([#1077](https://github.com/superlinked/sie/issues/1077)) ([8866a79](https://github.com/superlinked/sie/commit/8866a799cad19eb000cfd2e0ae718017dabd8dd2))
+* **gateway:** give every error answer an X-SIE-Request-Id ([#1072](https://github.com/superlinked/sie/issues/1072)) ([bb6867a](https://github.com/superlinked/sie/commit/bb6867a7d8e42b34e9471cbd9b3efd0eb64a87a2))
+* **gateway:** keep the retryable refusal code in /v1/embeddings error bodies ([#1073](https://github.com/superlinked/sie/issues/1073)) ([480029b](https://github.com/superlinked/sie/commit/480029b2292bdf8756061e26982d766423612732))
+* **server:** apply chat stop to the visible answer and withhold tools for tool_choice none ([#1076](https://github.com/superlinked/sie/issues/1076)) ([fdefefe](https://github.com/superlinked/sie/commit/fdefefe203a0998d47952285f1d60678d1fd8c2c))
+* **server:** declare the Kokoro-82M runtime packages in the server manifest ([#1066](https://github.com/superlinked/sie/issues/1066)) ([1fc5e3f](https://github.com/superlinked/sie/commit/1fc5e3f7e86efd77ab73809da2ba24f554c191e6))
+* **server:** fail the SGLang generation load when the engine exits during warm-up ([#1075](https://github.com/superlinked/sie/issues/1075)) ([890dd44](https://github.com/superlinked/sie/commit/890dd44abb19fe9dd520297ef2702c9eaf8b3538))
+* **server:** keep ColQwen2 document outputs positional and one per item ([#1086](https://github.com/superlinked/sie/issues/1086)) ([8dab11c](https://github.com/superlinked/sie/commit/8dab11cc3eec40336c9dc7ac55093c6a248846ab)), closes [#1085](https://github.com/superlinked/sie/issues/1085)
+* **server:** refuse non-streaming chat logprobs that a reasoning upstream answer cannot carry ([#1080](https://github.com/superlinked/sie/issues/1080)) ([4a41fd4](https://github.com/superlinked/sie/commit/4a41fd4082d6b7453a2129666bd54c21317d1c16))
+* **server:** report upstream cached prompt tokens on locally counted chat usage ([#1074](https://github.com/superlinked/sie/issues/1074)) ([6e620ba](https://github.com/superlinked/sie/commit/6e620ba657d4a8be2645bd035b59645aca166b06))
+* **server:** retry an SGLang embedding POST the engine dropped before responding ([#1094](https://github.com/superlinked/sie/issues/1094)) ([b15fa0f](https://github.com/superlinked/sie/commit/b15fa0fc4548b893c90ac0d35466f03556930ccd))
+* **server:** tag GLiClass few-shot examples from the first example token ([#1070](https://github.com/superlinked/sie/issues/1070)) ([ccbf3ac](https://github.com/superlinked/sie/commit/ccbf3acfd31541a52b2bb4305330baf8148ee3f8))
+* **server:** warm the SGLang embedding route before the model reports ready ([#1069](https://github.com/superlinked/sie/issues/1069)) ([83fedea](https://github.com/superlinked/sie/commit/83fedea4a7060fb8aec9c1977c6d7690503e20ed))
+
+
+### Performance Improvements
+
+* **server:** compute MUVERA on the model device in the ColPali, ColQwen and ColSmol adapters ([#1081](https://github.com/superlinked/sie/issues/1081)) ([0ec75c0](https://github.com/superlinked/sie/commit/0ec75c0b345582ae1011a08741bb8a023e856f68)), closes [#443](https://github.com/superlinked/sie/issues/443)
+* **server:** compute MUVERA on the model device in the text ColBERT adapters ([#1082](https://github.com/superlinked/sie/issues/1082)) ([bff28ef](https://github.com/superlinked/sie/commit/bff28ef35f9f2bf2adc6a8ed1c09f9d3114ed82a))
+
 ## [0.11.4](https://github.com/superlinked/sie/compare/v0.11.3...v0.11.4) (2026-11-30)
 
 
