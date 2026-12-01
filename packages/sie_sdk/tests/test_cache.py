@@ -939,6 +939,24 @@ def test_tokenizer_asset_snapshot_is_used_when_the_hub_download_fails(tmp_path: 
         assert ensure_model_cached("org/model", config, revision=DEPENDENCY_REVISION) == tmp_path / "models--org--model"
 
 
+def test_tokenizer_asset_snapshot_is_used_when_the_cluster_cache_fails(tmp_path: Path) -> None:
+    _snapshot(tmp_path, ASSETS)
+    config = CacheConfig(local_cache=tmp_path, cluster_cache="s3://unreachable/models", hf_fallback=False)
+
+    with patch("sie_sdk.cache.get_storage_backend", side_effect=ConnectionError("unreachable")):
+        assert ensure_model_cached("org/model", config, revision=DEPENDENCY_REVISION) == tmp_path / "models--org--model"
+
+
+def test_cluster_cache_failure_without_a_cached_snapshot_still_raises(tmp_path: Path) -> None:
+    config = CacheConfig(local_cache=tmp_path, cluster_cache="s3://unreachable/models", hf_fallback=False)
+
+    with (
+        patch("sie_sdk.cache.get_storage_backend", side_effect=ConnectionError("unreachable")),
+        pytest.raises(ConnectionError, match="unreachable"),
+    ):
+        ensure_model_cached("org/model", config, revision=DEPENDENCY_REVISION)
+
+
 def test_gated_hub_failure_is_not_hidden_by_a_tokenizer_asset_snapshot(tmp_path: Path) -> None:
     _snapshot(tmp_path, ASSETS)
     config = CacheConfig(local_cache=tmp_path, hf_fallback=True)
@@ -980,6 +998,15 @@ def test_bind_default_ref_works_without_hard_link_support(tmp_path: Path) -> Non
         assert bind_default_ref("org/model", DEPENDENCY_REVISION, CacheConfig(local_cache=tmp_path)) is True
 
     assert ref.read_text() == DEPENDENCY_REVISION
+
+
+def test_bind_default_ref_reports_a_cache_it_cannot_write(tmp_path: Path) -> None:
+    _snapshot(tmp_path, ASSETS)
+
+    with patch("sie_sdk.cache.Path.mkdir", side_effect=PermissionError("read-only cache")):
+        assert bind_default_ref("org/model", DEPENDENCY_REVISION, CacheConfig(local_cache=tmp_path)) is False
+
+    assert not (tmp_path / "models--org--model" / "refs").exists()
 
 
 def test_bind_default_ref_never_rebinds_an_existing_default_ref(tmp_path: Path) -> None:

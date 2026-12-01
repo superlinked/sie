@@ -280,6 +280,7 @@ class ModelLoader:
             ensure_model_cached,
             get_cache_config,
         )
+        from sie_sdk.exceptions import GatedModelError
 
         if serves_remotely(config):
             return
@@ -370,14 +371,10 @@ class ModelLoader:
         for dependency, revision in config.hf_tokenizer_dependencies.items():
             if dependency == model_id:
                 continue
-            if self._disk_cache is not None:
-                evicted = self._ensure_disk_space_locked(dependency)
-                if evicted:
-                    logger.info(
-                        "Pre-download disk eviction for tokenizer dependency: freed %d model(s): %s",
-                        len(evicted),
-                        evicted,
-                    )
+            # No eviction pass runs for these few megabytes: under disk
+            # pressure it would evict the model restored above, which is the
+            # least recently used entry once every older one is gone.
+            #
             # The loading library may still fetch these assets itself, so a
             # dependency no cache tier holds does not decide the load here.
             try:
@@ -387,7 +384,9 @@ class ModelLoader:
                     revision=revision,
                     allow_patterns=HF_TOKENIZER_ASSET_PATTERNS,
                 )
-            except Exception as error:  # noqa: BLE001 -- any cache-tier failure leaves the load to the library
+            except GatedModelError:
+                raise
+            except Exception as error:  # noqa: BLE001 -- any other cache-tier failure leaves the load to the library
                 logger.warning(
                     "Tokenizer dependency %s@%s of model '%s' was not restored: %s",
                     dependency,

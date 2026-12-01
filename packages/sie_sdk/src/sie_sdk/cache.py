@@ -258,17 +258,26 @@ def ensure_model_cached(
         logger.debug("Model %s found in local cache", model_id)
         return _get_model_cache_path(model_id, config)
 
-    # Try cluster cache if configured
-    if config.cluster_cache:
-        if _download_from_cluster_cache(model_id, config) and _is_cache_hit(
-            model_id, config, revision, allow_patterns=allow_patterns, required_files=required_files
-        ):
-            logger.info("Downloaded %s from cluster cache", model_id)
-            return _get_model_cache_path(model_id, config)
-
     # A snapshot holding only tokenizer/config assets is used as it stands when
     # no tier can complete it, as a repository may legitimately hold no more.
     partial = is_model_cached(model_id, config, revision=revision, required_files=required_files)
+
+    # Try cluster cache if configured
+    if config.cluster_cache:
+        try:
+            restored = _download_from_cluster_cache(model_id, config)
+        except Exception as error:
+            if not partial:
+                raise
+            logger.warning(
+                "Cluster cache restore of %s failed, continuing with its cached snapshot: %s", model_id, error
+            )
+            restored = False
+        if restored:
+            if _is_cache_hit(model_id, config, revision, allow_patterns=allow_patterns, required_files=required_files):
+                logger.info("Downloaded %s from cluster cache", model_id)
+                return _get_model_cache_path(model_id, config)
+            partial = is_model_cached(model_id, config, revision=revision, required_files=required_files)
 
     # Download from HuggingFace Hub if fallback enabled
     if config.hf_fallback:
@@ -550,7 +559,7 @@ def bind_default_ref(model_id: str, revision: str, config: CacheConfig | None = 
         refs = _cache_destination(cache_root, repository, "refs", directory=True)
         refs.mkdir(exist_ok=True)
         default_ref = _cache_destination(cache_root, refs, "main", directory=False)
-    except ValueError as error:
+    except (ValueError, OSError) as error:
         logger.warning("Not binding the default ref of %s: %s", model_id, error)
         return False
     if default_ref.is_symlink() or default_ref.exists():

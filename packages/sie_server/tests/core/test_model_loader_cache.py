@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from sie_sdk.cache import HF_TOKENIZER_ASSET_PATTERNS, CacheConfig
+from sie_sdk.exceptions import GatedModelError
 from sie_server.config.model import AdapterOptions, ModelConfig, ProfileConfig, Tasks
 from sie_server.config.serving_artifacts import ServingArtifactManifest, canonical_manifest_bytes
 from sie_server.core.model_loader import ModelLoader
@@ -313,6 +314,65 @@ def test_ensure_weights_cached_restores_declared_tokenizer_dependencies() -> Non
         ]
         assert all(entry.args[1] is cache_config for entry in ensure.call_args_list)
         bind.assert_called_once_with("acme/backbone", backbone_revision, cache_config)
+    finally:
+        loader._load_executor.shutdown(wait=True)
+        cpu_pool.shutdown(wait=True)
+
+
+def _dependency_loader_and_config() -> tuple[ModelLoader, ThreadPoolExecutor, ModelConfig]:
+    config = ModelConfig(
+        sie_id="acme/ner",
+        hf_id="acme/ner",
+        hf_revision="a" * 40,
+        hf_tokenizer_dependencies={"acme/backbone": "c" * 40},
+        tasks=Tasks(),
+        profiles={"default": ProfileConfig(adapter_path="mod:Cls", max_batch_tokens=8192)},
+    )
+    cpu_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-cpu")
+    loader = ModelLoader(
+        preprocessor_registry=PreprocessorRegistry(),
+        postprocessor_registry=PostprocessorRegistry(cpu_pool),
+        all_configs={},
+    )
+    return loader, cpu_pool, config
+
+
+def test_ensure_weights_cached_runs_no_eviction_pass_for_a_tokenizer_dependency() -> None:
+    loader, cpu_pool, config = _dependency_loader_and_config()
+    disk_cache = MagicMock()
+    disk_cache.ensure_space_before_download.return_value = []
+    loader._disk_cache = disk_cache
+
+    try:
+        with (
+            patch("sie_sdk.cache.get_cache_config", return_value=MagicMock()),
+            patch("sie_sdk.cache.ensure_model_cached", return_value=Path("/cache/model")),
+            patch("sie_sdk.cache.bind_default_ref"),
+        ):
+            loader.ensure_weights_cached(config)
+    finally:
+        loader._load_executor.shutdown(wait=True)
+        cpu_pool.shutdown(wait=True)
+
+    assert [entry.args[0] for entry in disk_cache.ensure_space_before_download.call_args_list] == ["acme/ner"]
+    assert [entry.args[0] for entry in disk_cache.touch.call_args_list] == ["acme/ner", "acme/backbone"]
+
+
+def test_ensure_weights_cached_reports_a_gated_tokenizer_dependency() -> None:
+    loader, cpu_pool, config = _dependency_loader_and_config()
+
+    def ensure(repository: str, *_args: object, **_kwargs: object) -> Path:
+        if repository == "acme/backbone":
+            raise GatedModelError(repository, OSError("401"))
+        return Path("/cache/model")
+
+    try:
+        with (
+            patch("sie_sdk.cache.get_cache_config", return_value=MagicMock()),
+            patch("sie_sdk.cache.ensure_model_cached", side_effect=ensure),
+            pytest.raises(GatedModelError),
+        ):
+            loader.ensure_weights_cached(config)
     finally:
         loader._load_executor.shutdown(wait=True)
         cpu_pool.shutdown(wait=True)
