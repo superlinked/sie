@@ -1,6 +1,8 @@
 sie_id: urchade/gliner_small-v2.1
 hf_id: urchade/gliner_small-v2.1
 hf_revision: 4e091416cf7c3481db542c2a3d26156916f3a47f
+hf_tokenizer_dependencies:
+  microsoft/deberta-v3-small: a36c739020e01763fe789b4b85e2df55d6180012
 inputs:
   text: true
   image: false

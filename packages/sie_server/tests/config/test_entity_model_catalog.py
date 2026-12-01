@@ -69,3 +69,40 @@ def test_gliner_models_that_ship_their_tokenizer_pin_their_own_repository(model_
     config = load_model_configs(MODELS)[model_id]
 
     assert config.hf_tokenizer_dependencies == {config.hf_id: config.hf_revision}
+
+
+DEBERTA_V3_SMALL = ("microsoft/deberta-v3-small", "a36c739020e01763fe789b4b85e2df55d6180012")
+DEBERTA_V3_BASE = ("microsoft/deberta-v3-base", "8ccc9b6f36199bec6961081d44eb72fb3f7353f3")
+DEBERTA_V3_LARGE = ("microsoft/deberta-v3-large", "64a8c8eab3e352a784c658aef62be1662607476f")
+MDEBERTA_V3_BASE = ("microsoft/mdeberta-v3-base", "a0484667b22365f84929a935b5e50a51f71f159d")
+BGE_SMALL_EN = ("BAAI/bge-small-en-v1.5", "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a")
+
+
+@pytest.mark.parametrize(
+    ("model_id", "dependency"),
+    [
+        # Each pinned gliner_config.json names this backbone as model_name and
+        # carries no encoder_config, so loading it reads the backbone repository.
+        ("gliner-community/gliner_small-v2.5", DEBERTA_V3_SMALL),
+        ("gliner-community/gliner_medium-v2.5", DEBERTA_V3_BASE),
+        ("gliner-community/gliner_large-v2.5", DEBERTA_V3_LARGE),
+        ("urchade/gliner_small-v2.1", DEBERTA_V3_SMALL),
+        ("urchade/gliner_medium-v2.1", DEBERTA_V3_BASE),
+        ("urchade/gliner_large-v2.1", DEBERTA_V3_LARGE),
+        ("EmergentMethods/gliner_large_news-v2.1", DEBERTA_V3_LARGE),
+        ("urchade/gliner_multi-v2.1", MDEBERTA_V3_BASE),
+        ("urchade/gliner_multi_pii-v1", MDEBERTA_V3_BASE),
+        ("numind/NuNER_Zero", DEBERTA_V3_LARGE),
+        ("numind/NuNER_Zero-span", DEBERTA_V3_LARGE),
+        # Bi-encoder checkpoints always load the labels tokenizer from the
+        # gliner_config.json labels_encoder repository.
+        ("knowledgator/modern-gliner-bi-base-v1.0", BGE_SMALL_EN),
+        ("NeuML/gliner-bert-tiny", ("google/bert_uncased_L-2_H-128_A-2", "30b0a37ccaaa32f332884b96992754e246e48c5f")),
+        # The checkpoint's remote modeling code loads its tokenizer from
+        # text_config._name_or_path when the model is constructed.
+        ("nvidia/NV-Embed-v2", ("nvidia/NV-Embed-v2", "3fa59658547db50a1e8e3346cf057fd0c77ed6ef")),
+    ],
+)
+def test_models_declare_the_repository_their_load_reads_tokenizer_assets_from(model_id, dependency):
+    repository, revision = dependency
+    assert load_model_configs(MODELS)[model_id].hf_tokenizer_dependencies.get(repository) == revision
