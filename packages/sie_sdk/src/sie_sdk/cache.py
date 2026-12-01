@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
@@ -42,6 +44,22 @@ HF_IGNORE_PATTERNS = [
     "checkpoint-*/*",
 ]
 HF_LEGACY_WEIGHT_PATTERNS = ["*.bin", "*.ckpt", "*.msgpack", "*.h5", "*.ot"]
+HF_TOKENIZER_ASSET_PATTERNS = [
+    "config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "added_tokens.json",
+    "vocab.json",
+    "vocab.txt",
+    "merges.txt",
+    "*.model",
+    "*.tiktoken",
+    "chat_template*.jinja",
+]
+"""Config and tokenizer files a load reads from an auxiliary repository."""
+
+_COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 
 
 @dataclass
@@ -128,21 +146,28 @@ def is_model_cached(
             ):
                 raise ValueError("Required cache files must be safe relative paths")
 
+    return any(
+        snapshot.is_dir()
+        and any(snapshot.iterdir())
+        and (required_files is None or all((snapshot / name).is_file() for name in required_files))
+        for snapshot in _cached_snapshots(model_id, config, revision)
+    )
+
+
+def _cached_snapshots(model_id: str, config: CacheConfig, revision: str | None) -> list[Path]:
+    """Return the local snapshot directories that may satisfy ``revision``."""
     # HF Hub cache structure: models--{org}--{model}/snapshots/{revision}/
     cache_dir = config.local_cache / f"models--{model_id.replace('/', '--')}"
-    if not cache_dir.exists():
-        return False
-
-    # Check for a snapshot directory with files. When a revision is requested,
-    # do not let an unrelated cached snapshot satisfy the immutable pin.
     snapshots_dir = cache_dir / "snapshots"
     if not snapshots_dir.exists():
-        return False
+        return []
 
+    # When a revision is requested, do not let an unrelated cached snapshot
+    # satisfy the immutable pin.
     if revision is not None:
         revision_path = Path(revision)
         if not revision_path.parts or revision == "." or revision_path.is_absolute() or ".." in revision_path.parts:
-            return False
+            return []
         resolved_revision = revision
         ref_path = cache_dir / "refs" / revision
         if ref_path.is_file():
@@ -154,19 +179,43 @@ def is_model_cached(
             or resolved_path.is_absolute()
             or ".." in resolved_path.parts
         ):
-            return False
-        snapshot = snapshots_dir / resolved_revision
-        return (
-            snapshot.is_dir()
-            and any(snapshot.iterdir())
-            and (required_files is None or all((snapshot / name).is_file() for name in required_files))
-        )
+            return []
+        return [snapshots_dir / resolved_revision]
 
+    return list(snapshots_dir.iterdir())
+
+
+def _holds_only_tokenizer_assets(snapshot: Path) -> bool:
+    """Return True when every entry of a snapshot is a tokenizer/config asset."""
+    for directory, dirnames, filenames in os.walk(snapshot):
+        names = [*filenames, *(name for name in dirnames if (Path(directory) / name).is_symlink())]
+        for name in names:
+            relative = (Path(directory) / name).relative_to(snapshot).as_posix()
+            if not any(fnmatchcase(relative, pattern) for pattern in HF_TOKENIZER_ASSET_PATTERNS):
+                return False
+    return True
+
+
+def _is_cache_hit(
+    model_id: str,
+    config: CacheConfig,
+    revision: str | None,
+    *,
+    allow_patterns: list[str] | None,
+    required_files: list[str] | None,
+) -> bool:
+    """Return True when the local cache satisfies one ``ensure_model_cached`` request.
+
+    A request for the whole repository is not satisfied by a snapshot that an
+    asset-only restore (:data:`HF_TOKENIZER_ASSET_PATTERNS`) may have written.
+    """
+    if not is_model_cached(model_id, config, revision=revision, required_files=required_files):
+        return False
+    if allow_patterns is not None or required_files is not None:
+        return True
     return any(
-        snapshot.is_dir()
-        and any(snapshot.iterdir())
-        and (required_files is None or all((snapshot / name).is_file() for name in required_files))
-        for snapshot in snapshots_dir.iterdir()
+        snapshot.is_dir() and any(snapshot.iterdir()) and not _holds_only_tokenizer_assets(snapshot)
+        for snapshot in _cached_snapshots(model_id, config, revision)
     )
 
 
@@ -205,22 +254,40 @@ def ensure_model_cached(
         config = get_cache_config()
 
     # Check local cache first
-    if is_model_cached(model_id, config, revision=revision, required_files=required_files):
+    if _is_cache_hit(model_id, config, revision, allow_patterns=allow_patterns, required_files=required_files):
         logger.debug("Model %s found in local cache", model_id)
         return _get_model_cache_path(model_id, config)
 
     # Try cluster cache if configured
     if config.cluster_cache:
-        if _download_from_cluster_cache(model_id, config) and is_model_cached(
-            model_id, config, revision=revision, required_files=required_files
+        if _download_from_cluster_cache(model_id, config) and _is_cache_hit(
+            model_id, config, revision, allow_patterns=allow_patterns, required_files=required_files
         ):
             logger.info("Downloaded %s from cluster cache", model_id)
             return _get_model_cache_path(model_id, config)
 
+    # A snapshot holding only tokenizer/config assets is used as it stands when
+    # no tier can complete it, as a repository may legitimately hold no more.
+    partial = is_model_cached(model_id, config, revision=revision, required_files=required_files)
+
     # Download from HuggingFace Hub if fallback enabled
     if config.hf_fallback:
         logger.info("Downloading %s from HuggingFace Hub", model_id)
-        return _download_from_huggingface(model_id, config, revision, allow_patterns=allow_patterns)
+        try:
+            return _download_from_huggingface(model_id, config, revision, allow_patterns=allow_patterns)
+        except Exception as error:
+            if not partial:
+                raise
+            logger.warning(
+                "Using cached tokenizer/config-only snapshot of %s; HuggingFace Hub download failed: %s",
+                model_id,
+                error,
+            )
+            return _get_model_cache_path(model_id, config)
+
+    if partial:
+        logger.warning("Using cached tokenizer/config-only snapshot of %s", model_id)
+        return _get_model_cache_path(model_id, config)
 
     # Not in any cache and HF fallback disabled
     raise RuntimeError(
@@ -442,6 +509,64 @@ def _download_from_huggingface(
         if status_code in (401, 403):
             raise GatedModelError(model_id, e) from e
         raise
+
+
+def bind_default_ref(model_id: str, revision: str, config: CacheConfig | None = None) -> bool:
+    """Point a repository's missing default ref at a cached commit snapshot.
+
+    Libraries that read an auxiliary repository without a revision resolve it
+    offline through ``refs/main``, which a download by commit SHA never writes.
+    An existing ``refs/main`` is left untouched, so a default-branch download
+    shared with other consumers of the cache is never rebound.
+
+    Args:
+        model_id: HuggingFace repository ID.
+        revision: Full 40-character commit SHA of a cached snapshot.
+        config: Cache configuration. If None, reads from environment.
+
+    Returns:
+        True if this call wrote ``refs/main``; False if a default ref already
+        exists, the snapshot is not cached, or the cache layout is unsafe or
+        does not allow the write.
+
+    Raises:
+        ValueError: If ``revision`` is not a full commit SHA.
+    """
+    if not isinstance(revision, str) or _COMMIT_SHA.fullmatch(revision) is None:
+        raise ValueError("A default ref can only be bound to a full commit SHA")
+    if config is None:
+        config = get_cache_config()
+
+    cache_root = config.local_cache.resolve()
+    try:
+        repository = _cache_destination(
+            cache_root, cache_root, f"models--{model_id.replace('/', '--')}", directory=True
+        )
+        snapshots = _cache_destination(cache_root, repository, "snapshots", directory=True)
+        if not _cache_destination(cache_root, snapshots, revision, directory=True).is_dir():
+            return False
+        refs = _cache_destination(cache_root, repository, "refs", directory=True)
+        refs.mkdir(exist_ok=True)
+        default_ref = _cache_destination(cache_root, refs, "main", directory=False)
+    except ValueError as error:
+        logger.warning("Not binding the default ref of %s: %s", model_id, error)
+        return False
+    if default_ref.is_symlink() or default_ref.exists():
+        return False
+
+    # A hard link publishes the complete ref atomically and refuses to replace
+    # a ref another process created in the meantime.
+    with TemporaryDirectory(prefix=".sie-ref-", dir=repository) as temporary:
+        staged_ref = Path(temporary) / "main"
+        staged_ref.write_text(revision)
+        try:
+            os.link(staged_ref, default_ref)
+        except FileExistsError:
+            return False
+        except OSError as error:
+            logger.warning("Could not bind the default ref of %s to %s: %s", model_id, revision, error)
+            return False
+    return True
 
 
 def populate_cluster_cache(
