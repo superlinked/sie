@@ -419,6 +419,13 @@ It is deliberately not a mutable `sie-config` epoch store because OSS
 PutObject cannot provide the required non-empty ETag compare-and-swap contract;
 use local/PVC, S3, GCS, or Azure storage for that store.
 
+`sie_sdk.cache.ensure_model_cached()` checks the local cache, then the cluster
+cache, then downloads from the Hugging Face Hub. Hub downloads skip the files
+matched by `HF_IGNORE_PATTERNS` (README and docs files, ONNX exports, training
+checkpoints). Pass `ignore_patterns=[...]` to replace that list exactly as
+given; `[]` downloads every file. Like `allow_patterns`, it filters Hub
+downloads only.
+
 ## Error handling
 
 Server-reported errors are raised as typed exceptions from
