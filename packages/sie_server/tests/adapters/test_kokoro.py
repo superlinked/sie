@@ -86,6 +86,8 @@ class _FakeEnglishPipeline:
 
 @pytest.fixture
 def kokoro_module(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    # No installed letter-to-sound snapshot unless a test installs a fake one.
+    monkeypatch.setitem(sys.modules, "mini_bart_g2p_snapshot", None)
     monkeypatch.setattr(kokoro_adapter, "KModel", _FakeKModel)
     monkeypatch.setattr(kokoro_adapter, "EnglishPipeline", _FakeEnglishPipeline)
     monkeypatch.setattr(kokoro_adapter, "LetterToSound", _FakeLetterToSound)
@@ -166,6 +168,111 @@ def test_load_resolves_both_pinned_checkpoints_once(
     ]
     assert "model.safetensors" in calls[1][2]
     assert not any(pattern.startswith("onnx") for pattern in calls[1][2])
+
+
+G2P_MODEL = "cisco-ai/mini-bart-g2p"
+G2P_REVISION = "0fbbf8c590f9db920939a2bc4befbaac26eebc4c"
+
+
+def _install_snapshot(
+    monkeypatch: pytest.MonkeyPatch, directory: Path, *, repo_id: str = G2P_MODEL, revision: str = G2P_REVISION
+) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    package = ModuleType("mini_bart_g2p_snapshot")
+    package.REPO_ID = repo_id  # type: ignore[attr-defined]
+    package.REVISION = revision  # type: ignore[attr-defined]
+    package.SNAPSHOT_DIR = directory  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mini_bart_g2p_snapshot", package)
+    return directory
+
+
+def _recording_resolver(checkpoint: Path, calls: list[str]) -> Any:
+    def resolve(name: str, *, revision: str | None, allow_patterns: Any) -> Path:
+        calls.append(str(name))
+        return checkpoint if name == MODEL_ID else checkpoint.parent / "g2p-from-hub"
+
+    return resolve
+
+
+def test_load_reads_the_installed_snapshot_without_resolving_the_g2p_model(
+    kokoro_module: ModuleType, checkpoint: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snapshot = _install_snapshot(monkeypatch, checkpoint.parent / "installed")
+    calls: list[str] = []
+    monkeypatch.setattr(kokoro_module, "resolve_checkpoint", _recording_resolver(checkpoint, calls))
+
+    KokoroAdapter(MODEL_ID).load("cpu")
+
+    assert calls == [MODEL_ID]
+    (letter_to_sound,) = _FakeLetterToSound.instances
+    assert letter_to_sound.directory == snapshot
+
+
+@pytest.mark.parametrize(
+    ("repo_id", "revision"),
+    [("someone/other-g2p", G2P_REVISION), (G2P_MODEL, "1111111111111111111111111111111111111111")],
+)
+def test_load_ignores_an_installed_snapshot_of_another_model_or_revision(
+    kokoro_module: ModuleType, checkpoint: Path, monkeypatch: pytest.MonkeyPatch, repo_id: str, revision: str
+) -> None:
+    _install_snapshot(monkeypatch, checkpoint.parent / "installed", repo_id=repo_id, revision=revision)
+    calls: list[str] = []
+    monkeypatch.setattr(kokoro_module, "resolve_checkpoint", _recording_resolver(checkpoint, calls))
+
+    KokoroAdapter(MODEL_ID).load("cpu")
+
+    assert calls == [MODEL_ID, G2P_MODEL]
+    (letter_to_sound,) = _FakeLetterToSound.instances
+    assert letter_to_sound.directory == checkpoint.parent / "g2p-from-hub"
+
+
+def test_load_ignores_the_installed_snapshot_for_a_configured_revision(
+    kokoro_module: ModuleType, checkpoint: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_snapshot(monkeypatch, checkpoint.parent / "installed")
+    calls: list[str] = []
+    monkeypatch.setattr(kokoro_module, "resolve_checkpoint", _recording_resolver(checkpoint, calls))
+
+    KokoroAdapter(MODEL_ID, g2p_revision="main").load("cpu")
+
+    assert calls == [MODEL_ID, G2P_MODEL]
+    assert _FakeLetterToSound.instances[0].directory == checkpoint.parent / "g2p-from-hub"
+
+
+def test_a_local_g2p_directory_wins_over_the_installed_snapshot(
+    kokoro_module: ModuleType, checkpoint: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_snapshot(monkeypatch, checkpoint.parent / "installed")
+
+    _loaded(checkpoint)
+
+    (letter_to_sound,) = _FakeLetterToSound.instances
+    assert letter_to_sound.directory == checkpoint.parent / "g2p"
+
+
+def test_load_resolves_the_g2p_model_when_no_snapshot_is_installed(
+    kokoro_module: ModuleType, checkpoint: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The fixture makes ``import mini_bart_g2p_snapshot`` fail.
+    calls: list[str] = []
+    monkeypatch.setattr(kokoro_module, "resolve_checkpoint", _recording_resolver(checkpoint, calls))
+
+    KokoroAdapter(MODEL_ID).load("cpu")
+
+    assert calls == [MODEL_ID, G2P_MODEL]
+    assert _FakeLetterToSound.instances[0].directory == checkpoint.parent / "g2p-from-hub"
+
+
+def test_load_ignores_an_installed_snapshot_without_its_directory(
+    kokoro_module: ModuleType, checkpoint: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_snapshot(monkeypatch, checkpoint.parent / "installed").rmdir()
+    calls: list[str] = []
+    monkeypatch.setattr(kokoro_module, "resolve_checkpoint", _recording_resolver(checkpoint, calls))
+
+    KokoroAdapter(MODEL_ID).load("cpu")
+
+    assert calls == [MODEL_ID, G2P_MODEL]
 
 
 def test_load_requires_the_default_voice(kokoro_module: ModuleType, checkpoint: Path) -> None:

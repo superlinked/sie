@@ -8,10 +8,13 @@ Parts of that code (istftnet.py, modules.py) are in turn adapted from StyleTTS 2
 
 Changes from the originals are described at the top of each file.
 
-g2p_fallback.py runs the cisco-ai/mini-bart-g2p model (Apache-2.0), which the
-adapter loads from the Hugging Face Hub at a pinned revision; its weights are
-not part of this repository:
+g2p_fallback.py runs the cisco-ai/mini-bart-g2p model (Apache-2.0) at a pinned
+revision; its weights are not part of this repository:
 https://huggingface.co/cisco-ai/mini-bart-g2p
+The default bundle installs that revision's unmodified files, with their
+license, from the mini-bart-g2p-snapshot data wheel listed in
+packages/sie_server/bundles/default.yaml. Without that wheel the adapter loads
+the model from the Hugging Face Hub.
 
 The Apache-2.0 license text is in the LICENSE file at the root of this
 repository. The StyleTTS 2 license follows.

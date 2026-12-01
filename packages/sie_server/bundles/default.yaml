@@ -119,6 +119,12 @@ deps:
   # misaki's English tagger. Without it misaki runs `spacy download` at load.
   en-core-web-sm:
     url: https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
+  # kokoro: an unmodified snapshot of cisco-ai/mini-bart-g2p (Apache-2.0) at the
+  # revision models/hexgrad__Kokoro-82M.yaml pins, so load() reads the
+  # letter-to-sound model without the Hub. Data only, no dependencies; built
+  # from the upstream files and published with the flash-attn wheel below.
+  mini-bart-g2p-snapshot:
+    url: https://huggingface.co/superlinked/sie-wheels/resolve/86d5c99b73c3574bf86a145e11185360f5e83d1b/mini_bart_g2p_snapshot-1.0.0+0fbbf8c5-py3-none-any.whl
   # Flash Attention 2 — CUDA only, prebuilt wheel
   flash-attn:
     url: https://huggingface.co/superlinked/sie-wheels/resolve/43a7ce6286d60d5b8feaad1417e20a412b4b761e/flash_attn-2.7.4+cu129torch2.9-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl

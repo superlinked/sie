@@ -32,14 +32,18 @@ item under four minutes of audio, about 15 MB once base64-encoded.
 
 Kokoro's weights, config and voices come from one pinned snapshot, and the
 letter-to-sound model from a second one (loadtime options ``g2p_model`` and
-``g2p_revision``). Both are resolved in ``load()`` under the server's cache
-policy; the adapter never downloads anything after ``load()``. The
-letter-to-sound model runs on CPU.
+``g2p_revision``). Both are resolved in ``load()``; the adapter never downloads
+anything after ``load()``. The letter-to-sound model is read from, in order: a
+local directory named by ``g2p_model``; the installed ``mini_bart_g2p_snapshot``
+package, which the default bundle installs from a data wheel, when its
+repository and revision equal the configured ones; or the Hub under the
+server's cache policy. It runs on CPU.
 """
 
 from __future__ import annotations
 
 import base64
+import importlib
 import io
 import logging
 import wave
@@ -86,6 +90,10 @@ _G2P_FILES = (
     "tokenizer_config.json",
     "vocab.json",
 )
+# Optional data package holding an unmodified snapshot of the letter-to-sound
+# model. The default bundle installs it from a URL wheel; the published server
+# distribution cannot carry that requirement, so the package may be absent.
+_G2P_SNAPSHOT_PACKAGE = "mini_bart_g2p_snapshot"
 # Kokoro language codes this adapter serves, with their aliases.
 _LANGS = {"a": "a", "b": "b", "en-us": "a", "en-gb": "b"}
 _RUNTIME_OPTIONS = frozenset({"voice", "speed", "lang"})
@@ -137,7 +145,7 @@ class KokoroAdapter(BaseAdapter):
         directory = resolve_checkpoint(
             self._model_name_or_path, revision=self._revision, allow_patterns=_CHECKPOINT_FILES
         )
-        g2p_directory = resolve_checkpoint(self._g2p_model, revision=self._g2p_revision, allow_patterns=_G2P_FILES)
+        g2p_directory = self._resolve_g2p()
         voices = {path.stem: path for path in sorted((directory / "voices").glob("*.pt"))}
         if DEFAULT_VOICE not in voices:
             msg = f"Kokoro checkpoint {directory} has no voices/{DEFAULT_VOICE}.pt"
@@ -157,6 +165,31 @@ class KokoroAdapter(BaseAdapter):
             code: EnglishPipeline(self._model, british=code == "b", letter_to_sound=letter_to_sound)
             for code in ("a", "b")
         }
+
+    def _resolve_g2p(self) -> Path:
+        """Directory of the letter-to-sound model: local path, installed snapshot, then the Hub."""
+        local = Path(self._g2p_model)
+        if local.is_dir():
+            logger.info("Kokoro letter-to-sound model from local directory %s", local)
+            return local
+        snapshot = installed_g2p_snapshot(self._g2p_model, self._g2p_revision)
+        if snapshot is not None:
+            logger.info(
+                "Kokoro letter-to-sound model %s@%s from installed package %s at %s",
+                self._g2p_model,
+                self._g2p_revision,
+                _G2P_SNAPSHOT_PACKAGE,
+                snapshot,
+            )
+            return snapshot
+        directory = resolve_checkpoint(self._g2p_model, revision=self._g2p_revision, allow_patterns=_G2P_FILES)
+        logger.info(
+            "Kokoro letter-to-sound model %s@%s from the Hub or its cache at %s",
+            self._g2p_model,
+            self._g2p_revision,
+            directory,
+        )
+        return directory
 
     def encode(
         self,
@@ -288,6 +321,29 @@ class KokoroAdapter(BaseAdapter):
         if not parts:
             return np.zeros(0, dtype=np.float32), tokens
         return np.concatenate(parts), tokens
+
+
+def installed_g2p_snapshot(repo_id: str, revision: str | None) -> Path | None:
+    """The installed snapshot's directory if it holds exactly ``repo_id`` at ``revision``, else None."""
+    try:
+        package = importlib.import_module(_G2P_SNAPSHOT_PACKAGE)
+    except ImportError:
+        return None
+    if getattr(package, "REPO_ID", None) != repo_id or getattr(package, "REVISION", None) != revision:
+        logger.info(
+            "Installed %s holds %s@%s, not the configured %s@%s; resolving it from the Hub or its cache",
+            _G2P_SNAPSHOT_PACKAGE,
+            getattr(package, "REPO_ID", None),
+            getattr(package, "REVISION", None),
+            repo_id,
+            revision,
+        )
+        return None
+    directory = Path(package.SNAPSHOT_DIR)
+    if not directory.is_dir():
+        logger.warning("Installed %s has no snapshot directory at %s", _G2P_SNAPSHOT_PACKAGE, directory)
+        return None
+    return directory
 
 
 def wav_bytes(audio: np.ndarray, sample_rate: int) -> bytes:
