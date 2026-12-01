@@ -87,6 +87,28 @@ def _resolve_embed_concurrency(configured: int | None) -> int:
     return _DEFAULT_EMBED_CONCURRENCY
 
 
+_DROPPED_CONNECTION_RETRIES = 1
+"""Fresh-connection retries of an embedding POST the engine dropped unanswered.
+
+The engine closes a keep-alive connection after a few idle seconds, so a pooled
+connection can be closed by the engine just as the next request is sent on it.
+"""
+
+
+def _engine_dropped_connection(exc: requests.ConnectionError) -> bool:
+    """Whether the engine closed or reset the connection before sending a response.
+
+    ``requests`` reports this as a ``ConnectionError`` wrapping urllib3's
+    "Connection aborted." ``ProtocolError``, whose last argument is the socket
+    error; ``RemoteDisconnected`` is a ``ConnectionResetError``. A read timeout,
+    a refused connect and a failure while reading the response body carry
+    another reason and are not matched.
+    """
+    reason = exc.args[0] if exc.args else None
+    cause = reason.args[-1] if isinstance(reason, Exception) and reason.args else None
+    return isinstance(cause, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError))
+
+
 def _raise_for_window_refusal(response: requests.Response) -> None:
     """Report an embedding request the engine refused for its length as a client error."""
     if response.status_code != 400:
@@ -797,15 +819,26 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
     ) -> np.ndarray:
         """POST one (possibly sharded) batch of texts and return its embeddings."""
         poster = session.post if session is not None else requests.post
-        response = poster(
-            f"{self._server_url}/v1/embeddings",
-            json={
-                "model": model_name,
-                "input": texts,
-                "encoding_format": "float",
-            },
-            timeout=self._request_read_timeout_s if timeout is None else timeout,
-        )
+        url = f"{self._server_url}/v1/embeddings"
+        payload = {"model": model_name, "input": texts, "encoding_format": "float"}
+        request_timeout = self._request_read_timeout_s if timeout is None else timeout
+        attempt = 0
+        while True:
+            try:
+                response = poster(url, json=payload, timeout=request_timeout)
+                break
+            except requests.ConnectionError as exc:
+                if attempt >= _DROPPED_CONNECTION_RETRIES or not _engine_dropped_connection(exc):
+                    raise
+                attempt += 1
+                logger.warning(
+                    "SGLang closed the embedding connection before responding; retrying on a new connection (%d/%d)",
+                    attempt,
+                    _DROPPED_CONNECTION_RETRIES,
+                )
+                # A one-off request opens its own connection, so the retry cannot
+                # pick up another pooled connection the engine has already closed.
+                poster = requests.post
         if response.status_code != 200:
             _raise_for_window_refusal(response)
             logger.error(
