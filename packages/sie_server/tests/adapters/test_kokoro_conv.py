@@ -175,6 +175,78 @@ def test_kokoro_blocks_have_no_autotuned_convolution_left() -> None:
     assert not [m for m in block.modules() if type(m) in (nn.Conv1d, nn.ConvTranspose1d)]
 
 
+_PRIVATE_API_CHANGED = (
+    "torch changed a private function Kokoro's convolutions call "
+    "(torch._convolution or torch._C._get_fp32_precision_getter); "
+    "update _convolution / cudnn_conv_allows_tf32 in sie_server.adapters.kokoro.model"
+)
+
+
+def test_private_convolution_op_keeps_the_signature_kokoro_calls() -> None:
+    schemas = torch._C._jit_get_schemas_for_operator("aten::_convolution")
+    default = [s for s in schemas if not s.overload_name]
+    assert len(default) == 1, _PRIVATE_API_CHANGED
+    assert [argument.name for argument in default[0].arguments] == [
+        "input",
+        "weight",
+        "bias",
+        "stride",
+        "padding",
+        "dilation",
+        "transposed",
+        "output_padding",
+        "groups",
+        "benchmark",
+        "deterministic",
+        "cudnn_enabled",
+        "allow_tf32",
+    ], _PRIVATE_API_CHANGED
+
+
+def test_private_precision_getter_answers_for_every_level_kokoro_reads() -> None:
+    for backend, op in (("cuda", "conv"), ("cuda", "all"), ("generic", "all")):
+        assert torch._C._get_fp32_precision_getter(backend, op) in {"none", "ieee", "tf32"}, _PRIVATE_API_CHANGED
+
+
+def test_this_torch_build_supports_the_per_call_path() -> None:
+    assert kokoro_model.per_call_benchmark_supported() is True, _PRIVATE_API_CHANGED
+    assert kokoro_model._PER_CALL_BENCHMARK is True, _PRIVATE_API_CHANGED
+
+
+@pytest.mark.parametrize("owner_name", ["torch._convolution", "torch._C._get_fp32_precision_getter"])
+def test_a_missing_private_function_is_detected(monkeypatch: pytest.MonkeyPatch, owner_name: str) -> None:
+    owner, name = owner_name.rsplit(".", 1)
+    monkeypatch.delattr(torch._C if owner == "torch._C" else torch, name)
+    assert kokoro_model.per_call_benchmark_supported() is False
+
+
+def test_a_changed_convolution_signature_is_detected(monkeypatch: pytest.MonkeyPatch) -> None:
+    def twelve_arguments(*args: Any) -> torch.Tensor:
+        if len(args) != 12:
+            raise TypeError(f"_convolution() takes 12 positional arguments but {len(args)} were given")
+        return torch.zeros(1)
+
+    monkeypatch.setattr(torch, "_convolution", twelve_arguments)
+    assert kokoro_model.per_call_benchmark_supported() is False
+
+
+def test_without_the_private_api_kokoro_keeps_torchs_convolutions(
+    monkeypatch: pytest.MonkeyPatch, convolution_calls: list[tuple[Any, ...]]
+) -> None:
+    monkeypatch.setattr(kokoro_model, "_PER_CALL_BENCHMARK", False)
+    layers, reference = _layers(), _layers()
+    assert skip_conv_autotuning(layers) == 0
+    assert not [
+        m
+        for m in layers.modules()
+        if type(m) in (kokoro_model._Conv1dNoAutotune, kokoro_model._ConvTranspose1dNoAutotune)
+    ]
+    with torch.inference_mode():
+        for name, x in _inputs().items():
+            torch.testing.assert_close(layers[name](x), reference[name](x), rtol=0, atol=0)
+    assert convolution_calls == []
+
+
 def test_kmodel_switches_every_convolution_after_loading(monkeypatch: pytest.MonkeyPatch) -> None:
     order: list[str] = []
     monkeypatch.setattr(KModel, "_load_checkpoint", lambda self, model: order.append("load"))

@@ -9,10 +9,12 @@ ONNX wrapper removed, and convolutions that skip cuDNN autotuning.
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 from transformers import AlbertConfig
 
@@ -25,6 +27,10 @@ _COMPONENTS = ("bert", "bert_encoder", "predictor", "text_encoder", "decoder")
 #: The released checkpoint does not store the affine parameters of the instance
 #: norms inside its adaptive normalization layers; they keep their constructor values.
 _UNSAVED_SUFFIXES = (".norm.weight", ".norm.bias")
+#: Values ``torch._C._get_fp32_precision_getter`` returns.
+_FP32_PRECISIONS = frozenset({"none", "ieee", "tf32"})
+
+logger = logging.getLogger(__name__)
 
 
 def _convolution(
@@ -80,6 +86,36 @@ def cudnn_conv_allows_tf32() -> bool:
     return False
 
 
+def per_call_benchmark_supported() -> bool:
+    """Whether this torch build has the private functions the per-call path calls.
+
+    ``torch._convolution`` and ``torch._C._get_fp32_precision_getter`` are not
+    public API and can change or disappear in a torch release. One tiny CPU
+    convolution through the same call checks that both still exist and take the
+    arguments used here; if not, Kokoro keeps torch's own convolutions.
+    """
+    try:
+        for backend, op in (("cuda", "conv"), ("cuda", "all"), ("generic", "all")):
+            if torch._C._get_fp32_precision_getter(backend, op) not in _FP32_PRECISIONS:
+                return False
+        x = torch.arange(6.0).reshape(1, 1, 6)
+        weight = torch.tensor([[[1.0, -2.0, 3.0]]])
+        bias = torch.tensor([0.5])
+        with torch.no_grad():
+            got = torch._convolution(
+                x, weight, bias, [1], [1], [1], False, [0], 1, False, False, True, cudnn_conv_allows_tf32()
+            )
+            want = F.conv1d(x, weight, bias, padding=1)
+        return got.shape == want.shape and bool(torch.allclose(got, want))
+    except (AttributeError, TypeError, RuntimeError):  # removed, or arguments no longer accepted
+        return False
+
+
+#: Checked once at import, so a torch upgrade that changes the private API makes
+#: Kokoro fall back to torch's convolutions instead of failing at inference.
+_PER_CALL_BENCHMARK = per_call_benchmark_supported()
+
+
 class _Conv1dNoAutotune(nn.Conv1d):
     def _conv_forward(self, input: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
         padding = self.padding
@@ -111,8 +147,16 @@ def skip_conv_autotuning(model: nn.Module) -> int:
     """Run every 1-D convolution in ``model`` without cuDNN autotuning; returns how many were switched.
 
     Only the layers' forward changes: parameters, buffers, hooks (weight
-    normalization) and state-dict names stay as they are.
+    normalization) and state-dict names stay as they are. If this torch build
+    lacks the private functions the per-call path needs, nothing is switched.
     """
+    if not _PER_CALL_BENCHMARK:
+        logger.warning(
+            "torch._convolution or torch._C._get_fp32_precision_getter is missing or changed in torch %s; "
+            "Kokoro keeps torch's convolutions, so cuDNN autotunes each new input shape",
+            torch.__version__,
+        )
+        return 0
     switched = 0
     for module in model.modules():
         replacement = _NO_AUTOTUNE.get(type(module))
