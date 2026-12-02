@@ -59,6 +59,9 @@ _MODEL_ID_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._/-]*$")
 _RESPONSE_FORMATS = {"wav": "audio/wav", "pcm": "audio/pcm"}
 _OPENAI_ONLY_FORMATS = frozenset({"mp3", "opus", "aac", "flac"})
 _ALLOWED_FIELDS = frozenset({"model", "input", "voice", "response_format", "speed", "stream_format"})
+# Runtime options a model may refuse, in the order a refusal is matched to them.
+_REFUSABLE_OPTIONS = ("voice", "speed")
+_WORD = re.compile(r"[A-Za-z0-9_]+")
 _SPEECH_OPENAPI: dict[str, Any] = {
     "requestBody": {
         "required": True,
@@ -220,6 +223,18 @@ def _parse_speech_request(body: bytes) -> _SpeechRequest:
     )
 
 
+def _refused_option(message: str, options: dict[str, Any]) -> str | None:
+    """The option of the request that a model's refusal ``message`` names, if any.
+
+    A worker reports a refused request as a code and a message, with no field,
+    so the option is found by name: ``voice`` or ``speed`` as a whole word of
+    the message, and only when the request sent that option. The gateway route
+    applies the same rule.
+    """
+    words = {word.lower() for word in _WORD.findall(message)}
+    return next((name for name in _REFUSABLE_OPTIONS if name in options and name in words), None)
+
+
 def _pcm16_samples(wav: bytes) -> bytes:
     """The sample bytes of a 16-bit PCM WAV file."""
     try:
@@ -306,7 +321,11 @@ async def create_speech(
             except InputTooLongError as error:
                 raise error_handler.handle_input_too_long(error) from error
             except ValueError as error:
-                raise error_handler.handle_value_error(error) from error
+                refusal = error_handler.handle_value_error(error)
+                param = _refused_option(str(error), raw_options)
+                if param is not None and isinstance(refusal.detail, dict):
+                    refusal.detail["param"] = param
+                raise refusal from error
             except Exception as error:
                 raise error_handler.handle_inference_error(error, "Speech synthesis") from error
 
@@ -318,12 +337,13 @@ async def create_speech(
             item_error = output[0].get("error")
             if isinstance(item_error, dict):
                 # The model refused this text, for example as longer than its limit.
+                message = str(item_error.get("message") or "the model could not synthesize this input")
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail={
                         "code": str(item_error.get("code") or ErrorCode.INVALID_INPUT.value),
-                        "message": str(item_error.get("message") or "the model could not synthesize this input"),
-                        "param": "input",
+                        "message": message,
+                        "param": _refused_option(message, raw_options) or "input",
                     },
                 )
             data = output[0].get("data")

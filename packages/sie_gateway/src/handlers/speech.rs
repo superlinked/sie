@@ -27,7 +27,7 @@ use crate::server::AppState;
 use super::proxy::{
     invalid_remote_header_response, is_openai_compat_forwarded_header,
     is_openai_compat_inner_request_header, is_valid_compat_model_id, proxy_request,
-    translate_inner_compat_error, CompatibilityRoute,
+    translate_inner_compat_error_with_param, CompatibilityRoute,
 };
 use super::serving_disclosure::{DeferredFallbackFinish, FallbackAttempt};
 
@@ -248,6 +248,45 @@ fn parse_speech_request(body: &[u8]) -> Result<SpeechRequest, SpeechError> {
     })
 }
 
+/// The option of `request` that a model's refusal `message` names, if any.
+///
+/// A worker reports a refused request as a code and a message, with no field,
+/// so the option is found by name: `voice` or `speed` as a whole word of the
+/// message, and only when the request sent that option. The server route
+/// applies the same rule.
+fn refused_option(message: &str, request: &SpeechRequest) -> Option<&'static str> {
+    let named = |name: &str| {
+        message
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|word| word.eq_ignore_ascii_case(name))
+    };
+    [
+        ("voice", request.voice.is_some()),
+        ("speed", request.speed.is_some()),
+    ]
+    .into_iter()
+    .find(|(name, sent)| *sent && named(name))
+    .map(|(name, _)| name)
+}
+
+/// The `param` of an inner native refusal: the option it names, or `input`
+/// for a text over the model's length limit.
+fn inner_refusal_param(
+    status: StatusCode,
+    code: &str,
+    message: &str,
+    request: &SpeechRequest,
+) -> Option<&'static str> {
+    if status != StatusCode::BAD_REQUEST {
+        return None;
+    }
+    match code {
+        "INVALID_INPUT" => refused_option(message, request),
+        "INPUT_TOO_LONG" => Some("input"),
+        _ => None,
+    }
+}
+
 fn native_extract_body(request: &SpeechRequest) -> Value {
     let mut options = Map::new();
     if let Some(voice) = &request.voice {
@@ -335,7 +374,7 @@ fn format_speech_response(
             .and_then(Value::as_str)
             .unwrap_or("the model could not synthesize this input");
         return Err(SpeechOutcome::Refused(SpeechError::invalid(
-            Some("input"),
+            Some(refused_option(message, request).unwrap_or("input")),
             message,
         )));
     }
@@ -545,7 +584,10 @@ pub async fn proxy_openai_speech(State(state): State<Arc<AppState>>, req: Reques
     if response.extensions().get::<OwnRefusal>().is_none()
         && (response.status().is_client_error() || response.status().is_server_error())
     {
-        translate_inner_compat_error(response).await
+        translate_inner_compat_error_with_param(response, |status, code, message| {
+            inner_refusal_param(status, code, message, &request)
+        })
+        .await
     } else {
         response
     }
@@ -857,6 +899,104 @@ profiles:
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
         assert_eq!(error.param.as_deref(), Some("input"));
         assert!(error.message.contains("3000"));
+    }
+
+    #[test]
+    fn a_british_voice_leaves_the_language_to_the_model() {
+        let request = parse(json!({"model": "m", "input": "Hi.", "voice": "bf_emma"})).unwrap();
+        assert_eq!(
+            native_extract_body(&request),
+            json!({"items": [{"text": "Hi."}], "params": {"options": {"voice": "bf_emma"}}})
+        );
+    }
+
+    #[test]
+    fn a_refusal_names_the_option_it_is_about_only_when_sent() {
+        let both =
+            parse(json!({"model": "m", "input": "x", "voice": "alloy", "speed": 1.5})).unwrap();
+        let none = parse(json!({"model": "m", "input": "x"})).unwrap();
+        for (message, request, param) in [
+            (
+                "unknown Kokoro voice 'alloy'; available voices: af_heart",
+                &both,
+                Some("voice"),
+            ),
+            (
+                "speed must be a number from 0.8 to 1.2",
+                &both,
+                Some("speed"),
+            ),
+            ("Speed must be a number", &both, Some("speed")),
+            ("unknown Kokoro voice 'alloy'", &none, None),
+            ("speed must be a number", &none, None),
+            ("available voices: af_heart; speedy", &both, None),
+            ("Kokoro text-to-speech does not accept labels", &both, None),
+        ] {
+            assert_eq!(refused_option(message, request), param, "{message}");
+        }
+    }
+
+    #[test]
+    fn an_item_refusal_of_an_option_names_it() {
+        let request = parse(json!({"model": "m", "input": "x", "voice": "alloy"})).unwrap();
+        let item = json!({
+            "data": {},
+            "error": {"code": "INVALID_INPUT", "message": "unknown Kokoro voice 'alloy'"},
+        });
+        let Err(SpeechOutcome::Refused(error)) =
+            format_speech_response(item.as_object().unwrap(), &request)
+        else {
+            panic!("an item error must be refused");
+        };
+        assert_eq!(error.param.as_deref(), Some("voice"));
+    }
+
+    #[tokio::test]
+    async fn worker_refusals_through_the_queue_name_the_field() {
+        for (code, message, fields, param) in [
+            (
+                "INVALID_INPUT",
+                "unknown Kokoro voice 'alloy'; available voices: af_heart, bf_emma",
+                json!({"voice": "alloy"}),
+                Some("voice"),
+            ),
+            (
+                "INVALID_INPUT",
+                "speed must be a number from 0.8 to 1.2",
+                json!({"speed": 1.5}),
+                Some("speed"),
+            ),
+            (
+                "INPUT_TOO_LONG",
+                "text has 3001 characters; the limit at speed 1 is 3000",
+                json!({}),
+                Some("input"),
+            ),
+            (
+                "INVALID_INPUT",
+                "unknown Kokoro voice 'af_heart'",
+                json!({}),
+                None,
+            ),
+        ] {
+            let gateway = TestGateway::new(&[SPEECH_MODEL]).await;
+            gateway
+                .add_verified_worker("local-1", LOCAL_LANE, &["acme/speech"])
+                .await;
+            gateway.dispatcher.fail_extract_items(code, message);
+            let mut body = json!({"model": "acme/speech", "input": "Hello."});
+            body.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let response = post(&gateway, body).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{message}");
+            let body = to_bytes(response.into_body(), 8192).await.unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"]["type"], "invalid_request_error", "{message}");
+            assert_eq!(body["error"]["message"], message);
+            assert_eq!(body["error"]["param"].as_str(), param, "{message}");
+            assert_eq!(gateway.dispatcher.dispatched().len(), 1);
+        }
     }
 
     #[tokio::test]

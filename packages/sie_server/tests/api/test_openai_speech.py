@@ -128,6 +128,15 @@ class TestSpeechSuccess:
         assert response.headers["content-type"] == "audio/wav"
         assert extract_mock.await_args.kwargs["options"] == {}
 
+    def test_a_british_voice_leaves_the_language_to_the_model(
+        self, client: TestClient, extract_mock: AsyncMock
+    ) -> None:
+        response = _post(client, voice="bf_emma")
+
+        assert response.status_code == 200
+        # No lang: the model derives it from the voice (Kokoro reads "b..." voices as British English).
+        assert extract_mock.await_args.kwargs["options"] == {"voice": "bf_emma"}
+
     def test_pcm_is_the_wav_samples_without_the_header(self, client: TestClient) -> None:
         response = _post(client, response_format="pcm", voice="af_heart", speed=1)
 
@@ -272,15 +281,46 @@ class TestSpeechValidation:
         assert response.status_code == 400
         assert response.json()["error"]["param"] == "model"
 
-    def test_model_refusal_of_an_option_is_a_400(self, client: TestClient, extract_mock: AsyncMock) -> None:
-        extract_mock.side_effect = InvalidInputError("unknown Kokoro voice 'alloy'; available voices: af_heart")
+    @pytest.mark.parametrize(
+        ("message", "fields", "param"),
+        [
+            ("unknown Kokoro voice 'alloy'; available voices: af_heart", {"voice": "alloy"}, "voice"),
+            ("speed must be a number from 0.8 to 1.2", {"speed": 1.5}, "speed"),
+            ("Speed must be a number", {"voice": "af_heart", "speed": 1.5}, "speed"),
+            # Named options the request did not send, or no option at all, stay unnamed.
+            ("unknown Kokoro voice 'af_heart'", {}, None),
+            ("available voices: af_heart; speedy", {"voice": "x", "speed": 1.5}, None),
+            ("Kokoro text-to-speech does not accept labels", {"voice": "af_heart"}, None),
+        ],
+    )
+    def test_model_refusal_of_an_option_names_it(
+        self,
+        client: TestClient,
+        extract_mock: AsyncMock,
+        message: str,
+        fields: dict[str, Any],
+        param: str | None,
+    ) -> None:
+        extract_mock.side_effect = InvalidInputError(message)
 
-        response = _post(client, voice="alloy")
+        response = _post(client, **fields)
 
         assert response.status_code == 400
         error = response.json()["error"]
         assert error["type"] == "invalid_request_error"
-        assert "alloy" in error["message"]
+        assert error["message"] == message
+        assert error["param"] == param
+
+    def test_item_refusal_of_an_option_names_it(self, client: TestClient, extract_mock: AsyncMock) -> None:
+        extract_mock.return_value = WorkerResult(
+            output=_output({}, ExtractItemError(code="INVALID_INPUT", message="unknown Kokoro voice 'alloy'")),
+            timing=RequestTiming(),
+        )
+
+        response = _post(client, voice="alloy")
+
+        assert response.status_code == 400
+        assert response.json()["error"]["param"] == "voice"
 
     def test_item_refusal_is_a_400_on_input(self, client: TestClient, extract_mock: AsyncMock) -> None:
         extract_mock.return_value = WorkerResult(

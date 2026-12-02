@@ -21,9 +21,11 @@ alignment is built for a single row. Items in a batch, and the chunks of an
 item, therefore run one after another.
 
 Runtime options are ``voice`` (default ``af_heart``), ``speed`` (0.5 to 2.0,
-default 1.0) and ``lang``: ``a`` (American English, the default) or ``b``
-(British English), also spelled ``en-us`` and ``en-gb``. Other Kokoro languages
-need G2P packages that the bundle does not ship.
+default 1.0) and ``lang``: ``a`` (American English) or ``b`` (British English),
+also spelled ``en-us`` and ``en-gb``. Without ``lang``, the first letter of the
+voice id picks it (``bf_emma`` is British, ``af_heart`` American), and voices of
+other languages are read as American English. Other Kokoro languages need G2P
+packages that the bundle does not ship.
 
 An item longer than ``max_chars_per_item`` characters (scaled down for speeds
 below 1.0), or whose audio would exceed ``max_audio_ms``, fails on its own with
@@ -376,7 +378,8 @@ def _parse_options(options: dict[str, Any] | None, voices: dict[str, Path]) -> t
     ):
         raise InvalidInputError(f"speed must be a number from {MIN_SPEED} to {MAX_SPEED}")
 
-    raw_lang = options.get("lang", DEFAULT_LANG)
+    # Kokoro voice ids start with their language code: "bf_emma" is British.
+    raw_lang = options.get("lang", voice[0] if voice[0] in _LANGS else DEFAULT_LANG)
     lang = _LANGS.get(raw_lang.strip().lower()) if isinstance(raw_lang, str) else None
     if lang is None:
         raise InvalidInputError(f"lang must be one of {', '.join(sorted(_LANGS))}; got {raw_lang!r}")

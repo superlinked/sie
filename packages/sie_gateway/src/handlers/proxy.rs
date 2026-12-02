@@ -11925,6 +11925,17 @@ pub(crate) fn is_openai_compat_inner_request_header(name: &str) -> bool {
 /// text, never request content or raw upstream internals); unparseable
 /// bodies fall back to a generic message, never the raw bytes.
 pub(crate) async fn translate_inner_compat_error(resp: Response) -> Response {
+    translate_inner_compat_error_with_param(resp, |_, _, _| None).await
+}
+
+/// [`translate_inner_compat_error`], with the OpenAI ``param`` chosen by
+/// ``param_for`` from the status, the inner SIE code and the inner message.
+/// A route uses it when it knows which of its request fields an inner refusal
+/// is about.
+pub(crate) async fn translate_inner_compat_error_with_param(
+    resp: Response,
+    param_for: impl FnOnce(StatusCode, &str, &str) -> Option<&'static str>,
+) -> Response {
     // Deliberately NOT [`MAX_COMPAT_RESPONSE_BODY`]. This buffers an ERROR
     // envelope — a code and a sanitized message, kilobytes at the outside — so
     // 16 MiB is already orders of magnitude above any real body here and the
@@ -11957,7 +11968,8 @@ pub(crate) async fn translate_inner_compat_error(resp: Response) -> Response {
         .and_then(|m| m.as_str())
         .unwrap_or("internal server error")
         .to_string();
-    let mut body = embeddings_error(&sie_code, None, message);
+    let param = param_for(status, &sie_code, &message);
+    let mut body = embeddings_error(&sie_code, param, message);
     // The inner `MODEL_NOT_FOUND` was built by this gateway for the same
     // caller, so its `suggestions` are already limited to ids that caller may
     // list. Carry them over; anything that is not a list of strings is dropped.

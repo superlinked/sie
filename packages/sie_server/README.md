@@ -770,9 +770,12 @@ with SIEClient("http://localhost:8080") as client:
 
 Options are `voice` (default `af_heart`; any voice file of the pinned
 checkpoint, such as `am_adam` or `bf_emma`), `speed` (0.5 to 2.0, default 1.0)
-and `lang`: `a` or `en-us` for American English (the default), `b` or `en-gb`
-for British English. Other Kokoro languages are not served. An unknown voice or
-option is an `INVALID_INPUT` error; `labels` and `output_schema` are rejected.
+and `lang`: `a` or `en-us` for American English, `b` or `en-gb` for British
+English. Without `lang`, the voice id's first letter picks it, so `bf_emma` is
+read as British English and `af_heart` as American; voices of other languages
+are read as American English. Other Kokoro languages are not served. An unknown
+voice or option is an `INVALID_INPUT` error; `labels` and `output_schema` are
+rejected.
 
 One item may hold up to 3,000 characters at speed 1.0, fewer below it, and its
 audio may last up to four minutes; a longer item fails alone with
@@ -796,9 +799,10 @@ curl http://localhost:8080/v1/audio/speech \
 `mp3`) or `pcm`, the same audio as raw 16-bit little-endian mono samples at
 24 kHz. Other formats, `instructions` and `stream_format: "sse"` are refused
 with a `400` that names what is supported, as is a voice or text the model
-refuses. OpenAI voice names such as `alloy` are not mapped; use the model's
-own ids. The route sets no `lang`, so the model uses its default (American
-English for Kokoro).
+refuses; its `param` is `voice` or `speed` when the model's message names that
+option, and `input` for a text over the model's length limit. OpenAI voice
+names such as `alloy` are not mapped; use the model's own ids. The route sets
+no `lang`, so the model picks the language (for Kokoro, from the voice id).
 
 Text becomes phonemes through misaki's English lexicon. A word outside it, such
 as a rare name or an invented word, is read by the `cisco-ai/mini-bart-g2p`
