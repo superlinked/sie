@@ -1689,6 +1689,10 @@ class SIEAsyncClient:
 
         # Parse results and inject timing into each
         results = parse_encode_results(response_data["items"])
+        response_model = response_data.get("model")
+        if isinstance(response_model, str) and response_model:
+            for result in results:
+                result["model"] = response_model
         if timing:
             for result in results:
                 result["timing"] = timing
@@ -3604,6 +3608,10 @@ class SIEAsyncClient:
         response_data = parse_terminal_msgpack_object(response, owner="extract")
 
         results = parse_extract_results(response_data["items"])
+        response_model = response_data.get("model")
+        if isinstance(response_model, str) and response_model:
+            for result in results:
+                result["model"] = response_model
         attach_request_metadata(results, response.headers, response_data)
         # Same positional contract as encode: ``results[0]`` below and
         # index-based reassembly in batch callers both assume one result per

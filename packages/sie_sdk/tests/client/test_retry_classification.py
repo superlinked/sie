@@ -535,6 +535,7 @@ async def test_async_incomplete_batch_keeps_returned_results(stub: _StubServer) 
             "objects": [],
             "id": "b",
             "error": {"code": "INPUT_TOO_LONG", "message": "too long"},
+            "model": "m",
         }
     ]
 
