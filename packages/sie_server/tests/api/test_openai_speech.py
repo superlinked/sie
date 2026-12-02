@@ -185,6 +185,9 @@ class TestSpeechValidation:
             ({"response_format": "aac"}, "response_format", "unsupported_field"),
             ({"response_format": "flac"}, "response_format", "unsupported_field"),
             ({"response_format": "ogg"}, "response_format", "invalid_request"),
+            ({"response_format": []}, "response_format", "invalid_request"),
+            ({"response_format": {}}, "response_format", "invalid_request"),
+            ({"response_format": ["mp3"]}, "response_format", "invalid_request"),
             ({"instructions": "Speak slowly."}, "instructions", "unsupported_field"),
             ({"stream_format": "sse"}, "stream_format", "unsupported_field"),
             ({"stream": True}, "stream", "unsupported_field"),
@@ -322,7 +325,11 @@ class TestSpeechValidation:
         assert response.status_code == 400
         assert response.json()["error"]["param"] == "voice"
 
-    def test_item_refusal_is_a_400_on_input(self, client: TestClient, extract_mock: AsyncMock) -> None:
+    @pytest.mark.parametrize("options", [{}, {"speed": 1.0}, {"voice": "af_heart", "speed": 1.0}])
+    def test_item_refusal_is_a_400_on_input(
+        self, client: TestClient, extract_mock: AsyncMock, options: dict[str, Any]
+    ) -> None:
+        # The length refusal names the speed it was measured at; it is still about the input.
         extract_mock.return_value = WorkerResult(
             output=_output(
                 {},
@@ -333,7 +340,7 @@ class TestSpeechValidation:
             timing=RequestTiming(),
         )
 
-        response = _post(client)
+        response = _post(client, **options)
 
         assert response.status_code == 400
         error = response.json()["error"]

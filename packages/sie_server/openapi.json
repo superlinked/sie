@@ -846,9 +846,6 @@
           "200": {
             "description": "The speech audio: a WAV file, or raw 16-bit little-endian PCM samples",
             "content": {
-              "application/json": {
-                "schema": {}
-              },
               "audio/wav": {
                 "schema": {
                   "type": "string",

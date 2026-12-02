@@ -373,8 +373,14 @@ fn format_speech_response(
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or("the model could not synthesize this input");
+        // A length refusal is about the input even when its message names an option.
+        let param = if error.get("code").and_then(Value::as_str) == Some("INPUT_TOO_LONG") {
+            "input"
+        } else {
+            refused_option(message, request).unwrap_or("input")
+        };
         return Err(SpeechOutcome::Refused(SpeechError::invalid(
-            Some(refused_option(message, request).unwrap_or("input")),
+            Some(param),
             message,
         )));
     }
@@ -886,19 +892,27 @@ profiles:
 
     #[test]
     fn an_item_refusal_is_a_400_on_input() {
-        let request = parse(json!({"model": "m", "input": "x"})).unwrap();
+        // The length refusal names the speed it was measured at; it is still
+        // about the input, whichever options the request sent.
         let item = json!({
             "data": {},
             "error": {"code": "INPUT_TOO_LONG", "message": "text has 3001 characters; the limit at speed 1 is 3000"},
         });
-        let Err(SpeechOutcome::Refused(error)) =
-            format_speech_response(item.as_object().unwrap(), &request)
-        else {
-            panic!("an item error must be refused");
-        };
-        assert_eq!(error.status, StatusCode::BAD_REQUEST);
-        assert_eq!(error.param.as_deref(), Some("input"));
-        assert!(error.message.contains("3000"));
+        for body in [
+            json!({"model": "m", "input": "x"}),
+            json!({"model": "m", "input": "x", "speed": 1.0}),
+            json!({"model": "m", "input": "x", "voice": "af_heart", "speed": 1.0}),
+        ] {
+            let request = parse(body.clone()).unwrap();
+            let Err(SpeechOutcome::Refused(error)) =
+                format_speech_response(item.as_object().unwrap(), &request)
+            else {
+                panic!("an item error must be refused");
+            };
+            assert_eq!(error.status, StatusCode::BAD_REQUEST);
+            assert_eq!(error.param.as_deref(), Some("input"), "{body}");
+            assert!(error.message.contains("3000"));
+        }
     }
 
     #[test]
@@ -970,6 +984,12 @@ profiles:
                 "INPUT_TOO_LONG",
                 "text has 3001 characters; the limit at speed 1 is 3000",
                 json!({}),
+                Some("input"),
+            ),
+            (
+                "INPUT_TOO_LONG",
+                "text has 3001 characters; the limit at speed 1 is 3000",
+                json!({"speed": 1.0}),
                 Some("input"),
             ),
             (

@@ -184,7 +184,7 @@ def test_openapi_speech_contract() -> None:
     assert schema["properties"]["response_format"]["enum"] == ["wav", "pcm"]
     assert schema["properties"]["speed"]["minimum"] == 0.5
     assert schema["properties"]["speed"]["maximum"] == 2.0
-    assert set(operation["responses"]["200"]["content"]) >= {"audio/wav", "audio/pcm"}
+    assert set(operation["responses"]["200"]["content"]) == {"audio/wav", "audio/pcm"}
 
 
 def test_openapi_documents_media_bytes_as_base64_strings() -> None:

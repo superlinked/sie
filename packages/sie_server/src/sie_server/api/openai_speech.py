@@ -189,8 +189,9 @@ def _parse_speech_request(body: bytes) -> _SpeechRequest:
         raise _SpeechRequestError("field 'voice' must be a non-empty string voice id", param="voice")
 
     response_format = fields.get("response_format", "wav")
-    if response_format not in _RESPONSE_FORMATS:
-        code = "unsupported_field" if response_format in _OPENAI_ONLY_FORMATS else "invalid_request"
+    if not isinstance(response_format, str) or response_format not in _RESPONSE_FORMATS:
+        openai_only = isinstance(response_format, str) and response_format in _OPENAI_ONLY_FORMATS
+        code = "unsupported_field" if openai_only else "invalid_request"
         raise _SpeechRequestError(
             "response_format must be wav or pcm (24 kHz 16-bit little-endian mono)",
             param="response_format",
@@ -263,7 +264,7 @@ def _speech_response(wav: bytes, response_format: str, headers: dict[str, str]) 
     return Response(content=body, media_type=_RESPONSE_FORMATS[response_format], headers=headers)
 
 
-@router.post("/audio/speech", response_model=None, openapi_extra=_SPEECH_OPENAPI)
+@router.post("/audio/speech", response_model=None, response_class=Response, openapi_extra=_SPEECH_OPENAPI)
 async def create_speech(
     http_request: Request,
     x_machine_profile: Annotated[str | None, Header(alias="X-SIE-MACHINE-PROFILE")] = None,
@@ -338,13 +339,11 @@ async def create_speech(
             if isinstance(item_error, dict):
                 # The model refused this text, for example as longer than its limit.
                 message = str(item_error.get("message") or "the model could not synthesize this input")
+                code = str(item_error.get("code") or ErrorCode.INVALID_INPUT.value)
+                param = "input" if code == ErrorCode.INPUT_TOO_LONG.value else _refused_option(message, raw_options)
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={
-                        "code": str(item_error.get("code") or ErrorCode.INVALID_INPUT.value),
-                        "message": message,
-                        "param": _refused_option(message, raw_options) or "input",
-                    },
+                    detail={"code": code, "message": message, "param": param or "input"},
                 )
             data = output[0].get("data")
             if not isinstance(data, dict) or "audio" not in data:
