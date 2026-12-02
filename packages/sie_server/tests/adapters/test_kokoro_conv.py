@@ -17,10 +17,14 @@ from torch.nn.utils import weight_norm
 @pytest.fixture(autouse=True)
 def _restore_cudnn_flags() -> Iterator[None]:
     benchmark = torch.backends.cudnn.benchmark
+    legacy_tf32 = torch.backends.cudnn.allow_tf32
     conv = torch.backends.cudnn.conv.fp32_precision
     rnn = torch.backends.cudnn.rnn.fp32_precision
     yield
     torch.backends.cudnn.benchmark = benchmark
+    # The legacy flag is stored apart from the precision settings; restore it
+    # first, or a later read of it (and ``cudnn.flags()``) raises.
+    torch.backends.cudnn.allow_tf32 = legacy_tf32
     torch.backends.cudnn.conv.fp32_precision = conv
     torch.backends.cudnn.rnn.fp32_precision = rnn
 
