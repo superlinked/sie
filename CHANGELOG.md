@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.11.6](https://github.com/superlinked/sie/compare/v0.11.5...v0.11.6) (2026-12-02)
+
+
+### Features
+
+* **models:** add fastino/gliner2.5-multi-v1 ([#1027](https://github.com/superlinked/sie/issues/1027)) ([5141374](https://github.com/superlinked/sie/commit/5141374dd55c5259c4aecc9386e9cfa4cc81ef89))
+* **models:** add perplexity-ai/pplx-decider-v1.3 ([#1026](https://github.com/superlinked/sie/issues/1026)) ([22bea94](https://github.com/superlinked/sie/commit/22bea94b731ed8e34e982a148798931ace5c89da))
+* **server:** restore declared tokenizer dependencies through the model cache ([#1099](https://github.com/superlinked/sie/issues/1099)) ([f4cffc1](https://github.com/superlinked/sie/commit/f4cffc10b52e283873fd030cc289791b4decf608))
+
+
+### Bug Fixes
+
+* **sdk:** keep the response model on async encode and extract results ([#1067](https://github.com/superlinked/sie/issues/1067)) ([d16df39](https://github.com/superlinked/sie/commit/d16df39cf4bfe520ea7e0399166cf5721fc206ae))
+* **server:** let a model override the Hub download ignore list ([#1098](https://github.com/superlinked/sie/issues/1098)) ([321c60b](https://github.com/superlinked/sie/commit/321c60b3049978a152e00d12e8a2ce39b20780d3))
+
 ## [0.11.5](https://github.com/superlinked/sie/compare/v0.11.4...v0.11.5) (2026-12-01)
 
 
