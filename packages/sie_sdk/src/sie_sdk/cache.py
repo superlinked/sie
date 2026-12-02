@@ -59,6 +59,9 @@ HF_TOKENIZER_ASSET_PATTERNS = [
 ]
 """Config and tokenizer files a load reads from an auxiliary repository."""
 
+# A vocabulary file that is complete on its own; a BPE vocab.json also needs merges.txt.
+_TOKENIZER_VOCABULARY_PATTERNS = ("tokenizer.json", "*.model", "vocab.txt", "*.tiktoken")
+
 _COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 
 
@@ -196,6 +199,15 @@ def _holds_only_tokenizer_assets(snapshot: Path) -> bool:
     return True
 
 
+def _holds_tokenizer_assets(snapshot: Path) -> bool:
+    """Return True when a snapshot holds a model config and a complete tokenizer vocabulary."""
+    names = {entry.name for entry in snapshot.iterdir() if entry.is_file()}
+    has_vocabulary = {"vocab.json", "merges.txt"} <= names or any(
+        fnmatchcase(name, pattern) for name in names for pattern in _TOKENIZER_VOCABULARY_PATTERNS
+    )
+    return "config.json" in names and has_vocabulary
+
+
 def _is_cache_hit(
     model_id: str,
     config: CacheConfig,
@@ -207,10 +219,18 @@ def _is_cache_hit(
     """Return True when the local cache satisfies one ``ensure_model_cached`` request.
 
     A request for the whole repository is not satisfied by a snapshot that an
-    asset-only restore (:data:`HF_TOKENIZER_ASSET_PATTERNS`) may have written.
+    asset-only restore (:data:`HF_TOKENIZER_ASSET_PATTERNS`) may have written,
+    and an asset-only request is satisfied only by a snapshot that holds
+    ``config.json`` and a complete vocabulary, so an interrupted restore is
+    completed by the next tier.
     """
     if not is_model_cached(model_id, config, revision=revision, required_files=required_files):
         return False
+    if allow_patterns == HF_TOKENIZER_ASSET_PATTERNS:
+        return any(
+            snapshot.is_dir() and _holds_tokenizer_assets(snapshot)
+            for snapshot in _cached_snapshots(model_id, config, revision)
+        )
     if allow_patterns is not None or required_files is not None:
         return True
     return any(

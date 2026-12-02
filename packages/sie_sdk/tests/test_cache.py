@@ -926,6 +926,62 @@ def test_filtered_request_accepts_a_tokenizer_asset_snapshot(tmp_path: Path, req
     assert result == tmp_path / "models--org--model"
 
 
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"tokenizer_config.json": b"{}", "spm.model": b"sp"},
+        {"config.json": b"{}", "tokenizer_config.json": b"{}"},
+        {"config.json": b"{}", "vocab.json": b"{}"},
+    ],
+    ids=["no-config", "no-vocabulary", "bpe-without-merges"],
+)
+def test_asset_request_completes_an_interrupted_asset_snapshot(tmp_path: Path, files: dict[str, bytes]) -> None:
+    _snapshot(tmp_path, files)
+    config = CacheConfig(local_cache=tmp_path, hf_fallback=True)
+
+    with patch("huggingface_hub.snapshot_download") as download:
+        result = ensure_model_cached(
+            "org/model", config, revision=DEPENDENCY_REVISION, allow_patterns=HF_TOKENIZER_ASSET_PATTERNS
+        )
+
+    assert result == tmp_path / "models--org--model"
+    download.assert_called_once()
+    assert download.call_args.kwargs["allow_patterns"] == HF_TOKENIZER_ASSET_PATTERNS
+
+
+@pytest.mark.parametrize(
+    "vocabulary",
+    [{"spm.model": b"sp"}, {"vocab.txt": b"a"}, {"tokenizer.json": b"{}"}, {"vocab.json": b"{}", "merges.txt": b"a"}],
+)
+def test_asset_request_accepts_a_snapshot_with_config_and_vocabulary(
+    tmp_path: Path, vocabulary: dict[str, bytes]
+) -> None:
+    _snapshot(tmp_path, {"config.json": b"{}", **vocabulary})
+    config = CacheConfig(local_cache=tmp_path, hf_fallback=True)
+
+    with patch("huggingface_hub.snapshot_download", side_effect=AssertionError("Hub must not be contacted")):
+        result = ensure_model_cached(
+            "org/model", config, revision=DEPENDENCY_REVISION, allow_patterns=HF_TOKENIZER_ASSET_PATTERNS
+        )
+
+    assert result == tmp_path / "models--org--model"
+
+
+def test_interrupted_asset_snapshot_is_used_with_a_warning_when_offline(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    _snapshot(tmp_path, {"config.json": b"{}"})
+    config = CacheConfig(local_cache=tmp_path, hf_fallback=True)
+
+    with patch("huggingface_hub.snapshot_download", side_effect=OSError("offline")), caplog.at_level("WARNING"):
+        result = ensure_model_cached(
+            "org/model", config, revision=DEPENDENCY_REVISION, allow_patterns=HF_TOKENIZER_ASSET_PATTERNS
+        )
+
+    assert result == tmp_path / "models--org--model"
+    assert "org/model" in caplog.text
+
+
 @pytest.mark.parametrize("extra", ["model.safetensors", "gliner_config.json", "1_Pooling/config.json"])
 def test_snapshot_with_any_other_file_is_a_whole_repository_hit(tmp_path: Path, extra: str) -> None:
     _snapshot(tmp_path, {**ASSETS, extra: b"x"})
