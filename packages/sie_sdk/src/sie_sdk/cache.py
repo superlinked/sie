@@ -226,6 +226,7 @@ def ensure_model_cached(
     *,
     allow_patterns: list[str] | None = None,
     required_files: list[str] | None = None,
+    ignore_patterns: list[str] | None = None,
 ) -> Path:
     """Ensure model weights are in local cache.
 
@@ -242,6 +243,10 @@ def ensure_model_cached(
             cluster cache lookup and population remain unchanged.
         required_files: Files required for a local or cluster hit. A partial
             snapshot continues through the existing fallback tiers.
+        ignore_patterns: Optional replacement for the default ignore list of
+            Hub downloads, used exactly as given (``[]`` downloads every file).
+            None keeps the default list. Like ``allow_patterns``, it filters
+            Hub downloads only.
 
     Returns:
         Path to cached model in local cache.
@@ -283,7 +288,9 @@ def ensure_model_cached(
     if config.hf_fallback:
         logger.info("Downloading %s from HuggingFace Hub", model_id)
         try:
-            return _download_from_huggingface(model_id, config, revision, allow_patterns=allow_patterns)
+            return _download_from_huggingface(
+                model_id, config, revision, allow_patterns=allow_patterns, ignore_patterns=ignore_patterns
+            )
         except GatedModelError:
             raise
         except Exception as error:
@@ -455,6 +462,7 @@ def _download_from_huggingface(
     revision: str | None = None,
     *,
     allow_patterns: list[str] | None = None,
+    ignore_patterns: list[str] | None = None,
 ) -> Path:
     """Download model from HuggingFace Hub to local cache.
 
@@ -466,6 +474,8 @@ def _download_from_huggingface(
         config: Cache configuration.
         revision: Specific model revision.
         allow_patterns: Optional file filter passed to snapshot_download.
+        ignore_patterns: Ignore list passed to snapshot_download instead of
+            the default one. None selects the default list.
 
     Returns:
         Path to the model in local cache.
@@ -492,7 +502,9 @@ def _download_from_huggingface(
             token=token,
             cache_dir=str(config.local_cache),  # Points to HF_HOME/hub
             allow_patterns=allow_patterns,
-            ignore_patterns=_get_hf_ignore_patterns(model_id, revision, token),
+            ignore_patterns=(
+                _get_hf_ignore_patterns(model_id, revision, token) if ignore_patterns is None else ignore_patterns
+            ),
         )
         return _get_model_cache_path(model_id, config)
 

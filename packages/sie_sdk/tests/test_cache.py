@@ -12,6 +12,8 @@ from huggingface_hub.errors import (
     RepositoryNotFoundError,
 )
 from sie_sdk.cache import (
+    HF_IGNORE_PATTERNS,
+    HF_LEGACY_WEIGHT_PATTERNS,
     HF_TOKENIZER_ASSET_PATTERNS,
     CacheConfig,
     _download_directory,
@@ -800,6 +802,32 @@ def test_hub_download_pattern_filter_is_optional_and_forwarded(
     assert download.call_args.kwargs["revision"] == revision
     assert download.call_args.kwargs["cache_dir"] == str(tmp_path)
     assert download.call_args.kwargs.get("allow_patterns") == allow_patterns
+
+
+@pytest.mark.parametrize(
+    ("has_safetensors", "expected"),
+    [(False, HF_IGNORE_PATTERNS), (True, HF_IGNORE_PATTERNS + HF_LEGACY_WEIGHT_PATTERNS)],
+)
+def test_hub_download_uses_default_ignore_patterns(
+    tmp_path: Path, offline_hf_metadata: MagicMock, has_safetensors: bool, expected: list[str]
+) -> None:
+    offline_hf_metadata.return_value = has_safetensors
+    with patch("huggingface_hub.snapshot_download") as download:
+        ensure_model_cached("org/model", CacheConfig(local_cache=tmp_path), revision="a" * 40)
+    assert download.call_args.kwargs["ignore_patterns"] == expected
+
+
+@pytest.mark.parametrize("ignore_patterns", [[], ["*.bin"], ["docs/*", "*.md"]])
+def test_hub_download_ignore_patterns_replace_the_default_list(
+    tmp_path: Path, offline_hf_metadata: MagicMock, ignore_patterns: list[str]
+) -> None:
+    offline_hf_metadata.return_value = True
+    with patch("huggingface_hub.snapshot_download") as download:
+        ensure_model_cached(
+            "org/model", CacheConfig(local_cache=tmp_path), revision="a" * 40, ignore_patterns=ignore_patterns
+        )
+    assert download.call_args.kwargs["ignore_patterns"] == ignore_patterns
+    offline_hf_metadata.assert_not_called()
 
 
 @pytest.mark.parametrize("revision", [None, "a" * 40])

@@ -93,6 +93,17 @@ Docker images are bundle-specific so dependency-incompatible model families stay
 the `:transformers` profiles of LightOnOCR-3, LightOnOCR-2, and GLM-OCR, the GLiNER2.5-Decide models, and the TopK-Embed-V1 models; the
 `default` image intentionally does not advertise them.
 
+A native `pip install` leaves out the model packages that a bundle lists by direct URL, such as the spaCy English
+model and the letter-to-sound snapshot that Kokoro-82M uses. The server fetches them on first load, which needs network
+access and a writable environment. To install them up front, for example for offline use, run:
+
+```bash
+sie-server resolve-deps -m hexgrad/Kokoro-82M --cpu > sie-model-requirements.txt
+pip install -r sie-model-requirements.txt
+```
+
+Pass a comma-separated list to `-m` for several models, or `-b <bundle>` for a whole bundle.
+
 ```bash
 # in a second terminal
 curl http://localhost:8080/readyz   # expect: ok

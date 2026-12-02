@@ -339,7 +339,9 @@ class ModelLoader:
                         evicted,
                     )
 
-            cached_path = ensure_model_cached(model_id, cache_config, revision=config.hf_revision)
+            cached_path = ensure_model_cached(
+                model_id, cache_config, revision=config.hf_revision, ignore_patterns=config.hf_ignore_patterns
+            )
             if self._disk_cache is not None:
                 self._touch_disk_locked(model_id)
             logger.debug("Model %s available at %s", model_id, cached_path)

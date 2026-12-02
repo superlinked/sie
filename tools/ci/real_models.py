@@ -140,6 +140,8 @@ def weights_manifest(models_dir: Path = MODELS_DIR) -> dict[str, dict[str, Any]]
             "hf_revision": config.get("hf_revision"),
             "hf_tokenizer_dependencies": config.get("hf_tokenizer_dependencies") or {},
         }
+        if config.get("hf_ignore_patterns") is not None:
+            manifest[model]["hf_ignore_patterns"] = config["hf_ignore_patterns"]
     return manifest
 
 

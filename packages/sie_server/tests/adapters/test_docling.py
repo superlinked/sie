@@ -6,10 +6,27 @@ from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
+import yaml
 from docling.datamodel.base_models import ConversionStatus, InputFormat
 from docling_core.types.doc import DocItemLabel, DoclingDocument, TableCell, TableData
-from sie_server.adapters.docling.adapter import DoclingAdapter
+from huggingface_hub.utils import filter_repo_objects
+from sie_sdk.cache import HF_IGNORE_PATTERNS, HF_LEGACY_WEIGHT_PATTERNS
+from sie_server.adapters.docling.adapter import _RAPIDOCR_PP_OCRV4_DETECTOR, DoclingAdapter
+from sie_server.config.model import ModelConfig
 from sie_server.types.inputs import Item
+
+DOCLING_CONFIG = Path(__file__).resolve().parents[2] / "models" / "docling.yaml"
+
+
+def test_catalog_download_keeps_the_ocr_detector() -> None:
+    config = ModelConfig.model_validate(yaml.safe_load(DOCLING_CONFIG.read_text(encoding="utf-8")))
+    ignore_patterns = (
+        HF_IGNORE_PATTERNS + HF_LEGACY_WEIGHT_PATTERNS
+        if config.hf_ignore_patterns is None
+        else config.hf_ignore_patterns
+    )
+    detector = _RAPIDOCR_PP_OCRV4_DETECTOR.as_posix()
+    assert list(filter_repo_objects([detector], ignore_patterns=ignore_patterns)) == [detector]
 
 
 def _make_adapter(*, ocr_factory: Any = None) -> tuple[DoclingAdapter, MagicMock]:

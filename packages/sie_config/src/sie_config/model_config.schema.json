@@ -870,6 +870,22 @@
       "title": "Hf Tokenizer Dependencies",
       "type": "object"
     },
+    "hf_ignore_patterns": {
+      "anyOf": [
+        {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Hf Ignore Patterns"
+    },
     "weights_path": {
       "anyOf": [
         {

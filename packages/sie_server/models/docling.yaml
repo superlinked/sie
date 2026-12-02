@@ -1,6 +1,8 @@
 sie_id: docling
 hf_id: superlinked/docling-artifacts
 hf_revision: 310479be56f3a99a0fea75d930e11eea38bf5ef7
+# RapidOCR models ship only as ONNX files, which the default download ignore list skips.
+hf_ignore_patterns: []
 inputs:
   text: false
   image: true
