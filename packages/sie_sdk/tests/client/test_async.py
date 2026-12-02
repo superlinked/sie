@@ -405,6 +405,7 @@ class TestAsyncEncode:
                 results = await client.encode("requested-model", [{"text": "a"}, {"text": "b"}])
 
         assert [result["model"] for result in results] == ["resolved-model", "resolved-model"]
+        await client.close()
 
 
 class TestAsyncListModels:
@@ -615,6 +616,7 @@ class TestAsyncExtract:
                 results = await client.extract("requested-model", [{"text": "a"}, {"text": "b"}], labels=["person"])
 
         assert [result["model"] for result in results] == ["resolved-model", "resolved-model"]
+        await client.close()
 
 
 class TestAsyncContextManager:
