@@ -589,8 +589,13 @@ def bind_default_ref(model_id: str, revision: str, config: CacheConfig | None = 
             except FileExistsError:
                 return False
             except OSError:
-                with default_ref.open("x") as ref:
-                    ref.write(revision)
+                ref = default_ref.open("x")
+                try:
+                    with ref:
+                        ref.write(revision)
+                except OSError:
+                    default_ref.unlink(missing_ok=True)
+                    raise
     except FileExistsError:
         return False
     except OSError as error:

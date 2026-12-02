@@ -1028,6 +1028,34 @@ def test_bind_default_ref_works_without_hard_link_support(tmp_path: Path) -> Non
     assert ref.read_text() == DEPENDENCY_REVISION
 
 
+def test_bind_default_ref_removes_a_ref_it_could_not_finish_writing(tmp_path: Path) -> None:
+    _snapshot(tmp_path, ASSETS)
+    ref = tmp_path / "models--org--model" / "refs" / "main"
+    config = CacheConfig(local_cache=tmp_path)
+    real_open = Path.open
+
+    def open_with_full_disk(self: Path, mode: str = "r", *args: object, **kwargs: object):
+        handle = real_open(self, mode, *args, **kwargs)
+        if mode != "x":
+            return handle
+        handle.close()
+        broken = MagicMock()
+        broken.__enter__.return_value = broken
+        broken.write.side_effect = OSError("No space left on device")
+        return broken
+
+    with (
+        patch("sie_sdk.cache.os.link", side_effect=OSError("hard links are not supported")),
+        patch.object(Path, "open", open_with_full_disk),
+    ):
+        assert bind_default_ref("org/model", DEPENDENCY_REVISION, config) is False
+
+    assert not ref.exists()
+    with patch("sie_sdk.cache.os.link", side_effect=OSError("hard links are not supported")):
+        assert bind_default_ref("org/model", DEPENDENCY_REVISION, config) is True
+    assert ref.read_text() == DEPENDENCY_REVISION
+
+
 def test_bind_default_ref_reports_a_cache_it_cannot_write(tmp_path: Path) -> None:
     _snapshot(tmp_path, ASSETS)
 
