@@ -289,13 +289,14 @@ pub fn embeddings_error(sie_code: &str, param: Option<&str>, message: impl Into<
     json_openai_error(message, err_type, param, err_code)
 }
 
-const OPENAI_COMPATIBLE_PATHS: [&str; 7] = [
+const OPENAI_COMPATIBLE_PATHS: [&str; 8] = [
     "/v1/chat/completions",
     "/v1/completions",
     "/v1/responses",
     "/v1/embeddings",
     "/v1/models",
     "/v1/audio/transcriptions",
+    "/v1/audio/speech",
     "/v1/moderations",
 ];
 
@@ -303,8 +304,8 @@ const MAX_ERROR_BODY: usize = 1024 * 1024;
 
 /// Whether a path is one of the gateway's OpenAI-compatible routes or below
 /// one: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`,
-/// `/v1/embeddings`, `/v1/models`, `/v1/audio/transcriptions` and
-/// `/v1/moderations`. `/v1/messages` and the SIE-native routes are not.
+/// `/v1/embeddings`, `/v1/models`, `/v1/audio/transcriptions`,
+/// `/v1/audio/speech` and `/v1/moderations`. `/v1/messages` and the SIE-native routes are not.
 pub fn is_openai_path(path: &str) -> bool {
     OPENAI_COMPATIBLE_PATHS.iter().any(|base| {
         path.strip_prefix(base)
@@ -625,7 +626,7 @@ mod tests {
         use axum::Router;
         use tower::ServiceExt;
 
-        const OPENAI_PATHS: [&str; 11] = [
+        const OPENAI_PATHS: [&str; 12] = [
             "/v1/chat/completions",
             "/v1/completions",
             "/v1/responses",
@@ -634,6 +635,7 @@ mod tests {
             "/v1/models",
             "/v1/models/BAAI/bge-m3",
             "/v1/audio/transcriptions",
+            "/v1/audio/speech",
             "/v1/moderations",
             "/v1/chat/completions/chatcmpl_1",
             "/v1/completions/",

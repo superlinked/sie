@@ -32,7 +32,7 @@ pub(crate) const LOCAL_LANE: (&str, &str, &str) = ("default", "l4", "default");
 /// The remote lane's `(pool, machine_profile, bundle)`.
 pub(crate) const REMOTE_LANE: (&str, &str, &str) = ("default", "cpu", "remote");
 
-const DEFAULT_BUNDLE: &str = "name: default\ndefault: true\nadapters:\n  - sie_server.adapters.bert_flash\n  - sie_server.adapters.sglang\n  - sie_server.adapters.whisper.adapter\n  - sie_server.adapters.gliner2.decide\n  - sie_server.adapters.remote.sie\n";
+const DEFAULT_BUNDLE: &str = "name: default\ndefault: true\nadapters:\n  - sie_server.adapters.bert_flash\n  - sie_server.adapters.sglang\n  - sie_server.adapters.whisper.adapter\n  - sie_server.adapters.gliner2.decide\n  - sie_server.adapters.kokoro.adapter\n  - sie_server.adapters.remote.sie\n";
 const REMOTE_BUNDLE: &str =
     "name: remote\npriority: 1\ndefault: false\nadapters:\n  - sie_server.adapters.remote.sie\n";
 

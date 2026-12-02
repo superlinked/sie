@@ -47,6 +47,7 @@ import sie_server
 from sie_server.api.decisions import router as decisions_router
 from sie_server.api.generate import router as generate_router
 from sie_server.api.openai_audio import router as openai_audio_router
+from sie_server.api.openai_speech import router as openai_speech_router
 from sie_server.app.app_state_config import (
     ENV_DEVICES,
     ENV_PINNED_MODELS,
@@ -472,6 +473,7 @@ def openapi_export(
     app_.include_router(models_router)
     app_.include_router(ws_router)
     app_.include_router(openai_audio_router)
+    app_.include_router(openai_speech_router)
     app_.include_router(openai_router)
     app_.include_router(openai_completions_router)
     app_.include_router(systemone_router)

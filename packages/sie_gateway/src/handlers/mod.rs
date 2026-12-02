@@ -9,6 +9,7 @@ pub mod pools;
 pub mod proxy;
 pub mod responses;
 pub mod serving_disclosure;
+pub mod speech;
 pub mod sse;
 pub mod systemone;
 #[cfg(test)]

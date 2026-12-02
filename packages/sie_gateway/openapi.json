@@ -3464,6 +3464,73 @@
         ],
         "type": "object"
       },
+      "OpenAISpeechAudio": {
+        "description": "The binary audio body of `POST /v1/audio/speech`. Documentation only.",
+        "format": "binary",
+        "type": "string"
+      },
+      "OpenAISpeechRequest": {
+        "properties": {
+          "input": {
+            "description": "The text to speak. The model bounds its length.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "model": {
+            "description": "A text-to-speech model, such as `hexgrad/Kokoro-82M`.",
+            "type": "string"
+          },
+          "response_format": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/OpenAISpeechResponseFormat",
+                "description": "Defaults to `wav`."
+              }
+            ]
+          },
+          "speed": {
+            "description": "Defaults to 1.0.",
+            "format": "double",
+            "maximum": 2,
+            "minimum": 0.5,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "stream_format": {
+            "description": "Only `audio`: the whole audio in one response body.",
+            "pattern": "^audio$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "voice": {
+            "description": "A voice id of the model, such as `af_heart`; the model's default when omitted.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "model",
+          "input"
+        ],
+        "type": "object"
+      },
+      "OpenAISpeechResponseFormat": {
+        "description": "Audio formats of `POST /v1/audio/speech`: a WAV file, or raw 24 kHz\n16-bit little-endian mono samples.",
+        "enum": [
+          "wav",
+          "pcm"
+        ],
+        "type": "string"
+      },
       "OpenAITranscriptionRequest": {
         "properties": {
           "file": {
@@ -5153,6 +5220,313 @@
         "security": [],
         "tags": [
           "health"
+        ]
+      }
+    },
+    "/v1/audio/speech": {
+      "post": {
+        "description": "OpenAI-compatible text-to-speech backed by SIE native extract. Sends `input` as one extract item to a text-to-speech model such as hexgrad/Kokoro-82M, with `voice` (a voice id of the model) and `speed` (0.5 to 2.0) as runtime options, and returns the audio as the binary body: a WAV file for response_format=wav (the default) or raw 24 kHz 16-bit little-endian mono samples for pcm. Other formats, `instructions` and streaming are rejected explicitly. The request body is bounded at 64 KiB; the model bounds the input length.",
+        "operationId": "proxy_openai_speech",
+        "parameters": [
+          {
+            "description": "Preferred GPU or machine profile",
+            "in": "header",
+            "name": "X-SIE-MACHINE-PROFILE",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Explicit pool routing override",
+            "in": "header",
+            "name": "X-SIE-Pool",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Client SDK version for skew warnings",
+            "in": "header",
+            "name": "X-SIE-SDK-Version",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Require local serving through a current worker execution fence. A selected remote profile returns 400; no verified local worker returns retryable 503. Duplicate or other values return 400.",
+            "in": "header",
+            "name": "X-SIE-Remote",
+            "required": false,
+            "schema": {
+              "enum": [
+                "forbid"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpenAISpeechRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "audio/pcm": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAISpeechAudio"
+                }
+              },
+              "audio/wav": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAISpeechAudio"
+                }
+              }
+            },
+            "description": "The speech audio",
+            "headers": {
+              "X-Inference-Time": {
+                "description": "Worker-reported inference time in milliseconds",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Payload-Fetch-Time": {
+                "description": "Worker-reported offloaded payload fetch time in milliseconds, when available",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Postprocessing-Time": {
+                "description": "Worker-reported postprocessing time in milliseconds, when available",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Queue-Publish-Time": {
+                "description": "Milliseconds spent publishing work to the queue",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Queue-Time": {
+                "description": "Worker-reported queue time in milliseconds",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Queue-Wait-Time": {
+                "description": "Milliseconds spent waiting for worker results",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Execution-Binding-SHA256": {
+                "description": "Worker-origin runtime-independent SHA-256 binding of the release and deployment route, when available on buffered responses. SSE carries optional execution evidence in the successful terminal event instead of headers.",
+                "schema": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                }
+              },
+              "X-SIE-Execution-Identity-SHA256": {
+                "description": "Worker-origin SHA-256 identity of the immutable release and realized serving resources, when available on buffered responses. SSE carries optional execution evidence in the successful terminal event instead of headers.",
+                "schema": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                }
+              },
+              "X-SIE-Model-Revision": {
+                "description": "Executed bundle/config SHA-256, distinct from the catalog weights revision (for example, a 40-hex Hugging Face commit). Buffered responses only: present when the routing snapshot has a model revision and all successful worker results report its expected config hash. Omitted when evidence is unavailable or mismatched, and always omitted on SSE because headers precede terminal execution evidence.",
+                "schema": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                }
+              },
+              "X-SIE-Request-Id": {
+                "description": "Gateway request id for queue-backed inference",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Server-Version": {
+                "description": "Gateway-compatible server version advertised by this gateway",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Version": {
+                "description": "Gateway package version that handled the request",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Worker": {
+                "description": "Logical queue worker tag that produced the response",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Tokenization-Time": {
+                "description": "Worker-reported tokenization time in milliseconds, when available",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid or unsupported field, a voice or input the model refuses, or a model that does not return speech"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "Model not found"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "Request body too large"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed worker response or gateway internal error; gateway auth enabled but no tokens configured"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "Model load failed",
+            "headers": {
+              "X-SIE-Error-Code": {
+                "description": "SDK-stable gateway or worker error code",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Error-Version": {
+                "description": "Gateway package version associated with the error envelope",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Server-Version": {
+                "description": "Gateway-compatible server version advertised by this gateway",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Version": {
+                "description": "Gateway package version that handled the request",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "Provisioning, queue, loading, or capacity unavailable",
+            "headers": {
+              "Retry-After": {
+                "description": "Suggested retry delay in seconds, when retryable",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Error-Code": {
+                "description": "SDK-stable gateway or worker error code",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Server-Version": {
+                "description": "Gateway-compatible server version advertised by this gateway",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Version": {
+                "description": "Gateway package version that handled the request",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "Result channel closed"
+          }
+        },
+        "tags": [
+          "inference"
         ]
       }
     },
