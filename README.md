@@ -98,8 +98,8 @@ model and the letter-to-sound snapshot that Kokoro-82M uses. The server fetches 
 access and a writable environment. To install them up front, for example for offline use, run:
 
 ```bash
-sie-server resolve-deps -m hexgrad/Kokoro-82M --cpu > requirements.txt
-pip install -r requirements.txt
+sie-server resolve-deps -m hexgrad/Kokoro-82M --cpu > sie-model-requirements.txt
+pip install -r sie-model-requirements.txt
 ```
 
 Pass a comma-separated list to `-m` for several models, or `-b <bundle>` for a whole bundle.
