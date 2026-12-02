@@ -469,6 +469,9 @@ def local_profile_identity(
             "hardware": _execution_hardware(device),
             "engine": engine_config.model_dump(mode="json") if engine_config is not None else None,
         }
+        # Absent unless set, so identities of models on the default download list are unchanged.
+        if config.hf_ignore_patterns is not None:
+            descriptor["hf_ignore_patterns"] = config.hf_ignore_patterns
         encoded = json.dumps(
             descriptor, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
         ).encode()
