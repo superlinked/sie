@@ -5,7 +5,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from sie_sdk.cache import CacheConfig
+from sie_sdk.cache import HF_TOKENIZER_ASSET_PATTERNS, CacheConfig
+from sie_sdk.exceptions import GatedModelError
 from sie_server.config.model import AdapterOptions, ModelConfig, ProfileConfig, Tasks
 from sie_server.config.serving_artifacts import ServingArtifactManifest, canonical_manifest_bytes
 from sie_server.core.model_loader import ModelLoader
@@ -324,3 +325,183 @@ def test_offline_cache_only_derived_snapshot_materializes_without_hub_fallback(t
     finally:
         loader._load_executor.shutdown(wait=True)
         cpu_pool.shutdown(wait=True)
+
+
+def test_ensure_weights_cached_restores_declared_tokenizer_dependencies() -> None:
+    revision = "a" * 40
+    backbone_revision = "c" * 40
+    config = ModelConfig(
+        sie_id="acme/ner",
+        hf_id="acme/ner",
+        hf_revision=revision,
+        hf_tokenizer_dependencies={
+            "acme/ner": revision,
+            "acme/backbone": backbone_revision,
+            "acme/moving": "main",
+        },
+        tasks=Tasks(),
+        profiles={"default": ProfileConfig(adapter_path="mod:Cls", max_batch_tokens=8192)},
+    )
+    cpu_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-cpu")
+    loader = ModelLoader(
+        preprocessor_registry=PreprocessorRegistry(),
+        postprocessor_registry=PostprocessorRegistry(cpu_pool),
+        all_configs={},
+    )
+    cache_config = MagicMock()
+
+    try:
+        with (
+            patch("sie_sdk.cache.get_cache_config", return_value=cache_config),
+            patch("sie_sdk.cache.ensure_model_cached", return_value=Path("/cache/model")) as ensure,
+            patch("sie_sdk.cache.bind_default_ref") as bind,
+        ):
+            loader.ensure_weights_cached(config)
+
+        assert [(entry.args[0], entry.kwargs) for entry in ensure.call_args_list] == [
+            ("acme/ner", {"revision": revision, "ignore_patterns": None}),
+            ("acme/backbone", {"revision": backbone_revision, "allow_patterns": HF_TOKENIZER_ASSET_PATTERNS}),
+            ("acme/moving", {"revision": "main", "allow_patterns": HF_TOKENIZER_ASSET_PATTERNS}),
+        ]
+        assert all(entry.args[1] is cache_config for entry in ensure.call_args_list)
+        bind.assert_called_once_with("acme/backbone", backbone_revision, cache_config)
+    finally:
+        loader._load_executor.shutdown(wait=True)
+        cpu_pool.shutdown(wait=True)
+
+
+def _dependency_loader_and_config() -> tuple[ModelLoader, ThreadPoolExecutor, ModelConfig]:
+    config = ModelConfig(
+        sie_id="acme/ner",
+        hf_id="acme/ner",
+        hf_revision="a" * 40,
+        hf_tokenizer_dependencies={"acme/backbone": "c" * 40},
+        tasks=Tasks(),
+        profiles={"default": ProfileConfig(adapter_path="mod:Cls", max_batch_tokens=8192)},
+    )
+    cpu_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-cpu")
+    loader = ModelLoader(
+        preprocessor_registry=PreprocessorRegistry(),
+        postprocessor_registry=PostprocessorRegistry(cpu_pool),
+        all_configs={},
+    )
+    return loader, cpu_pool, config
+
+
+def test_ensure_weights_cached_runs_no_eviction_pass_for_a_tokenizer_dependency() -> None:
+    loader, cpu_pool, config = _dependency_loader_and_config()
+    disk_cache = MagicMock()
+    disk_cache.ensure_space_before_download.return_value = []
+    loader._disk_cache = disk_cache
+
+    try:
+        with (
+            patch("sie_sdk.cache.get_cache_config", return_value=MagicMock()),
+            patch("sie_sdk.cache.ensure_model_cached", return_value=Path("/cache/model")),
+            patch("sie_sdk.cache.bind_default_ref"),
+        ):
+            loader.ensure_weights_cached(config)
+    finally:
+        loader._load_executor.shutdown(wait=True)
+        cpu_pool.shutdown(wait=True)
+
+    assert [entry.args[0] for entry in disk_cache.ensure_space_before_download.call_args_list] == ["acme/ner"]
+    assert [entry.args[0] for entry in disk_cache.touch.call_args_list] == ["acme/ner", "acme/backbone"]
+
+
+def test_ensure_weights_cached_reports_a_gated_tokenizer_dependency() -> None:
+    loader, cpu_pool, config = _dependency_loader_and_config()
+
+    def ensure(repository: str, *_args: object, **_kwargs: object) -> Path:
+        if repository == "acme/backbone":
+            raise GatedModelError(repository, OSError("401"))
+        return Path("/cache/model")
+
+    try:
+        with (
+            patch("sie_sdk.cache.get_cache_config", return_value=MagicMock()),
+            patch("sie_sdk.cache.ensure_model_cached", side_effect=ensure),
+            pytest.raises(GatedModelError),
+        ):
+            loader.ensure_weights_cached(config)
+    finally:
+        loader._load_executor.shutdown(wait=True)
+        cpu_pool.shutdown(wait=True)
+
+
+def test_ensure_weights_cached_leaves_an_unrestorable_dependency_to_the_loading_library(tmp_path: Path) -> None:
+    revision = "a" * 40
+    cluster = tmp_path / "cluster"
+    model = cluster / "models--acme--ner" / "snapshots" / revision
+    model.mkdir(parents=True)
+    (model / "pytorch_model.bin").write_bytes(b"weights")
+    local = tmp_path / "local"
+    cache_config = CacheConfig(local_cache=local, cluster_cache=str(cluster), hf_fallback=False)
+    config = ModelConfig(
+        sie_id="acme/ner",
+        hf_id="acme/ner",
+        hf_revision=revision,
+        hf_tokenizer_dependencies={"acme/missing": "c" * 40, "acme/backbone": "d" * 40},
+        tasks=Tasks(),
+        profiles={"default": ProfileConfig(adapter_path="mod:Cls", max_batch_tokens=8192)},
+    )
+    backbone = cluster / "models--acme--backbone" / "snapshots" / ("d" * 40)
+    backbone.mkdir(parents=True)
+    (backbone / "config.json").write_bytes(b"{}")
+    cpu_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-cpu")
+    loader = ModelLoader(
+        preprocessor_registry=PreprocessorRegistry(),
+        postprocessor_registry=PostprocessorRegistry(cpu_pool),
+        all_configs={},
+    )
+
+    try:
+        with patch("sie_sdk.cache.get_cache_config", return_value=cache_config):
+            loader.ensure_weights_cached(config)
+    finally:
+        loader._load_executor.shutdown(wait=True)
+        cpu_pool.shutdown(wait=True)
+
+    assert (local / "models--acme--ner" / "snapshots" / revision / "pytorch_model.bin").is_file()
+    assert not (local / "models--acme--missing").exists()
+    assert (local / "models--acme--backbone" / "refs" / "main").read_text() == "d" * 40
+
+
+def test_ensure_weights_cached_restores_a_dependency_offline_from_the_cluster_cache(tmp_path: Path) -> None:
+    revision = "a" * 40
+    backbone_revision = "c" * 40
+    cluster = tmp_path / "cluster"
+    for repository, files in (
+        (f"models--acme--ner/snapshots/{revision}", {"pytorch_model.bin": b"weights", "gliner_config.json": b"{}"}),
+        (f"models--acme--backbone/snapshots/{backbone_revision}", {"config.json": b"{}", "spm.model": b"sp"}),
+    ):
+        (cluster / repository).mkdir(parents=True)
+        for name, content in files.items():
+            (cluster / repository / name).write_bytes(content)
+    local = tmp_path / "local"
+    cache_config = CacheConfig(local_cache=local, cluster_cache=str(cluster), hf_fallback=False)
+    config = ModelConfig(
+        sie_id="acme/ner",
+        hf_id="acme/ner",
+        hf_revision=revision,
+        hf_tokenizer_dependencies={"acme/backbone": backbone_revision},
+        tasks=Tasks(),
+        profiles={"default": ProfileConfig(adapter_path="mod:Cls", max_batch_tokens=8192)},
+    )
+    cpu_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-cpu")
+    loader = ModelLoader(
+        preprocessor_registry=PreprocessorRegistry(),
+        postprocessor_registry=PostprocessorRegistry(cpu_pool),
+        all_configs={},
+    )
+
+    try:
+        with patch("sie_sdk.cache.get_cache_config", return_value=cache_config):
+            loader.ensure_weights_cached(config)
+    finally:
+        loader._load_executor.shutdown(wait=True)
+        cpu_pool.shutdown(wait=True)
+
+    backbone = local / "models--acme--backbone"
+    assert (backbone / "snapshots" / backbone_revision / "spm.model").read_bytes() == b"sp"
+    assert (backbone / "refs" / "main").read_text() == backbone_revision

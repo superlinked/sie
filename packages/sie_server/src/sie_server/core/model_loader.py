@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from sie_server.adapters.base import ModelAdapter
 from sie_server.adapters.lora import LoraRuntimeConfig
-from sie_server.config.model import ModelConfig, ProfileAdaptiveBatching, lora_entry_ref
+from sie_server.config.model import ModelConfig, ProfileAdaptiveBatching, is_immutable_revision, lora_entry_ref
 from sie_server.config.serving_artifacts import (
     VerifiedServingArtifact,
     verify_and_materialize_serving_artifact,
@@ -274,7 +274,13 @@ class ModelLoader:
             GatedModelError: If model is gated and authentication fails.
             RuntimeError: If model not cached and HF fallback disabled.
         """
-        from sie_sdk.cache import ensure_model_cached, get_cache_config
+        from sie_sdk.cache import (
+            HF_TOKENIZER_ASSET_PATTERNS,
+            bind_default_ref,
+            ensure_model_cached,
+            get_cache_config,
+        )
+        from sie_sdk.exceptions import GatedModelError
 
         if serves_remotely(config):
             return
@@ -361,6 +367,41 @@ class ModelLoader:
                 revision or "default",
                 draft_path,
             )
+
+        # Libraries read tokenizer/config assets of these repositories at load
+        # time; the model's own repository is already cached in full above.
+        for dependency, revision in config.hf_tokenizer_dependencies.items():
+            if dependency == model_id:
+                continue
+            # No eviction pass runs for these few megabytes: under disk
+            # pressure it would evict the model restored above, which is the
+            # least recently used entry once every older one is gone.
+            #
+            # The loading library may still fetch these assets itself, so a
+            # dependency no cache tier holds does not decide the load here.
+            try:
+                dependency_path = ensure_model_cached(
+                    dependency,
+                    cache_config,
+                    revision=revision,
+                    allow_patterns=HF_TOKENIZER_ASSET_PATTERNS,
+                )
+            except GatedModelError:
+                raise
+            except Exception as error:  # noqa: BLE001 -- any other cache-tier failure leaves the load to the library
+                logger.warning(
+                    "Tokenizer dependency %s@%s of model '%s' was not restored: %s",
+                    dependency,
+                    revision,
+                    config.sie_id,
+                    error,
+                )
+                continue
+            if is_immutable_revision(revision):
+                bind_default_ref(dependency, revision, cache_config)
+            if self._disk_cache is not None:
+                self._touch_disk_locked(dependency)
+            logger.debug("Tokenizer dependency %s@%s available at %s", dependency, revision, dependency_path)
 
     def _ensure_disk_space_locked(self, model_id: str) -> list[str]:
         assert self._disk_cache is not None

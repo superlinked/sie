@@ -3,6 +3,7 @@ hf_id: gliner-community/gliner_medium-v2.5
 hf_revision: 88c3b98b57ad5e7d66fb209ed61c53f4b1fd05da
 hf_tokenizer_dependencies:
   gliner-community/gliner_medium-v2.5: 88c3b98b57ad5e7d66fb209ed61c53f4b1fd05da
+  microsoft/deberta-v3-base: 8ccc9b6f36199bec6961081d44eb72fb3f7353f3
 inputs:
   text: true
   image: false

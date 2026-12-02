@@ -5,6 +5,8 @@ sie_id: nvidia/NV-Embed-v2
 # identical, modeling diff is compat-only; latent-attention stack intact (#1692).
 hf_id: Hyukkyu/nv-embed-v2
 hf_revision: 7d27cd8010d1be665351a1e226471d0d6c16afcb
+hf_tokenizer_dependencies:
+  nvidia/NV-Embed-v2: 3fa59658547db50a1e8e3346cf057fd0c77ed6ef
 inputs:
   text: true
   image: false
