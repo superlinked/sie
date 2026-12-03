@@ -5,6 +5,7 @@ import importlib
 import importlib.abc
 import io
 import json
+import logging
 import re
 import sys
 import wave
@@ -20,6 +21,7 @@ from sie_server.adapters.kokoro import adapter as kokoro_adapter
 from sie_server.adapters.kokoro.adapter import SAMPLE_RATE, KokoroAdapter, wav_bytes
 from sie_server.adapters.kokoro.g2p_fallback import arpabet_to_misaki
 from sie_server.core.loader import load_model_configs, reject_unknown_loadtime_options, resolve_adapter_class
+from sie_server.core.model_loader import _run_load_with_markers
 from sie_server.types.inputs import InvalidInputError, Item
 
 SERVER_ROOT = Path(__file__).resolve().parents[2]
@@ -393,6 +395,42 @@ def test_audio_longer_than_the_cap_fails_alone(kokoro_module: ModuleType, checkp
     assert output.errors[1] is None
     # A refused item counts nothing, although the model read its phoneme ids.
     assert output.input_token_counts == [0, 1 + 2]
+
+
+def test_load_warms_up_with_the_default_voice_and_language(kokoro_module: ModuleType, checkpoint: Path) -> None:
+    adapter = KokoroAdapter(checkpoint, g2p_model=str(checkpoint.parent / "g2p"))
+
+    _run_load_with_markers(MODEL_ID, "cpu", adapter)
+
+    ((text, voice, speed),) = _pipeline("a").calls
+    assert text.strip()
+    assert voice == str(checkpoint / "voices" / "af_heart.pt")
+    assert speed == 1.0
+    assert _pipeline("b").calls == []
+
+
+def test_a_failed_warmup_is_logged_and_the_model_still_loads(
+    kokoro_module: ModuleType, checkpoint: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def fail(self: _FakeEnglishPipeline, text: str, voice: str, speed: float = 1.0) -> Any:
+        raise RuntimeError("synthesis broke")
+
+    monkeypatch.setattr(_FakeEnglishPipeline, "__call__", fail)
+    adapter = KokoroAdapter(checkpoint, g2p_model=str(checkpoint.parent / "g2p"))
+
+    with caplog.at_level(logging.WARNING, logger=kokoro_adapter.__name__):
+        _run_load_with_markers(MODEL_ID, "cpu", adapter)
+
+    assert "Kokoro warm-up failed" in caplog.text
+    assert "synthesis broke" in caplog.text
+    monkeypatch.undo()
+    output = adapter.extract([Item(text="Hello.")])
+    assert output.errors is None
+
+
+def test_warmup_before_load_does_nothing(kokoro_module: ModuleType, checkpoint: Path) -> None:
+    KokoroAdapter(checkpoint).warmup()
+    assert _FakeEnglishPipeline.instances == []
 
 
 def test_extract_item_costs_are_characters(checkpoint: Path) -> None:
