@@ -33,6 +33,7 @@ import sys
 import time
 import urllib.request
 import urllib.error
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
@@ -69,7 +70,7 @@ class SIEClient:
     def __init__(self, base_url: str):
         self.base_url = base_url.rstrip("/")
 
-    def _post(self, path: str, body: dict, timeout: int = 120) -> dict:
+    def _post(self, path: str, body: dict, timeout: int = 120, load_wait_s: float = 600) -> dict:
         data = json.dumps(body).encode()
         req = urllib.request.Request(
             f"{self.base_url}{path}",
@@ -79,13 +80,21 @@ class SIEClient:
                 "Accept": "application/json",
             },
         )
-        try:
-            resp = urllib.request.urlopen(req, timeout=timeout)
-            return json.loads(resp.read())
-        except urllib.error.HTTPError as e:
-            error_body = e.read().decode()[:500]
-            print(f"  ERROR {e.code}: {error_body}", file=sys.stderr)
-            return {"error": e.code, "detail": error_body}
+        deadline = time.monotonic() + load_wait_s
+        while True:
+            try:
+                resp = urllib.request.urlopen(req, timeout=timeout)
+                return json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                error_body = e.read().decode()[:500]
+                # sie-server answers 503 with Retry-After while it loads a
+                # model or LoRA adapter on first use.
+                retry_after = e.headers.get("Retry-After")
+                if e.code == HTTPStatus.SERVICE_UNAVAILABLE and retry_after and time.monotonic() < deadline:
+                    time.sleep(min(float(retry_after), 30))
+                    continue
+                print(f"  ERROR {e.code}: {error_body}", file=sys.stderr)
+                return {"error": e.code, "detail": error_body}
 
     def encode(
         self, model: str, texts: list[str], profile: str | None = None
