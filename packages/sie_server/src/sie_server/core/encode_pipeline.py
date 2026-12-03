@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Any, cast
 
+from sie_server.adapters._base_adapter import BaseAdapter
 from sie_server.core.inference_output import EncodeOutput
 from sie_server.core.prepared import ImagePayload, PreparedBatch, PreparedItem
 from sie_server.core.preprocessor.text import TextPreprocessor
@@ -165,6 +166,52 @@ def _wholly_skipped_text_tower_zeros(skipped: Any, items: list[Item]) -> list[in
     return [0] * len(items)
 
 
+async def _input_truncated_flags(
+    registry: ModelRegistry,
+    model: str,
+    items: list[Item],
+    token_counts: list[int] | None,
+) -> list[bool] | None:
+    """Per item, whether its text was longer than the adapter's input window.
+
+    ``None`` when the adapter cannot tell: it declares no window, has no
+    in-process tokenizer, or is not a :class:`BaseAdapter`. Items without text
+    are ``False``. An item whose recorded token count is already below the
+    window cannot have been cut, so only items at the window are re-tokenized;
+    when no counts exist every text item is checked.
+    """
+    try:
+        adapter = registry.get(model)
+    except KeyError:
+        return None
+    if not isinstance(adapter, BaseAdapter):
+        return None
+    window = adapter.input_window()
+    if not isinstance(window, int) or isinstance(window, bool) or window <= 0:
+        return None
+    if token_counts is not None and len(token_counts) != len(items):
+        token_counts = None
+    flags = [False] * len(items)
+    candidates: list[int] = []
+    texts: list[str] = []
+    for index, item in enumerate(items):
+        text = getattr(item, "text", None)
+        if not isinstance(text, str) or not text:
+            continue
+        if token_counts is not None and token_counts[index] < window:
+            continue
+        candidates.append(index)
+        texts.append(text)
+    if not candidates:
+        return flags
+    exceeded = await asyncio.to_thread(adapter.texts_exceeding_window, texts)
+    if not isinstance(exceeded, list) or len(exceeded) != len(candidates):
+        return None
+    for index, over in zip(candidates, exceeded, strict=True):
+        flags[index] = over is True
+    return flags
+
+
 class EncodePipeline:
     @classmethod
     async def run_encode(
@@ -310,6 +357,11 @@ class EncodePipeline:
             timing.input_token_counts = _wholly_skipped_text_tower_zeros(
                 encode_output.extra.get("text_tower_skipped"), items
             )
+
+        # Which items were longer than the model's input window and were cut
+        # to fit. Reported to the caller as ``truncated: true``; computed after
+        # the counts so a count below the window skips the tokenizer entirely.
+        timing.input_truncated = await _input_truncated_flags(registry, model, items, timing.input_token_counts)
 
         formatted_output = EncodeHandler.format_output(
             encode_output,

@@ -861,6 +861,17 @@
                   "$ref": "#/components/schemas/OpenAIEmbeddingResponse"
                 }
               }
+            },
+            "headers": {
+              "X-SIE-Input-Truncated": {
+                "description": "Present with the value ``true`` only when at least one input was longer than the model's input window and was cut to fit before encoding.",
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "true"
+                  ]
+                }
+              }
             }
           },
           "400": {
@@ -1514,6 +1525,18 @@
               }
             ],
             "description": "Multi-vector embedding"
+          },
+          "truncated": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Truncated",
+            "description": "Present and true only when the item's text was longer than the model's input window and was cut to fit before encoding. Absent otherwise, including when the model cannot report it."
           }
         },
         "type": "object",
