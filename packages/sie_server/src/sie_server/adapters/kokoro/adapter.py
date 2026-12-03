@@ -100,6 +100,10 @@ _RUNTIME_OPTIONS = frozenset({"voice", "speed", "lang"})
 # ``KModel.forward`` wraps every chunk's phoneme ids in one start and one end id.
 _BOUNDARY_IDS_PER_CHUNK = 2
 
+# Synthesized once by ``warmup()``. "Zorvexa" is outside misaki's lexicon, so the
+# letter-to-sound model runs as well.
+_WARMUP_TEXT = "Hello from Zorvexa, the speech model is warming up."
+
 _ERR_ENCODE_NOT_SUPPORTED = "KokoroAdapter does not support encode(). Use extract() instead."
 
 
@@ -165,6 +169,27 @@ class KokoroAdapter(BaseAdapter):
             code: EnglishPipeline(self._model, british=code == "b", letter_to_sound=letter_to_sound)
             for code in ("a", "b")
         }
+
+    def warmup(self) -> None:
+        """Synthesize one short sentence with the default voice and language.
+
+        The first synthesis after ``load()`` reads the voice file, runs the G2P and
+        letter-to-sound models for the first time and initializes the GPU kernels.
+        Done here, that work no longer lands on the first request. A failure is
+        logged and the model still loads.
+        """
+        if self._pipelines is None or self._voices is None:
+            return
+        try:
+            self._synthesize(
+                self._pipelines[DEFAULT_LANG],
+                _WARMUP_TEXT,
+                str(self._voices[DEFAULT_VOICE]),
+                1.0,
+                self._max_audio_ms * SAMPLE_RATE // 1_000,
+            )
+        except Exception:  # noqa: BLE001 - a failed warm-up only leaves the first request slow
+            logger.warning("Kokoro warm-up failed for %s; continuing", self._model_name_or_path, exc_info=True)
 
     def _resolve_g2p(self) -> Path:
         """Directory of the letter-to-sound model: local path, installed snapshot, then the Hub."""
