@@ -33,6 +33,8 @@ import sys
 import time
 import urllib.request
 import urllib.error
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
@@ -64,6 +66,23 @@ SAMPLE_QUERIES = [
 
 # ── SIE Client ─────────────────────────────────────────────────────────
 
+def _retry_after_seconds(value: str | None) -> float | None:
+    """Parse a Retry-After header, either delay seconds or an HTTP-date (RFC 9110)."""
+    if not value:
+        return None
+    try:
+        return max(float(value), 0.0)
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return max((when - datetime.now(UTC)).total_seconds(), 0.0)
+
+
 class SIEClient:
     """Minimal SIE client using urllib (no external dependencies)."""
 
@@ -89,10 +108,12 @@ class SIEClient:
                 error_body = e.read().decode()[:500]
                 # sie-server answers 503 with Retry-After while it loads a
                 # model or LoRA adapter on first use.
-                retry_after = e.headers.get("Retry-After")
-                if e.code == HTTPStatus.SERVICE_UNAVAILABLE and retry_after and time.monotonic() < deadline:
-                    time.sleep(min(float(retry_after), 30))
-                    continue
+                delay = _retry_after_seconds(e.headers.get("Retry-After"))
+                if e.code == HTTPStatus.SERVICE_UNAVAILABLE and delay is not None:
+                    wait = min(delay, 30)
+                    if wait < deadline - time.monotonic():
+                        time.sleep(wait)
+                        continue
                 print(f"  ERROR {e.code}: {error_body}", file=sys.stderr)
                 return {"error": e.code, "detail": error_body}
 
