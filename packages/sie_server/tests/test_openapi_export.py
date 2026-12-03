@@ -173,6 +173,20 @@ def test_openapi_audio_timestamp_contract() -> None:
     assert granularities["items"]["enum"] == ["word", "segment"]
 
 
+def test_openapi_speech_contract() -> None:
+    """Speech compatibility documents its JSON request and binary audio response."""
+    result = runner.invoke(app, ["openapi"])
+    assert result.exit_code == 0, result.output
+    spec = json.loads(result.output)
+    operation = spec["paths"]["/v1/audio/speech"]["post"]
+    schema = operation["requestBody"]["content"]["application/json"]["schema"]
+    assert schema["required"] == ["model", "input"]
+    assert schema["properties"]["response_format"]["enum"] == ["wav", "pcm"]
+    assert schema["properties"]["speed"]["minimum"] == 0.5
+    assert schema["properties"]["speed"]["maximum"] == 2.0
+    assert set(operation["responses"]["200"]["content"]) == {"audio/wav", "audio/pcm"}
+
+
 def test_openapi_documents_media_bytes_as_base64_strings() -> None:
     """Every media `data` field advertises the one JSON encoding the API accepts.
 

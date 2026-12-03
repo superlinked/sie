@@ -770,15 +770,39 @@ with SIEClient("http://localhost:8080") as client:
 
 Options are `voice` (default `af_heart`; any voice file of the pinned
 checkpoint, such as `am_adam` or `bf_emma`), `speed` (0.5 to 2.0, default 1.0)
-and `lang`: `a` or `en-us` for American English (the default), `b` or `en-gb`
-for British English. Other Kokoro languages are not served. An unknown voice or
-option is an `INVALID_INPUT` error; `labels` and `output_schema` are rejected.
+and `lang`: `a` or `en-us` for American English, `b` or `en-gb` for British
+English. Without `lang`, the voice id's first letter picks it, so `bf_emma` is
+read as British English and `af_heart` as American; voices of other languages
+are read as American English. Other Kokoro languages are not served. An unknown
+voice or option is an `INVALID_INPUT` error; `labels` and `output_schema` are
+rejected.
 
 One item may hold up to 3,000 characters at speed 1.0, fewer below it, and its
 audio may last up to four minutes; a longer item fails alone with
 `INPUT_TOO_LONG` while the rest of the request is synthesized. Usage is the
 number of phoneme ids the model read for the items that returned audio; a
 refused item counts nothing. Items are synthesized one at a time.
+
+The OpenAI-compatible `POST /v1/audio/speech` route, on the server and the
+gateway, sends one `input` text to such a model and returns the audio itself
+rather than JSON, so OpenAI clients work by changing their base URL:
+
+```bash
+curl http://localhost:8080/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{"model": "hexgrad/Kokoro-82M", "input": "Plants turn light into sugar.", "voice": "af_heart", "response_format": "wav"}' \
+  --output speech.wav
+```
+
+`voice` is a voice id of the model (the model's default when omitted) and
+`speed` is 0.5 to 2.0. `response_format` is `wav` (the default; OpenAI's is
+`mp3`) or `pcm`, the same audio as raw 16-bit little-endian mono samples at
+24 kHz. Other formats, `instructions` and `stream_format: "sse"` are refused
+with a `400` that names what is supported, as is a voice or text the model
+refuses; its `param` is `voice` or `speed` when the model's message names that
+option, and `input` for a text over the model's length limit. OpenAI voice
+names such as `alloy` are not mapped; use the model's own ids. The route sets
+no `lang`, so the model picks the language (for Kokoro, from the voice id).
 
 Text becomes phonemes through misaki's English lexicon. A word outside it, such
 as a rare name or an invented word, is read by the `cisco-ai/mini-bart-g2p`
@@ -1183,7 +1207,7 @@ values that carry different tokens, while the gateway reads only the first
 A refused request gets `401` with `WWW-Authenticate: Bearer` and the code
 `UNAUTHORIZED`, on the server and the gateway alike. On the OpenAI-compatible
 routes (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`,
-`/v1/embeddings`, `/v1/audio/transcriptions`, and on the gateway also
+`/v1/embeddings`, `/v1/audio/transcriptions`, `/v1/audio/speech`, and on the gateway also
 `/v1/models` and `/v1/moderations`) the body is the OpenAI error envelope,
 `{"error": {"message", "type": "authentication_error", "param": null, "code"}}`,
 so OpenAI clients read it; `/v1/messages` answers in the Anthropic envelope and

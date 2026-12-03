@@ -8,7 +8,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
 use crate::handlers::{
-    audio, config_api, decisions, health, messages, models, pools, proxy, responses, systemone,
+    audio, config_api, decisions, health, messages, models, pools, proxy, responses, speech,
+    systemone,
 };
 use crate::middleware::audit::AuditLayer;
 use crate::middleware::auth::AuthLayer;
@@ -634,6 +635,11 @@ pub fn create_router_core(
             "/v1/audio/transcriptions",
             post(audio::proxy_openai_transcription)
                 .layer(DefaultBodyLimit::max(audio::MAX_MULTIPART_BYTES)),
+        )
+        .route(
+            "/v1/audio/speech",
+            post(speech::proxy_openai_speech)
+                .layer(DefaultBodyLimit::max(speech::MAX_SPEECH_REQUEST_BYTES)),
         )
         .route("/v1/embeddings", post(proxy::proxy_openai_embeddings))
         .route("/v1/rerank", post(proxy::proxy_rerank))

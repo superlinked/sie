@@ -23,6 +23,7 @@ from sie_server.api.openai_completions import router as openai_completions_route
 from sie_server.api.openai_errors import OpenAIErrorEnvelopeMiddleware
 from sie_server.api.openai_local import router as openai_local_router
 from sie_server.api.openai_responses import router as openai_responses_router
+from sie_server.api.openai_speech import router as openai_speech_router
 from sie_server.api.openapi import setup_custom_openapi_schema
 from sie_server.api.root import router as root_router
 from sie_server.api.score import router as score_router
@@ -136,6 +137,7 @@ class AppFactory:
         app.include_router(score_router)
         app.include_router(models_router)
         app.include_router(openai_audio_router)  # OpenAI-compatible /v1/audio/transcriptions
+        app.include_router(openai_speech_router)  # OpenAI-compatible /v1/audio/speech
         app.include_router(openai_router)  # OpenAI-compatible /v1/embeddings
         app.include_router(openai_completions_router)  # OpenAI-compatible /v1/completions
         app.include_router(openai_responses_router)  # OpenAI-compatible /v1/responses

@@ -323,6 +323,37 @@ def test_options_select_voice_speed_and_language(kokoro_module: ModuleType, chec
 
 
 @pytest.mark.parametrize(
+    ("options", "lang"),
+    [
+        ({"voice": "bf_emma"}, "b"),
+        ({"voice": "af_heart"}, "a"),
+        ({}, "a"),
+        ({"voice": "bf_emma", "lang": "a"}, "a"),
+        ({"voice": "af_heart", "lang": "b"}, "b"),
+    ],
+)
+def test_language_follows_the_voice_unless_given(
+    kokoro_module: ModuleType, checkpoint: Path, options: dict[str, Any], lang: str
+) -> None:
+    adapter = _loaded(checkpoint)
+
+    adapter.extract([Item(text="Hello")], options=options)
+
+    voice = options.get("voice", "af_heart")
+    assert _pipeline(lang).calls == [("Hello", str(checkpoint / "voices" / f"{voice}.pt"), 1.0)]
+    assert _pipeline("b" if lang == "a" else "a").calls == []
+
+
+def test_voices_of_other_languages_default_to_american_english(kokoro_module: ModuleType, checkpoint: Path) -> None:
+    (checkpoint / "voices" / "jf_alpha.pt").write_bytes(b"")
+    adapter = _loaded(checkpoint)
+
+    adapter.extract([Item(text="Hello")], options={"voice": "jf_alpha"})
+
+    assert _pipeline("a").calls == [("Hello", str(checkpoint / "voices" / "jf_alpha.pt"), 1.0)]
+
+
+@pytest.mark.parametrize(
     ("options", "message"),
     [
         ({"voice": "zz_nobody"}, "unknown Kokoro voice 'zz_nobody'"),

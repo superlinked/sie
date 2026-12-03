@@ -52,6 +52,7 @@ static OPENAPI_JSON: LazyLock<String> = LazyLock::new(|| {
         crate::handlers::proxy::proxy_encode,
         crate::handlers::proxy::proxy_openai_embeddings,
         crate::handlers::audio::proxy_openai_transcription,
+        crate::handlers::speech::proxy_openai_speech,
         crate::handlers::proxy::proxy_rerank,
         crate::handlers::proxy::proxy_rerank_v2,
         crate::handlers::systemone::proxy_systemone,
@@ -127,6 +128,9 @@ static OPENAPI_JSON: LazyLock<String> = LazyLock::new(|| {
         OpenAIEmbeddingUsage,
         OpenAIEmbeddingVector,
         OpenAIEmbeddingsListResponse,
+        OpenAISpeechAudio,
+        OpenAISpeechRequest,
+        OpenAISpeechResponseFormat,
         OpenAITranscriptionRequest,
         OpenAITranscriptionResponse,
         OpenAITranscriptionResponseFormat,
@@ -1233,6 +1237,7 @@ fn inject_remote_control_header(paths: &mut serde_json::Map<String, Value>) {
         "/v1/decisions",
         "/v1/messages",
         "/v1/audio/transcriptions",
+        "/v1/audio/speech",
     ] {
         let Some(operation) = paths
             .get_mut(path)
@@ -1294,6 +1299,7 @@ fn inject_inference_response_headers(paths: &mut serde_json::Map<String, Value>)
         "/v1/extract/{model}",
         "/v1/generate/{model}",
         "/v1/audio/transcriptions",
+        "/v1/audio/speech",
     ] {
         let Some(responses) = paths
             .get_mut(path)
@@ -1772,6 +1778,44 @@ pub struct OpenAITranscriptionRequest {
     #[schema(max_items = 2)]
     pub timestamp_granularities: Option<Vec<OpenAITranscriptionTimestampGranularity>>,
 }
+
+/// Audio formats of `POST /v1/audio/speech`: a WAV file, or raw 24 kHz
+/// 16-bit little-endian mono samples.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenAISpeechResponseFormat {
+    Wav,
+    Pcm,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct OpenAISpeechRequest {
+    /// A text-to-speech model, such as `hexgrad/Kokoro-82M`.
+    pub model: String,
+    /// The text to speak. The model bounds its length.
+    #[schema(min_length = 1)]
+    pub input: String,
+    /// A voice id of the model, such as `af_heart`; the model's default when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    /// Defaults to `wav`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<OpenAISpeechResponseFormat>,
+    /// Defaults to 1.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(minimum = 0.5, maximum = 2.0)]
+    pub speed: Option<f64>,
+    /// Only `audio`: the whole audio in one response body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(pattern = "^audio$")]
+    pub stream_format: Option<String>,
+}
+
+/// The binary audio body of `POST /v1/audio/speech`. Documentation only.
+#[derive(ToSchema)]
+#[schema(value_type = String, format = Binary)]
+#[allow(dead_code)]
+pub struct OpenAISpeechAudio(Vec<u8>);
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct OpenAITranscriptionUsage {
@@ -3793,6 +3837,7 @@ mod tests {
             "/v1/configs/models",
             "/v1/configs/models/{id}/status",
             "/v1/audio/transcriptions",
+            "/v1/audio/speech",
             "/v1/rerank",
             "/v2/rerank",
             "/v1/embeddings",
@@ -3827,6 +3872,7 @@ mod tests {
             ("/v1/configs/bundles/{id}", &["get"][..]),
             ("/v1/configs/resolve", &["post"][..]),
             ("/v1/audio/transcriptions", &["post"][..]),
+            ("/v1/audio/speech", &["post"][..]),
             ("/v1/embeddings", &["post"][..]),
             ("/v1/chat/completions", &["post"][..]),
             ("/v1/completions", &["post"][..]),
@@ -3904,6 +3950,7 @@ mod tests {
             "/v1/score/{model}",
             "/v1/extract/{model}",
             "/v1/audio/transcriptions",
+            "/v1/audio/speech",
             "/v1/embeddings",
         ] {
             let parameters = spec["paths"][path]["post"]["parameters"]
@@ -4052,7 +4099,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen, 8);
+        assert_eq!(seen, 9);
         assert_eq!(schema("/v1/models/{model}", "get", "404"), openai);
         for (path, method) in [
             ("/v1/encode/{model}", "post"),
@@ -4150,6 +4197,7 @@ mod tests {
             "/v1/extract/{model}",
             "/v1/generate/{model}",
             "/v1/audio/transcriptions",
+            "/v1/audio/speech",
             "/v1/embeddings",
             "/v1/chat/completions",
             "/v1/completions",

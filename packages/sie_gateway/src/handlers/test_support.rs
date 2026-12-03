@@ -32,7 +32,7 @@ pub(crate) const LOCAL_LANE: (&str, &str, &str) = ("default", "l4", "default");
 /// The remote lane's `(pool, machine_profile, bundle)`.
 pub(crate) const REMOTE_LANE: (&str, &str, &str) = ("default", "cpu", "remote");
 
-const DEFAULT_BUNDLE: &str = "name: default\ndefault: true\nadapters:\n  - sie_server.adapters.bert_flash\n  - sie_server.adapters.sglang\n  - sie_server.adapters.whisper.adapter\n  - sie_server.adapters.gliner2.decide\n  - sie_server.adapters.remote.sie\n";
+const DEFAULT_BUNDLE: &str = "name: default\ndefault: true\nadapters:\n  - sie_server.adapters.bert_flash\n  - sie_server.adapters.sglang\n  - sie_server.adapters.whisper.adapter\n  - sie_server.adapters.gliner2.decide\n  - sie_server.adapters.kokoro.adapter\n  - sie_server.adapters.remote.sie\n";
 const REMOTE_BUNDLE: &str =
     "name: remote\npriority: 1\ndefault: false\nadapters:\n  - sie_server.adapters.remote.sie\n";
 
@@ -175,6 +175,7 @@ pub(crate) struct RecordingDispatcher {
     generate_refused: AtomicBool,
     work_refused: AtomicBool,
     extract_data: Mutex<Option<serde_json::Value>>,
+    extract_failure: Mutex<Option<(&'static str, &'static str)>>,
     stream_error: AtomicBool,
     stream_mid_error: AtomicBool,
     stream_terminal_failure: Mutex<Option<&'static str>>,
@@ -342,6 +343,12 @@ impl RecordingDispatcher {
         *self.extract_data.lock().unwrap() = Some(data);
     }
 
+    /// Fail every extract item with `code` and `message`, as a worker reports
+    /// an input or option the model refuses.
+    pub(crate) fn fail_extract_items(&self, code: &'static str, message: &'static str) {
+        *self.extract_failure.lock().unwrap() = Some((code, message));
+    }
+
     pub(crate) fn fail_stream(&self, after_output: bool) {
         self.stream_error.store(true, Ordering::SeqCst);
         self.stream_mid_error.store(after_output, Ordering::SeqCst);
@@ -399,6 +406,18 @@ fn successful_result(request_id: &str, item_index: u32, payload: serde_json::Val
     .unwrap();
     result.result_msgpack = rmp_serde::to_vec_named(&payload).unwrap();
     result
+}
+
+fn failed_result(request_id: &str, item_index: u32, code: &str, message: &str) -> WorkResult {
+    serde_json::from_value(json!({
+        "work_item_id": format!("{request_id}.{item_index}"),
+        "request_id": request_id,
+        "item_index": item_index,
+        "success": false,
+        "error": message,
+        "error_code": code,
+    }))
+    .unwrap()
 }
 
 fn refused_result(
@@ -584,6 +603,13 @@ impl WorkDispatcher for RecordingDispatcher {
                 0,
                 json!([{"item_id": "0", "score": 0.5, "rank": 0}]),
             )]
+        } else if let Some((code, message)) = (endpoint == "extract")
+            .then(|| *self.extract_failure.lock().unwrap())
+            .flatten()
+        {
+            (0..items.len() as u32)
+                .map(|index| failed_result(&request_id, index, code, message))
+                .collect()
         } else if endpoint == "extract" {
             let data = self
                 .extract_data
