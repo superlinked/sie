@@ -237,3 +237,26 @@ def test_a_model_cannot_take_an_alias_name(root: Path) -> None:
 
     assert posted.status_code == put.status_code == 409
     assert posted.json()["detail"]["error"] == put.json()["detail"]["error"] == "model_id_is_alias"
+
+
+def test_stored_aliases_guard_model_writes_and_reach_the_export(root: Path) -> None:
+    client = _client(root)
+    ConfigStore(str(root / "store")).write_aliases({"acme/classifier": "acme/classifier-v1"})
+
+    shadowing = client.put("/v1/configs/models/acme/classifier", content=_model_yaml("acme/classifier"))
+    no_op = client.put("/v1/configs/aliases/acme/classifier", json={"target": "acme/classifier-v1"})
+
+    assert shadowing.status_code == 409
+    assert no_op.json()["changed"] is False
+    assert client.get("/v1/configs/export").json()["model_aliases"] == {"acme/classifier": "acme/classifier-v1"}
+
+
+def test_a_model_id_with_a_colon_is_not_a_profile_of_its_prefix(root: Path) -> None:
+    client = _client(root)
+    for sie_id in ("acme/base", "acme/base:v1"):
+        assert client.put(f"/v1/configs/models/{sie_id}", content=_model_yaml(sie_id)).status_code == 200
+    assert client.put("/v1/configs/aliases/pinned", json={"target": "acme/base:v1"}).status_code == 200
+
+    assert client.put("/v1/configs/models/acme/base", content=_model_yaml("acme/base")).status_code == 200
+    assert client.delete("/v1/configs/models/acme/base").status_code == 200
+    assert client.delete("/v1/configs/models/acme/base:v1").status_code == 409

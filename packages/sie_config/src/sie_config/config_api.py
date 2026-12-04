@@ -714,7 +714,7 @@ async def add_model(request: Request) -> Response:
         # -------------------------------------------------------------
         write_lock = _get_write_lock(request.app.state)
         async with write_lock:
-            _reject_alias_shadowing(model_registry, model_id)
+            _reject_alias_shadowing(await _current_aliases(model_registry, config_store), model_id)
             # 1. Validate without mutating the registry so a 422 (invalid
             #    YAML shape, unroutable adapter, append-only conflict)
             #    never leaves the registry inconsistent with disk.
@@ -1165,7 +1165,8 @@ async def replace_model(request: Request, model_id: str) -> Response:
 
         write_lock = _get_write_lock(request.app.state)
         async with write_lock:
-            _reject_alias_shadowing(model_registry, model_id)
+            aliases = await _current_aliases(model_registry, config_store)
+            _reject_alias_shadowing(aliases, model_id)
             # Validate WITHOUT the append-only conflict gate — replace is
             # deliberate — so a malformed/unroutable body is still rejected.
             try:
@@ -1177,7 +1178,7 @@ async def replace_model(request: Request, model_id: str) -> Response:
                 ) from e
             written_profiles = config.get("profiles") or {}
             _reject_undeclared_upstreams(config["sie_id"], written_profiles, written_profiles)
-            broken_aliases = _aliases_broken_by_profiles(model_registry, model_id, config)
+            broken_aliases = _aliases_broken_by_profiles(model_registry, aliases, model_id, config)
             if broken_aliases:
                 raise HTTPException(
                     status_code=409,
@@ -1395,7 +1396,8 @@ async def delete_model(request: Request, model_id: str) -> Response:
     try:
         write_lock = _get_write_lock(request.app.state)
         async with write_lock:
-            aliased_by = sorted(_aliases_targeting(model_registry, model_id))
+            aliases = await _current_aliases(model_registry, config_store)
+            aliased_by = sorted(_aliases_targeting(model_registry, aliases, model_id))
             if aliased_by:
                 raise HTTPException(
                     status_code=409,
@@ -1545,9 +1547,30 @@ def _normalize_alias(alias: str) -> str:
     return normalized
 
 
-def _reject_alias_shadowing(model_registry: ModelRegistry, model_id: str) -> None:
+async def _current_aliases(model_registry: ModelRegistry, config_store: ConfigStore | None) -> dict[str, str]:
+    """The authoritative alias map, installed in the registry. Call under the write lock.
+
+    With a store, the stored map is authoritative: the registry misses stored
+    aliases when a restore failed or was not requested, so it is brought in
+    line here. An unreadable store refuses the write that needs the map.
+    """
+    if config_store is None:
+        return model_registry.get_model_aliases()
+    try:
+        stored = await asyncio.to_thread(config_store.read_aliases)
+    except (OSError, ValueError) as e:
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "aliases_unavailable", "message": f"Stored model aliases are unreadable: {e}"},
+        ) from e
+    if stored != model_registry.get_model_aliases():
+        model_registry.replace_model_aliases(stored)
+    return stored
+
+
+def _reject_alias_shadowing(aliases: dict[str, str], model_id: str) -> None:
     """Refuse a model id that names an alias: the gateway resolves a model id first."""
-    if model_id.strip().lower() in model_registry.get_model_aliases():
+    if model_id.strip().lower() in aliases:
         raise HTTPException(
             status_code=409,
             detail={
@@ -1558,33 +1581,42 @@ def _reject_alias_shadowing(model_registry: ModelRegistry, model_id: str) -> Non
         )
 
 
-def _aliases_targeting(model_registry: ModelRegistry, model_id: str) -> dict[str, str]:
-    """Aliases whose target names ``model_id``, itself or one of its ``model_id:profile`` variants.
+def _alias_profile(model_registry: ModelRegistry, model_id: str, name: str) -> str | None:
+    """The profile of ``model_id`` that the target model name ``name`` selects, if it selects one.
 
-    A model id may itself contain ``:``, so a target matches on its full model
-    name as well as on a ``model_id:`` prefix.
+    A model id may itself contain ``:``, so ``model_id:suffix`` is a profile
+    variant only when ``suffix`` is one of ``model_id``'s registered profiles.
     """
-    wanted = model_id.lower()
+    prefix = model_id.lower() + ":"
+    if not name.lower().startswith(prefix):
+        return None
+    suffix = name[len(prefix) :].lower()
+    profiles = {profile.lower() for profile in model_registry.get_model_profile_names(model_id)}
+    return suffix if suffix in profiles else None
+
+
+def _aliases_targeting(model_registry: ModelRegistry, aliases: dict[str, str], model_id: str) -> dict[str, str]:
+    """Aliases whose target names ``model_id`` or one of its profiles."""
     found = {}
-    for alias, target in model_registry.get_model_aliases().items():
+    for alias, target in aliases.items():
         try:
             _bundle, model_name = parse_model_spec(target)
         except ValueError:
             continue
-        name = model_name.lower()
-        if name == wanted or name.startswith(wanted + ":"):
+        if model_name.lower() == model_id.lower() or _alias_profile(model_registry, model_id, model_name):
             found[alias] = target
     return found
 
 
-def _aliases_broken_by_profiles(model_registry: ModelRegistry, model_id: str, config: dict[str, Any]) -> list[str]:
-    """Aliases that target a ``model_id:profile`` variant ``config`` no longer declares."""
-    profiles = {str(name).lower() for name in (config.get("profiles") or {})}
-    prefix = model_id.lower() + ":"
+def _aliases_broken_by_profiles(
+    model_registry: ModelRegistry, aliases: dict[str, str], model_id: str, config: dict[str, Any]
+) -> list[str]:
+    """Aliases that target a profile of ``model_id`` that ``config`` no longer declares."""
+    declared = {str(name).lower() for name in (config.get("profiles") or {})}
     broken = []
-    for alias, target in _aliases_targeting(model_registry, model_id).items():
-        name = parse_model_spec(target)[1].lower()
-        if name.startswith(prefix) and name[len(prefix) :] not in profiles:
+    for alias, target in _aliases_targeting(model_registry, aliases, model_id).items():
+        profile = _alias_profile(model_registry, model_id, parse_model_spec(target)[1])
+        if profile is not None and profile not in declared:
             broken.append(alias)
     return sorted(broken)
 
@@ -1659,18 +1691,7 @@ async def _write_alias(request: Request, alias: str, target: str | None, *, even
     async with _get_write_lock(request.app.state):
         if target is not None:
             _validate_alias_target(model_registry, alias, target)
-        # The store, not the registry, is the base of the change: the registry
-        # misses stored aliases when a restore failed or was not requested,
-        # and writing its map back would drop them.
-        try:
-            aliases = await asyncio.to_thread(config_store.read_aliases) if config_store else None
-        except (OSError, ValueError) as e:
-            raise HTTPException(
-                status_code=503,
-                detail={"error": "aliases_unavailable", "message": f"Stored model aliases are unreadable: {e}"},
-            ) from e
-        if aliases is None:
-            aliases = model_registry.get_model_aliases()
+        aliases = dict(await _current_aliases(model_registry, config_store))
         previous = aliases.get(alias)
         changed = previous != target
         if changed:
