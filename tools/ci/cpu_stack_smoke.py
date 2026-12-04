@@ -123,54 +123,67 @@ def require_sidecar_export_reconcile(container: str, timeout: float = 150) -> No
     raise RuntimeError(f"Worker sidecar did not complete an export reconcile with the read token; latest: {latest}")
 
 
-# Two versions of one weightless model. They differ in dense width only, so
-# the rollout can tell from each response which version served it.
-ROLLOUT_ALIAS = "ci/rollout"
-ROLLOUT_VERSIONS = {"ci/rollout-v1": 384, "ci/rollout-v2": 256}
+# Two rollouts of a weightless model, each with two versions that differ in
+# dense width only, so a response shows which version served it. In the first
+# both versions load on the same worker; in the second the new version is
+# assigned to the `surge` pool, so it loads on another worker and the switch
+# moves traffic across workers.
+SURGE_POOL = "surge"
+ROLLOUTS = {
+    "ci/same-worker": {"ci/same-worker-v1": (384, None), "ci/same-worker-v2": (256, None)},
+    "ci/new-worker": {"ci/new-worker-v1": (384, None), "ci/new-worker-v2": (256, SURGE_POOL)},
+}
 
 
-def rollout_model_yaml(sie_id: str, dim: int) -> bytes:
-    return json.dumps(
-        {
-            "sie_id": sie_id,
-            "package_backed": True,
-            "tasks": {"encode": {"dense": {"dim": dim}}},
-            "profiles": {
-                "default": {
-                    "adapter_path": "sie_server.adapters.fake.adapter:FakeAdapter",
-                    "max_batch_tokens": 16384,
-                    "adapter_options": {
-                        "loadtime": {
-                            "memory_footprint_bytes": 67108864,
-                            "fault_key": sie_id,
-                            "faults": {"slow_load_s": 3.0},
-                        },
-                        "runtime": {},
+def rollout_model_yaml(sie_id: str, dim: int, pool: str | None) -> bytes:
+    config: dict = {
+        "sie_id": sie_id,
+        "package_backed": True,
+        "tasks": {"encode": {"dense": {"dim": dim}}},
+        "profiles": {
+            "default": {
+                "adapter_path": "sie_server.adapters.fake.adapter:FakeAdapter",
+                "max_batch_tokens": 16384,
+                "adapter_options": {
+                    "loadtime": {
+                        "memory_footprint_bytes": 67108864,
+                        "fault_key": sie_id,
+                        "faults": {"slow_load_s": 3.0},
                     },
-                }
-            },
-        }
-    ).encode()
+                    "runtime": {},
+                },
+            }
+        },
+    }
+    if pool:
+        config["pool"] = pool
+    return json.dumps(config).encode()
 
 
-def require_model_rollout(config_url: str, admin_token: str, gateway_url: str) -> None:
-    for sie_id, dim in ROLLOUT_VERSIONS.items():
-        status = config_status(config_url, "/v1/configs/models", admin_token, rollout_model_yaml(sie_id, dim))
-        if status not in (200, 201):
-            raise RuntimeError(f"sie-config refused {sie_id}: {status}")
+def require_model_rollouts(config_url: str, admin_token: str, gateway_url: str) -> None:
+    for versions in ROLLOUTS.values():
+        for sie_id, (dim, pool) in versions.items():
+            status = config_status(config_url, "/v1/configs/models", admin_token, rollout_model_yaml(sie_id, dim, pool))
+            if status not in (200, 201):
+                raise RuntimeError(f"sie-config refused {sie_id}: {status}")
+    wanted = {sie_id for versions in ROLLOUTS.values() for sie_id in versions}
     deadline = time.monotonic() + 120
     with SIEClient(gateway_url, timeout_s=10) as client:
-        while not set(ROLLOUT_VERSIONS) <= {model["name"] for model in client.list_models()}:
+        while not wanted <= {model["name"] for model in client.list_models()}:
             if time.monotonic() > deadline:
-                raise RuntimeError("Gateway did not list both rollout versions")
+                raise RuntimeError("Gateway did not list every rollout version")
             time.sleep(1)
-    v1, v2 = ROLLOUT_VERSIONS
-    rollout = Rollout(gateway_url, config_url, admin_token, ROLLOUT_ALIAS, v1, v2, concurrency=4, phase_s=10.0)
-    report = rollout.run()
-    (Path(".cache/ci-logs") / "model-rollout.json").write_text(json.dumps(report, indent=2))
-    print_report(report)
-    verify(report)
-    print("Model version publish and rollback through a runtime alias served every request.")
+    for alias, versions in ROLLOUTS.items():
+        v1, v2 = versions
+        rollout = Rollout(gateway_url, config_url, admin_token, alias, v1, v2, concurrency=4, phase_s=10.0)
+        report = rollout.run()
+        name = alias.replace("/", "-")
+        (Path(".cache/ci-logs") / f"model-rollout-{name}.json").write_text(json.dumps(report, indent=2))
+        print_report(report)
+        verify(report)
+    print(
+        "Model version publish and rollback through a runtime alias served every request, on one worker and across two."
+    )
 
 
 def require_gateway_catalog(gateway_url: str, catalog: set[str]) -> None:
@@ -317,6 +330,16 @@ def main() -> None:
                 shared_ipc=True,
             )
             wait_for_api(worker_url)
+            surge_env = {**worker_env, "SIE_POOL": SURGE_POOL, "SIE_IPC_SOCKET_PATH": "/var/run/sie/surge.sock"}
+            surge_url = start(
+                "worker-surge",
+                f"{registry}/sie-server:v0.0.0-cpu-default",
+                env=surge_env,
+                command=("serve", "--host", "0.0.0.0", "--port", "8080", "--device", "cpu", "-b", "fake"),
+                port=8080,
+                shared_ipc=True,
+            )
+            wait_for_api(surge_url)
             gateway_env = {
                 **nats_client_env("gateway"),
                 "SIE_CONFIG_SERVICE_URL": "http://config:8080",
@@ -325,7 +348,10 @@ def main() -> None:
                 "SIE_GATEWAY_ENABLE_POOLS": "1",
                 "SIE_GATEWAY_REQUEST_TIMEOUT": "60",
                 "SIE_GATEWAY_CONFIGURED_GPUS": "cpu",
-                "SIE_GATEWAY_CONFIGURED_PHYSICAL_LANES": '[{"pool":"default","machineProfile":"cpu","bundle":"fake"}]',
+                "SIE_GATEWAY_CONFIGURED_PHYSICAL_LANES": json.dumps(
+                    [{"pool": pool, "machineProfile": "cpu", "bundle": "fake"} for pool in ("default", SURGE_POOL)]
+                ),
+                "SIE_GATEWAY_STATIC_QUEUE_POOLS": json.dumps({SURGE_POOL: {"bundle": "fake", "gpus": {"cpu": 1}}}),
             }
             gateway_url = start(
                 "gateway",
@@ -348,13 +374,28 @@ def main() -> None:
                     "SIE_CONFIG_SERVICE_TOKEN": read_token,
                 },
             )
+            surge_sidecar_url = start(
+                "sidecar-surge",
+                image("sie-server-sidecar"),
+                shared_ipc=True,
+                port=9095,
+                env={
+                    **surge_env,
+                    **nats_client_env("worker"),
+                    "SIE_WORKER_ID": "cpu-smoke-surge",
+                    "SIE_GATEWAY_URL": "http://gateway:8080",
+                    "SIE_CONFIG_SERVICE_URL": "http://config:8080",
+                    "SIE_CONFIG_SERVICE_TOKEN": read_token,
+                },
+            )
             wait_health(f"{sidecar_url}/readyz")
+            wait_health(f"{surge_sidecar_url}/readyz")
             require_sidecar_export_reconcile(f"{network}-sidecar")
             wait_health(f"{gateway_url}/readyz")
             require_gateway_catalog(gateway_url, catalog)
             wait_for_api(gateway_url)
             smoke_python(gateway_url)
-            require_model_rollout(config_url, admin_token, gateway_url)
+            require_model_rollouts(config_url, admin_token, gateway_url)
             asyncio.run(assert_nats_refuses_anonymous(nats_url))
             mcp_url = start(
                 "mcp",
