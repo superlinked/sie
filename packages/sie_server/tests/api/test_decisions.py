@@ -490,7 +490,8 @@ def test_the_published_request_takes_only_the_fields_the_route_reads():
     schema = decisions._inlined(decisions.DecisionRequest.model_json_schema())
     validator = jsonschema.Draft202012Validator(schema)
     batch = {"model": "m", "inputs": [{"input": "x"}]}
-    assert validator.is_valid(batch | {"lora_adapter": "legal", "safety_identifier": "user-1"})
+    for selector in ("lora_adapter", "lora", "lora_id"):
+        assert validator.is_valid(batch | {selector: "legal", "safety_identifier": "user-1"})
     assert not validator.is_valid(batch | {"segments": "chat"})
 
 
