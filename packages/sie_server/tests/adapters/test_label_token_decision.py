@@ -370,6 +370,7 @@ def test_warmup_sends_only_rows_the_profile_accepts(checkpoint, monkeypatch):
         ({"segments": {"chat": []}}, "segment 'chat'"),
         ({"segments": {"c" * 129: ["spam", "harassment"]}}, "1 to 128 characters"),
         ({"segments": {}}, "segments must map"),
+        ({"segments": None}, "segments must map"),
         ({"calibration": {"fraud": {"scale": 1.0}}}, "calibration"),
     ],
 )

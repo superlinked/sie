@@ -581,7 +581,9 @@ fn response_from_fixed_extract(
         return Err("decision result count does not match the inputs");
     }
     // A worker failure decides the response whatever order the items came back
-    // in, before any answers are compared.
+    // in, before any answers are compared; a terminal failure outranks a
+    // retryable one.
+    let mut retryable: Option<(String, String)> = None;
     for result in results {
         let refusal = result["data"].as_object().and_then(|answers| {
             answers
@@ -604,9 +606,15 @@ fn response_from_fixed_extract(
                     .and_then(Value::as_str)
                     .filter(|message| !message.is_empty())
                     .unwrap_or(ITEM_FAILED_MESSAGE);
-                return Ok(FixedRendering::Failed(code.into(), message.into()));
+                if fixed_failure_status(code) != StatusCode::SERVICE_UNAVAILABLE {
+                    return Ok(FixedRendering::Failed(code.into(), message.into()));
+                }
+                retryable.get_or_insert((code.into(), message.into()));
             }
         }
+    }
+    if let Some((code, message)) = retryable {
+        return Ok(FixedRendering::Failed(code, message));
     }
     let mut version: Option<&str> = None;
     let mut unversioned = false;
@@ -1061,7 +1069,7 @@ async fn fixed_decisions(
 
 #[utoipa::path(
     post, path = "/v1/decisions", tag = "inference",
-    description = "OpenAI-compatible text decisions over SIE decision models. Answers 1 to 200 ordered predicate, choice, or score questions given in `questions`; a fixed-question model called without `questions` answers each of its labels that applies, however many that is. Choices preserve string and boolean values. Supports text or text-only messages. Images, tools, cache options, and backend fields are rejected. Oversized model inputs are refused rather than truncated.",
+    description = "OpenAI-compatible text decisions over SIE decision models. Answers 1 to 200 ordered predicate, choice, or score questions given in `questions`; a fixed-question model called without `questions` answers each of its labels that applies, however many that is. Choices preserve string and boolean values. Supports text or text-only messages. A fixed-question model reads text only and takes named predicate questions; message lists, choice and score questions are for the other decision models. Images, tools, cache options, and backend fields are rejected. Oversized model inputs are refused rather than truncated.",
     request_body = crate::openapi::DecisionRequest,
     params(
         ("X-SIE-MACHINE-PROFILE" = Option<String>, Header, description = "Preferred GPU or machine profile"),

@@ -1288,6 +1288,69 @@
       }
     },
     {
+      "name": "a_terminal_worker_failure_outranks_a_retryable_one_in_any_order",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "hi"
+          },
+          {
+            "input": "there"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "hi"
+          },
+          {
+            "text": "there"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {},
+          "error": {
+            "code": "QUEUE_FULL",
+            "message": "Queue full"
+          }
+        },
+        {
+          "data": {},
+          "error": {
+            "code": "inference_error",
+            "message": "engine connection reset"
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "failed": {
+        "status": 500,
+        "code": "inference_error",
+        "message": "engine connection reset"
+      }
+    },
+    {
       "name": "a_worker_failure_wins_over_answers_that_disagree_on_version",
       "labels": [
         "spam",

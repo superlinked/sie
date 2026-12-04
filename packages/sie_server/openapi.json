@@ -1253,7 +1253,7 @@
           "openai-compat"
         ],
         "summary": "Decisions",
-        "description": "Answer ordered predicate, choice, and score questions with a text decision model.",
+        "description": "Answer ordered predicate, choice, and score questions with a text decision model.\n\nA fixed-question model reads text only and takes named predicate questions; message lists,\nchoice and score questions are for the other decision models.",
         "operationId": "decisions_v1_decisions_post",
         "parameters": [
           {

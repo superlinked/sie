@@ -6955,7 +6955,7 @@
     },
     "/v1/decisions": {
       "post": {
-        "description": "OpenAI-compatible text decisions over SIE decision models. Answers 1 to 200 ordered predicate, choice, or score questions given in `questions`; a fixed-question model called without `questions` answers each of its labels that applies, however many that is. Choices preserve string and boolean values. Supports text or text-only messages. Images, tools, cache options, and backend fields are rejected. Oversized model inputs are refused rather than truncated.",
+        "description": "OpenAI-compatible text decisions over SIE decision models. Answers 1 to 200 ordered predicate, choice, or score questions given in `questions`; a fixed-question model called without `questions` answers each of its labels that applies, however many that is. Choices preserve string and boolean values. Supports text or text-only messages. A fixed-question model reads text only and takes named predicate questions; message lists, choice and score questions are for the other decision models. Images, tools, cache options, and backend fields are rejected. Oversized model inputs are refused rather than truncated.",
         "operationId": "proxy_decisions",
         "parameters": [
           {

@@ -190,8 +190,9 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
             if self._yaml_calibration:
                 raise ValueError("Calibration belongs either to the model YAML or to the checkpoint, not both")
             calibration = _calibration(config["calibration"], self._label_names)
-        segments = config.get("segments")
-        if segments is not None:
+        segments = None
+        if "segments" in config:
+            segments = config["segments"]
             if not isinstance(segments, dict) or not segments:
                 raise ValueError("segments must map segment names to the labels that apply")
             minimum = 1 if self._has_none or self._scoring == "sigmoid" else 2

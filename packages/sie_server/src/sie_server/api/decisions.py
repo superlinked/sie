@@ -614,15 +614,21 @@ def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, 
     if len(results) != len(request.items):
         raise ValueError("decision result count does not match the inputs")
     # A worker failure decides the response whatever order the items came back in, before
-    # any answers are compared.
+    # any answers are compared; a terminal failure outranks a retryable one.
+    worker_failures: list[ItemFailedError] = []
     for result in results:
         failure = result.get("error")
         if failure is None:
             failure = systemone.input_error(result)
         if failure is not None and str(failure.get("code") or MALFORMED_ERROR_CODE) not in INPUT_ERROR_CODES:
-            raise ItemFailedError(
-                str(failure.get("code") or MALFORMED_ERROR_CODE), str(failure.get("message") or ITEM_FAILED_MESSAGE)
+            worker_failures.append(
+                ItemFailedError(
+                    str(failure.get("code") or MALFORMED_ERROR_CODE),
+                    str(failure.get("message") or ITEM_FAILED_MESSAGE),
+                )
             )
+    if worker_failures:
+        raise next((f for f in worker_failures if f.code not in RETRYABLE_ITEM_CODES), worker_failures[0])
     versions: set[str] = set()
     unversioned = False
     rendered: list[dict[str, Any]] = []
@@ -779,7 +785,11 @@ async def decisions(
     http_request: Request,
     x_machine_profile: Annotated[str | None, Header(alias="X-SIE-MACHINE-PROFILE")] = None,
 ) -> JSONResponse:
-    """Answer ordered predicate, choice, and score questions with a text decision model."""
+    """Answer ordered predicate, choice, and score questions with a text decision model.
+
+    A fixed-question model reads text only and takes named predicate questions; message lists,
+    choice and score questions are for the other decision models.
+    """
     try:
         raw = await read_bounded_request_body(http_request, MAX_BODY_BYTES)
         try:
