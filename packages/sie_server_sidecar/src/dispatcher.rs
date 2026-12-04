@@ -705,6 +705,58 @@ pub struct Dispatcher {
     /// Each model's scheduler pipeline, shared with its drain loop so a
     /// larger width reported after the loop started can widen it.
     pipelines: Arc<std::sync::Mutex<HashMap<String, Arc<ModelPipeline>>>>,
+    /// Admission limits of this sidecar's pull loops, widened when a backend
+    /// reports a dispatch width (see [`Dispatcher::register_pull_admission`]).
+    pull_admissions: Arc<std::sync::Mutex<Vec<std::sync::Weak<PullAdmission>>>>,
+    /// Largest admission limit any reported dispatch width asked for, applied
+    /// to a pull loop that registers after the width was recorded.
+    pull_admission_floor: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Queue messages a pull loop admits for each call an engine-batched backend
+/// keeps in flight. Items of such a backend wait in the scheduler while the
+/// engine works through earlier calls, so the loop must admit several per
+/// call or its fixed limit, not the engine, caps throughput: with 64 calls in
+/// flight and a limit of 64 messages, served label-token decisions on one
+/// RTX PRO 6000 queued for seconds from about 650 req/s while the same
+/// engine answered 900 req/s directly; 8 per call (512) held p95 at 145 ms
+/// at 700 req/s.
+const ADMITTED_ITEMS_PER_ENGINE_CALL: usize = 8;
+
+/// Queue messages one pull loop may have admitted but not finished. Grows
+/// and never shrinks, like [`ModelPipeline`]; an operator-set limit is fixed.
+pub(crate) struct PullAdmission {
+    permits: Arc<Semaphore>,
+    limit: std::sync::atomic::AtomicUsize,
+    fixed: bool,
+}
+
+impl PullAdmission {
+    pub(crate) fn new(limit: usize, fixed: bool) -> Arc<Self> {
+        Arc::new(Self {
+            permits: Arc::new(Semaphore::new(limit)),
+            limit: std::sync::atomic::AtomicUsize::new(limit),
+            fixed,
+        })
+    }
+
+    pub(crate) fn permits(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.permits)
+    }
+
+    pub(crate) fn limit(&self) -> usize {
+        self.limit.load(Ordering::Acquire)
+    }
+
+    fn grow_to(&self, limit: usize) {
+        if self.fixed {
+            return;
+        }
+        let previous = self.limit.fetch_max(limit, Ordering::AcqRel);
+        if limit > previous {
+            self.permits.add_permits(limit - previous);
+        }
+    }
 }
 
 /// In-flight batch permits of one model's scheduler drain loop. The depth
@@ -762,6 +814,9 @@ impl Dispatcher {
             .map_or(1, |w| {
                 (w as usize).clamp(1, MAX_ENGINE_BATCHED_PIPELINE_DEPTH)
             });
+        if width > 1 {
+            self.widen_pull_admission(width * ADMITTED_ITEMS_PER_ENGINE_CALL);
+        }
         if self.dispatch_width(model_id) == width {
             return;
         }
@@ -789,6 +844,37 @@ impl Dispatcher {
             model = %model_id,
             dispatch_width = width,
             "rust-scheduler: backend dispatch width recorded",
+        );
+    }
+
+    /// Let a pull loop's admission limit follow the dispatch widths backends
+    /// report, including widths recorded before the loop started.
+    pub(crate) fn register_pull_admission(&self, admission: &Arc<PullAdmission>) {
+        admission.grow_to(self.pull_admission_floor.load(Ordering::Acquire));
+        self.pull_admissions
+            .lock()
+            .expect("pull admission list lock poisoned")
+            .push(Arc::downgrade(admission));
+    }
+
+    fn widen_pull_admission(&self, limit: usize) {
+        if self.pull_admission_floor.fetch_max(limit, Ordering::AcqRel) >= limit {
+            return;
+        }
+        let mut admissions = self
+            .pull_admissions
+            .lock()
+            .expect("pull admission list lock poisoned");
+        admissions.retain(|admission| match admission.upgrade() {
+            Some(admission) => {
+                admission.grow_to(limit);
+                true
+            }
+            None => false,
+        });
+        info!(
+            admission_limit = limit,
+            "pull loop admission widened for an engine-batched backend",
         );
     }
 
@@ -915,6 +1001,8 @@ impl Dispatcher {
             dispatch_widths: Arc::new(std::sync::RwLock::new(HashMap::new())),
             shared_extract_batches: Arc::new(std::sync::RwLock::new(HashSet::new())),
             pipelines: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            pull_admissions: Arc::new(std::sync::Mutex::new(Vec::new())),
+            pull_admission_floor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 }
@@ -8272,6 +8360,48 @@ mod tests {
         assert_eq!(dispatcher.dispatch_width("ocr"), 1);
         assert!(!dispatcher.dispatches_items_alone("ocr", SchedOp::Extract));
         assert_eq!(dispatcher.pipeline_depth_for("ocr"), pipeline_depth());
+    }
+
+    #[test]
+    fn an_engine_batched_backend_widens_every_pull_loop_admission() {
+        let dispatcher = dispatcher_with_backend(EngineBatchedBackend::new(None));
+        let early = PullAdmission::new(64, false);
+        let fixed = PullAdmission::new(64, true);
+        dispatcher.register_pull_admission(&early);
+        dispatcher.register_pull_admission(&fixed);
+
+        let serial = ModelDescriptor {
+            max_concurrent_dispatch: Some(1),
+            ..Default::default()
+        };
+        dispatcher.record_dispatch_width("serial", Some(&serial));
+        assert_eq!(early.limit(), 64);
+
+        let batched = ModelDescriptor {
+            max_concurrent_dispatch: Some(64),
+            ..Default::default()
+        };
+        dispatcher.record_dispatch_width("labels", Some(&batched));
+        assert_eq!(early.limit(), 64 * ADMITTED_ITEMS_PER_ENGINE_CALL);
+        assert_eq!(
+            early.permits().available_permits(),
+            64 * ADMITTED_ITEMS_PER_ENGINE_CALL
+        );
+        assert_eq!(fixed.limit(), 64);
+        assert_eq!(fixed.permits().available_permits(), 64);
+
+        // A loop that starts after the width was recorded starts widened.
+        let late = PullAdmission::new(64, false);
+        dispatcher.register_pull_admission(&late);
+        assert_eq!(late.limit(), 64 * ADMITTED_ITEMS_PER_ENGINE_CALL);
+
+        // A narrower width later never shrinks a limit.
+        let narrower = ModelDescriptor {
+            max_concurrent_dispatch: Some(8),
+            ..Default::default()
+        };
+        dispatcher.record_dispatch_width("labels", Some(&narrower));
+        assert_eq!(early.limit(), 64 * ADMITTED_ITEMS_PER_ENGINE_CALL);
     }
 
     #[test]
