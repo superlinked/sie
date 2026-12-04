@@ -438,7 +438,6 @@ def test_concurrent_dispatch_is_a_profile_option(checkpoint, monkeypatch):
     adapter, engine = loaded(checkpoint, monkeypatch, none_label=" NONE", max_concurrent_dispatch=16)
     assert adapter.max_concurrent_dispatch() == 16
     assert engine.mounted["http://"]._pool_maxsize == 16
-    assert adapter.max_loras_per_batch() is None
     for value in (0, True, 1.5):
         with pytest.raises(ValueError, match="max_concurrent_dispatch"):
             SGLangLabelTokenAdapter("unused", prompt_template=TEMPLATE, labels=LABELS, max_concurrent_dispatch=value)

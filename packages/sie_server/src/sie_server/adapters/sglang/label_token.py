@@ -48,7 +48,7 @@ import torch
 
 from sie_server.adapters.decision.base import Row
 from sie_server.adapters.decision.questions import Question, content_text
-from sie_server.adapters.sglang.decision import SGLangDecisionAdapter
+from sie_server.adapters.sglang.decision import SGLangDecisionAdapter, _split_lora
 from sie_server.core.inference_output import ExtractOutput
 from sie_server.types.inputs import InvalidInputError, Item
 
@@ -153,30 +153,18 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         if scoring == "softmax" and len(tokens) < 2:
             raise ValueError("softmax scoring needs at least two label tokens, none_label included")
         configured = _calibration({} if calibration is None else calibration, tuple(labels))
-        if type(max_concurrent_dispatch) is not int or max_concurrent_dispatch < 1:
-            raise ValueError("max_concurrent_dispatch must be a positive integer")
         if "temperatures" in kwargs or "structured_noul" in kwargs:
             raise ValueError("Label-token decisions do not take KnowLine temperatures or structured_noul")
-        super().__init__(model_name_or_path, **kwargs)
+        super().__init__(model_name_or_path, max_concurrent_dispatch=max_concurrent_dispatch, **kwargs)
         self._prompt_template = prompt_template
         self._label_names = tuple(labels)
         self._label_tokens_text = tuple(tokens)
         self._scoring = scoring
-        self._max_concurrent_dispatch = max_concurrent_dispatch
         self._has_none = none_label is not None
         self._yaml_calibration = calibration is not None
         self._calibration = configured
         self._version: str | None = None
         self._segments: dict[str, frozenset[str]] | None = None
-
-    def max_concurrent_dispatch(self) -> int:
-        """Batches the worker may have in flight to the engine at once.
-
-        SGLang batches continuously, so while one batch waits on its round trip the next can
-        already run. With several in flight the worker dispatches each batch as it forms, often
-        a single request, so served capacity is about this width over one engine round trip.
-        """
-        return self._max_concurrent_dispatch
 
     @property
     def version(self) -> str | None:
@@ -349,7 +337,10 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         if output.data is None or output.errors is None:
             return output
         questions = self._extract_questions(
-            kwargs.get("labels"), kwargs.get("output_schema"), kwargs.get("instruction"), kwargs.get("options")
+            kwargs.get("labels"),
+            kwargs.get("output_schema"),
+            kwargs.get("instruction"),
+            _split_lora(kwargs.get("options"))[1],
         )
         for index, error in enumerate(output.errors):
             if error is not None:
