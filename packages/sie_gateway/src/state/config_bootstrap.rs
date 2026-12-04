@@ -98,6 +98,10 @@ struct ExportSnapshot {
     bundle_pool_config_hashes: HashMap<String, HashMap<String, String>>,
     #[serde(default)]
     models: Vec<ExportedModel>,
+    /// Model aliases (alias -> target spec). Absent from older control planes,
+    /// which therefore distribute none.
+    #[serde(default)]
+    model_aliases: HashMap<String, String>,
 }
 
 /// `GET /v1/configs/epoch` carries independent drift signals:
@@ -125,6 +129,8 @@ struct EpochResponse {
     bundles_hash: String,
     #[serde(default)]
     bundle_config_hashes_hash: String,
+    #[serde(default)]
+    model_aliases_hash: String,
 }
 
 /// What `fetch_epoch` returns to the caller. Public so the poller can pass
@@ -135,6 +141,9 @@ pub struct EpochSnapshot {
     pub epoch: u64,
     pub bundles_hash: String,
     pub bundle_config_hashes_hash: String,
+    /// Fingerprint of `sie-config`'s model aliases; empty from a control
+    /// plane that predates aliases or whose registry is unavailable.
+    pub model_aliases_hash: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -414,6 +423,7 @@ impl BootstrapClient {
             epoch: payload.epoch,
             bundles_hash: payload.bundles_hash,
             bundle_config_hashes_hash: payload.bundle_config_hashes_hash,
+            model_aliases_hash: payload.model_aliases_hash,
         })
     }
 
@@ -598,6 +608,7 @@ impl BootstrapClient {
                     bundle: snapshot.bundle_config_hashes,
                     pool: snapshot.bundle_pool_config_hashes,
                 },
+                snapshot.model_aliases,
             ) {
                 Ok(count) => {
                     applied = count;
@@ -976,6 +987,159 @@ mod tests {
             })))
             .mount(server)
             .await;
+    }
+
+    const CLASSIFIER_V1: &str = "sie_id: acme/classifier-v1\nhf_id: acme/classifier-v1\ntasks:\n  encode:\n    dense:\n      dim: 2\nprofiles:\n  default:\n    adapter_path: sie_server.adapters.bert_flash:BertFlashAdapter\n    max_batch_tokens: 4096\n";
+    const CLASSIFIER_V2: &str = "sie_id: acme/classifier-v2\nhf_id: acme/classifier-v2\ntasks:\n  encode:\n    dense:\n      dim: 2\nprofiles:\n  default:\n    adapter_path: sie_server.adapters.bert_flash:BertFlashAdapter\n    max_batch_tokens: 4096\n";
+
+    /// Serve a control plane whose export holds both classifier versions and
+    /// points the alias `acme/classifier` at `target`.
+    async fn mount_versioned_control_plane(server: &MockServer, target: &str) {
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/configs/epoch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "epoch": 0,
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/configs/bundles"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "bundles": [{"bundle_id": "default"}, {"bundle_id": "remote"}],
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/configs/bundles/default"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "name: default\npriority: 10\nadapters:\n  - sie_server.adapters.bert_flash\n",
+            ))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/configs/bundles/remote"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "name: remote\npriority: 1\nadapters:\n  - sie_server.adapters.remote.sie\n",
+            ))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/configs/export"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "snapshot_version": 1,
+                "epoch": 0,
+                "models": [
+                    {"model_id": "acme/classifier-v1", "raw_yaml": CLASSIFIER_V1},
+                    {"model_id": "acme/classifier-v2", "raw_yaml": CLASSIFIER_V2},
+                ],
+                "model_aliases": {"acme/classifier": target},
+            })))
+            .mount(server)
+            .await;
+    }
+
+    /// Publish and roll back a model version the way an operator does: both
+    /// versions stay in the catalog and the control plane moves the public
+    /// name between them. Requests keep arriving throughout; none fails, each
+    /// one is dispatched to one of the two versions, and once an export is
+    /// installed the next request goes to the version it names, with no
+    /// gateway restart.
+    #[tokio::test]
+    async fn exported_alias_switch_moves_requests_between_versions_without_failures() {
+        use crate::handlers::proxy::proxy_request;
+        use crate::handlers::test_support::{TestGateway, LOCAL_LANE};
+        use axum::body::Body;
+        use axum::extract::{Request, State};
+        use axum::http::StatusCode;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        fn encode_request() -> Request {
+            Request::builder()
+                .uri("/v1/encode/acme/classifier")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"items":[{"text":"hello"}]}"#))
+                .unwrap()
+        }
+
+        let gateway = TestGateway::new(&[CLASSIFIER_V1, CLASSIFIER_V2]).await;
+        gateway
+            .add_verified_worker(
+                "local-1",
+                LOCAL_LANE,
+                &["acme/classifier-v1", "acme/classifier-v2"],
+            )
+            .await;
+        let server = MockServer::start().await;
+        let client = BootstrapClient::new(server.uri(), None).unwrap();
+        let state = Arc::clone(&gateway.state);
+        let install = |target: &'static str| {
+            let server = &server;
+            let client = &client;
+            let state = Arc::clone(&state);
+            async move {
+                mount_versioned_control_plane(server, target).await;
+                bootstrap_once(
+                    client,
+                    &state.model_registry,
+                    &state.config_epoch,
+                    &BundlesHash::new(),
+                    &BundleConfigHashesHash::new(),
+                )
+                .await
+                .unwrap();
+            }
+        };
+        install("acme/classifier-v1").await;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let load: Vec<_> = (0..4)
+            .map(|_| {
+                let state = Arc::clone(&state);
+                let stop = Arc::clone(&stop);
+                tokio::spawn(async move {
+                    let mut statuses = Vec::new();
+                    while !stop.load(Ordering::Relaxed) {
+                        let response =
+                            proxy_request(State(Arc::clone(&state)), encode_request(), "encode")
+                                .await;
+                        statuses.push(response.status());
+                        tokio::task::yield_now().await;
+                    }
+                    statuses
+                })
+            })
+            .collect();
+
+        for target in [
+            "acme/classifier-v1",
+            "acme/classifier-v2",
+            "acme/classifier-v1",
+        ] {
+            install(target).await;
+            let probe = proxy_request(State(Arc::clone(&state)), encode_request(), "encode").await;
+            assert_eq!(probe.status(), StatusCode::OK);
+            let dispatched = gateway.dispatcher.dispatched();
+            assert_eq!(dispatched.last().unwrap().model, target);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        stop.store(true, Ordering::Relaxed);
+
+        let mut served = 0;
+        for task in load {
+            for status in task.await.unwrap() {
+                assert_eq!(status, StatusCode::OK);
+                served += 1;
+            }
+        }
+        assert!(served > 0, "the steady load sent no request");
+        let dispatched = gateway.dispatcher.dispatched();
+        assert!(dispatched
+            .iter()
+            .all(|work| work.model == "acme/classifier-v1" || work.model == "acme/classifier-v2"));
+        assert!(dispatched
+            .iter()
+            .any(|work| work.model == "acme/classifier-v2"));
     }
 
     #[tokio::test]

@@ -74,6 +74,8 @@ _HTTP_ROUTES: Final = frozenset(
         "/readyz",
         "/v1/configs/models",
         "/v1/configs/models/{model_id:path}",
+        "/v1/configs/aliases",
+        "/v1/configs/aliases/{alias:path}",
         "/v1/configs/resolve",
         "/v1/configs/bundles",
         "/v1/configs/bundles/{bundle_id}",

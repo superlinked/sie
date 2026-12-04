@@ -31,7 +31,13 @@ class DecisionRequest(BaseModel):
     model: str = Field(description="SIE decision model id, for example fastino/GLiNER2.5-Decide.")
     input: str | list[dict[str, Any]] = Field(description="Text or text-only messages, in conversation order.")
     questions: list[dict[str, Any]] = Field(
-        min_length=1, max_length=MAX_QUESTIONS, description="Predicate, choice, or score questions, in answer order."
+        min_length=1,
+        max_length=MAX_QUESTIONS,
+        description=(
+            "Predicate, choice, or score questions, in answer order. A model whose questions are fixed by its "
+            "weights reads each question's name, which must be one of its labels, and does not read "
+            "instructions, which are then optional."
+        ),
     )
     safety_identifier: str | None = Field(default=None, max_length=128)
     lora_adapter: str | None = Field(
@@ -122,8 +128,13 @@ def _description(value: str | bool, description: str | None, *, typed: bool = Fa
     return f"{label}: {description}" if description else label
 
 
-def normalize_request(body: Any) -> tuple[systemone.SystemOneRequest, list[dict[str, Any]]]:
+def normalize_request(
+    body: Any, *, fixed_questions: bool = False
+) -> tuple[systemone.SystemOneRequest, list[dict[str, Any]]]:
     """Validate the public contract and preserve ordered, typed option identities.
+
+    For a model whose questions are fixed by its weights (``fixed_questions``), a question's
+    ``name`` is forwarded to the model and its ``instructions`` are optional and not forwarded.
 
     Raises:
         HTTPException: An unsupported or invalid request field.
@@ -157,10 +168,15 @@ def normalize_request(body: Any) -> tuple[systemone.SystemOneRequest, list[dict[
             raise invalid("must be predicate, choice, or score", f"{param}.type")
         extra = {"choices"} if kind == "choice" else ({"levels"} if kind == "score" else set())
         _fields(question, {"type", "name", "instructions"} | extra, param)
-        instructions = _text(question.get("instructions"), f"{param}.instructions")
+        normalized: dict[str, Any] = {"type": "noul" if kind == "predicate" else kind}
+        if not fixed_questions or "instructions" in question:
+            instructions = _text(question.get("instructions"), f"{param}.instructions")
+            if not fixed_questions:
+                normalized["instructions"] = instructions
         if "name" in question:
-            _text(question["name"], f"{param}.name")
-        normalized: dict[str, Any] = {"type": "noul" if kind == "predicate" else kind, "instructions": instructions}
+            name = _text(question["name"], f"{param}.name")
+            if fixed_questions:
+                normalized["name"] = name
         if kind in ("choice", "score"):
             field = "choices" if kind == "choice" else "levels"
             options = question.get(field)
@@ -317,7 +333,10 @@ async def decisions(
             parsed = json.loads(raw)
         except (ValueError, UnicodeDecodeError, RecursionError) as exc:
             raise invalid("request body must be valid JSON") from exc
-        request, questions = normalize_request(parsed)
+        fixed = isinstance(parsed, dict) and systemone.is_fixed_question_model(
+            http_request.app.state.registry, parsed.get("model")
+        )
+        request, questions = normalize_request(parsed, fixed_questions=fixed)
         try:
             response = await systemone._system_one(request, http_request, x_machine_profile)
             body = response_from_systemone(json.loads(bytes(response.body)), questions)

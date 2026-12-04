@@ -71,8 +71,13 @@ DECISION_ADAPTERS = frozenset(
         "sie_server.adapters.pplx_decider.runtime_lora:PerplexityDecisionLoraAdapter",
         "sie_server.adapters.decision.qwen:QwenDecisionAdapter",
         "sie_server.adapters.sglang.decision:SGLangDecisionAdapter",
+        "sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter",
     }
 )
+
+# Decision adapters whose questions are fixed by the weights: a question's ``name`` selects
+# what is asked, and its ``instructions`` are not read.
+FIXED_QUESTION_ADAPTERS = frozenset({"sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter"})
 
 # Score levels per question, as the System One API accepts.
 MAX_SCORE_LEVELS = 10
@@ -169,6 +174,15 @@ def _invalid(message: str, loc: list[str | int]) -> HTTPException:
 def _is_decision_model(config: ModelConfig) -> bool:
     return config.tasks.extract is not None and any(
         profile.adapter_path in DECISION_ADAPTERS for profile in config.profiles.values()
+    )
+
+
+def is_fixed_question_model(registry: Any, model: Any) -> bool:
+    """Whether ``model`` is a served decision model whose questions are fixed by its weights."""
+    if not isinstance(model, str) or not registry.has_model(model):
+        return False
+    return any(
+        profile.adapter_path in FIXED_QUESTION_ADAPTERS for profile in registry.get_config(model).profiles.values()
     )
 
 

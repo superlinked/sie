@@ -1350,7 +1350,7 @@
                     "title": "Input"
                   },
                   "questions": {
-                    "description": "Predicate, choice, or score questions, in answer order.",
+                    "description": "Predicate, choice, or score questions, in answer order. A model whose questions are fixed by its weights reads each question's name, which must be one of its labels, and does not read instructions, which are then optional.",
                     "items": {
                       "additionalProperties": true,
                       "type": "object"

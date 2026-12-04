@@ -2217,7 +2217,7 @@ async fn resolve_routing(
     // whose target may carry a precision/profile bundle (see
     // resolve_model_spec_with_aliases).
     let (bundle_override, model_name) =
-        resolve_model_spec_with_aliases(&state.config.model_aliases, &model, |m| {
+        resolve_model_spec_with_aliases(&state.model_aliases(), &model, |m| {
             state.model_registry.resolve_canonical_model_name(m)
         });
     let caller_selected_route = !bundle_override.is_empty() || model_name.contains(':');
@@ -8749,10 +8749,22 @@ pub(crate) fn resolve_model_and_bundle(
     model_spec: &str,
     ext: &axum::http::Extensions,
 ) -> Result<(String, String), Response> {
-    let (bundle_override, model_name) =
-        resolve_model_spec_with_aliases(&state.config.model_aliases, model_spec, |m| {
-            state.model_registry.resolve_canonical_model_name(m)
-        });
+    resolve_model_and_bundle_with_aliases(state, &state.model_aliases(), model_spec, ext)
+}
+
+/// [`resolve_model_and_bundle`] against one alias map the caller already
+/// read, so a caller that resolves the spec again sees the same aliases even
+/// when the control plane replaces them in between.
+#[allow(clippy::result_large_err)]
+pub(crate) fn resolve_model_and_bundle_with_aliases(
+    state: &AppState,
+    aliases: &std::collections::HashMap<String, String>,
+    model_spec: &str,
+    ext: &axum::http::Extensions,
+) -> Result<(String, String), Response> {
+    let (bundle_override, model_name) = resolve_model_spec_with_aliases(aliases, model_spec, |m| {
+        state.model_registry.resolve_canonical_model_name(m)
+    });
     let bundle_override_ref = if bundle_override.is_empty() {
         None
     } else {
@@ -9720,13 +9732,18 @@ async fn proxy_chat_inner(
     // -- model registry resolution (mirrors proxy_request, but the
     //    model comes from the body rather than the path). Shared with
     //    /v1/completions via resolve_model_and_bundle.
-    let (model_name, bundle) =
-        match resolve_model_and_bundle(&state, &params.model, &parts.extensions) {
-            Ok(mb) => mb,
-            Err(resp) => return resp,
-        };
+    let aliases = state.model_aliases();
+    let (model_name, bundle) = match resolve_model_and_bundle_with_aliases(
+        &state,
+        &aliases,
+        &params.model,
+        &parts.extensions,
+    ) {
+        Ok(mb) => mb,
+        Err(resp) => return resp,
+    };
     let (explicit_bundle_override, _) =
-        resolve_model_spec_with_aliases(&state.config.model_aliases, &params.model, |model| {
+        resolve_model_spec_with_aliases(&aliases, &params.model, |model| {
             state.model_registry.resolve_canonical_model_name(model)
         });
 
@@ -10648,11 +10665,16 @@ async fn proxy_completions_inner(state: Arc<AppState>, req: Request) -> Response
         CompletionsParamsResult::Err(resp) => return resp,
     };
 
-    let (model_name, bundle) =
-        match resolve_model_and_bundle(&state, &params.model, &parts.extensions) {
-            Ok(mb) => mb,
-            Err(resp) => return resp,
-        };
+    let aliases = state.model_aliases();
+    let (model_name, bundle) = match resolve_model_and_bundle_with_aliases(
+        &state,
+        &aliases,
+        &params.model,
+        &parts.extensions,
+    ) {
+        Ok(mb) => mb,
+        Err(resp) => return resp,
+    };
     ServingDisclosure::record(&state, &parts.extensions, &model_name);
     if let Some(response) =
         unsupported_operation_response(&state, "chat", "generate", &model_name, &model_name)
@@ -10660,7 +10682,7 @@ async fn proxy_completions_inner(state: Arc<AppState>, req: Request) -> Response
         return response;
     }
     let (explicit_bundle_override, _) =
-        resolve_model_spec_with_aliases(&state.config.model_aliases, &params.model, |model| {
+        resolve_model_spec_with_aliases(&aliases, &params.model, |model| {
             state.model_registry.resolve_canonical_model_name(model)
         });
 
@@ -11462,7 +11484,7 @@ fn profile_declares_lora(adapter_options: &Value, name: &str, served_names: bool
     }
 }
 
-fn parse_model_spec(spec: &str) -> (String, String) {
+pub(crate) fn parse_model_spec(spec: &str) -> (String, String) {
     if let Some(idx) = spec.find(":/") {
         (spec[..idx].to_string(), spec[idx + 2..].to_string())
     } else {

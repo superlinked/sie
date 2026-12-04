@@ -110,7 +110,7 @@ class SGLangDecisionAdapter(DecisionBatchAdapter):
         )
         install_transformers_security_fixes()
         tokenizer = AutoTokenizer.from_pretrained(str(directory), local_files_only=True, trust_remote_code=False)
-        codes, ids = knowline.labels(tokenizer)
+        codes, ids = self._label_tokens(tokenizer)
         try:
             self._engine.load(device)
             self._session = requests.Session()
@@ -119,6 +119,9 @@ class SGLangDecisionAdapter(DecisionBatchAdapter):
             self.unload()
             raise
         self._tokenizer, self._codes, self._code_ids, self._device = tokenizer, codes, ids, device
+
+    def _label_tokens(self, tokenizer: Any) -> tuple[tuple[str, ...], tuple[int, ...]]:
+        return knowline.labels(tokenizer)
 
     def unload(self) -> None:
         try:
@@ -171,11 +174,24 @@ class SGLangDecisionAdapter(DecisionBatchAdapter):
         ]
 
     def _forward(self, rows: list[Row]) -> list[list[float]]:
+        ids = [list(self._code_ids[: len(row.question.keys)]) for row in rows]
+        distributions: list[list[float]] = []
+        for row, values in zip(rows, self._label_logprobs(rows, ids), strict=True):
+            peak = max(values)
+            weights = [math.exp((value - peak) / row.temperature) for value in values]
+            total = math.fsum(weights)
+            probabilities = [weight / total for weight in weights]
+            if row.question.kind == "noul":
+                probabilities.reverse()
+            distributions.append(probabilities)
+        return distributions
+
+    def _label_logprobs(self, rows: list[Row], ids: list[list[int]]) -> list[list[float]]:
+        """Next-token log-probabilities of each row's selected label ids, in the order given."""
         self._check_decision_loaded()
         session = self._session
         if session is None:
             raise RuntimeError(ERR_NOT_LOADED)
-        ids = [list(self._code_ids[: len(row.question.keys)]) for row in rows]
         payload = {
             "rid": [uuid4().hex for _ in rows],
             "input_ids": [row.inputs["input_ids"].tolist() for row in rows],
@@ -212,7 +228,7 @@ class SGLangDecisionAdapter(DecisionBatchAdapter):
         results = response.json()
         if not isinstance(results, list) or len(results) != len(rows):
             raise ValueError("SGLang returned the wrong decision batch size")
-        distributions: list[list[float]] = []
+        logprobs: list[list[float]] = []
         for row, selected, result in zip(rows, ids, results, strict=True):
             if not isinstance(result, dict):
                 raise ValueError("SGLang returned an invalid decision result")
@@ -229,14 +245,8 @@ class SGLangDecisionAdapter(DecisionBatchAdapter):
             values = [got[token] for token in selected]
             if any(type(value) not in (int, float) or not math.isfinite(value) for value in values):
                 raise ValueError("SGLang returned nonfinite decision label probabilities")
-            peak = max(values)
-            weights = [math.exp((value - peak) / row.temperature) for value in values]
-            total = math.fsum(weights)
-            probabilities = [weight / total for weight in weights]
-            if row.question.kind == "noul":
-                probabilities.reverse()
-            distributions.append(probabilities)
-        return distributions
+            logprobs.append([float(value) for value in values])
+        return logprobs
 
     def _answer(self, question: Question, probabilities: list[float]) -> dict[str, Any]:
         result = super()._answer(question, probabilities)

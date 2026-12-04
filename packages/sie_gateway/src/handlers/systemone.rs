@@ -53,7 +53,7 @@ pub(crate) const MAX_RETRY_AFTER_S: u64 = 60;
 /// Adapter modules that answer typed questions: the modules of the single
 /// server's `DECISION_ADAPTERS` (`sie_server.api.systemone`), which names
 /// their classes.
-const DECISION_ADAPTER_MODULES: [&str; 8] = [
+const DECISION_ADAPTER_MODULES: [&str; 9] = [
     "sie_server.adapters.gliner2.decide",
     "sie_server.adapters.gliner2.decide_lora",
     "sie_server.adapters.laya.adapter",
@@ -62,7 +62,12 @@ const DECISION_ADAPTER_MODULES: [&str; 8] = [
     "sie_server.adapters.pplx_decider.runtime_lora",
     "sie_server.adapters.decision.qwen",
     "sie_server.adapters.sglang.decision",
+    "sie_server.adapters.sglang.label_token",
 ];
+/// Decision adapter modules whose questions are fixed by the weights: the
+/// modules of the single server's `FIXED_QUESTION_ADAPTERS`. A question's
+/// `name` selects what is asked, and its `instructions` are not read.
+const FIXED_QUESTION_ADAPTER_MODULES: [&str; 1] = ["sie_server.adapters.sglang.label_token"];
 /// Request fields for media the decision models cannot read.
 const MEDIA_FIELDS: [&str; 3] = ["images", "audio", "videos"];
 
@@ -515,6 +520,24 @@ fn is_decision_model(state: &AppState, model: &str) -> Option<bool> {
     )
 }
 
+/// Whether `model` resolves, for this caller, to a decision model whose
+/// questions are fixed by its weights. A hidden or absent model is not.
+pub(crate) fn is_fixed_question_model(
+    state: &AppState,
+    model: &str,
+    ext: &axum::http::Extensions,
+) -> bool {
+    resolve_model_and_bundle(state, model, ext)
+        .ok()
+        .and_then(|(resolved, _)| state.model_registry.get_model_info(&resolved))
+        .is_some_and(|entry| {
+            entry
+                .adapter_modules
+                .iter()
+                .any(|module| FIXED_QUESTION_ADAPTER_MODULES.contains(&module.as_str()))
+        })
+}
+
 #[utoipa::path(
     post,
     path = "/v1/systemone",
@@ -692,6 +715,24 @@ mod tests {
         expected.sort_unstable();
         actual.sort_unstable();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn fixed_question_adapter_modules_match_the_python_contract() {
+        let document = fixture();
+        let mut expected: Vec<_> = document["fixed_question_adapters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|adapter| adapter.as_str().unwrap().split(':').next().unwrap())
+            .collect();
+        let mut actual = FIXED_QUESTION_ADAPTER_MODULES.to_vec();
+        expected.sort_unstable();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+        assert!(actual
+            .iter()
+            .all(|module| DECISION_ADAPTER_MODULES.contains(module)));
     }
 
     #[test]

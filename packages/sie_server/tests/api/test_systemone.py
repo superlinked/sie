@@ -15,6 +15,7 @@ from sie_server.adapters.pplx_decider.questions import answer as pplx_answer
 from sie_server.adapters.pplx_decider.questions import parse_questions as pplx_questions
 from sie_server.api.systemone import (
     DECISION_ADAPTERS,
+    FIXED_QUESTION_ADAPTERS,
     MAX_RETRY_AFTER_S,
     choice_confidence,
     error_response,
@@ -427,6 +428,11 @@ FIXTURE = json.loads(
 
 def test_decision_adapters_match_the_gateway_contract() -> None:
     assert frozenset(FIXTURE["decision_adapters"]) == DECISION_ADAPTERS
+
+
+def test_fixed_question_adapters_match_the_gateway_contract() -> None:
+    assert frozenset(FIXTURE["fixed_question_adapters"]) == FIXED_QUESTION_ADAPTERS
+    assert FIXED_QUESTION_ADAPTERS <= DECISION_ADAPTERS
 
 
 @pytest.mark.parametrize("case", FIXTURE["requests"], ids=lambda case: case["name"])
