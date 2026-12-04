@@ -322,14 +322,18 @@ where
         };
         *controller =
             AdaptiveBatchController::from_batch_config_and_lookup(&budget_cfg, &*self.env);
-        if self.engine_batched.load(Ordering::Acquire) {
-            self.cap_engine_batched_wait(&mut controller);
-        }
+        let capped = self.engine_batched.load(Ordering::Acquire)
+            && self.cap_engine_batched_wait(&mut controller);
         // Batches formed before the first controller step already honour
         // the operator's `SIE_ADAPTIVE_BATCH_*_COST` range.
         let new_cfg = BatchConfig {
             max_batch_cost: controller.current_batch_cost(),
             max_batch_loras: self.lora_batch_limit.load(Ordering::Acquire),
+            max_batch_wait_ms: if capped {
+                controller.current_wait_ms()
+            } else {
+                budget_cfg.max_batch_wait_ms
+            },
             ..budget_cfg
         };
         *self.config.write().await = new_cfg;
@@ -2117,9 +2121,26 @@ mod tests {
         );
         assert!(!s.set_engine_batched(true).await);
 
-        // A budget rebase rebuilds the controller and keeps the narrow window.
+        // A budget rebase rebuilds the controller and keeps the narrow window
+        // everywhere it is published.
+        s.submit(
+            Op::Extract,
+            LoraKey::base(),
+            StubItem { cost: 1, idx: 0 },
+            0,
+        )
+        .await;
         assert!(s.adopt_cost_budget(720_000).await);
-        assert!(s.controller_snapshot().await.current_wait_ms <= ENGINE_BATCHED_MAX_WAIT_MS);
+        let wait = s.controller_snapshot().await.current_wait_ms;
+        assert!(wait <= ENGINE_BATCHED_MAX_WAIT_MS);
+        assert_eq!(s.config.read().await.max_batch_wait_ms, wait);
+        assert_eq!(
+            s.gather_longest_us.load(Ordering::Acquire),
+            whole_micros(wait)
+        );
+        for entry in s.batchers.read().await.values() {
+            assert_eq!(entry.former.config().await.max_batch_wait_ms, wait);
+        }
     }
 
     #[tokio::test]
