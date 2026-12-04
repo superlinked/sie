@@ -63,6 +63,7 @@ from sie_server.config.upstreams import (
     load_upstreams,
     remote_serving_from_env,
 )
+from sie_server.core import gc_heap
 from sie_server.core.data_dir import DATA_DIR_ENV, resolve_data_dir
 from sie_server.core.deps import bundle_requirements_covered
 from sie_server.core.loader import load_model_configs
@@ -756,6 +757,7 @@ def serve(
             raise typer.Exit(1)
 
     os.environ["SIE_INSTRUMENTATION"] = "true" if instrumentation else "false"
+    os.environ.setdefault(gc_heap.ENV, "1")
     if baked_bundle:
         os.environ["SIE_BUNDLE"] = baked_bundle
     elif bundle:

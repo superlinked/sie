@@ -15,7 +15,6 @@ terminal chunk carrying ``finish_reason`` and ``usage``.
 from __future__ import annotations
 
 import asyncio
-import gc
 import logging
 import sys
 from abc import abstractmethod
@@ -27,6 +26,7 @@ from typing import Any, ClassVar, Literal, cast
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters.base import ModelAdapter, ModelCapabilities, ModelDims
 from sie_server.adapters.errors import UPSTREAM_FAILURE_MESSAGES, UpstreamFailureReason
+from sie_server.core import gc_heap
 from sie_server.types.grammar import GrammarSpec
 from sie_server.types.inputs import ImageInput, VideoInput
 
@@ -1266,7 +1266,7 @@ class GenerationAdapter(ModelAdapter):
             if hasattr(self, attr):
                 setattr(self, attr, None)
         self._device = None
-        gc.collect()
+        gc_heap.collect()
 
     # -- Contract ------------------------------------------------------------
 

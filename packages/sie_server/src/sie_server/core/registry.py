@@ -15,7 +15,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
-import gc
 import hashlib
 import json
 import logging
@@ -36,6 +35,7 @@ from sie_server.config.engine import EngineConfig
 from sie_server.config.model import ModelConfig
 from sie_server.config.routing import validate_model_routing
 from sie_server.config.upstreams import validate_profile_upstreams
+from sie_server.core import gc_heap
 from sie_server.core.disk_cache import DiskCacheConfig, ModelDiskCacheManager
 from sie_server.core.hot_reload import HotReloader
 from sie_server.core.load_errors import (
@@ -184,7 +184,7 @@ def _collect_then_unload(adapter: ModelAdapter) -> None:
     clause and, on the event loop, ended the task step that delivered it;
     the loader keeps the thread that ran the load from holding it.
     """
-    gc.collect()
+    gc_heap.collect()
     adapter.unload()
 
 

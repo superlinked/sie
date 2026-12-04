@@ -18,6 +18,7 @@ from sie_server.config.serving_artifacts import (
     VerifiedServingArtifact,
     verify_and_materialize_serving_artifact,
 )
+from sie_server.core import gc_heap
 from sie_server.core.inference import AttentionBackend, ComputePrecision
 from sie_server.core.load_errors import ModelLoadTimeoutError
 from sie_server.core.loader import load_adapter, serves_remotely
@@ -998,6 +999,7 @@ def _run_load_with_markers(name: str, device: str, adapter: ModelAdapter) -> Non
     logger.info("Model warmup start: '%s' on %s", name, device)
     adapter.warmup()
     logger.info("Model warmup end: '%s' on %s", name, device)
+    gc_heap.freeze()
 
 
 def _raise_if_adapter_startup_timeout(name: str, started: float, exc: RuntimeError) -> None:

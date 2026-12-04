@@ -11,6 +11,7 @@ from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._types import ERR_NOT_LOADED
 from sie_server.adapters._utils import grouped_score_pairs
 from sie_server.adapters.base import ModelAdapter, ModelCapabilities, ModelDims
+from sie_server.core import gc_heap
 
 if TYPE_CHECKING:
     import torch
@@ -128,8 +129,7 @@ class BaseAdapter(ModelAdapter):
 
         self._device = None
 
-        gc.collect()
-
+        gc_heap.collect()
         if device is not None:
             import torch as _torch
 
