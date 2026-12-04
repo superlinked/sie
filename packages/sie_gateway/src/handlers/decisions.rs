@@ -19,7 +19,7 @@ use crate::server::AppState;
 
 use super::proxy::{
     is_openai_compat_forwarded_header, is_openai_compat_inner_request_header,
-    is_valid_compat_model_id, request_body_error,
+    is_valid_compat_model_id, request_body_error, worker_error_http_status,
 };
 use super::systemone::{self, MAX_SCORE_LEVELS};
 
@@ -34,6 +34,9 @@ const MAX_INPUTS: usize = 1024;
 /// this keeps the native reply well inside `dispatch_extract`'s 16 MiB read.
 const MAX_ANSWERS: usize = 16_384;
 const MAX_SEGMENT_CHARS: usize = 128;
+/// Item error codes that mean the input itself could not be read; any other is
+/// a worker failure and keeps its server status.
+const INPUT_ERROR_CODES: [&str; 2] = ["INPUT_TOO_LONG", "INVALID_INPUT"];
 const PROBABILITY_TOLERANCE: f64 = 1e-4;
 
 #[derive(Debug)]
@@ -508,11 +511,14 @@ enum FixedRendering {
     Body(Value),
     /// The model refused the only input of a single-input request.
     Refused(String, String),
+    /// The worker failed an input for a reason other than the input.
+    Failed(String, String),
 }
 
 /// Render per-input extract results in request and question order. An input
 /// the model could not read is answered `input_error`; it becomes that input's
-/// error, or the request's when it is the only input. A `not_applicable`
+/// error, or the request's when it is the only input; any other failed input
+/// fails the request. A `not_applicable`
 /// answer is dropped when `questions` were omitted. Every
 /// answer of a versioned model carries the version of the weights, which must
 /// agree.
@@ -562,6 +568,9 @@ fn response_from_fixed_extract(
                 .and_then(Value::as_str)
                 .filter(|message| !message.is_empty())
                 .unwrap_or("invalid input");
+            if !INPUT_ERROR_CODES.contains(&code) {
+                return Ok(FixedRendering::Failed(code.into(), message.into()));
+            }
             if !request.batch {
                 return Ok(FixedRendering::Refused(code.into(), message.into()));
             }
@@ -862,6 +871,10 @@ async fn fixed_decisions(
             response_parts,
             api_error(StatusCode::BAD_REQUEST, &message, Some("input"), &code),
         ),
+        Ok(FixedRendering::Failed(code, message)) => copy_response_parts(
+            response_parts,
+            api_error(worker_error_http_status(&code), &message, None, &code),
+        ),
         Err(_) => translation_fault(response_parts, "format_decisions"),
     }
 }
@@ -881,7 +894,7 @@ async fn fixed_decisions(
         (status = 401, description = "Missing or invalid bearer token"),
         (status = 404, description = "Model not found", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 413, description = "Request body too large", body = crate::openapi::OpenAIErrorEnvelope),
-        (status = 500, description = "Invalid model result", body = crate::openapi::OpenAIErrorEnvelope),
+        (status = 500, description = "Invalid model result or a failed inference", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 502, description = "Model load failed", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 503, description = "Model loading or capacity exhausted; Retry-After at most 60 seconds", body = crate::openapi::OpenAIErrorEnvelope)
     )
@@ -1354,6 +1367,18 @@ profiles:
                     );
                     continue;
                 }
+                FixedRendering::Failed(code, message) => {
+                    assert_eq!(
+                        json!({
+                            "status": worker_error_http_status(&code).as_u16(),
+                            "code": code, "message": message,
+                        }),
+                        case["failed"],
+                        "{}",
+                        case["name"]
+                    );
+                    continue;
+                }
             };
             assert_close(&body, &case["response"]);
             let keys: Vec<_> = body.as_object().unwrap().keys().collect();
@@ -1519,12 +1544,22 @@ profiles:
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             assert_eq!(body_json(response).await["error"]["param"], param);
         }
+        gateway
+            .dispatcher
+            .fail_extract_items("inference_error", "engine connection reset");
+        let body = json!({"model": "acme/policy", "inputs": [{"input": "a"}, {"input": "b"}]});
+        let response = proxy_decisions(State(Arc::clone(&gateway.state)), request(body)).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            body_json(response).await["error"]["code"],
+            "inference_error"
+        );
         gateway.install_policy(Arc::new(RequireCaller));
         assert_eq!(
             systemone::fixed_question_labels(&gateway.state, "acme/policy", &none),
             None
         );
-        assert_eq!(gateway.dispatcher.dispatched().len(), 3);
+        assert_eq!(gateway.dispatcher.dispatched().len(), 4);
     }
 
     #[derive(Clone)]

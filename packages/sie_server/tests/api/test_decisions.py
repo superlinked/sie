@@ -130,6 +130,11 @@ def test_shared_fixed_question_contract(case):
             decisions.response_from_extract(case["native_results"], request, case["input_tokens"])
         assert (refused.value.code, refused.value.message) == (case["refused"]["code"], case["refused"]["message"])
         return
+    if "failed" in case:
+        with pytest.raises(decisions.ItemFailedError) as failed:
+            decisions.response_from_extract(case["native_results"], request, case["input_tokens"])
+        assert {"status": 500, "code": failed.value.code, "message": failed.value.message} == case["failed"]
+        return
     response = decisions.response_from_extract(case["native_results"], request, case["input_tokens"])
     assert_contract(response, case["response"])
     assert list(response) == list(case["response"])
@@ -163,6 +168,14 @@ def test_fixed_question_route_runs_one_extract_of_every_input(dispatch, case):
     if "refused" in case:
         assert response.status_code == 400
         assert response.json()["error"] == case["refused"] | {"type": "invalid_request_error", "param": "input"}
+    elif "failed" in case:
+        assert response.status_code == case["failed"]["status"]
+        assert response.json()["error"] == {
+            "message": case["failed"]["message"],
+            "type": "server_error",
+            "param": None,
+            "code": case["failed"]["code"],
+        }
     else:
         assert response.status_code == 200, response.text
         assert_contract(response.json(), case["response"] | {"model": "acme/decide"})

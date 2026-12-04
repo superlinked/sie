@@ -17,6 +17,7 @@ from sie_server.api.helpers import openai_error_response, read_bounded_request_b
 from sie_server.api.routing import error_code, fallback_refusal, remote_routing
 from sie_server.types.inputs import Item
 from sie_server.types.lora import LORA_SELECTION_FIELDS, InvalidLoraSelectionError, split_lora_selection
+from sie_server.types.responses import ErrorCode
 
 router = APIRouter(prefix="/v1", tags=["openai-compat"], dependencies=[Depends(remote_routing)])
 
@@ -31,6 +32,8 @@ MAX_INPUTS = 1024
 # reply well inside the 16 MiB native reply the gateway reads.
 MAX_ANSWERS = 16_384
 MAX_SEGMENT_CHARS = 128
+# Item error codes that mean the input itself could not be read; any other is a worker failure.
+INPUT_ERROR_CODES = frozenset({ErrorCode.INPUT_TOO_LONG.value, ErrorCode.INVALID_INPUT.value})
 PROBABILITY_TOLERANCE = 1e-4
 
 
@@ -454,15 +457,24 @@ class ItemRefusedError(Exception):
         self.code, self.message = code, message
 
 
+class ItemFailedError(Exception):
+    """The worker failed an input for a reason other than the input itself."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code, self.message = code, message
+
+
 def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, input_tokens: int) -> dict[str, Any]:
     """Render per-input extract results in request and question order.
 
     An input the model could not read is answered ``input_error``; it becomes that input's
-    error, or the request's when it is the only input. A ``not_applicable`` answer is dropped when ``questions`` were omitted. Every answer of a
+    error, or the request's when it is the only input. Any other failed input fails the request. A ``not_applicable`` answer is dropped when ``questions`` were omitted. Every answer of a
     versioned model carries the version of the weights, which must agree.
 
     Raises:
         ItemRefusedError: The model refused the only input of a single-input request.
+        ItemFailedError: The worker failed an input for a reason other than the input.
         ValueError: The model returned an invalid answer.
         KeyError: A required answer field is absent.
         TypeError: The model returned an invalid answer shape.
@@ -481,6 +493,8 @@ def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, 
         if failure is not None:
             code = str(failure.get("code") or "INVALID_INPUT")
             message = str(failure.get("message") or "invalid input")
+            if code not in INPUT_ERROR_CODES:
+                raise ItemFailedError(code, message)
             if not request.batch:
                 raise ItemRefusedError(code, message)
             rendered.append({"error": {"message": message, "code": code}})
@@ -536,6 +550,10 @@ async def _fixed_decisions(request: FixedRequest, http_request: Request, x_machi
     except ItemRefusedError as exc:
         raise HTTPException(
             400, {"message": exc.message, "type": "invalid_request_error", "param": "input", "code": exc.code}
+        ) from exc
+    except ItemFailedError as exc:
+        raise HTTPException(
+            500, {"message": exc.message, "type": "server_error", "param": None, "code": exc.code}
         ) from exc
     except (ArithmeticError, AttributeError, LookupError, TypeError, ValueError) as exc:
         raise HTTPException(

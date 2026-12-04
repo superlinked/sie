@@ -1106,6 +1106,116 @@
           "total_tokens": 0
         }
       }
+    },
+    {
+      "name": "a_worker_failure_keeps_its_server_status",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "input": "hi",
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "hi"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {},
+          "error": {
+            "code": "inference_error",
+            "message": "engine connection reset"
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "failed": {
+        "status": 500,
+        "code": "inference_error",
+        "message": "engine connection reset"
+      }
+    },
+    {
+      "name": "a_worker_failure_in_a_batch_fails_the_request",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "hi"
+          },
+          {
+            "input": "there"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "hi"
+          },
+          {
+            "text": "there"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {
+            "question_0": {
+              "type": "noul",
+              "noul": 0.25
+            }
+          }
+        },
+        {
+          "data": {},
+          "error": {
+            "code": "inference_error",
+            "message": "engine connection reset"
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "failed": {
+        "status": 500,
+        "code": "inference_error",
+        "message": "engine connection reset"
+      }
     }
   ],
   "fixed_invalid_requests": [

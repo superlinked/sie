@@ -6937,7 +6937,7 @@
                 }
               }
             },
-            "description": "Invalid model result; gateway auth enabled but no tokens configured"
+            "description": "Invalid model result or a failed inference; gateway auth enabled but no tokens configured"
           },
           "502": {
             "content": {

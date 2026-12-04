@@ -53,6 +53,12 @@ from sie_server.types.inputs import InvalidInputError, Item
 
 MAX_LABELS = 255
 MAX_WARMUP_ROWS = 128
+# A request names its segment in at most this many characters.
+MAX_SEGMENT_CHARS = 128
+# A refused input repeats its message in one answer per question, up to the request's
+# answer bound, inside one bounded native reply.
+MAX_REFUSAL_CHARS = 160
+_LISTED_SEGMENTS = 8
 SCORING_CONFIG = "decision_config.json"
 SCORING_FORMAT = "label-token-scoring-v1"
 _SCORING = ("softmax", "sigmoid")
@@ -181,13 +187,16 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
             for name, applicable in segments.items():
                 if (
                     not isinstance(name, str)
-                    or not name
+                    or not 1 <= len(name) <= MAX_SEGMENT_CHARS
                     or not isinstance(applicable, list)
                     or len(applicable) < minimum
                     or len(set(applicable)) != len(applicable)
                     or set(applicable) - set(self._label_names)
                 ):
-                    raise ValueError(f"segment {name!r} must list at least {minimum} distinct configured labels")
+                    raise ValueError(
+                        f"segment {name!r} must be named in 1 to {MAX_SEGMENT_CHARS} characters"
+                        f" and list at least {minimum} distinct configured labels"
+                    )
             segments = {name: frozenset(applicable) for name, applicable in segments.items()}
         self._version, self._calibration, self._segments = version, calibration, segments
 
@@ -231,10 +240,17 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
                 raise InvalidInputError("This model has no segments; omit segment")
             return None
         if segment is None:
-            raise InvalidInputError(f"This model needs a segment, one of {sorted(self._segments)}")
+            raise InvalidInputError(f"This model needs a segment, one of {self._segment_names()}")
         if not isinstance(segment, str) or segment not in self._segments:
-            raise InvalidInputError(f"Unknown segment {segment!r}; the model's segments are {sorted(self._segments)}")
+            raise InvalidInputError(
+                f"Unknown segment {segment!r:.40}; the model's segments are {self._segment_names()}"
+            )
         return segment
+
+    def _segment_names(self) -> str:
+        names = sorted(self._segments or ())
+        listed = ", ".join(repr(name) for name in names[:_LISTED_SEGMENTS])
+        return f"[{listed}, ... {len(names)} in all]" if len(names) > _LISTED_SEGMENTS else f"[{listed}]"
 
     def _item_rows(self, index: int, item: Item, questions: tuple[Question, ...]) -> list[Row]:
         segment = self._segment(item)
@@ -306,7 +322,10 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         )
         for index, error in enumerate(output.errors):
             if error is not None:
-                answer = {"type": "input_error", "code": error.code, "message": error.message}
+                message = error.message
+                if len(message) > MAX_REFUSAL_CHARS:
+                    message = message[: MAX_REFUSAL_CHARS - 3] + "..."
+                answer = {"type": "input_error", "code": error.code, "message": message}
                 if self._version is not None:
                     answer["version"] = self._version
                 output.data[index] = {question.id: dict(answer) for question in questions}

@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 import transformers
-from sie_server.adapters.sglang import decision
+from sie_server.adapters.sglang import decision, label_token
 from sie_server.adapters.sglang.label_token import SGLangLabelTokenAdapter
 from sie_server.config.model import ModelConfig
 from sie_server.types.inputs import InvalidInputError, Item
@@ -282,7 +282,20 @@ def test_missing_or_unknown_segment_is_an_input_error_without_losing_neighbors(s
     assert output.data[1]["spam"]["type"] == "input_error"
     assert output.data[1]["spam"]["code"] == "INVALID_INPUT"
     assert match in output.data[1]["spam"]["message"]
+    assert output.data[1]["spam"]["version"] == adapter.version == "policy-2026-12-01"
     assert len(engine.payloads[0]["input_ids"]) == 1
+
+
+def test_segment_diagnostics_stay_bounded(scored, monkeypatch):
+    segments = {f"{index:02d}" + "s" * 62: ["spam", "harassment"] for index in range(32)}
+    (scored.path / "decision_config.json").write_text(json.dumps(SCORING | {"segments": segments}))
+    adapter, _ = loaded(scored, monkeypatch, none_label=" NONE")
+    items = [Item(text="x"), Item(text="x", metadata={"segment": "u" * 128})]
+    output = adapter.extract(items, output_schema={name: {"type": "noul"} for name in LABELS})
+    for data in output.data:
+        messages = {answer["message"] for answer in data.values()}
+        assert len(messages) == 1
+        assert len(messages.pop()) <= label_token.MAX_REFUSAL_CHARS
 
 
 def test_a_segment_is_refused_by_a_model_without_segments(checkpoint, monkeypatch):
@@ -300,8 +313,11 @@ def test_one_engine_call_per_extract_batch_bounded_by_tokens(checkpoint, monkeyp
     assert len(engine.payloads[0]["input_ids"]) == 40
     adapter._max_forward_tokens = 2 * max(len(ids) for ids in engine.payloads[0]["input_ids"])
     engine.payloads.clear()
-    adapter.extract(items, output_schema={"spam": {"type": "noul"}})
+    output = adapter.extract(items, output_schema={"spam": {"type": "noul"}})
     assert len(engine.payloads) > 1
+    assert sum(len(payload["input_ids"]) for payload in engine.payloads) == 40
+    assert output.errors == [None] * 40
+    assert [data["spam"]["type"] for data in output.data] == ["noul"] * 40
     assert all(sum(map(len, payload["input_ids"])) <= adapter._max_forward_tokens for payload in engine.payloads)
 
 
@@ -321,6 +337,7 @@ def test_warmup_scores_every_batch_size_up_to_the_largest_forward(checkpoint, mo
         ({"threshold": 0.5}, "accepts only"),
         ({"segments": {"chat": ["fraud"]}}, "segment 'chat'"),
         ({"segments": {"chat": []}}, "segment 'chat'"),
+        ({"segments": {"c" * 129: ["spam", "harassment"]}}, "1 to 128 characters"),
         ({"segments": {}}, "segments must map"),
         ({"calibration": {"fraud": {"scale": 1.0}}}, "calibration"),
     ],
