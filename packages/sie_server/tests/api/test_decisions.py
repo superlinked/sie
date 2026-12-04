@@ -522,3 +522,24 @@ def test_a_batch_answered_by_versioned_and_unversioned_weights_is_rejected():
     ]
     with pytest.raises(ValueError, match="mix versioned and unversioned"):
         decisions.response_from_extract(results, request, 0)
+
+
+def test_a_batch_input_over_the_text_limit_is_its_own_error(dispatch, monkeypatch):
+    fixed_model(dispatch)
+    monkeypatch.setattr("sie_server.types.inputs.MAX_ITEM_TEXT_BYTES", 8)
+    dispatch.output.data = [{"question_0": {"type": "noul", "noul": 0.25}}]
+    dispatch.output.entities = [[]]
+    dispatch.output.errors = [None]
+    dispatch.output.input_token_counts = [3]
+    request = {
+        "model": "acme/decide",
+        "inputs": [{"input": "x" * 20}, {"input": "hello"}],
+        "questions": [{"type": "predicate", "name": "spam"}],
+    }
+    response = dispatch.client.post("/v1/decisions", json=request)
+    assert response.status_code == 200, response.text
+    results = response.json()["results"]
+    assert results[0]["error"]["code"] == "INPUT_TOO_LONG"
+    assert results[1] == {"answers": [{"type": "predicate", "name": "spam", "probability": 0.25}]}
+    sent = dispatch.worker.call_args.args[2]
+    assert [item.text for item in sent] == ["hello"]

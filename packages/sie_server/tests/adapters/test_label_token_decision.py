@@ -447,9 +447,28 @@ def test_concurrent_dispatch_is_a_profile_option(checkpoint, monkeypatch):
 def test_the_engine_launches_at_the_commit_the_scoring_config_came_from(scored, tmp_path, monkeypatch):
     snapshot = tmp_path / ("c0ffee" + "0" * 34)
     snapshot.symlink_to(scored.path, target_is_directory=True)
-    adapter, _ = loaded(SimpleNamespace(path=snapshot, model=scored.model), monkeypatch, none_label=" NONE")
+    launched: list[str | None] = []
+    original = SGLangLabelTokenAdapter.__init__
+
+    def init(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        self._engine = SimpleNamespace(
+            server_url="http://localhost:30000",
+            _check_loaded=Mock(),
+            load=Mock(side_effect=lambda device: launched.append(getattr(self._engine, "_revision", None))),
+            unload=Mock(),
+        )
+
+    monkeypatch.setattr(SGLangLabelTokenAdapter, "__init__", init)
+    adapter = SGLangLabelTokenAdapter(
+        "acme/policy-classifier", prompt_template=TEMPLATE, labels=LABELS, none_label=" NONE"
+    )
+    engine = Engine(scored.model)
+    monkeypatch.setattr(decision, "resolve_checkpoint", lambda *args, **kwargs: snapshot)
+    monkeypatch.setattr(decision.requests, "Session", lambda: engine)
+    adapter.load("cuda:0")
     assert adapter.version == "policy-2026-12-01"
-    assert adapter._engine._revision == snapshot.name
+    assert launched == [snapshot.name], "the engine starts at the snapshot's commit"
 
 
 def test_an_engine_response_that_breaks_the_contract_is_a_server_fault(checkpoint, monkeypatch):
@@ -463,3 +482,15 @@ def test_an_engine_response_that_breaks_the_contract_is_a_server_fault(checkpoin
     )
     with pytest.raises(decision.EngineResponseError, match="unreadable"):
         adapter.extract([Item(text="x")], output_schema={"spam": {"type": "noul"}})
+
+
+def test_a_malformed_engine_label_entry_is_a_server_fault(checkpoint, monkeypatch):
+    adapter, engine = loaded(checkpoint, monkeypatch)
+    row = adapter._row(0, "x", adapter._parse_questions({"spam": {"type": "noul"}}), None)
+    response = SimpleNamespace(
+        raise_for_status=lambda: None,
+        json=lambda: [{"meta_info": {"prompt_tokens": row.length, "output_token_ids_logprobs": [[[0.0, "bad"]]]}}],
+    )
+    monkeypatch.setattr(engine, "post", lambda *args, **kwargs: response)
+    with pytest.raises(decision.EngineResponseError, match="malformed decision label entry"):
+        adapter._label_logprobs([row], [[1]])

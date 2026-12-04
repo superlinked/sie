@@ -266,7 +266,10 @@ class SGLangDecisionAdapter(DecisionBatchAdapter):
             if not isinstance(steps, list) or len(steps) != 1:
                 raise EngineResponseError("SGLang did not return exactly one decision readout")
             entries = steps[0]
-            got = {int(entry[1]): entry[0] for entry in entries}
+            try:
+                got = {int(entry[1]): entry[0] for entry in entries}
+            except (IndexError, KeyError, TypeError, ValueError) as exc:
+                raise EngineResponseError("SGLang returned a malformed decision label entry") from exc
             if set(got) != set(selected) or len(entries) != len(selected):
                 raise EngineResponseError("SGLang did not return every selected label exactly once")
             values = [got[token] for token in selected]

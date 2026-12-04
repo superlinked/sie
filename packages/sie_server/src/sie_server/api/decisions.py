@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sie_server.api import systemone
 from sie_server.api.helpers import openai_error_response, read_bounded_request_body
 from sie_server.api.routing import error_code, fallback_refusal, remote_routing
-from sie_server.types.inputs import Item
+from sie_server.types.inputs import Item, item_size_error
 from sie_server.types.lora import LORA_SELECTION_FIELDS, InvalidLoraSelectionError, split_lora_selection
 from sie_server.types.responses import ErrorCode
 
@@ -624,9 +624,26 @@ async def _fixed_decisions(request: FixedRequest, http_request: Request, x_machi
         )
         for index, item in enumerate(request.items)
     ]
-    results, tokens, headers = await systemone.decision_extract(
-        http_request, x_machine_profile, request.model, items, request.output_schema, request.lora
-    )
+    # An input of a batch over the per-item text limit is that input's own error; its
+    # neighbors still run. A single input keeps the request-level refusal.
+    oversized: dict[int, dict[str, Any]] = {}
+    if request.batch:
+        for index, (item, _) in enumerate(items):
+            if size_error := item_size_error(item, "input"):
+                oversized[index] = {
+                    "data": {},
+                    "error": {"code": ErrorCode.INPUT_TOO_LONG.value, "message": size_error},
+                }
+    dispatched = [entry for index, entry in enumerate(items) if index not in oversized]
+    results: list[dict[str, Any]] = []
+    tokens: int | None = 0
+    headers: dict[str, str] = {}
+    if dispatched:
+        results, tokens, headers = await systemone.decision_extract(
+            http_request, x_machine_profile, request.model, dispatched, request.output_schema, request.lora
+        )
+    answered = iter(results)
+    results = [oversized[index] if index in oversized else next(answered, {}) for index in range(len(items))]
     try:
         body = response_from_extract(results, request, tokens or 0)
     except ItemRefusedError as exc:

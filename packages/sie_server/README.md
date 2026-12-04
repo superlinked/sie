@@ -186,7 +186,9 @@ input names its kind of content, and a label outside it is answered
 On `/v1/decisions` a question's `name` selects its label and `instructions` are
 optional. `questions` may be omitted, meaning every question that applies;
 `segment` goes with `input`, and `inputs` scores up to 1,024 texts in one request,
-each with its own `segment`. The response carries the checkpoint's `version`
+each with its own `segment`; inputs times questions may be at most 16,384, and an
+omitted `questions` counts every configured label, so split a batch or select fewer
+questions above that. The response carries the checkpoint's `version`
 and, for `inputs`, one entry per input in `results`; an input the model cannot
 read gets its own `error` without failing the others; a worker failure fails the
 request with its server status. These models read text, not
