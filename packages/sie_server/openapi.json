@@ -1317,7 +1317,7 @@
             "description": "Model not found"
           },
           "503": {
-            "description": "Model loading or capacity exhausted"
+            "description": "Model loading, capacity exhausted, or a fixed-question request answered by two checkpoint versions during a rollout (MODEL_VERSION_CONFLICT)"
           },
           "422": {
             "description": "Validation Error",
@@ -1426,7 +1426,7 @@
                     "type": "string"
                   },
                   "questions": {
-                    "description": "Predicate, choice, or score questions, in answer order. A model whose questions are fixed by its weights reads each question's name, which must be one of its labels, and does not read instructions, which are then optional; for such a model questions may be omitted, meaning every question that applies, and inputs times questions is at most 16384.",
+                    "description": "Predicate, choice, or score questions, in answer order. A model whose questions are fixed by its weights reads each question's name, which must be one of its labels, and does not read instructions, which are then optional; for such a model questions may be omitted, meaning every question that applies (a label outside an input's segment is then left out of its answers rather than answered not_applicable), and inputs times questions is at most 16384.",
                     "items": {
                       "additionalProperties": true,
                       "type": "object"
@@ -1629,7 +1629,7 @@
             },
             "type": "array",
             "title": "Answers",
-            "description": "One answer per question, in question order."
+            "description": "One answer per question, in question order. For a fixed-question model a requested label outside the input's segment is answered not_applicable; with questions omitted it is left out, so answers can be empty."
           },
           "usage": {
             "$ref": "#/components/schemas/DecisionUsage"

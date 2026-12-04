@@ -345,7 +345,7 @@ fn apply_gateway_openapi_overrides(value: &mut Value) {
         for shape in shapes.iter_mut().filter(|shape| shape["type"] == "array") {
             shape["minItems"] = json!(1);
             shape["maxItems"] = json!(4096);
-            shape["items"] = json!({"type": "object"});
+            shape["items"] = json!({"type": "object", "required": ["role", "content"]});
         }
     }
     if let Some(chunk) = value
@@ -3133,7 +3133,9 @@ pub struct DecisionResponse {
     pub version: Option<String>,
     /// One predicate, choice, score, refusal, or `not_applicable` answer per
     /// question. Names are echoed, including null for unnamed questions and
-    /// repeated names.
+    /// repeated names. For a fixed-question model, a requested label outside the
+    /// input's segment is answered `not_applicable`; with `questions` omitted it
+    /// is left out, so `answers` can be empty.
     pub answers: Vec<Value>,
     pub usage: DecisionUsage,
 }
@@ -3177,6 +3179,8 @@ pub struct DecisionInput {
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionInputAnswers {
+    /// One answer per question, as in a single-input response.
+    #[schema(value_type = Vec<Object>)]
     pub answers: Vec<Value>,
 }
 
@@ -4102,7 +4106,10 @@ mod tests {
             (messages["minItems"].clone(), messages["maxItems"].clone()),
             (json!(1), json!(4096))
         );
-        assert_eq!(messages["items"], json!({"type": "object"}));
+        assert_eq!(
+            messages["items"],
+            json!({"type": "object", "required": ["role", "content"]})
+        );
         for shape in ["DecisionResponse", "DecisionBatchResponse"] {
             assert_eq!(
                 schemas[shape]["additionalProperties"],

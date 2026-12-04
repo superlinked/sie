@@ -338,6 +338,15 @@ def _item_error(result: Mapping[str, Any]) -> HTTPException | None:
     error = result.get("error")
     if not isinstance(error, Mapping):
         error = input_error(result)
+        # A refusal answer names the input fault it reports; anything else is a malformed reply.
+        if error is not None and _error_code(error) not in (
+            ErrorCode.INPUT_TOO_LONG.value,
+            ErrorCode.INVALID_INPUT.value,
+        ):
+            return HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail={"message": "model returned an invalid refusal answer", "code": ErrorCode.INTERNAL_ERROR.value},
+            )
     if error is None:
         return None
     code = _error_code(error) or ErrorCode.INVALID_INPUT.value

@@ -105,7 +105,7 @@ def fixed_question_fallback_refusal(config: ModelConfig) -> str | None:
     routing = config.routing
     if routing is None or routing.fallback_profile is None:
         return None
-    if config.resolve_profile("default").adapter_path.split(":", 1)[0] != _FIXED_QUESTION_MODULE:
+    if config._resolve_profile_uncached("default").adapter_path.split(":", 1)[0] != _FIXED_QUESTION_MODULE:
         return None
     return (
         f"Model '{config.sie_id}': a fixed-question model cannot fall back to '{routing.fallback_profile}', "

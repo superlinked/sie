@@ -1257,7 +1257,10 @@
         "description": "The answers to one of `inputs`, in question order.",
         "properties": {
           "answers": {
-            "items": {},
+            "description": "One answer per question, as in a single-input response.",
+            "items": {
+              "type": "object"
+            },
             "type": "array"
           }
         },
@@ -1314,6 +1317,10 @@
           },
           {
             "items": {
+              "required": [
+                "role",
+                "content"
+              ],
               "type": "object"
             },
             "maxItems": 4096,
@@ -1406,7 +1413,7 @@
         "description": "Ordered OpenAI-style answers retaining boolean/string choice identities.",
         "properties": {
           "answers": {
-            "description": "One predicate, choice, score, refusal, or `not_applicable` answer per\nquestion. Names are echoed, including null for unnamed questions and\nrepeated names.",
+            "description": "One predicate, choice, score, refusal, or `not_applicable` answer per\nquestion. Names are echoed, including null for unnamed questions and\nrepeated names. For a fixed-question model, a requested label outside the\ninput's segment is answered `not_applicable`; with `questions` omitted it\nis left out, so `answers` can be empty.",
             "items": {},
             "type": "array"
           },
@@ -7080,7 +7087,7 @@
                 }
               }
             },
-            "description": "Model loading or capacity exhausted; Retry-After at most 60 seconds",
+            "description": "Model loading, capacity exhausted, or a fixed-question request answered by two checkpoint versions during a rollout (MODEL_VERSION_CONFLICT); Retry-After at most 60 seconds",
             "headers": {
               "Retry-After": {
                 "description": "Suggested retry delay in seconds, when retryable",

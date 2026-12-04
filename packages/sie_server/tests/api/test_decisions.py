@@ -597,3 +597,26 @@ def test_more_results_than_dispatched_inputs_is_a_server_fault(dispatch, monkeyp
     }
     response = dispatch.client.post("/v1/decisions", json=request)
     assert response.status_code == 500
+
+
+def test_a_malformed_refusal_answer_is_a_worker_failure_before_versions_are_compared():
+    request = decisions.normalize_fixed_request(
+        {"model": "m", "inputs": [{"input": "a"}, {"input": "b"}, {"input": "c"}]}, ("spam",)
+    )
+    results = [
+        {"data": {"question_0": {"type": "noul", "noul": 0.5, "version": "v7"}}},
+        {"data": {"question_0": {"type": "noul", "noul": 0.5, "version": "v8"}}},
+        {"data": {"question_0": {"type": "input_error", "version": "v8"}}},
+    ]
+    with pytest.raises(decisions.ItemFailedError) as failed:
+        decisions.response_from_extract(results, request, 0)
+    assert failed.value.code == "inference_error"
+
+
+def test_a_system_one_refusal_answer_without_an_input_code_is_a_server_fault():
+    error = systemone._item_error({"data": {"q": {"type": "input_error"}}})
+    assert error is not None
+    assert error.status_code == 500
+    refused = systemone._item_error({"data": {"q": {"type": "input_error", "code": "INPUT_TOO_LONG"}}})
+    assert refused is not None
+    assert refused.status_code == 422

@@ -119,7 +119,8 @@ class DecisionRequest(BaseModel):
             "Predicate, choice, or score questions, in answer order. A model whose questions are fixed by its "
             "weights reads each question's name, which must be one of its labels, and does not read "
             "instructions, which are then optional; for such a model questions may be omitted, meaning every "
-            "question that applies, and inputs times questions is at most 16384."
+            "question that applies (a label outside an input's segment is then left out of its answers rather "
+            "than answered not_applicable), and inputs times questions is at most 16384."
         ),
     )
     safety_identifier: str | None = Field(default=None, max_length=128)
@@ -175,7 +176,13 @@ class DecisionResponse(BaseModel):
 
     model: str
     version: str | None = Field(default=None, description=_VERSION_DESCRIPTION)
-    answers: list[dict[str, Any]] = Field(description="One answer per question, in question order.")
+    answers: list[dict[str, Any]] = Field(
+        description=(
+            "One answer per question, in question order. For a fixed-question model a requested label outside the "
+            "input's segment is answered not_applicable; with questions omitted it is left out, so answers can be "
+            "empty."
+        )
+    )
     usage: DecisionUsage
 
 
@@ -570,6 +577,8 @@ def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, 
     # any answers are compared.
     for result in results:
         failure = result.get("error")
+        if failure is None:
+            failure = systemone.input_error(result)
         if failure is not None and str(failure.get("code") or MALFORMED_ERROR_CODE) not in INPUT_ERROR_CODES:
             raise ItemFailedError(
                 str(failure.get("code") or MALFORMED_ERROR_CODE), str(failure.get("message") or ITEM_FAILED_MESSAGE)
@@ -718,7 +727,12 @@ def _translate_error(error: HTTPException) -> HTTPException:
     responses={
         400: {"description": "Invalid or unsupported input"},
         404: {"description": "Model not found"},
-        503: {"description": "Model loading or capacity exhausted"},
+        503: {
+            "description": (
+                "Model loading, capacity exhausted, or a fixed-question request answered by two checkpoint versions "
+                "during a rollout (MODEL_VERSION_CONFLICT)"
+            )
+        },
     },
 )
 async def decisions(

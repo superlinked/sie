@@ -583,7 +583,16 @@ fn response_from_fixed_extract(
     // A worker failure decides the response whatever order the items came back
     // in, before any answers are compared.
     for result in results {
-        if let Some(error) = result.get("error").filter(|error| !error.is_null()) {
+        let refusal = result["data"].as_object().and_then(|answers| {
+            answers
+                .values()
+                .find(|answer| answer["type"] == "input_error")
+        });
+        if let Some(error) = result
+            .get("error")
+            .filter(|error| !error.is_null())
+            .or(refusal)
+        {
             let code = error
                 .get("code")
                 .and_then(Value::as_str)
@@ -945,6 +954,15 @@ async fn fixed_decisions(
         .map(|(item, _)| item)
         .collect();
     let (headers, native) = if sent.is_empty() {
+        // Nothing reaches the native proxy, which is what refuses a bad X-SIE-Remote.
+        if let Err(message) = super::serving_disclosure::remote_forbidden(&parts.headers) {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                message,
+                Some("X-SIE-Remote"),
+                "INVALID_INPUT",
+            );
+        }
         (HeaderMap::new(), json!({"items": []}))
     } else {
         let extract = json!({
@@ -1034,7 +1052,7 @@ async fn fixed_decisions(
         (status = 413, description = "Request body too large", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 500, description = "Invalid model result or a failed inference", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 502, description = "Model load failed", body = crate::openapi::OpenAIErrorEnvelope),
-        (status = 503, description = "Model loading or capacity exhausted; Retry-After at most 60 seconds", body = crate::openapi::OpenAIErrorEnvelope)
+        (status = 503, description = "Model loading, capacity exhausted, or a fixed-question request answered by two checkpoint versions during a rollout (MODEL_VERSION_CONFLICT); Retry-After at most 60 seconds", body = crate::openapi::OpenAIErrorEnvelope)
     )
 )]
 pub async fn proxy_decisions(State(state): State<Arc<AppState>>, req: Request) -> Response {
@@ -1736,6 +1754,25 @@ profiles:
     }
 
     #[test]
+    fn a_malformed_refusal_answer_fails_before_versions_are_compared() {
+        let labels = vec!["spam".to_string()];
+        let batch = normalize_fixed_request(
+            &json!({"model": "m", "inputs": [{"input": "a"}, {"input": "b"}, {"input": "c"}]}),
+            &labels,
+        )
+        .unwrap();
+        let results = json!([
+            {"data": {"question_0": {"type": "noul", "noul": 0.5, "version": "v7"}}},
+            {"data": {"question_0": {"type": "noul", "noul": 0.5, "version": "v8"}}},
+            {"data": {"question_0": {"type": "input_error", "version": "v8"}}},
+        ]);
+        assert!(matches!(
+            response_from_fixed_extract(results.as_array().unwrap(), &batch, 0),
+            Ok(FixedRendering::Failed(code, _)) if code == MALFORMED_ERROR_CODE
+        ));
+    }
+
+    #[test]
     fn a_worker_error_without_a_code_or_message_is_a_server_fault() {
         let labels = vec!["spam".to_string()];
         let single =
@@ -1783,6 +1820,20 @@ profiles:
             results[1],
             json!({"answers": [{"type": "predicate", "name": "spam", "probability": 0.25}]})
         );
+        assert_eq!(gateway.dispatcher.dispatched().len(), 1);
+        let mut all_over = request(json!({
+            "model": "acme/policy",
+            "inputs": [{"input": "\u{20ac}".repeat(MAX_FIELD_CHARS + 1)}],
+            "questions": [{"type": "predicate", "name": "spam"}],
+        }));
+        for value in ["forbid", "forbid"] {
+            all_over
+                .headers_mut()
+                .append("x-sie-remote", HeaderValue::from_static(value));
+        }
+        let response = proxy_decisions(State(Arc::clone(&gateway.state)), all_over).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(response).await["error"]["param"], "X-SIE-Remote");
         assert_eq!(gateway.dispatcher.dispatched().len(), 1);
         assert!(oversize_error(&json!({"text": "hi"}), 2).is_none());
         assert_eq!(

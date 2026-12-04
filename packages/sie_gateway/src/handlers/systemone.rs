@@ -305,6 +305,16 @@ pub(crate) fn response_from_extract(
             .values()
             .find(|answer| answer["type"] == "input_error")
     });
+    if let Some(answer) = refusal {
+        // A refusal answer names the input fault it reports; anything else is a malformed reply.
+        if !answer
+            .get("code")
+            .and_then(Value::as_str)
+            .is_some_and(|code| ["INPUT_TOO_LONG", "INVALID_INPUT"].contains(&code))
+        {
+            return Err("model returned an invalid refusal answer".to_string());
+        }
+    }
     if let Some(error) = item
         .get("error")
         .filter(|error| !error.is_null())
