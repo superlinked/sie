@@ -33,7 +33,7 @@ from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._transformers_compat import install_transformers_security_fixes
 from sie_server.adapters._types import ERR_NOT_LOADED, ComputePrecision
 from sie_server.adapters.decision import knowline
-from sie_server.adapters.decision.base import MAX_ITEM_TOKENS, DecisionBatchAdapter, Row
+from sie_server.adapters.decision.base import MAX_FORWARD_ROWS, MAX_ITEM_TOKENS, DecisionBatchAdapter, Row
 from sie_server.adapters.decision.questions import Question, entropy_confidence
 from sie_server.adapters.sglang._lora import SGLangLoraMixin
 from sie_server.adapters.sglang.cuda13 import SGLangCuda13Adapter
@@ -304,10 +304,12 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
                 plans.append((group, calls))
             if len(plans) < 2:
                 return
-            rows = [row for _group, calls in plans for call_rows, _ids, _lora in calls for row in call_rows]
-            ids = [selected for _group, calls in plans for _rows, call_ids, _lora in calls for selected in call_ids]
-            loras = [lora for _group, calls in plans for call_rows, _ids, lora in calls for _row in call_rows]
-            answers = deque(self._label_logprobs(rows, ids, loras=loras))
+            answers: deque[list[float]] = deque()
+            for request in self._engine_requests([call for _group, calls in plans for call in calls]):
+                rows = [row for call_rows, _ids, _lora in request for row in call_rows]
+                ids = [selected for _rows, call_ids, _lora in request for selected in call_ids]
+                loras = [lora for call_rows, _ids, lora in request for _row in call_rows]
+                answers.extend(self._label_logprobs(rows, ids, loras=loras))
             for group, calls in plans:
                 replay = deque([answers.popleft() for _row in call_rows] for call_rows, _ids, _lora in calls)
                 token = _REPLAYED_CALLS.set(replay)
@@ -319,6 +321,30 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
                     if len(self._primed) >= _MAX_PRIMED:
                         self._primed.clear()
                     self._primed[id(group["items"])] = (group["items"], output)
+
+    def _engine_requests(
+        self, calls: list[tuple[list[Row], list[list[int]], str | None]]
+    ) -> list[list[tuple[list[Row], list[list[int]], str | None]]]:
+        """Pack planned calls, in order, into engine requests within one forward's limits.
+
+        Each planned call already fits ``MAX_FORWARD_ROWS`` rows and ``max_forward_tokens``
+        (its longest row times its row count); consecutive calls share a request while
+        the request still does.
+        """
+        requests: list[list[tuple[list[Row], list[list[int]], str | None]]] = []
+        current: list[tuple[list[Row], list[list[int]], str | None]] = []
+        for call in calls:
+            rows = [row for call_rows, _ids, _lora in current for row in call_rows] + call[0]
+            fits = len(rows) <= MAX_FORWARD_ROWS and max(row.length for row in rows) * len(rows) <= (
+                self._max_forward_tokens
+            )
+            if current and not fits:
+                requests.append(current)
+                current = []
+            current.append(call)
+        if current:
+            requests.append(current)
+        return requests
 
     def extract(self, items: list[Item], *, options: dict[str, Any] | None = None, **kwargs: Any) -> ExtractOutput:
         """Score ``items`` with the LoRA ``options["lora"]`` selects, held resident until the call returns."""
