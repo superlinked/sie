@@ -47,6 +47,16 @@ machineProfiles:
     gpuType: nvidia-l4
     machineType: g6.xlarge
     spot: false
+  # AWS g6e.2xlarge (NVIDIA L40S, 48 GB)
+  l40s:
+    gpuType: nvidia-l40s
+    machineType: g6e.2xlarge
+    spot: false
+  # AWS g7e.2xlarge (NVIDIA RTX PRO 6000 Blackwell, 96 GB)
+  rtx-pro-6000:
+    gpuType: nvidia-rtx-pro-6000
+    machineType: g7e.2xlarge
+    spot: false
 
 # Ingress via nginx-ingress. Off by default: install an ingress controller,
 # then enable it with hosts, TLS, and gateway auth (see the chart README).
@@ -155,6 +165,74 @@ workers:
         # has its own logical bundle, queue lane, and scale-to-zero workers.
         sglang-vision-extract:
           imageBundle: sglang
+          minReplicas: 0
+          maxReplicas: 4
+
+    # AWS g6e.2xlarge pool (NVIDIA L40S). Disabled by default; enable it with a
+    # terraform-aws-sie gpu_node_groups entry whose labels set
+    # sie.superlinked.com/gpu-type to this pool's gpuType (see the chart
+    # README, "AWS GPU machine profiles").
+    l40s:
+      enabled: false
+      machineProfile: l40s
+      gpuType: l40s
+      nodeSelector:
+        sie.superlinked.com/node-type: gpu
+        sie.superlinked.com/gpu-type: l40s
+      gpu:
+        count: 1
+        product: NVIDIA-L40S
+      # Fits g6e.2xlarge (8 vCPU, 64 GiB) after kubelet reservations and the
+      # node DaemonSets.
+      resources:
+        requests:
+          cpu: "4"
+          memory: "32Gi"
+        limits:
+          cpu: "8"
+          memory: "56Gi"
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+      bundles:
+        default:
+          minReplicas: 0
+          maxReplicas: 4
+        sglang:
+          minReplicas: 0
+          maxReplicas: 4
+
+    # AWS g7e.2xlarge pool (NVIDIA RTX PRO 6000 Blackwell). Disabled by default;
+    # the node group needs the same sie.superlinked.com/gpu-type label.
+    rtx-pro-6000:
+      enabled: false
+      machineProfile: rtx-pro-6000
+      gpuType: rtx-pro-6000
+      nodeSelector:
+        sie.superlinked.com/node-type: gpu
+        sie.superlinked.com/gpu-type: rtx-pro-6000
+      gpu:
+        count: 1
+        product: NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition
+      # Fits g7e.2xlarge (8 vCPU, 64 GiB) after kubelet reservations and the
+      # node DaemonSets.
+      resources:
+        requests:
+          cpu: "4"
+          memory: "32Gi"
+        limits:
+          cpu: "8"
+          memory: "56Gi"
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+      bundles:
+        default:
+          minReplicas: 0
+          maxReplicas: 4
+        sglang:
           minReplicas: 0
           maxReplicas: 4
 

@@ -99,6 +99,80 @@ When a pool is scaling from zero, the gateway returns:
 
 The SDK handles this automatically with configurable retries.
 
+### Warm workers for latency-bound lanes
+
+- **Keep at least one warm worker.** A lane that serves latency-bound traffic
+  sets `minReplicas: 1` or more, never `0`. A request that reaches a
+  scaled-to-zero lane waits for the whole cold start above (3-7 minutes);
+  scale-to-zero suits batch and background lanes only.
+- **Warm a new worker up before it takes traffic.** A freshly started SGLang
+  engine can be slow for its first minute under load. List the lane's models in
+  `preloadModels` so loading and the adapter's own `warmup()` finish before the
+  worker reports ready, and drive a short warm-up load at a new lane (a new
+  profile, pool or model version) before moving latency-bound traffic onto it.
+  Adapters whose warm-up does not yet exercise the engine, such as decision
+  label scoring, are tracked in
+  [#1116](https://github.com/superlinked/sie/issues/1116).
+
+## AWS GPU machine profiles
+
+`values-aws.yaml` defines these machine profiles. `l4` is enabled; the others
+are off until you enable their worker pool:
+
+| Profile | GPU | Default instance | Host shape | Pool `gpuType` |
+|---------|-----|------------------|------------|----------------|
+| `l4` | NVIDIA L4, 24 GB | `g6.xlarge` | 4 vCPU, 16 GiB | `nvidia-l4` |
+| `l40s` | NVIDIA L40S, 48 GB | `g6e.2xlarge` | 8 vCPU, 64 GiB | `l40s` |
+| `rtx-pro-6000` | NVIDIA RTX PRO 6000 Blackwell, 96 GB | `g7e.2xlarge` | 8 vCPU, 64 GiB | `rtx-pro-6000` |
+
+The `l40s` and `rtx-pro-6000` pools request 4 vCPU and 32 GiB for the worker,
+twice the `l4` pool, for the larger models these cards hold. `g6e.2xlarge` and
+`g7e.2xlarge` are the smallest size of each family that fits that request after
+kubelet reservations and the node DaemonSets (`g6e.xlarge` has 4 vCPU and
+32 GiB in total). A larger size in the same family keeps the one GPU and adds
+vCPUs and host memory; change the Terraform `instance_type`,
+`machineProfiles.<profile>.machineType` and the pool's `resources` together.
+
+Each profile needs its own
+[terraform-aws-sie](https://github.com/superlinked/terraform-aws-sie)
+`gpu_node_groups` entry. The module labels every GPU node
+`sie.superlinked.com/node-type=gpu` and taints it
+`nvidia.com/gpu=present:NoSchedule`; the `l40s` and `rtx-pro-6000` pools also
+select `sie.superlinked.com/gpu-type=<profile>`, so set that label on the node
+group. The cluster autoscaler reads a managed node group's labels through
+`eks:DescribeNodegroup`, which the module grants its role, so it can scale a
+group up from zero nodes for these selectors.
+
+```hcl
+gpu_node_groups = [
+  { name = "l4", instance_type = "g6.xlarge",
+    labels = { "sie.superlinked.com/gpu-type" = "nvidia-l4" } },
+  { name = "l40s", instance_type = "g6e.2xlarge",
+    labels = { "sie.superlinked.com/gpu-type" = "l40s" } },
+  { name = "rtx-pro-6000", instance_type = "g7e.2xlarge",
+    labels = { "sie.superlinked.com/gpu-type" = "rtx-pro-6000" } },
+]
+```
+
+```bash
+helm upgrade --install sie-cluster oci://ghcr.io/superlinked/charts/sie-cluster \
+  --namespace sie --create-namespace \
+  -f deploy/helm/sie-cluster/values-aws.yaml \
+  --set workers.pools.l40s.enabled=true \
+  --set workers.pools.rtx-pro-6000.enabled=true
+```
+
+The image pre-pull DaemonSet of every pool selects
+`sie.superlinked.com/gpu-type=<pool gpuType>`, which is why the `l4` group above
+carries `nvidia-l4`. The `l4` pool itself has no node selector, so in a cluster
+with more than one GPU node group its workers can land on, and the cluster
+autoscaler can scale, any GPU group. Pin it with
+`--set-string 'workers.pools.l4.nodeSelector.sie\.superlinked\.com/gpu-type=nvidia-l4'`.
+
+Request a profile with `gpu="l40s"` or `gpu="rtx-pro-6000"`. Both pools carry
+the `default` and `sglang` bundles and scale to zero; set `minReplicas: 1` on
+a latency-bound lane (see above).
+
 ## Cluster model cache
 
 Pre-populate shared object storage with model weights so worker pods don't re-download from HuggingFace on every cold start. The Python SDK pulls from the cache first and falls back to HF on miss.
