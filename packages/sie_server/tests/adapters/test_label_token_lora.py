@@ -64,6 +64,10 @@ class Engine:
             name: torch.randn(checkpoint.vocab, generator=generator, dtype=torch.float64) * 2 for name in ("a", "b")
         }
         self.payloads = []
+        self.mounted = {}
+
+    def mount(self, prefix, adapter):
+        self.mounted[prefix] = adapter
 
     def logits(self, ids, lora):
         with torch.inference_mode():
@@ -174,6 +178,12 @@ def test_batching_cost_ignores_the_lora_selection(checkpoint, monkeypatch):
     assert adapter.extract_item_costs(items, output_schema=SCHEMA, options={"lora": "a"}) == (
         adapter.extract_item_costs(items, output_schema=SCHEMA)
     )
+
+
+@pytest.mark.parametrize(("width", "pool"), [(1, 10), (64, 64)])
+def test_the_engine_connection_pool_holds_every_call_in_flight(checkpoint, monkeypatch, width, pool):
+    _, engine = loaded(checkpoint, monkeypatch, max_concurrent_dispatch=width)
+    assert engine.mounted["http://"]._pool_maxsize == pool
 
 
 def test_a_profile_may_declare_every_runtime_lora_option():
