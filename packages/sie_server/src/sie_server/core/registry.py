@@ -21,9 +21,10 @@ import logging
 import math
 import threading
 import time
+import traceback
 from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Iterable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from sie_sdk.storage import is_cloud_path
 
@@ -173,6 +174,17 @@ def _adapter_has_releasable_memory(adapter: ModelAdapter) -> bool:
     except Exception:
         logger.exception("has_releasable_memory failed; treating the adapter as holding nothing")
         return False
+
+
+def _raise_after_release(error: RuntimeError, release: Callable[[], object]) -> NoReturn:
+    """Release a failed load outside its except clause, then raise its error.
+
+    The error's traceback frames hold what the attempt allocated; clearing them first
+    lets the release reclaim it rather than freeze it with the heap.
+    """
+    traceback.clear_frames(error.__traceback__)
+    release()
+    raise error
 
 
 def _collect_then_unload(adapter: ModelAdapter) -> None:
@@ -1565,6 +1577,7 @@ class ModelRegistry:
 
             while True:
                 attempt_free_bytes = memory_manager.get_stats().available_bytes
+                final: RuntimeError | None = None
                 try:
                     loaded = self._loader.load_and_register(name, load_device, adapter, config)
                     break
@@ -1573,9 +1586,10 @@ class ModelRegistry:
                         raise
                     if memory_manager.get_lru_model(exclude=self._pinned_models) is None:
                         logger.error("OOM loading '%s' but no non-pinned models to evict", name)
-                        self._release_failed_load_sync(adapter, name)
-                        raise
+                        final = exc
                     oom_message = str(exc)
+                if final is not None:
+                    _raise_after_release(final, lambda: self._release_failed_load_sync(adapter, name))
                 # The failed attempt's traceback holds what it allocated,
                 # so it is released only once the except clause has ended.
                 if not self._release_failed_load_sync(adapter, name):
@@ -1795,6 +1809,7 @@ class ModelRegistry:
                         await self._wait_for_unloads()
                         attempt_free_bytes = memory_manager.get_stats().available_bytes
                         attempt_residents = frozenset(memory_manager.loaded_models)
+                        final: RuntimeError | None = None
                         try:
                             loaded = await self._loader.load_and_register_async(name, load_device, adapter, config)
                             break
@@ -1806,9 +1821,14 @@ class ModelRegistry:
                                 resident_left = bool(attempt_residents.difference(memory_manager.loaded_models))
                             if lru_model is None and not resident_left:
                                 logger.error("OOM loading '%s' but no non-pinned models to evict", name)
-                                await self._release_failed_load(adapter, name)
-                                raise
+                                final = e
                             oom_message = str(e)
+                        if final is not None:
+                            # Outside the except clause, with the error's frames cleared, the
+                            # release can reclaim what the failed attempt allocated.
+                            traceback.clear_frames(final.__traceback__)
+                            await self._release_failed_load(adapter, name)
+                            raise final
                         # The failed attempt's traceback holds what it allocated,
                         # so it is released only once the except clause has ended.
                         if not await self._release_failed_load(adapter, name):

@@ -3,7 +3,7 @@ import weakref
 from unittest.mock import Mock
 
 import pytest
-from sie_server.core import gc_heap, model_loader
+from sie_server.core import gc_heap, model_loader, registry
 
 
 class Node:
@@ -72,11 +72,28 @@ def test_freeze_and_collect_hold_one_lock(monkeypatch):
 
 
 def test_a_failed_release_collects_once_its_exception_is_gone(monkeypatch):
-    from sie_server.core import registry
-
     calls = []
     monkeypatch.setattr(gc_heap, "collect", lambda: calls.append("collect") or 0)
     adapter = Mock()
     adapter.unload.side_effect = lambda: calls.append("unload") or (_ for _ in ()).throw(RuntimeError("unload"))
     assert registry.ModelRegistry._release_failed_load_sync(Mock(), adapter, "m") is False
     assert calls == ["collect", "unload", "collect"]
+
+
+def test_a_failed_load_error_no_longer_holds_its_allocations_at_release():
+    def load():
+        allocation = Node()
+        held.append(weakref.ref(allocation))
+        raise RuntimeError("CUDA out of memory")
+
+    held: list[weakref.ref] = []
+    try:
+        load()
+    except RuntimeError as error:
+        failure = error
+    alive_at_release = []
+    with pytest.raises(RuntimeError, match="out of memory"):
+        registry._raise_after_release(
+            failure, lambda: alive_at_release.append(gc.collect() >= 0 and held[0]() is not None)
+        )
+    assert alive_at_release == [False]
