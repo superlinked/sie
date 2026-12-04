@@ -283,6 +283,24 @@ async def test_adapter_global_lora_keeps_one_batch_at_a_time() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_mixed_lora_batch_keeps_every_lora_it_uses_recent() -> None:
+    adapter = _GatedAdapter(2, lora=True, loras_per_batch=4)
+    adapter.release.set()
+    callbacks = MagicMock()
+    worker = ModelWorker(adapter, _config(), model_name="org/model", registry_callbacks=callbacks)
+    await worker.start()
+    try:
+        futures = await worker.submit_extract_preformed_batch(
+            [_preformed("a"), _preformed("b"), _preformed("a"), _preformed(None)], lora=None
+        )
+        await asyncio.wait_for(asyncio.gather(*futures), timeout=5)
+    finally:
+        await worker.stop()
+
+    assert [call.args[1] for call in callbacks.touch_lora_lru.call_args_list] == ["a", "b"]
+
+
+@pytest.mark.asyncio
 async def test_an_unselectable_lora_fails_only_its_own_batch() -> None:
     adapter = _GatedAdapter(2, lora=True, loras_per_batch=4)
     adapter.release.set()

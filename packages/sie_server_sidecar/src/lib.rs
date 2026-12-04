@@ -266,19 +266,37 @@ pub(crate) fn pull_loop_inflight() -> usize {
 /// cap is the equivalent local admission guard. Defaulting to one fetch keeps
 /// enough work to form full batches while preventing a single worker from
 /// hoarding the shared durable consumer when its local scheduler backs up.
-pub(crate) fn pull_loop_max_outstanding(fetch_batch: usize, inflight_cap: usize) -> usize {
+/// It also covers the batches the scheduler keeps in flight plus the next one
+/// it forms, `(pipeline depth + 1) * SIE_BATCHER_MAX_BATCH_REQUESTS`: with
+/// fewer admitted, the next batch cannot be pulled while one is with the
+/// backend, and the accelerator idles between forwards.
+///
+/// A backend that reports a dispatch width above 1 widens this default (see
+/// `Dispatcher::register_pull_admission`); `SIE_PULL_LOOP_MAX_OUTSTANDING`
+/// fixes it. Returns the limit and whether the operator fixed it.
+pub(crate) fn pull_loop_max_outstanding(fetch_batch: usize, inflight_cap: usize) -> (usize, bool) {
     let raw = std::env::var("SIE_PULL_LOOP_MAX_OUTSTANDING").ok();
-    parse_pull_loop_max_outstanding(raw.as_deref(), fetch_batch, inflight_cap)
+    let fixed = raw
+        .as_deref()
+        .and_then(|s| s.parse::<usize>().ok())
+        .is_some_and(|n| n > 0);
+    let batches = (crate::dispatcher::pipeline_depth() + 1)
+        .saturating_mul(crate::scheduler::BatchConfig::from_env_or_default().max_batch_requests);
+    (
+        parse_pull_loop_max_outstanding(raw.as_deref(), fetch_batch, inflight_cap, batches),
+        fixed,
+    )
 }
 
 fn parse_pull_loop_max_outstanding(
     raw: Option<&str>,
     fetch_batch: usize,
     inflight_cap: usize,
+    batches: usize,
 ) -> usize {
     raw.and_then(|s| s.parse::<usize>().ok())
         .filter(|&n| n > 0)
-        .unwrap_or_else(|| fetch_batch.max(inflight_cap).max(1))
+        .unwrap_or_else(|| fetch_batch.max(inflight_cap).max(batches).max(1))
 }
 
 /// How long we wait at shutdown for already-spawned pull-loop dispatch
@@ -1907,8 +1925,10 @@ async fn run_pull_loop(
     let rebuild_backoff = Duration::from_millis(500);
     let inflight_cap = pull_loop_inflight();
     let dispatch_permits = Arc::new(Semaphore::new(inflight_cap));
-    let outstanding_cap = pull_loop_max_outstanding(fetch_batch, inflight_cap);
-    let admission_permits = Arc::new(Semaphore::new(outstanding_cap));
+    let (outstanding_cap, outstanding_fixed) = pull_loop_max_outstanding(fetch_batch, inflight_cap);
+    let admission = crate::dispatcher::PullAdmission::new(outstanding_cap, outstanding_fixed);
+    dispatcher.register_pull_admission(&admission);
+    let admission_permits = admission.permits();
     let mut inflight_tasks: Vec<JoinHandle<()>> = Vec::new();
 
     info!(
@@ -1917,7 +1937,8 @@ async fn run_pull_loop(
         quantum_min_ms = fetch_ctrl.min.as_millis() as u64,
         quantum_max_ms = fetch_ctrl.max.as_millis() as u64,
         inflight_cap,
-        outstanding_cap,
+        outstanding_cap = admission.limit(),
+        outstanding_fixed,
         "pull loop starting",
     );
 
@@ -2231,10 +2252,16 @@ mod tests {
 
     #[test]
     fn pull_loop_max_outstanding_defaults_to_one_fetch_floor() {
-        assert_eq!(parse_pull_loop_max_outstanding(None, 64, 4), 64);
-        assert_eq!(parse_pull_loop_max_outstanding(None, 1, 4), 4);
-        assert_eq!(parse_pull_loop_max_outstanding(Some("0"), 64, 4), 64);
-        assert_eq!(parse_pull_loop_max_outstanding(Some("17"), 64, 4), 17);
+        assert_eq!(parse_pull_loop_max_outstanding(None, 64, 4, 36), 64);
+        assert_eq!(parse_pull_loop_max_outstanding(None, 1, 4, 0), 4);
+        assert_eq!(parse_pull_loop_max_outstanding(Some("0"), 64, 4, 36), 64);
+        assert_eq!(parse_pull_loop_max_outstanding(Some("17"), 64, 4, 192), 17);
+    }
+
+    #[test]
+    fn pull_loop_admits_the_batches_in_flight_and_the_next_one() {
+        // Depth 2 with 64-request batches: two out, one forming.
+        assert_eq!(parse_pull_loop_max_outstanding(None, 64, 4, 3 * 64), 192);
     }
 
     #[test]
