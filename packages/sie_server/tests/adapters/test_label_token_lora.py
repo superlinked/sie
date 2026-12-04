@@ -69,6 +69,9 @@ class Engine:
     def mount(self, prefix, adapter):
         self.mounted[prefix] = adapter
 
+    def close(self):
+        pass
+
     def logits(self, ids, lora):
         with torch.inference_mode():
             logits = self.model(torch.tensor([ids])).logits[0, -1].double()
@@ -288,3 +291,14 @@ def test_a_long_text_is_not_kept_by_the_encode_cache(checkpoint, monkeypatch):
     assert adapter._tokenizer.encode(long_text) == adapter._tokenizer.encode(long_text)
     assert adapter._tokenizer._encode.cache_info().currsize == 0
     assert len(calls) == 2
+
+
+def test_unload_drops_the_encode_cache(checkpoint, monkeypatch):
+    adapter, _ = loaded(checkpoint, monkeypatch)
+    tokenizer = adapter._tokenizer
+    tokenizer.encode("hello")
+    assert tokenizer._encode.cache_info().currsize == 1
+
+    adapter.unload()
+
+    assert tokenizer._encode.cache_info().currsize == 0
