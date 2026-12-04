@@ -80,7 +80,7 @@ helm upgrade --install sie-cluster oci://ghcr.io/superlinked/charts/sie-cluster 
 
 `values-common.yaml` holds what must match across regions, such as the worker
 pools and bundles and the gateway auth mode. `values-<region>.yaml` holds what
-differs, such as the load balancer's certificate ARN and allowed source ranges,
+differs, such as the load balancer's certificate ARN and security group,
 scaling bounds sized for that region's load, and any `upstreams`. The chart version also
 fixes the default image tags (`appVersion`), and with them the model catalog
 built into the images. Do not use `latest` tags or the `main` values file for a
@@ -153,7 +153,8 @@ gateway:
       service.beta.kubernetes.io/aws-load-balancer-ssl-ports: "8080"
       service.beta.kubernetes.io/aws-load-balancer-healthcheck-protocol: http
       service.beta.kubernetes.io/aws-load-balancer-healthcheck-path: /readyz
-      service.beta.kubernetes.io/load-balancer-source-ranges: 10.40.0.0/16,10.50.0.0/16
+      service.beta.kubernetes.io/aws-load-balancer-security-groups: sg-<id>
+      service.beta.kubernetes.io/aws-load-balancer-manage-backend-security-group-rules: "true"
 ```
 
 - `aws-load-balancer-type: external` hands the Service to the AWS Load
@@ -178,9 +179,14 @@ gateway:
   a record in a Route 53 private hosted zone associated with the caller VPCs.
 - The health check calls the gateway's `/readyz`, which needs no token and
   passes once the gateway holds a complete catalog snapshot.
-- `load-balancer-source-ranges` limits which client addresses the NLB's
-  security group admits; list the caller VPC ranges. Without it the
-  controller admits `0.0.0.0/0`.
+- `aws-load-balancer-security-groups` names a security group you create in
+  the cluster VPC whose inbound rules admit only the caller ranges on the
+  listener port (`8080`); keep its default outbound rule, which the health
+  checks need. `aws-load-balancer-manage-backend-security-group-rules` lets
+  the controller admit the NLB to the gateway pods. Do not rely on
+  `load-balancer-source-ranges` with these IP targets: the controller ignores
+  it unless client IP preservation is on, which is off by default for IP
+  targets, and its own security group then admits `0.0.0.0/0`.
 
 See the controller's
 [Service annotations](https://kubernetes-sigs.github.io/aws-load-balancer-controller/latest/guide/service/annotations/)
@@ -190,7 +196,7 @@ for the full list.
 
 - **VPC peering** connects two VPCs, in the same region or in different
   regions. Peering is not transitive and needs non-overlapping CIDRs; add
-  routes in both VPCs and allow the caller range in the source ranges above.
+  routes in both VPCs and admit the caller range in the NLB's security group.
 - **AWS Transit Gateway** connects many VPCs and on-premises networks through
   one hub per region; Transit Gateway peering attachments connect hubs in
   different regions. It also needs non-overlapping CIDRs.
@@ -198,6 +204,8 @@ for the full list.
   caller VPC creates an interface endpoint to it. Traffic flows only from
   caller to service, and the CIDRs may overlap. The controller does not create
   the endpoint service; create it for the NLB with Terraform or the AWS CLI.
+  The NLB's security group applies to PrivateLink traffic by default, with the
+  caller's private address as the source, so admit those ranges too.
 
 ### A public endpoint is optional
 
@@ -237,12 +245,21 @@ Create the regional names in a Route 53 private hosted zone associated with
 the caller VPCs, and a shared name, for example `sie.example.com`, with
 failover records (a primary and a secondary region) or latency records (one per
 region). Private hosted zones support both routing policies and health checks
-on them.
+on them. Every caller VPC that can resolve the shared name must reach every
+region the name can return, through peering, Transit Gateway or a PrivateLink
+endpoint in each region, and each region's NLB security group must admit
+those callers. Otherwise failover returns an address the caller cannot reach.
 
-Route 53 health checkers run outside your VPCs and cannot reach an internal
-NLB. Base each region's health check on a CloudWatch alarm instead, for example
-an alarm on the NLB target group's `HealthyHostCount` (namespace
-`AWS/NetworkELB`) falling below 1. See
+Route 53's public health checkers run outside your VPCs and cannot reach an
+internal NLB. Use a health check of type `CLOUDWATCH_METRIC` instead, or a
+private-endpoint health check (`EndpointType: PRIVATE` with a health check
+source in the VPC) against the gateway's `/readyz`. For the CloudWatch
+variant, alarm for example on the NLB target group's `HealthyHostCount`
+(namespace `AWS/NetworkELB`) falling below 1. The metric can stop reporting when no
+targets are registered, for example when every gateway pod is gone, so set the
+alarm to treat missing data as breaching and the health check's
+`InsufficientDataHealthStatus` to `Unhealthy`, not `LastKnownStatus`, which
+would keep the region selected. See
 [Configuring failover in a private hosted zone](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/dns-failover-private-hosted-zones.html).
 
 The TLS certificate on each NLB must also cover the shared name, because
