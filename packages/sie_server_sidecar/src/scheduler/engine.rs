@@ -42,7 +42,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -239,7 +239,18 @@ pub struct Scheduler<I: HasCost, T> {
     /// [`Self::set_lora_batch_limit`]. Mirrors `config.max_batch_loras` so
     /// the submit path routes without the config lock.
     lora_batch_limit: AtomicUsize,
+    /// Whether the backend batches across calls in its engine. See
+    /// [`Self::set_engine_batched`].
+    engine_batched: AtomicBool,
 }
+
+/// Longest the controller may hold a batch open for a backend whose engine
+/// batches across calls, and its floor. Such an engine already merges the
+/// calls in flight into its forwards, so a longer wait only adds latency:
+/// served label-token decisions on one RTX PRO 6000 at 600 req/s had p95
+/// 212 ms with the default 1-50 ms window and 116 ms with 0.5-2 ms.
+const ENGINE_BATCHED_MAX_WAIT_MS: f64 = 2.0;
+const ENGINE_BATCHED_MIN_WAIT_MS: f64 = 0.5;
 
 impl<I, T> Scheduler<I, T>
 where
@@ -311,11 +322,18 @@ where
         };
         *controller =
             AdaptiveBatchController::from_batch_config_and_lookup(&budget_cfg, &*self.env);
+        let capped = self.engine_batched.load(Ordering::Acquire)
+            && self.cap_engine_batched_wait(&mut controller);
         // Batches formed before the first controller step already honour
         // the operator's `SIE_ADAPTIVE_BATCH_*_COST` range.
         let new_cfg = BatchConfig {
             max_batch_cost: controller.current_batch_cost(),
             max_batch_loras: self.lora_batch_limit.load(Ordering::Acquire),
+            max_batch_wait_ms: if capped {
+                controller.current_wait_ms()
+            } else {
+                budget_cfg.max_batch_wait_ms
+            },
             ..budget_cfg
         };
         *self.config.write().await = new_cfg;
@@ -353,6 +371,41 @@ where
         // Every queue caps its batches before a submit can route by the limit.
         self.propagate_config(new_cfg).await;
         self.lora_batch_limit.store(limit, Ordering::Release);
+        true
+    }
+
+    /// Record whether the backend batches across calls in its engine (it
+    /// reported a dispatch width above 1). For such a backend the controller
+    /// holds a batch open for at most [`ENGINE_BATCHED_MAX_WAIT_MS`] unless the
+    /// operator set `SIE_ADAPTIVE_BATCH_MAX_WAIT_MS`. Returns whether this
+    /// changed the wait. Only ever narrows the window; a backend that later
+    /// reports width 1 keeps it until the scheduler is rebuilt.
+    pub async fn set_engine_batched(&self, engine_batched: bool) -> bool {
+        if !engine_batched || self.engine_batched.load(Ordering::Acquire) {
+            return false;
+        }
+        // Same lock order as `record_completion` and `adopt_cost_budget`.
+        let mut controller = self.controller.lock().await;
+        if self.engine_batched.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        if !self.cap_engine_batched_wait(&mut controller) {
+            return false;
+        }
+        let new_cfg = {
+            let mut cfg = self.config.write().await;
+            cfg.max_batch_wait_ms = controller.current_wait_ms();
+            *cfg
+        };
+        self.propagate_config(new_cfg).await;
+        true
+    }
+
+    fn cap_engine_batched_wait(&self, controller: &mut AdaptiveBatchController) -> bool {
+        if (self.env)("SIE_ADAPTIVE_BATCH_MAX_WAIT_MS").is_some() {
+            return false;
+        }
+        controller.cap_wait(ENGINE_BATCHED_MIN_WAIT_MS, ENGINE_BATCHED_MAX_WAIT_MS);
         true
     }
 
@@ -937,6 +990,7 @@ where
             gather_longest_us: AtomicU64::new(whole_micros(self.config.max_batch_wait_ms)),
             epoch: Instant::now(),
             lora_batch_limit: AtomicUsize::new(self.config.max_batch_loras),
+            engine_batched: AtomicBool::new(false),
         }
     }
 }
@@ -2044,6 +2098,62 @@ mod tests {
         let _ = s.record_completion(1, 1).await;
         assert!(!s.adopt_cost_budget(720_000).await);
         assert_eq!(s.controller_snapshot().await.starvation_streak, 1);
+    }
+
+    #[tokio::test]
+    async fn an_engine_batched_backend_narrows_the_batch_wait() {
+        let s: Scheduler<StubItem, u32> = Scheduler::builder()
+            .config(BatchConfig::default())
+            .env_lookup(Arc::new(|_| None))
+            .build();
+        let before = s.controller_snapshot().await.current_wait_ms;
+        assert!(before > ENGINE_BATCHED_MAX_WAIT_MS);
+        assert!(!s.set_engine_batched(false).await);
+        assert_eq!(s.controller_snapshot().await.current_wait_ms, before);
+
+        assert!(s.set_engine_batched(true).await);
+        let wait = s.controller_snapshot().await.current_wait_ms;
+        assert!(wait <= ENGINE_BATCHED_MAX_WAIT_MS);
+        assert_eq!(s.config.read().await.max_batch_wait_ms, wait);
+        assert_eq!(
+            s.gather_longest_us.load(Ordering::Acquire),
+            whole_micros(wait)
+        );
+        assert!(!s.set_engine_batched(true).await);
+
+        // A budget rebase rebuilds the controller and keeps the narrow window
+        // everywhere it is published.
+        s.submit(
+            Op::Extract,
+            LoraKey::base(),
+            StubItem { cost: 1, idx: 0 },
+            0,
+        )
+        .await;
+        assert!(s.adopt_cost_budget(720_000).await);
+        let wait = s.controller_snapshot().await.current_wait_ms;
+        assert!(wait <= ENGINE_BATCHED_MAX_WAIT_MS);
+        assert_eq!(s.config.read().await.max_batch_wait_ms, wait);
+        assert_eq!(
+            s.gather_longest_us.load(Ordering::Acquire),
+            whole_micros(wait)
+        );
+        for entry in s.batchers.read().await.values() {
+            assert_eq!(entry.former.config().await.max_batch_wait_ms, wait);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_operator_batch_wait_outranks_the_engine_batched_window() {
+        let s: Scheduler<StubItem, u32> = Scheduler::builder()
+            .config(BatchConfig::default())
+            .env_lookup(Arc::new(|var: &str| {
+                (var == "SIE_ADAPTIVE_BATCH_MAX_WAIT_MS").then(|| "30".to_owned())
+            }))
+            .build();
+        let before = s.controller_snapshot().await.current_wait_ms;
+        assert!(!s.set_engine_batched(true).await);
+        assert_eq!(s.controller_snapshot().await.current_wait_ms, before);
     }
 
     #[tokio::test]

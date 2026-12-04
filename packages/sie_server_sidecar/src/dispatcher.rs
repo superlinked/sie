@@ -2825,6 +2825,15 @@ impl Dispatcher {
                     "rust-scheduler: LoRA batch limit recorded",
                 );
             }
+            if sched
+                .set_engine_batched(self.dispatch_width(model_id) > 1)
+                .await
+            {
+                info!(
+                    model = %model_id,
+                    "rust-scheduler: batch wait narrowed for an engine-batched backend",
+                );
+            }
         }
         let encode_fut = async {
             if encode_items.is_empty() {
