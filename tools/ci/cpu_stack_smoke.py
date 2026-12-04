@@ -139,11 +139,14 @@ def rollout_model_yaml(sie_id: str, dim: int, pool: str | None) -> bytes:
     config: dict = {
         "sie_id": sie_id,
         "package_backed": True,
-        "tasks": {"encode": {"dense": {"dim": dim}}},
+        # A worker pool holds one task class, and the fake catalog model on the
+        # default pool generates, so the rollout models declare generate too.
+        "tasks": {"encode": {"dense": {"dim": dim}}, "generate": {"context_length": 8192, "max_output_tokens": 64}},
         "profiles": {
             "default": {
                 "adapter_path": "sie_server.adapters.fake.adapter:FakeAdapter",
                 "max_batch_tokens": 16384,
+                "kv_budget_tokens": 8192,
                 "adapter_options": {
                     "loadtime": {
                         "memory_footprint_bytes": 67108864,

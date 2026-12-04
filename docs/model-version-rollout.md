@@ -78,7 +78,9 @@ worker's memory at the concurrency you serve**, counting what the engine
 reserves per request (for example a KV cache) as well as the weights. A worker
 that runs out of memory makes room by evicting the least recently used model,
 which can be `v1` while it still serves the alias. Measure both versions on
-one worker at your target concurrency before you choose this.
+one worker at your target concurrency before you choose this. While `v2` loads
+on a worker that serves `v1`, the load competes with `v1`'s requests on that
+worker, so expect `v1`'s tail latency to rise during the warm-up.
 
 Otherwise give `v2` capacity of its own and let the switch move traffic across
 workers:
