@@ -821,6 +821,16 @@ impl AdaptiveBatchController {
 
     // ---- Snapshots / accessors ----
 
+    /// Lower the wait bounds to at most `max_wait_ms` (and the floor to at
+    /// most `min_wait_ms`), re-clamping the current wait. Bounds already
+    /// below the caps stay as they are.
+    pub fn cap_wait(&mut self, min_wait_ms: f64, max_wait_ms: f64) {
+        self.max_wait_ms = self.max_wait_ms.min(max_wait_ms);
+        self.min_wait_ms = self.min_wait_ms.min(min_wait_ms).min(self.max_wait_ms);
+        self.initial_wait_ms = clamp(self.initial_wait_ms, self.min_wait_ms, self.max_wait_ms);
+        self.current_wait_ms = clamp(self.current_wait_ms, self.min_wait_ms, self.max_wait_ms);
+    }
+
     #[must_use]
     pub fn current_wait_ms(&self) -> f64 {
         self.current_wait_ms
