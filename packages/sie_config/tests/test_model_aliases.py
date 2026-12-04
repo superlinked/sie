@@ -226,3 +226,14 @@ def test_an_unreadable_alias_store_refuses_alias_writes(root: Path) -> None:
     assert refused.status_code == 503
     assert refused.json()["detail"]["error"] == "aliases_unavailable"
     assert _epoch(client) == epoch
+
+
+def test_a_model_cannot_take_an_alias_name(root: Path) -> None:
+    client = _client(root)
+    client.put("/v1/configs/aliases/acme/classifier", json={"target": "acme/classifier-v1"})
+
+    posted = client.post("/v1/configs/models", content=_model_yaml("Acme/Classifier"))
+    put = client.put("/v1/configs/models/acme/classifier", content=_model_yaml("acme/classifier"))
+
+    assert posted.status_code == put.status_code == 409
+    assert posted.json()["detail"]["error"] == put.json()["detail"]["error"] == "model_id_is_alias"

@@ -157,6 +157,7 @@ the SDK waits while the model loads:
 ```python
 from sie_sdk import SIEClient
 
+GATEWAY_URL = "http://sie-gateway:8080"
 NEW_VERSION = "acme/classifier-v2"
 
 with SIEClient(GATEWAY_URL) as client:

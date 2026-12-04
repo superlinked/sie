@@ -714,6 +714,7 @@ async def add_model(request: Request) -> Response:
         # -------------------------------------------------------------
         write_lock = _get_write_lock(request.app.state)
         async with write_lock:
+            _reject_alias_shadowing(model_registry, model_id)
             # 1. Validate without mutating the registry so a 422 (invalid
             #    YAML shape, unroutable adapter, append-only conflict)
             #    never leaves the registry inconsistent with disk.
@@ -1164,6 +1165,7 @@ async def replace_model(request: Request, model_id: str) -> Response:
 
         write_lock = _get_write_lock(request.app.state)
         async with write_lock:
+            _reject_alias_shadowing(model_registry, model_id)
             # Validate WITHOUT the append-only conflict gate — replace is
             # deliberate — so a malformed/unroutable body is still rejected.
             try:
@@ -1541,6 +1543,19 @@ def _normalize_alias(alias: str) -> str:
             },
         )
     return normalized
+
+
+def _reject_alias_shadowing(model_registry: ModelRegistry, model_id: str) -> None:
+    """Refuse a model id that names an alias: the gateway resolves a model id first."""
+    if model_id.strip().lower() in model_registry.get_model_aliases():
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "model_id_is_alias",
+                "model_id": model_id,
+                "message": f"'{model_id}' is a model alias; delete the alias before publishing a model with its name.",
+            },
+        )
 
 
 def _aliases_targeting(model_registry: ModelRegistry, model_id: str) -> dict[str, str]:
