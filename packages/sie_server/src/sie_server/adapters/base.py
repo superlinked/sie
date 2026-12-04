@@ -565,6 +565,17 @@ class ModelAdapter(ABC):
         """
         return False
 
+    def extract_groups_share_one_call(self) -> bool:
+        """Return whether one extract batch's configurations, LoRAs included, may be handed over together.
+
+        An adapter that returns True implements ``prime_extract_groups`` so that it
+        answers every configuration of a batch in one engine call, whatever LoRA each
+        selects, and keeps each answer for the call with that configuration's own
+        ``items``. The queue path then keeps a mixed-LoRA batch whole instead of
+        running one batch per LoRA, and the worker primes at any dispatch width.
+        """
+        return False
+
     def max_loras_per_batch(self) -> int | None:
         """Return how many distinct LoRA selections one batch may carry, or ``None``.
 

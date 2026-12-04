@@ -122,6 +122,16 @@ async def test_a_worker_that_runs_batches_side_by_side_does_not_prime() -> None:
     assert "prime" not in [name for name, _ in adapter.calls]
 
 
+@pytest.mark.asyncio
+async def test_an_adapter_that_keys_primed_answers_to_each_batch_is_primed_side_by_side() -> None:
+    adapter = _adapter(width=4)
+    adapter.extract_groups_share_one_call.return_value = True
+
+    await _run(adapter, [("a", ["x"], None), ("b", ["y"], None)])
+
+    assert adapter.calls[0] == ("prime", [(("x",), ["a"]), (("y",), ["b"])])
+
+
 def test_the_handler_primes_nothing_for_a_single_group() -> None:
     adapter = _adapter()
 

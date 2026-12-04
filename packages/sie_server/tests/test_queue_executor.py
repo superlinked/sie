@@ -1678,6 +1678,37 @@ class TestProcessExtractBatch:
         assert peak == overlap
 
     @pytest.mark.asyncio
+    async def test_an_adapter_answering_mixed_loras_in_one_call_gets_the_batch_whole(self) -> None:
+        reg = _make_registry()
+        reg.get_config.return_value = _runtime_profile_config()
+        reg.get.return_value.extract_groups_share_one_call.return_value = True
+        worker = AsyncMock()
+        worker.dispatch_width = 64
+
+        async def submit(requests, *, lora):
+            future: asyncio.Future[WorkerResult] = asyncio.Future()
+            future.set_result(WorkerResult(output=ExtractOutput(entities=[[]]), timing=RequestTiming()))
+            return [future for _ in requests]
+
+        worker.submit_extract_preformed_batch = AsyncMock(side_effect=submit)
+        reg.start_worker = AsyncMock(return_value=worker)
+        reg.get_worker.return_value = worker
+        outcome = await QueueExecutor(reg).process_extract_batch(
+            ProcessExtractBatchRequest(
+                model_id="test/model",
+                items=[
+                    _extract_item(wiid="a.0", options={"profile": "tuned", "lora": "request-lora"}),
+                    _extract_item(wiid="b.0", options={"profile": "tuned", "lora": "profile-lora"}),
+                ],
+            )
+        )
+
+        assert [item.disposition for item in outcome.outcomes] == ["publish_and_ack", "publish_and_ack"]
+        (call,) = worker.submit_extract_preformed_batch.await_args_list
+        assert call.kwargs["lora"] is None
+        assert [request.options["lora"] for request in call.args[0]] == ["request-lora", "profile-lora"]
+
+    @pytest.mark.asyncio
     async def test_gliner2_invalid_request_does_not_fail_valid_sibling(self) -> None:
         adapter = GLiNER2Adapter("test-model")
         adapter._model = MagicMock()

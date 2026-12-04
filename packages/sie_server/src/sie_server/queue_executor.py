@@ -1684,6 +1684,11 @@ class QueueExecutor:
             extract_adapter = self._registry.get(model_id)
         except KeyError:
             extract_adapter = None
+        shares = getattr(extract_adapter, "extract_groups_share_one_call", None)
+        try:
+            shares_one_call = callable(shares) and shares() is True
+        except Exception:  # noqa: BLE001 - a broken hint keeps one batch per LoRA
+            shares_one_call = False
 
         for bi in req.items:
             try:
@@ -1762,7 +1767,9 @@ class QueueExecutor:
                         prepared_items = build_extract_prepared_items([server_item], item_costs=item_costs)
                 timing.end_tokenization()
 
-                lora = self._extract_lora(options)
+                # An adapter that answers a mixed-LoRA batch in one engine call keeps it
+                # whole; each request still carries its LoRA in ``options``.
+                lora = None if shares_one_call else self._extract_lora(options)
                 grouped_requests.setdefault(lora, []).append(
                     PreformedExtractRequest(
                         prepared_items=prepared_items,

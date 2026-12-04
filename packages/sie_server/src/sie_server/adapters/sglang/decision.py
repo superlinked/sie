@@ -13,7 +13,11 @@ a profile may set ``disable_piecewise_cuda_graph: false`` to capture them.
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import math
+import threading
+from collections import deque
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, ClassVar, cast
@@ -36,7 +40,17 @@ from sie_server.core.inference_output import ExtractOutput
 from sie_server.types.inputs import InvalidInputError, Item
 
 # The engine name of the LoRA the current ``extract`` call holds a lease on.
+logger = logging.getLogger(__name__)
+
 _CALL_LORA: ContextVar[str | None] = ContextVar("sie_decision_call_lora", default=None)
+# While ``prime_extract_groups`` plans a batch, the engine calls an ``extract`` would make,
+# as (rows, label ids, engine LoRA); then the answers to replay in the same order.
+_PLANNED_CALLS: ContextVar[list[tuple[list[Row], list[list[int]], str | None]] | None] = ContextVar(
+    "sie_decision_planned_calls", default=None
+)
+_REPLAYED_CALLS: ContextVar[deque[list[list[float]]] | None] = ContextVar("sie_decision_replayed_calls", default=None)
+# Primed outputs kept for the worker's per-configuration calls; a missed one is dropped.
+_MAX_PRIMED = 256
 
 
 def _split_lora(options: dict[str, Any] | None) -> tuple[str | None, dict[str, Any] | None]:
@@ -136,6 +150,8 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
         self._code_ids: tuple[int, ...] = ()
         self._session: requests.Session | None = None
         self._device: str | None = None
+        self._primed: dict[int, tuple[list[Item], ExtractOutput]] = {}
+        self._primed_lock = threading.Lock()
 
     def load(self, device: str) -> None:
         from transformers import AutoTokenizer
@@ -198,8 +214,64 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
         """
         return self._max_concurrent_dispatch
 
+    def extract_groups_share_one_call(self) -> bool:
+        """One batch's configurations, LoRAs included, are answered by one engine call.
+
+        SGLang takes a LoRA per row, so :meth:`prime_extract_groups` scores every
+        configuration of a batch, whatever LoRA each selects, in one ``/generate``.
+        """
+        return True
+
+    def prime_extract_groups(self, groups: list[dict[str, Any]]) -> None:
+        """Score every configuration of one batch in one engine call, each row with its own LoRA.
+
+        Each configuration's ``extract`` runs once to plan its engine calls and once
+        to replay their answers; its output waits for the worker's own call with the
+        same ``items``. A configuration whose LoRA cannot be leased, or whose planning
+        fails, is left to that call, which reports the error.
+        """
+        with contextlib.ExitStack() as leases:
+            plans: list[tuple[dict[str, Any], list[tuple[list[Row], list[list[int]], str | None]]]] = []
+            for group in groups:
+                try:
+                    leases.enter_context(self._lora.lease(_split_lora(group.get("options"))[0]))
+                except ValueError:
+                    continue
+                calls: list[tuple[list[Row], list[list[int]], str | None]] = []
+                token = _PLANNED_CALLS.set(calls)
+                try:
+                    self.extract(**group)
+                except Exception:  # noqa: BLE001 - the configuration's own call reports it
+                    logger.debug("Decision configuration left to its own call", exc_info=True)
+                    continue
+                finally:
+                    _PLANNED_CALLS.reset(token)
+                plans.append((group, calls))
+            if len(plans) < 2:
+                return
+            rows = [row for _group, calls in plans for call_rows, _ids, _lora in calls for row in call_rows]
+            ids = [selected for _group, calls in plans for _rows, call_ids, _lora in calls for selected in call_ids]
+            loras = [lora for _group, calls in plans for call_rows, _ids, lora in calls for _row in call_rows]
+            answers = deque(self._label_logprobs(rows, ids, loras=loras))
+            for group, calls in plans:
+                replay = deque([answers.popleft() for _row in call_rows] for call_rows, _ids, _lora in calls)
+                token = _REPLAYED_CALLS.set(replay)
+                try:
+                    output = self.extract(**group)
+                finally:
+                    _REPLAYED_CALLS.reset(token)
+                with self._primed_lock:
+                    if len(self._primed) >= _MAX_PRIMED:
+                        self._primed.clear()
+                    self._primed[id(group["items"])] = (group["items"], output)
+
     def extract(self, items: list[Item], *, options: dict[str, Any] | None = None, **kwargs: Any) -> ExtractOutput:
         """Score ``items`` with the LoRA ``options["lora"]`` selects, held resident until the call returns."""
+        if _PLANNED_CALLS.get() is None and _REPLAYED_CALLS.get() is None:
+            with self._primed_lock:
+                primed = self._primed.pop(id(items), None)
+            if primed is not None and primed[0] is items:
+                return primed[1]
         selected, rest = _split_lora(options)
         with self._lora.lease(selected) as engine_name:
             token = _CALL_LORA.set(engine_name)
@@ -258,13 +330,26 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
             distributions.append(probabilities)
         return distributions
 
-    def _label_logprobs(self, rows: list[Row], ids: list[list[int]]) -> list[list[float]]:
-        """Next-token log-probabilities of each row's selected label ids, in the order given."""
+    def _label_logprobs(
+        self, rows: list[Row], ids: list[list[int]], *, loras: list[str | None] | None = None
+    ) -> list[list[float]]:
+        """Next-token log-probabilities of each row's selected label ids, in the order given.
+
+        ``loras`` gives each row its own engine LoRA; by default every row uses the
+        LoRA the current ``extract`` call leased.
+        """
+        planned = _PLANNED_CALLS.get()
+        if planned is not None:
+            planned.append((rows, ids, _CALL_LORA.get()))
+            return [[-math.log(len(selected))] * len(selected) for selected in ids]
+        replayed = _REPLAYED_CALLS.get()
+        if replayed is not None:
+            return replayed.popleft()
         self._check_decision_loaded()
         session = self._session
         if session is None:
             raise RuntimeError(ERR_NOT_LOADED)
-        payload = {
+        payload: dict[str, Any] = {
             "rid": [uuid4().hex for _ in rows],
             "input_ids": [row.inputs["input_ids"].tolist() for row in rows],
             "sampling_params": {
@@ -282,9 +367,11 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
             "logprob_start_len": -1,
             "token_ids_logprob": ids,
         }
-        lora = _CALL_LORA.get()
-        if lora is not None:
-            payload["lora_path"] = [lora] * len(rows)
+        if loras is None:
+            lora = _CALL_LORA.get()
+            loras = None if lora is None else [lora] * len(rows)
+        if loras is not None and any(name is not None for name in loras):
+            payload["lora_path"] = loras
         try:
             response = session.post(
                 f"{self._engine.server_url}/generate", json=payload, timeout=self._request_timeout_s

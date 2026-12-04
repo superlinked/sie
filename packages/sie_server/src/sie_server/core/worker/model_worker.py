@@ -187,6 +187,24 @@ def _lora_is_adapter_global(adapter: object) -> bool:
     return callable(supports_lora) and bool(supports_lora()) and _per_request_lora_limit(adapter) is None
 
 
+def _requested_loras(batch: FormattedBatch[HasCost, RequestMetadata]) -> list[str]:
+    """Distinct LoRAs the batch's requests select in ``options["lora"]``, in order of first use."""
+    names: dict[str, None] = {}
+    for metadata in batch.metadata:
+        name = metadata.options.get("lora") if metadata.options else None
+        if isinstance(name, str):
+            names[name] = None
+    return list(names)
+
+
+def _extract_groups_share_one_call(adapter: object) -> bool:
+    declared = getattr(adapter, "extract_groups_share_one_call", None)
+    try:
+        return callable(declared) and declared() is True
+    except Exception:  # noqa: BLE001 - a broken hint keeps priming off
+        return False
+
+
 def _dispatch_width(adapter: object) -> int:
     """Batches a worker may run at once through ``adapter`` (see ``BaseAdapter``)."""
     declared = getattr(adapter, "max_concurrent_dispatch", None)
@@ -774,8 +792,11 @@ class ModelWorker:
         except Exception as exc:  # noqa: BLE001
             self._fail_unselectable_batch(batch, lora, exc)
             return False
-        if lora is not None and self._registry_callbacks is not None and self._model_name is not None:
-            self._registry_callbacks.touch_lora_lru(self._model_name, lora, self._adapter)
+        if self._registry_callbacks is not None and self._model_name is not None:
+            # A batch without one LoRA can still mix requests that each select
+            # one (``extract_groups_share_one_call``); each of those is in use.
+            for name in [lora] if lora is not None else _requested_loras(batch):
+                self._registry_callbacks.touch_lora_lru(self._model_name, name, self._adapter)
         return True
 
     def _fail_unselectable_batch(
@@ -1955,10 +1976,14 @@ class ModelWorker:
 
         Only for a batch that holds more than one extract configuration, and
         only when the worker runs one batch at a time, so what the adapter
-        keeps belongs to this batch. It is an optimisation: whatever goes wrong
-        here, each configuration's own call still runs and reports.
+        keeps belongs to this batch, or when the adapter keys what it keeps to
+        each batch's own items (``extract_groups_share_one_call``). It is an
+        optimisation: whatever goes wrong here, each configuration's own call
+        still runs and reports.
         """
-        if self._dispatch_width != 1 or len(config_groups) < 2:
+        if len(config_groups) < 2:
+            return
+        if self._dispatch_width != 1 and not _extract_groups_share_one_call(self._adapter):
             return
         prime = getattr(self._handlers.get("extract"), "prime", None)
         if not callable(prime) or not callable(getattr(self._adapter, "prime_extract_groups", None)):
