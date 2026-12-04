@@ -297,7 +297,19 @@ pub(crate) fn response_from_extract(
         .filter(|items| items.len() == 1)
         .map(|items| &items[0])
         .ok_or_else(|| "extract response is missing its one item".to_string())?;
-    if let Some(error) = item.get("error").filter(|error| !error.is_null()) {
+    // A fixed-question model answers an item it could not read with
+    // `input_error` answers, so the item keeps its place in a batch; one
+    // state is refused here as a failed item is.
+    let refusal = item["data"].as_object().and_then(|answers| {
+        answers
+            .values()
+            .find(|answer| answer["type"] == "input_error")
+    });
+    if let Some(error) = item
+        .get("error")
+        .filter(|error| !error.is_null())
+        .or(refusal)
+    {
         let message = error
             .get("message")
             .and_then(Value::as_str)
@@ -933,6 +945,18 @@ mod tests {
         assert_eq!(
             response_from_extract(&unreadable, "m", &questions).unwrap(),
             Translated::Refused(invalid(&["state"], "not JSON"), "INVALID_INPUT".to_string())
+        );
+        let answered = json!({
+            "items": [{"id": "item-0", "data": {
+                "q": {"type": "input_error", "code": "INPUT_TOO_LONG", "message": "does not fit"},
+            }}],
+        });
+        assert_eq!(
+            response_from_extract(&answered, "m", &questions).unwrap(),
+            Translated::Refused(
+                invalid(&["state"], "does not fit"),
+                "INPUT_TOO_LONG".to_string()
+            )
         );
     }
 

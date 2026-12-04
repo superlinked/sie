@@ -311,6 +311,21 @@ def error_response(error: HTTPException) -> JSONResponse:
     return JSONResponse(status_code=error.status_code, content={"detail": detail}, headers=headers)
 
 
+def input_error(result: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The ``input_error`` answer of an item a fixed-question model could not read, if any.
+
+    Such a model answers a refused item instead of failing it, so the item keeps its position
+    in a batch; the answer carries the refusal's ``code`` and ``message``.
+    """
+    data = result.get("data")
+    if not isinstance(data, Mapping):
+        return None
+    return next(
+        (answer for answer in data.values() if isinstance(answer, Mapping) and answer.get("type") == "input_error"),
+        None,
+    )
+
+
 def _item_error(result: Mapping[str, Any]) -> HTTPException | None:
     """The 422 for an item the adapter refused (a state that does not fit, an unreadable state).
 
@@ -318,6 +333,8 @@ def _item_error(result: Mapping[str, Any]) -> HTTPException | None:
     """
     error = result.get("error")
     if not isinstance(error, Mapping):
+        error = input_error(result)
+    if error is None:
         return None
     code = _error_code(error) or ErrorCode.INVALID_INPUT.value
     message = str(error.get("message", "the state could not be read"))
@@ -535,9 +552,10 @@ async def decision_extract(
             raise error_handler.handle_inference_error(
                 RuntimeError("model returned the wrong number of results"), "Decision"
             )
-        refused = [result for result in results if result.get("error") is not None]
+        failures = [result.get("error") or input_error(result) for result in results]
+        refused = [error for error in failures if error is not None]
         if refused:
-            span.set_attribute("error", _error_code(refused[0]["error"]) or ErrorCode.INVALID_INPUT.value)
+            span.set_attribute("error", _error_code(refused[0]) or ErrorCode.INVALID_INPUT.value)
 
         counted_tokens = validated_total(output.input_token_counts, len(items))
         if counted_tokens is None:

@@ -1203,22 +1203,45 @@
         ],
         "type": "object"
       },
+      "DecisionBatchResponse": {
+        "description": "Answers to a fixed-question model's `inputs`, one entry per input.",
+        "properties": {
+          "model": {
+            "type": "string"
+          },
+          "results": {
+            "description": "One entry per input in request order: `{\"answers\": [...]}`, or\n`{\"error\": {\"message\", \"code\"}}` for an input the model could not read.",
+            "items": {},
+            "type": "array"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/DecisionUsage"
+          },
+          "version": {
+            "description": "The version id of the weights that answered, when the model has one.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "model",
+          "results",
+          "usage"
+        ],
+        "type": "object"
+      },
       "DecisionRequest": {
         "additionalProperties": false,
         "description": "OpenAI-compatible text decisions. Unsupported fields are rejected.",
         "properties": {
           "input": {
-            "description": "A text string or 1 to 4096 text-only messages. Roles: user, developer,\nsystem, assistant. User/developer/system parts use input_text; assistant\nparts use output_text or refusal. Images, tools, and cache fields fail.\nExactly one of `input` and `inputs`."
+            "description": "A text string or 1 to 4096 text-only messages. Roles: user, developer,\nsystem, assistant. User/developer/system parts use input_text; assistant\nparts use output_text or refusal. Images, tools, and cache fields fail.\nA fixed-question model reads text only. Exactly one of `input` and\n`inputs`."
           },
           "inputs": {
-            "description": "Fixed-question models only: 1 to 1024 inputs scored in one request,\neach `{\"input\": <text or messages>, \"segment\"?: <kind of content>}`.\nThe response then has one entry per input in `results`.",
+            "description": "Fixed-question models only: 1 to 1024 inputs scored in one request,\neach `{\"input\": <text>, \"segment\"?: <kind of content>}`; not with\n`segment`.\nThe response then has one entry per input in `results`.",
             "items": {},
             "maxItems": 1024,
             "minItems": 1,
-            "type": [
-              "array",
-              "null"
-            ]
+            "type": "array"
           },
           "model": {
             "description": "SIE decision model id, e.g. `fastino/GLiNER2.5-Decide`.",
@@ -1229,10 +1252,7 @@
             "items": {},
             "maxItems": 200,
             "minItems": 1,
-            "type": [
-              "array",
-              "null"
-            ]
+            "type": "array"
           },
           "safety_identifier": {
             "description": "Caller-provided identifier; never used as authenticated identity.",
@@ -1246,10 +1266,7 @@
             "description": "Fixed-question models only: the kind of content of `input`, one of the\nmodel's segments. Required by a model that defines segments; a question\nwhose label does not apply in the segment is answered `not_applicable`.",
             "maxLength": 128,
             "minLength": 1,
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           }
         },
         "required": [
@@ -1261,40 +1278,38 @@
         "description": "Ordered OpenAI-style answers retaining boolean/string choice identities.",
         "properties": {
           "answers": {
-            "description": "For `input`: one predicate, choice, score, refusal, or `not_applicable`\nanswer per question. Names are echoed, including null for unnamed\nquestions and repeated names.",
+            "description": "One predicate, choice, score, refusal, or `not_applicable` answer per\nquestion. Names are echoed, including null for unnamed questions and\nrepeated names.",
             "items": {},
-            "type": [
-              "array",
-              "null"
-            ]
+            "type": "array"
           },
           "model": {
             "type": "string"
-          },
-          "results": {
-            "description": "For `inputs`: one entry per input in request order, `{\"answers\": [...]}`\nor `{\"error\": {\"message\", \"code\"}}` for an input the model could not read.",
-            "items": {},
-            "type": [
-              "array",
-              "null"
-            ]
           },
           "usage": {
             "$ref": "#/components/schemas/DecisionUsage"
           },
           "version": {
             "description": "Fixed-question models with a versioned scoring config: the version id\nof the weights that answered.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           }
         },
         "required": [
           "model",
+          "answers",
           "usage"
         ],
         "type": "object"
+      },
+      "DecisionResponses": {
+        "description": "The answers to `input`, or to each of `inputs`.",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/DecisionResponse"
+          },
+          {
+            "$ref": "#/components/schemas/DecisionBatchResponse"
+          }
+        ]
       },
       "DecisionUsage": {
         "properties": {
@@ -6748,11 +6763,11 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DecisionResponse"
+                  "$ref": "#/components/schemas/DecisionResponses"
                 }
               }
             },
-            "description": "Answers in question order",
+            "description": "Answers in question order, for each input of `inputs`",
             "headers": {
               "X-Inference-Time": {
                 "description": "Worker-reported inference time in milliseconds",

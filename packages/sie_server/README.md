@@ -183,7 +183,8 @@ optional. `questions` may be omitted, meaning every question that applies;
 `segment` goes with `input`, and `inputs` scores up to 1,024 texts in one request,
 each with its own `segment`. The response carries the checkpoint's `version`
 and, for `inputs`, one entry per input in `results`; an input the model cannot
-read gets its own `error` without failing the others. Other decision models
+read gets its own `error` without failing the others. These models read text, not
+message lists. Other decision models
 refuse `segment` and `inputs` and keep requiring `instructions`.
 
 The native `extract` primitive takes the same model: the segment rides in each

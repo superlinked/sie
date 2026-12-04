@@ -89,6 +89,7 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
     """Score every named label of a fine-tuned classification head in one engine forward."""
 
     max_forward_rows = None
+    padded_forward = False
     _checkpoint_files: ClassVar[tuple[str, ...]] = (SCORING_CONFIG,)
 
     def __init__(
@@ -217,7 +218,7 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
             return None
         if segment is None:
             raise InvalidInputError(f"This model needs a segment, one of {sorted(self._segments)}")
-        if segment not in self._segments:
+        if not isinstance(segment, str) or segment not in self._segments:
             raise InvalidInputError(f"Unknown segment {segment!r}; the model's segments are {sorted(self._segments)}")
         return segment
 
@@ -237,9 +238,6 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         if not ids:
             raise InvalidInputError("The rendered decision prompt is empty")
         return Row(index, questions, {"input_ids": torch.tensor(ids, dtype=torch.long)}, segment=segment)
-
-    def _forward_tokens(self, rows: list[Row]) -> int:
-        return sum(row.length for row in rows)
 
     def label_probabilities(self, logprobs: list[float], segment: str | None = None) -> dict[str, float]:
         """The probability of each label that applies in ``segment``, from the label tokens' log-probabilities.

@@ -10,7 +10,7 @@ from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from sie_server.api import systemone
 from sie_server.api.helpers import openai_error_response, read_bounded_request_body
@@ -31,11 +31,26 @@ MAX_SEGMENT_CHARS = 128
 PROBABILITY_TOLERANCE = 1e-4
 
 
+def _request_schema(schema: dict[str, Any]) -> None:
+    """Publish the optional request fields as non-null, with exactly one of ``input`` and ``inputs``."""
+    for name in ("input", "inputs", "segment", "questions"):
+        field = schema["properties"][name]
+        options = [option for option in field.pop("anyOf") if option.get("type") != "null"]
+        field.pop("default", None)
+        field.update(options[0] if len(options) == 1 else {"anyOf": options})
+    schema["oneOf"] = [{"required": ["input"]}, {"required": ["inputs"], "not": {"required": ["segment"]}}]
+
+
 class DecisionRequest(BaseModel):
+    model_config = ConfigDict(json_schema_extra=_request_schema)
+
     model: str = Field(description="SIE decision model id, for example fastino/GLiNER2.5-Decide.")
     input: str | list[dict[str, Any]] | None = Field(
         default=None,
-        description="Text or text-only messages, in conversation order. Exactly one of input and inputs.",
+        description=(
+            "Text or text-only messages, in conversation order; a fixed-question model reads text only. "
+            "Exactly one of input and inputs."
+        ),
     )
     inputs: list[dict[str, Any]] | None = Field(
         default=None,
@@ -43,8 +58,8 @@ class DecisionRequest(BaseModel):
         max_length=MAX_INPUTS,
         description=(
             "Fixed-question models only: inputs scored in one request, each "
-            '{"input": <text or messages>, "segment"?: <kind of content>}; the response has one entry per '
-            "input in results."
+            '{"input": <text>, "segment"?: <kind of content>}, not with segment; the response has one '
+            "entry per input in results."
         ),
     )
     segment: str | None = Field(
@@ -88,15 +103,21 @@ class DecisionUsage(BaseModel):
     total_tokens: int
 
 
+_VERSION_DESCRIPTION = "Fixed-question models with a versioned scoring config: the weights' version id."
+
+
 class DecisionResponse(BaseModel):
     model: str
-    version: str | None = Field(
-        default=None, description="Fixed-question models with a versioned scoring config: the weights' version id."
-    )
-    answers: list[dict[str, Any]] | None = Field(default=None, description="For input: one answer per question.")
-    results: list[dict[str, Any]] | None = Field(
-        default=None,
-        description='For inputs: one entry per input in request order, {"answers": [...]} or {"error": {...}}.',
+    version: str | None = Field(default=None, description=_VERSION_DESCRIPTION)
+    answers: list[dict[str, Any]] = Field(description="One answer per question, in question order.")
+    usage: DecisionUsage
+
+
+class DecisionBatchResponse(BaseModel):
+    model: str
+    version: str | None = Field(default=None, description=_VERSION_DESCRIPTION)
+    results: list[dict[str, Any]] = Field(
+        description='One entry per input in request order: {"answers": [...]} or {"error": {"message", "code"}}.'
     )
     usage: DecisionUsage
 
@@ -340,18 +361,15 @@ def _segment(value: Any, param: str) -> str:
     return value
 
 
-def _item(state: str | list[dict[str, Any]], segment: str | None) -> dict[str, Any]:
-    item: dict[str, Any] = {"text": state} if isinstance(state, str) else {"metadata": {"state": state}}
-    if segment is not None:
-        item.setdefault("metadata", {})["segment"] = segment
-    return item
+def _item(text: str, segment: str | None) -> dict[str, Any]:
+    return {"text": text} if segment is None else {"text": text, "metadata": {"segment": segment}}
 
 
 def normalize_fixed_request(body: Any, labels: tuple[str, ...]) -> FixedRequest:
     """Validate a request to a model whose questions are fixed by its weights.
 
-    Such a model answers predicate questions selected by ``name``, one of its ``labels``;
-    ``instructions`` are optional and not read. ``questions`` may be omitted, meaning every
+    Such a model reads one text per input and answers predicate questions selected by
+    ``name``, one of its ``labels``; ``instructions`` are optional and not read. ``questions`` may be omitted, meaning every
     question that applies. ``inputs`` scores several texts in one request, each with its own
     ``segment``; ``segment`` goes with ``input`` for one text.
 
@@ -378,11 +396,11 @@ def normalize_fixed_request(body: Any, labels: tuple[str, ...]) -> FixedRequest:
                 raise invalid("must be an object with input and an optional segment", param)
             entry = cast("dict[str, Any]", entry)
             _fields(entry, {"input", "segment"}, param)
-            state = _input(entry.get("input"), f"{param}.input")
+            state = _text(entry.get("input"), f"{param}.input")
             segment = _segment(entry["segment"], f"{param}.segment") if "segment" in entry else None
             items.append(_item(state, segment))
     else:
-        state = _input(body.get("input"))
+        state = _text(body.get("input"), "input")
         items.append(_item(state, _segment(body["segment"], "segment") if "segment" in body else None))
     names: list[str] = []
     if "questions" not in body:
@@ -444,9 +462,7 @@ def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, 
     versions: set[str] = set()
     rendered: list[dict[str, Any]] = []
     for result in results:
-        failure = result.get("error") or next(
-            (answer for answer in result["data"].values() if answer.get("type") == "input_error"), None
-        )
+        failure = result.get("error") or systemone.input_error(result)
         if failure is not None:
             code = str(failure.get("code") or "INVALID_INPUT")
             message = str(failure.get("message") or "invalid input")
@@ -536,7 +552,7 @@ def _translate_error(error: HTTPException) -> HTTPException:
 
 @router.post(
     "/decisions",
-    response_model=DecisionResponse,
+    response_model=DecisionResponse | DecisionBatchResponse,
     openapi_extra={
         "requestBody": {
             "required": True,

@@ -186,6 +186,8 @@ static OPENAPI_JSON: LazyLock<String> = LazyLock::new(|| {
         SystemOneUsage,
         DecisionRequest,
         DecisionResponse,
+        DecisionBatchResponse,
+        DecisionResponses,
         DecisionUsage,
         ScoreUsage,
         ScoreEntry,
@@ -3035,8 +3037,10 @@ pub struct DecisionRequest {
     /// A text string or 1 to 4096 text-only messages. Roles: user, developer,
     /// system, assistant. User/developer/system parts use input_text; assistant
     /// parts use output_text or refusal. Images, tools, and cache fields fail.
-    /// Exactly one of `input` and `inputs`.
+    /// A fixed-question model reads text only. Exactly one of `input` and
+    /// `inputs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub input: Option<Value>,
     /// Ordered predicate, choice, or score questions with instructions and an
     /// optional name. Choices contain 2 to 255 unique string/boolean values;
@@ -3046,19 +3050,20 @@ pub struct DecisionRequest {
     /// which are then optional; for such a model `questions` may be omitted,
     /// meaning every question that applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(min_items = 1, max_items = 200)]
+    #[schema(nullable = false, min_items = 1, max_items = 200)]
     pub questions: Option<Vec<Value>>,
     /// Fixed-question models only: 1 to 1024 inputs scored in one request,
-    /// each `{"input": <text or messages>, "segment"?: <kind of content>}`.
+    /// each `{"input": <text>, "segment"?: <kind of content>}`; not with
+    /// `segment`.
     /// The response then has one entry per input in `results`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(min_items = 1, max_items = 1024)]
+    #[schema(nullable = false, min_items = 1, max_items = 1024)]
     pub inputs: Option<Vec<Value>>,
     /// Fixed-question models only: the kind of content of `input`, one of the
     /// model's segments. Required by a model that defines segments; a question
     /// whose label does not apply in the segment is answered `not_applicable`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(min_length = 1, max_length = 128)]
+    #[schema(nullable = false, min_length = 1, max_length = 128)]
     pub segment: Option<String>,
     /// Caller-provided identifier; never used as authenticated identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3085,17 +3090,35 @@ pub struct DecisionResponse {
     /// Fixed-question models with a versioned scoring config: the version id
     /// of the weights that answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub version: Option<String>,
-    /// For `input`: one predicate, choice, score, refusal, or `not_applicable`
-    /// answer per question. Names are echoed, including null for unnamed
-    /// questions and repeated names.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answers: Option<Vec<Value>>,
-    /// For `inputs`: one entry per input in request order, `{"answers": [...]}`
-    /// or `{"error": {"message", "code"}}` for an input the model could not read.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub results: Option<Vec<Value>>,
+    /// One predicate, choice, score, refusal, or `not_applicable` answer per
+    /// question. Names are echoed, including null for unnamed questions and
+    /// repeated names.
+    pub answers: Vec<Value>,
     pub usage: DecisionUsage,
+}
+
+/// Answers to a fixed-question model's `inputs`, one entry per input.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct DecisionBatchResponse {
+    pub model: String,
+    /// The version id of the weights that answered, when the model has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub version: Option<String>,
+    /// One entry per input in request order: `{"answers": [...]}`, or
+    /// `{"error": {"message", "code"}}` for an input the model could not read.
+    pub results: Vec<Value>,
+    pub usage: DecisionUsage,
+}
+
+/// The answers to `input`, or to each of `inputs`.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(untagged)]
+pub enum DecisionResponses {
+    Single(DecisionResponse),
+    Batch(DecisionBatchResponse),
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]

@@ -58,6 +58,9 @@ class DecisionBatchAdapter(BaseAdapter):
     # Rows per engine forward. ``None`` bounds a forward by ``_max_forward_tokens`` alone,
     # for adapters whose rows are short.
     max_forward_rows: int | None = MAX_FORWARD_ROWS
+    # Whether a forward pads its rows to the longest one; an engine that does not pad costs
+    # the sum of its rows' tokens.
+    padded_forward: bool = True
     # ``extract_item_costs`` tokenizes once loaded, so async callers run it off the event loop.
     extract_item_costs_tokenizes = True
 
@@ -158,12 +161,14 @@ class DecisionBatchAdapter(BaseAdapter):
         rows.sort(key=lambda row: row.length, reverse=True)
         start = 0
         while start < len(rows):
-            end = start + 1
+            end, tokens = start + 1, rows[start].length
             while (
                 end < len(rows)
                 and (self.max_forward_rows is None or end - start < self.max_forward_rows)
-                and self._forward_tokens(rows[start : end + 1]) <= self._max_forward_tokens
+                and (rows[start].length * (end - start + 1) if self.padded_forward else tokens + rows[end].length)
+                <= self._max_forward_tokens
             ):
+                tokens += rows[end].length
                 end += 1
             batch = rows[start:end]
             expected = [(row, question) for row in batch for question in row.questions]
@@ -180,10 +185,6 @@ class DecisionBatchAdapter(BaseAdapter):
             errors=errors,
             input_token_counts=counts,
         )
-
-    def _forward_tokens(self, rows: list[Row]) -> int:
-        """Tokens one forward over ``rows`` costs; rows are sorted longest first and padded to it."""
-        return rows[0].length * len(rows)
 
     def extract_item_costs(
         self,

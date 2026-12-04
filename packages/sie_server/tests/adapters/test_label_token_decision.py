@@ -262,7 +262,12 @@ def test_checkpoint_calibration_and_version_apply_per_segment(scored, monkeypatc
 
 @pytest.mark.parametrize(
     ("metadata", "match"),
-    [(None, "needs a segment"), ({"segment": "email"}, "Unknown segment 'email'")],
+    [
+        (None, "needs a segment"),
+        ({"segment": "email"}, "Unknown segment 'email'"),
+        ({"segment": ["chat"]}, "Unknown segment"),
+        ({"segment": {"chat": 1}}, "Unknown segment"),
+    ],
 )
 def test_missing_or_unknown_segment_is_an_input_error_without_losing_neighbors(scored, monkeypatch, metadata, match):
     adapter, engine = loaded(scored, monkeypatch, none_label=" NONE")

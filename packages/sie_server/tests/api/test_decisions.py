@@ -381,3 +381,15 @@ def test_explicit_decision_facade_paths_are_admitted_without_loading_them(dispat
     response = dispatch.client.post("/v1/decisions", json=FIXTURE["requests"][0]["request"])
     assert response.status_code == 200, response.text
     dispatch.worker.assert_awaited_once()
+
+
+@pytest.mark.parametrize("code", ["INPUT_TOO_LONG", "INVALID_INPUT"])
+def test_systemone_keeps_the_refusal_of_an_input_a_fixed_question_model_answers_input_error(dispatch, code):
+    fixed_model(dispatch)
+    dispatch.output.data = [{"spam": {"type": "input_error", "code": code, "message": "cannot read"}}]
+    request = {"model": "acme/decide", "state": "hi", "questions": {"spam": {"type": "noul"}}}
+    response = dispatch.client.post("/v1/systemone", json=request)
+    assert response.status_code == 422
+    assert response.json()["detail"] == [
+        {"type": "value_error", "loc": ["body", "state"], "msg": "cannot read", "code": code}
+    ]

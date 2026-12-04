@@ -347,27 +347,18 @@ fn segment(value: &Value, param: &str) -> Result<String, Invalid> {
         })
 }
 
-fn native_item(state: &Value, segment: Option<String>) -> Value {
-    let mut item = if state.is_string() {
-        json!({"text": state})
-    } else {
-        json!({"metadata": {"state": state}})
-    };
-    if let Some(segment) = segment {
-        match item.get_mut("metadata").and_then(Value::as_object_mut) {
-            Some(metadata) => {
-                metadata.insert("segment".into(), json!(segment));
-            }
-            None => item["metadata"] = json!({"segment": segment}),
-        }
+fn native_item(text: &Value, segment: Option<String>) -> Value {
+    match segment {
+        Some(segment) => json!({"text": text, "metadata": {"segment": segment}}),
+        None => json!({"text": text}),
     }
-    item
 }
 
 /// Validate a request to a model whose questions are fixed by its weights.
 ///
-/// Such a model answers predicate questions selected by `name`, one of its
-/// `labels`; `instructions` are optional and not read. `questions` may be
+/// Such a model reads one text per input and answers predicate questions
+/// selected by `name`, one of its `labels`; `instructions` are optional and
+/// not read. `questions` may be
 /// omitted, meaning every question that applies. `inputs` scores several texts
 /// in one request, each with its own `segment`; `segment` goes with `input`
 /// for one text.
@@ -414,7 +405,7 @@ fn normalize_fixed_request(parsed: &Value, labels: &[String]) -> Result<FixedReq
                 )
             })?;
             fields(entry, &["input", "segment"], &param)?;
-            validate_input(entry.get("input"), &format!("{param}.input"))?;
+            text(entry.get("input"), &format!("{param}.input"))?;
             let segment = entry
                 .get("segment")
                 .map(|value| segment(value, &format!("{param}.segment")))
@@ -422,7 +413,7 @@ fn normalize_fixed_request(parsed: &Value, labels: &[String]) -> Result<FixedReq
             items.push(native_item(&entry["input"], segment));
         }
     } else {
-        validate_input(body.get("input"), "input")?;
+        text(body.get("input"), "input")?;
         let segment = body
             .get("segment")
             .map(|value| segment(value, "segment"))
@@ -865,7 +856,7 @@ async fn fixed_decisions(
         ("X-SIE-SDK-Version" = Option<String>, Header, description = "Client SDK version for skew warnings")
     ),
     responses(
-        (status = 200, description = "Answers in question order", body = crate::openapi::DecisionResponse),
+        (status = 200, description = "Answers in question order, for each input of `inputs`", body = crate::openapi::DecisionResponses),
         (status = 400, description = "Invalid or unsupported input", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 401, description = "Missing or invalid bearer token"),
         (status = 404, description = "Model not found", body = crate::openapi::OpenAIErrorEnvelope),

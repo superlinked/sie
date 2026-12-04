@@ -1228,7 +1228,7 @@
       "param": "inputs[0].priority"
     },
     {
-      "name": "inputs_entry_media",
+      "name": "inputs_entry_messages",
       "labels": [
         "spam",
         "harassment",
@@ -1258,7 +1258,7 @@
           }
         ]
       },
-      "param": "inputs[0].input[0].content[0].type"
+      "param": "inputs[0].input"
     },
     {
       "name": "segment_not_text",
@@ -1323,6 +1323,30 @@
         "temperature": 0
       },
       "param": "temperature"
+    },
+    {
+      "name": "messages_input",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "m",
+        "input": [
+          {
+            "role": "user",
+            "content": "hi"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "param": "input"
     }
   ]
 }
