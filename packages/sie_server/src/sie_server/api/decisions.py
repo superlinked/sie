@@ -551,6 +551,7 @@ def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, 
     if len(results) != len(request.items):
         raise ValueError("decision result count does not match the inputs")
     versions: set[str] = set()
+    unversioned = False
     rendered: list[dict[str, Any]] = []
     for result in results:
         for answer in (result.get("data") or {}).values():
@@ -558,6 +559,12 @@ def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, 
                 if not isinstance(answer["version"], str):
                     raise TypeError("decision version must be a string")
                 versions.add(answer["version"])
+            else:
+                unversioned = True
+        # During a checkpoint rollout the items of one request can be answered by different
+        # workers; one response version must cover every answer.
+        if versions and unversioned:
+            raise ValueError("decision answers mix versioned and unversioned results")
         failure = result.get("error") or systemone.input_error(result)
         if failure is not None:
             code = str(failure.get("code") or "INVALID_INPUT")

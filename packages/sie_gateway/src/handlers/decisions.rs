@@ -532,6 +532,7 @@ fn response_from_fixed_extract(
         return Err("decision result count does not match the inputs");
     }
     let mut version: Option<&str> = None;
+    let mut unversioned = false;
     let mut rendered = Vec::with_capacity(results.len());
     for result in results {
         for answer in result["data"]
@@ -547,7 +548,14 @@ fn response_from_fixed_extract(
                     return Err("decision answers disagree on the model version");
                 }
                 version = Some(answered);
+            } else {
+                unversioned = true;
             }
+        }
+        // During a checkpoint rollout the items of one request can be answered by
+        // different workers; one response version must cover every answer.
+        if version.is_some() && unversioned {
+            return Err("decision answers mix versioned and unversioned results");
         }
         let refusal = result["data"].as_object().and_then(|answers| {
             answers
@@ -825,6 +833,7 @@ async fn fixed_decisions(
     state: Arc<AppState>,
     parts: axum::http::request::Parts,
     parsed: &Value,
+    resolved: &str,
     labels: &[String],
 ) -> Response {
     let request = match normalize_fixed_request(parsed, labels) {
@@ -850,7 +859,7 @@ async fn fixed_decisions(
         &parts.headers,
         parts.version,
         parts.extensions,
-        &request.model,
+        resolved,
         &extract,
     )
     .await;
@@ -887,7 +896,13 @@ async fn fixed_decisions(
             }
             copy_response_parts(response_parts, response)
         }
-        Err(_) => translation_fault(response_parts, "format_decisions"),
+        Err(reason) => {
+            tracing::warn!(
+                reason,
+                "fixed-question decision result could not be rendered"
+            );
+            translation_fault(response_parts, "format_decisions")
+        }
     }
 }
 
@@ -936,8 +951,8 @@ pub async fn proxy_decisions(State(state): State<Arc<AppState>>, req: Request) -
         .and_then(Value::as_str)
         .filter(|model| is_valid_compat_model_id(model))
         .and_then(|model| systemone::fixed_question_labels(&state, model, &parts.extensions));
-    if let Some(labels) = labels {
-        return fixed_decisions(state, parts, &parsed, &labels).await;
+    if let Some((resolved, labels)) = labels {
+        return fixed_decisions(state, parts, &parsed, &resolved, &labels).await;
     }
     let (native, questions) = match normalize_request(&parsed) {
         Ok(value) => value,
@@ -1454,6 +1469,14 @@ profiles:
             {"data": {"question_0": {"type": "noul", "noul": 0.5, "version": "b"}}},
         ]);
         assert!(response_from_fixed_extract(results.as_array().unwrap(), &batch, 0).is_err());
+        let mixed = json!([
+            {"data": {"question_0": {"type": "noul", "noul": 0.5, "version": "a"}}},
+            {"data": {"question_0": {"type": "noul", "noul": 0.5}}},
+        ]);
+        assert!(matches!(
+            response_from_fixed_extract(mixed.as_array().unwrap(), &batch, 0),
+            Err("decision answers mix versioned and unversioned results")
+        ));
         let refused =
             json!([{"data": {}, "error": {"code": "INPUT_TOO_LONG", "message": "too long"}}]);
         assert!(matches!(
@@ -1472,11 +1495,14 @@ profiles:
         let none = axum::http::Extensions::new();
         assert_eq!(
             systemone::fixed_question_labels(&gateway.state, "policy", &none),
-            Some(vec![
-                "violence".to_string(),
-                "spam".to_string(),
-                "harassment".to_string()
-            ])
+            Some((
+                "acme/policy".to_string(),
+                vec![
+                    "violence".to_string(),
+                    "spam".to_string(),
+                    "harassment".to_string()
+                ]
+            ))
         );
         assert_eq!(
             systemone::fixed_question_labels(&gateway.state, "acme/decide", &none),

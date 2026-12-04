@@ -449,7 +449,8 @@ async def _system_one(
         output = cast("ExtractOutput", worker_result.output)
         result = ExtractHandler.format_output(output)[0]
         if refusal := _item_error(result):
-            span.set_attribute("error", _error_code(result.get("error")) or ErrorCode.INVALID_INPUT.value)
+            failure = result.get("error") if isinstance(result.get("error"), Mapping) else input_error(result)
+            span.set_attribute("error", _error_code(failure) or ErrorCode.INVALID_INPUT.value)
             raise refusal
 
         data = result.get("data") or {}

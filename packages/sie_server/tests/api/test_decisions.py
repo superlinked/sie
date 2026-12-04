@@ -505,3 +505,20 @@ def test_fixed_question_labels_come_from_the_default_profile(default, expected):
     registry.has_model.return_value = True
     registry.get_config.return_value = config
     assert systemone.fixed_question_labels(registry, "acme/policy") == expected
+
+
+def test_a_batch_answered_by_versioned_and_unversioned_weights_is_rejected():
+    request = decisions.normalize_fixed_request(
+        {
+            "model": "m",
+            "inputs": [{"input": "a"}, {"input": "b"}],
+            "questions": [{"type": "predicate", "name": "spam"}],
+        },
+        ("spam",),
+    )
+    results = [
+        {"data": {"question_0": {"type": "noul", "noul": 0.5, "version": "v7"}}},
+        {"data": {"question_0": {"type": "noul", "noul": 0.5}}},
+    ]
+    with pytest.raises(ValueError, match="mix versioned and unversioned"):
+        decisions.response_from_extract(results, request, 0)
