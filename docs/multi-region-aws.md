@@ -254,7 +254,12 @@ endpoint in each region, and each region's NLB security group must admit
 those callers. Otherwise failover returns an address the caller cannot reach.
 Records seen by peered or Transit Gateway callers target each region's NLB;
 records seen by PrivateLink callers, in their own hosted zone, target their
-interface endpoint for each region.
+interface endpoint for each region. An interface endpoint for another region's
+service uses PrivateLink cross-Region access: the endpoint service must list
+the caller's region as a supported Region, and the IAM principals that
+configure the service and create the endpoint need the `vpce:AllowMultiRegion`
+permission, which no principal has by default. See
+[Cross-Region access](https://docs.aws.amazon.com/vpc/latest/privatelink/privatelink-share-your-services.html#endpoint-service-cross-region).
 
 Route 53's public health checkers run outside your VPCs and cannot reach an
 internal NLB. Use a health check of type `CLOUDWATCH_METRIC` instead, or a
@@ -377,9 +382,12 @@ There are two ways to serve such a model from another region:
   `https` with a certificate from a public CA, such as an ACM public
   certificate on the other region's NLB. Its credential is a token the other
   region's gateway accepts, in a Secret you create. The remote lane's egress
-  NetworkPolicy blocks private address ranges, so admit the other region's
-  NLB range and port with `workers.remote.networkPolicy.extraEgress`, and
-  admit this cluster's VPC range in the other region's NLB security group.
+  NetworkPolicy blocks private address ranges, so admit the address range and
+  port the upstream name resolves to with
+  `workers.remote.networkPolicy.extraEgress`: the other region's NLB range
+  over peering or Transit Gateway, or the local interface endpoint's addresses
+  over PrivateLink. Admit this cluster's VPC range in the other region's NLB
+  security group.
 
 Either way, that model's requests and data cross regions. A caller that must
 not send data to a remote upstream can pass `SIEClient(..., remote="forbid")`;
