@@ -1,14 +1,27 @@
-"""Selected-label decision scoring through SIE's existing CUDA 13 SGLang engine."""
+"""Selected-label decision scoring through SIE's existing CUDA 13 SGLang engine.
+
+A profile may declare runtime LoRAs with the same ``lora_paths`` and capacity
+options as SGLang generation. SGLang selects the adapter per request, so each
+call's ``options["lora"]`` goes with its rows and one engine batch may mix
+adapters. An adapter that also targets ``lm_head`` scores its label tokens with
+its own label rows, so adapters of one base model need not share a head.
+
+The CUDA 13 lane launches SGLang without prefill CUDA graphs. A decision item
+is one short prefill, so without them each forward is bound by kernel launches;
+a profile may set ``disable_piecewise_cuda_graph: false`` to capture them.
+"""
 
 from __future__ import annotations
 
 import math
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, ClassVar, cast
 from uuid import uuid4
 
 import requests
 import torch
+from requests.adapters import HTTPAdapter
 
 from sie_server.adapters._checkpoint import resolve_checkpoint
 from sie_server.adapters._spec import AdapterSpec
@@ -17,11 +30,24 @@ from sie_server.adapters._types import ERR_NOT_LOADED, ComputePrecision
 from sie_server.adapters.decision import knowline
 from sie_server.adapters.decision.base import MAX_ITEM_TOKENS, DecisionBatchAdapter, Row
 from sie_server.adapters.decision.questions import Question, entropy_confidence
+from sie_server.adapters.sglang._lora import SGLangLoraMixin
 from sie_server.adapters.sglang.cuda13 import SGLangCuda13Adapter
+from sie_server.core.inference_output import ExtractOutput
 from sie_server.types.inputs import InvalidInputError, Item
 
+# The engine name of the LoRA the current ``extract`` call holds a lease on.
+_CALL_LORA: ContextVar[str | None] = ContextVar("sie_decision_call_lora", default=None)
 
-class SGLangDecisionAdapter(DecisionBatchAdapter):
+
+def _split_lora(options: dict[str, Any] | None) -> tuple[str | None, dict[str, Any] | None]:
+    """The call's LoRA selection and the decision options without it."""
+    if not isinstance(options, dict) or "lora" not in options:
+        return None, options
+    rest = {key: value for key, value in options.items() if key != "lora"}
+    return options["lora"], rest
+
+
+class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
     """Reuse the generation engine lifecycle while exposing only typed extraction."""
 
     spec: ClassVar[AdapterSpec] = AdapterSpec(inputs=("text",), outputs=("json",), unload_fields=("_tokenizer",))
@@ -41,6 +67,15 @@ class SGLangDecisionAdapter(DecisionBatchAdapter):
         request_timeout_s: float = 120.0,
         mem_fraction_static: float | None = None,
         extra_launch_args: list[str] | None = None,
+        max_concurrent_dispatch: int = 1,
+        lora_paths: dict[str, str] | None = None,
+        max_loras_per_batch: int = 4,
+        max_loaded_loras: int | None = None,
+        preload_loras: list[str] | None = None,
+        lora_revisions: dict[str, str | None] | None = None,
+        max_lora_rank: int | None = None,
+        lora_target_modules: list[str] | None = None,
+        disable_piecewise_cuda_graph: bool | None = None,
         **kwargs: Any,
     ) -> None:
         if type(max_seq_length) is not int or not 1 <= max_seq_length <= 16384:
@@ -64,7 +99,9 @@ class SGLangDecisionAdapter(DecisionBatchAdapter):
             or request_timeout_s <= 0
         ):
             raise ValueError("request_timeout_s must be positive and finite")
-        forbidden = {"trust_remote_code", "grammar_backend", "lora_paths", "lora_revisions", "speculative"}
+        if type(max_concurrent_dispatch) is not int or max_concurrent_dispatch < 1:
+            raise ValueError("max_concurrent_dispatch must be a positive integer")
+        forbidden = {"trust_remote_code", "grammar_backend", "speculative"}
         if forbidden.intersection(kwargs):
             raise ValueError(f"Decision scoring does not accept {sorted(forbidden.intersection(kwargs))}")
         self._model_name_or_path, self._revision = str(model_name_or_path), revision
@@ -82,8 +119,18 @@ class SGLangDecisionAdapter(DecisionBatchAdapter):
             grammar_backend=None,
             mem_fraction_static=mem_fraction_static,
             extra_launch_args=extra_launch_args,
+            lora_paths=lora_paths,
+            max_loras_per_batch=max_loras_per_batch,
+            max_loaded_loras=max_loaded_loras,
+            preload_loras=preload_loras,
+            lora_revisions=lora_revisions,
+            max_lora_rank=max_lora_rank,
+            lora_target_modules=lora_target_modules,
+            disable_piecewise_cuda_graph=disable_piecewise_cuda_graph,
             **kwargs,
         )
+        self._lora = self._engine._lora
+        self._max_concurrent_dispatch = max_concurrent_dispatch
         self._tokenizer: Any = None
         self._codes: tuple[str, ...] = ()
         self._code_ids: tuple[int, ...] = ()
@@ -115,6 +162,8 @@ class SGLangDecisionAdapter(DecisionBatchAdapter):
             self._engine.load(device)
             self._session = requests.Session()
             self._session.trust_env = False
+            pool = max(10, self.max_concurrent_dispatch())
+            self._session.mount("http://", HTTPAdapter(pool_connections=pool, pool_maxsize=pool))
         except BaseException:
             self.unload()
             raise
@@ -140,6 +189,29 @@ class SGLangDecisionAdapter(DecisionBatchAdapter):
 
     def engine_exit_code(self) -> int | None:
         return self._engine.engine_exit_code()
+
+    def max_concurrent_dispatch(self) -> int:
+        """Calls the worker may have in flight to SGLang at once; the engine batches their rows together.
+
+        Above 1, calls for different LoRAs reach the engine side by side, so
+        one forward can serve several adapters.
+        """
+        return self._max_concurrent_dispatch
+
+    def extract(self, items: list[Item], *, options: dict[str, Any] | None = None, **kwargs: Any) -> ExtractOutput:
+        """Score ``items`` with the LoRA ``options["lora"]`` selects, held resident until the call returns."""
+        selected, rest = _split_lora(options)
+        with self._lora.lease(selected) as engine_name:
+            token = _CALL_LORA.set(engine_name)
+            try:
+                return super().extract(items, options=rest, **kwargs)
+            finally:
+                _CALL_LORA.reset(token)
+
+    def extract_item_costs(
+        self, items: list[Item], *, options: dict[str, Any] | None = None, **kwargs: Any
+    ) -> list[int] | None:
+        return super().extract_item_costs(items, options=_split_lora(options)[1], **kwargs)
 
     def _check_decision_loaded(self) -> None:
         if self._tokenizer is None or self._session is None or self._engine.server_url is None:
@@ -210,6 +282,9 @@ class SGLangDecisionAdapter(DecisionBatchAdapter):
             "logprob_start_len": -1,
             "token_ids_logprob": ids,
         }
+        lora = _CALL_LORA.get()
+        if lora is not None:
+            payload["lora_path"] = [lora] * len(rows)
         try:
             response = session.post(
                 f"{self._engine.server_url}/generate", json=payload, timeout=self._request_timeout_s
