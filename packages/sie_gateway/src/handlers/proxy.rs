@@ -4212,7 +4212,7 @@ fn generation_token_cap_response(
 /// Measure decoded worker metadata, not the original MessagePack encoding.
 /// Python unpacking widens F32 to float/F64. Extensions have no stable encoded
 /// size under the worker's repr hook, so they retain local-only behavior.
-fn worker_metadata_encoded_size(metadata: &rmpv::Value) -> Option<usize> {
+pub(crate) fn worker_metadata_encoded_size(metadata: &rmpv::Value) -> Option<usize> {
     let mut stack = vec![metadata];
     let mut size = 0usize;
     let container_header = |len: usize| {

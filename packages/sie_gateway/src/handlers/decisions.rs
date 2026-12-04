@@ -505,6 +505,33 @@ fn normalize_fixed_request(parsed: &Value, labels: &[String]) -> Result<FixedReq
     })
 }
 
+/// The `INPUT_TOO_LONG` result of an `inputs` entry whose text and metadata
+/// exceed the per-item byte limit, as the worker counts them.
+fn oversize_error(item: &Value, limit: usize) -> Option<Value> {
+    let text = item["text"].as_str().map_or(0, str::len);
+    let metadata = item
+        .get("metadata")
+        .filter(|metadata| metadata.as_object().is_some_and(|map| !map.is_empty()));
+    let size = match metadata {
+        Some(metadata) => rmpv::ext::to_value(metadata)
+            .ok()
+            .and_then(|value| super::proxy::worker_metadata_encoded_size(&value))
+            .map_or(usize::MAX, |size| text.saturating_add(size)),
+        None => text,
+    };
+    (size > limit).then(|| {
+        let what = if metadata.is_some() {
+            "text and metadata"
+        } else {
+            "text"
+        };
+        json!({"data": {}, "error": {
+            "code": "INPUT_TOO_LONG",
+            "message": format!("Field 'input' must hold at most {limit} bytes of UTF-8 {what}"),
+        }})
+    })
+}
+
 /// How a fixed-question extract result renders, or why it cannot.
 #[derive(Debug)]
 enum FixedRendering {
@@ -869,31 +896,60 @@ async fn fixed_decisions(
     super::proxy::check_sdk_version(&parts.headers);
     let mut options = request.selectors.clone();
     options.insert("overflow_policy".into(), json!("error"));
-    let extract = json!({
-        "items": request.items,
-        "params": {"output_schema": request.output_schema, "options": options},
-    });
-    let dispatched = systemone::dispatch_extract(
-        state,
-        &parts.headers,
-        parts.version,
-        parts.extensions,
-        resolved,
-        &extract,
-    )
-    .await;
-    let (headers, native) = match dispatched {
-        Ok(result) => result,
-        Err(response) => return translate_response(response, &[]).await,
+    // An input of a batch over the per-item text limit is that input's own error;
+    // its neighbors still run. A single input keeps the request-level refusal.
+    let oversized: Vec<Option<Value>> = request
+        .items
+        .iter()
+        .map(|item| {
+            request
+                .batch
+                .then(|| oversize_error(item, state.config.max_item_text_bytes))
+                .flatten()
+        })
+        .collect();
+    let sent: Vec<&Value> = request
+        .items
+        .iter()
+        .zip(&oversized)
+        .filter(|(_, error)| error.is_none())
+        .map(|(item, _)| item)
+        .collect();
+    let (headers, native) = if sent.is_empty() {
+        (HeaderMap::new(), json!({"items": []}))
+    } else {
+        let extract = json!({
+            "items": sent,
+            "params": {"output_schema": request.output_schema, "options": options},
+        });
+        let dispatched = systemone::dispatch_extract(
+            state,
+            &parts.headers,
+            parts.version,
+            parts.extensions,
+            resolved,
+            &extract,
+        )
+        .await;
+        match dispatched {
+            Ok(result) => result,
+            Err(response) => return translate_response(response, &[]).await,
+        }
     };
     let mut carrier = Response::new(Body::empty());
     *carrier.headers_mut() = headers;
     let (response_parts, _) = carrier.into_parts();
-    let results = native
+    let mut answered = native
         .get("items")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .iter();
+    let results: Vec<Value> = oversized
+        .into_iter()
+        .map(|error| error.unwrap_or_else(|| answered.next().cloned().unwrap_or(Value::Null)))
+        .collect();
+    let results = results.as_slice();
     // The queued extract reply carries no `usage`; metered deployments report
     // units in `X-SIE-Units-*` headers instead.
     let input_tokens = native["usage"]["input_tokens"].as_u64().unwrap_or(0);
@@ -1623,6 +1679,37 @@ profiles:
             None
         );
         assert_eq!(gateway.dispatcher.dispatched().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_batch_input_over_the_text_limit_is_its_own_error() {
+        let gateway = TestGateway::new(&[FIXED_QUESTION_MODEL]).await;
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &["acme/policy"])
+            .await;
+        gateway.dispatcher.return_extract_data(json!({
+            "question_0": {"type": "noul", "noul": 0.25},
+        }));
+        let body = json!({
+            "model": "acme/policy",
+            "inputs": [{"input": "\u{20ac}".repeat(700_000)}, {"input": "hi"}],
+            "questions": [{"type": "predicate", "name": "spam"}],
+        });
+        let response = proxy_decisions(State(Arc::clone(&gateway.state)), request(body)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let results = body_json(response).await["results"].clone();
+        assert_eq!(results[0]["error"]["code"], "INPUT_TOO_LONG");
+        assert_eq!(
+            results[1],
+            json!({"answers": [{"type": "predicate", "name": "spam", "probability": 0.25}]})
+        );
+        assert_eq!(gateway.dispatcher.dispatched().len(), 1);
+        assert!(oversize_error(&json!({"text": "hi"}), 2).is_none());
+        assert_eq!(
+            oversize_error(&json!({"text": "hi", "metadata": {"segment": "chat"}}), 3).unwrap()
+                ["error"]["message"],
+            "Field 'input' must hold at most 3 bytes of UTF-8 text and metadata"
+        );
     }
 
     #[derive(Clone)]
