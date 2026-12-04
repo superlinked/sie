@@ -72,7 +72,7 @@ def engine(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     class Adapter:
         """Pinned engine's packing contract, without importing its CUDA runtime.
 
-        The exact 0.5.10.post1 and 0.5.20 wheel implementations were separately
+        The exact 0.5.10.post1 and 0.5.23 wheel implementations were separately
         reproduced: split weights are packed only when q_proj is present, and
         q_proj also requires v_proj. The hook must supply every absent slice.
         """
@@ -156,7 +156,7 @@ def test_base_slot_is_never_released(hook: ModuleType, engine: SimpleNamespace) 
     assert manager.memory_pool.uid_to_buffer_id == {None: 1}
 
 
-@pytest.mark.parametrize("version", ["0.6.0", "0.5.11"])
+@pytest.mark.parametrize("version", ["0.6.0", "0.5.11", "0.5.20"])
 def test_other_engine_versions_keep_native_method(
     hook: ModuleType, engine: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, version: str
 ) -> None:
@@ -171,7 +171,7 @@ def test_other_engine_versions_keep_native_method(
 def test_cuda13_normalization_keeps_native_unload(
     hook: ModuleType, engine: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(hook.importlib.metadata, "version", lambda _: "0.5.20")
+    monkeypatch.setattr(hook.importlib.metadata, "version", lambda _: "0.5.23")
     original = engine.manager.unload_lora_adapter
     assert hook.install_lora_compat()
     assert engine.manager.unload_lora_adapter is original

@@ -36,9 +36,9 @@ def test_sglang_check_uses_safe_distribution_and_adapter_surfaces():
 
 def test_sglang_native_wheels_require_exact_cu130_local_variants():
     script = cuda13_image_smoke.validation_script("sglang-cu130")
-    assert '("flashinfer-jit-cache", "0.6.18"),' in script
-    assert '("sgl-deep-gemm", "0.2.0"),' in script
-    assert '("sglang-kernel", "0.4.7"),' in script
+    assert '("flashinfer-jit-cache", "0.7.2"),' in script
+    assert '("sgl-deep-gemm", "0.2.3.post2"),' in script
+    assert '("sglang-kernel", "0.4.10"),' in script
     assert '.partition("+")' in script
     assert '(upstream, "+", "cu130")' in script
 
@@ -46,12 +46,14 @@ def test_sglang_native_wheels_require_exact_cu130_local_variants():
 def test_sglang_image_carries_flashinfer_prebuilt_sampling_module():
     script = cuda13_image_smoke.validation_script("sglang-cu130")
     assert "flashinfer_jit_cache.__version__.startswith(flashinfer_version)" in script
+    assert "flashinfer_jit_cache.get_jit_cache_providers()" in script
+    assert '{"sm80", "sm89", "sm90a", "sm100a", "sm103a", "sm120f"}' in script
     assert '/ "sampling" / "sampling.so").is_file()' in script
 
 
 @pytest.mark.parametrize(
     ("bundle", "torch_version"),
-    [("sglang-cu130", "2.13.0"), ("tensorrt-llm", "2.11.0")],
+    [("sglang-cu130", "2.14.1"), ("tensorrt-llm", "2.11.0")],
 )
 def test_each_engine_pins_its_own_torch(bundle, torch_version):
     """The two bundles ship different torch builds, so a point version cannot be shared."""
