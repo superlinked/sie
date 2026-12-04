@@ -52,6 +52,7 @@ _MODEL_ID_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._/:@-]*$")
 _ALIAS_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._/-]*$")
 _MAX_ALIAS_LENGTH = 256
 _MAX_ALIAS_BODY_BYTES = 65_536
+_MAX_ALIASES = 1024
 
 # In-memory idempotency cache: maps Idempotency-Key -> (status_code, response_body, payload_hash).
 # The cache, its guarding lock, and the in-flight event map are all held
@@ -1558,7 +1559,7 @@ async def _current_aliases(model_registry: ModelRegistry, config_store: ConfigSt
         return model_registry.get_model_aliases()
     try:
         stored = await asyncio.to_thread(config_store.read_aliases)
-    except (OSError, ValueError) as e:
+    except Exception as e:
         raise HTTPException(
             status_code=503,
             detail={"error": "aliases_unavailable", "message": f"Stored model aliases are unreadable: {e}"},
@@ -1704,6 +1705,11 @@ async def _write_alias(request: Request, alias: str, target: str | None, *, even
         aliases = dict(await _current_aliases(model_registry, config_store))
         previous = aliases.get(alias)
         changed = previous != target
+        if changed and previous is None and len(aliases) >= _MAX_ALIASES:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": "too_many_aliases", "message": f"At most {_MAX_ALIASES} model aliases are stored."},
+            )
         if changed:
             if target is None:
                 aliases.pop(alias, None)
@@ -1750,6 +1756,26 @@ async def put_alias(request: Request, alias: str) -> Response:
     catalog. Writing the current target again is a no-op that keeps the epoch.
     """
     _check_write_auth(request)
+    return await _audited_alias_write(request, alias, "config.put_alias", _put_alias(request, alias))
+
+
+async def _audited_alias_write(request: Request, alias: str, event: str, write: Any) -> Response:
+    """Await an alias write, auditing a refusal with its status as model writes do."""
+    start_time = time.monotonic()
+    try:
+        return await write
+    except HTTPException as e:
+        _emit_audit_log(
+            request,
+            event=event,
+            status=e.status_code,
+            model=alias,
+            latency_ms=round((time.monotonic() - start_time) * 1000, 2),
+        )
+        raise
+
+
+async def _put_alias(request: Request, alias: str) -> Response:
     normalized = _normalize_alias(alias)
     body = await request.body()
     if len(body) > _MAX_ALIAS_BODY_BYTES:
@@ -1777,7 +1803,11 @@ async def put_alias(request: Request, alias: str) -> Response:
 async def delete_alias(request: Request, alias: str) -> Response:
     """Remove a model alias. Removing an absent alias is a no-op."""
     _check_write_auth(request)
-    return await _write_alias(request, _normalize_alias(alias), None, event="config.delete_alias", body_bytes=0)
+
+    async def delete() -> Response:
+        return await _write_alias(request, _normalize_alias(alias), None, event="config.delete_alias", body_bytes=0)
+
+    return await _audited_alias_write(request, alias, "config.delete_alias", delete())
 
 
 @router.post("/resolve")

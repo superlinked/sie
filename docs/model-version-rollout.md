@@ -264,6 +264,11 @@ All routes are on `sie-config`. Writes need `SIE_ADMIN_TOKEN`; reads accept
   bundle-qualified spec (`default:/acme/classifier-v2`) that resolves in the
   catalog. Otherwise the write is refused with `422`.
 - Writing the current target again changes nothing and keeps the epoch.
+- A bundle-qualified target pins the bundle. `sie-config` does not stop a
+  later config change from moving the model out of that bundle; requests
+  through the alias then fail with a bundle error until you move the alias,
+  so re-point such an alias before you change the model's adapter.
+- `sie-config` stores at most 1024 aliases.
 - A request for `acme/classifier:fast` reaches the `fast` profile of the
   alias's target unless the target names a profile itself.
 

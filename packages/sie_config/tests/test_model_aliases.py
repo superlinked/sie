@@ -1,4 +1,6 @@
 import asyncio
+import json
+import logging
 import tempfile
 from pathlib import Path
 
@@ -6,6 +8,7 @@ import pytest
 import yaml
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sie_config import config_api
 from sie_config.app_factory import AppFactory
 from sie_config.config_api import router as config_router
 from sie_config.config_store import ConfigStore
@@ -305,3 +308,35 @@ def test_an_unreadable_stored_alias_map_fails_startup(root: Path, monkeypatch: p
 
     with pytest.raises(ValueError, match="not a mapping"):
         asyncio.run(start())
+
+
+def test_an_alias_store_with_broken_yaml_refuses_alias_writes(root: Path) -> None:
+    client = _client(root)
+    (root / "store" / "aliases.yaml").write_text("a: [\n")
+
+    refused = client.put("/v1/configs/aliases/acme/classifier", json={"target": "acme/classifier-v2"})
+
+    assert refused.status_code == 503
+    assert refused.json()["detail"]["error"] == "aliases_unavailable"
+
+
+def test_the_alias_count_is_capped(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _client(root)
+    monkeypatch.setattr(config_api, "_MAX_ALIASES", 1)
+    assert client.put("/v1/configs/aliases/first", json={"target": "acme/classifier-v1"}).status_code == 200
+
+    refused = client.put("/v1/configs/aliases/second", json={"target": "acme/classifier-v1"})
+    moved = client.put("/v1/configs/aliases/first", json={"target": "acme/classifier-v2"})
+
+    assert refused.status_code == 422
+    assert refused.json()["detail"]["error"] == "too_many_aliases"
+    assert moved.status_code == 200
+
+
+def test_a_refused_alias_write_is_audited(root: Path, caplog: pytest.LogCaptureFixture) -> None:
+    client = _client(root)
+    with caplog.at_level(logging.INFO, logger="sie.audit"):
+        client.put("/v1/configs/aliases/acme/classifier", json={"target": "acme/missing"})
+
+    entries = [json.loads(record.getMessage()) for record in caplog.records if record.name == "sie.audit"]
+    assert [(entry["event"], entry["status"]) for entry in entries] == [("config.put_alias", 422)]
