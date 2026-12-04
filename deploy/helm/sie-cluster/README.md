@@ -113,6 +113,10 @@ The SDK handles this automatically with configurable retries.
   A model that fails to preload is logged and skipped, and the worker still
   reports ready; check that the worker logs `Preload complete: N/N models
   loaded` with both counts equal before admitting latency-bound traffic.
+  The chart refuses `preloadModels` on a pod with several worker children
+  (`gpu.count` above 1 without `gpu.deviceGroup`), because the worker-sidecar
+  places each model on one child; warm such a lane with the warm-up load alone.
+  A `gpu.deviceGroup` pool renders one child and accepts `preloadModels`.
   Adapters whose warm-up does not yet exercise the engine, such as decision
   label scoring, are tracked in
   [#1116](https://github.com/superlinked/sie/issues/1116).
