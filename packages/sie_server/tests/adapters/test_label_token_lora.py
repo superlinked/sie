@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 import transformers
+from sie_server.adapters.decision.base import MAX_FORWARD_ROWS
 from sie_server.adapters.lora import LoraUnavailableError
 from sie_server.adapters.sglang import decision
 from sie_server.adapters.sglang.label_token import SGLangLabelTokenAdapter
@@ -251,3 +252,20 @@ def test_a_group_whose_lora_is_not_loaded_is_left_to_its_own_call(checkpoint, mo
     assert engine.payloads[0]["lora_path"] == ["a", "b"]
     with pytest.raises(LoraUnavailableError):
         adapter.extract(**groups[2])
+
+
+def test_a_shared_call_stays_within_one_forwards_limits(checkpoint, monkeypatch):
+    adapter, engine = loaded(checkpoint, monkeypatch)
+    texts_by_lora = [(lora, [f"message number {index}"]) for index, lora in enumerate(["a", "b", None] * 4)]
+    solo = [adapter.extract(**group).data for group in _groups(texts_by_lora)]
+    engine.payloads.clear()
+
+    groups = _groups(texts_by_lora)
+    adapter.prime_extract_groups(groups)
+
+    assert len(engine.payloads) > 1
+    for payload in engine.payloads:
+        lengths = [len(ids) for ids in payload["input_ids"]]
+        assert len(lengths) <= MAX_FORWARD_ROWS
+        assert max(lengths) * len(lengths) <= adapter._max_forward_tokens
+    assert [adapter.extract(**group).data for group in groups] == solo
