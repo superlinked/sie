@@ -9,7 +9,11 @@ from sie_server.adapters.sglang.muse_channels import translate_muse_channels
 class SGLangCuda13Adapter(SGLangGenerationAdapter):
     """Route generic generation through the CUDA 13 SGLang bundle."""
 
+    # SGLang 1.0 rejects --disable-cuda-graph and names these two flags.
+    _CUDA_GRAPH_OFF_FLAGS = ("--disable-decode-cuda-graph", "--disable-prefill-cuda-graph")
     _PREFILL_GRAPH_OFF_FLAG = "--disable-prefill-cuda-graph"
+    # SGLang 1.0 refuses LoRA load and unload without an admin API key.
+    _LORA_ROUTES_NEED_ADMIN_KEY = True
     _MAMBA_STRATEGY_FLAG = "--mamba-radix-cache-strategy"
     # SGLang 0.5.13 never captured a prefill graph for a multimodal model, and
     # every profile routed here was sized under that engine. 0.5.20 captures

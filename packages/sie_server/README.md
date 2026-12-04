@@ -1392,7 +1392,7 @@ LoRA; this change does not introduce a mixed-adapter embedding forward. Deferred
 LoRA profiles require one tokenizer worker and one data-parallel worker;
 LoRA generation on those profiles supports `n=1` and `best_of=1` because pinned
 upstream versions have unsafe multi-candidate unload accounting. SGLang
-0.5.10.post1 uses SIE's scoped GPU-slot release compatibility hook; 0.5.23
+0.5.10.post1 uses SIE's scoped GPU-slot release compatibility hook; 1.0.0
 already implements that cleanup natively.
 
 The single-server `/v1/models` response includes top-level `lora_adapters` with

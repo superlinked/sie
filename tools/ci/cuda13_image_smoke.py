@@ -29,19 +29,19 @@ from sie_server.adapters.sglang import cuda13, gemma, generation
 
 assert torch.__version__.split("+", 1)[0] == "2.14.1", torch.__version__
 expected = {
-    "sglang": "0.5.23",
+    "sglang": "1.0.0",
     "transformers": "5.19.0",
     "kernels": "0.14.1",
-    "flashinfer-python": "0.7.2",
+    "flashinfer-python": "0.7.4",
     "xgrammar": "0.2.7",
     "apache-tvm-ffi": "0.1.11",
 }
 for distribution, version in expected.items():
     assert importlib.metadata.version(distribution) == version, distribution
 for distribution, upstream in (
-    ("flashinfer-jit-cache", "0.7.2"),
-    ("sgl-deep-gemm", "0.2.3.post2"),
-    ("sglang-kernel", "0.4.10"),
+    ("flashinfer-jit-cache", "0.7.4"),
+    ("sgl-deep-gemm", "0.2.9"),
+    ("sglang-kernel", "0.4.11"),
 ):
     actual_upstream, separator, variant = importlib.metadata.version(distribution).partition("+")
     assert (actual_upstream, separator, variant) == (upstream, "+", "cu130"), distribution

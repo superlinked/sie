@@ -1,6 +1,7 @@
 --abort-on-priority-when-disabled
 --admin-api-key
 --allow-auto-truncate
+--allow-local-media-files
 --allowed-media-domains
 --api-key
 --asr-max-buffer-seconds
@@ -28,6 +29,7 @@
 --constrained-json-whitespace-pattern
 --context-bucket
 --context-length
+--cp-kv-layout
 --cp-strategy
 --cpu-offload-gb
 --crash-dump-folder
@@ -79,6 +81,7 @@
 --disable-flashinfer-autotune
 --disable-flashinfer-cutlass-moe-fp4-allgather
 --disable-hybrid-swa-memory
+--disable-normalize-embedding
 --disable-outlines-disk-cache
 --disable-overlap-schedule
 --disable-prefill-cuda-graph
@@ -96,6 +99,7 @@
 --disaggregation-decode-retraction-backup
 --disaggregation-enable-kv-checksum
 --disaggregation-ib-device
+--disaggregation-max-top-logprobs-num
 --disaggregation-mode
 --disaggregation-transfer-backend
 --dist-init-addr
@@ -139,6 +143,7 @@
 --enable-dp-lm-head
 --enable-draft-weights-cpu-backup
 --enable-dsa-cache-layer-split
+--enable-dsa-fp4-indexer
 --enable-dsa-fused-indexer
 --enable-dynamic-batch-tokenizer
 --enable-dynamic-chunking
@@ -146,9 +151,11 @@
 --enable-encoder-swa-bounded-replay
 --enable-eplb
 --enable-flashinfer-allreduce-fusion
+--enable-flashmla-prefill-token-packing
 --enable-flexkv
 --enable-forward-pass-metrics
 --enable-fp32-lm-head
+--enable-fp4-indexer
 --enable-fused-moe-sum-all-reduce
 --enable-fused-qk-norm-rope
 --enable-hicache
@@ -185,10 +192,10 @@
 --enable-page-major-kv-layout
 --enable-paged-experts
 --enable-pd-role-switch
---enable-pdmux
 --enable-precise-embedding-interpolation
 --enable-prefill-cp
 --enable-prefill-delayer
+--enable-prefill-weight-versions
 --enable-prefix-mm-cache
 --enable-priority-scheduling
 --enable-profile-cuda-graph
@@ -208,6 +215,7 @@
 --enable-strict-thinking
 --enable-symm-mem
 --enable-tf32-matmul
+--enable-token-space-processor
 --enable-tokenizer-batch-encode
 --enable-torch-compile
 --enable-torch-compile-debug-mode
@@ -229,6 +237,7 @@
 --enforce-disable-flashinfer-allreduce-fusion
 --enforce-shared-experts-fusion
 --engine-info-bootstrap-port
+--engram-config
 --ep
 --ep-dispatch-algorithm
 --ep-num-redundant-experts
@@ -260,12 +269,12 @@
 --fp8-gemm-backend
 --fuseep-mode
 --gated-launch-port
+--gc-freeze-on-idle-secs
 --gc-threshold
 --gc-warning-threshold-secs
 --generation-tokens-buckets
 --gpu-id-step
 --grammar-backend
---grpc-http-sidecar-port
 --grpc-mode
 --grpc-port
 --grpc-response-timeout-secs
@@ -279,6 +288,9 @@
 --hicache-size
 --hicache-storage-backend
 --hicache-storage-backend-extra-config
+--hicache-storage-head-partition
+--hicache-storage-key-scheme
+--hicache-storage-layer-partition
 --hicache-storage-prefetch-policy
 --hicache-storage-prefetch-retry-max-attempts
 --hicache-storage-prefetch-retry-poll-interval
@@ -288,12 +300,15 @@
 --host
 --http2-initial-connection-window-size
 --http2-max-concurrent-streams
+--hybrid-cache-checkpoints-level
 --image-processor-backend
 --incremental-streaming-output
+--indexer-kv-cache-dtype
 --init-expert-location
 --int8-mamba-ckpt-size
 --is-embedding
 --json-model-override-args
+--kda-dwdp-size
 --kt-cpuinfer
 --kt-max-deferred-experts-per-token
 --kt-method
@@ -307,6 +322,7 @@
 --kv-events-config
 --language-model-only
 --language-only
+--layernorm-sp-min-tokens
 --limit-mm-data-per-request
 --linear-attn-backend
 --linear-attn-decode-backend
@@ -324,6 +340,7 @@
 --log-requests-format
 --log-requests-level
 --log-requests-target
+--log-schedule-decisions
 --lora-backend
 --lora-drain-wait-threshold
 --lora-eviction-policy
@@ -349,6 +366,7 @@
 --max-running-requests
 --max-total-tokens
 --media-url-max-file-size-mb
+--media-url-timeout
 --mem-fraction-static
 --min-free-slots-delay
 --mlx-enable-sampling
@@ -372,6 +390,7 @@
 --modelopt-export-path
 --modelopt-quant
 --moe-a2a-backend
+--moe-ascend-ops-config
 --moe-data-parallel-size
 --moe-dense-tp-size
 --moe-dp-size
@@ -382,11 +401,14 @@
 --nccl-init-addr
 --nccl-port
 --nnodes
+--no-allow-local-media-files
 --no-dcp-replicate-q-proj
 --no-dllm-fdfo
 --no-enable-decoder-swa-bounded-replay
 --no-enable-dsa-fused-indexer
+--no-enable-flashmla-prefill-token-packing
 --no-enable-fused-qk-norm-rope
+--no-enable-megamoe-for-layernorm-sp
 --no-enable-tf32-matmul
 --no-enable-tp-lm-head-all-to-all
 --no-experts-shared-outer-loras
@@ -406,8 +428,9 @@
 --otlp-service-name
 --otlp-traces-endpoint
 --page-size
+--paged-experts-enable-disk
+--paged-experts-host-memory-gb
 --paged-experts-num-resident
---pdmux-config-path
 --pipeline-parallel-size
 --ple-offload-backend
 --ple-offload-dir
@@ -463,15 +486,13 @@
 --scheduler-recv-interval
 --served-model-name
 --shared-experts-tp-size
+--shortest-prefill-aging-factor
 --show-time-cost
 --sidecar
 --sidecar-args
 --skip-server-warmup
 --skip-tokenizer-init
 --sleep-on-idle
---sm-group-num
---smg-grpc-mode
---smg-http-sidecar-port
 --soft-watchdog-timeout
 --spec-trace-dir
 --speculative-accept-threshold-acc
@@ -495,6 +516,7 @@
 --speculative-dspark-align-verify-tokens-to-graph-tier
 --speculative-dspark-block-size
 --speculative-dspark-confidence-sts-path
+--speculative-dspark-lm-head-dtype
 --speculative-dspark-sps-table-path
 --speculative-eagle-topk
 --speculative-enable-w4a4-mxfp4-megamoe
@@ -545,6 +567,9 @@
 --unified-cache-external-linker-backend
 --unified-cache-external-linker-config
 --uno-lora-path
+--uocr-doc-page-window
+--uocr-doc-split
+--uocr-max-page-tokens
 --use-ray
 --uvicorn-access-log-exclude-prefixes
 --warmups

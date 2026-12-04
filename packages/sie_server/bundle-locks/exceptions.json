@@ -28,46 +28,46 @@
     },
     "cuda13-sglang-cu130-amd64": {
       "flashinfer-jit-cache": {
-        "reason": "FlashInfer's JIT cache provider shim for the bundle's flashinfer-python 0.7.2 on CUDA 13.0; from 0.7.2 the prebuilt modules ship in one provider wheel per GPU architecture, which the shim requires exactly. FlashInfer publishes these wheels on its own cu130 index, which omits upload timestamps, so uv0.9.28 excludes them under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
-        "sha256": "9d17680be42818709696dcf8273c9f3f62e42636caf9b3b4a358e443e8216c20",
-        "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.2/flashinfer_jit_cache-0.7.2+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
-        "version": "0.7.2+cu130"
+        "reason": "FlashInfer's JIT cache provider shim for the bundle's flashinfer-python 0.7.4 on CUDA 13.0; from 0.7.4 the prebuilt modules ship in one provider wheel per GPU architecture, which the shim requires exactly. FlashInfer publishes these wheels on its own cu130 index, which omits upload timestamps, so uv0.9.28 excludes them under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
+        "sha256": "1256c38c50de1fb8d74fddbd5a31c8b7cc3a6be1d93a1d2e2b048a3fb8734671",
+        "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.4/flashinfer_jit_cache-0.7.4+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
+        "version": "0.7.4+cu130"
       },
       "flashinfer-jit-cache-sm100a": {
-        "reason": "FlashInfer's prebuilt JIT modules for sm100a GPUs, required exactly by the flashinfer-jit-cache 0.7.2 provider shim. FlashInfer publishes this wheel on its own cu130 index, which omits upload timestamps, so uv0.9.28 excludes it under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
-        "sha256": "59c41aacab91631a169035348db5899f63e4483b474c39cbec7901d86df49bca",
-        "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.2/flashinfer_jit_cache_sm100a-0.7.2+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
-        "version": "0.7.2+cu130"
+        "reason": "FlashInfer's prebuilt JIT modules for sm100a GPUs, required exactly by the flashinfer-jit-cache 0.7.4 provider shim. FlashInfer publishes this wheel on its own cu130 index, which omits upload timestamps, so uv0.9.28 excludes it under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
+        "sha256": "357f746a48c9038497ea46a70c019699e5a2d0228ce3bc0364ca889b2d9f9fd1",
+        "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.4/flashinfer_jit_cache_sm100a-0.7.4+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
+        "version": "0.7.4+cu130"
       },
       "flashinfer-jit-cache-sm103a": {
-        "reason": "FlashInfer's prebuilt JIT modules for sm103a GPUs, required exactly by the flashinfer-jit-cache 0.7.2 provider shim. FlashInfer publishes this wheel on its own cu130 index, which omits upload timestamps, so uv0.9.28 excludes it under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
-        "sha256": "e05791dcadad995d2582928f2d0fb290fb6741bdc972d297503339cd9d0384e3",
-        "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.2/flashinfer_jit_cache_sm103a-0.7.2+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
-        "version": "0.7.2+cu130"
+        "reason": "FlashInfer's prebuilt JIT modules for sm103a GPUs, required exactly by the flashinfer-jit-cache 0.7.4 provider shim. FlashInfer publishes this wheel on its own cu130 index, which omits upload timestamps, so uv0.9.28 excludes it under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
+        "sha256": "2ea25d8ab62a0f935d0408bf1f2d307c56cacd7a6ac58e7190eb6b6fb0aabd78",
+        "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.4/flashinfer_jit_cache_sm103a-0.7.4+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
+        "version": "0.7.4+cu130"
       },
       "flashinfer-jit-cache-sm120f": {
-        "reason": "FlashInfer's prebuilt JIT modules for sm120f GPUs, required exactly by the flashinfer-jit-cache 0.7.2 provider shim. FlashInfer publishes this wheel on its own cu130 index, which omits upload timestamps, so uv0.9.28 excludes it under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
-        "sha256": "e2334f441c993f5c97b027f502214ab763d0e5314ceef325576e993d80a0bfdd",
-        "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.2/flashinfer_jit_cache_sm120f-0.7.2+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
-        "version": "0.7.2+cu130"
+        "reason": "FlashInfer's prebuilt JIT modules for sm120f GPUs, required exactly by the flashinfer-jit-cache 0.7.4 provider shim. FlashInfer publishes this wheel on its own cu130 index, which omits upload timestamps, so uv0.9.28 excludes it under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
+        "sha256": "e9e1325bd3f94911c174a6c904ae7a4812efeb39f57c6d546098bc5113da04bc",
+        "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.4/flashinfer_jit_cache_sm120f-0.7.4+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
+        "version": "0.7.4+cu130"
       },
       "flashinfer-jit-cache-sm80": {
-        "reason": "FlashInfer's prebuilt JIT modules for sm80 GPUs, required exactly by the flashinfer-jit-cache 0.7.2 provider shim. FlashInfer publishes this wheel on its own cu130 index, which omits upload timestamps, so uv0.9.28 excludes it under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
-        "sha256": "0125b404c6a07ae715af021e9a6ee811584f84950f69a98811b4db1a2531e9aa",
-        "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.2/flashinfer_jit_cache_sm80-0.7.2+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
-        "version": "0.7.2+cu130"
+        "reason": "FlashInfer's prebuilt JIT modules for sm80 GPUs, required exactly by the flashinfer-jit-cache 0.7.4 provider shim. FlashInfer publishes this wheel on its own cu130 index, which omits upload timestamps, so uv0.9.28 excludes it under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
+        "sha256": "8f4cb3f1cb0353f8d22e39a4c453e44e1f3ac2b254e2061892c9744f10b30d54",
+        "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.4/flashinfer_jit_cache_sm80-0.7.4+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
+        "version": "0.7.4+cu130"
       },
       "flashinfer-jit-cache-sm89": {
-        "reason": "FlashInfer's prebuilt JIT modules for sm89 GPUs, required exactly by the flashinfer-jit-cache 0.7.2 provider shim. FlashInfer publishes this wheel on its own cu130 index, which omits upload timestamps, so uv0.9.28 excludes it under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
-        "sha256": "2e7fb41f49b8ad0c1a8cd298ecf3cb2f95db4c7cb389b72de2be4b8bfe61f646",
-        "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.2/flashinfer_jit_cache_sm89-0.7.2+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
-        "version": "0.7.2+cu130"
+        "reason": "FlashInfer's prebuilt JIT modules for sm89 GPUs, required exactly by the flashinfer-jit-cache 0.7.4 provider shim. FlashInfer publishes this wheel on its own cu130 index, which omits upload timestamps, so uv0.9.28 excludes it under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
+        "sha256": "ecaa682ca4359b2f0f84697cb8056f5a1516b540087bebaddcab07ba7baca050",
+        "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.4/flashinfer_jit_cache_sm89-0.7.4+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
+        "version": "0.7.4+cu130"
       },
       "flashinfer-jit-cache-sm90a": {
-        "reason": "FlashInfer's prebuilt JIT modules for sm90a GPUs, required exactly by the flashinfer-jit-cache 0.7.2 provider shim. FlashInfer publishes this wheel on its own cu130 index, which omits upload timestamps, so uv0.9.28 excludes it under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
-        "sha256": "538e4f534c45493eba6783ea825c6d6c1d383c2d751f339ceedb78ed7deffa04",
-        "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.2/flashinfer_jit_cache_sm90a-0.7.2+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
-        "version": "0.7.2+cu130"
+        "reason": "FlashInfer's prebuilt JIT modules for sm90a GPUs, required exactly by the flashinfer-jit-cache 0.7.4 provider shim. FlashInfer publishes this wheel on its own cu130 index, which omits upload timestamps, so uv0.9.28 excludes it under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
+        "sha256": "2947da0e5096d18876b53d54d58193cd2d840c31f744428f4813c9344ffddbd2",
+        "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.4/flashinfer_jit_cache_sm90a-0.7.4+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
+        "version": "0.7.4+cu130"
       },
       "sgl-deep-ep": {
         "reason": "Preserve the CUDA13 bundle's native cu130 variant. The official cu130 index omits upload timestamps, so uv0.9.28 excludes this artifact under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
@@ -76,22 +76,28 @@
         "version": "0.1.2.post1+cu130"
       },
       "sgl-deep-gemm": {
-        "reason": "Preserve the CUDA13 compatibility smoke's required 0.2.3.post2+cu130 variant. The official cu130 index omits upload timestamps, so uv0.9.28 excludes this artifact under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
-        "sha256": "e4f86584ffa30466e8d62f456dc54d11b4fd738c6a7d9c9b4559b968995a4cc5",
-        "url": "https://github.com/sgl-project/whl/releases/download/v0.2.3.post2/sgl_deep_gemm-0.2.3.post2+cu130-py3-none-manylinux2014_x86_64.whl",
-        "version": "0.2.3.post2+cu130"
+        "reason": "Preserve the CUDA13 compatibility smoke's required 0.2.9+cu130 variant. The official cu130 index omits upload timestamps, so uv0.9.28 excludes this artifact under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
+        "sha256": "c483f82be177562052155858c78aed3230535af3d001ae5666b3a1b3bd34565f",
+        "url": "https://github.com/sgl-project/whl/releases/download/sgl-deep-gemm-v0.2.9/sgl_deep_gemm-0.2.9+cu130-py3-none-manylinux2014_x86_64.whl",
+        "version": "0.2.9+cu130"
+      },
+      "sgl-fa3": {
+        "reason": "Preserve the CUDA13 bundle's native cu130 variant, as for the other SGLang native wheels. The official cu130 index omits upload timestamps, so uv0.9.28 excludes this artifact under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
+        "sha256": "fb0c5c5fd18b85ef0472e885de45bc0c5672f32a58ce2e9a90daf6e35eb5f453",
+        "url": "https://github.com/sgl-project/whl/releases/download/sgl-fa3-v0.1.0/sgl_fa3-0.1.0+cu130-cp310-abi3-manylinux2014_x86_64.whl",
+        "version": "0.1.0+cu130"
       },
       "sgl-flash-mla": {
         "reason": "Preserve the CUDA13 bundle's native cu130 variant, as for the other SGLang native wheels. The official cu130 index omits upload timestamps, so uv0.9.28 excludes this artifact under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
-        "sha256": "99e0e3a56b4057f4415a227ead213741dc117f15b4a2acf610aeed26e2057005",
-        "url": "https://github.com/sgl-project/whl/releases/download/v1.0.0/sgl_flash_mla-1.0.0+cu130-cp310-abi3-manylinux2014_x86_64.whl",
-        "version": "1.0.0+cu130"
+        "sha256": "49bf1bfe6ba758f62eefd9a7a0e46c718d6b6259e4d8e137d8d5a83ef9f0ea48",
+        "url": "https://github.com/sgl-project/whl/releases/download/sgl-flash-mla-v1.0.5/sgl_flash_mla-1.0.5+cu130-cp310-abi3-manylinux2014_x86_64.whl",
+        "version": "1.0.5+cu130"
       },
       "sglang-kernel": {
-        "reason": "Preserve the CUDA13 compatibility smoke's required 0.4.10+cu130 variant. The official cu130 index omits upload timestamps, so uv0.9.28 excludes this artifact under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
-        "sha256": "d81bd509d0628592ec7ef99f99bb3091c01511dedfc127cccfbb614d399b5c26",
-        "url": "https://github.com/sgl-project/whl/releases/download/v0.4.10/sglang_kernel-0.4.10+cu130-cp310-abi3-manylinux2014_x86_64.whl",
-        "version": "0.4.10+cu130"
+        "reason": "Preserve the CUDA13 compatibility smoke's required 0.4.11+cu130 variant. The official cu130 index omits upload timestamps, so uv0.9.28 excludes this artifact under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
+        "sha256": "dca2af3f597d5cac191eec9f803413d26ec48277530975ef8694014bf71c4320",
+        "url": "https://github.com/sgl-project/whl/releases/download/sglang-kernel-v0.4.11/sglang_kernel-0.4.11+cu130-cp311-abi3-manylinux2014_x86_64.whl",
+        "version": "0.4.11+cu130"
       }
     }
   },
@@ -777,6 +783,11 @@
       }
     },
     "cuda13-sglang-cu130-amd64": {
+      "blake3": {
+        "artifacts_sha256": "fc4d5bd1a1fd878f266b5d754f8e49e44b745cd1f360318eb3df26395a73c601",
+        "reason": "The pinned SGLang engine requires blake3>=1.0.0, excluding root0.4.1; 1.0.11 is the newest release before the root cutoff.",
+        "version": "1.0.11"
+      },
       "click": {
         "artifacts_sha256": "fdfbcc702c1754414f909fd05b95ed26339ea1aaac935c60665629acd8bad0cd",
         "reason": "huggingface-hub 1.31, required by the pinned SGLang engine's Transformers 5.19.0, requires click>=8.4.2, excluding root8.1.8.",

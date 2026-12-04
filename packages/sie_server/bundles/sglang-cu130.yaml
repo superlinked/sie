@@ -46,17 +46,24 @@ platform: cuda13
 # here and the profiles that use them carry the new names. The ``sglang``
 # bundle's engine keeps the old ones.
 #
-# Now pinned to 0.5.23. On 0.5.20 a ``/generate`` request that asks for
+# Now pinned to 1.0.0. On 0.5.20 a ``/generate`` request that asks for
 # ``token_ids_logprob`` could crash the engine when it shared a batch with
 # ordinary generation; label-token decision scoring makes exactly that call.
-# 0.5.23 is the newest release with published upstream release notes (1.0.0 is
-# on PyPI and tagged, but has no release notes). It moves sglang's own exact
-# pins: torch 2.13.0 -> 2.14.1, transformers 5.12.1 -> 5.19.0,
-# flashinfer-python 0.6.18 -> 0.7.2, sgl-deep-gemm 0.2.0 -> 0.2.3.post2,
-# sglang-kernel 0.4.7 -> 0.4.10, sgl-deep-ep 0.1.2 -> 0.1.2.post1,
-# xgrammar 0.2.1 -> 0.2.7, and it adds sgl-flash-mla 1.0.0. apache-tvm-ffi
-# stays at 0.1.11. None of the launch flags SIE emits was removed or renamed
-# between 0.5.20 and 0.5.23 (conformance/engine-flags/sglang-0.5.23.txt).
+# 1.0.0 is the 1.x stability release; SGLang published no notes for it beyond
+# its 1.0 release tracker (sgl-project/sglang#50045). It moves sglang's own
+# exact pins: torch 2.13.0 -> 2.14.1, transformers 5.12.1 -> 5.19.0,
+# flashinfer-python 0.6.18 -> 0.7.4, sgl-deep-gemm 0.2.0 -> 0.2.9,
+# sglang-kernel 0.4.7 -> 0.4.11, sgl-deep-ep 0.1.2 -> 0.1.2.post1, xgrammar
+# 0.2.1 -> 0.2.7, and it adds sgl-flash-mla 1.0.5 and sgl-fa3 0.1.0.
+# apache-tvm-ffi stays at 0.1.11.
+#
+# 1.0.0 removes ``--disable-cuda-graph``: the flag stays declared only to stop
+# a launch with an error naming ``--disable-decode-cuda-graph
+# --disable-prefill-cuda-graph``, which the adapters routed here emit instead.
+# It also refuses the LoRA load and unload routes unless the engine has an
+# admin API key, so these adapters give an engine that serves deferred LoRA
+# adapters a per-launch key. Its declared flags are recorded in
+# conformance/engine-flags/sglang-1.0.0.txt.
 #
 # The bundle's image carries torch (cu130) on a CUDA 13 base — built by
 # the dedicated ``cuda13`` platform (packages/sie_server/Dockerfile.cuda13),
@@ -74,10 +81,10 @@ adapters:
 - sie_server.adapters.sglang.cuda13
 - sie_server.adapters.sglang.decision
 deps:
-  # sglang 0.5.23 (see the VERSION NOTE above). Its exact transitive closure:
+  # sglang 1.0.0 (see the VERSION NOTE above). Its exact transitive closure:
   #   torch==2.14.1 (cu130), transformers==5.19.0, kernels==0.14.1,
-  #   sgl-deep-gemm==0.2.3.post2, sglang-kernel==0.4.10, and
-  #   flashinfer-python==0.7.2.
+  #   sgl-deep-gemm==0.2.9, sglang-kernel==0.4.11, and
+  #   flashinfer-python==0.7.4.
   # These resolve from the cu130 wheel indexes at build/serve time
   # (download.pytorch.org/whl/cu130 + https://docs.sglang.ai/whl/cu130/),
   # supplied by the build (Dockerfile.cuda13 / Modal image). torch,
@@ -85,15 +92,15 @@ deps:
   # own exact pins drive them. (sglang declares a bare unpinned `kernels`, so
   # without its transitive pin uv would grab the latest, which breaks sglang's
   # import — let sglang constrain it.)
-  sglang: '==0.5.23'
+  sglang: '==1.0.0'
   # Structured-output backend the Gemma model configs select
   # (tasks.generate ... grammar_backend: xgrammar). Pinned to the version
-  # sglang 0.5.23 pins, to prevent silent drift (mirrors the sglang
+  # sglang 1.0.0 pins, to prevent silent drift (mirrors the sglang
   # bundle's rationale). NOTE: this engine uses xgrammar 0.2.x, not the 0.1.32
   # the sglang bundle pins for the older engine.
   xgrammar: '==0.2.7'
   # XGrammar 0.2.7 imports ``tvm_ffi`` while its package metadata leaves the
-  # dependency open at >=0.1.10. SGLang 0.5.23 pins apache-tvm-ffi==0.1.11
+  # dependency open at >=0.1.10. SGLang 1.0.0 pins apache-tvm-ffi==0.1.11
   # exactly, so declare the same version explicitly: this keeps the import in
   # the image and lets the bundle resolve as one compatible dependency set.
   apache-tvm-ffi: '==0.1.11'
@@ -102,4 +109,4 @@ deps:
   # each module with nvcc the first time it is used. FlashInfer refuses a
   # jit-cache whose version differs from flashinfer-python, so this pin moves
   # with SGLang's flashinfer-python pin.
-  flashinfer-jit-cache: '==0.7.2'
+  flashinfer-jit-cache: '==0.7.4'

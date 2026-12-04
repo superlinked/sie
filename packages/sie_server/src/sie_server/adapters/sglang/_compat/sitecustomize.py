@@ -36,6 +36,7 @@ from __future__ import annotations
 import builtins
 import copy
 import importlib
+import inspect
 import json
 import os
 import sys
@@ -105,7 +106,8 @@ def _patch_base_processor_module(module: ModuleType) -> None:
 
     processor_class.process_mm_data = compat_process
 
-    original_load = processor_class.__dict__.get("_load_single_item")
+    # SGLang 1.0 inherits the loader from MultimodalProcessorMixin.
+    original_load = inspect.getattr_static(processor_class, "_load_single_item", None)
     if isinstance(original_load, classmethod):
         load_function = original_load.__func__
 

@@ -42,6 +42,23 @@ _RENAMED_IN_0_5_20 = {
     "--disable-prefill-cuda-graph": "--disable-piecewise-cuda-graph",
 }
 
+# SGLang 1.0 keeps these declared only so that a launch passing one stops with
+# an error naming its replacement (``REMOVED_FLAGS`` in sglang/srt/server_args.py).
+_REFUSED_BY_ENGINE = {
+    "1.0.0": frozenset(
+        {
+            "--disable-cuda-graph",
+            "--disable-fast-image-processor",
+            "--disable-outlines-disk-cache",
+            "--enable-dp-attention",
+            "--enable-flashinfer-allreduce-fusion",
+            "--monokernel-backend",
+            "--show-time-cost",
+            "--triton-attention-reduce-in-fp32",
+        }
+    ),
+}
+
 _FLAG_LITERAL = re.compile(r'"(--[a-z0-9][a-z0-9-]*)"')
 
 
@@ -69,7 +86,7 @@ def _sglang_bundles() -> dict[str, str]:
 def _declared(version: str) -> frozenset[str]:
     path = _SNAPSHOT_DIR / f"sglang-{version}.txt"
     assert path.is_file(), f"no declared-flag snapshot for sglang {version}; the image check writes {path.name}"
-    return frozenset(path.read_text(encoding="utf-8").split())
+    return frozenset(path.read_text(encoding="utf-8").split()) - _REFUSED_BY_ENGINE.get(version, frozenset())
 
 
 def _rendered(bundle: str) -> dict[str, list[str]]:

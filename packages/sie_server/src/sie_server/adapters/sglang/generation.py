@@ -189,6 +189,8 @@ def _resolve_profile_startup_timeout(declared: float | None, *, tensor_parallel_
 
 
 _JSON_NUMBER_MAX_DIGITS_ENV = "SIE_SGLANG_JSON_NUMBER_MAX_DIGITS"
+# SGLang reads its admin API key from this variable when no flag sets one.
+_ADMIN_API_KEY_ENV = "SGLANG_ADMIN_API_KEY"
 
 
 def _validate_json_number_max_digits(value: Any, grammar_backend: str | None) -> int | None:
@@ -496,6 +498,8 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
 
     # Spellings and defaults of the engine pinned by the ``sglang`` bundle.
     # Adapters routed to a bundle that pins a newer engine override them.
+    _CUDA_GRAPH_OFF_FLAGS: tuple[str, ...] = ("--disable-cuda-graph",)
+    _LORA_ROUTES_NEED_ADMIN_KEY = False
     _PREFILL_GRAPH_OFF_FLAG = "--disable-piecewise-cuda-graph"
     _MAMBA_STRATEGY_FLAG = "--mamba-scheduler-strategy"
     _PREFILL_GRAPH_OFF_AT_EVERY_WIDTH = False
@@ -989,8 +993,8 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
         if self._revision is not None:
             cmd.extend(["--revision", self._revision])
         if self._disable_cuda_graph:
-            cmd.append("--disable-cuda-graph")
-        # Distinct from --disable-cuda-graph, which turns off graph replay
+            cmd.extend(self._CUDA_GRAPH_OFF_FLAGS)
+        # Distinct from turning every graph off, which stops graph replay
         # entirely. This disables only the prefill capture path, so width
         # above one keeps decode graph replay and its throughput.
         if self._disable_piecewise_cuda_graph and not self._disable_cuda_graph:
@@ -1063,13 +1067,16 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
         extra_env["SIE_SGLANG_CHAT_TOOLS_AS_SENT"] = "1"
         if self._json_number_max_digits is not None:
             extra_env[_JSON_NUMBER_MAX_DIGITS_ENV] = str(self._json_number_max_digits)
+        admin_key = self._lora.issue_admin_key(required=self._LORA_ROUTES_NEED_ADMIN_KEY)
+        if admin_key is not None:
+            extra_env[_ADMIN_API_KEY_ENV] = admin_key
         logger.warning(
             "Resolved SGLang generation command: %s",
             " ".join(shlex.quote(str(arg)) for arg in cmd),
         )
         logger.warning(
             "Resolved SGLang generation extra_env: %s",
-            {key: extra_env[key] for key in sorted(extra_env)},
+            {key: "<redacted>" if key == _ADMIN_API_KEY_ENV else extra_env[key] for key in sorted(extra_env)},
         )
         self._process = _server.launch_sglang_server(
             cmd,
@@ -1319,6 +1326,7 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
             await client.post(
                 f"{server_url}/abort_request",
                 json={"rid": rid},
+                headers=self._lora.admin_headers(),
                 timeout=_ABORT_REQUEST_TIMEOUT_S,
             )
 

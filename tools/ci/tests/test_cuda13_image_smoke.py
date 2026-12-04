@@ -36,9 +36,9 @@ def test_sglang_check_uses_safe_distribution_and_adapter_surfaces():
 
 def test_sglang_native_wheels_require_exact_cu130_local_variants():
     script = cuda13_image_smoke.validation_script("sglang-cu130")
-    assert '("flashinfer-jit-cache", "0.7.2"),' in script
-    assert '("sgl-deep-gemm", "0.2.3.post2"),' in script
-    assert '("sglang-kernel", "0.4.10"),' in script
+    assert '("flashinfer-jit-cache", "0.7.4"),' in script
+    assert '("sgl-deep-gemm", "0.2.9"),' in script
+    assert '("sglang-kernel", "0.4.11"),' in script
     assert '.partition("+")' in script
     assert '(upstream, "+", "cu130")' in script
 
