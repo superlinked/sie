@@ -11462,7 +11462,7 @@ fn profile_declares_lora(adapter_options: &Value, name: &str, served_names: bool
     }
 }
 
-fn parse_model_spec(spec: &str) -> (String, String) {
+pub(crate) fn parse_model_spec(spec: &str) -> (String, String) {
     if let Some(idx) = spec.find(":/") {
         (spec[..idx].to_string(), spec[idx + 2..].to_string())
     } else {

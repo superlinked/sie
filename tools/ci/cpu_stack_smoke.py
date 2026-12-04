@@ -342,7 +342,9 @@ def main() -> None:
                 port=8080,
                 shared_ipc=True,
             )
-            wait_for_api(surge_url)
+            # A surge worker serves no catalog model until a config assigns
+            # one to its pool, so its model list stays empty: wait for health.
+            wait_health(f"{surge_url}/healthz")
             gateway_env = {
                 **nats_client_env("gateway"),
                 "SIE_CONFIG_SERVICE_URL": "http://config:8080",

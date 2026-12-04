@@ -185,3 +185,44 @@ def test_store_round_trips_aliases(root: Path) -> None:
     store.write_aliases(PARITY_ALIASES)
     assert store.read_aliases() == PARITY_ALIASES
     assert store.list_models() == []
+
+
+def test_a_replacement_cannot_drop_a_profile_an_alias_targets(root: Path) -> None:
+    client = _client(root)
+    with_fast = yaml.safe_dump(
+        {
+            "sie_id": "acme/classifier-v2",
+            "profiles": {"default": {"adapter_path": ADAPTER}, "fast": {"adapter_path": ADAPTER}},
+        }
+    )
+    assert client.put("/v1/configs/models/acme/classifier-v2", content=with_fast).status_code == 200
+    assert client.put("/v1/configs/aliases/classifier", json={"target": "acme/classifier-v2:fast"}).status_code == 200
+
+    refused = client.put("/v1/configs/models/acme/classifier-v2", content=_model_yaml("acme/classifier-v2"))
+
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["aliases"] == ["classifier"]
+    assert client.delete("/v1/configs/models/acme/classifier-v2").status_code == 409
+
+
+def test_alias_writes_start_from_the_stored_aliases(root: Path) -> None:
+    client = _client(root)
+    ConfigStore(str(root / "store")).write_aliases({"kept": "acme/classifier-v1"})
+
+    client.put("/v1/configs/aliases/acme/classifier", json={"target": "acme/classifier-v2"})
+
+    stored = ConfigStore(str(root / "store")).read_aliases()
+    assert stored == {"kept": "acme/classifier-v1", "acme/classifier": "acme/classifier-v2"}
+    assert client.get("/v1/configs/aliases").json()["aliases"] == stored
+
+
+def test_an_unreadable_alias_store_refuses_alias_writes(root: Path) -> None:
+    client = _client(root)
+    (root / "store" / "aliases.yaml").write_text("- not a mapping\n")
+    epoch = _epoch(client)
+
+    refused = client.put("/v1/configs/aliases/acme/classifier", json={"target": "acme/classifier-v2"})
+
+    assert refused.status_code == 503
+    assert refused.json()["detail"]["error"] == "aliases_unavailable"
+    assert _epoch(client) == epoch

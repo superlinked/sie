@@ -224,8 +224,9 @@ added for the rollout:
 curl -fsS -X DELETE "$CONFIG_URL/v1/configs/models/acme/classifier-v1" -H "$ADMIN"
 ```
 
-`sie-config` refuses to delete a model an alias points at (`409
-model_aliased`), so a deletion cannot take the public name down. Delete its
+`sie-config` refuses to delete a model an alias points at, or to replace it
+with a config that drops a profile an alias targets (`409 model_aliased`), so
+neither can take the public name down. Delete its
 weights from the cache after the delete has reached the workers.
 
 ## Rolling out across clusters and regions
@@ -279,6 +280,9 @@ The CPU stack check in CI (`mise run cpu-stack`) runs two rollouts of a
 weightless model through `sie-config`: one with both versions on the same
 worker, and one with the new version in a second pool on another worker. Each
 switches the alias to the new version and back while four clients send
-requests through the gateway, and fails on any failed request or a p99 above
-the baseline's outside the warm-up. `tools/ci/model_rollout.py` runs the same
+requests through the gateway. It fails on any failed request, on a response
+from neither version, when a switch has not reached every request a few
+seconds before the next step, or when the p99 after the switch or after the
+rollback exceeds `max(3 x baseline p99, baseline p99 + 250 ms)`. The warm-up
+phase is reported but not bounded. `tools/ci/model_rollout.py` runs the same
 sequence against any cluster.

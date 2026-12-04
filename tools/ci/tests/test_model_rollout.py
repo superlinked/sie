@@ -43,8 +43,27 @@ def test_a_failed_request_fails_the_rollout() -> None:
         verify(rollout_with(steady(error_at=20.0)).report())
 
 
+def test_a_response_from_neither_version_fails_the_rollout() -> None:
+    samples = steady()
+    samples[200] = Sample(20.0, 0.01, None, None)
+    with pytest.raises(RuntimeError, match="matching neither version"):
+        verify(rollout_with(samples).report())
+
+
+def test_a_switch_that_never_lands_fails_the_rollout() -> None:
+    samples = [Sample(s.started, s.latency_s, V1, None) for s in steady()]
+    with pytest.raises(RuntimeError, match="before rolled_back"):
+        verify(rollout_with(samples).report())
+
+
+def test_a_run_with_no_requests_at_the_end_fails_the_rollout() -> None:
+    samples = [s for s in steady() if s.started < 30.0]
+    with pytest.raises(RuntimeError, match="before end served nothing"):
+        verify(rollout_with(samples).report())
+
+
 def test_a_rollback_that_never_lands_fails_the_rollout() -> None:
-    with pytest.raises(RuntimeError, match="after the rollback"):
+    with pytest.raises(RuntimeError, match="before end served"):
         verify(rollout_with(steady(rollback_to=V2)).report())
 
 

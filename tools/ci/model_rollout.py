@@ -79,7 +79,9 @@ class Rollout:
         result = client.encode(
             version, PROBE, output_types=["dense"], wait_for_capacity=True, provision_timeout_s=WARM_TIMEOUT_S
         )
-        self.references[version] = np.asarray(result["dense"], dtype=np.float32)
+        # Replaced, not mutated: load threads classify against the mapping
+        # they read, which must not change under them.
+        self.references = {**self.references, version: np.asarray(result["dense"], dtype=np.float32)}
         return time.monotonic() - started
 
     def classify(self, vector: np.ndarray) -> str | None:
@@ -89,7 +91,8 @@ class Rollout:
         cosine similarity of at least ``MATCH_COSINE`` rather than equality.
         """
         matches = []
-        for version, reference in self.references.items():
+        references = self.references
+        for version, reference in references.items():
             norm = float(np.linalg.norm(reference) * np.linalg.norm(vector))
             if reference.shape == vector.shape and norm > 0 and float(reference @ vector) / norm >= MATCH_COSINE:
                 matches.append(version)
@@ -131,10 +134,10 @@ class Rollout:
                 rollback_applied_s = self.wait_applied(client, self.v1)
                 time.sleep(self.phase_s)
             finally:
+                self.marks["end"] = time.monotonic()
                 self.stop.set()
                 for worker in workers:
                     worker.join(timeout=90)
-            self.marks["end"] = time.monotonic()
         return self.report(
             warm_v2_s=warm_v2_s,
             switch_applied_s=switch_applied_s,
@@ -195,10 +198,19 @@ def verify(report: dict, *, p99_factor: float = 3.0, p99_slack_ms: float = 250.0
         problems.append(f"baseline served {phases['baseline']['served']}, expected only {v1}")
     if v2 not in phases["switched"]["served"]:
         problems.append(f"no request reached {v2} after the switch: {phases['switched']['served']}")
-    last = [second for second in report["per_second"] if second["second"] >= report["phase_marks_s"]["end"] - 3]
-    tail_versions = {version for second in last for version in second["served"]}
-    if tail_versions - {v1}:
-        problems.append(f"after the rollback the tail still served {tail_versions}")
+    unknown = {name: phase["served"]["unknown"] for name, phase in phases.items() if "unknown" in phase["served"]}
+    if unknown:
+        problems.append(f"responses matching neither version: {unknown}")
+    marks = report["phase_marks_s"]
+    for mark, expected in (("rolled_back", v2), ("end", v1)):
+        tail = {
+            version
+            for second in report["per_second"]
+            if marks[mark] - 3 <= second["second"] < marks[mark] - 1
+            for version in second["served"]
+        }
+        if tail != {expected}:
+            problems.append(f"the last seconds before {mark} served {tail or 'nothing'}, expected only {expected}")
     baseline_p99 = phases["baseline"]["p99_ms"]
     limit = max(baseline_p99 * p99_factor, baseline_p99 + p99_slack_ms)
     for name in ("switched", "rolled_back"):

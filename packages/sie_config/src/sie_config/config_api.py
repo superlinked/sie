@@ -1175,6 +1175,17 @@ async def replace_model(request: Request, model_id: str) -> Response:
                 ) from e
             written_profiles = config.get("profiles") or {}
             _reject_undeclared_upstreams(config["sie_id"], written_profiles, written_profiles)
+            broken_aliases = _aliases_broken_by_profiles(model_registry, model_id, config)
+            if broken_aliases:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "error": "model_aliased",
+                        "model_id": model_id,
+                        "aliases": broken_aliases,
+                        "message": "The replacement drops profiles these aliases target; move them first.",
+                    },
+                )
 
             # Unchanged-content no-op: compare the incoming config against the
             # registry's current merged config. Equal => no epoch bump, no
@@ -1382,11 +1393,7 @@ async def delete_model(request: Request, model_id: str) -> Response:
     try:
         write_lock = _get_write_lock(request.app.state)
         async with write_lock:
-            aliased_by = sorted(
-                alias
-                for alias, target in model_registry.get_model_aliases().items()
-                if _alias_target_model(target) == model_id.lower()
-            )
+            aliased_by = sorted(_aliases_targeting(model_registry, model_id))
             if aliased_by:
                 raise HTTPException(
                     status_code=409,
@@ -1536,13 +1543,35 @@ def _normalize_alias(alias: str) -> str:
     return normalized
 
 
-def _alias_target_model(target: str) -> str:
-    """The lower-cased base model id an alias target names, without bundle or profile."""
-    try:
-        _bundle, model_name = parse_model_spec(target)
-    except ValueError:
-        return ""
-    return model_name.split(":", 1)[0].lower()
+def _aliases_targeting(model_registry: ModelRegistry, model_id: str) -> dict[str, str]:
+    """Aliases whose target names ``model_id``, itself or one of its ``model_id:profile`` variants.
+
+    A model id may itself contain ``:``, so a target matches on its full model
+    name as well as on a ``model_id:`` prefix.
+    """
+    wanted = model_id.lower()
+    found = {}
+    for alias, target in model_registry.get_model_aliases().items():
+        try:
+            _bundle, model_name = parse_model_spec(target)
+        except ValueError:
+            continue
+        name = model_name.lower()
+        if name == wanted or name.startswith(wanted + ":"):
+            found[alias] = target
+    return found
+
+
+def _aliases_broken_by_profiles(model_registry: ModelRegistry, model_id: str, config: dict[str, Any]) -> list[str]:
+    """Aliases that target a ``model_id:profile`` variant ``config`` no longer declares."""
+    profiles = {str(name).lower() for name in (config.get("profiles") or {})}
+    prefix = model_id.lower() + ":"
+    broken = []
+    for alias, target in _aliases_targeting(model_registry, model_id).items():
+        name = parse_model_spec(target)[1].lower()
+        if name.startswith(prefix) and name[len(prefix) :] not in profiles:
+            broken.append(alias)
+    return sorted(broken)
 
 
 def _validate_alias_target(model_registry: ModelRegistry, alias: str, target: str) -> None:
@@ -1606,10 +1635,27 @@ async def _write_alias(request: Request, alias: str, target: str | None, *, even
     model_registry = _require_model_registry(request)
     config_store: ConfigStore | None = getattr(request.app.state, "config_store", None)
 
+    def commit(aliases: dict[str, str]) -> int:
+        if config_store:
+            config_store.write_aliases(aliases)
+        model_registry.replace_model_aliases(aliases)
+        return config_store.increment_epoch() if config_store else 0
+
     async with _get_write_lock(request.app.state):
         if target is not None:
             _validate_alias_target(model_registry, alias, target)
-        aliases = model_registry.get_model_aliases()
+        # The store, not the registry, is the base of the change: the registry
+        # misses stored aliases when a restore failed or was not requested,
+        # and writing its map back would drop them.
+        try:
+            aliases = await asyncio.to_thread(config_store.read_aliases) if config_store else None
+        except (OSError, ValueError) as e:
+            raise HTTPException(
+                status_code=503,
+                detail={"error": "aliases_unavailable", "message": f"Stored model aliases are unreadable: {e}"},
+            ) from e
+        if aliases is None:
+            aliases = model_registry.get_model_aliases()
         previous = aliases.get(alias)
         changed = previous != target
         if changed:
@@ -1617,10 +1663,14 @@ async def _write_alias(request: Request, alias: str, target: str | None, *, even
                 aliases.pop(alias, None)
             else:
                 aliases[alias] = target
-            if config_store:
-                await asyncio.to_thread(config_store.write_aliases, aliases)
-            model_registry.replace_model_aliases(aliases)
-            epoch = await asyncio.to_thread(config_store.increment_epoch) if config_store else 0
+            # Persist, install and bump the epoch as one unit: a cancelled
+            # request must not leave the store ahead of the live registry.
+            committing = asyncio.ensure_future(asyncio.to_thread(commit, aliases))
+            try:
+                epoch = await asyncio.shield(committing)
+            except asyncio.CancelledError:
+                await asyncio.wait({committing})
+                raise
         else:
             epoch = await asyncio.to_thread(config_store.read_epoch) if config_store else 0
         model_aliases_hash = model_registry.compute_model_aliases_hash()
