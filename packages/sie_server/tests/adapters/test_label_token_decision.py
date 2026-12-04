@@ -1,5 +1,6 @@
 """One-pass label-token decisions against a tiny causal LM checkpoint."""
 
+import importlib.util
 import json
 import math
 from pathlib import Path
@@ -11,6 +12,7 @@ import torch
 import transformers
 from sie_server.adapters.sglang import decision
 from sie_server.adapters.sglang.label_token import SGLangLabelTokenAdapter
+from sie_server.config.model import ModelConfig
 from sie_server.types.inputs import InvalidInputError, Item
 from tokenizers import Tokenizer, models, pre_tokenizers
 
@@ -168,15 +170,16 @@ def test_questions_must_name_a_configured_label(checkpoint, monkeypatch, schema,
     assert engine.payloads == []
 
 
-def test_non_text_state_is_an_item_error_without_losing_neighbors(checkpoint, monkeypatch):
+def test_non_text_state_is_answered_as_an_input_error_without_losing_neighbors(checkpoint, monkeypatch):
     adapter, _ = loaded(checkpoint, monkeypatch)
     output = adapter.extract(
         [Item(text="hello"), Item(metadata={"state": [{"role": "user", "content": "hi"}]}), Item(text="x")],
         output_schema={"spam": {"type": "noul"}},
     )
-    assert output.errors[1].code == "INVALID_INPUT"
-    assert output.data[1] == {}
-    assert output.errors[0] is output.errors[2] is None
+    assert output.errors == [None, None, None]
+    assert output.data[1]["spam"]["type"] == "input_error"
+    assert output.data[1]["spam"]["code"] == "INVALID_INPUT"
+    assert output.data[0]["spam"]["type"] == output.data[2]["spam"]["type"] == "noul"
     assert output.input_token_counts[1] == 0
 
 
@@ -210,3 +213,169 @@ def test_invalid_configuration_fails_before_the_engine_starts(options, match):
     arguments = {"prompt_template": TEMPLATE, "labels": LABELS} | options
     with pytest.raises(ValueError, match=match):
         SGLangLabelTokenAdapter("unused", **arguments)
+
+
+SCORING = {
+    "format_id": "label-token-scoring-v1",
+    "version": "policy-2026-12-01",
+    "calibration": {"violence": {"scale": 1.5, "bias": 0.25}},
+    "segments": {"chat": ["spam", "harassment"], "comment": ["spam", "harassment", "violence"]},
+}
+
+
+@pytest.fixture
+def scored(checkpoint, tmp_path, monkeypatch):
+    directory = tmp_path / "versioned"
+    directory.mkdir()
+    for path in checkpoint.path.iterdir():
+        (directory / path.name).symlink_to(path)
+    (directory / "decision_config.json").write_text(json.dumps(SCORING))
+    return SimpleNamespace(path=directory, model=checkpoint.model, tokenizer=checkpoint.tokenizer)
+
+
+def test_segment_masks_labels_out_of_the_softmax_and_answers_them_not_applicable(scored, monkeypatch):
+    adapter, engine = loaded(scored, monkeypatch, none_label=" NONE")
+    schema = {name: {"type": "noul"} for name in LABELS}
+    output = adapter.extract([Item(text="you are awful", metadata={"segment": "chat"})], output_schema=schema)
+    _, logits = label_logits(scored, "you are awful", [" SPAM", " HARASS", " NONE"])
+    expected = logits.softmax(0).tolist()
+    answers = output.data[0]
+    assert answers["spam"]["noul"] == pytest.approx(expected[0], abs=1e-12)
+    assert answers["harassment"]["noul"] == pytest.approx(expected[1], abs=1e-12)
+    assert answers["violence"] == {"type": "not_applicable", "version": "policy-2026-12-01"}
+    assert {answer["version"] for answer in answers.values()} == {"policy-2026-12-01"}
+    assert len(engine.payloads) == 1
+    assert engine.payloads[0]["token_ids_logprob"][0] == list(adapter._code_ids)
+
+
+def test_checkpoint_calibration_and_version_apply_per_segment(scored, monkeypatch):
+    adapter, _ = loaded(scored, monkeypatch, none_label=" NONE")
+    assert adapter.version == "policy-2026-12-01"
+    output = adapter.extract(
+        [Item(text="hello", metadata={"segment": "comment"})], output_schema={"violence": {"type": "noul"}}
+    )
+    _, logits = label_logits(scored, "hello", [" SPAM", " HARASS", " VIOLENCE", " NONE"])
+    p = logits.softmax(0)[2].item()
+    calibrated = 1 / (1 + math.exp(-(1.5 * math.log(p / (1 - p)) + 0.25)))
+    assert output.data[0]["violence"]["noul"] == pytest.approx(calibrated, abs=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("metadata", "match"),
+    [(None, "needs a segment"), ({"segment": "email"}, "Unknown segment 'email'")],
+)
+def test_missing_or_unknown_segment_is_an_input_error_without_losing_neighbors(scored, monkeypatch, metadata, match):
+    adapter, engine = loaded(scored, monkeypatch, none_label=" NONE")
+    items = [Item(text="hello", metadata={"segment": "chat"}), Item(text="x", metadata=metadata)]
+    output = adapter.extract(items, output_schema={"spam": {"type": "noul"}})
+    assert output.errors == [None, None]
+    assert output.data[0]["spam"]["type"] == "noul"
+    assert output.data[1]["spam"]["type"] == "input_error"
+    assert output.data[1]["spam"]["code"] == "INVALID_INPUT"
+    assert match in output.data[1]["spam"]["message"]
+    assert len(engine.payloads[0]["input_ids"]) == 1
+
+
+def test_a_segment_is_refused_by_a_model_without_segments(checkpoint, monkeypatch):
+    adapter, _ = loaded(checkpoint, monkeypatch)
+    output = adapter.extract([Item(text="x", metadata={"segment": "chat"})], output_schema={"spam": {"type": "noul"}})
+    assert output.data[0]["spam"]["type"] == "input_error"
+    assert "no segments" in output.data[0]["spam"]["message"]
+
+
+def test_one_engine_call_per_extract_batch_bounded_by_tokens(checkpoint, monkeypatch):
+    adapter, engine = loaded(checkpoint, monkeypatch)
+    items = [Item(text=" ".join(["buy"] * (n % 7 + 1))) for n in range(40)]
+    adapter.extract(items, output_schema={"spam": {"type": "noul"}})
+    assert len(engine.payloads) == 1
+    assert len(engine.payloads[0]["input_ids"]) == 40
+    adapter._max_forward_tokens = 2 * max(len(ids) for ids in engine.payloads[0]["input_ids"])
+    engine.payloads.clear()
+    adapter.extract(items, output_schema={"spam": {"type": "noul"}})
+    assert len(engine.payloads) > 1
+    assert all(sum(map(len, payload["input_ids"])) <= adapter._max_forward_tokens for payload in engine.payloads)
+
+
+def test_warmup_scores_every_batch_size_up_to_the_largest_forward(checkpoint, monkeypatch):
+    adapter, engine = loaded(checkpoint, monkeypatch)
+    row = len(checkpoint.tokenizer.encode(TEMPLATE.replace("{text}", "warm up"), add_special_tokens=False))
+    adapter._max_forward_tokens = 5 * row
+    adapter.warmup()
+    assert [len(payload["input_ids"]) for payload in engine.payloads] == [1, 2, 3, 4, 5]
+
+
+@pytest.mark.parametrize(
+    ("changes", "match"),
+    [
+        ({"format_id": "d3-code-readout-v1"}, "format_id"),
+        ({"version": ""}, "version id"),
+        ({"threshold": 0.5}, "accepts only"),
+        ({"segments": {"chat": ["fraud"]}}, "segment 'chat'"),
+        ({"segments": {"chat": []}}, "segment 'chat'"),
+        ({"segments": {}}, "segments must map"),
+        ({"calibration": {"fraud": {"scale": 1.0}}}, "calibration"),
+    ],
+)
+def test_invalid_scoring_config_fails_the_load(scored, monkeypatch, changes, match):
+    (scored.path / "decision_config.json").write_text(json.dumps(SCORING | changes))
+    with pytest.raises(ValueError, match=match):
+        loaded(scored, monkeypatch, none_label=" NONE")
+
+
+def test_calibration_lives_in_one_place(scored, monkeypatch):
+    with pytest.raises(ValueError, match="not both"):
+        loaded(scored, monkeypatch, none_label=" NONE", calibration={"spam": {"scale": 2.0}})
+
+
+def test_an_oversized_input_keeps_its_position_and_its_neighbors(checkpoint, monkeypatch):
+    adapter, _ = loaded(checkpoint, monkeypatch)
+    adapter._max_seq_length = 8
+    output = adapter.extract(
+        [Item(text="hello"), Item(text=" ".join(["buy"] * 20)), Item(text="x")],
+        output_schema={"spam": {"type": "noul"}, "violence": {"type": "noul"}},
+    )
+    assert [set(answers) for answers in output.data] == [{"spam", "violence"}] * 3
+    assert output.data[1]["violence"] == {
+        "type": "input_error",
+        "code": "INPUT_TOO_LONG",
+        "message": "Decision rows exceed the token budget; no input was truncated",
+    }
+    assert output.data[0]["spam"]["type"] == output.data[2]["spam"]["type"] == "noul"
+
+
+def test_a_profile_can_cap_the_engine_prefill_with_a_declared_flag(tmp_path):
+    root = Path(__file__).resolve().parents[4]
+    spec = importlib.util.spec_from_file_location("engine_launch_probe", root / "tools/ci/engine_launch_probe.py")
+    assert spec is not None
+    assert spec.loader is not None
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    profile = {
+        "adapter_path": "sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter",
+        "max_batch_tokens": 8192,
+        "adapter_options": {
+            "loadtime": {
+                "prompt_template": TEMPLATE,
+                "labels": LABELS,
+                "none_label": " NONE",
+                "max_forward_tokens": 16384,
+                "extra_launch_args": ["--quantization", "fp8", "--max-prefill-tokens", "16384"],
+            }
+        },
+    }
+    models = tmp_path / "models"
+    models.mkdir()
+    config = {
+        "sie_id": "acme/policy",
+        "hf_id": "acme/policy",
+        "tasks": {"extract": {}},
+        "max_sequence_length": 2048,
+        "profiles": {"default": profile},
+    }
+    (models / "acme__policy.yaml").write_text(json.dumps(config))
+    argv = probe.render_sglang_argv(ModelConfig(**config), models)
+    assert argv[argv.index("--max-prefill-tokens") + 1] == "16384"
+    bundle = (root / "packages/sie_server/bundles/sglang-cu130.yaml").read_text()
+    version = bundle.split("sglang: '==", 1)[1].split("'", 1)[0]
+    declared = frozenset((root / f"conformance/engine-flags/sglang-{version}.txt").read_text().split())
+    assert probe.undeclared_flags(argv, declared) == []

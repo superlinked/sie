@@ -1344,21 +1344,63 @@
                           "type": "object"
                         },
                         "type": "array"
+                      },
+                      {
+                        "type": "null"
                       }
                     ],
-                    "description": "Text or text-only messages, in conversation order.",
+                    "description": "Text or text-only messages, in conversation order. Exactly one of input and inputs.",
                     "title": "Input"
                   },
+                  "inputs": {
+                    "anyOf": [
+                      {
+                        "items": {
+                          "additionalProperties": true,
+                          "type": "object"
+                        },
+                        "maxItems": 1024,
+                        "minItems": 1,
+                        "type": "array"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Fixed-question models only: inputs scored in one request, each {\"input\": <text or messages>, \"segment\"?: <kind of content>}; the response has one entry per input in results.",
+                    "title": "Inputs"
+                  },
+                  "segment": {
+                    "anyOf": [
+                      {
+                        "maxLength": 128,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Fixed-question models only: the kind of content of input, one of the model's segments. Required by a model that defines segments; a question whose label does not apply is answered not_applicable.",
+                    "title": "Segment"
+                  },
                   "questions": {
-                    "description": "Predicate, choice, or score questions, in answer order. A model whose questions are fixed by its weights reads each question's name, which must be one of its labels, and does not read instructions, which are then optional.",
-                    "items": {
-                      "additionalProperties": true,
-                      "type": "object"
-                    },
-                    "maxItems": 200,
-                    "minItems": 1,
-                    "title": "Questions",
-                    "type": "array"
+                    "anyOf": [
+                      {
+                        "items": {
+                          "additionalProperties": true,
+                          "type": "object"
+                        },
+                        "maxItems": 200,
+                        "minItems": 1,
+                        "type": "array"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Predicate, choice, or score questions, in answer order. A model whose questions are fixed by its weights reads each question's name, which must be one of its labels, and does not read instructions, which are then optional; for such a model questions may be omitted, meaning every question that applies.",
+                    "title": "Questions"
                   },
                   "safety_identifier": {
                     "anyOf": [
@@ -1410,9 +1452,7 @@
                   }
                 },
                 "required": [
-                  "model",
-                  "input",
-                  "questions"
+                  "model"
                 ],
                 "title": "DecisionRequest",
                 "type": "object"
@@ -1452,13 +1492,49 @@
             "type": "string",
             "title": "Model"
           },
+          "version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version",
+            "description": "Fixed-question models with a versioned scoring config: the weights' version id."
+          },
           "answers": {
-            "items": {
-              "additionalProperties": true,
-              "type": "object"
-            },
-            "type": "array",
-            "title": "Answers"
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Answers",
+            "description": "For input: one answer per question."
+          },
+          "results": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Results",
+            "description": "For inputs: one entry per input in request order, {\"answers\": [...]} or {\"error\": {...}}."
           },
           "usage": {
             "$ref": "#/components/schemas/DecisionUsage"
@@ -1467,7 +1543,6 @@
         "type": "object",
         "required": [
           "model",
-          "answers",
           "usage"
         ],
         "title": "DecisionResponse"

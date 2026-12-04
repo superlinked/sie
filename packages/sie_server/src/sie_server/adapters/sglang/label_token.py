@@ -18,26 +18,41 @@ Model YAML (``adapter_options.loadtime``):
 - ``calibration``: optional ``{name: {scale, bias}}``; a label's probability becomes
   ``sigmoid(scale * z + bias)``, where ``z`` is the log-odds of its uncalibrated probability.
 
+Values refitted on every retrain live with the weights, in the checkpoint's
+``decision_config.json`` (``format_id: label-token-scoring-v1``):
+
+- ``version``: the id of these weights, returned with every answer;
+- ``calibration``: as above; it replaces the YAML's, which must then be absent;
+- ``segments``: optional ``{segment: [label names]}``. A model with segments needs one per
+  input (``item.metadata.segment``); a label outside the input's segment is answered
+  ``not_applicable`` and left out of the softmax.
+
 A question is a predicate whose ``name`` selects a label (on ``/v1/systemone`` the question
 id is the name when ``name`` is absent). Instructions are not read: the policy is in the
-weights.
+weights. Rows are 10 to a few hundred tokens, so a forward is bounded by
+``max_forward_tokens`` alone and an ``extract`` batch is usually one engine call.
 """
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
 from sie_server.adapters.decision.base import Row
 from sie_server.adapters.decision.questions import Question, content_text
 from sie_server.adapters.sglang.decision import SGLangDecisionAdapter
+from sie_server.core.inference_output import ExtractOutput
 from sie_server.types.inputs import InvalidInputError, Item
 
 MAX_LABELS = 255
+MAX_WARMUP_ROWS = 128
+SCORING_CONFIG = "decision_config.json"
+SCORING_FORMAT = "label-token-scoring-v1"
 _SCORING = ("softmax", "sigmoid")
 _TEXT = "{text}"
 
@@ -56,8 +71,25 @@ def _logsumexp(values: list[float]) -> float:
     return peak + math.log(math.fsum(math.exp(value - peak) for value in values))
 
 
+def _calibration(value: Any, labels: tuple[str, ...]) -> dict[str, tuple[float, float]]:
+    if not isinstance(value, dict) or set(value) - set(labels):
+        raise ValueError("calibration must map configured label names to {scale, bias}")
+    for name, entry in value.items():
+        if (
+            not isinstance(entry, dict)
+            or set(entry) - {"scale", "bias"}
+            or any(type(number) not in (int, float) or not math.isfinite(number) for number in entry.values())
+            or entry.get("scale", 1.0) <= 0
+        ):
+            raise ValueError(f"calibration for {name!r} needs a positive finite scale and a finite bias")
+    return {name: (float(entry.get("scale", 1.0)), float(entry.get("bias", 0.0))) for name, entry in value.items()}
+
+
 class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
     """Score every named label of a fine-tuned classification head in one engine forward."""
+
+    max_forward_rows = None
+    _checkpoint_files: ClassVar[tuple[str, ...]] = (SCORING_CONFIG,)
 
     def __init__(
         self,
@@ -90,17 +122,7 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
             raise ValueError("sigmoid scoring compares each label with none_label, which is required")
         if scoring == "softmax" and len(tokens) < 2:
             raise ValueError("softmax scoring needs at least two label tokens, none_label included")
-        calibration = {} if calibration is None else calibration
-        if not isinstance(calibration, dict) or set(calibration) - set(labels):
-            raise ValueError("calibration must map configured label names to {scale, bias}")
-        for name, entry in calibration.items():
-            if (
-                not isinstance(entry, dict)
-                or set(entry) - {"scale", "bias"}
-                or any(type(value) not in (int, float) or not math.isfinite(value) for value in entry.values())
-                or entry.get("scale", 1.0) <= 0
-            ):
-                raise ValueError(f"calibration for {name!r} needs a positive finite scale and a finite bias")
+        configured = _calibration({} if calibration is None else calibration, tuple(labels))
         if "temperatures" in kwargs or "structured_noul" in kwargs:
             raise ValueError("Label-token decisions do not take KnowLine temperatures or structured_noul")
         super().__init__(model_name_or_path, **kwargs)
@@ -108,9 +130,51 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         self._label_names = tuple(labels)
         self._label_tokens_text = tuple(tokens)
         self._scoring = scoring
-        self._calibration = {
-            name: (float(entry.get("scale", 1.0)), float(entry.get("bias", 0.0))) for name, entry in calibration.items()
-        }
+        self._has_none = none_label is not None
+        self._yaml_calibration = calibration is not None
+        self._calibration = configured
+        self._version: str | None = None
+        self._segments: dict[str, frozenset[str]] | None = None
+
+    @property
+    def version(self) -> str | None:
+        """The version id of the loaded weights, from their scoring config."""
+        return self._version
+
+    def _configure(self, directory: Path) -> None:
+        path = directory / SCORING_CONFIG
+        if not path.is_file():
+            return
+        config = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(config, dict) or config.get("format_id") != SCORING_FORMAT:
+            raise ValueError(f"{SCORING_CONFIG} must declare format_id {SCORING_FORMAT}")
+        if set(config) - {"format_id", "version", "calibration", "segments"}:
+            raise ValueError(f"{SCORING_CONFIG} accepts only format_id, version, calibration and segments")
+        version = config.get("version")
+        if not isinstance(version, str) or not version or len(version) > 128:
+            raise ValueError(f"{SCORING_CONFIG} needs a version id of 1 to 128 characters")
+        calibration = self._calibration
+        if "calibration" in config:
+            if self._yaml_calibration:
+                raise ValueError("Calibration belongs either to the model YAML or to the checkpoint, not both")
+            calibration = _calibration(config["calibration"], self._label_names)
+        segments = config.get("segments")
+        if segments is not None:
+            if not isinstance(segments, dict) or not segments:
+                raise ValueError("segments must map segment names to the labels that apply")
+            minimum = 1 if self._has_none or self._scoring == "sigmoid" else 2
+            for name, applicable in segments.items():
+                if (
+                    not isinstance(name, str)
+                    or not name
+                    or not isinstance(applicable, list)
+                    or len(applicable) < minimum
+                    or len(set(applicable)) != len(applicable)
+                    or set(applicable) - set(self._label_names)
+                ):
+                    raise ValueError(f"segment {name!r} must list at least {minimum} distinct configured labels")
+            segments = {name: frozenset(applicable) for name, applicable in segments.items()}
+        self._version, self._calibration, self._segments = version, calibration, segments
 
     def _label_tokens(self, tokenizer: Any) -> tuple[tuple[str, ...], tuple[int, ...]]:
         """Each label must be exactly one token right after the rendered prompt."""
@@ -145,25 +209,56 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
             questions.append(Question(qid, "noul", "", ("false", "true"), ("", ""), (), {**definition, "name": name}))
         return tuple(questions)
 
+    def _segment(self, item: Item) -> str | None:
+        segment = (item.metadata or {}).get("segment")
+        if self._segments is None:
+            if segment is not None:
+                raise InvalidInputError("This model has no segments; omit segment")
+            return None
+        if segment is None:
+            raise InvalidInputError(f"This model needs a segment, one of {sorted(self._segments)}")
+        if segment not in self._segments:
+            raise InvalidInputError(f"Unknown segment {segment!r}; the model's segments are {sorted(self._segments)}")
+        return segment
+
     def _item_rows(self, index: int, item: Item, questions: tuple[Question, ...]) -> list[Row]:
+        segment = self._segment(item)
+        if set(item.metadata or {}) - {"segment"}:
+            raise InvalidInputError("This model reads one text, not messages or a JSON state")
         state = self._raw_state(item)
         if not isinstance(state, str):
             raise InvalidInputError("This model reads one text, not messages or a JSON state")
+        return [self._row(index, state, questions, segment)]
+
+    def _row(self, index: int, state: str, questions: tuple[Question, ...], segment: str | None) -> Row:
         with self._tokenizer_guard():
             prompt = self._prompt_template.replace(_TEXT, content_text(self._tokenizer, state))
             ids = self._tokenizer.encode(prompt, add_special_tokens=False)
         if not ids:
             raise InvalidInputError("The rendered decision prompt is empty")
-        return [Row(index, questions, {"input_ids": torch.tensor(ids, dtype=torch.long)})]
+        return Row(index, questions, {"input_ids": torch.tensor(ids, dtype=torch.long)}, segment=segment)
 
-    def label_probabilities(self, logprobs: list[float]) -> dict[str, float]:
-        """Each label's probability from the label tokens' log-probabilities, in configuration order."""
+    def _forward_tokens(self, rows: list[Row]) -> int:
+        return sum(row.length for row in rows)
+
+    def label_probabilities(self, logprobs: list[float], segment: str | None = None) -> dict[str, float]:
+        """The probability of each label that applies in ``segment``, from the label tokens' log-probabilities.
+
+        A label outside the segment is left out, of the result and of the softmax.
+        """
+        applicable = [
+            index
+            for index, name in enumerate(self._label_names)
+            if self._segments is None or segment is None or name in self._segments[segment]
+        ]
+        scored = [*applicable, *([len(self._label_names)] if self._has_none else [])]
         probabilities: dict[str, float] = {}
-        for index, name in enumerate(self._label_names):
+        for index in applicable:
+            name = self._label_names[index]
             if self._scoring == "sigmoid":
                 reference = logprobs[-1]
             else:
-                reference = _logsumexp([value for other, value in enumerate(logprobs) if other != index])
+                reference = _logsumexp([logprobs[other] for other in scored if other != index])
             margin = logprobs[index] - reference
             scale, bias = self._calibration.get(name, (1.0, 0.0))
             probabilities[name] = _sigmoid(scale * margin + bias)
@@ -173,8 +268,46 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         ids = [list(self._code_ids) for _ in rows]
         distributions: list[list[float]] = []
         for row, logprobs in zip(rows, self._label_logprobs(rows, ids), strict=True):
-            probabilities = self.label_probabilities(logprobs)
+            probabilities = self.label_probabilities(logprobs, row.segment)
             for question in row.questions:
-                probability = probabilities[question.source["name"]]
-                distributions.append([1.0 - probability, probability])
+                probability = probabilities.get(question.source["name"])
+                distributions.append([] if probability is None else [1.0 - probability, probability])
         return distributions
+
+    def _answer(self, question: Question, probabilities: list[float]) -> dict[str, Any]:
+        result = {"type": "not_applicable"} if not probabilities else super()._answer(question, probabilities)
+        if self._version is not None:
+            result["version"] = self._version
+        return result
+
+    def extract(self, items: list[Item], **kwargs: Any) -> ExtractOutput:
+        """Answer every item; an item the model cannot read is answered ``input_error`` instead of failing.
+
+        A cluster drops or rejects a failed item of a batch, so a refused input travels as
+        answers, one per question, which keep its neighbors and its position.
+        """
+        output = super().extract(items, **kwargs)
+        if output.data is None or output.errors is None:
+            return output
+        questions = self._extract_questions(
+            kwargs.get("labels"), kwargs.get("output_schema"), kwargs.get("instruction"), kwargs.get("options")
+        )
+        for index, error in enumerate(output.errors):
+            if error is not None:
+                answer = {"type": "input_error", "code": error.code, "message": error.message}
+                output.data[index] = {question.id: dict(answer) for question in questions}
+                output.errors[index] = None
+        return output
+
+    def warmup(self) -> None:
+        """Score batches of every size up to the largest one forward takes, before the worker is ready.
+
+        A new engine serves its first batches of each size slowly; this pays that cost here.
+        """
+        self._check_decision_loaded()
+        question = self._parse_questions({self._label_names[0]: {"type": "noul"}})
+        segment = None if self._segments is None else next(iter(self._segments))
+        row = self._row(0, "warm up", question, segment)
+        largest = max(1, min(MAX_WARMUP_ROWS, self._max_forward_tokens // row.length))
+        for size in range(1, largest + 1):
+            self._forward([row] * size)

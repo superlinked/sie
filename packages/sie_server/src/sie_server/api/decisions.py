@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from dataclasses import dataclass
 from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
@@ -14,6 +15,7 @@ from pydantic import BaseModel, Field
 from sie_server.api import systemone
 from sie_server.api.helpers import openai_error_response, read_bounded_request_body
 from sie_server.api.routing import error_code, fallback_refusal, remote_routing
+from sie_server.types.inputs import Item
 from sie_server.types.lora import LORA_SELECTION_FIELDS, InvalidLoraSelectionError, split_lora_selection
 
 router = APIRouter(prefix="/v1", tags=["openai-compat"], dependencies=[Depends(remote_routing)])
@@ -24,19 +26,45 @@ MAX_CHOICES = 255
 MAX_MESSAGES = 4096
 MAX_FIELD_CHARS = 1_048_576
 MAX_SAFETY_IDENTIFIER_CHARS = 128
+MAX_INPUTS = 1024
+MAX_SEGMENT_CHARS = 128
 PROBABILITY_TOLERANCE = 1e-4
 
 
 class DecisionRequest(BaseModel):
     model: str = Field(description="SIE decision model id, for example fastino/GLiNER2.5-Decide.")
-    input: str | list[dict[str, Any]] = Field(description="Text or text-only messages, in conversation order.")
-    questions: list[dict[str, Any]] = Field(
+    input: str | list[dict[str, Any]] | None = Field(
+        default=None,
+        description="Text or text-only messages, in conversation order. Exactly one of input and inputs.",
+    )
+    inputs: list[dict[str, Any]] | None = Field(
+        default=None,
+        min_length=1,
+        max_length=MAX_INPUTS,
+        description=(
+            "Fixed-question models only: inputs scored in one request, each "
+            '{"input": <text or messages>, "segment"?: <kind of content>}; the response has one entry per '
+            "input in results."
+        ),
+    )
+    segment: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=MAX_SEGMENT_CHARS,
+        description=(
+            "Fixed-question models only: the kind of content of input, one of the model's segments. Required "
+            "by a model that defines segments; a question whose label does not apply is answered not_applicable."
+        ),
+    )
+    questions: list[dict[str, Any]] | None = Field(
+        default=None,
         min_length=1,
         max_length=MAX_QUESTIONS,
         description=(
             "Predicate, choice, or score questions, in answer order. A model whose questions are fixed by its "
             "weights reads each question's name, which must be one of its labels, and does not read "
-            "instructions, which are then optional."
+            "instructions, which are then optional; for such a model questions may be omitted, meaning every "
+            "question that applies."
         ),
     )
     safety_identifier: str | None = Field(default=None, max_length=128)
@@ -62,7 +90,14 @@ class DecisionUsage(BaseModel):
 
 class DecisionResponse(BaseModel):
     model: str
-    answers: list[dict[str, Any]]
+    version: str | None = Field(
+        default=None, description="Fixed-question models with a versioned scoring config: the weights' version id."
+    )
+    answers: list[dict[str, Any]] | None = Field(default=None, description="For input: one answer per question.")
+    results: list[dict[str, Any]] | None = Field(
+        default=None,
+        description='For inputs: one entry per input in request order, {"answers": [...]} or {"error": {...}}.',
+    )
     usage: DecisionUsage
 
 
@@ -84,13 +119,29 @@ def _fields(value: dict[str, Any], allowed: set[str], param: str) -> None:
             raise invalid("unsupported field", f"{param}.{key}" if param else key, code="unsupported_field")
 
 
-def _input(value: Any) -> str | list[dict[str, Any]]:
+def _common(body: dict[str, Any]) -> str:
+    try:
+        split_lora_selection(body)
+    except InvalidLoraSelectionError as exc:
+        raise invalid(str(exc), "lora_adapter") from exc
+    model = _text(body.get("model"), "model")
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", model) is None or ".." in model:
+        raise invalid("invalid model id", "model")
+    if body.get("safety_identifier") is not None:
+        identifier = _text(body["safety_identifier"], "safety_identifier")
+        if len(identifier) > MAX_SAFETY_IDENTIFIER_CHARS:
+            raise invalid("must contain at most 128 characters", "safety_identifier")
+    return model
+
+
+def _input(value: Any, param: str = "input") -> str | list[dict[str, Any]]:
     if isinstance(value, str):
         return value
     if not isinstance(value, list) or not 1 <= len(value) <= MAX_MESSAGES:
-        raise invalid(f"must be text or 1 to {MAX_MESSAGES} text messages", "input")
+        raise invalid(f"must be text or 1 to {MAX_MESSAGES} text messages", param)
+    base = param
     for index, message in enumerate(value):
-        param = f"input[{index}]"
+        param = f"{base}[{index}]"
         if not isinstance(message, dict):
             raise invalid("must be a message object", param)
         message = cast("dict[str, Any]", message)
@@ -128,13 +179,8 @@ def _description(value: str | bool, description: str | None, *, typed: bool = Fa
     return f"{label}: {description}" if description else label
 
 
-def normalize_request(
-    body: Any, *, fixed_questions: bool = False
-) -> tuple[systemone.SystemOneRequest, list[dict[str, Any]]]:
+def normalize_request(body: Any) -> tuple[systemone.SystemOneRequest, list[dict[str, Any]]]:
     """Validate the public contract and preserve ordered, typed option identities.
-
-    For a model whose questions are fixed by its weights (``fixed_questions``), a question's
-    ``name`` is forwarded to the model and its ``instructions`` are optional and not forwarded.
 
     Raises:
         HTTPException: An unsupported or invalid request field.
@@ -142,17 +188,7 @@ def normalize_request(
     if not isinstance(body, dict):
         raise invalid("request body must be a JSON object")
     _fields(body, {"model", "input", "questions", "safety_identifier", *LORA_SELECTION_FIELDS}, "")
-    try:
-        split_lora_selection(body)
-    except InvalidLoraSelectionError as exc:
-        raise invalid(str(exc), "lora_adapter") from exc
-    model = _text(body.get("model"), "model")
-    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", model) is None or ".." in model:
-        raise invalid("invalid model id", "model")
-    if body.get("safety_identifier") is not None:
-        identifier = _text(body["safety_identifier"], "safety_identifier")
-        if len(identifier) > MAX_SAFETY_IDENTIFIER_CHARS:
-            raise invalid("must contain at most 128 characters", "safety_identifier")
+    model = _common(body)
     state = _input(body.get("input"))
     questions = body.get("questions")
     if not isinstance(questions, list) or not 1 <= len(questions) <= MAX_QUESTIONS:
@@ -168,15 +204,10 @@ def normalize_request(
             raise invalid("must be predicate, choice, or score", f"{param}.type")
         extra = {"choices"} if kind == "choice" else ({"levels"} if kind == "score" else set())
         _fields(question, {"type", "name", "instructions"} | extra, param)
-        normalized: dict[str, Any] = {"type": "noul" if kind == "predicate" else kind}
-        if not fixed_questions or "instructions" in question:
-            instructions = _text(question.get("instructions"), f"{param}.instructions")
-            if not fixed_questions:
-                normalized["instructions"] = instructions
+        instructions = _text(question.get("instructions"), f"{param}.instructions")
         if "name" in question:
-            name = _text(question["name"], f"{param}.name")
-            if fixed_questions:
-                normalized["name"] = name
+            _text(question["name"], f"{param}.name")
+        normalized: dict[str, Any] = {"type": "noul" if kind == "predicate" else kind, "instructions": instructions}
         if kind in ("choice", "score"):
             field = "choices" if kind == "choice" else "levels"
             options = question.get(field)
@@ -290,6 +321,202 @@ def response_from_systemone(body: dict[str, Any], questions: list[dict[str, Any]
     }
 
 
+@dataclass(frozen=True)
+class FixedRequest:
+    """A validated request to a model whose questions are fixed by its weights."""
+
+    model: str
+    items: list[dict[str, Any]]
+    output_schema: dict[str, Any]
+    names: list[str]
+    omitted: bool
+    batch: bool
+    lora: dict[str, Any]
+
+
+def _segment(value: Any, param: str) -> str:
+    if not isinstance(value, str) or not 1 <= len(value) <= MAX_SEGMENT_CHARS:
+        raise invalid(f"must be a string of 1 to {MAX_SEGMENT_CHARS} characters", param)
+    return value
+
+
+def _item(state: str | list[dict[str, Any]], segment: str | None) -> dict[str, Any]:
+    item: dict[str, Any] = {"text": state} if isinstance(state, str) else {"metadata": {"state": state}}
+    if segment is not None:
+        item.setdefault("metadata", {})["segment"] = segment
+    return item
+
+
+def normalize_fixed_request(body: Any, labels: tuple[str, ...]) -> FixedRequest:
+    """Validate a request to a model whose questions are fixed by its weights.
+
+    Such a model answers predicate questions selected by ``name``, one of its ``labels``;
+    ``instructions`` are optional and not read. ``questions`` may be omitted, meaning every
+    question that applies. ``inputs`` scores several texts in one request, each with its own
+    ``segment``; ``segment`` goes with ``input`` for one text.
+
+    Raises:
+        HTTPException: An unsupported or invalid request field.
+    """
+    if not isinstance(body, dict):
+        raise invalid("request body must be a JSON object")
+    allowed = {"model", "input", "inputs", "segment", "questions", "safety_identifier", *LORA_SELECTION_FIELDS}
+    _fields(body, allowed, "")
+    model = _common(body)
+    if ("input" in body) == ("inputs" in body):
+        raise invalid("supply either input or inputs", "input")
+    items: list[dict[str, Any]] = []
+    if "inputs" in body:
+        if "segment" in body:
+            raise invalid("set segment on each entry of inputs", "segment")
+        entries = body["inputs"]
+        if not isinstance(entries, list) or not 1 <= len(entries) <= MAX_INPUTS:
+            raise invalid(f"must contain 1 to {MAX_INPUTS} inputs", "inputs")
+        for index, entry in enumerate(entries):
+            param = f"inputs[{index}]"
+            if not isinstance(entry, dict):
+                raise invalid("must be an object with input and an optional segment", param)
+            entry = cast("dict[str, Any]", entry)
+            _fields(entry, {"input", "segment"}, param)
+            state = _input(entry.get("input"), f"{param}.input")
+            segment = _segment(entry["segment"], f"{param}.segment") if "segment" in entry else None
+            items.append(_item(state, segment))
+    else:
+        state = _input(body.get("input"))
+        items.append(_item(state, _segment(body["segment"], "segment") if "segment" in body else None))
+    names: list[str] = []
+    if "questions" not in body:
+        if not labels:
+            raise invalid(f"must contain 1 to {MAX_QUESTIONS} questions", "questions")
+        names = list(labels)
+    else:
+        questions = body["questions"]
+        if not isinstance(questions, list) or not 1 <= len(questions) <= MAX_QUESTIONS:
+            raise invalid(f"must contain 1 to {MAX_QUESTIONS} questions", "questions")
+        for index, question in enumerate(questions):
+            param = f"questions[{index}]"
+            if not isinstance(question, dict):
+                raise invalid("must be a question object", param)
+            question = cast("dict[str, Any]", question)
+            if question.get("type") != "predicate":
+                raise invalid("this model answers predicate questions only", f"{param}.type")
+            _fields(question, {"type", "name", "instructions"}, param)
+            if "instructions" in question:
+                _text(question["instructions"], f"{param}.instructions")
+            name = _text(question.get("name"), f"{param}.name")
+            if name not in labels:
+                raise invalid(f"unknown question name; this model answers {list(labels)}", f"{param}.name")
+            names.append(name)
+    return FixedRequest(
+        model=model,
+        items=items,
+        output_schema={f"question_{index}": {"type": "noul", "name": name} for index, name in enumerate(names)},
+        names=names,
+        omitted="questions" not in body,
+        batch="inputs" in body,
+        lora={key: body[key] for key in LORA_SELECTION_FIELDS if key in body},
+    )
+
+
+class ItemRefusedError(Exception):
+    """The model refused the only input of a request."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code, self.message = code, message
+
+
+def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, input_tokens: int) -> dict[str, Any]:
+    """Render per-input extract results in request and question order.
+
+    An input the model could not read is answered ``input_error``; it becomes that input's
+    error, or the request's when it is the only input. A ``not_applicable`` answer is dropped when ``questions`` were omitted. Every answer of a
+    versioned model carries the version of the weights, which must agree.
+
+    Raises:
+        ItemRefusedError: The model refused the only input of a single-input request.
+        ValueError: The model returned an invalid answer.
+        KeyError: A required answer field is absent.
+        TypeError: The model returned an invalid answer shape.
+    """
+    if len(results) != len(request.items):
+        raise ValueError("decision result count does not match the inputs")
+    versions: set[str] = set()
+    rendered: list[dict[str, Any]] = []
+    for result in results:
+        failure = result.get("error") or next(
+            (answer for answer in result["data"].values() if answer.get("type") == "input_error"), None
+        )
+        if failure is not None:
+            code = str(failure.get("code") or "INVALID_INPUT")
+            message = str(failure.get("message") or "invalid input")
+            if not request.batch:
+                raise ItemRefusedError(code, message)
+            rendered.append({"error": {"message": message, "code": code}})
+            continue
+        answers: list[dict[str, Any]] = []
+        for index, name in enumerate(request.names):
+            answer = result["data"][f"question_{index}"]
+            if "version" in answer:
+                if not isinstance(answer["version"], str):
+                    raise TypeError("decision version must be a string")
+                versions.add(answer["version"])
+            kind = answer.get("type")
+            if kind == "not_applicable":
+                if not request.omitted:
+                    answers.append({"type": "not_applicable", "name": name})
+            elif kind == "refusal":
+                answers.append({"type": "refusal", "name": name})
+            elif kind == "noul":
+                answers.append({"type": "predicate", "name": name, "probability": _probability(answer["noul"])})
+            else:
+                raise ValueError("unexpected decision answer type")
+        rendered.append({"answers": answers})
+    if len(versions) > 1:
+        raise ValueError("decision answers disagree on the model version")
+    if type(input_tokens) is not int or input_tokens < 0:
+        raise ValueError("invalid input token count")
+    body: dict[str, Any] = {"model": request.model}
+    if versions:
+        body["version"] = versions.pop()
+    if request.batch:
+        body["results"] = rendered
+    else:
+        body["answers"] = rendered[0]["answers"]
+    body["usage"] = {
+        "input_tokens": input_tokens,
+        "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+        "output_tokens": 0,
+        "output_tokens_details": {"reasoning_tokens": 0},
+        "total_tokens": input_tokens,
+    }
+    return body
+
+
+async def _fixed_decisions(request: FixedRequest, http_request: Request, x_machine_profile: str | None) -> JSONResponse:
+    items: list[tuple[Item, list[str | int]]] = [
+        (
+            Item(text=item.get("text"), metadata=item.get("metadata")),
+            [f"inputs[{index}].input"] if request.batch else ["state"],
+        )
+        for index, item in enumerate(request.items)
+    ]
+    results, tokens, headers = await systemone.decision_extract(
+        http_request, x_machine_profile, request.model, items, request.output_schema, request.lora
+    )
+    try:
+        body = response_from_extract(results, request, tokens or 0)
+    except ItemRefusedError as exc:
+        raise HTTPException(
+            400, {"message": exc.message, "type": "invalid_request_error", "param": "input", "code": exc.code}
+        ) from exc
+    except (ArithmeticError, AttributeError, LookupError, TypeError, ValueError) as exc:
+        raise HTTPException(
+            500, {"message": "model returned an invalid decision result", "code": "INTERNAL_ERROR"}
+        ) from exc
+    return JSONResponse(body, headers=headers)
+
+
 def _translate_error(error: HTTPException) -> HTTPException:
     detail = error.detail
     if isinstance(detail, list) and detail:
@@ -333,10 +560,14 @@ async def decisions(
             parsed = json.loads(raw)
         except (ValueError, UnicodeDecodeError, RecursionError) as exc:
             raise invalid("request body must be valid JSON") from exc
-        fixed = isinstance(parsed, dict) and systemone.is_fixed_question_model(
-            http_request.app.state.registry, parsed.get("model")
+        labels = (
+            systemone.fixed_question_labels(http_request.app.state.registry, parsed.get("model"))
+            if isinstance(parsed, dict)
+            else None
         )
-        request, questions = normalize_request(parsed, fixed_questions=fixed)
+        if labels is not None:
+            return await _fixed_decisions(normalize_fixed_request(parsed, labels), http_request, x_machine_profile)
+        request, questions = normalize_request(parsed)
         try:
             response = await systemone._system_one(request, http_request, x_machine_profile)
             body = response_from_systemone(json.loads(bytes(response.body)), questions)

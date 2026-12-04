@@ -177,13 +177,19 @@ def _is_decision_model(config: ModelConfig) -> bool:
     )
 
 
-def is_fixed_question_model(registry: Any, model: Any) -> bool:
-    """Whether ``model`` is a served decision model whose questions are fixed by its weights."""
+def fixed_question_labels(registry: Any, model: Any) -> tuple[str, ...] | None:
+    """The question names of a served decision model whose questions are fixed by its weights.
+
+    ``None`` for any other model, including one that is not served. The names are the
+    ``labels`` of the profile, in their configured order.
+    """
     if not isinstance(model, str) or not registry.has_model(model):
-        return False
-    return any(
-        profile.adapter_path in FIXED_QUESTION_ADAPTERS for profile in registry.get_config(model).profiles.values()
-    )
+        return None
+    for profile in registry.get_config(model).profiles.values():
+        if profile.adapter_path in FIXED_QUESTION_ADAPTERS:
+            labels = (profile.adapter_options.loadtime or {}).get("labels") if profile.adapter_options else None
+            return tuple(labels) if isinstance(labels, Mapping) else ()
+    return None
 
 
 def normalize_questions(questions: Mapping[str, Any]) -> dict[str, Any]:
@@ -459,3 +465,97 @@ async def _system_one(
         headers = ResponseBuilder.build_headers(timing)
         headers.update(route.headers())
         return JSONResponse(content=body.model_dump(), headers=headers)
+
+
+async def decision_extract(
+    http_request: Request,
+    x_machine_profile: str | None,
+    model: str,
+    items: list[tuple[Item, list[str | int]]],
+    output_schema: dict[str, Any],
+    lora_fields: dict[str, Any],
+) -> tuple[list[dict[str, Any]], int | None, dict[str, str]]:
+    """Run one ``extract`` of several items with a decision model, as ``/v1/systemone`` runs one.
+
+    ``items`` pairs each item with the request location its size error names. Returns the
+    per-item results (an item the model refused carries its ``error``), the counted input
+    tokens and the response headers.
+
+    Raises:
+        HTTPException: A request the model cannot answer, or a failed inference.
+    """
+    validate_machine_profile_header(x_machine_profile)
+    check_sdk_version(http_request)
+
+    with tracer.start_as_current_span("decisions") as span:
+        span.set_attribute("model", model)
+        registry = http_request.app.state.registry
+        ModelStateChecker(registry, model, span).check_exists()
+
+        config = registry.get_config(model)
+        if not _is_decision_model(config):
+            span.set_attribute("error", "unsupported_operation")
+            raise _invalid(
+                f"Model '{model}' does not answer typed questions. Use a decision model such as "
+                "fastino/GLiNER2.5-Decide or convaiinnovations/laya-typed-decisions.",
+                ["model"],
+            )
+
+        for item, loc in items:
+            if size_error := item_size_error(item, "state"):
+                raise _invalid(size_error, loc)
+
+        request_options = {"overflow_policy": "error", **lora_fields}
+        options = resolve_runtime_options(config, request_options, span)
+        route = await route_request(http_request, model, span, queued_items=len(items), request_options=request_options)
+        error_handler = InferenceErrorHandler(
+            model,
+            "extract",
+            span,
+            oom_retry_after_s=oom_retry_after_from_registry(registry),
+            profile="default",
+            item_count=len(items),
+        )
+        try:
+            worker_result = await _extract_via_worker(
+                registry, route.key, [item for item, _ in items], output_schema=output_schema, options=options
+            )
+        except QueueFullError as e:
+            raise error_handler.handle_queue_full(e) from e
+        except InputTooLongError as e:
+            raise error_handler.handle_input_too_long(e) from e
+        except ValueError as e:
+            raise error_handler.handle_value_error(e) from e
+        except Exception as e:
+            raise error_handler.handle_inference_error(e, "Decision") from e
+
+        output = cast("ExtractOutput", worker_result.output)
+        results = ExtractHandler.format_output(output)
+        if len(results) != len(items):
+            raise error_handler.handle_inference_error(
+                RuntimeError("model returned the wrong number of results"), "Decision"
+            )
+        refused = [result for result in results if result.get("error") is not None]
+        if refused:
+            span.set_attribute("error", _error_code(refused[0]["error"]) or ErrorCode.INVALID_INPUT.value)
+
+        counted_tokens = validated_total(output.input_token_counts, len(items))
+        if counted_tokens is None:
+            logger.warning("Model %s reported no input token count for a decision request", model)
+        timing = worker_result.timing
+        if worker_telemetry_enabled() and len(refused) < len(items):
+            worker_telemetry().item_completed(
+                operation="extract",
+                outcome="success",
+                model=model,
+                profile="default",
+                duration_s=timing.total_ms / 1000.0,
+                item_count=len(items) - len(refused),
+                tokenization_s=timing.tokenization_ms / 1000.0,
+                inference_s=timing.inference_ms / 1000.0,
+                postprocessing_s=timing.postprocessing_ms / 1000.0,
+                units={} if counted_tokens is None else {"input_tokens": counted_tokens},
+            )
+        headers = ResponseBuilder.build_headers(timing)
+        headers.update(route.headers())
+        return results, counted_tokens, headers

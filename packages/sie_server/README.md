@@ -137,6 +137,72 @@ Use a GPU with enough memory for the approximately 52 GB BF16 checkpoint plus
 inference activations. This model uses native forward passes, not generation,
 and has no runtime LoRA or image support in this adapter.
 
+### Label-token decisions (fixed-question models)
+
+`sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter` serves a causal
+LM fine-tuned so that the next-token logits of a few label tokens after a fixed
+prompt score a fixed set of policies. It runs on the `sglang-cu130` bundle and
+scores every label of an input in one forward; an `extract` batch is one engine
+call, bounded by the profile's `max_forward_tokens` (the engine's own
+`--max-prefill-tokens` can be set in `extra_launch_args`). The worker sends
+batches of every size up to that bound before it reports ready.
+
+The model YAML holds what does not change between retrains:
+
+```yaml
+adapter_path: sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter
+adapter_options:
+  loadtime:
+    prompt_template: "Message: {text}\nLabel:"   # exactly one {text} slot
+    labels: {spam: " A", harassment: " B", violence: " C"}
+    none_label: " N"          # optional
+    scoring: softmax          # or sigmoid: each label against none_label
+    max_forward_tokens: 16384
+    extra_launch_args: [--quantization, fp8]
+```
+
+A `decision_config.json` in the checkpoint directory holds what is refitted on
+every retrain, so one directory is one version:
+
+```json
+{
+  "format_id": "label-token-scoring-v1",
+  "version": "policy-2026-12-01",
+  "calibration": {"harassment": {"scale": 0.8, "bias": -0.2}},
+  "segments": {"chat": ["spam", "harassment"], "comment": ["spam", "harassment", "violence"]}
+}
+```
+
+`calibration` maps a label's log-odds `z` to `sigmoid(scale * z + bias)`; it may
+live in the YAML instead when the checkpoint has none. With `segments`, every
+input names its kind of content, and a label outside it is answered
+`not_applicable` and left out of the softmax.
+
+On `/v1/decisions` a question's `name` selects its label and `instructions` are
+optional. `questions` may be omitted, meaning every question that applies;
+`segment` goes with `input`, and `inputs` scores up to 1,024 texts in one request,
+each with its own `segment`. The response carries the checkpoint's `version`
+and, for `inputs`, one entry per input in `results`; an input the model cannot
+read gets its own `error` without failing the others. Other decision models
+refuse `segment` and `inputs` and keep requiring `instructions`.
+
+The native `extract` primitive takes the same model: the segment rides in each
+item's metadata, and each answer carries the `version`.
+
+```python
+from sie_sdk import SIEClient
+
+client = SIEClient("http://localhost:8080")
+results = client.extract(
+    "acme/policy-classifier",
+    [
+        {"text": "Buy cheap watches now!", "metadata": {"segment": "comment"}},
+        {"text": "You are awful.", "metadata": {"segment": "chat"}},
+    ],
+    output_schema={"spam": {"type": "noul"}, "harassment": {"type": "noul"}},
+)
+```
+
 ### LightOnOCR-3 extraction
 
 `sie_server.adapters.lighton_ocr.adapter:LightOnOCR3Adapter` supports the

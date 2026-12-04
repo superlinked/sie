@@ -296,99 +296,6 @@
           "total_tokens": 42
         }
       }
-    },
-    {
-      "name": "fixed_question_names_reach_the_model",
-      "fixed_questions": true,
-      "request": {
-        "model": "acme/policy-classifier",
-        "input": "Buy cheap watches now, limited offer!",
-        "questions": [
-          {
-            "type": "predicate",
-            "name": "spam"
-          },
-          {
-            "type": "predicate",
-            "name": "harassment",
-            "instructions": "Not read by a model whose questions are fixed by its weights."
-          },
-          {
-            "type": "predicate",
-            "name": "spam"
-          }
-        ]
-      },
-      "systemone": {
-        "model": "acme/policy-classifier",
-        "state": "Buy cheap watches now, limited offer!",
-        "questions": {
-          "question_0": {
-            "type": "noul",
-            "name": "spam"
-          },
-          "question_1": {
-            "type": "noul",
-            "name": "harassment"
-          },
-          "question_2": {
-            "type": "noul",
-            "name": "spam"
-          }
-        }
-      },
-      "native_answers": {
-        "question_0": {
-          "type": "noul",
-          "noul": 0.92,
-          "answer": true,
-          "confidence": 0.92
-        },
-        "question_1": {
-          "type": "noul",
-          "noul": 0.03,
-          "answer": false,
-          "confidence": 0.97
-        },
-        "question_2": {
-          "type": "noul",
-          "noul": 0.92,
-          "answer": true,
-          "confidence": 0.92
-        }
-      },
-      "response": {
-        "model": "acme/policy-classifier",
-        "answers": [
-          {
-            "type": "predicate",
-            "name": "spam",
-            "probability": 0.92
-          },
-          {
-            "type": "predicate",
-            "name": "harassment",
-            "probability": 0.03
-          },
-          {
-            "type": "predicate",
-            "name": "spam",
-            "probability": 0.92
-          }
-        ],
-        "usage": {
-          "input_tokens": 42,
-          "input_tokens_details": {
-            "cached_tokens": 0,
-            "cache_write_tokens": 0
-          },
-          "output_tokens": 0,
-          "output_tokens_details": {
-            "reasoning_tokens": 0
-          },
-          "total_tokens": 42
-        }
-      }
     }
   ],
   "invalid_requests": [
@@ -566,11 +473,558 @@
       "param": "model"
     },
     {
-      "name": "fixed_question_name_not_text",
-      "fixed_questions": true,
+      "name": "segment_needs_a_fixed_question_model",
       "request": {
         "model": "m",
-        "input": "hello",
+        "input": "hi",
+        "segment": "chat",
+        "questions": [
+          {
+            "type": "predicate",
+            "instructions": "OK?"
+          }
+        ]
+      },
+      "param": "segment"
+    },
+    {
+      "name": "inputs_need_a_fixed_question_model",
+      "request": {
+        "model": "m",
+        "inputs": [
+          {
+            "input": "hi"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "instructions": "OK?"
+          }
+        ]
+      },
+      "param": "inputs"
+    },
+    {
+      "name": "questions_omitted_need_a_fixed_question_model",
+      "request": {
+        "model": "m",
+        "input": "hi"
+      },
+      "param": "questions"
+    }
+  ],
+  "fixed_requests": [
+    {
+      "name": "names_reach_the_model_and_instructions_are_optional",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "input": "Buy cheap watches now, limited offer!",
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          },
+          {
+            "type": "predicate",
+            "name": "harassment",
+            "instructions": "Not read by a model whose questions are fixed by its weights."
+          },
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "Buy cheap watches now, limited offer!"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          },
+          "question_1": {
+            "type": "noul",
+            "name": "harassment"
+          },
+          "question_2": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {
+            "question_0": {
+              "type": "noul",
+              "noul": 0.92,
+              "answer": true,
+              "confidence": 0.92
+            },
+            "question_1": {
+              "type": "noul",
+              "noul": 0.03,
+              "answer": false,
+              "confidence": 0.97
+            },
+            "question_2": {
+              "type": "noul",
+              "noul": 0.92,
+              "answer": true,
+              "confidence": 0.92
+            }
+          }
+        }
+      ],
+      "input_tokens": 42,
+      "response": {
+        "model": "acme/policy-classifier",
+        "answers": [
+          {
+            "type": "predicate",
+            "name": "spam",
+            "probability": 0.92
+          },
+          {
+            "type": "predicate",
+            "name": "harassment",
+            "probability": 0.03
+          },
+          {
+            "type": "predicate",
+            "name": "spam",
+            "probability": 0.92
+          }
+        ],
+        "usage": {
+          "input_tokens": 42,
+          "input_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "output_tokens": 0,
+          "output_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "total_tokens": 42
+        }
+      }
+    },
+    {
+      "name": "segment_marks_questions_not_applicable_and_returns_the_version",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "input": "You are awful.",
+        "segment": "chat",
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "harassment"
+          },
+          {
+            "type": "predicate",
+            "name": "violence"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "You are awful.",
+            "metadata": {
+              "segment": "chat"
+            }
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "harassment"
+          },
+          "question_1": {
+            "type": "noul",
+            "name": "violence"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {
+            "question_0": {
+              "type": "noul",
+              "noul": 0.81,
+              "answer": true,
+              "confidence": 0.81,
+              "version": "policy-2026-12-01"
+            },
+            "question_1": {
+              "type": "not_applicable",
+              "version": "policy-2026-12-01"
+            }
+          }
+        }
+      ],
+      "input_tokens": 12,
+      "response": {
+        "model": "acme/policy-classifier",
+        "version": "policy-2026-12-01",
+        "answers": [
+          {
+            "type": "predicate",
+            "name": "harassment",
+            "probability": 0.81
+          },
+          {
+            "type": "not_applicable",
+            "name": "violence"
+          }
+        ],
+        "usage": {
+          "input_tokens": 12,
+          "input_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "output_tokens": 0,
+          "output_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "total_tokens": 12
+        }
+      }
+    },
+    {
+      "name": "omitted_questions_answer_every_question_that_applies",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "input": "You are awful.",
+        "segment": "chat"
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "You are awful.",
+            "metadata": {
+              "segment": "chat"
+            }
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          },
+          "question_1": {
+            "type": "noul",
+            "name": "harassment"
+          },
+          "question_2": {
+            "type": "noul",
+            "name": "violence"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {
+            "question_0": {
+              "type": "noul",
+              "noul": 0.02,
+              "answer": false,
+              "confidence": 0.98,
+              "version": "policy-2026-12-01"
+            },
+            "question_1": {
+              "type": "noul",
+              "noul": 0.81,
+              "answer": true,
+              "confidence": 0.81,
+              "version": "policy-2026-12-01"
+            },
+            "question_2": {
+              "type": "not_applicable",
+              "version": "policy-2026-12-01"
+            }
+          }
+        }
+      ],
+      "input_tokens": 12,
+      "response": {
+        "model": "acme/policy-classifier",
+        "version": "policy-2026-12-01",
+        "answers": [
+          {
+            "type": "predicate",
+            "name": "spam",
+            "probability": 0.02
+          },
+          {
+            "type": "predicate",
+            "name": "harassment",
+            "probability": 0.81
+          }
+        ],
+        "usage": {
+          "input_tokens": 12,
+          "input_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "output_tokens": 0,
+          "output_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "total_tokens": 12
+        }
+      }
+    },
+    {
+      "name": "inputs_answer_in_order_and_one_refused_input_keeps_the_others",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "Buy cheap watches now!",
+            "segment": "comment"
+          },
+          {
+            "input": "x",
+            "segment": "email"
+          },
+          {
+            "input": "You are awful.",
+            "segment": "chat"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          },
+          {
+            "type": "predicate",
+            "name": "violence"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "Buy cheap watches now!",
+            "metadata": {
+              "segment": "comment"
+            }
+          },
+          {
+            "text": "x",
+            "metadata": {
+              "segment": "email"
+            }
+          },
+          {
+            "text": "You are awful.",
+            "metadata": {
+              "segment": "chat"
+            }
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          },
+          "question_1": {
+            "type": "noul",
+            "name": "violence"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {
+            "question_0": {
+              "type": "noul",
+              "noul": 0.95,
+              "answer": true,
+              "confidence": 0.95,
+              "version": "policy-2026-12-01"
+            },
+            "question_1": {
+              "type": "noul",
+              "noul": 0.01,
+              "answer": false,
+              "confidence": 0.99,
+              "version": "policy-2026-12-01"
+            }
+          }
+        },
+        {
+          "data": {
+            "question_0": {
+              "type": "input_error",
+              "code": "INVALID_INPUT",
+              "message": "Unknown segment 'email'; the model's segments are ['chat', 'comment']"
+            },
+            "question_1": {
+              "type": "input_error",
+              "code": "INVALID_INPUT",
+              "message": "Unknown segment 'email'; the model's segments are ['chat', 'comment']"
+            }
+          }
+        },
+        {
+          "data": {
+            "question_0": {
+              "type": "noul",
+              "noul": 0.02,
+              "answer": false,
+              "confidence": 0.98,
+              "version": "policy-2026-12-01"
+            },
+            "question_1": {
+              "type": "not_applicable",
+              "version": "policy-2026-12-01"
+            }
+          }
+        }
+      ],
+      "input_tokens": 30,
+      "response": {
+        "model": "acme/policy-classifier",
+        "version": "policy-2026-12-01",
+        "results": [
+          {
+            "answers": [
+              {
+                "type": "predicate",
+                "name": "spam",
+                "probability": 0.95
+              },
+              {
+                "type": "predicate",
+                "name": "violence",
+                "probability": 0.01
+              }
+            ]
+          },
+          {
+            "error": {
+              "message": "Unknown segment 'email'; the model's segments are ['chat', 'comment']",
+              "code": "INVALID_INPUT"
+            }
+          },
+          {
+            "answers": [
+              {
+                "type": "predicate",
+                "name": "spam",
+                "probability": 0.02
+              },
+              {
+                "type": "not_applicable",
+                "name": "violence"
+              }
+            ]
+          }
+        ],
+        "usage": {
+          "input_tokens": 30,
+          "input_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "output_tokens": 0,
+          "output_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "total_tokens": 30
+        }
+      }
+    },
+    {
+      "name": "the_only_input_refused_is_a_request_error",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "input": "hi",
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "hi"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {
+            "question_0": {
+              "type": "input_error",
+              "code": "INVALID_INPUT",
+              "message": "This model needs a segment, one of ['chat', 'comment']"
+            }
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "refused": {
+        "code": "INVALID_INPUT",
+        "message": "This model needs a segment, one of ['chat', 'comment']"
+      }
+    }
+  ],
+  "fixed_invalid_requests": [
+    {
+      "name": "name_not_text",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "m",
+        "input": "hi",
         "questions": [
           {
             "type": "predicate",
@@ -581,11 +1035,52 @@
       "param": "questions[0].name"
     },
     {
-      "name": "fixed_question_instructions_not_text",
-      "fixed_questions": true,
+      "name": "name_missing",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
       "request": {
         "model": "m",
-        "input": "hello",
+        "input": "hi",
+        "questions": [
+          {
+            "type": "predicate"
+          }
+        ]
+      },
+      "param": "questions[0].name"
+    },
+    {
+      "name": "unknown_name",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "m",
+        "input": "hi",
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "fraud"
+          }
+        ]
+      },
+      "param": "questions[0].name"
+    },
+    {
+      "name": "instructions_not_text",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "m",
+        "input": "hi",
         "questions": [
           {
             "type": "predicate",
@@ -595,6 +1090,239 @@
         ]
       },
       "param": "questions[0].instructions"
+    },
+    {
+      "name": "choice_question",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "m",
+        "input": "hi",
+        "questions": [
+          {
+            "type": "choice",
+            "name": "spam",
+            "choices": [
+              {
+                "value": "a"
+              },
+              {
+                "value": "b"
+              }
+            ]
+          }
+        ]
+      },
+      "param": "questions[0].type"
+    },
+    {
+      "name": "input_and_inputs",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "m",
+        "input": "hi",
+        "inputs": [
+          {
+            "input": "hi"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "param": "input"
+    },
+    {
+      "name": "no_input",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "m",
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "param": "input"
+    },
+    {
+      "name": "segment_beside_inputs",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "m",
+        "inputs": [
+          {
+            "input": "hi"
+          }
+        ],
+        "segment": "chat",
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "param": "segment"
+    },
+    {
+      "name": "empty_inputs",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "m",
+        "inputs": [],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "param": "inputs"
+    },
+    {
+      "name": "inputs_entry_field",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "m",
+        "inputs": [
+          {
+            "input": "hi",
+            "priority": 1
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "param": "inputs[0].priority"
+    },
+    {
+      "name": "inputs_entry_media",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "m",
+        "inputs": [
+          {
+            "input": [
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "input_image",
+                    "image_url": "https://example.com/a.png"
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "param": "inputs[0].input[0].content[0].type"
+    },
+    {
+      "name": "segment_not_text",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "m",
+        "input": "hi",
+        "segment": 3,
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "param": "segment"
+    },
+    {
+      "name": "entry_segment_empty",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "m",
+        "inputs": [
+          {
+            "input": "hi",
+            "segment": ""
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "param": "inputs[0].segment"
+    },
+    {
+      "name": "backend_field",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "m",
+        "input": "hi",
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ],
+        "temperature": 0
+      },
+      "param": "temperature"
     }
   ]
 }

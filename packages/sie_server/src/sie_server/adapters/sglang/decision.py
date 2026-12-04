@@ -27,6 +27,8 @@ class SGLangDecisionAdapter(DecisionBatchAdapter):
     spec: ClassVar[AdapterSpec] = AdapterSpec(inputs=("text",), outputs=("json",), unload_fields=("_tokenizer",))
     requires_main_thread = False
     manages_own_load_timeout = True
+    # Checkpoint files beyond the tokenizer that ``load`` reads.
+    _checkpoint_files: ClassVar[tuple[str, ...]] = ()
 
     def __init__(
         self,
@@ -106,10 +108,12 @@ class SGLangDecisionAdapter(DecisionBatchAdapter):
                 "vocab.json",
                 "merges.txt",
                 "chat_template*",
+                *self._checkpoint_files,
             ),
         )
         install_transformers_security_fixes()
         tokenizer = AutoTokenizer.from_pretrained(str(directory), local_files_only=True, trust_remote_code=False)
+        self._configure(directory)
         codes, ids = self._label_tokens(tokenizer)
         try:
             self._engine.load(device)
@@ -119,6 +123,9 @@ class SGLangDecisionAdapter(DecisionBatchAdapter):
             self.unload()
             raise
         self._tokenizer, self._codes, self._code_ids, self._device = tokenizer, codes, ids, device
+
+    def _configure(self, directory: Path) -> None:
+        """Read checkpoint-side configuration before the engine starts."""
 
     def _label_tokens(self, tokenizer: Any) -> tuple[tuple[str, ...], tuple[int, ...]]:
         return knowline.labels(tokenizer)

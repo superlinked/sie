@@ -3035,15 +3035,31 @@ pub struct DecisionRequest {
     /// A text string or 1 to 4096 text-only messages. Roles: user, developer,
     /// system, assistant. User/developer/system parts use input_text; assistant
     /// parts use output_text or refusal. Images, tools, and cache fields fail.
-    pub input: Value,
+    /// Exactly one of `input` and `inputs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Value>,
     /// Ordered predicate, choice, or score questions with instructions and an
     /// optional name. Choices contain 2 to 255 unique string/boolean values;
     /// score levels contain 1 to 10 labels. Both accept optional descriptions.
     /// A model whose questions are fixed by its weights reads each question's
     /// name, which must be one of its labels, and does not read instructions,
-    /// which are then optional.
+    /// which are then optional; for such a model `questions` may be omitted,
+    /// meaning every question that applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(min_items = 1, max_items = 200)]
-    pub questions: Vec<Value>,
+    pub questions: Option<Vec<Value>>,
+    /// Fixed-question models only: 1 to 1024 inputs scored in one request,
+    /// each `{"input": <text or messages>, "segment"?: <kind of content>}`.
+    /// The response then has one entry per input in `results`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(min_items = 1, max_items = 1024)]
+    pub inputs: Option<Vec<Value>>,
+    /// Fixed-question models only: the kind of content of `input`, one of the
+    /// model's segments. Required by a model that defines segments; a question
+    /// whose label does not apply in the segment is answered `not_applicable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(min_length = 1, max_length = 128)]
+    pub segment: Option<String>,
     /// Caller-provided identifier; never used as authenticated identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(max_length = 128)]
@@ -3066,9 +3082,19 @@ pub struct DecisionUsage {
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct DecisionResponse {
     pub model: String,
-    /// One predicate, choice, score, or refusal answer per question. Names are
-    /// echoed, including null for unnamed questions and repeated names.
-    pub answers: Vec<Value>,
+    /// Fixed-question models with a versioned scoring config: the version id
+    /// of the weights that answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// For `input`: one predicate, choice, score, refusal, or `not_applicable`
+    /// answer per question. Names are echoed, including null for unnamed
+    /// questions and repeated names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<Vec<Value>>,
+    /// For `inputs`: one entry per input in request order, `{"answers": [...]}`
+    /// or `{"error": {"message", "code"}}` for an input the model could not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub results: Option<Vec<Value>>,
     pub usage: DecisionUsage,
 }
 

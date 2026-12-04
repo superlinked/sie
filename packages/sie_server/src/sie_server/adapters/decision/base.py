@@ -39,6 +39,7 @@ class Row:
     markers: tuple[int, ...] | None = None
     prefix_length: int | None = None
     temperature: float = 1.0
+    segment: str | None = None
 
     @property
     def question(self) -> Question:
@@ -54,6 +55,9 @@ class DecisionBatchAdapter(BaseAdapter):
 
     _max_seq_length: int
     _max_forward_tokens: int
+    # Rows per engine forward. ``None`` bounds a forward by ``_max_forward_tokens`` alone,
+    # for adapters whose rows are short.
+    max_forward_rows: int | None = MAX_FORWARD_ROWS
     # ``extract_item_costs`` tokenizes once loaded, so async callers run it off the event loop.
     extract_item_costs_tokenizes = True
 
@@ -157,8 +161,8 @@ class DecisionBatchAdapter(BaseAdapter):
             end = start + 1
             while (
                 end < len(rows)
-                and end - start < MAX_FORWARD_ROWS
-                and rows[start].length * (end - start + 1) <= self._max_forward_tokens
+                and (self.max_forward_rows is None or end - start < self.max_forward_rows)
+                and self._forward_tokens(rows[start : end + 1]) <= self._max_forward_tokens
             ):
                 end += 1
             batch = rows[start:end]
@@ -176,6 +180,10 @@ class DecisionBatchAdapter(BaseAdapter):
             errors=errors,
             input_token_counts=counts,
         )
+
+    def _forward_tokens(self, rows: list[Row]) -> int:
+        """Tokens one forward over ``rows`` costs; rows are sorted longest first and padded to it."""
+        return rows[0].length * len(rows)
 
     def extract_item_costs(
         self,

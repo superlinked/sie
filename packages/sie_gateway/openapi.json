@@ -1208,18 +1208,31 @@
         "description": "OpenAI-compatible text decisions. Unsupported fields are rejected.",
         "properties": {
           "input": {
-            "description": "A text string or 1 to 4096 text-only messages. Roles: user, developer,\nsystem, assistant. User/developer/system parts use input_text; assistant\nparts use output_text or refusal. Images, tools, and cache fields fail."
+            "description": "A text string or 1 to 4096 text-only messages. Roles: user, developer,\nsystem, assistant. User/developer/system parts use input_text; assistant\nparts use output_text or refusal. Images, tools, and cache fields fail.\nExactly one of `input` and `inputs`."
+          },
+          "inputs": {
+            "description": "Fixed-question models only: 1 to 1024 inputs scored in one request,\neach `{\"input\": <text or messages>, \"segment\"?: <kind of content>}`.\nThe response then has one entry per input in `results`.",
+            "items": {},
+            "maxItems": 1024,
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "model": {
             "description": "SIE decision model id, e.g. `fastino/GLiNER2.5-Decide`.",
             "type": "string"
           },
           "questions": {
-            "description": "Ordered predicate, choice, or score questions with instructions and an\noptional name. Choices contain 2 to 255 unique string/boolean values;\nscore levels contain 1 to 10 labels. Both accept optional descriptions.\nA model whose questions are fixed by its weights reads each question's\nname, which must be one of its labels, and does not read instructions,\nwhich are then optional.",
+            "description": "Ordered predicate, choice, or score questions with instructions and an\noptional name. Choices contain 2 to 255 unique string/boolean values;\nscore levels contain 1 to 10 labels. Both accept optional descriptions.\nA model whose questions are fixed by its weights reads each question's\nname, which must be one of its labels, and does not read instructions,\nwhich are then optional; for such a model `questions` may be omitted,\nmeaning every question that applies.",
             "items": {},
             "maxItems": 200,
             "minItems": 1,
-            "type": "array"
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "safety_identifier": {
             "description": "Caller-provided identifier; never used as authenticated identity.",
@@ -1228,12 +1241,19 @@
               "string",
               "null"
             ]
+          },
+          "segment": {
+            "description": "Fixed-question models only: the kind of content of `input`, one of the\nmodel's segments. Required by a model that defines segments; a question\nwhose label does not apply in the segment is answered `not_applicable`.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
-          "model",
-          "input",
-          "questions"
+          "model"
         ],
         "type": "object"
       },
@@ -1241,20 +1261,37 @@
         "description": "Ordered OpenAI-style answers retaining boolean/string choice identities.",
         "properties": {
           "answers": {
-            "description": "One predicate, choice, score, or refusal answer per question. Names are\nechoed, including null for unnamed questions and repeated names.",
+            "description": "For `input`: one predicate, choice, score, refusal, or `not_applicable`\nanswer per question. Names are echoed, including null for unnamed\nquestions and repeated names.",
             "items": {},
-            "type": "array"
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "model": {
             "type": "string"
           },
+          "results": {
+            "description": "For `inputs`: one entry per input in request order, `{\"answers\": [...]}`\nor `{\"error\": {\"message\", \"code\"}}` for an input the model could not read.",
+            "items": {},
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "usage": {
             "$ref": "#/components/schemas/DecisionUsage"
+          },
+          "version": {
+            "description": "Fixed-question models with a versioned scoring config: the version id\nof the weights that answered.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
           "model",
-          "answers",
           "usage"
         ],
         "type": "object"

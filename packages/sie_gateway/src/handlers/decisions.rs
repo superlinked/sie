@@ -29,6 +29,8 @@ const MAX_QUESTIONS: usize = 200;
 const MAX_CHOICES: usize = 255;
 const MAX_MESSAGES: usize = 4096;
 const MAX_FIELD_CHARS: usize = 1_048_576;
+const MAX_INPUTS: usize = 1024;
+const MAX_SEGMENT_CHARS: usize = 128;
 const PROBABILITY_TOLERANCE: f64 = 1e-4;
 
 #[derive(Debug)]
@@ -76,7 +78,26 @@ fn fields(value: &Map<String, Value>, allowed: &[&str], param: &str) -> Result<(
     Ok(())
 }
 
-fn validate_input(value: Option<&Value>) -> Result<(), Invalid> {
+fn common(body: &Map<String, Value>) -> Result<&str, Invalid> {
+    let model = text(body.get("model"), "model")?;
+    if !is_valid_compat_model_id(model) {
+        return Err(invalid("invalid model id", "model"));
+    }
+    if let Some(identifier) = body
+        .get("safety_identifier")
+        .filter(|value| !value.is_null())
+    {
+        if text(Some(identifier), "safety_identifier")?.chars().count() > 128 {
+            return Err(invalid(
+                "must contain at most 128 characters",
+                "safety_identifier",
+            ));
+        }
+    }
+    Ok(model)
+}
+
+fn validate_input(value: Option<&Value>, base: &str) -> Result<(), Invalid> {
     if value.is_some_and(Value::is_string) {
         return Ok(());
     }
@@ -86,11 +107,11 @@ fn validate_input(value: Option<&Value>) -> Result<(), Invalid> {
         .ok_or_else(|| {
             invalid(
                 format!("must be text or 1 to {MAX_MESSAGES} text messages"),
-                "input",
+                base,
             )
         })?;
     for (index, message) in messages.iter().enumerate() {
-        let param = format!("input[{index}]");
+        let param = format!("{base}[{index}]");
         let message = message
             .as_object()
             .ok_or_else(|| invalid("must be a message object", &param))?;
@@ -161,14 +182,7 @@ fn validate_input(value: Option<&Value>) -> Result<(), Invalid> {
 }
 
 /// The native request and the original question array needed to render answers.
-///
-/// For a model whose questions are fixed by its weights (`fixed_questions`), a
-/// question's `name` is forwarded to the model and its `instructions` are
-/// optional and not forwarded.
-fn normalize_request(
-    parsed: &Value,
-    fixed_questions: bool,
-) -> Result<(Value, Vec<Value>), Invalid> {
+fn normalize_request(parsed: &Value) -> Result<(Value, Vec<Value>), Invalid> {
     let body = parsed
         .as_object()
         .ok_or_else(|| invalid("request body must be a JSON object", ""))?;
@@ -185,22 +199,8 @@ fn normalize_request(
         ],
         "",
     )?;
-    let model = text(body.get("model"), "model")?;
-    if !is_valid_compat_model_id(model) {
-        return Err(invalid("invalid model id", "model"));
-    }
-    if let Some(identifier) = body
-        .get("safety_identifier")
-        .filter(|value| !value.is_null())
-    {
-        if text(Some(identifier), "safety_identifier")?.chars().count() > 128 {
-            return Err(invalid(
-                "must contain at most 128 characters",
-                "safety_identifier",
-            ));
-        }
-    }
-    validate_input(body.get("input"))?;
+    let model = common(body)?;
+    validate_input(body.get("input"), "input")?;
     let questions = body
         .get("questions")
         .and_then(Value::as_array)
@@ -232,22 +232,17 @@ fn normalize_request(
             allowed.push("levels");
         }
         fields(question, &allowed, &param)?;
-        let mut normalized = json!({"type": if kind == "predicate" { "noul" } else { kind }});
-        if !fixed_questions || question.contains_key("instructions") {
-            let instructions = text(
-                question.get("instructions"),
-                &format!("{param}.instructions"),
-            )?;
-            if !fixed_questions {
-                normalized["instructions"] = json!(instructions);
-            }
-        }
+        let instructions = text(
+            question.get("instructions"),
+            &format!("{param}.instructions"),
+        )?;
         if let Some(name) = question.get("name") {
-            let name = text(Some(name), &format!("{param}.name"))?;
-            if fixed_questions {
-                normalized["name"] = json!(name);
-            }
+            text(Some(name), &format!("{param}.name"))?;
         }
+        let mut normalized = json!({
+            "type": if kind == "predicate" { "noul" } else { kind },
+            "instructions": instructions,
+        });
         if kind != "predicate" {
             let (field, minimum, maximum) = if kind == "choice" {
                 ("choices", 2, MAX_CHOICES)
@@ -325,6 +320,283 @@ fn normalize_request(
     let mut request = json!({"model": model, "state": body["input"], "questions": native});
     request.as_object_mut().unwrap().extend(selectors);
     Ok((request, questions.clone()))
+}
+
+/// A validated request to a model whose questions are fixed by its weights.
+#[derive(Debug)]
+struct FixedRequest {
+    model: String,
+    items: Vec<Value>,
+    output_schema: Map<String, Value>,
+    names: Vec<String>,
+    omitted: bool,
+    batch: bool,
+    selectors: Map<String, Value>,
+}
+
+fn segment(value: &Value, param: &str) -> Result<String, Invalid> {
+    value
+        .as_str()
+        .filter(|segment| (1..=MAX_SEGMENT_CHARS).contains(&segment.chars().count()))
+        .map(str::to_string)
+        .ok_or_else(|| {
+            invalid(
+                format!("must be a string of 1 to {MAX_SEGMENT_CHARS} characters"),
+                param,
+            )
+        })
+}
+
+fn native_item(state: &Value, segment: Option<String>) -> Value {
+    let mut item = if state.is_string() {
+        json!({"text": state})
+    } else {
+        json!({"metadata": {"state": state}})
+    };
+    if let Some(segment) = segment {
+        match item.get_mut("metadata").and_then(Value::as_object_mut) {
+            Some(metadata) => {
+                metadata.insert("segment".into(), json!(segment));
+            }
+            None => item["metadata"] = json!({"segment": segment}),
+        }
+    }
+    item
+}
+
+/// Validate a request to a model whose questions are fixed by its weights.
+///
+/// Such a model answers predicate questions selected by `name`, one of its
+/// `labels`; `instructions` are optional and not read. `questions` may be
+/// omitted, meaning every question that applies. `inputs` scores several texts
+/// in one request, each with its own `segment`; `segment` goes with `input`
+/// for one text.
+fn normalize_fixed_request(parsed: &Value, labels: &[String]) -> Result<FixedRequest, Invalid> {
+    let body = parsed
+        .as_object()
+        .ok_or_else(|| invalid("request body must be a JSON object", ""))?;
+    fields(
+        body,
+        &[
+            "model",
+            "input",
+            "inputs",
+            "segment",
+            "questions",
+            "safety_identifier",
+            "lora_adapter",
+            "lora",
+            "lora_id",
+        ],
+        "",
+    )?;
+    let selectors =
+        super::lora::selectors(body).map_err(|error| invalid(error.message, error.field))?;
+    let model = common(body)?;
+    if body.contains_key("input") == body.contains_key("inputs") {
+        return Err(invalid("supply either input or inputs", "input"));
+    }
+    let mut items = Vec::new();
+    if let Some(entries) = body.get("inputs") {
+        if body.contains_key("segment") {
+            return Err(invalid("set segment on each entry of inputs", "segment"));
+        }
+        let entries = entries
+            .as_array()
+            .filter(|entries| (1..=MAX_INPUTS).contains(&entries.len()))
+            .ok_or_else(|| invalid(format!("must contain 1 to {MAX_INPUTS} inputs"), "inputs"))?;
+        for (index, entry) in entries.iter().enumerate() {
+            let param = format!("inputs[{index}]");
+            let entry = entry.as_object().ok_or_else(|| {
+                invalid(
+                    "must be an object with input and an optional segment",
+                    &param,
+                )
+            })?;
+            fields(entry, &["input", "segment"], &param)?;
+            validate_input(entry.get("input"), &format!("{param}.input"))?;
+            let segment = entry
+                .get("segment")
+                .map(|value| segment(value, &format!("{param}.segment")))
+                .transpose()?;
+            items.push(native_item(&entry["input"], segment));
+        }
+    } else {
+        validate_input(body.get("input"), "input")?;
+        let segment = body
+            .get("segment")
+            .map(|value| segment(value, "segment"))
+            .transpose()?;
+        items.push(native_item(&body["input"], segment));
+    }
+    let mut names = Vec::new();
+    match body.get("questions") {
+        None => {
+            if labels.is_empty() {
+                return Err(invalid(
+                    format!("must contain 1 to {MAX_QUESTIONS} questions"),
+                    "questions",
+                ));
+            }
+            names = labels.to_vec();
+        }
+        Some(questions) => {
+            let questions = questions
+                .as_array()
+                .filter(|questions| (1..=MAX_QUESTIONS).contains(&questions.len()))
+                .ok_or_else(|| {
+                    invalid(
+                        format!("must contain 1 to {MAX_QUESTIONS} questions"),
+                        "questions",
+                    )
+                })?;
+            for (index, question) in questions.iter().enumerate() {
+                let param = format!("questions[{index}]");
+                let question = question
+                    .as_object()
+                    .ok_or_else(|| invalid("must be a question object", &param))?;
+                if question.get("type").and_then(Value::as_str) != Some("predicate") {
+                    return Err(invalid(
+                        "this model answers predicate questions only",
+                        &format!("{param}.type"),
+                    ));
+                }
+                fields(question, &["type", "name", "instructions"], &param)?;
+                if let Some(instructions) = question.get("instructions") {
+                    text(Some(instructions), &format!("{param}.instructions"))?;
+                }
+                let name = text(question.get("name"), &format!("{param}.name"))?;
+                if !labels.iter().any(|label| label == name) {
+                    return Err(invalid(
+                        format!("unknown question name; this model answers {labels:?}"),
+                        &format!("{param}.name"),
+                    ));
+                }
+                names.push(name.to_string());
+            }
+        }
+    }
+    let output_schema = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            (
+                format!("question_{index}"),
+                json!({"type": "noul", "name": name}),
+            )
+        })
+        .collect();
+    Ok(FixedRequest {
+        model: model.to_string(),
+        items,
+        output_schema,
+        names,
+        omitted: !body.contains_key("questions"),
+        batch: body.contains_key("inputs"),
+        selectors,
+    })
+}
+
+/// How a fixed-question extract result renders, or why it cannot.
+#[derive(Debug)]
+enum FixedRendering {
+    Body(Value),
+    /// The model refused the only input of a single-input request.
+    Refused(String, String),
+}
+
+/// Render per-input extract results in request and question order. An input
+/// the model could not read is answered `input_error`; it becomes that input's
+/// error, or the request's when it is the only input. A `not_applicable`
+/// answer is dropped when `questions` were omitted. Every
+/// answer of a versioned model carries the version of the weights, which must
+/// agree.
+fn response_from_fixed_extract(
+    results: &[Value],
+    request: &FixedRequest,
+    input_tokens: u64,
+) -> Result<FixedRendering, &'static str> {
+    if results.len() != request.items.len() {
+        return Err("decision result count does not match the inputs");
+    }
+    let mut version: Option<&str> = None;
+    let mut rendered = Vec::with_capacity(results.len());
+    for result in results {
+        let refusal = result["data"].as_object().and_then(|answers| {
+            answers
+                .values()
+                .find(|answer| answer["type"] == "input_error")
+        });
+        if let Some(failure) = result
+            .get("error")
+            .filter(|error| !error.is_null())
+            .or(refusal)
+        {
+            let code = failure
+                .get("code")
+                .and_then(Value::as_str)
+                .filter(|code| !code.is_empty())
+                .unwrap_or("INVALID_INPUT");
+            let message = failure
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|message| !message.is_empty())
+                .unwrap_or("invalid input");
+            if !request.batch {
+                return Ok(FixedRendering::Refused(code.into(), message.into()));
+            }
+            rendered.push(json!({"error": {"message": message, "code": code}}));
+            continue;
+        }
+        let mut answers = Vec::with_capacity(request.names.len());
+        for (index, name) in request.names.iter().enumerate() {
+            let answer = result["data"]
+                .get(format!("question_{index}"))
+                .and_then(Value::as_object)
+                .ok_or("missing decision answer")?;
+            if let Some(answered) = answer.get("version") {
+                let answered = answered
+                    .as_str()
+                    .ok_or("decision version must be a string")?;
+                if version.is_some_and(|version| version != answered) {
+                    return Err("decision answers disagree on the model version");
+                }
+                version = Some(answered);
+            }
+            match answer.get("type").and_then(Value::as_str) {
+                Some("not_applicable") => {
+                    if !request.omitted {
+                        answers.push(json!({"type": "not_applicable", "name": name}));
+                    }
+                }
+                Some("refusal") => answers.push(json!({"type": "refusal", "name": name})),
+                Some("noul") => answers.push(json!({
+                    "type": "predicate", "name": name,
+                    "probability": probability(answer.get("noul").unwrap_or(&Value::Null))?,
+                })),
+                _ => return Err("unexpected decision answer type"),
+            }
+        }
+        rendered.push(json!({"answers": answers}));
+    }
+    let mut body = Map::new();
+    body.insert("model".into(), json!(request.model));
+    if let Some(version) = version {
+        body.insert("version".into(), json!(version));
+    }
+    if request.batch {
+        body.insert("results".into(), Value::Array(rendered));
+    } else {
+        body.insert("answers".into(), rendered.swap_remove(0)["answers"].take());
+    }
+    body.insert(
+        "usage".into(),
+        json!({
+            "input_tokens": input_tokens, "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+            "output_tokens": 0, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": input_tokens,
+        }),
+    );
+    Ok(FixedRendering::Body(Value::Object(body)))
 }
 
 fn probability(value: &Value) -> Result<f64, &'static str> {
@@ -521,6 +793,68 @@ async fn translate_response(response: Response, questions: &[Value]) -> Response
     }
 }
 
+/// `/v1/decisions` for a model whose questions are fixed by its weights: one
+/// native `extract` of every input.
+async fn fixed_decisions(
+    state: Arc<AppState>,
+    parts: axum::http::request::Parts,
+    parsed: &Value,
+    labels: &[String],
+) -> Response {
+    let request = match normalize_fixed_request(parsed, labels) {
+        Ok(request) => request,
+        Err(error) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                &error.message,
+                error.param.as_deref(),
+                error.code,
+            )
+        }
+    };
+    super::proxy::check_sdk_version(&parts.headers);
+    let mut options = request.selectors.clone();
+    options.insert("overflow_policy".into(), json!("error"));
+    let extract = json!({
+        "items": request.items,
+        "params": {"output_schema": request.output_schema, "options": options},
+    });
+    let dispatched = systemone::dispatch_extract(
+        state,
+        &parts.headers,
+        parts.version,
+        parts.extensions,
+        &request.model,
+        &extract,
+    )
+    .await;
+    let (headers, native) = match dispatched {
+        Ok(result) => result,
+        Err(response) => return translate_response(response, &[]).await,
+    };
+    let mut carrier = Response::new(Body::empty());
+    *carrier.headers_mut() = headers;
+    let (response_parts, _) = carrier.into_parts();
+    let results = native
+        .get("items")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    // The queued extract reply carries no `usage`; metered deployments report
+    // units in `X-SIE-Units-*` headers instead.
+    let input_tokens = native["usage"]["input_tokens"].as_u64().unwrap_or(0);
+    match response_from_fixed_extract(results, &request, input_tokens) {
+        Ok(FixedRendering::Body(body)) => {
+            copy_response_parts(response_parts, Json(body).into_response())
+        }
+        Ok(FixedRendering::Refused(code, message)) => copy_response_parts(
+            response_parts,
+            api_error(StatusCode::BAD_REQUEST, &message, Some("input"), &code),
+        ),
+        Err(_) => translation_fault(response_parts, "format_decisions"),
+    }
+}
+
 #[utoipa::path(
     post, path = "/v1/decisions", tag = "inference",
     description = "OpenAI-compatible text decisions over SIE decision models. Answers 1 to 200 ordered predicate, choice, or score questions; choices preserve string and boolean values. Supports text or text-only messages. Images, tools, cache options, and backend fields are rejected. Oversized model inputs are refused rather than truncated.",
@@ -561,12 +895,15 @@ pub async fn proxy_decisions(State(state): State<Arc<AppState>>, req: Request) -
             )
         }
     };
-    let fixed_questions = parsed
+    let labels = parsed
         .get("model")
         .and_then(Value::as_str)
         .filter(|model| is_valid_compat_model_id(model))
-        .is_some_and(|model| systemone::is_fixed_question_model(&state, model, &parts.extensions));
-    let (native, questions) = match normalize_request(&parsed, fixed_questions) {
+        .and_then(|model| systemone::fixed_question_labels(&state, model, &parts.extensions));
+    if let Some(labels) = labels {
+        return fixed_decisions(state, parts, &parsed, &labels).await;
+    }
+    let (native, questions) = match normalize_request(&parsed) {
         Ok(value) => value,
         Err(error) => {
             return api_error(
@@ -667,7 +1004,7 @@ mod tests {
             for value in [Value::Null, json!("org/legal")] {
                 let mut body = predicate_request();
                 body[field] = value.clone();
-                let (native, _) = normalize_request(&body, false).unwrap();
+                let (native, _) = normalize_request(&body).unwrap();
                 let request = super::super::systemone::normalize_request(&native).unwrap();
                 assert_eq!(
                     super::super::systemone::extract_body(&request)["params"]["options"][field],
@@ -678,7 +1015,7 @@ mod tests {
         let mut conflict = predicate_request();
         conflict["lora_adapter"] = Value::Null;
         conflict["lora"] = json!("legal");
-        assert!(normalize_request(&conflict, false).is_err());
+        assert!(normalize_request(&conflict).is_err());
     }
 
     async fn assert_lora_error_fields(path: &str, base: Value, status: StatusCode) {
@@ -781,8 +1118,7 @@ mod tests {
     #[test]
     fn shared_fixtures_pin_request_and_response_parity() {
         for case in fixture()["requests"].as_array().unwrap() {
-            let fixed = case["fixed_questions"].as_bool().unwrap_or(false);
-            let (native, questions) = normalize_request(&case["request"], fixed).unwrap();
+            let (native, questions) = normalize_request(&case["request"]).unwrap();
             assert_eq!(native, case["systemone"], "{}", case["name"]);
             let body = json!({"model": native["model"], "answers": case["native_answers"], "usage": {"input_tokens": 42}});
             assert_close(
@@ -791,8 +1127,7 @@ mod tests {
             );
         }
         for case in fixture()["invalid_requests"].as_array().unwrap() {
-            let fixed = case["fixed_questions"].as_bool().unwrap_or(false);
-            let error = normalize_request(&case["request"], fixed).unwrap_err();
+            let error = normalize_request(&case["request"]).unwrap_err();
             assert_eq!(
                 error.param.as_deref(),
                 case["param"].as_str(),
@@ -812,7 +1147,7 @@ mod tests {
         ] {
             let mut body = predicate_request();
             body[field] = Value::Null;
-            let error = normalize_request(&body, false).unwrap_err();
+            let error = normalize_request(&body).unwrap_err();
             assert_eq!(error.param.as_deref(), Some(field));
             assert_eq!(error.code, "unsupported_field");
         }
@@ -837,10 +1172,7 @@ mod tests {
             let mut body = predicate_request();
             body[field] = value;
             assert_eq!(
-                normalize_request(&body, false)
-                    .unwrap_err()
-                    .param
-                    .as_deref(),
+                normalize_request(&body).unwrap_err().param.as_deref(),
                 Some(field)
             );
         }
@@ -853,11 +1185,11 @@ mod tests {
         ] {
             let mut body = predicate_request();
             body["questions"] = json!([question]);
-            assert!(normalize_request(&body, false).is_err());
+            assert!(normalize_request(&body).is_err());
         }
         let mut body = predicate_request();
         body["safety_identifier"] = json!("é".repeat(128));
-        assert!(normalize_request(&body, false).is_ok());
+        assert!(normalize_request(&body).is_ok());
     }
 
     #[test]
@@ -869,7 +1201,7 @@ mod tests {
         ] {
             let mut body = predicate_request();
             body["input"] = input.clone();
-            assert_eq!(normalize_request(&body, false).unwrap().0["state"], input);
+            assert_eq!(normalize_request(&body).unwrap().0["state"], input);
         }
         for input in [
             json!([{ "role": "tool", "content": "untrusted" }]),
@@ -881,7 +1213,7 @@ mod tests {
         ] {
             let mut body = predicate_request();
             body["input"] = input;
-            assert!(normalize_request(&body, false).is_err());
+            assert!(normalize_request(&body).is_err());
         }
     }
 
@@ -889,7 +1221,7 @@ mod tests {
     fn invalid_native_answers_are_not_delivered() {
         let cases = fixture();
         let case = &cases["requests"][0];
-        let (_, questions) = normalize_request(&case["request"], false).unwrap();
+        let (_, questions) = normalize_request(&case["request"]).unwrap();
         let valid =
             json!({"model": "m", "answers": case["native_answers"], "usage": {"input_tokens": 42}});
         for value in [
@@ -935,20 +1267,15 @@ mod tests {
     #[tokio::test]
     async fn registered_route_dispatches_native_extract_and_preserves_answer_order() {
         for case in fixture()["requests"].as_array().unwrap() {
-            let gateway = TestGateway::new(&[LOCAL_DECISION_MODEL, FIXED_QUESTION_MODEL]).await;
+            let gateway = TestGateway::new(&[LOCAL_DECISION_MODEL]).await;
             gateway
-                .add_verified_worker("local-1", LOCAL_LANE, &["acme/decide", "acme/policy"])
+                .add_verified_worker("local-1", LOCAL_LANE, &["acme/decide"])
                 .await;
             gateway
                 .dispatcher
                 .return_extract_data(case["native_answers"].clone());
-            let model = if case["fixed_questions"].as_bool().unwrap_or(false) {
-                "acme/policy"
-            } else {
-                "acme/decide"
-            };
             let mut body = case["request"].clone();
-            body["model"] = json!(model);
+            body["model"] = json!("acme/decide");
             let router = create_router(
                 Arc::clone(&gateway.state),
                 Arc::clone(&gateway.state.config),
@@ -957,12 +1284,12 @@ mod tests {
             assert_eq!(response.status(), StatusCode::OK);
             let body = body_json(response).await;
             assert_close(&body["answers"], &case["response"]["answers"]);
-            assert_eq!(body["model"], model);
+            assert_eq!(body["model"], "acme/decide");
             assert_eq!(body["usage"]["input_tokens"], 0);
             assert_eq!(body["usage"]["total_tokens"], 0);
             let dispatched = gateway.dispatcher.dispatched();
             assert_eq!(dispatched.len(), 1);
-            assert_eq!(dispatched[0].model, model);
+            assert_eq!(dispatched[0].model, "acme/decide");
             assert_eq!(dispatched[0].endpoint, "extract");
         }
     }
@@ -976,71 +1303,199 @@ profiles:
   default:
     adapter_path: sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter
     max_batch_tokens: 8192
+    adapter_options:
+      loadtime:
+        prompt_template: \"Message: {text}\\nLabel:\"
+        labels: {violence: \" C\", spam: \" A\", harassment: \" B\"}
 ";
 
+    #[test]
+    fn shared_fixtures_pin_fixed_question_parity() {
+        for case in fixture()["fixed_requests"].as_array().unwrap() {
+            let labels: Vec<String> = serde_json::from_value(case["labels"].clone()).unwrap();
+            let request = normalize_fixed_request(&case["request"], &labels).unwrap();
+            assert_eq!(
+                json!(request.items),
+                case["extract"]["items"],
+                "{}",
+                case["name"]
+            );
+            assert_eq!(
+                Value::Object(request.output_schema.clone()),
+                case["extract"]["output_schema"],
+                "{}",
+                case["name"]
+            );
+            let rendered = response_from_fixed_extract(
+                case["native_results"].as_array().unwrap(),
+                &request,
+                case["input_tokens"].as_u64().unwrap(),
+            )
+            .unwrap();
+            let body = match rendered {
+                FixedRendering::Body(body) => body,
+                FixedRendering::Refused(code, message) => {
+                    assert_eq!(
+                        json!({"code": code, "message": message}),
+                        case["refused"],
+                        "{}",
+                        case["name"]
+                    );
+                    continue;
+                }
+            };
+            assert_close(&body, &case["response"]);
+            let keys: Vec<_> = body.as_object().unwrap().keys().collect();
+            let expected: Vec<_> = case["response"].as_object().unwrap().keys().collect();
+            assert_eq!(keys, expected, "{}", case["name"]);
+        }
+        for case in fixture()["fixed_invalid_requests"].as_array().unwrap() {
+            let labels: Vec<String> = serde_json::from_value(case["labels"].clone()).unwrap();
+            let error = normalize_fixed_request(&case["request"], &labels).unwrap_err();
+            assert_eq!(
+                error.param.as_deref(),
+                case["param"].as_str(),
+                "{}",
+                case["name"]
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_question_results_that_cannot_be_delivered_are_errors() {
+        let labels = vec!["spam".to_string()];
+        let single = normalize_fixed_request(
+            &json!({"model": "m", "input": "hi", "questions": [{"type": "predicate", "name": "spam"}]}),
+            &labels,
+        )
+        .unwrap();
+        for results in [
+            json!([]),
+            json!([{"data": {}}]),
+            json!([{"data": {"question_0": {"type": "noul", "noul": 1.5}}}]),
+            json!([{"data": {"question_0": {"type": "choice"}}}]),
+            json!([{"data": {"question_0": {"type": "noul", "noul": 0.5, "version": 3}}}]),
+        ] {
+            assert!(response_from_fixed_extract(results.as_array().unwrap(), &single, 0).is_err());
+        }
+        let batch = normalize_fixed_request(
+            &json!({"model": "m", "inputs": [{"input": "a"}, {"input": "b"}]}),
+            &labels,
+        )
+        .unwrap();
+        let results = json!([
+            {"data": {"question_0": {"type": "noul", "noul": 0.5, "version": "a"}}},
+            {"data": {"question_0": {"type": "noul", "noul": 0.5, "version": "b"}}},
+        ]);
+        assert!(response_from_fixed_extract(results.as_array().unwrap(), &batch, 0).is_err());
+        let refused =
+            json!([{"data": {}, "error": {"code": "INPUT_TOO_LONG", "message": "too long"}}]);
+        assert!(matches!(
+            response_from_fixed_extract(refused.as_array().unwrap(), &single, 0),
+            Ok(FixedRendering::Refused(code, message)) if code == "INPUT_TOO_LONG" && message == "too long"
+        ));
+    }
+
     #[tokio::test]
-    async fn only_fixed_question_models_take_names_without_instructions() {
+    async fn fixed_question_models_run_one_extract_of_every_input() {
         let mut gateway = TestGateway::new(&[LOCAL_DECISION_MODEL, FIXED_QUESTION_MODEL]).await;
         gateway
             .add_verified_worker("local-1", LOCAL_LANE, &["acme/decide", "acme/policy"])
             .await;
         gateway.add_model_alias("policy", "acme/policy");
         let none = axum::http::Extensions::new();
-        assert!(systemone::is_fixed_question_model(
-            &gateway.state,
-            "acme/policy",
-            &none
-        ));
-        assert!(systemone::is_fixed_question_model(
-            &gateway.state,
-            "policy",
-            &none
-        ));
-        assert!(!systemone::is_fixed_question_model(
-            &gateway.state,
-            "acme/decide",
-            &none
-        ));
-        assert!(!systemone::is_fixed_question_model(
-            &gateway.state,
-            "acme/missing",
-            &none
-        ));
-        let named = json!([{"type": "predicate", "name": "spam"}]);
-        for (model, status) in [
-            ("acme/policy", StatusCode::OK),
-            ("policy", StatusCode::OK),
-            ("acme/decide", StatusCode::BAD_REQUEST),
-            ("acme/missing", StatusCode::BAD_REQUEST),
-        ] {
-            gateway
-                .dispatcher
-                .return_extract_data(json!({"question_0": {"type": "noul", "noul": 0.25}}));
-            let body = json!({"model": model, "input": "hi", "questions": named});
-            let response = proxy_decisions(State(Arc::clone(&gateway.state)), request(body)).await;
-            assert_eq!(response.status(), status, "{model}");
-            let body = body_json(response).await;
-            if status == StatusCode::OK {
-                assert_eq!(body["answers"][0]["name"], "spam");
-                assert_eq!(body["answers"][0]["probability"], 0.25);
-            } else {
-                assert_eq!(
-                    body["error"]["param"], "questions[0].instructions",
-                    "{model}"
-                );
-            }
-        }
-        assert_eq!(gateway.dispatcher.dispatched().len(), 2);
-        gateway.install_policy(Arc::new(RequireCaller));
-        assert!(!systemone::is_fixed_question_model(
-            &gateway.state,
-            "acme/policy",
-            &none
-        ));
-        let body = json!({"model": "acme/policy", "input": "hi", "questions": named});
+        assert_eq!(
+            systemone::fixed_question_labels(&gateway.state, "policy", &none),
+            Some(vec![
+                "violence".to_string(),
+                "spam".to_string(),
+                "harassment".to_string()
+            ])
+        );
+        assert_eq!(
+            systemone::fixed_question_labels(&gateway.state, "acme/decide", &none),
+            None
+        );
+        assert_eq!(
+            systemone::fixed_question_labels(&gateway.state, "acme/missing", &none),
+            None
+        );
+        gateway.dispatcher.return_extract_data(json!({
+            "question_0": {"type": "noul", "noul": 0.25, "version": "v7"},
+            "question_1": {"type": "not_applicable", "version": "v7"},
+            "question_2": {"type": "noul", "noul": 0.5, "version": "v7"},
+        }));
+        let body = json!({"model": "policy", "input": "hi", "segment": "chat"});
+        let response = proxy_decisions(State(Arc::clone(&gateway.state)), request(body)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(response).await,
+            json!({
+                "model": "policy", "version": "v7",
+                "answers": [
+                    {"type": "predicate", "name": "violence", "probability": 0.25},
+                    {"type": "predicate", "name": "harassment", "probability": 0.5},
+                ],
+                "usage": {
+                    "input_tokens": 0, "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+                    "output_tokens": 0, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 0,
+                },
+            })
+        );
+        let questions = json!([{"type": "predicate", "name": "violence"}, {"type": "predicate", "name": "spam"}]);
+        let body = json!({"model": "acme/policy", "inputs": [{"input": "a"}, {"input": "b", "segment": "chat"}], "questions": questions});
+        let response = proxy_decisions(State(Arc::clone(&gateway.state)), request(body)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["results"].as_array().unwrap().len(), 2);
+        assert_eq!(body["results"][1]["answers"][1]["type"], "not_applicable");
+        let dispatched = gateway.dispatcher.dispatched();
+        assert_eq!(dispatched.len(), 2);
+        assert!(dispatched
+            .iter()
+            .all(|work| work.endpoint == "extract" && work.model == "acme/policy"));
+        let refusal = json!({"type": "input_error", "code": "INVALID_INPUT", "message": "This model needs a segment"});
+        gateway.dispatcher.return_extract_data(json!({
+            "question_0": refusal, "question_1": refusal, "question_2": refusal,
+        }));
+        let body = json!({"model": "acme/policy", "input": "hi"});
         let response = proxy_decisions(State(Arc::clone(&gateway.state)), request(body)).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(gateway.dispatcher.dispatched().len(), 2);
+        assert_eq!(
+            body_json(response).await["error"],
+            json!({
+                "message": "This model needs a segment", "type": "invalid_request_error",
+                "param": "input", "code": "INVALID_INPUT",
+            })
+        );
+        for (body, param) in [
+            (
+                json!({"model": "acme/decide", "input": "hi", "questions": [{"type": "predicate", "name": "spam"}]}),
+                "questions[0].instructions",
+            ),
+            (
+                json!({"model": "acme/decide", "input": "hi", "segment": "chat", "questions": [{"type": "predicate", "instructions": "ok"}]}),
+                "segment",
+            ),
+            (
+                json!({"model": "acme/decide", "inputs": [{"input": "hi"}], "questions": [{"type": "predicate", "instructions": "ok"}]}),
+                "inputs",
+            ),
+            (
+                json!({"model": "acme/policy", "input": "hi", "questions": [{"type": "predicate", "name": "fraud"}]}),
+                "questions[0].name",
+            ),
+        ] {
+            let response = proxy_decisions(State(Arc::clone(&gateway.state)), request(body)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(body_json(response).await["error"]["param"], param);
+        }
+        gateway.install_policy(Arc::new(RequireCaller));
+        assert_eq!(
+            systemone::fixed_question_labels(&gateway.state, "acme/policy", &none),
+            None
+        );
+        assert_eq!(gateway.dispatcher.dispatched().len(), 3);
     }
 
     #[derive(Clone)]

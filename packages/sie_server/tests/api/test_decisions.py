@@ -38,9 +38,7 @@ def assert_contract(actual, expected):
 
 @pytest.mark.parametrize("case", FIXTURE["requests"], ids=lambda case: case["name"])
 def test_shared_contract(case):
-    request, questions = decisions.normalize_request(
-        case["request"], fixed_questions=case.get("fixed_questions", False)
-    )
+    request, questions = decisions.normalize_request(case["request"])
     assert request.model_dump() == case["systemone"]
     response = decisions.response_from_systemone(
         {"model": request.model, "answers": case["native_answers"], "usage": {"input_tokens": 42}}, questions
@@ -51,7 +49,7 @@ def test_shared_contract(case):
 @pytest.mark.parametrize("case", FIXTURE["invalid_requests"], ids=lambda case: case["name"])
 def test_shared_invalid_contract(case):
     with pytest.raises(HTTPException) as caught:
-        decisions.normalize_request(case["request"], fixed_questions=case.get("fixed_questions", False))
+        decisions.normalize_request(case["request"])
     assert caught.value.status_code == 400
     assert isinstance(caught.value.detail, dict)
     assert caught.value.detail["param"] == case["param"]
@@ -112,8 +110,6 @@ def test_openapi_publishes_optional_nullable_lora_extensions(dispatch):
 
 @pytest.mark.parametrize("case", FIXTURE["invalid_requests"], ids=lambda case: case["name"])
 def test_invalid_request_does_not_dispatch(dispatch, case):
-    if case.get("fixed_questions"):
-        dispatch.registry.get_config.return_value.profiles["default"].adapter_path = FIXED_QUESTION_ADAPTER_PATH
     response = dispatch.client.post("/v1/decisions", json=case["request"])
     assert response.status_code == 400
     assert response.json()["error"]["param"] == case["param"]
@@ -124,28 +120,101 @@ def test_invalid_request_does_not_dispatch(dispatch, case):
 FIXED_QUESTION_ADAPTER_PATH = "sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter"
 
 
-@pytest.mark.parametrize("case", [case for case in FIXTURE["requests"] if case.get("fixed_questions")])
-def test_fixed_question_names_reach_the_model_without_instructions(dispatch, case):
-    dispatch.registry.get_config.return_value.profiles["default"].adapter_path = FIXED_QUESTION_ADAPTER_PATH
-    dispatch.output.data = [copy.deepcopy(case["native_answers"])]
-    response = dispatch.client.post("/v1/decisions", json=case["request"])
-    assert response.status_code == 200, response.text
-    assert_contract(response.json(), case["response"])
-    expected = systemone.normalize_questions(case["systemone"]["questions"])
-    assert dispatch.worker.call_args.kwargs["output_schema"] == expected
+@pytest.mark.parametrize("case", FIXTURE["fixed_requests"], ids=lambda case: case["name"])
+def test_shared_fixed_question_contract(case):
+    request = decisions.normalize_fixed_request(case["request"], tuple(case["labels"]))
+    assert request.items == case["extract"]["items"]
+    assert request.output_schema == case["extract"]["output_schema"]
+    if "refused" in case:
+        with pytest.raises(decisions.ItemRefusedError) as refused:
+            decisions.response_from_extract(case["native_results"], request, case["input_tokens"])
+        assert (refused.value.code, refused.value.message) == (case["refused"]["code"], case["refused"]["message"])
+        return
+    response = decisions.response_from_extract(case["native_results"], request, case["input_tokens"])
+    assert_contract(response, case["response"])
+    assert list(response) == list(case["response"])
+
+
+@pytest.mark.parametrize("case", FIXTURE["fixed_invalid_requests"], ids=lambda case: case["name"])
+def test_shared_fixed_question_invalid_contract(case):
+    with pytest.raises(HTTPException) as caught:
+        decisions.normalize_fixed_request(case["request"], tuple(case["labels"]))
+    assert caught.value.status_code == 400
+    assert caught.value.detail["param"] == case["param"]
+
+
+def fixed_model(dispatch, labels=("spam", "harassment", "violence")):
+    profile = dispatch.registry.get_config.return_value.profiles["default"]
+    profile.adapter_path = FIXED_QUESTION_ADAPTER_PATH
+    profile.adapter_options = AdapterOptions(loadtime={"labels": {name: f" {name.upper()}" for name in labels}})
+
+
+@pytest.mark.parametrize("case", FIXTURE["fixed_requests"], ids=lambda case: case["name"])
+def test_fixed_question_route_runs_one_extract_of_every_input(dispatch, case):
+    fixed_model(dispatch, case["labels"])
+    dispatch.output.data = [result["data"] for result in case["native_results"]]
+    dispatch.output.entities = [[] for _ in case["native_results"]]
+    dispatch.output.errors = [
+        None if "error" not in result else ExtractItemError(**result["error"]) for result in case["native_results"]
+    ]
+    dispatch.output.input_token_counts = [case["input_tokens"]] + [0] * (len(case["native_results"]) - 1)
+    request = case["request"] | {"model": "acme/decide"}
+    response = dispatch.client.post("/v1/decisions", json=request)
+    if "refused" in case:
+        assert response.status_code == 400
+        assert response.json()["error"] == case["refused"] | {"type": "invalid_request_error", "param": "input"}
+    else:
+        assert response.status_code == 200, response.text
+        assert_contract(response.json(), case["response"] | {"model": "acme/decide"})
+    dispatch.worker.assert_awaited_once()
+    args = dispatch.worker.call_args
+    assert [{k: v for k, v in (("text", i.text), ("metadata", i.metadata)) if v is not None} for i in args.args[2]] == (
+        case["extract"]["items"]
+    )
+    assert args.kwargs["output_schema"] == case["extract"]["output_schema"]
+    assert dispatch.route.call_args.kwargs["queued_items"] == len(case["extract"]["items"])
+
+
+def test_fixed_question_single_input_refusal_is_a_400_naming_the_input(dispatch):
+    fixed_model(dispatch)
+    dispatch.output.errors = [ExtractItemError(code="INVALID_INPUT", message="This model needs a segment")]
+    request = {"model": "acme/decide", "input": "hi", "questions": [{"type": "predicate", "name": "spam"}]}
+    response = dispatch.client.post("/v1/decisions", json=request)
+    assert response.status_code == 400
+    assert response.json()["error"] == {
+        "message": "This model needs a segment",
+        "type": "invalid_request_error",
+        "param": "input",
+        "code": "INVALID_INPUT",
+    }
+
+
+@pytest.mark.parametrize("case", FIXTURE["fixed_invalid_requests"], ids=lambda case: case["name"])
+def test_fixed_question_invalid_request_does_not_dispatch(dispatch, case):
+    fixed_model(dispatch, case["labels"])
+    response = dispatch.client.post("/v1/decisions", json=case["request"] | {"model": "acme/decide"})
+    assert response.status_code == 400
+    assert response.json()["error"]["param"] == case["param"]
+    dispatch.worker.assert_not_awaited()
 
 
 @pytest.mark.parametrize("known", [True, False])
-def test_other_models_still_require_instructions_and_do_not_receive_names(dispatch, known):
+def test_other_models_still_require_instructions_and_refuse_the_new_fields(dispatch, known):
     dispatch.registry.has_model.return_value = known
     request = {"model": "acme/decide", "input": "hi", "questions": [{"type": "predicate", "name": "spam"}]}
     response = dispatch.client.post("/v1/decisions", json=request)
     assert response.status_code == 400
     assert response.json()["error"]["param"] == "questions[0].instructions"
+    for field, value in (("segment", "chat"), ("inputs", [{"input": "hi"}])):
+        response = dispatch.client.post("/v1/decisions", json=request | {field: value})
+        assert response.status_code == 400
+        assert response.json()["error"]["param"] == field
     dispatch.worker.assert_not_awaited()
     request["questions"][0]["instructions"] = "Is this spam?"
     dispatch.registry.has_model.return_value = True
-    assert dispatch.client.post("/v1/decisions", json=request).status_code == 200
+    response = dispatch.client.post("/v1/decisions", json=request)
+    assert response.status_code == 200
+    assert set(response.json()) == {"model", "answers", "usage"}
     assert dispatch.worker.call_args.kwargs["output_schema"] == {
         "question_0": {"type": "noul", "instructions": "Is this spam?"}
     }

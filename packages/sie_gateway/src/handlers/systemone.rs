@@ -520,22 +520,146 @@ fn is_decision_model(state: &AppState, model: &str) -> Option<bool> {
     )
 }
 
-/// Whether `model` resolves, for this caller, to a decision model whose
-/// questions are fixed by its weights. A hidden or absent model is not.
-pub(crate) fn is_fixed_question_model(
+/// The question names of the decision model `model` resolves to for this
+/// caller, when its questions are fixed by its weights: the `labels` of its
+/// profile, in their configured order. `None` for any other model, and for a
+/// hidden or absent one.
+pub(crate) fn fixed_question_labels(
     state: &AppState,
     model: &str,
     ext: &axum::http::Extensions,
-) -> bool {
-    resolve_model_and_bundle(state, model, ext)
-        .ok()
-        .and_then(|(resolved, _)| state.model_registry.get_model_info(&resolved))
-        .is_some_and(|entry| {
-            entry
-                .adapter_modules
-                .iter()
-                .any(|module| FIXED_QUESTION_ADAPTER_MODULES.contains(&module.as_str()))
-        })
+) -> Option<Vec<String>> {
+    let (resolved, _) = resolve_model_and_bundle(state, model, ext).ok()?;
+    let entry = state.model_registry.get_model_info(&resolved)?;
+    if !entry
+        .adapter_modules
+        .iter()
+        .any(|module| FIXED_QUESTION_ADAPTER_MODULES.contains(&module.as_str()))
+    {
+        return None;
+    }
+    let labels = [entry.canonical_profile.as_str(), "default"]
+        .iter()
+        .filter_map(|profile| entry.profile_configs.get(*profile))
+        .find_map(|profile| {
+            profile
+                .adapter_options
+                .as_ref()?
+                .get("loadtime")?
+                .get("labels")?
+                .as_object()
+                .cloned()
+        });
+    Some(
+        labels
+            .map(|labels| labels.keys().cloned().collect())
+            .unwrap_or_default(),
+    )
+}
+
+/// Run one native `extract` with a decision model for a compatibility route.
+///
+/// The caller has validated `model` as a compatibility model id. Returns the
+/// worker's response headers and its decoded body, or the response to send,
+/// in the System One error shapes.
+#[allow(clippy::result_large_err)]
+pub(crate) async fn dispatch_extract(
+    state: Arc<AppState>,
+    headers: &HeaderMap,
+    version: axum::http::Version,
+    extensions: axum::http::Extensions,
+    model: &str,
+    extract_body: &Value,
+) -> Result<(HeaderMap, Value), Response> {
+    let (resolved_model, _) = match resolve_model_and_bundle(&state, model, &extensions) {
+        Ok(resolved) => resolved,
+        Err(response) => return Err(translate_error(response).await),
+    };
+    match is_decision_model(&state, &resolved_model) {
+        None => {
+            return Err(api_error(
+                StatusCode::NOT_FOUND,
+                Some("MODEL_NOT_FOUND"),
+                format!("Model '{model}' not found"),
+            ))
+        }
+        Some(false) => {
+            return Err(validation_error(
+                &invalid(
+                    &["model"],
+                    format!(
+                        "Model '{model}' does not answer typed questions. Use a decision model such as \
+                         fastino/GLiNER2.5-Decide or convaiinnovations/laya-typed-decisions."
+                    ),
+                ),
+                None,
+            ))
+        }
+        Some(true) => {}
+    }
+
+    let uri = match compatibility_model_uri("extract", model) {
+        Ok(uri) => uri,
+        Err(message) => return Err(validation_error(&invalid(&["model"], message), None)),
+    };
+    let extract_bytes = match serde_json::to_vec(extract_body) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return Err(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some("INTERNAL_ERROR"),
+                format!("extract body: {error}"),
+            ))
+        }
+    };
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .version(version);
+    for (name, value) in headers.iter() {
+        if is_openai_compat_inner_request_header(name.as_str()) {
+            builder = builder.header(name, value);
+        }
+    }
+    builder = builder
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .header(axum::http::header::ACCEPT, "application/json");
+    let mut inner = match builder.body(Body::from(extract_bytes)) {
+        Ok(request) => request,
+        Err(_) => {
+            return Err(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some("INTERNAL_ERROR"),
+                "failed to build internal extract request",
+            ))
+        }
+    };
+    *inner.extensions_mut() = extensions;
+    inner.extensions_mut().insert(CompatibilityRoute);
+    let response = proxy_request(State(state), inner, "extract").await;
+    if response.status() != StatusCode::OK {
+        return Err(translate_error(response).await);
+    }
+
+    // From here the worker has run and reported its units, so a failure to
+    // render its result is the gateway's: the caller receives no answers and
+    // must not be charged for them. Each arm is marked [`GatewayOwnedFault`].
+    let response_headers = response.headers().clone();
+    match to_bytes(response.into_body(), MAX_RESPONSE_BYTES).await {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(value) => Ok((response_headers, value)),
+            Err(error) => Err(translation_fault(
+                model,
+                "decode_extract_response",
+                format!("extract response is not valid JSON: {error}"),
+            )),
+        },
+        Err(_) => Err(translation_fault(
+            model,
+            "read_extract_response",
+            "failed to read extract response body",
+        )),
+    }
 }
 
 #[utoipa::path(
@@ -584,101 +708,18 @@ pub async fn proxy_systemone(State(state): State<Arc<AppState>>, req: Request) -
     if !is_valid_compat_model_id(&request.model) {
         return validation_error(&invalid(&["model"], "invalid model id"), None);
     }
-    let (resolved_model, _) =
-        match resolve_model_and_bundle(&state, &request.model, &parts.extensions) {
-            Ok(resolved) => resolved,
-            Err(response) => return translate_error(response).await,
-        };
-    match is_decision_model(&state, &resolved_model) {
-        None => {
-            return api_error(
-                StatusCode::NOT_FOUND,
-                Some("MODEL_NOT_FOUND"),
-                format!("Model '{}' not found", request.model),
-            )
-        }
-        Some(false) => {
-            return validation_error(
-                &invalid(
-                    &["model"],
-                    format!(
-                        "Model '{}' does not answer typed questions. Use a decision model such as \
-                         fastino/GLiNER2.5-Decide or convaiinnovations/laya-typed-decisions.",
-                        request.model
-                    ),
-                ),
-                None,
-            )
-        }
-        Some(true) => {}
-    }
-
-    let extract_body = extract_body(&request);
-    let uri = match compatibility_model_uri("extract", &request.model) {
-        Ok(uri) => uri,
-        Err(message) => return validation_error(&invalid(&["model"], message), None),
-    };
-    let extract_bytes = match serde_json::to_vec(&extract_body) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Some("INTERNAL_ERROR"),
-                format!("extract body: {error}"),
-            )
-        }
-    };
-    let mut builder = Request::builder()
-        .method(Method::POST)
-        .uri(uri)
-        .version(parts.version);
-    for (name, value) in headers.iter() {
-        if is_openai_compat_inner_request_header(name.as_str()) {
-            builder = builder.header(name, value);
-        }
-    }
-    builder = builder
-        .header(axum::http::header::CONTENT_TYPE, "application/json")
-        .header(axum::http::header::ACCEPT, "application/json");
-    let mut inner = match builder.body(Body::from(extract_bytes)) {
-        Ok(request) => request,
-        Err(_) => {
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Some("INTERNAL_ERROR"),
-                "failed to build internal extract request",
-            )
-        }
-    };
-    *inner.extensions_mut() = parts.extensions;
-    inner.extensions_mut().insert(CompatibilityRoute);
-    let response = proxy_request(State(state), inner, "extract").await;
-    if response.status() != StatusCode::OK {
-        return translate_error(response).await;
-    }
-
-    // From here the worker has run and reported its units, so a failure to
-    // render its result is the gateway's: the caller receives no answers and
-    // must not be charged for them. Each arm is marked [`GatewayOwnedFault`].
-    let response_headers = response.headers().clone();
-    let native: Value = match to_bytes(response.into_body(), MAX_RESPONSE_BYTES).await {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(value) => value,
-            Err(error) => {
-                return translation_fault(
-                    &request.model,
-                    "decode_extract_response",
-                    format!("extract response is not valid JSON: {error}"),
-                )
-            }
-        },
-        Err(_) => {
-            return translation_fault(
-                &request.model,
-                "read_extract_response",
-                "failed to read extract response body",
-            )
-        }
+    let (response_headers, native) = match dispatch_extract(
+        state,
+        &headers,
+        parts.version,
+        parts.extensions,
+        &request.model,
+        &extract_body(&request),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(response) => return response,
     };
     let mut output = match response_from_extract(&native, &request.model, &request.questions) {
         Ok(Translated::Answers(body)) => (StatusCode::OK, Json(body)).into_response(),
