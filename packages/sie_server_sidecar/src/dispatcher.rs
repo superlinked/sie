@@ -850,11 +850,15 @@ impl Dispatcher {
     /// Let a pull loop's admission limit follow the dispatch widths backends
     /// report, including widths recorded before the loop started.
     pub(crate) fn register_pull_admission(&self, admission: &Arc<PullAdmission>) {
-        admission.grow_to(self.pull_admission_floor.load(Ordering::Acquire));
-        self.pull_admissions
+        // Read the floor under the list lock: a widening that stored a larger
+        // floor before this read is applied here, and one that stores it
+        // after scans the list with this admission already in it.
+        let mut admissions = self
+            .pull_admissions
             .lock()
-            .expect("pull admission list lock poisoned")
-            .push(Arc::downgrade(admission));
+            .expect("pull admission list lock poisoned");
+        admission.grow_to(self.pull_admission_floor.load(Ordering::Acquire));
+        admissions.push(Arc::downgrade(admission));
     }
 
     fn widen_pull_admission(&self, limit: usize) {
