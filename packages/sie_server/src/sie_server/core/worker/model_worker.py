@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 from sie_server.adapters.base import released_bytes
+from sie_server.adapters.lora import LoraUnavailableError
 from sie_server.core.adaptive_batching import (
     AdaptiveBatchController,
     AdaptiveBatchState,
@@ -791,16 +792,27 @@ class ModelWorker:
         adapter: a batch's LoRA can be a profile's declared source that its
         callers never sent.
         """
-        model = self._model_name or "unknown"
-        logger.warning("LoRA '%s' cannot be made active on model '%s': %s", lora, model, error)
-        retry_after_s = None
-        if lora is not None and self._registry_callbacks is not None and self._model_name is not None:
-            retry_after_s = self._registry_callbacks.request_lora_load(self._model_name, lora)
+        make_failure = self._unselectable_lora_failure(lora, error)
         seen: set[int] = set()
         for metadata in batch.metadata:
             if id(metadata) in seen or metadata.future.done():
                 continue
             seen.add(id(metadata))
+            metadata.future.set_exception(make_failure())
+
+    def _unselectable_lora_failure(self, lora: str | None, error: Exception) -> Callable[[], Exception]:
+        """Start reloading ``lora`` if the registry can, and return a factory for the requests' error.
+
+        The error is the retryable :class:`LoraNotReadyError` while the load
+        runs, otherwise :class:`InvalidInputError`, caused by ``error``.
+        """
+        model = self._model_name or "unknown"
+        logger.warning("LoRA '%s' cannot be made active on model '%s': %s", lora, model, error)
+        retry_after_s = None
+        if lora is not None and self._registry_callbacks is not None and self._model_name is not None:
+            retry_after_s = self._registry_callbacks.request_lora_load(self._model_name, lora)
+
+        def make() -> Exception:
             failure: Exception
             if retry_after_s is not None:
                 failure = LoraNotReadyError(
@@ -812,7 +824,9 @@ class ModelWorker:
                     f"The LoRA adapter this request selects is not available on model '{model}'"
                 )
             failure.__cause__ = error
-            metadata.future.set_exception(failure)
+            return failure
+
+        return make
 
     def _register_in_flight(self, batch: FormattedBatch[HasCost, RequestMetadata]) -> _InFlightBatch:
         """Record a batch as in flight and return its registration."""
@@ -1835,13 +1849,22 @@ class ModelWorker:
                 group: tuple[list[Item], list[RequestMetadata], list[int], list[HasCost]],
             ) -> Any:
                 sub_items, sub_metadata, _sub_indices, sub_prepared = group
-                return await self._run_handler_inference(
-                    h,
-                    sub_items,
-                    handler_config_key,
-                    sub_prepared,
-                    sub_metadata,
-                )
+                try:
+                    return await self._run_handler_inference(
+                        h,
+                        sub_items,
+                        handler_config_key,
+                        sub_prepared,
+                        sub_metadata,
+                    )
+                except LoraUnavailableError as error:
+                    # A per-request-LoRA adapter leases the LoRA when the call
+                    # runs; it can start draining after the batch's
+                    # ``_select_lora`` check, while the batch waited for a slot.
+                    options = sub_metadata[0].options if sub_metadata else None
+                    lora = options.get("lora") if options else None
+                    failure = self._unselectable_lora_failure(lora, error)()
+                    raise failure from error
 
             try:
                 await self._batch_executor.run(

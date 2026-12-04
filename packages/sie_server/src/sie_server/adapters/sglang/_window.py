@@ -15,7 +15,7 @@ import re
 from sie_server.adapters.errors import InputTooLongError
 from sie_server.types.inputs import InvalidInputError
 
-# Identical in the SGLang 0.5.10 and 0.5.20 the bundles pin: the first two come from
+# Identical in the SGLang 0.5.10 and 1.0.0 the bundles pin: the first two come from
 # its tokenizer process, the last two from its scheduler, which also counts image
 # tokens and keeps a small margin.
 _INPUT_OVER_WINDOW = re.compile(

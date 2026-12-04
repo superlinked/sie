@@ -65,6 +65,10 @@ class Engine:
     def __init__(self, model):
         self.model = model
         self.payloads = []
+        self.mounted = {}
+
+    def mount(self, prefix, adapter):
+        self.mounted[prefix] = adapter
 
     def post(self, url, *, json, timeout):
         _ = timeout
