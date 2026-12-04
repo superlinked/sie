@@ -334,6 +334,19 @@ fn apply_gateway_openapi_overrides(value: &mut Value) {
     {
         request["oneOf"] = decision_input_shapes();
     }
+    if let Some(shapes) = value
+        .get_mut("components")
+        .and_then(|components| components.get_mut("schemas"))
+        .and_then(|schemas| schemas.get_mut("DecisionInputValue"))
+        .and_then(|input| input.get_mut("oneOf"))
+        .and_then(Value::as_array_mut)
+    {
+        // The message form of `input` holds 1 to 4096 messages, as the handler checks.
+        for shape in shapes.iter_mut().filter(|shape| shape["type"] == "array") {
+            shape["minItems"] = json!(1);
+            shape["maxItems"] = json!(4096);
+        }
+    }
     if let Some(chunk) = value
         .get_mut("components")
         .and_then(|components| components.get_mut("schemas"))
@@ -4078,6 +4091,16 @@ mod tests {
             "#/components/schemas/DecisionInput"
         );
         assert_eq!(schemas["DecisionInput"]["required"], json!(["input"]));
+        let messages = schemas["DecisionInputValue"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|shape| shape["type"] == "array")
+            .unwrap();
+        assert_eq!(
+            (messages["minItems"].clone(), messages["maxItems"].clone()),
+            (json!(1), json!(4096))
+        );
         for shape in ["DecisionResponse", "DecisionBatchResponse"] {
             assert_eq!(
                 schemas[shape]["additionalProperties"],

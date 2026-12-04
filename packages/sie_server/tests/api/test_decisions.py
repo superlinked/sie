@@ -160,6 +160,8 @@ def fixed_model(dispatch, labels=("spam", "harassment", "violence")):
 
 @pytest.mark.parametrize("case", FIXTURE["fixed_requests"], ids=lambda case: case["name"])
 def test_fixed_question_route_runs_one_extract_of_every_input(dispatch, case):
+    if any("error" in result and "code" not in result["error"] for result in case["native_results"]):
+        pytest.skip("the in-process worker always reports an error code; the contract test covers this case")
     fixed_model(dispatch, case["labels"])
     dispatch.output.data = [result["data"] for result in case["native_results"]]
     dispatch.output.entities = [[] for _ in case["native_results"]]
@@ -556,7 +558,17 @@ def test_a_batch_whose_inputs_are_all_over_the_limit_still_checks_the_machine_pr
     }
     response = dispatch.client.post("/v1/decisions", json=request, headers={"X-SIE-MACHINE-PROFILE": "bad profile!"})
     assert response.status_code == 400, response.text
+    remote = dispatch.client.post("/v1/decisions", json=request, headers={"X-SIE-Remote": "invalid"})
+    assert remote.status_code == 400, remote.text
     ok = dispatch.client.post("/v1/decisions", json=request)
     assert ok.status_code == 200, ok.text
     assert ok.json()["results"][0]["error"]["code"] == "INPUT_TOO_LONG"
     dispatch.worker.assert_not_awaited()
+
+
+def test_version_is_published_as_an_optional_string():
+    for shape in (decisions.DecisionResponse, decisions.DecisionBatchResponse):
+        schema = shape.model_json_schema()
+        assert schema["properties"]["version"]["type"] == "string"
+        assert "anyOf" not in schema["properties"]["version"]
+        assert "version" not in schema["required"]

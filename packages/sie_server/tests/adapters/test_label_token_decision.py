@@ -329,10 +329,18 @@ def test_one_engine_call_per_extract_batch_bounded_by_tokens(checkpoint, monkeyp
 
 def test_warmup_scores_every_batch_size_up_to_the_largest_forward(checkpoint, monkeypatch):
     adapter, engine = loaded(checkpoint, monkeypatch)
-    row = len(checkpoint.tokenizer.encode(TEMPLATE.replace("{text}", "warm up"), add_special_tokens=False))
+    row = len(checkpoint.tokenizer.encode(TEMPLATE.replace("{text}", "x"), add_special_tokens=False))
     adapter._max_forward_tokens = 5 * row
     adapter.warmup()
     assert [len(payload["input_ids"]) for payload in engine.payloads] == [1, 2, 3, 4, 5]
+
+
+def test_warmup_uses_the_shortest_sample_that_fits(checkpoint, monkeypatch):
+    adapter, engine = loaded(checkpoint, monkeypatch)
+    short = len(checkpoint.tokenizer.encode(TEMPLATE.replace("{text}", "x"), add_special_tokens=False))
+    adapter._max_forward_tokens = 2 * short
+    adapter.warmup()
+    assert [len(payload["input_ids"]) for payload in engine.payloads] == [1, 2]
 
 
 def test_warmup_sends_only_rows_the_profile_accepts(checkpoint, monkeypatch):
@@ -484,13 +492,14 @@ def test_an_engine_response_that_breaks_the_contract_is_a_server_fault(checkpoin
         adapter.extract([Item(text="x")], output_schema={"spam": {"type": "noul"}})
 
 
-def test_a_malformed_engine_label_entry_is_a_server_fault(checkpoint, monkeypatch):
+@pytest.mark.parametrize("token_id", ["bad", 1.9])
+def test_a_malformed_engine_label_entry_is_a_server_fault(checkpoint, monkeypatch, token_id):
     adapter, engine = loaded(checkpoint, monkeypatch)
     row = adapter._row(0, "x", adapter._parse_questions({"spam": {"type": "noul"}}), None)
     response = SimpleNamespace(
         raise_for_status=lambda: None,
-        json=lambda: [{"meta_info": {"prompt_tokens": row.length, "output_token_ids_logprobs": [[[0.0, "bad"]]]}}],
+        json=lambda: [{"meta_info": {"prompt_tokens": row.length, "output_token_ids_logprobs": [[[0.0, token_id]]]}}],
     )
     monkeypatch.setattr(engine, "post", lambda *args, **kwargs: response)
-    with pytest.raises(decision.EngineResponseError, match="malformed decision label entry"):
+    with pytest.raises(decision.EngineResponseError, match=r"malformed decision label entry|non-integer"):
         adapter._label_logprobs([row], [[1]])

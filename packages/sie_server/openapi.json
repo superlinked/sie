@@ -1527,14 +1527,7 @@
             "title": "Model"
           },
           "version": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
+            "type": "string",
             "title": "Version",
             "description": "Fixed-question models with a versioned scoring config: the weights' version id."
           },
@@ -1625,14 +1618,7 @@
             "title": "Model"
           },
           "version": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
+            "type": "string",
             "title": "Version",
             "description": "Fixed-question models with a versioned scoring config: the weights' version id."
           },

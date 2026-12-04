@@ -357,15 +357,17 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         """Score batches of every size up to the largest one forward takes, before the worker is ready.
 
         A new engine serves its first batches of each size slowly; this pays that cost here.
-        The sample is the shortest of two that fits ``max_seq_length`` and ``max_forward_tokens``;
+        The sample is the shorter of two that fit ``max_seq_length`` and ``max_forward_tokens``;
         when neither fits, nothing is sent.
         """
         self._check_decision_loaded()
         question = self._parse_questions({self._label_names[0]: {"type": "noul"}})
         segment = None if self._segments is None else next(iter(self._segments))
         limit = min(self._max_seq_length, self._max_forward_tokens)
-        rows = (self._row(0, text, question, segment) for text in ("warm up", "x"))
-        row = next((row for row in rows if row.length <= limit), None)
+        fitting = [
+            row for row in (self._row(0, text, question, segment) for text in ("warm up", "x")) if row.length <= limit
+        ]
+        row = min(fitting, key=lambda row: row.length, default=None)
         if row is None:
             return
         for size in range(1, min(MAX_WARMUP_ROWS, self._max_forward_tokens // row.length) + 1):

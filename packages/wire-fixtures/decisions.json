@@ -1433,6 +1433,51 @@
         "code": "MODEL_VERSION_CONFLICT",
         "message": "decision answers disagree on the model version"
       }
+    },
+    {
+      "name": "a_worker_error_without_a_code_is_a_server_fault",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "input": "hi",
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "hi"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {},
+          "error": {
+            "message": "engine connection reset"
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "failed": {
+        "status": 500,
+        "code": "inference_error",
+        "message": "engine connection reset"
+      }
     }
   ],
   "fixed_invalid_requests": [

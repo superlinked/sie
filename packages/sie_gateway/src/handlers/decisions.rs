@@ -40,6 +40,9 @@ const INPUT_ERROR_CODES: [&str; 2] = ["INPUT_TOO_LONG", "INVALID_INPUT"];
 /// Answers from two checkpoint versions in one request: a rollout in progress,
 /// answered 503 so the caller retries.
 const VERSION_CONFLICT: &str = "MODEL_VERSION_CONFLICT";
+/// The code a worker error without one is reported under: a server fault, not
+/// a refusal of the input.
+const MALFORMED_ERROR_CODE: &str = "inference_error";
 const PROBABILITY_TOLERANCE: f64 = 1e-4;
 
 #[derive(Debug)]
@@ -426,7 +429,9 @@ fn normalize_fixed_request(parsed: &Value, labels: &[String]) -> Result<FixedReq
             items.push(native_item(&entry["input"], segment));
         }
     } else {
-        text(body.get("input"), "input")?;
+        body.get("input")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid("must be a string", "input"))?;
         let segment = body
             .get("segment")
             .map(|value| segment(value, "segment"))
@@ -582,7 +587,7 @@ fn response_from_fixed_extract(
                 .get("code")
                 .and_then(Value::as_str)
                 .filter(|code| !code.is_empty())
-                .unwrap_or("INVALID_INPUT");
+                .unwrap_or(MALFORMED_ERROR_CODE);
             if !INPUT_ERROR_CODES.contains(&code) {
                 let message = error
                     .get("message")
@@ -639,7 +644,7 @@ fn response_from_fixed_extract(
                 .get("code")
                 .and_then(Value::as_str)
                 .filter(|code| !code.is_empty())
-                .unwrap_or("INVALID_INPUT");
+                .unwrap_or(MALFORMED_ERROR_CODE);
             let message = failure
                 .get("message")
                 .and_then(Value::as_str)
@@ -1704,6 +1709,21 @@ profiles:
             None
         );
         assert_eq!(gateway.dispatcher.dispatched().len(), 4);
+    }
+
+    #[test]
+    fn a_single_input_is_sized_by_the_native_byte_limit_not_by_characters() {
+        let labels = vec!["spam".to_string()];
+        let body = json!({"model": "m", "input": "a".repeat(MAX_FIELD_CHARS + 1)});
+        assert!(normalize_fixed_request(&body, &labels).is_ok());
+        let body = json!({"model": "m", "input": 7});
+        assert_eq!(
+            normalize_fixed_request(&body, &labels)
+                .unwrap_err()
+                .param
+                .as_deref(),
+            Some("input")
+        );
     }
 
     #[tokio::test]

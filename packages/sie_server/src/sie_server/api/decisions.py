@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from sie_server.api import systemone
 from sie_server.api.helpers import openai_error_response, read_bounded_request_body
-from sie_server.api.routing import error_code, fallback_refusal, remote_routing
+from sie_server.api.routing import check_remote_header, error_code, fallback_refusal, remote_routing
 from sie_server.api.validation import validate_machine_profile_header
 from sie_server.types.inputs import Item, item_size_error
 from sie_server.types.lora import LORA_SELECTION_FIELDS, InvalidLoraSelectionError, split_lora_selection
@@ -38,6 +38,8 @@ INPUT_ERROR_CODES = frozenset({ErrorCode.INPUT_TOO_LONG.value, ErrorCode.INVALID
 # Worker failures a caller should retry, answered 503 as the gateway's worker-error table does.
 # Answers from two checkpoint versions in one request: a rollout in progress, retried later.
 VERSION_CONFLICT = "MODEL_VERSION_CONFLICT"
+# The code a worker error without one is reported under: a server fault, not a refusal.
+MALFORMED_ERROR_CODE = "inference_error"
 RETRYABLE_ITEM_CODES = frozenset(
     {"RESOURCE_EXHAUSTED", "MODEL_LOADING", "LORA_LOADING", "QUEUE_FULL", "transport_failure", VERSION_CONFLICT}
 )
@@ -160,8 +162,15 @@ class DecisionUsage(BaseModel):
 _VERSION_DESCRIPTION = "Fixed-question models with a versioned scoring config: the weights' version id."
 
 
+def _optional_version(schema: dict[str, Any]) -> None:
+    """Publish ``version`` as an optional string: omitted rather than null when unknown."""
+    field = schema["properties"]["version"]
+    field.update(next(option for option in field.pop("anyOf") if option.get("type") != "null"))
+    field.pop("default", None)
+
+
 class DecisionResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_extra=_optional_version)
 
     model: str
     version: str | None = Field(default=None, description=_VERSION_DESCRIPTION)
@@ -193,7 +202,7 @@ class DecisionInputRefusal(BaseModel):
 
 
 class DecisionBatchResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_extra=_optional_version)
 
     model: str
     version: str | None = Field(default=None, description=_VERSION_DESCRIPTION)
@@ -560,8 +569,10 @@ def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, 
     # any answers are compared.
     for result in results:
         failure = result.get("error")
-        if failure and str(failure.get("code") or "INVALID_INPUT") not in INPUT_ERROR_CODES:
-            raise ItemFailedError(str(failure["code"]), str(failure.get("message") or "invalid input"))
+        if failure and str(failure.get("code") or MALFORMED_ERROR_CODE) not in INPUT_ERROR_CODES:
+            raise ItemFailedError(
+                str(failure.get("code") or MALFORMED_ERROR_CODE), str(failure.get("message") or "invalid input")
+            )
     versions: set[str] = set()
     unversioned = False
     rendered: list[dict[str, Any]] = []
@@ -579,7 +590,7 @@ def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, 
             raise ItemFailedError(VERSION_CONFLICT, "decision answers mix versioned and unversioned results")
         failure = result.get("error") or systemone.input_error(result)
         if failure is not None:
-            code = str(failure.get("code") or "INVALID_INPUT")
+            code = str(failure.get("code") or MALFORMED_ERROR_CODE)
             message = str(failure.get("message") or "invalid input")
             if code not in INPUT_ERROR_CODES:
                 raise ItemFailedError(code, message)
@@ -646,6 +657,7 @@ async def _fixed_decisions(request: FixedRequest, http_request: Request, x_machi
     headers: dict[str, str] = {}
     if not dispatched:
         validate_machine_profile_header(x_machine_profile)
+        check_remote_header(http_request)
     else:
         results, tokens, headers = await systemone.decision_extract(
             http_request, x_machine_profile, request.model, dispatched, request.output_schema, request.lora

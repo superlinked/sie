@@ -188,8 +188,9 @@ optional. `questions` may be omitted, meaning every question that applies;
 each with its own `segment`; inputs times questions may be at most 16,384, and an
 omitted `questions` counts every configured label, so split a batch or select fewer
 questions above that. When the checkpoint carries a scoring config with a
-`version`, the response carries it (a checkpoint without one answers without
-`version`); for `inputs` the response has one entry per input in `results`; an input the model cannot
+`version`, the response carries it whenever a worker answered (a checkpoint without
+one answers without `version`, and so does a batch whose inputs were all refused
+before reaching the model); for `inputs` the response has one entry per input in `results`; an input the model cannot
 read gets its own `error` without failing the others; a worker failure fails the
 request with its server status. These models read text, not
 message lists. Other decision models

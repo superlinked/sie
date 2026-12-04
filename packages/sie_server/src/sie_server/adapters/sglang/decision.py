@@ -340,6 +340,8 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
                 raise EngineResponseError("SGLang did not return exactly one decision readout")
             entries = steps[0]
             try:
+                if any(type(entry[1]) is not int for entry in entries):
+                    raise EngineResponseError("SGLang returned a non-integer decision label token id")
                 got = {int(entry[1]): entry[0] for entry in entries}
             except (IndexError, KeyError, TypeError, ValueError) as exc:
                 raise EngineResponseError("SGLang returned a malformed decision label entry") from exc
