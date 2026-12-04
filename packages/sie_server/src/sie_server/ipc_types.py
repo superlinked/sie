@@ -169,6 +169,11 @@ class ModelDescriptor(msgspec.Struct):
     # and keeps up to this many in flight, as the worker does for direct
     # requests. ``None`` (older servers) and 1 keep sidecar batching.
     max_concurrent_dispatch: int | None = None
+    # True when the adapter answers every extract item of a batch in one engine
+    # call (``BaseAdapter.extract_items_share_batches()``): the sidecar then lets
+    # queued extract items share a ``RunBatch`` at any width. ``None`` (older
+    # servers) and False keep each item alone above width 1.
+    extract_items_share_batches: bool | None = None
     # Set when the adapter selects LoRA per request (``BaseAdapter.
     # max_loras_per_batch``): the sidecar may then put items for different
     # LoRAs in one ``RunBatch``, at most this many distinct selections with the

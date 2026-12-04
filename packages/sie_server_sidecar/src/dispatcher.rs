@@ -699,6 +699,9 @@ pub struct Dispatcher {
     /// `EnsureModelReady` (`ModelDescriptor::max_concurrent_dispatch`).
     /// Only widths above 1 are kept; see [`Dispatcher::dispatch_width`].
     dispatch_widths: Arc<std::sync::RwLock<HashMap<String, usize>>>,
+    /// Models whose backend reported `extract_items_share_batches`: their
+    /// extract items share a `RunBatch` at any dispatch width.
+    shared_extract_batches: Arc<std::sync::RwLock<HashSet<String>>>,
     /// Each model's scheduler pipeline, shared with its drain loop so a
     /// larger width reported after the loop started can widen it.
     pipelines: Arc<std::sync::Mutex<HashMap<String, Arc<ModelPipeline>>>>,
@@ -740,6 +743,20 @@ impl Dispatcher {
     /// batches through it at once, so the scheduler sends each extract
     /// item alone and keeps up to that many in flight for the model.
     fn record_dispatch_width(&self, model_id: &str, descriptor: Option<&ModelDescriptor>) {
+        let shares = descriptor
+            .and_then(|d| d.extract_items_share_batches)
+            .unwrap_or(false);
+        {
+            let mut shared = self
+                .shared_extract_batches
+                .write()
+                .expect("shared batch lock poisoned");
+            if shares {
+                shared.insert(model_id.to_owned());
+            } else {
+                shared.remove(model_id);
+            }
+        }
         let width = descriptor
             .and_then(|d| d.max_concurrent_dispatch)
             .map_or(1, |w| {
@@ -803,7 +820,13 @@ impl Dispatcher {
     /// result is published (the Python worker flags the same items
     /// `runs_alone` on its direct path).
     fn dispatches_items_alone(&self, model_id: &str, op: SchedOp) -> bool {
-        op == SchedOp::Extract && self.dispatch_width(model_id) > 1
+        op == SchedOp::Extract
+            && self.dispatch_width(model_id) > 1
+            && !self
+                .shared_extract_batches
+                .read()
+                .expect("shared batch lock poisoned")
+                .contains(model_id)
     }
 
     /// Scheduler pipeline depth for `model_id`: the configured depth, or the
@@ -890,6 +913,7 @@ impl Dispatcher {
             request_cancel_state,
             work_deadline: WorkDeadlinePolicy::from_env(),
             dispatch_widths: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            shared_extract_batches: Arc::new(std::sync::RwLock::new(HashSet::new())),
             pipelines: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
@@ -8248,6 +8272,31 @@ mod tests {
         assert_eq!(dispatcher.dispatch_width("ocr"), 1);
         assert!(!dispatcher.dispatches_items_alone("ocr", SchedOp::Extract));
         assert_eq!(dispatcher.pipeline_depth_for("ocr"), pipeline_depth());
+    }
+
+    #[test]
+    fn extract_items_of_a_sharing_backend_share_batches_at_any_width() {
+        let dispatcher = dispatcher_with_backend(EngineBatchedBackend::new(None));
+        let sharing = ModelDescriptor {
+            max_concurrent_dispatch: Some(8),
+            extract_items_share_batches: Some(true),
+            ..Default::default()
+        };
+        dispatcher.record_dispatch_width("labels", Some(&sharing));
+        assert_eq!(dispatcher.dispatch_width("labels"), 8);
+        assert_eq!(
+            dispatcher.pipeline_depth_for("labels"),
+            pipeline_depth().max(8)
+        );
+        assert!(!dispatcher.dispatches_items_alone("labels", SchedOp::Extract));
+
+        // The same width without the flag sends each extract item alone again.
+        let alone = ModelDescriptor {
+            max_concurrent_dispatch: Some(8),
+            ..Default::default()
+        };
+        dispatcher.record_dispatch_width("labels", Some(&alone));
+        assert!(dispatcher.dispatches_items_alone("labels", SchedOp::Extract));
     }
 
     #[tokio::test]

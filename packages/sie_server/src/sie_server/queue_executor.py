@@ -1017,6 +1017,7 @@ class QueueExecutor:
         default_doc_template: str | None = None
         max_concurrent_dispatch: int | None = None
         max_loras_per_batch: int | None = None
+        extract_items_share_batches: bool | None = None
         try:
             worker = self._registry.get_worker(model_id)
             adapter = worker.adapter if worker is not None else None
@@ -1032,6 +1033,11 @@ class QueueExecutor:
         if isinstance(lora_limit, int) and not isinstance(lora_limit, bool) and lora_limit > 0:
             max_loras_per_batch = lora_limit
         if adapter is not None:
+            shares = getattr(adapter, "extract_items_share_batches", None)
+            try:
+                extract_items_share_batches = True if callable(shares) and shares() is True else None
+            except Exception:  # noqa: BLE001 - a dispatch hint must never fail readiness
+                extract_items_share_batches = None
             qt = getattr(adapter, "_query_template", None)
             if isinstance(qt, str):
                 default_query_template = qt
@@ -1049,6 +1055,7 @@ class QueueExecutor:
             default_doc_template=default_doc_template,
             max_concurrent_dispatch=max_concurrent_dispatch,
             max_loras_per_batch=max_loras_per_batch,
+            extract_items_share_batches=extract_items_share_batches,
         )
         self._descriptor_cache[model_id] = descriptor
         return descriptor

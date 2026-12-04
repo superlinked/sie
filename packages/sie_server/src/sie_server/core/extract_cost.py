@@ -224,13 +224,17 @@ def dispatches_items_alone(adapter: object) -> bool:
     out-of-process engine (SGLang) batches continuously, so a shared worker
     batch adds only head-of-line blocking. The batch answers when its slowest
     item finishes, and a caller waiting on that answer cannot send its next
-    request. Must not raise.
+    request. False when the adapter declares ``extract_items_share_batches()``:
+    its batch is one engine call that answers every item together. Must not raise.
     """
     try:
         declared = getattr(adapter, "max_concurrent_dispatch", None)
         if not callable(declared):
             return False
         width = int(declared())
+        shares = getattr(adapter, "extract_items_share_batches", None)
+        if callable(shares) and shares() is True:
+            return False
     except Exception:  # noqa: BLE001 - a dispatch hint must never fail the request
         return False
     return width > 1

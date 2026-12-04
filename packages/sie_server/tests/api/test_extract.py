@@ -1257,6 +1257,13 @@ class _EngineBatchedAdapter(_PlainExtractAdapter):
         return 64
 
 
+class _SharedBatchAdapter(_EngineBatchedAdapter):
+    """Answers every item of a batch in one engine call, like the label-token decision adapter."""
+
+    def extract_items_share_batches(self) -> bool:
+        return True
+
+
 class _BrokenDispatchHintAdapter(_PlainExtractAdapter):
     def max_concurrent_dispatch(self) -> int:
         raise RuntimeError("no hint")
@@ -1288,6 +1295,16 @@ class TestEngineBatchedExtractItemsRunAlone:
 
         prepared = worker.submit_extract.await_args.kwargs["prepared_items"]
         assert [p.runs_alone for p in prepared] == [False, False]
+
+    @pytest.mark.asyncio
+    async def test_an_adapter_whose_items_share_a_call_keeps_shared_batches(self) -> None:
+        registry, worker = _cost_capture_registry(_SharedBatchAdapter())
+
+        await _extract_via_worker(registry, "m", [Item(text="a"), Item(text="bb")])
+
+        prepared = worker.submit_extract.await_args.kwargs["prepared_items"]
+        assert [p.runs_alone for p in prepared] == [False, False]
+        assert dispatches_items_alone(_SharedBatchAdapter()) is False
 
     def test_dispatch_hint_never_raises(self) -> None:
         assert dispatches_items_alone(_BrokenDispatchHintAdapter()) is False
