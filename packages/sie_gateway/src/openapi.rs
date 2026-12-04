@@ -345,7 +345,20 @@ fn apply_gateway_openapi_overrides(value: &mut Value) {
         for shape in shapes.iter_mut().filter(|shape| shape["type"] == "array") {
             shape["minItems"] = json!(1);
             shape["maxItems"] = json!(4096);
-            shape["items"] = json!({"type": "object", "required": ["role", "content"]});
+            shape["items"] = json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["role", "content"],
+                "properties": {
+                    "type": {"const": "message"},
+                    "role": {"enum": ["user", "developer", "system", "assistant"]},
+                    "phase": {"enum": ["commentary", "final_answer", null]},
+                    "content": {"anyOf": [
+                        {"type": "string"},
+                        {"type": "array", "minItems": 1, "items": {"type": "object"}}
+                    ]}
+                }
+            });
         }
     }
     if let Some(chunk) = value
@@ -3088,14 +3101,15 @@ pub struct DecisionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false, min_items = 1, max_items = 200)]
     pub questions: Option<Vec<Value>>,
-    /// Fixed-question models only: 1 to 1024 inputs scored in one request,
+    /// Fixed-question models only: 1 to 512 inputs scored in one request,
     /// each `{"input": <text>, "segment"?: <kind of content>}`; not with
-    /// `segment`.
+    /// `segment`. A server whose queue holds fewer items refuses a larger
+    /// batch with 400 naming its limit.
     /// The response then has one entry per input in `results`. Inputs times
     /// questions is at most 16384; omitted `questions` count every label of
     /// the model, before any segment applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(nullable = false, min_items = 1, max_items = 1024)]
+    #[schema(nullable = false, min_items = 1, max_items = 512)]
     pub inputs: Option<Vec<DecisionInput>>,
     /// Fixed-question models only: the kind of content of `input`, one of the
     /// model's segments. Required by a model that defines segments; a question
@@ -3151,6 +3165,7 @@ pub struct DecisionBatchResponse {
     pub version: Option<String>,
     /// One entry per input in request order: `{"answers": [...]}`, or
     /// `{"error": {"message", "code"}}` for an input the model could not read.
+    #[schema(min_items = 1)]
     pub results: Vec<DecisionInputResult>,
     pub usage: DecisionUsage,
 }
@@ -4106,9 +4121,18 @@ mod tests {
             (messages["minItems"].clone(), messages["maxItems"].clone()),
             (json!(1), json!(4096))
         );
+        assert_eq!(messages["items"]["additionalProperties"], json!(false));
+        assert_eq!(messages["items"]["required"], json!(["role", "content"]));
+        let mut fields: Vec<&String> = messages["items"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect();
+        fields.sort();
+        assert_eq!(fields, ["content", "phase", "role", "type"]);
         assert_eq!(
-            messages["items"],
-            json!({"type": "object", "required": ["role", "content"]})
+            schemas["DecisionBatchResponse"]["properties"]["results"]["minItems"],
+            json!(1)
         );
         for shape in ["DecisionResponse", "DecisionBatchResponse"] {
             assert_eq!(

@@ -36,7 +36,7 @@ use crate::server::AppState;
 use super::proxy::{
     check_sdk_version, compatibility_model_uri, is_openai_compat_forwarded_header,
     is_openai_compat_inner_request_header, is_valid_compat_model_id, proxy_request,
-    request_body_error, resolve_model_and_bundle, CompatibilityRoute,
+    request_body_error, resolve_model_and_bundle, CompatibilityRoute, WholeBatch,
 };
 
 /// Request body cap. A System One request is one text state and its
@@ -489,7 +489,7 @@ pub(crate) fn error_parts(parsed: &Value) -> (Option<&str>, Option<&str>) {
 /// Re-surface a native error in the System One shapes. A 400 (invalid input,
 /// input too long) becomes 422; other statuses keep their code. The extensions
 /// (a gateway-owned-fault marker) and the retry headers survive.
-async fn translate_error(response: Response) -> Response {
+pub(crate) async fn translate_error(response: Response) -> Response {
     // An error envelope: a code and a sanitized message.
     const MAX: usize = 1024 * 1024;
     let (parts, body) = response.into_parts();
@@ -660,6 +660,7 @@ pub(crate) async fn dispatch_extract(
     };
     *inner.extensions_mut() = extensions;
     inner.extensions_mut().insert(CompatibilityRoute);
+    inner.extensions_mut().insert(WholeBatch);
     let response = proxy_request(State(state), inner, "extract").await;
     if response.status() != StatusCode::OK {
         return Err(translate_error(response).await);

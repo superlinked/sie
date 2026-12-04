@@ -12,6 +12,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from pydantic import TypeAdapter
 from sie_server.api import decisions, systemone
+from sie_server.config.engine import EngineConfig
 from sie_server.config.model import AdapterOptions, ExtractTask, ModelConfig, ProfileConfig, Tasks
 from sie_server.core.inference_output import ExtractItemError, ExtractOutput
 from sie_server.core.registry import ModelRegistry
@@ -416,10 +417,11 @@ def test_systemone_keeps_the_refusal_of_an_input_a_fixed_question_model_answers_
 
 
 def test_fixed_question_requests_are_bounded_by_their_answers():
-    labels = tuple(f"label_{index}" for index in range(17))
-    inputs = [{"input": "x"}] * (decisions.MAX_ANSWERS // 16)
+    labels = tuple(f"label_{index}" for index in range(33))
+    inputs = [{"input": "x"}] * decisions.MAX_INPUTS
+    assert decisions.MAX_INPUTS * 32 == decisions.MAX_ANSWERS
     assert decisions.normalize_fixed_request(
-        {"model": "m", "inputs": inputs, "questions": [{"type": "predicate", "name": name} for name in labels[:16]]},
+        {"model": "m", "inputs": inputs, "questions": [{"type": "predicate", "name": name} for name in labels[:32]]},
         labels,
     ).batch
     for body, param in (
@@ -452,6 +454,29 @@ def test_batch_entries_and_results_are_typed_in_the_published_schema():
 
 
 @pytest.mark.parametrize(
+    ("message", "valid"),
+    [
+        ({"role": "user", "content": "x"}, True),
+        (
+            {"type": "message", "role": "assistant", "phase": None, "content": [{"type": "output_text", "text": "y"}]},
+            True,
+        ),
+        ({"role": "user", "content": "x", "tool_calls": []}, False),
+        ({"role": "tool", "content": "x"}, False),
+        ({"role": "user", "content": []}, False),
+    ],
+)
+def test_published_messages_take_only_the_fields_the_route_reads(message, valid):
+    schema = decisions._inlined(decisions.DecisionRequest.model_json_schema())
+    validator = jsonschema.Draft202012Validator(schema)
+    assert validator.is_valid({"model": "m", "input": [message]}) is valid
+
+
+def test_a_full_batch_fits_the_default_queue():
+    assert EngineConfig().max_concurrent_requests >= decisions.MAX_INPUTS
+
+
+@pytest.mark.parametrize(
     ("body", "valid"),
     [
         ({"answers": []}, True),
@@ -461,6 +486,7 @@ def test_batch_entries_and_results_are_typed_in_the_published_schema():
         ({"answers": [], "results": None}, False),
         ({"results": [], "answers": None}, False),
         ({"results": [{"answers": [], "error": {"message": "m", "code": "c"}}]}, False),
+        ({"results": []}, False),
     ],
 )
 def test_published_response_schema_takes_exactly_one_payload(body, valid):

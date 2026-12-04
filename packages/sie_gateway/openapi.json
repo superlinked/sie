@@ -1215,6 +1215,7 @@
             "items": {
               "$ref": "#/components/schemas/DecisionInputResult"
             },
+            "minItems": 1,
             "type": "array"
           },
           "usage": {
@@ -1317,6 +1318,41 @@
           },
           {
             "items": {
+              "additionalProperties": false,
+              "properties": {
+                "content": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "items": {
+                        "type": "object"
+                      },
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  ]
+                },
+                "phase": {
+                  "enum": [
+                    "commentary",
+                    "final_answer",
+                    null
+                  ]
+                },
+                "role": {
+                  "enum": [
+                    "user",
+                    "developer",
+                    "system",
+                    "assistant"
+                  ]
+                },
+                "type": {
+                  "const": "message"
+                }
+              },
               "required": [
                 "role",
                 "content"
@@ -1369,11 +1405,11 @@
             "description": "A text string or 1 to 4096 text-only messages. Roles: user, developer,\nsystem, assistant. User/developer/system parts use input_text; assistant\nparts use output_text or refusal. Images, tools, and cache fields fail.\nA fixed-question model reads text only. Exactly one of `input` and\n`inputs`."
           },
           "inputs": {
-            "description": "Fixed-question models only: 1 to 1024 inputs scored in one request,\neach `{\"input\": <text>, \"segment\"?: <kind of content>}`; not with\n`segment`.\nThe response then has one entry per input in `results`. Inputs times\nquestions is at most 16384; omitted `questions` count every label of\nthe model, before any segment applies.",
+            "description": "Fixed-question models only: 1 to 512 inputs scored in one request,\neach `{\"input\": <text>, \"segment\"?: <kind of content>}`; not with\n`segment`. A server whose queue holds fewer items refuses a larger\nbatch with 400 naming its limit.\nThe response then has one entry per input in `results`. Inputs times\nquestions is at most 16384; omitted `questions` count every label of\nthe model, before any segment applies.",
             "items": {
               "$ref": "#/components/schemas/DecisionInput"
             },
-            "maxItems": 1024,
+            "maxItems": 512,
             "minItems": 1,
             "type": "array"
           },
@@ -6831,7 +6867,7 @@
     },
     "/v1/decisions": {
       "post": {
-        "description": "OpenAI-compatible text decisions over SIE decision models. Answers 1 to 200 ordered predicate, choice, or score questions; choices preserve string and boolean values. Supports text or text-only messages. Images, tools, cache options, and backend fields are rejected. Oversized model inputs are refused rather than truncated.",
+        "description": "OpenAI-compatible text decisions over SIE decision models. Answers 1 to 200 ordered predicate, choice, or score questions given in `questions`; a fixed-question model called without `questions` answers each of its labels that applies, however many that is. Choices preserve string and boolean values. Supports text or text-only messages. Images, tools, cache options, and backend fields are rejected. Oversized model inputs are refused rather than truncated.",
         "operationId": "proxy_decisions",
         "parameters": [
           {

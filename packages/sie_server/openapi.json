@@ -1379,9 +1379,49 @@
                       },
                       {
                         "items": {
-                          "additionalProperties": true,
+                          "additionalProperties": false,
+                          "properties": {
+                            "type": {
+                              "const": "message"
+                            },
+                            "role": {
+                              "enum": [
+                                "user",
+                                "developer",
+                                "system",
+                                "assistant"
+                              ]
+                            },
+                            "phase": {
+                              "enum": [
+                                "commentary",
+                                "final_answer",
+                                null
+                              ]
+                            },
+                            "content": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "items": {
+                                    "type": "object"
+                                  },
+                                  "minItems": 1,
+                                  "type": "array"
+                                }
+                              ]
+                            }
+                          },
+                          "required": [
+                            "role",
+                            "content"
+                          ],
                           "type": "object"
                         },
+                        "maxItems": 4096,
+                        "minItems": 1,
                         "type": "array"
                       }
                     ],
@@ -1389,7 +1429,7 @@
                     "title": "Input"
                   },
                   "inputs": {
-                    "description": "Fixed-question models only: inputs scored in one request, each {\"input\": <text>, \"segment\"?: <kind of content>}, not with segment; the response has one entry per input in results. Inputs times questions is at most 16384; omitted questions count every label of the model, before any segment applies.",
+                    "description": "Fixed-question models only: inputs scored in one request, each {\"input\": <text>, \"segment\"?: <kind of content>}, not with segment; the response has one entry per input in results. Inputs times questions is at most 16384; omitted questions count every label of the model, before any segment applies. A server whose queue holds fewer items refuses a larger batch with 400 naming its limit.",
                     "items": {
                       "additionalProperties": false,
                       "description": "One entry of a fixed-question request's ``inputs``.",
@@ -1413,7 +1453,7 @@
                       "title": "DecisionInput",
                       "type": "object"
                     },
-                    "maxItems": 1024,
+                    "maxItems": 512,
                     "minItems": 1,
                     "title": "Inputs",
                     "type": "array"
@@ -1543,6 +1583,7 @@
               ]
             },
             "type": "array",
+            "minItems": 1,
             "title": "Results",
             "description": "One entry per input in request order: {\"answers\": [...]} or {\"error\": {\"message\", \"code\"}}."
           },

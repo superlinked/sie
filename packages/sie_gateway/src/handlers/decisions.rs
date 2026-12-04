@@ -29,7 +29,7 @@ const MAX_QUESTIONS: usize = 200;
 const MAX_CHOICES: usize = 255;
 const MAX_MESSAGES: usize = 4096;
 const MAX_FIELD_CHARS: usize = 1_048_576;
-const MAX_INPUTS: usize = 1024;
+const MAX_INPUTS: usize = 512;
 /// Answers one fixed-question request may ask for (inputs times questions);
 /// this keeps the native reply well inside `dispatch_extract`'s 16 MiB read.
 const MAX_ANSWERS: usize = 16_384;
@@ -954,7 +954,12 @@ async fn fixed_decisions(
         .map(|(item, _)| item)
         .collect();
     let (headers, native) = if sent.is_empty() {
-        // Nothing reaches the native proxy, which is what refuses a bad X-SIE-Remote.
+        // Nothing reaches the native proxy, which is what refuses bad routing headers.
+        if let Some(refusal) =
+            super::proxy::routing_header_refusal(&state, &parts.headers, "extract")
+        {
+            return translate_response(systemone::translate_error(refusal).await, &[]).await;
+        }
         if let Err(message) = super::serving_disclosure::remote_forbidden(&parts.headers) {
             return api_error(
                 StatusCode::BAD_REQUEST,
@@ -1037,7 +1042,7 @@ async fn fixed_decisions(
 
 #[utoipa::path(
     post, path = "/v1/decisions", tag = "inference",
-    description = "OpenAI-compatible text decisions over SIE decision models. Answers 1 to 200 ordered predicate, choice, or score questions; choices preserve string and boolean values. Supports text or text-only messages. Images, tools, cache options, and backend fields are rejected. Oversized model inputs are refused rather than truncated.",
+    description = "OpenAI-compatible text decisions over SIE decision models. Answers 1 to 200 ordered predicate, choice, or score questions given in `questions`; a fixed-question model called without `questions` answers each of its labels that applies, however many that is. Choices preserve string and boolean values. Supports text or text-only messages. Images, tools, cache options, and backend fields are rejected. Oversized model inputs are refused rather than truncated.",
     request_body = crate::openapi::DecisionRequest,
     params(
         ("X-SIE-MACHINE-PROFILE" = Option<String>, Header, description = "Preferred GPU or machine profile"),
@@ -1555,9 +1560,10 @@ profiles:
 
     #[test]
     fn fixed_question_requests_are_bounded_by_their_answers() {
-        let labels: Vec<String> = (0..17).map(|index| format!("label_{index}")).collect();
-        let inputs = vec![json!({"input": "x"}); MAX_ANSWERS / 16];
-        let questions: Vec<Value> = labels[..16]
+        let labels: Vec<String> = (0..33).map(|index| format!("label_{index}")).collect();
+        let inputs = vec![json!({"input": "x"}); MAX_INPUTS];
+        assert_eq!(MAX_INPUTS * 32, MAX_ANSWERS);
+        let questions: Vec<Value> = labels[..32]
             .iter()
             .map(|name| json!({"type": "predicate", "name": name}))
             .collect();
@@ -1841,6 +1847,61 @@ profiles:
                 ["error"]["message"],
             "Field 'input' must hold at most 3 bytes of UTF-8 text and metadata"
         );
+    }
+
+    #[tokio::test]
+    async fn conflicting_routing_headers_are_refused_whether_or_not_inputs_dispatch() {
+        let gateway = TestGateway::new(&[FIXED_QUESTION_MODEL]).await;
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &["acme/policy"])
+            .await;
+        gateway.dispatcher.return_extract_data(json!({
+            "question_0": {"type": "noul", "noul": 0.25},
+        }));
+        let mut refusals = Vec::new();
+        for input in ["hi".to_string(), "\u{20ac}".repeat(MAX_FIELD_CHARS + 1)] {
+            let mut call = request(json!({
+                "model": "acme/policy",
+                "inputs": [{"input": input}],
+                "questions": [{"type": "predicate", "name": "spam"}],
+            }));
+            call.headers_mut()
+                .insert("x-sie-machine-profile", HeaderValue::from_static("blue/l4"));
+            call.headers_mut()
+                .insert("x-sie-pool", HeaderValue::from_static("green"));
+            let response = proxy_decisions(State(Arc::clone(&gateway.state)), call).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            refusals.push(body_json(response).await["error"].clone());
+        }
+        assert_eq!(refusals[0], refusals[1]);
+        assert!(refusals[0]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("conflicts")));
+        assert!(gateway.dispatcher.dispatched().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_retryable_failure_of_one_batch_input_fails_the_request_with_its_retry() {
+        let gateway = TestGateway::new(&[FIXED_QUESTION_MODEL]).await;
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &["acme/policy"])
+            .await;
+        gateway.dispatcher.return_extract_data(json!({
+            "question_0": {"type": "noul", "noul": 0.25},
+        }));
+        gateway.dispatcher.fail_extract_item(
+            1,
+            "RESOURCE_EXHAUSTED",
+            "the worker is out of memory",
+        );
+        let body = json!({
+            "model": "acme/policy",
+            "inputs": [{"input": "a"}, {"input": "b"}],
+            "questions": [{"type": "predicate", "name": "spam"}],
+        });
+        let response = proxy_decisions(State(Arc::clone(&gateway.state)), request(body)).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response.headers().contains_key(header::RETRY_AFTER));
     }
 
     #[derive(Clone)]

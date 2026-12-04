@@ -28,7 +28,8 @@ MAX_CHOICES = 255
 MAX_MESSAGES = 4096
 MAX_FIELD_CHARS = 1_048_576
 MAX_SAFETY_IDENTIFIER_CHARS = 128
-MAX_INPUTS = 1024
+# The default queue size (max_concurrent_requests), which admits one batch whole.
+MAX_INPUTS = 512
 # Answers one fixed-question request may ask for (inputs times questions); this keeps the
 # reply well inside the 16 MiB native reply the gateway reads.
 MAX_ANSWERS = 16_384
@@ -47,6 +48,25 @@ RETRYABLE_ITEM_CODES = frozenset(
 PROBABILITY_TOLERANCE = 1e-4
 
 
+# A text message of ``input``, as ``_input`` accepts it; the gateway publishes the same shape.
+MESSAGE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["role", "content"],
+    "properties": {
+        "type": {"const": "message"},
+        "role": {"enum": ["user", "developer", "system", "assistant"]},
+        "phase": {"enum": ["commentary", "final_answer", None]},
+        "content": {
+            "anyOf": [
+                {"type": "string"},
+                {"type": "array", "minItems": 1, "items": {"type": "object"}},
+            ]
+        },
+    },
+}
+
+
 def _request_schema(schema: dict[str, Any]) -> None:
     """Publish the optional request fields as non-null, with exactly one of ``input`` and ``inputs``."""
     for name in ("input", "inputs", "segment", "questions"):
@@ -54,6 +74,9 @@ def _request_schema(schema: dict[str, Any]) -> None:
         options = [option for option in field.pop("anyOf") if option.get("type") != "null"]
         field.pop("default", None)
         field.update(options[0] if len(options) == 1 else {"anyOf": options})
+    for option in schema["properties"]["input"]["anyOf"]:
+        if option.get("type") == "array":
+            option.update(minItems=1, maxItems=MAX_MESSAGES, items=MESSAGE_SCHEMA)
     schema["oneOf"] = [
         {"required": ["input"], "not": {"required": ["inputs"]}},
         {"required": ["inputs"], "not": {"anyOf": [{"required": ["input"]}, {"required": ["segment"]}]}},
@@ -99,7 +122,8 @@ class DecisionRequest(BaseModel):
             "Fixed-question models only: inputs scored in one request, each "
             '{"input": <text>, "segment"?: <kind of content>}, not with segment; the response has one '
             "entry per input in results. Inputs times questions is at most 16384; omitted questions count "
-            "every label of the model, before any segment applies."
+            "every label of the model, before any segment applies. A server whose queue holds fewer items "
+            "refuses a larger batch with 400 naming its limit."
         ),
     )
     segment: str | None = Field(
@@ -215,7 +239,8 @@ class DecisionBatchResponse(BaseModel):
     model: str
     version: str | None = Field(default=None, description=_VERSION_DESCRIPTION)
     results: list[DecisionInputAnswers | DecisionInputRefusal] = Field(
-        description='One entry per input in request order: {"answers": [...]} or {"error": {"message", "code"}}.'
+        min_length=1,
+        description='One entry per input in request order: {"answers": [...]} or {"error": {"message", "code"}}.',
     )
     usage: DecisionUsage
 

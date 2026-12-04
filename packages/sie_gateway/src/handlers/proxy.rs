@@ -590,6 +590,12 @@ pub(crate) enum RouteKind {
 #[derive(Clone, Copy)]
 pub(crate) struct CompatibilityRoute;
 
+/// Marks an inner extract whose items answer one request together: a failed
+/// item fails the request with its worker status instead of being dropped from
+/// a 200.
+#[derive(Clone, Copy)]
+pub(crate) struct WholeBatch;
+
 /// A request's route kind: a compatibility route when its wrapper marked it
 /// with [`CompatibilityRoute`], a native route otherwise.
 fn route_kind(extensions: &Extensions) -> RouteKind {
@@ -1792,6 +1798,36 @@ fn parse_profile_and_pool_overrides(
         pool_name,
         gpu_configured,
     })
+}
+
+/// The 400 `endpoint` answers for a malformed or conflicting
+/// `X-SIE-MACHINE-PROFILE` / `X-SIE-Pool`, for a route that answers without
+/// dispatching.
+pub(crate) fn routing_header_refusal(
+    state: &AppState,
+    headers: &HeaderMap,
+    endpoint: &str,
+) -> Option<Response> {
+    let (param, message) = match parse_profile_and_pool_overrides(state, headers) {
+        Ok(_) => return None,
+        Err(ProfilePoolError::InvalidHeader { header }) => {
+            (header, format!("{header} header must be valid UTF-8"))
+        }
+        Err(ProfilePoolError::InvalidPool) => (
+            "pool",
+            "Invalid pool name: only [A-Za-z0-9_-] are allowed (max 128 chars)".to_string(),
+        ),
+        Err(ProfilePoolError::PoolMismatch { message }) => ("pool", message),
+    };
+    Some(endpoint_error_response(
+        endpoint,
+        StatusCode::BAD_REQUEST,
+        err_code::INVALID_REQUEST,
+        oai_type::INVALID_REQUEST,
+        oai_code::INVALID_REQUEST,
+        Some(param),
+        message,
+    ))
 }
 
 /// Resolve the machine-profile + pool routing carried by the request headers.
@@ -4964,7 +5000,8 @@ async fn queue_mode_proxy(
         return build_invalid_input_response(&message);
     }
 
-    if successful.is_empty() && !errors.is_empty() {
+    let whole_batch = request_extensions.get::<WholeBatch>().is_some();
+    if (successful.is_empty() || whole_batch) && !errors.is_empty() {
         if let Some(code) = unanimous_client_error_code(&errors) {
             let first_msg = errors
                 .first()
