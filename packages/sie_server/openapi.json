@@ -1379,46 +1379,134 @@
                       },
                       {
                         "items": {
-                          "additionalProperties": false,
-                          "properties": {
-                            "type": {
-                              "const": "message"
-                            },
-                            "role": {
-                              "enum": [
-                                "user",
-                                "developer",
-                                "system",
-                                "assistant"
-                              ]
-                            },
-                            "phase": {
-                              "enum": [
-                                "commentary",
-                                "final_answer",
-                                null
-                              ]
-                            },
-                            "content": {
-                              "anyOf": [
-                                {
-                                  "type": "string"
+                          "oneOf": [
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "type": {
+                                  "const": "message"
                                 },
-                                {
-                                  "items": {
-                                    "type": "object"
-                                  },
-                                  "minItems": 1,
-                                  "type": "array"
+                                "role": {
+                                  "enum": [
+                                    "user",
+                                    "developer",
+                                    "system"
+                                  ]
+                                },
+                                "phase": {
+                                  "enum": [
+                                    "commentary",
+                                    "final_answer",
+                                    null
+                                  ]
+                                },
+                                "content": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "items": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "type": {
+                                            "const": "input_text"
+                                          },
+                                          "text": {
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": [
+                                          "type",
+                                          "text"
+                                        ],
+                                        "type": "object"
+                                      },
+                                      "minItems": 1,
+                                      "type": "array"
+                                    }
+                                  ]
                                 }
-                              ]
+                              },
+                              "required": [
+                                "role",
+                                "content"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "type": {
+                                  "const": "message"
+                                },
+                                "role": {
+                                  "enum": [
+                                    "assistant"
+                                  ]
+                                },
+                                "phase": {
+                                  "enum": [
+                                    "commentary",
+                                    "final_answer",
+                                    null
+                                  ]
+                                },
+                                "content": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "items": {
+                                        "oneOf": [
+                                          {
+                                            "additionalProperties": false,
+                                            "properties": {
+                                              "type": {
+                                                "const": "output_text"
+                                              },
+                                              "text": {
+                                                "type": "string"
+                                              }
+                                            },
+                                            "required": [
+                                              "type",
+                                              "text"
+                                            ],
+                                            "type": "object"
+                                          },
+                                          {
+                                            "additionalProperties": false,
+                                            "properties": {
+                                              "type": {
+                                                "const": "refusal"
+                                              },
+                                              "refusal": {
+                                                "type": "string"
+                                              }
+                                            },
+                                            "required": [
+                                              "type",
+                                              "refusal"
+                                            ],
+                                            "type": "object"
+                                          }
+                                        ]
+                                      },
+                                      "minItems": 1,
+                                      "type": "array"
+                                    }
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "role",
+                                "content"
+                              ],
+                              "type": "object"
                             }
-                          },
-                          "required": [
-                            "role",
-                            "content"
-                          ],
-                          "type": "object"
+                          ]
                         },
                         "maxItems": 4096,
                         "minItems": 1,

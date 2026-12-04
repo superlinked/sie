@@ -1318,46 +1318,134 @@
           },
           {
             "items": {
-              "additionalProperties": false,
-              "properties": {
-                "content": {
-                  "anyOf": [
-                    {
-                      "type": "string"
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "content": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "items": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "text": {
+                                "type": "string"
+                              },
+                              "type": {
+                                "const": "input_text"
+                              }
+                            },
+                            "required": [
+                              "type",
+                              "text"
+                            ],
+                            "type": "object"
+                          },
+                          "minItems": 1,
+                          "type": "array"
+                        }
+                      ]
                     },
-                    {
-                      "items": {
-                        "type": "object"
-                      },
-                      "minItems": 1,
-                      "type": "array"
+                    "phase": {
+                      "enum": [
+                        "commentary",
+                        "final_answer",
+                        null
+                      ]
+                    },
+                    "role": {
+                      "enum": [
+                        "user",
+                        "developer",
+                        "system"
+                      ]
+                    },
+                    "type": {
+                      "const": "message"
                     }
-                  ]
+                  },
+                  "required": [
+                    "role",
+                    "content"
+                  ],
+                  "type": "object"
                 },
-                "phase": {
-                  "enum": [
-                    "commentary",
-                    "final_answer",
-                    null
-                  ]
-                },
-                "role": {
-                  "enum": [
-                    "user",
-                    "developer",
-                    "system",
-                    "assistant"
-                  ]
-                },
-                "type": {
-                  "const": "message"
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "content": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "items": {
+                            "oneOf": [
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "text": {
+                                    "type": "string"
+                                  },
+                                  "type": {
+                                    "const": "output_text"
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "text"
+                                ],
+                                "type": "object"
+                              },
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "refusal": {
+                                    "type": "string"
+                                  },
+                                  "type": {
+                                    "const": "refusal"
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "refusal"
+                                ],
+                                "type": "object"
+                              }
+                            ]
+                          },
+                          "minItems": 1,
+                          "type": "array"
+                        }
+                      ]
+                    },
+                    "phase": {
+                      "enum": [
+                        "commentary",
+                        "final_answer",
+                        null
+                      ]
+                    },
+                    "role": {
+                      "enum": [
+                        "assistant"
+                      ]
+                    },
+                    "type": {
+                      "const": "message"
+                    }
+                  },
+                  "required": [
+                    "role",
+                    "content"
+                  ],
+                  "type": "object"
                 }
-              },
-              "required": [
-                "role",
-                "content"
-              ],
-              "type": "object"
+              ]
             },
             "maxItems": 4096,
             "minItems": 1,

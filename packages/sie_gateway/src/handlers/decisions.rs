@@ -955,8 +955,21 @@ async fn fixed_decisions(
         .collect();
     let (headers, native) = if sent.is_empty() {
         // Nothing reaches the native proxy, which is what refuses bad routing headers.
+        let model = resolved
+            .rsplit_once(":/")
+            .map_or(resolved, |(_, model)| model);
+        let display_model = parsed["model"].as_str().unwrap_or(model);
+        let options = Value::Object(options.clone());
         if let Some(refusal) =
-            super::proxy::routing_header_refusal(&state, &parts.headers, "extract")
+            super::proxy::routing_header_refusal(&state, &parts.headers, "extract").or_else(|| {
+                super::proxy::undeclared_lora_refusal(
+                    &state,
+                    "extract",
+                    model,
+                    display_model,
+                    Some(&options),
+                )
+            })
         {
             return translate_response(systemone::translate_error(refusal).await, &[]).await;
         }
@@ -1028,7 +1041,13 @@ async fn fixed_decisions(
                     .headers_mut()
                     .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
             }
-            copy_response_parts(response_parts, response)
+            let response = copy_response_parts(response_parts, response);
+            // The workers answered; the gateway discards answers from two versions.
+            if code == VERSION_CONFLICT {
+                GatewayOwnedFault::new("version_conflict").mark(response)
+            } else {
+                response
+            }
         }
         Err(reason) => {
             tracing::warn!(
@@ -1080,11 +1099,17 @@ pub async fn proxy_decisions(State(state): State<Arc<AppState>>, req: Request) -
             )
         }
     };
-    let labels = parsed
+    let model = parsed
         .get("model")
         .and_then(Value::as_str)
-        .filter(|model| is_valid_compat_model_id(model))
-        .and_then(|model| systemone::fixed_question_labels(&state, model, &parts.extensions));
+        .filter(|model| is_valid_compat_model_id(model));
+    let labels = match model {
+        Some(model) => match systemone::fixed_question_labels(&state, model, &parts.extensions) {
+            Ok(labels) => labels,
+            Err(refusal) => return refusal,
+        },
+        None => None,
+    };
     if let Some((resolved, labels)) = labels {
         return fixed_decisions(state, parts, &parsed, &resolved, &labels).await;
     }
@@ -1634,11 +1659,15 @@ profiles:
         let none = axum::http::Extensions::new();
         assert_eq!(
             systemone::fixed_question_labels(&gateway.state, "pinned", &none)
+                .ok()
+                .flatten()
                 .map(|(target, _)| target),
             Some("default:/acme/policy".to_string())
         );
         assert_eq!(
-            systemone::fixed_question_labels(&gateway.state, "policy", &none),
+            systemone::fixed_question_labels(&gateway.state, "policy", &none)
+                .ok()
+                .flatten(),
             Some((
                 "default:/acme/policy".to_string(),
                 vec![
@@ -1649,11 +1678,15 @@ profiles:
             ))
         );
         assert_eq!(
-            systemone::fixed_question_labels(&gateway.state, "acme/decide", &none),
+            systemone::fixed_question_labels(&gateway.state, "acme/decide", &none)
+                .ok()
+                .flatten(),
             None
         );
         assert_eq!(
-            systemone::fixed_question_labels(&gateway.state, "acme/missing", &none),
+            systemone::fixed_question_labels(&gateway.state, "acme/missing", &none)
+                .ok()
+                .flatten(),
             None
         );
         gateway.dispatcher.return_extract_data(json!({
@@ -1738,7 +1771,9 @@ profiles:
         );
         gateway.install_policy(Arc::new(RequireCaller));
         assert_eq!(
-            systemone::fixed_question_labels(&gateway.state, "acme/policy", &none),
+            systemone::fixed_question_labels(&gateway.state, "acme/policy", &none)
+                .ok()
+                .flatten(),
             None
         );
         assert_eq!(gateway.dispatcher.dispatched().len(), 4);
@@ -1800,6 +1835,8 @@ profiles:
         let none = axum::http::Extensions::new();
         let (_, labels) =
             systemone::fixed_question_labels(&gateway.state, "acme/policy:alternate", &none)
+                .ok()
+                .flatten()
                 .unwrap();
         assert_eq!(labels, vec!["violence", "spam", "harassment"]);
     }
@@ -1881,6 +1918,28 @@ profiles:
     }
 
     #[tokio::test]
+    async fn an_undeclared_lora_is_refused_whether_or_not_inputs_dispatch() {
+        let gateway = TestGateway::new(&[FIXED_QUESTION_MODEL]).await;
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &["acme/policy"])
+            .await;
+        let mut refusals = Vec::new();
+        for input in ["hi".to_string(), "\u{20ac}".repeat(MAX_FIELD_CHARS + 1)] {
+            let body = json!({
+                "model": "acme/policy",
+                "inputs": [{"input": input}],
+                "questions": [{"type": "predicate", "name": "spam"}],
+                "lora_adapter": "org/undeclared",
+            });
+            let response = proxy_decisions(State(Arc::clone(&gateway.state)), request(body)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            refusals.push(body_json(response).await["error"].clone());
+        }
+        assert_eq!(refusals[0], refusals[1]);
+        assert!(gateway.dispatcher.dispatched().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_retryable_failure_of_one_batch_input_fails_the_request_with_its_retry() {
         let gateway = TestGateway::new(&[FIXED_QUESTION_MODEL]).await;
         gateway
@@ -1899,7 +1958,16 @@ profiles:
             "inputs": [{"input": "a"}, {"input": "b"}],
             "questions": [{"type": "predicate", "name": "spam"}],
         });
-        let response = proxy_decisions(State(Arc::clone(&gateway.state)), request(body)).await;
+        let response =
+            proxy_decisions(State(Arc::clone(&gateway.state)), request(body.clone())).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response.headers().contains_key(header::RETRY_AFTER));
+        gateway
+            .dispatcher
+            .fail_extract_item(2, "QUEUE_FULL", "the queue is full");
+        let mut mixed = body;
+        mixed["inputs"] = json!([{"input": "a"}, {"input": "b"}, {"input": "c"}]);
+        let response = proxy_decisions(State(Arc::clone(&gateway.state)), request(mixed)).await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(response.headers().contains_key(header::RETRY_AFTER));
     }
@@ -1912,6 +1980,37 @@ profiles:
         fn visible(&self, _: &str, ext: &axum::http::Extensions) -> bool {
             ext.get::<Caller>().is_some()
         }
+    }
+
+    /// Shows every model and refuses to serve any to a caller without [`Caller`].
+    struct RefuseServing;
+    impl ModelAccessPolicy for RefuseServing {
+        fn visible(&self, _: &str, _: &axum::http::Extensions) -> bool {
+            true
+        }
+        fn serving_refusal(&self, _: &str, ext: &axum::http::Extensions) -> Option<Response> {
+            ext.get::<Caller>()
+                .is_none()
+                .then(|| StatusCode::PAYMENT_REQUIRED.into_response())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_for_a_fixed_question_model_the_policy_refuses_gets_that_refusal() {
+        let mut gateway = TestGateway::new(&[FIXED_QUESTION_MODEL]).await;
+        let body = json!({"model": "acme/policy", "inputs": [{"input": "a"}]});
+        gateway.install_policy(Arc::new(RefuseServing));
+        let response =
+            proxy_decisions(State(Arc::clone(&gateway.state)), request(body.clone())).await;
+        assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+        gateway.install_policy(Arc::new(RequireCaller));
+        let hidden = proxy_decisions(State(Arc::clone(&gateway.state)), request(body)).await;
+        let mut absent = json!({"model": "acme/missing", "inputs": [{"input": "a"}]});
+        let absent =
+            proxy_decisions(State(Arc::clone(&gateway.state)), request(absent.take())).await;
+        assert_eq!(hidden.status(), absent.status());
+        assert_eq!(body_json(hidden).await, body_json(absent).await);
+        assert!(gateway.dispatcher.dispatched().is_empty());
     }
 
     #[tokio::test]

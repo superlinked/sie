@@ -300,6 +300,43 @@ fn decision_input_shapes() -> Value {
     ])
 }
 
+/// A text message of a decision `input`, as the handler accepts it: user,
+/// developer and system parts are `input_text`; assistant parts are
+/// `output_text` or `refusal`. sie-server publishes the same shape.
+fn decision_message_schema() -> Value {
+    fn part(kind: &str, field: &str) -> Value {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", field],
+            "properties": {"type": {"const": kind}, field: {"type": "string"}}
+        })
+    }
+    fn message(roles: &[&str], part: Value) -> Value {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["role", "content"],
+            "properties": {
+                "type": {"const": "message"},
+                "role": {"enum": roles},
+                "phase": {"enum": ["commentary", "final_answer", null]},
+                "content": {"anyOf": [
+                    {"type": "string"},
+                    {"type": "array", "minItems": 1, "items": part}
+                ]}
+            }
+        })
+    }
+    json!({"oneOf": [
+        message(&["user", "developer", "system"], part("input_text", "text")),
+        message(
+            &["assistant"],
+            json!({"oneOf": [part("output_text", "text"), part("refusal", "refusal")]})
+        )
+    ]})
+}
+
 fn apply_gateway_openapi_overrides(value: &mut Value) {
     value["info"]["license"] = json!({
         "name": "Apache-2.0",
@@ -345,20 +382,7 @@ fn apply_gateway_openapi_overrides(value: &mut Value) {
         for shape in shapes.iter_mut().filter(|shape| shape["type"] == "array") {
             shape["minItems"] = json!(1);
             shape["maxItems"] = json!(4096);
-            shape["items"] = json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["role", "content"],
-                "properties": {
-                    "type": {"const": "message"},
-                    "role": {"enum": ["user", "developer", "system", "assistant"]},
-                    "phase": {"enum": ["commentary", "final_answer", null]},
-                    "content": {"anyOf": [
-                        {"type": "string"},
-                        {"type": "array", "minItems": 1, "items": {"type": "object"}}
-                    ]}
-                }
-            });
+            shape["items"] = decision_message_schema();
         }
     }
     if let Some(chunk) = value
@@ -4121,15 +4145,17 @@ mod tests {
             (messages["minItems"].clone(), messages["maxItems"].clone()),
             (json!(1), json!(4096))
         );
-        assert_eq!(messages["items"]["additionalProperties"], json!(false));
-        assert_eq!(messages["items"]["required"], json!(["role", "content"]));
-        let mut fields: Vec<&String> = messages["items"]["properties"]
-            .as_object()
+        let server: Value =
+            serde_json::from_str(include_str!("../../sie_server/openapi.json")).unwrap();
+        let server_messages = server["paths"]["/v1/decisions"]["post"]["requestBody"]["content"]
+            ["application/json"]["schema"]["properties"]["input"]["anyOf"]
+            .as_array()
             .unwrap()
-            .keys()
-            .collect();
-        fields.sort();
-        assert_eq!(fields, ["content", "phase", "role", "type"]);
+            .iter()
+            .find(|shape| shape["type"] == "array")
+            .unwrap()
+            .clone();
+        assert_eq!(messages["items"], server_messages["items"]);
         assert_eq!(
             schemas["DecisionBatchResponse"]["properties"]["results"]["minItems"],
             json!(1)

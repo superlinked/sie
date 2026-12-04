@@ -464,12 +464,26 @@ def test_batch_entries_and_results_are_typed_in_the_published_schema():
         ({"role": "user", "content": "x", "tool_calls": []}, False),
         ({"role": "tool", "content": "x"}, False),
         ({"role": "user", "content": []}, False),
+        ({"role": "user", "content": [{"type": "input_text", "text": "x"}]}, True),
+        ({"role": "user", "content": [{"type": "input_image"}]}, False),
+        ({"role": "user", "content": [{"type": "input_text"}]}, False),
+        ({"role": "user", "content": [{"type": "output_text", "text": "x"}]}, False),
+        ({"role": "assistant", "content": [{"type": "refusal", "refusal": "no"}]}, True),
+        ({"role": "assistant", "content": [{"type": "refusal", "text": "no"}]}, False),
+        ({"role": "assistant", "content": [{"type": "output_text", "text": "y", "extra": 1}]}, False),
     ],
 )
 def test_published_messages_take_only_the_fields_the_route_reads(message, valid):
     schema = decisions._inlined(decisions.DecisionRequest.model_json_schema())
     validator = jsonschema.Draft202012Validator(schema)
     assert validator.is_valid({"model": "m", "input": [message]}) is valid
+    try:
+        decisions._input([message])
+    except HTTPException:
+        accepted = False
+    else:
+        accepted = True
+    assert accepted is valid
 
 
 def test_a_full_batch_fits_the_default_queue():
@@ -586,6 +600,11 @@ def test_a_batch_whose_inputs_are_all_over_the_limit_still_checks_the_machine_pr
     assert response.status_code == 400, response.text
     remote = dispatch.client.post("/v1/decisions", json=request, headers={"X-SIE-Remote": "invalid"})
     assert remote.status_code == 400, remote.text
+    undeclared = dispatch.client.post("/v1/decisions", json={**request, "lora_adapter": "org/undeclared"})
+    dispatched = dispatch.client.post(
+        "/v1/decisions", json={**request, "inputs": [{"input": "x"}], "lora_adapter": "org/undeclared"}
+    )
+    assert (undeclared.status_code, undeclared.json()) == (400, dispatched.json()), undeclared.text
     ok = dispatch.client.post("/v1/decisions", json=request)
     assert ok.status_code == 200, ok.text
     assert ok.json()["results"][0]["error"]["code"] == "INPUT_TOO_LONG"

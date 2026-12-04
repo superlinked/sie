@@ -4656,20 +4656,14 @@ async fn queue_mode_proxy(
     }
 
     if matches!(endpoint, "encode" | "extract" | "score") {
-        if let Some((key, value)) = undeclared_lora_option(params.options.as_ref(), || {
-            state.model_registry.get_model_info(model)
-        }) {
-            return endpoint_error_response(
-                endpoint,
-                StatusCode::BAD_REQUEST,
-                err_code::INVALID_REQUEST,
-                oai_type::INVALID_REQUEST,
-                oai_code::UNKNOWN_LORA_ADAPTER,
-                Some(key),
-                format!(
-                    "'{key}' must name a LoRA adapter that model '{display_model}' declares; {value} is not one of them."
-                ),
-            );
+        if let Some(refusal) = undeclared_lora_refusal(
+            state,
+            endpoint,
+            model,
+            display_model,
+            params.options.as_ref(),
+        ) {
+            return refusal;
         }
     }
 
@@ -5065,6 +5059,19 @@ async fn queue_mode_proxy(
             return build_retryable_error_response(
                 code,
                 first_msg,
+                longest_worker_retry_after(&errors),
+            );
+        }
+        if let Some((code, failure)) = whole_batch
+            .then(|| whole_batch_retryable_failure(&errors))
+            .flatten()
+        {
+            return build_retryable_error_response(
+                code,
+                failure
+                    .error
+                    .as_deref()
+                    .unwrap_or("Worker reported a retryable error"),
                 longest_worker_retry_after(&errors),
             );
         }
@@ -11157,15 +11164,42 @@ fn build_result_transport_failure_response(endpoint: &str) -> Response {
 /// the dedicated 503 + ``Retry-After`` contract that the SDK already
 /// understands. The set of codes that count as retryable here mirrors
 /// the SDK's auto-retry table — see ``sie_sdk.client._shared``.
+fn retryable_error_code(code: &str) -> Option<&'static str> {
+    match code {
+        RESOURCE_EXHAUSTED_ERROR_CODE => Some(RESOURCE_EXHAUSTED_ERROR_CODE),
+        MODEL_LOADING_ERROR_CODE => Some(MODEL_LOADING_ERROR_CODE),
+        LORA_LOADING_ERROR_CODE => Some(LORA_LOADING_ERROR_CODE),
+        QUEUE_FULL_ERROR_CODE => Some(QUEUE_FULL_ERROR_CODE),
+        _ => None,
+    }
+}
+
+/// For a [`WholeBatch`] request whose failed items are all retryable, though
+/// not with one code: the failure whose retry delay is longest, so the retry it
+/// asks for waits out every item's cause. `None` if any failure is terminal.
+fn whole_batch_retryable_failure<'a>(
+    errors: &[&'a publisher::WorkResult],
+) -> Option<(&'static str, &'a publisher::WorkResult)> {
+    let mut failures = Vec::with_capacity(errors.len());
+    for result in errors {
+        let code = retryable_error_code(result.error_code.as_deref()?)?;
+        let hint = result
+            .retry_after_s
+            .and_then(|value| u16::try_from(value).ok());
+        let delay = worker_error_retry_after(code, hint)
+            .and_then(|(seconds, _)| seconds.parse::<u64>().ok())
+            .unwrap_or(0);
+        failures.push((delay, code, *result));
+    }
+    failures
+        .into_iter()
+        .max_by_key(|(delay, _, _)| *delay)
+        .map(|(_, code, result)| (code, result))
+}
+
 fn unanimous_retryable_error_code(errors: &[&publisher::WorkResult]) -> Option<&'static str> {
     let first = errors.first()?.error_code.as_deref()?;
-    let canonical = match first {
-        RESOURCE_EXHAUSTED_ERROR_CODE => RESOURCE_EXHAUSTED_ERROR_CODE,
-        MODEL_LOADING_ERROR_CODE => MODEL_LOADING_ERROR_CODE,
-        LORA_LOADING_ERROR_CODE => LORA_LOADING_ERROR_CODE,
-        QUEUE_FULL_ERROR_CODE => QUEUE_FULL_ERROR_CODE,
-        _ => return None,
-    };
+    let canonical = retryable_error_code(first)?;
     if errors
         .iter()
         .all(|r| r.error_code.as_deref() == Some(canonical))
@@ -11455,6 +11489,30 @@ pub(crate) fn validate_lora_for_profile(
 /// selects a loaded LoRA, so a ``lora_paths`` served name and a
 /// ``runtime.lora`` also qualify. ``entry`` is called only when the options
 /// select a LoRA; a model it does not return is not checked.
+/// The 400 `endpoint` answers when `options` select a LoRA adapter that
+/// `model` does not declare.
+pub(crate) fn undeclared_lora_refusal(
+    state: &AppState,
+    endpoint: &str,
+    model: &str,
+    display_model: &str,
+    options: Option<&Value>,
+) -> Option<Response> {
+    let (key, value) =
+        undeclared_lora_option(options, || state.model_registry.get_model_info(model))?;
+    Some(endpoint_error_response(
+        endpoint,
+        StatusCode::BAD_REQUEST,
+        err_code::INVALID_REQUEST,
+        oai_type::INVALID_REQUEST,
+        oai_code::UNKNOWN_LORA_ADAPTER,
+        Some(key),
+        format!(
+            "'{key}' must name a LoRA adapter that model '{display_model}' declares; {value} is not one of them."
+        ),
+    ))
+}
+
 pub(crate) fn undeclared_lora_option(
     options: Option<&Value>,
     entry: impl FnOnce() -> Option<crate::types::model::ModelEntry>,

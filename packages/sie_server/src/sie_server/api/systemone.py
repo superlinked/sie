@@ -498,6 +498,36 @@ async def _system_one(
         return JSONResponse(content=body.model_dump(), headers=headers)
 
 
+def _decision_config(http_request: Request, model: str, span: Any) -> Any:
+    """The config of ``model``, refusing a model that is absent or does not answer typed questions."""
+    registry = http_request.app.state.registry
+    ModelStateChecker(registry, model, span).check_exists()
+    config = registry.get_config(model)
+    if not _is_decision_model(config):
+        span.set_attribute("error", "unsupported_operation")
+        raise _invalid(
+            f"Model '{model}' does not answer typed questions. Use a decision model such as "
+            "fastino/GLiNER2.5-Decide or convaiinnovations/laya-typed-decisions.",
+            ["model"],
+        )
+    return config
+
+
+def check_decision_request(
+    http_request: Request, x_machine_profile: str | None, model: str, lora_fields: dict[str, Any]
+) -> None:
+    """Refuse what ``decision_extract`` refuses regardless of its items, for a request that dispatches none.
+
+    Raises:
+        HTTPException: A bad machine profile header, an unknown model, or an undeclared LoRA selector.
+    """
+    validate_machine_profile_header(x_machine_profile)
+    with tracer.start_as_current_span("decisions") as span:
+        span.set_attribute("model", model)
+        config = _decision_config(http_request, model, span)
+        resolve_runtime_options(config, {"overflow_policy": "error", **lora_fields}, span)
+
+
 async def decision_extract(
     http_request: Request,
     x_machine_profile: str | None,
@@ -521,16 +551,7 @@ async def decision_extract(
     with tracer.start_as_current_span("decisions") as span:
         span.set_attribute("model", model)
         registry = http_request.app.state.registry
-        ModelStateChecker(registry, model, span).check_exists()
-
-        config = registry.get_config(model)
-        if not _is_decision_model(config):
-            span.set_attribute("error", "unsupported_operation")
-            raise _invalid(
-                f"Model '{model}' does not answer typed questions. Use a decision model such as "
-                "fastino/GLiNER2.5-Decide or convaiinnovations/laya-typed-decisions.",
-                ["model"],
-            )
+        config = _decision_config(http_request, model, span)
 
         for item, loc in items:
             if size_error := item_size_error(item, "state"):

@@ -10,6 +10,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 import transformers
+from sie_server.adapters.decision.classification import classifications
 from sie_server.adapters.sglang import decision, label_token
 from sie_server.adapters.sglang.label_token import SGLangLabelTokenAdapter
 from sie_server.api.decisions import MAX_ANSWERS
@@ -507,8 +508,6 @@ def test_a_malformed_engine_label_entry_is_a_server_fault(checkpoint, monkeypatc
 
 
 def test_a_label_outside_the_segment_is_left_out_of_its_classifications():
-    from sie_server.adapters.decision.classification import classifications
-
     data = [{"0": {"type": "noul", "noul": 0.9}, "1": {"type": "not_applicable"}}]
     rows = classifications(data, ["spam", "violence"], (SimpleNamespace(kind="noul"),))
     assert rows == [[{"label": "spam", "score": 0.9}]]
@@ -518,3 +517,22 @@ def test_extract_items_share_batches(checkpoint, monkeypatch):
     adapter, _ = loaded(checkpoint, monkeypatch, max_concurrent_dispatch=32)
     assert adapter.extract_items_share_batches() is True
     assert dispatches_items_alone(adapter) is False
+
+
+def test_classification_labels_score_the_named_labels_at_their_positions(checkpoint, monkeypatch):
+    adapter, _ = loaded(checkpoint, monkeypatch, none_label=" NONE")
+    item = [Item(text="you are awful")]
+    by_label = adapter.extract(item, labels=["violence", "spam"], options={"multi_label": True})
+    named = adapter.extract(
+        item, output_schema={"a": {"type": "noul", "name": "violence"}, "b": {"type": "noul", "name": "spam"}}
+    )
+    assert by_label.classifications == [
+        [
+            {"label": "violence", "score": named.data[0]["a"]["noul"]},
+            {"label": "spam", "score": named.data[0]["b"]["noul"]},
+        ]
+    ]
+    with pytest.raises(InvalidInputError, match="hypothesis_template"):
+        adapter.extract(item, labels=["spam"], options={"hypothesis_template": "about {}"})
+    with pytest.raises(InvalidInputError, match="Unknown question name"):
+        adapter.extract(item, labels=["weather"])

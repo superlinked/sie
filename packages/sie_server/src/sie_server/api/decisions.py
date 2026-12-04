@@ -15,7 +15,6 @@ from pydantic import BaseModel, ConfigDict, Field
 from sie_server.api import systemone
 from sie_server.api.helpers import openai_error_response, read_bounded_request_body
 from sie_server.api.routing import check_remote_header, error_code, fallback_refusal, remote_routing
-from sie_server.api.validation import validate_machine_profile_header
 from sie_server.types.inputs import Item, item_size_error
 from sie_server.types.lora import LORA_SELECTION_FIELDS, InvalidLoraSelectionError, split_lora_selection
 from sie_server.types.responses import ErrorCode
@@ -48,22 +47,38 @@ RETRYABLE_ITEM_CODES = frozenset(
 PROBABILITY_TOLERANCE = 1e-4
 
 
+def _part_schema(kind: str, field: str) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["type", field],
+        "properties": {"type": {"const": kind}, field: {"type": "string"}},
+    }
+
+
+def _message_schema(roles: list[str], part: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["role", "content"],
+        "properties": {
+            "type": {"const": "message"},
+            "role": {"enum": roles},
+            "phase": {"enum": ["commentary", "final_answer", None]},
+            "content": {"anyOf": [{"type": "string"}, {"type": "array", "minItems": 1, "items": part}]},
+        },
+    }
+
+
 # A text message of ``input``, as ``_input`` accepts it; the gateway publishes the same shape.
 MESSAGE_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["role", "content"],
-    "properties": {
-        "type": {"const": "message"},
-        "role": {"enum": ["user", "developer", "system", "assistant"]},
-        "phase": {"enum": ["commentary", "final_answer", None]},
-        "content": {
-            "anyOf": [
-                {"type": "string"},
-                {"type": "array", "minItems": 1, "items": {"type": "object"}},
-            ]
-        },
-    },
+    "oneOf": [
+        _message_schema(["user", "developer", "system"], _part_schema("input_text", "text")),
+        _message_schema(
+            ["assistant"],
+            {"oneOf": [_part_schema("output_text", "text"), _part_schema("refusal", "refusal")]},
+        ),
+    ]
 }
 
 
@@ -693,7 +708,7 @@ async def _fixed_decisions(request: FixedRequest, http_request: Request, x_machi
     tokens: int | None = 0
     headers: dict[str, str] = {}
     if not dispatched:
-        validate_machine_profile_header(x_machine_profile)
+        systemone.check_decision_request(http_request, x_machine_profile, request.model, request.lora)
         check_remote_header(http_request)
     else:
         results, tokens, headers = await systemone.decision_extract(

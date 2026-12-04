@@ -229,6 +229,29 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
             raise ValueError("Label tokens must have distinct token ids")
         return self._label_tokens_text, tuple(ids)
 
+    def _extract_questions(
+        self,
+        labels: list[str] | None,
+        output_schema: dict[str, Any] | None,
+        instruction: str | None,
+        options: dict[str, Any] | None,
+    ) -> tuple[Question, ...]:
+        """Classification labels name the model's own labels: one predicate each, at its position."""
+        if labels is None:
+            return super()._extract_questions(labels, output_schema, instruction, options)
+        if output_schema is not None:
+            raise InvalidInputError("Supply either classification labels or typed output_schema questions")
+        if not isinstance(labels, list) or not labels:
+            raise InvalidInputError(f"Classification requires 1 to {MAX_LABELS} of the model's labels")
+        rest = dict(options) if isinstance(options, dict) else options
+        if isinstance(rest, dict):
+            if not isinstance(rest.pop("multi_label", False), bool):
+                raise InvalidInputError("multi_label must be a boolean")
+            if "hypothesis_template" in rest:
+                raise InvalidInputError("This model scores its own labels and reads no hypothesis_template")
+        named = {str(index): {"type": "noul", "name": label} for index, label in enumerate(labels)}
+        return super()._extract_questions(None, named, instruction, rest)
+
     def _parse_questions(self, schema: dict[str, Any] | None) -> tuple[Question, ...]:
         if not isinstance(schema, Mapping) or not 1 <= len(schema) <= MAX_LABELS:
             raise InvalidInputError(f"Decisions require 1 to {MAX_LABELS} questions")

@@ -36,7 +36,8 @@ use crate::server::AppState;
 use super::proxy::{
     check_sdk_version, compatibility_model_uri, is_openai_compat_forwarded_header,
     is_openai_compat_inner_request_header, is_valid_compat_model_id, proxy_request,
-    request_body_error, resolve_model_and_bundle, CompatibilityRoute, WholeBatch,
+    request_body_error, resolve_model_and_bundle, resolve_model_spec_with_aliases,
+    CompatibilityRoute, WholeBatch,
 };
 
 /// Request body cap. A System One request is one text state and its
@@ -545,16 +546,38 @@ fn is_decision_model(state: &AppState, model: &str) -> Option<bool> {
 /// The model `model` resolves to for this caller and its question names, when
 /// its questions are fixed by its weights: the `labels` of its profile, in
 /// their configured order. `None` for any other model, and for a hidden or
-/// absent one. A request dispatches to the returned `bundle:/model`, so an
+/// absent one; the policy's refusal for a visible fixed-question model it does
+/// not serve to this caller. A request dispatches to the returned `bundle:/model`, so an
 /// alias that moves mid-request cannot pair these labels with another model or
 /// bundle.
+#[allow(clippy::result_large_err)]
 pub(crate) fn fixed_question_labels(
     state: &AppState,
     model: &str,
     ext: &axum::http::Extensions,
-) -> Option<(String, Vec<String>)> {
-    let (resolved, bundle) = resolve_model_and_bundle(state, model, ext).ok()?;
-    let entry = state.model_registry.get_model_info(&resolved)?;
+) -> Result<Option<(String, Vec<String>)>, Response> {
+    let (resolved, bundle) = match resolve_model_and_bundle(state, model, ext) {
+        Ok(resolved) => resolved,
+        // A fixed-question model the caller can see but may not be served gets
+        // that refusal; any other lookup failure is the open-question route's.
+        Err(refusal) if refused_fixed_question_model(state, model, ext) => return Err(refusal),
+        Err(_) => return Ok(None),
+    };
+    let Some(labels) = fixed_labels(state, &resolved) else {
+        return Ok(None);
+    };
+    // Pin the bundle the alias or caller selected along with the model.
+    let target = if bundle.is_empty() {
+        resolved
+    } else {
+        format!("{bundle}:/{resolved}")
+    };
+    Ok(Some((target, labels)))
+}
+
+/// The labels of `resolved` when its questions are fixed by its weights.
+fn fixed_labels(state: &AppState, resolved: &str) -> Option<Vec<String>> {
+    let entry = state.model_registry.get_model_info(resolved)?;
     // The profile a request to this route runs on, `extends` applied. A profile
     // variant (`model:profile`) keeps its effective profile under `default`.
     let profile = entry
@@ -569,16 +592,26 @@ pub(crate) fn fixed_question_labels(
         .adapter_options
         .as_ref()
         .and_then(|options| options.get("loadtime")?.get("labels")?.as_object().cloned());
-    let labels = labels
-        .map(|labels| labels.keys().cloned().collect())
-        .unwrap_or_default();
-    // Pin the bundle the alias or caller selected along with the model.
-    let target = if bundle.is_empty() {
-        resolved
-    } else {
-        format!("{bundle}:/{resolved}")
-    };
-    Some((target, labels))
+    Some(
+        labels
+            .map(|labels| labels.keys().cloned().collect())
+            .unwrap_or_default(),
+    )
+}
+
+/// Whether `model` names a fixed-question model the caller can see and the
+/// serving policy refuses. A hidden model is not one: it stays absent.
+fn refused_fixed_question_model(
+    state: &AppState,
+    model: &str,
+    ext: &axum::http::Extensions,
+) -> bool {
+    let (_, name) = resolve_model_spec_with_aliases(&state.model_aliases(), model, |m| {
+        state.model_registry.resolve_canonical_model_name(m)
+    });
+    state.model_access_policy.as_ref().is_some_and(|policy| {
+        policy.visible(&name, ext) && policy.serving_refusal(&name, ext).is_some()
+    }) && fixed_labels(state, &name).is_some()
 }
 
 /// Run one native `extract` with a decision model for a compatibility route.

@@ -176,7 +176,7 @@ pub(crate) struct RecordingDispatcher {
     work_refused: AtomicBool,
     extract_data: Mutex<Option<serde_json::Value>>,
     extract_failure: Mutex<Option<(&'static str, &'static str)>>,
-    extract_item_failure: Mutex<Option<(u32, &'static str, &'static str)>>,
+    extract_item_failures: Mutex<Vec<(u32, &'static str, &'static str)>>,
     stream_error: AtomicBool,
     stream_mid_error: AtomicBool,
     stream_terminal_failure: Mutex<Option<&'static str>>,
@@ -350,9 +350,12 @@ impl RecordingDispatcher {
         *self.extract_failure.lock().unwrap() = Some((code, message));
     }
 
-    /// Fail only the extract item at `index`; its neighbors succeed.
+    /// Also fail the extract item at `index`; items not failed succeed.
     pub(crate) fn fail_extract_item(&self, index: u32, code: &'static str, message: &'static str) {
-        *self.extract_item_failure.lock().unwrap() = Some((index, code, message));
+        self.extract_item_failures
+            .lock()
+            .unwrap()
+            .push((index, code, message));
     }
 
     pub(crate) fn fail_stream(&self, after_output: bool) {
@@ -623,18 +626,20 @@ impl WorkDispatcher for RecordingDispatcher {
                 .unwrap()
                 .clone()
                 .unwrap_or_else(|| json!({"text":"hello world", "duration_ms":1234}));
-            let item_failure = *self.extract_item_failure.lock().unwrap();
+            let item_failures = self.extract_item_failures.lock().unwrap().clone();
             (0..items.len() as u32)
-                .map(|index| match item_failure {
-                    Some((failed, code, message)) if failed == index => {
-                        failed_result(&request_id, index, code, message)
-                    }
-                    _ => successful_result(
-                        &request_id,
-                        index,
-                        json!({"id":index.to_string(), "data":data}),
-                    ),
-                })
+                .map(
+                    |index| match item_failures.iter().find(|(failed, _, _)| *failed == index) {
+                        Some((_, code, message)) => {
+                            failed_result(&request_id, index, code, message)
+                        }
+                        None => successful_result(
+                            &request_id,
+                            index,
+                            json!({"id":index.to_string(), "data":data}),
+                        ),
+                    },
+                )
                 .collect()
         } else {
             (0..items.len() as u32)
