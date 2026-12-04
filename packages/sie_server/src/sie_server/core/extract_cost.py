@@ -232,9 +232,11 @@ def dispatches_items_alone(adapter: object) -> bool:
         if not callable(declared):
             return False
         width = int(declared())
-        shares = getattr(adapter, "extract_items_share_batches", None)
-        if callable(shares) and shares() is True:
-            return False
     except Exception:  # noqa: BLE001 - a dispatch hint must never fail the request
         return False
-    return width > 1
+    try:
+        shares = getattr(adapter, "extract_items_share_batches", None)
+        shared = callable(shares) and shares() is True
+    except Exception:  # noqa: BLE001 - a broken sharing hint keeps the width's dispatch
+        shared = False
+    return width > 1 and not shared

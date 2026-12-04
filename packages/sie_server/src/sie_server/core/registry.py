@@ -186,6 +186,9 @@ def _collect_then_unload(adapter: ModelAdapter) -> None:
     """
     gc_heap.collect()
     adapter.unload()
+    # An adapter whose unload() calls plain gc.collect() cannot reach what the first
+    # collection refroze; collect once more now that unload() dropped it.
+    gc_heap.collect()
 
 
 def _adapter_load_required_bytes(adapter: ModelAdapter, memory_manager: MemoryManager) -> int | None:

@@ -11,8 +11,12 @@ first so that frozen objects which have become garbage are reclaimed as well.
 
 import gc
 import os
+import threading
 
 ENV = "SIE_GC_FREEZE"
+# A load's freeze and an unload's thaw-collect-refreeze run on different threads; one
+# lock keeps a freeze from landing between another thread's thaw and its collection.
+_LOCK = threading.RLock()
 
 
 def enabled() -> bool:
@@ -23,16 +27,18 @@ def freeze() -> None:
     """Collect, then exclude every surviving object from later collections (serving only)."""
     if not enabled():
         return
-    gc.collect()
-    gc.freeze()
+    with _LOCK:
+        gc.collect()
+        gc.freeze()
 
 
 def collect() -> int:
     """``gc.collect()`` over the whole heap, frozen objects included; survivors are refrozen."""
-    if not enabled() or gc.get_freeze_count() == 0:
-        return gc.collect()
-    gc.unfreeze()
-    try:
-        return gc.collect()
-    finally:
-        gc.freeze()
+    with _LOCK:
+        if not enabled() or gc.get_freeze_count() == 0:
+            return gc.collect()
+        gc.unfreeze()
+        try:
+            return gc.collect()
+        finally:
+            gc.freeze()

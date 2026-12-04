@@ -222,4 +222,3 @@ def test_extract_items_share_batches(checkpoint, monkeypatch):
     adapter, _ = loaded(checkpoint, monkeypatch, max_concurrent_dispatch=32)
     assert adapter.extract_items_share_batches() is True
     assert dispatches_items_alone(adapter) is False
-

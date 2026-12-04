@@ -59,3 +59,13 @@ def test_a_load_freezes_the_heap_when_serving(monkeypatch):
     gc.unfreeze()
     model_loader._run_load_with_markers("m", "cpu", Mock())
     assert gc.get_freeze_count() > 0
+
+
+def test_freeze_and_collect_hold_one_lock(monkeypatch):
+    monkeypatch.setenv(gc_heap.ENV, "1")
+    seen = []
+    monkeypatch.setattr(gc, "collect", lambda *args: seen.append(gc_heap._LOCK._is_owned()) or 0)
+    gc_heap.freeze()
+    gc_heap.collect()
+    assert seen
+    assert all(seen)

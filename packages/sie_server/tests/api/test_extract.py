@@ -1306,6 +1306,13 @@ class TestEngineBatchedExtractItemsRunAlone:
         assert [p.runs_alone for p in prepared] == [False, False]
         assert dispatches_items_alone(_SharedBatchAdapter()) is False
 
+    def test_a_raising_sharing_hint_keeps_the_width_dispatch(self) -> None:
+        class _BrokenSharingHint(_EngineBatchedAdapter):
+            def extract_items_share_batches(self) -> bool:
+                raise RuntimeError("no hint")
+
+        assert dispatches_items_alone(_BrokenSharingHint()) is True
+
     def test_dispatch_hint_never_raises(self) -> None:
         assert dispatches_items_alone(_BrokenDispatchHintAdapter()) is False
         assert dispatches_items_alone(_RaisingDispatchHintProperty()) is False
