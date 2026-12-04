@@ -100,7 +100,10 @@ to the Hugging Face Hub on a cache miss (see
 [Cluster model cache](../deploy/helm/sie-cluster/README.md#cluster-model-cache)).
 
 Pools created through the gateway's pool API also belong to one cluster.
-Create them in every region that should hold that capacity.
+Create them in every region that should hold that capacity. With gateway token
+auth, creating, renewing and deleting a pool also needs the gateway admin token
+(`gateway.auth.adminTokenSecretName`, in the example below); see
+[Gateway admin token](../deploy/helm/sie-cluster/README.md#gateway-admin-token).
 
 ## 2. Expose the gateway on an internal NLB
 
@@ -112,6 +115,23 @@ install the controller; install it in each cluster first. The module already
 tags its private subnets with `kubernetes.io/role/internal-elb: 1`, which the
 controller uses to place internal load balancers.
 
+Create the namespace and the gateway's token Secrets before installing, in each
+region. The client Secret holds comma-separated tokens (see
+[Gateway token](../deploy/helm/sie-cluster/README.md#gateway-token)); the
+admin Secret holds the token for the pool and admin routes, which must differ
+from the client tokens:
+
+```bash
+kubectl create namespace sie
+read -rsp "Gateway client tokens (comma-separated): " SIE_TOKENS; echo
+kubectl create secret generic sie-gateway-tokens -n sie \
+  --from-literal=SIE_AUTH_TOKEN="$SIE_TOKENS"
+read -rsp "Gateway admin token: " SIE_GATEWAY_ADMIN; echo
+kubectl create secret generic sie-gateway-admin-token -n sie \
+  --from-literal=SIE_ADMIN_TOKEN="$SIE_GATEWAY_ADMIN"
+unset SIE_TOKENS SIE_GATEWAY_ADMIN
+```
+
 The chart passes `gateway.service.annotations` to the Service unchanged. In
 `values-<region>.yaml`:
 
@@ -120,9 +140,10 @@ gateway:
   auth:
     mode: token
     tokenSecretName: sie-gateway-tokens
+    adminTokenSecretName: sie-gateway-admin-token
   service:
     type: LoadBalancer
-    # The gateway itself serves HTTP; the NLB terminates TLS (below).
+    # The NLB terminates TLS; the NLB-to-gateway hop is plain HTTP.
     allowPlaintext: true
     annotations:
       service.beta.kubernetes.io/aws-load-balancer-type: external
@@ -146,12 +167,13 @@ gateway:
   serves plain HTTP (see
   [Authentication and TLS requirements](../deploy/helm/sie-cluster/README.md#authentication-and-tls-requirements)).
   Keep token auth on: an internal NLB is reachable from every network routed
-  to it. Create the token Secret before installing; see
-  [Gateway token](../deploy/helm/sie-cluster/README.md#gateway-token).
+  to it.
 - `aws-load-balancer-ssl-cert` and `aws-load-balancer-ssl-ports` make the
   NLB listener on the Service port (`gateway.service.port`, default `8080`)
-  terminate TLS with an ACM certificate, so tokens do not cross the network in
-  cleartext. Name the certificate after the private DNS name callers use, for
+  terminate TLS with an ACM certificate, which encrypts traffic between callers
+  and the NLB. The hop from the NLB to the gateway pods inside the cluster VPC
+  stays plain HTTP, tokens included; `gateway.service.allowPlaintext=true`
+  acknowledges that hop. Name the certificate after the private DNS name callers use, for
   example `sie.eu-central-1.example.com`, and point that name at the NLB with
   a record in a Route 53 private hosted zone associated with the caller VPCs.
 - The health check calls the gateway's `/readyz`, which needs no token and
