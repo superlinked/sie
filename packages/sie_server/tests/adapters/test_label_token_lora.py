@@ -198,6 +198,15 @@ def test_a_profile_may_declare_every_runtime_lora_option():
             "max_lora_rank": 8,
             "lora_target_modules": ["all"],
             "max_concurrent_dispatch": 4,
+            "disable_piecewise_cuda_graph": False,
         },
         model_name="acme/policy-classifier",
     )
+
+
+@pytest.mark.parametrize("value", [None, False, True])
+def test_a_profile_may_turn_prefill_cuda_graphs_back_on(value):
+    adapter = SGLangLabelTokenAdapter(
+        "acme/policy-classifier", prompt_template=TEMPLATE, labels=LABELS, disable_piecewise_cuda_graph=value
+    )
+    assert adapter._engine._disable_piecewise_cuda_graph is (True if value is None else value)

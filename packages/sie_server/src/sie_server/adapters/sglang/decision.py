@@ -5,6 +5,10 @@ options as SGLang generation. SGLang selects the adapter per request, so each
 call's ``options["lora"]`` goes with its rows and one engine batch may mix
 adapters. An adapter that also targets ``lm_head`` scores its label tokens with
 its own label rows, so adapters of one base model need not share a head.
+
+The CUDA 13 lane launches SGLang without prefill CUDA graphs. A decision item
+is one short prefill, so without them each forward is bound by kernel launches;
+a profile may set ``disable_piecewise_cuda_graph: false`` to capture them.
 """
 
 from __future__ import annotations
@@ -71,6 +75,7 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
         lora_revisions: dict[str, str | None] | None = None,
         max_lora_rank: int | None = None,
         lora_target_modules: list[str] | None = None,
+        disable_piecewise_cuda_graph: bool | None = None,
         **kwargs: Any,
     ) -> None:
         if type(max_seq_length) is not int or not 1 <= max_seq_length <= 16384:
@@ -121,6 +126,7 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
             lora_revisions=lora_revisions,
             max_lora_rank=max_lora_rank,
             lora_target_modules=lora_target_modules,
+            disable_piecewise_cuda_graph=disable_piecewise_cuda_graph,
             **kwargs,
         )
         self._lora = self._engine._lora
