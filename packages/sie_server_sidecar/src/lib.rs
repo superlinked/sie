@@ -266,9 +266,20 @@ pub(crate) fn pull_loop_inflight() -> usize {
 /// cap is the equivalent local admission guard. Defaulting to one fetch keeps
 /// enough work to form full batches while preventing a single worker from
 /// hoarding the shared durable consumer when its local scheduler backs up.
-pub(crate) fn pull_loop_max_outstanding(fetch_batch: usize, inflight_cap: usize) -> usize {
+///
+/// A backend that reports a dispatch width above 1 widens this default (see
+/// `Dispatcher::register_pull_admission`); `SIE_PULL_LOOP_MAX_OUTSTANDING`
+/// fixes it. Returns the limit and whether the operator fixed it.
+pub(crate) fn pull_loop_max_outstanding(fetch_batch: usize, inflight_cap: usize) -> (usize, bool) {
     let raw = std::env::var("SIE_PULL_LOOP_MAX_OUTSTANDING").ok();
-    parse_pull_loop_max_outstanding(raw.as_deref(), fetch_batch, inflight_cap)
+    let fixed = raw
+        .as_deref()
+        .and_then(|s| s.parse::<usize>().ok())
+        .is_some_and(|n| n > 0);
+    (
+        parse_pull_loop_max_outstanding(raw.as_deref(), fetch_batch, inflight_cap),
+        fixed,
+    )
 }
 
 fn parse_pull_loop_max_outstanding(
@@ -1907,8 +1918,10 @@ async fn run_pull_loop(
     let rebuild_backoff = Duration::from_millis(500);
     let inflight_cap = pull_loop_inflight();
     let dispatch_permits = Arc::new(Semaphore::new(inflight_cap));
-    let outstanding_cap = pull_loop_max_outstanding(fetch_batch, inflight_cap);
-    let admission_permits = Arc::new(Semaphore::new(outstanding_cap));
+    let (outstanding_cap, outstanding_fixed) = pull_loop_max_outstanding(fetch_batch, inflight_cap);
+    let admission = crate::dispatcher::PullAdmission::new(outstanding_cap, outstanding_fixed);
+    dispatcher.register_pull_admission(&admission);
+    let admission_permits = admission.permits();
     let mut inflight_tasks: Vec<JoinHandle<()>> = Vec::new();
 
     info!(
@@ -1917,7 +1930,8 @@ async fn run_pull_loop(
         quantum_min_ms = fetch_ctrl.min.as_millis() as u64,
         quantum_max_ms = fetch_ctrl.max.as_millis() as u64,
         inflight_cap,
-        outstanding_cap,
+        outstanding_cap = admission.limit(),
+        outstanding_fixed,
         "pull loop starting",
     );
 
