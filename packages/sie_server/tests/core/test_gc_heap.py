@@ -69,3 +69,14 @@ def test_freeze_and_collect_hold_one_lock(monkeypatch):
     gc_heap.collect()
     assert seen
     assert all(seen)
+
+
+def test_a_failed_release_collects_once_its_exception_is_gone(monkeypatch):
+    from sie_server.core import registry
+
+    calls = []
+    monkeypatch.setattr(gc_heap, "collect", lambda: calls.append("collect") or 0)
+    adapter = Mock()
+    adapter.unload.side_effect = lambda: calls.append("unload") or (_ for _ in ()).throw(RuntimeError("unload"))
+    assert registry.ModelRegistry._release_failed_load_sync(Mock(), adapter, "m") is False
+    assert calls == ["collect", "unload", "collect"]

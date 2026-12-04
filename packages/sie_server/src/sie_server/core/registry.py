@@ -1866,8 +1866,12 @@ class ModelRegistry:
             _collect_then_unload(adapter)
         except Exception:
             logger.exception("Releasing the failed load of '%s' raised", name)
-            return False
-        return True
+        else:
+            return True
+        # Past the except clause the unload's exception no longer holds the adapter, so
+        # what the first collection refroze can be reclaimed.
+        gc_heap.collect()
+        return False
 
     async def _release_failed_load(self, adapter: ModelAdapter, name: str) -> bool:
         """Free the device memory a load that raised had already allocated; False if that raised."""
@@ -1884,8 +1888,12 @@ class ModelRegistry:
             await self._run_adapter_unload(adapter, name, teardown=teardown)
         except Exception:
             logger.exception("Releasing the failed load of '%s' raised", name)
-            return False
-        return True
+        else:
+            return True
+        # Past the except clause the unload's exception no longer holds the adapter, so
+        # what the first collection refroze can be reclaimed.
+        await asyncio.get_running_loop().run_in_executor(None, gc_heap.collect)
+        return False
 
     async def _evict_for_load_retry(
         self,
