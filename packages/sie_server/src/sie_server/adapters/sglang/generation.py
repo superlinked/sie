@@ -33,9 +33,9 @@ import sys
 import tempfile
 import threading
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, ClassVar, Literal, cast
 
 import httpx
 import orjson
@@ -500,6 +500,9 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
     # Adapters routed to a bundle that pins a newer engine override them.
     _CUDA_GRAPH_OFF_FLAGS: tuple[str, ...] = ("--disable-cuda-graph",)
     _LORA_ROUTES_NEED_ADMIN_KEY = False
+    # Child environment defaults for the engine this adapter's bundle pins; a
+    # profile's ``extra_env`` overrides them.
+    _ENGINE_ENV: ClassVar[Mapping[str, str]] = {}
     _PREFILL_GRAPH_OFF_FLAG = "--disable-piecewise-cuda-graph"
     _MAMBA_STRATEGY_FLAG = "--mamba-scheduler-strategy"
     _PREFILL_GRAPH_OFF_AT_EVERY_WIDTH = False
@@ -1032,7 +1035,7 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
         # required as a pair. Empirically validated 2026-05-18 on L4 +
         # A100-40GB. Set unconditionally when speculative is on — the env var
         # is a no-op when sglang doesn't see speculative args.
-        extra_env: dict[str, str] = dict(self._extra_env)
+        extra_env: dict[str, str] = {**self._ENGINE_ENV, **self._extra_env}
         if self._lora.deferred:
             extra_env["SIE_SGLANG_LORA_COMPAT"] = "1"
         if self._speculative and self._speculative.get("enabled"):

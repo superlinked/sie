@@ -584,6 +584,38 @@ def test_only_a_cu130_engine_that_loads_lora_later_gets_an_admin_key(
     assert mock_popen.call_args.kwargs["env"]["SGLANG_ADMIN_API_KEY"] != key
 
 
+@pytest.mark.parametrize(
+    ("adapter_class", "extra_env", "expected"),
+    [
+        (SGLangCuda13Adapter, None, "1"),
+        (SGLangGemmaAdapter, None, "1"),
+        (SGLangCuda13Adapter, {"TORCHINDUCTOR_COMPILE_THREADS": "4"}, "4"),
+        (SGLangGenerationAdapter, None, None),
+    ],
+)
+@patch("sie_server.adapters.sglang._server.subprocess.Popen")
+@patch("sie_server.adapters.sglang._server.requests.get")
+@patch("sie_server.adapters.sglang._server.find_free_port")
+def test_cu130_engines_compile_inductor_kernels_in_process(
+    mock_find_port: MagicMock,
+    mock_requests_get: MagicMock,
+    mock_popen: MagicMock,
+    adapter_class: type[SGLangGenerationAdapter],
+    extra_env: dict[str, str] | None,
+    expected: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TORCHINDUCTOR_COMPILE_THREADS", raising=False)
+    mock_find_port.return_value = 30005
+    mock_popen.return_value = MagicMock(poll=MagicMock(return_value=None))
+    mock_requests_get.return_value = MagicMock(status_code=200)
+    adapter = adapter_class("Qwen/Qwen3-0.6B", extra_env=extra_env)
+
+    adapter.load("cuda:0")
+
+    assert mock_popen.call_args.kwargs["env"].get("TORCHINDUCTOR_COMPILE_THREADS") == expected
+
+
 def test_abort_request_presents_the_engine_admin_key() -> None:
     adapter = SGLangCuda13Adapter(
         "Qwen/Qwen3-0.6B",
