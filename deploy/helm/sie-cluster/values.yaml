@@ -540,6 +540,8 @@ workers:
           l4: "89"
           l4-spot: "89"
           nvidia-l4: "89"
+          # L40S is also compute capability 8.9, so it runs the sm89 image.
+          l40s: "89"
         pullPolicy: IfNotPresent
       resources:
         requests:
