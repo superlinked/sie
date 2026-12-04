@@ -210,3 +210,44 @@ def test_a_profile_may_turn_prefill_cuda_graphs_back_on(value):
         "acme/policy-classifier", prompt_template=TEMPLATE, labels=LABELS, disable_piecewise_cuda_graph=value
     )
     assert adapter._engine._disable_piecewise_cuda_graph is (True if value is None else value)
+
+
+def _groups(texts_by_lora):
+    return [
+        {
+            "items": [Item(text=text) for text in texts],
+            "labels": None,
+            "output_schema": SCHEMA,
+            "instruction": None,
+            "options": {"lora": lora} if lora is not None else None,
+        }
+        for lora, texts in texts_by_lora
+    ]
+
+
+def test_a_mixed_lora_batch_is_scored_in_one_engine_call(checkpoint, monkeypatch):
+    adapter, engine = loaded(checkpoint, monkeypatch)
+    texts_by_lora = [("a", ["buy cheap watches now", "hello"]), ("b", ["you are awful"]), (None, ["fine"])]
+    solo = [adapter.extract(**group).data for group in _groups(texts_by_lora)]
+    engine.payloads.clear()
+
+    groups = _groups(texts_by_lora)
+    adapter.prime_extract_groups(groups)
+
+    assert len(engine.payloads) == 1
+    assert engine.payloads[0]["lora_path"] == ["a", "a", "b", None]
+    assert [adapter.extract(**group).data for group in groups] == solo
+    assert len(engine.payloads) == 1
+    assert adapter.extract_groups_share_one_call()
+
+
+def test_a_group_whose_lora_is_not_loaded_is_left_to_its_own_call(checkpoint, monkeypatch):
+    adapter, engine = loaded(checkpoint, monkeypatch)
+    groups = _groups([("a", ["hello"]), ("b", ["fine"]), ("cold", ["late"])])
+
+    adapter.prime_extract_groups(groups)
+
+    assert len(engine.payloads) == 1
+    assert engine.payloads[0]["lora_path"] == ["a", "b"]
+    with pytest.raises(LoraUnavailableError):
+        adapter.extract(**groups[2])

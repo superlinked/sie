@@ -187,6 +187,14 @@ def _lora_is_adapter_global(adapter: object) -> bool:
     return callable(supports_lora) and bool(supports_lora()) and _per_request_lora_limit(adapter) is None
 
 
+def _extract_groups_share_one_call(adapter: object) -> bool:
+    declared = getattr(adapter, "extract_groups_share_one_call", None)
+    try:
+        return callable(declared) and declared() is True
+    except Exception:  # noqa: BLE001 - a broken hint keeps priming off
+        return False
+
+
 def _dispatch_width(adapter: object) -> int:
     """Batches a worker may run at once through ``adapter`` (see ``BaseAdapter``)."""
     declared = getattr(adapter, "max_concurrent_dispatch", None)
@@ -1955,10 +1963,14 @@ class ModelWorker:
 
         Only for a batch that holds more than one extract configuration, and
         only when the worker runs one batch at a time, so what the adapter
-        keeps belongs to this batch. It is an optimisation: whatever goes wrong
-        here, each configuration's own call still runs and reports.
+        keeps belongs to this batch, or when the adapter keys what it keeps to
+        each batch's own items (``extract_groups_share_one_call``). It is an
+        optimisation: whatever goes wrong here, each configuration's own call
+        still runs and reports.
         """
-        if self._dispatch_width != 1 or len(config_groups) < 2:
+        if len(config_groups) < 2:
+            return
+        if self._dispatch_width != 1 and not _extract_groups_share_one_call(self._adapter):
             return
         prime = getattr(self._handlers.get("extract"), "prime", None)
         if not callable(prime) or not callable(getattr(self._adapter, "prime_extract_groups", None)):
