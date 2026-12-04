@@ -214,3 +214,11 @@ def test_invalid_configuration_fails_before_the_engine_starts(options, match):
     arguments = {"prompt_template": TEMPLATE, "labels": LABELS} | options
     with pytest.raises(ValueError, match=match):
         SGLangLabelTokenAdapter("unused", **arguments)
+
+
+def test_extract_items_share_batches(checkpoint, monkeypatch):
+    from sie_server.core.extract_cost import dispatches_items_alone
+
+    adapter, _ = loaded(checkpoint, monkeypatch, max_concurrent_dispatch=32)
+    assert adapter.extract_items_share_batches() is True
+    assert dispatches_items_alone(adapter) is False

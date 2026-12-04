@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import gc
 import logging
 import math
 from pathlib import Path
@@ -13,6 +12,7 @@ from sie_server.adapters._transformers_compat import install_transformers_securi
 from sie_server.adapters._vision_patch_embed import rebind_vision_patch_embed
 from sie_server.adapters.base import ModelAdapter, ModelCapabilities, ModelDims
 from sie_server.adapters.lighton_ocr._markdown import lightonocr3_markdown
+from sie_server.core import gc_heap
 from sie_server.core.inference_output import EncodeOutput, ExtractOutput
 from sie_server.core.prepared import LightOnOCR3Payload, LightOnOCRPayload, PreparedItem
 from sie_server.core.preprocessor import LightOnOCRPreprocessor
@@ -207,7 +207,7 @@ class LightOnOCRAdapter(ModelAdapter):
 
         self._device = None
 
-        gc.collect()
+        gc_heap.collect()
         if device and device.startswith("cuda"):
             torch.cuda.empty_cache()
         elif device == "mps":

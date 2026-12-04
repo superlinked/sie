@@ -15,16 +15,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
-import gc
 import hashlib
 import json
 import logging
 import math
 import threading
 import time
+import traceback
 from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Iterable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from sie_sdk.storage import is_cloud_path
 
@@ -36,6 +36,7 @@ from sie_server.config.engine import EngineConfig
 from sie_server.config.model import ModelConfig
 from sie_server.config.routing import validate_model_routing
 from sie_server.config.upstreams import validate_profile_upstreams
+from sie_server.core import gc_heap
 from sie_server.core.disk_cache import DiskCacheConfig, ModelDiskCacheManager
 from sie_server.core.hot_reload import HotReloader
 from sie_server.core.load_errors import (
@@ -175,6 +176,23 @@ def _adapter_has_releasable_memory(adapter: ModelAdapter) -> bool:
         return False
 
 
+def _raise_after_release(error: RuntimeError, release: Callable[[], object]) -> NoReturn:
+    """Release a failed load outside its except clause, then raise its error.
+
+    The error's traceback frames hold what the attempt allocated; clearing them first
+    lets the release's collection reclaim it at once.
+    """
+    traceback.clear_frames(error.__traceback__)
+    release()
+    raise error
+
+
+def _released(teardown: Callable[[], None]) -> None:
+    """Run ``teardown`` as a release, during which no load freezes the heap."""
+    with gc_heap.releasing():
+        teardown()
+
+
 def _collect_then_unload(adapter: ModelAdapter) -> None:
     """Release a failed load: collect garbage, then ``unload()``.
 
@@ -184,8 +202,9 @@ def _collect_then_unload(adapter: ModelAdapter) -> None:
     clause and, on the event loop, ended the task step that delivered it;
     the loader keeps the thread that ran the load from holding it.
     """
-    gc.collect()
-    adapter.unload()
+    with gc_heap.releasing():
+        gc_heap.collect()
+        adapter.unload()
 
 
 def _adapter_load_required_bytes(adapter: ModelAdapter, memory_manager: MemoryManager) -> int | None:
@@ -1562,6 +1581,7 @@ class ModelRegistry:
 
             while True:
                 attempt_free_bytes = memory_manager.get_stats().available_bytes
+                final: RuntimeError | None = None
                 try:
                     loaded = self._loader.load_and_register(name, load_device, adapter, config)
                     break
@@ -1570,9 +1590,10 @@ class ModelRegistry:
                         raise
                     if memory_manager.get_lru_model(exclude=self._pinned_models) is None:
                         logger.error("OOM loading '%s' but no non-pinned models to evict", name)
-                        self._release_failed_load_sync(adapter, name)
-                        raise
+                        final = exc
                     oom_message = str(exc)
+                if final is not None:
+                    _raise_after_release(final, lambda: self._release_failed_load_sync(adapter, name))
                 # The failed attempt's traceback holds what it allocated,
                 # so it is released only once the except clause has ended.
                 if not self._release_failed_load_sync(adapter, name):
@@ -1690,7 +1711,8 @@ class ModelRegistry:
                     )
                     async with self._get_config_update_lock(), lock:
                         if not _model_configs_semantically_equal(self._configs.get(name), config):
-                            loaded.adapter.unload()
+                            with gc_heap.releasing():
+                                loaded.adapter.unload()
                             self._loader.unregister(name, loaded.device)
                             msg = f"Model '{name}' config changed while it was loading; retry"
                             raise _ConfigChangedDuringLoadError(msg)
@@ -1792,6 +1814,7 @@ class ModelRegistry:
                         await self._wait_for_unloads()
                         attempt_free_bytes = memory_manager.get_stats().available_bytes
                         attempt_residents = frozenset(memory_manager.loaded_models)
+                        final: RuntimeError | None = None
                         try:
                             loaded = await self._loader.load_and_register_async(name, load_device, adapter, config)
                             break
@@ -1803,9 +1826,14 @@ class ModelRegistry:
                                 resident_left = bool(attempt_residents.difference(memory_manager.loaded_models))
                             if lru_model is None and not resident_left:
                                 logger.error("OOM loading '%s' but no non-pinned models to evict", name)
-                                await self._release_failed_load(adapter, name)
-                                raise
+                                final = e
                             oom_message = str(e)
+                        if final is not None:
+                            # Outside the except clause, with the error's frames cleared, the
+                            # release's collection reclaims what the failed attempt allocated.
+                            traceback.clear_frames(final.__traceback__)
+                            await self._release_failed_load(adapter, name)
+                            raise final
                         # The failed attempt's traceback holds what it allocated,
                         # so it is released only once the except clause has ended.
                         if not await self._release_failed_load(adapter, name):
@@ -2165,7 +2193,8 @@ class ModelRegistry:
 
         try:
             # Adapter.unload() handles gc.collect + empty_cache
-            loaded.adapter.unload()
+            with gc_heap.releasing():
+                loaded.adapter.unload()
 
             # Unregister tokenizer, preprocessor, and clear metrics
             self._loader.unregister(name, device)
@@ -2216,7 +2245,7 @@ class ModelRegistry:
         every adapter and is safe off the loop.
         """
         loop = asyncio.get_running_loop()
-        unload_future = loop.run_in_executor(None, teardown or adapter.unload)
+        unload_future = loop.run_in_executor(None, _released, teardown or adapter.unload)
         try:
             await asyncio.shield(unload_future)
         except asyncio.CancelledError:

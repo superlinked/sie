@@ -14,7 +14,6 @@ Usage:
 
 from __future__ import annotations
 
-import gc
 import hashlib
 import logging
 import re
@@ -23,6 +22,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from safetensors import safe_open
 
 from sie_server.adapters._lora_source import resolve_lora_source
+from sie_server.core import gc_heap
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
@@ -581,7 +581,7 @@ class PEFTLoRAMixin:
             self._model = base_model
             del self._peft_model
             self._peft_model = None
-            gc.collect()
+            gc_heap.collect()
 
     def set_active_lora(self, lora_name: str | None) -> None:
         """Set the active LoRA for the next inference call.

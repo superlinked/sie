@@ -554,6 +554,17 @@ class ModelAdapter(ABC):
         """
         return 1
 
+    def extract_items_share_batches(self) -> bool:
+        """Return whether extract items may share a batch while several batches are in flight.
+
+        With :meth:`max_concurrent_dispatch` above 1 the worker and the sidecar send each
+        extract item in a batch of its own, because a shared batch answers only when its
+        slowest item does. An adapter whose batch is one engine call that answers every item
+        together, such as short rows of one forward each, can return True: queued items then
+        share a batch, which saves a call per item without making any wait for a longer one.
+        """
+        return False
+
     def max_loras_per_batch(self) -> int | None:
         """Return how many distinct LoRA selections one batch may carry, or ``None``.
 
