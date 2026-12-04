@@ -54,10 +54,16 @@ def collect() -> int:
 
 @contextlib.contextmanager
 def releasing() -> Iterator[None]:
-    """Mark a model or adapter teardown in flight, so no load freezes the heap meanwhile."""
+    """Mark a model or adapter teardown in flight: thaw the heap, and let no load freeze it meanwhile.
+
+    Thawing first lets an adapter whose ``unload()`` calls plain ``gc.collect()`` reclaim
+    what the last freeze excluded.
+    """
     global _releases
     with _LOCK:
         _releases += 1
+        if enabled():
+            gc.unfreeze()
     try:
         yield
     finally:

@@ -1711,7 +1711,8 @@ class ModelRegistry:
                     )
                     async with self._get_config_update_lock(), lock:
                         if not _model_configs_semantically_equal(self._configs.get(name), config):
-                            loaded.adapter.unload()
+                            with gc_heap.releasing():
+                                loaded.adapter.unload()
                             self._loader.unregister(name, loaded.device)
                             msg = f"Model '{name}' config changed while it was loading; retry"
                             raise _ConfigChangedDuringLoadError(msg)

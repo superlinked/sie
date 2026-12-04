@@ -126,3 +126,16 @@ def test_every_release_collects_through_gc_heap():
         if path.name != "gc_heap.py" and re.search(r"^\s*gc\.collect\(\)", path.read_text(), re.MULTILINE)
     ]
     assert plain == []
+
+
+def test_a_release_thaws_the_heap_for_an_adapter_that_collects_on_its_own(monkeypatch):
+    monkeypatch.setenv(gc_heap.ENV, "1")
+    node = Node()
+    gone = weakref.ref(node)
+    gc_heap.freeze()
+    del node
+    freeze = Mock()
+    monkeypatch.setattr(gc, "freeze", freeze)
+    registry._released(gc.collect)  # an out-of-tree unload() that calls plain gc.collect()
+    assert gone() is None
+    freeze.assert_not_called()
