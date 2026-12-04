@@ -1366,6 +1366,73 @@
         "code": "QUEUE_FULL",
         "message": "Queue full"
       }
+    },
+    {
+      "name": "answers_that_disagree_on_version_are_a_retryable_failure",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "hi"
+          },
+          {
+            "input": "there"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "hi"
+          },
+          {
+            "text": "there"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {
+            "question_0": {
+              "type": "noul",
+              "noul": 0.25,
+              "version": "v7"
+            }
+          }
+        },
+        {
+          "data": {
+            "question_0": {
+              "type": "noul",
+              "noul": 0.5,
+              "version": "v8"
+            }
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "failed": {
+        "status": 503,
+        "code": "MODEL_VERSION_CONFLICT",
+        "message": "decision answers disagree on the model version"
+      }
     }
   ],
   "fixed_invalid_requests": [

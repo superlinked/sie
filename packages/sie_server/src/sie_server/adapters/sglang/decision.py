@@ -172,7 +172,7 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
         install_transformers_security_fixes()
         tokenizer = AutoTokenizer.from_pretrained(str(directory), local_files_only=True, trust_remote_code=False)
         self._configure(directory)
-        if self._revision is None and _COMMIT.fullmatch(directory.name):
+        if _COMMIT.fullmatch(directory.name):
             # The engine downloads its own snapshot; launching it at the commit read here keeps
             # the configuration and the weights from one revision.
             self._engine._revision = directory.name

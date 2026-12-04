@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sie_server.api import systemone
 from sie_server.api.helpers import openai_error_response, read_bounded_request_body
 from sie_server.api.routing import error_code, fallback_refusal, remote_routing
+from sie_server.api.validation import validate_machine_profile_header
 from sie_server.types.inputs import Item, item_size_error
 from sie_server.types.lora import LORA_SELECTION_FIELDS, InvalidLoraSelectionError, split_lora_selection
 from sie_server.types.responses import ErrorCode
@@ -35,8 +36,10 @@ MAX_SEGMENT_CHARS = 128
 # Item error codes that mean the input itself could not be read; any other is a worker failure.
 INPUT_ERROR_CODES = frozenset({ErrorCode.INPUT_TOO_LONG.value, ErrorCode.INVALID_INPUT.value})
 # Worker failures a caller should retry, answered 503 as the gateway's worker-error table does.
+# Answers from two checkpoint versions in one request: a rollout in progress, retried later.
+VERSION_CONFLICT = "MODEL_VERSION_CONFLICT"
 RETRYABLE_ITEM_CODES = frozenset(
-    {"RESOURCE_EXHAUSTED", "MODEL_LOADING", "LORA_LOADING", "QUEUE_FULL", "transport_failure"}
+    {"RESOURCE_EXHAUSTED", "MODEL_LOADING", "LORA_LOADING", "QUEUE_FULL", "transport_failure", VERSION_CONFLICT}
 )
 PROBABILITY_TOLERANCE = 1e-4
 
@@ -474,7 +477,10 @@ def normalize_fixed_request(body: Any, labels: tuple[str, ...]) -> FixedRequest:
                 raise invalid("must be an object with input and an optional segment", param)
             entry = cast("dict[str, Any]", entry)
             _fields(entry, {"input", "segment"}, param)
-            state = _text(entry.get("input"), f"{param}.input")
+            # Its size is the input's own error after this check (the per-item text limit).
+            state = entry.get("input")
+            if not isinstance(state, str):
+                raise invalid("must be a string", f"{param}.input")
             segment = _segment(entry["segment"], f"{param}.segment") if "segment" in entry else None
             items.append(_item(state, segment))
     else:
@@ -570,7 +576,7 @@ def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, 
         # During a checkpoint rollout the items of one request can be answered by different
         # workers; one response version must cover every answer.
         if versions and unversioned:
-            raise ValueError("decision answers mix versioned and unversioned results")
+            raise ItemFailedError(VERSION_CONFLICT, "decision answers mix versioned and unversioned results")
         failure = result.get("error") or systemone.input_error(result)
         if failure is not None:
             code = str(failure.get("code") or "INVALID_INPUT")
@@ -596,7 +602,7 @@ def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, 
                 raise ValueError("unexpected decision answer type")
         rendered.append({"answers": answers})
     if len(versions) > 1:
-        raise ValueError("decision answers disagree on the model version")
+        raise ItemFailedError(VERSION_CONFLICT, "decision answers disagree on the model version")
     if type(input_tokens) is not int or input_tokens < 0:
         raise ValueError("invalid input token count")
     body: dict[str, Any] = {"model": request.model}
@@ -638,7 +644,9 @@ async def _fixed_decisions(request: FixedRequest, http_request: Request, x_machi
     results: list[dict[str, Any]] = []
     tokens: int | None = 0
     headers: dict[str, str] = {}
-    if dispatched:
+    if not dispatched:
+        validate_machine_profile_header(x_machine_profile)
+    else:
         results, tokens, headers = await systemone.decision_extract(
             http_request, x_machine_profile, request.model, dispatched, request.output_schema, request.lora
         )

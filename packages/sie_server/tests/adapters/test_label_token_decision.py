@@ -443,7 +443,8 @@ def test_concurrent_dispatch_is_a_profile_option(checkpoint, monkeypatch):
             SGLangLabelTokenAdapter("unused", prompt_template=TEMPLATE, labels=LABELS, max_concurrent_dispatch=value)
 
 
-def test_the_engine_launches_at_the_commit_the_scoring_config_came_from(scored, tmp_path, monkeypatch):
+@pytest.mark.parametrize("revision", [None, "main"])
+def test_the_engine_launches_at_the_commit_the_scoring_config_came_from(scored, tmp_path, monkeypatch, revision):
     snapshot = tmp_path / ("c0ffee" + "0" * 34)
     snapshot.symlink_to(scored.path, target_is_directory=True)
     launched: list[str | None] = []
@@ -460,7 +461,7 @@ def test_the_engine_launches_at_the_commit_the_scoring_config_came_from(scored, 
 
     monkeypatch.setattr(SGLangLabelTokenAdapter, "__init__", init)
     adapter = SGLangLabelTokenAdapter(
-        "acme/policy-classifier", prompt_template=TEMPLATE, labels=LABELS, none_label=" NONE"
+        "acme/policy-classifier", prompt_template=TEMPLATE, labels=LABELS, none_label=" NONE", revision=revision
     )
     engine = Engine(scored.model)
     monkeypatch.setattr(decision, "resolve_checkpoint", lambda *args, **kwargs: snapshot)

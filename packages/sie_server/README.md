@@ -142,10 +142,9 @@ and has no runtime LoRA or image support in this adapter.
 `sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter` serves a causal
 LM fine-tuned so that the next-token logits of a few label tokens after a fixed
 prompt score a fixed set of policies. It runs on the `sglang-cu130` bundle and
-scores every label of an input in one forward. An `extract` batch goes to the
-engine in as few calls as `max_forward_tokens` allows: each call carries rows whose
-unpadded tokens sum to at most that bound, so a batch of long inputs can take several
-(the engine's own `--max-prefill-tokens` can be set in `extra_launch_args`).
+scores every label of an input in one forward. The adapter packs an `extract`
+batch's rows longest-first into engine calls whose unpadded tokens sum to at most
+`max_forward_tokens`, so a batch of long inputs can take several calls (the engine's own `--max-prefill-tokens` can be set in `extra_launch_args`).
 `max_concurrent_dispatch` (default 64) lets the worker keep that many batches in
 flight so the engine batches them itself; served capacity is about this width over
 one engine round trip, so a small value caps it. Before the worker reports ready it
@@ -188,15 +187,16 @@ optional. `questions` may be omitted, meaning every question that applies;
 `segment` goes with `input`, and `inputs` scores up to 1,024 texts in one request,
 each with its own `segment`; inputs times questions may be at most 16,384, and an
 omitted `questions` counts every configured label, so split a batch or select fewer
-questions above that. The response carries the checkpoint's `version`
-and, for `inputs`, one entry per input in `results`; an input the model cannot
+questions above that. When the checkpoint carries a scoring config with a
+`version`, the response carries it (a checkpoint without one answers without
+`version`); for `inputs` the response has one entry per input in `results`; an input the model cannot
 read gets its own `error` without failing the others; a worker failure fails the
 request with its server status. These models read text, not
 message lists. Other decision models
 refuse `segment` and `inputs` and keep requiring `instructions`.
 
 The native `extract` primitive takes the same model: the segment rides in each
-item's metadata, and each answer carries the `version`.
+item's metadata, and each answer carries the `version` when the checkpoint has one.
 
 ```python
 from sie_sdk import SIEClient

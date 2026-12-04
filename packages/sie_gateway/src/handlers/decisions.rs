@@ -37,6 +37,9 @@ const MAX_SEGMENT_CHARS: usize = 128;
 /// Item error codes that mean the input itself could not be read; any other is
 /// a worker failure and keeps its server status.
 const INPUT_ERROR_CODES: [&str; 2] = ["INPUT_TOO_LONG", "INVALID_INPUT"];
+/// Answers from two checkpoint versions in one request: a rollout in progress,
+/// answered 503 so the caller retries.
+const VERSION_CONFLICT: &str = "MODEL_VERSION_CONFLICT";
 const PROBABILITY_TOLERANCE: f64 = 1e-4;
 
 #[derive(Debug)]
@@ -411,7 +414,11 @@ fn normalize_fixed_request(parsed: &Value, labels: &[String]) -> Result<FixedReq
                 )
             })?;
             fields(entry, &["input", "segment"], &param)?;
-            text(entry.get("input"), &format!("{param}.input"))?;
+            // Its size is the input's own error after this check (the per-item byte limit).
+            entry
+                .get("input")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid("must be a string", &format!("{param}.input")))?;
             let segment = entry
                 .get("segment")
                 .map(|value| segment(value, &format!("{param}.segment")))
@@ -505,6 +512,15 @@ fn normalize_fixed_request(parsed: &Value, labels: &[String]) -> Result<FixedReq
     })
 }
 
+/// The status of a fixed-question request failed by `code`.
+fn fixed_failure_status(code: &str) -> StatusCode {
+    if code == VERSION_CONFLICT {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        worker_error_http_status(code)
+    }
+}
+
 /// The `INPUT_TOO_LONG` result of an `inputs` entry whose text and metadata
 /// exceed the per-item byte limit, as the worker counts them.
 fn oversize_error(item: &Value, limit: usize) -> Option<Value> {
@@ -591,7 +607,10 @@ fn response_from_fixed_extract(
                     .as_str()
                     .ok_or("decision version must be a string")?;
                 if version.is_some_and(|version| version != answered) {
-                    return Err("decision answers disagree on the model version");
+                    return Ok(FixedRendering::Failed(
+                        VERSION_CONFLICT.into(),
+                        "decision answers disagree on the model version".into(),
+                    ));
                 }
                 version = Some(answered);
             } else {
@@ -601,7 +620,10 @@ fn response_from_fixed_extract(
         // During a checkpoint rollout the items of one request can be answered by
         // different workers; one response version must cover every answer.
         if version.is_some() && unversioned {
-            return Err("decision answers mix versioned and unversioned results");
+            return Ok(FixedRendering::Failed(
+                VERSION_CONFLICT.into(),
+                "decision answers mix versioned and unversioned results".into(),
+            ));
         }
         let refusal = result["data"].as_object().and_then(|answers| {
             answers
@@ -962,7 +984,7 @@ async fn fixed_decisions(
             api_error(StatusCode::BAD_REQUEST, &message, Some(param), &code),
         ),
         Ok(FixedRendering::Failed(code, message)) => {
-            let status = worker_error_http_status(&code);
+            let status = fixed_failure_status(&code);
             let mut response = api_error(status, &message, None, &code);
             if status == StatusCode::SERVICE_UNAVAILABLE {
                 response
@@ -1472,7 +1494,7 @@ profiles:
                 FixedRendering::Failed(code, message) => {
                     assert_eq!(
                         json!({
-                            "status": worker_error_http_status(&code).as_u16(),
+                            "status": fixed_failure_status(&code).as_u16(),
                             "code": code, "message": message,
                         }),
                         case["failed"],
@@ -1543,14 +1565,17 @@ profiles:
             {"data": {"question_0": {"type": "noul", "noul": 0.5, "version": "a"}}},
             {"data": {"question_0": {"type": "noul", "noul": 0.5, "version": "b"}}},
         ]);
-        assert!(response_from_fixed_extract(results.as_array().unwrap(), &batch, 0).is_err());
+        assert!(matches!(
+            response_from_fixed_extract(results.as_array().unwrap(), &batch, 0),
+            Ok(FixedRendering::Failed(code, _)) if code == VERSION_CONFLICT
+        ));
         let mixed = json!([
             {"data": {"question_0": {"type": "noul", "noul": 0.5, "version": "a"}}},
             {"data": {"question_0": {"type": "noul", "noul": 0.5}}},
         ]);
         assert!(matches!(
             response_from_fixed_extract(mixed.as_array().unwrap(), &batch, 0),
-            Err("decision answers mix versioned and unversioned results")
+            Ok(FixedRendering::Failed(code, _)) if code == VERSION_CONFLICT
         ));
         let refused =
             json!([{"data": {}, "error": {"code": "INPUT_TOO_LONG", "message": "too long"}}]);
@@ -1692,7 +1717,7 @@ profiles:
         }));
         let body = json!({
             "model": "acme/policy",
-            "inputs": [{"input": "\u{20ac}".repeat(700_000)}, {"input": "hi"}],
+            "inputs": [{"input": "\u{20ac}".repeat(MAX_FIELD_CHARS + 1)}, {"input": "hi"}],
             "questions": [{"type": "predicate", "name": "spam"}],
         });
         let response = proxy_decisions(State(Arc::clone(&gateway.state)), request(body)).await;

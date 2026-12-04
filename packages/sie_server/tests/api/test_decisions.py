@@ -520,8 +520,9 @@ def test_a_batch_answered_by_versioned_and_unversioned_weights_is_rejected():
         {"data": {"question_0": {"type": "noul", "noul": 0.5, "version": "v7"}}},
         {"data": {"question_0": {"type": "noul", "noul": 0.5}}},
     ]
-    with pytest.raises(ValueError, match="mix versioned and unversioned"):
+    with pytest.raises(decisions.ItemFailedError, match="mix versioned and unversioned") as failed:
         decisions.response_from_extract(results, request, 0)
+    assert failed.value.code in decisions.RETRYABLE_ITEM_CODES
 
 
 def test_a_batch_input_over_the_text_limit_is_its_own_error(dispatch, monkeypatch):
@@ -543,3 +544,19 @@ def test_a_batch_input_over_the_text_limit_is_its_own_error(dispatch, monkeypatc
     assert results[1] == {"answers": [{"type": "predicate", "name": "spam", "probability": 0.25}]}
     sent = dispatch.worker.call_args.args[2]
     assert [item.text for item in sent] == ["hello"]
+
+
+def test_a_batch_whose_inputs_are_all_over_the_limit_still_checks_the_machine_profile(dispatch, monkeypatch):
+    fixed_model(dispatch)
+    monkeypatch.setattr("sie_server.types.inputs.MAX_ITEM_TEXT_BYTES", 2)
+    request = {
+        "model": "acme/decide",
+        "inputs": [{"input": "long text"}],
+        "questions": [{"type": "predicate", "name": "spam"}],
+    }
+    response = dispatch.client.post("/v1/decisions", json=request, headers={"X-SIE-MACHINE-PROFILE": "bad profile!"})
+    assert response.status_code == 400, response.text
+    ok = dispatch.client.post("/v1/decisions", json=request)
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["results"][0]["error"]["code"] == "INPUT_TOO_LONG"
+    dispatch.worker.assert_not_awaited()
