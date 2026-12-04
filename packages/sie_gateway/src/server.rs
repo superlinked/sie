@@ -2,6 +2,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
 use axum::routing::{delete, get, post};
 use axum::Router;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -230,6 +231,33 @@ pub struct AppState {
     /// bootstrap, the NATS delta handler, and the epoch poller; read by
     /// `GET /v1/configs/models/{id}/status`.
     pub config_epoch: ConfigEpoch,
+}
+
+impl AppState {
+    /// The model aliases a request resolves through: the built-in and
+    /// `SIE_GATEWAY_MODEL_ALIASES` aliases, with the control plane's aliases
+    /// applied over them. A control-plane alias replaces a same-named one
+    /// from the environment.
+    pub fn model_aliases(&self) -> Cow<'_, HashMap<String, String>> {
+        let distributed = self.model_registry.model_aliases();
+        if distributed.is_empty() {
+            return Cow::Borrowed(&self.config.model_aliases);
+        }
+        let mut aliases = self.config.model_aliases.clone();
+        aliases.extend(
+            distributed
+                .iter()
+                .map(|(alias, target)| (alias.clone(), target.clone())),
+        );
+        Cow::Owned(aliases)
+    }
+
+    /// Whether `/v1/models` may advertise `alias`: an operator declared it in
+    /// `SIE_GATEWAY_MODEL_ALIASES` or through the control plane.
+    pub fn publishes_model_alias(&self, alias: &str) -> bool {
+        self.config.published_model_aliases.contains(alias)
+            || self.model_registry.model_aliases().contains_key(alias)
+    }
 }
 
 const KEDA_CAPACITY_RECONCILE_INTERVAL: Duration = Duration::from_secs(5);

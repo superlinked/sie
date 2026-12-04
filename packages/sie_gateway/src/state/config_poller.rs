@@ -153,6 +153,11 @@ pub fn spawn(
                 !remote_bundles_hash.is_empty() && remote_bundles_hash != local_bundles_hash;
             let bundle_config_hashes_hash_drift = !remote_bundle_config_hashes_hash.is_empty()
                 && remote_bundle_config_hashes_hash != local_bundle_config_hashes_hash;
+            // Compared with the digest of the aliases actually installed, so
+            // an alias change reaches the gateway even when no store keeps an
+            // epoch for it.
+            let model_aliases_drift = !snapshot.model_aliases_hash.is_empty()
+                && snapshot.model_aliases_hash != registry.model_aliases_hash();
 
             // Branch priority matters when multiple axes drift in the same
             // tick (e.g. sie-config restarts with an ephemeral store: the
@@ -196,6 +201,7 @@ pub fn spawn(
                     remote_epoch = remote_epoch,
                     bundles_hash_drift,
                     bundle_config_hashes_hash_drift,
+                    model_aliases_drift,
                     "local epoch is ahead of sie-config authority; re-fetching export before force-reset"
                 );
                 match bootstrap_once(
@@ -238,20 +244,24 @@ pub fn spawn(
                 || remote_epoch > local_epoch_val
                 || bundles_hash_drift
                 || bundle_config_hashes_hash_drift
+                || model_aliases_drift
             {
                 info!(
                     local_epoch = local_epoch_val,
                     remote_epoch = remote_epoch,
                     bundles_hash_drift,
                     bundle_config_hashes_hash_drift,
+                    model_aliases_drift,
                     reason = if retry_bootstrap {
                         "previous bootstrap failed"
                     } else if remote_epoch > local_epoch_val {
                         "epoch ahead"
                     } else if bundles_hash_drift {
                         "bundle hash changed"
-                    } else {
+                    } else if bundle_config_hashes_hash_drift {
                         "bundle config hashes changed"
+                    } else {
+                        "model aliases changed"
                     },
                     "control-plane drift detected; re-running bootstrap"
                 );
@@ -478,6 +488,81 @@ mod tests {
         assert_eq!(config_epoch.get(), 0);
 
         handle.abort();
+    }
+
+    /// A no-store control plane keeps its epoch at 0, so an alias change
+    /// reaches the gateway only through `model_aliases_hash`. Once the
+    /// installed aliases hash to the remote value the poller must settle
+    /// rather than re-fetch the export on every tick.
+    #[tokio::test]
+    async fn model_aliases_drift_installs_aliases_then_settles() {
+        let server = MockServer::start().await;
+        mount_bundle_endpoints(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/v1/configs/epoch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "epoch": 0,
+                "bundles_hash": "same_bundle_surface",
+                "model_aliases_hash":
+                    "8f148dd94bc17272f5e65f1e3cf576bba154eec674877c518d8170c554973711",
+            })))
+            .mount(&server)
+            .await;
+        let exports = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = exports.clone();
+        Mock::given(method("GET"))
+            .and(path("/v1/configs/export"))
+            .respond_with(move |_: &wiremock::Request| {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "snapshot_version": 1,
+                    "epoch": 0,
+                    "generated_at": "2026-04-17T00:00:00Z",
+                    "models": [],
+                    "model_aliases": {
+                        "acme/classifier": "acme/classifier-v2",
+                        "sql": "bf16:/Qwen/Qwen3-4B",
+                    },
+                }))
+            })
+            .mount(&server)
+            .await;
+
+        let (registry, _tmp) = make_registry();
+        let bundles_hash = BundlesHash::new();
+        bundles_hash.store("same_bundle_surface".to_string());
+        let handle = spawn(
+            Some(&server.uri()),
+            None,
+            None,
+            Arc::clone(&registry),
+            ConfigEpoch::new(),
+            bundles_hash,
+            BundleConfigHashesHash::new(),
+            Duration::from_millis(20),
+        )
+        .expect("poller should spawn");
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while registry.model_aliases().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("poller should install the control plane's aliases within 3s");
+        let settled = exports.load(std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        handle.abort();
+
+        assert_eq!(
+            registry.model_aliases()["acme/classifier"],
+            "acme/classifier-v2"
+        );
+        assert_eq!(
+            exports.load(std::sync::atomic::Ordering::SeqCst),
+            settled,
+            "matching alias fingerprints must not re-fetch the export"
+        );
     }
 
     /// Regression for stale gateway expected-hash state: a no-store

@@ -263,7 +263,7 @@ pub async fn get_model(
 ///
 /// Built per request rather than per model — the map is small and the listing
 /// walks hundreds of entries. Only [`Config::published_model_aliases`] members
-/// appear, so the compiled-in `code`/`sql`/`guard` routing defaults stay
+/// and control-plane aliases appear, so the compiled-in `code`/`sql`/`guard` routing defaults stay
 /// private (#2843); publishing them would name a model absent from the managed
 /// catalog and freeze an internal default into public contract.
 ///
@@ -273,8 +273,8 @@ pub async fn get_model(
 /// which to emit it. That ordering is the whole guard; keep it.
 fn published_aliases_by_target(state: &AppState) -> HashMap<String, Vec<String>> {
     let mut by_target: HashMap<String, Vec<String>> = HashMap::new();
-    for (alias, target) in &state.config.model_aliases {
-        if !state.config.published_model_aliases.contains(alias) {
+    for (alias, target) in state.model_aliases().iter() {
+        if !state.publishes_model_alias(alias) {
             continue;
         }
         by_target

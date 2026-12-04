@@ -1,0 +1,187 @@
+import tempfile
+from pathlib import Path
+
+import pytest
+import yaml
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sie_config.config_api import router as config_router
+from sie_config.config_store import ConfigStore
+from sie_config.model_registry import ModelRegistry
+
+ADAPTER = "sie_server.adapters.bert_flash:BertFlashAdapter"
+
+# Shared with the gateway's `model_aliases_hash` tests: both sides must hash
+# the same alias map to the same digest.
+EMPTY_ALIASES_HASH = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+PARITY_ALIASES = {"acme/classifier": "acme/classifier-v2", "sql": "bf16:/Qwen/Qwen3-4B"}
+PARITY_ALIASES_HASH = "8f148dd94bc17272f5e65f1e3cf576bba154eec674877c518d8170c554973711"
+
+
+def _model_yaml(sie_id: str) -> str:
+    return yaml.safe_dump({"sie_id": sie_id, "profiles": {"default": {"adapter_path": ADAPTER}}})
+
+
+@pytest.fixture
+def root():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        root = Path(tmpdir)
+        (root / "bundles").mkdir()
+        (root / "models").mkdir()
+        (root / "bundles" / "default.yaml").write_text(
+            yaml.safe_dump({"name": "default", "priority": 10, "adapters": ["sie_server.adapters.bert_flash"]})
+        )
+        yield root
+
+
+def _client(root: Path, *, store: bool = True) -> TestClient:
+    app = FastAPI()
+    app.include_router(config_router)
+    app.state.model_registry = ModelRegistry(root / "bundles", root / "models")
+    app.state.nats_publisher = None
+    app.state.config_store = ConfigStore(str(root / "store")) if store else None
+    client = TestClient(app)
+    for version in ("acme/classifier-v1", "acme/classifier-v2"):
+        assert client.put(f"/v1/configs/models/{version}", content=_model_yaml(version)).status_code == 200
+    return client
+
+
+def _epoch(client: TestClient) -> dict:
+    return client.get("/v1/configs/epoch").json()
+
+
+def test_switch_and_roll_back_an_alias(root: Path) -> None:
+    client = _client(root)
+    before = _epoch(client)
+    assert before["model_aliases_hash"] == EMPTY_ALIASES_HASH
+
+    first = client.put("/v1/configs/aliases/Acme/Classifier", json={"target": "acme/classifier-v1"})
+    switch = client.put("/v1/configs/aliases/acme/classifier", json={"target": "acme/classifier-v2"})
+    rollback = client.put("/v1/configs/aliases/acme/classifier", content="target: acme/classifier-v1\n")
+
+    assert first.status_code == 200
+    assert first.json()["alias"] == "acme/classifier"
+    assert first.json()["previous_target"] is None
+    assert switch.json()["previous_target"] == "acme/classifier-v1"
+    assert switch.json()["target"] == "acme/classifier-v2"
+    assert rollback.json()["previous_target"] == "acme/classifier-v2"
+    assert [r.json()["epoch"] for r in (first, switch, rollback)] == [before["epoch"] + n for n in (1, 2, 3)]
+    assert switch.json()["distribution"] == "epoch_export"
+
+    assert client.get("/v1/configs/aliases").json() == {"aliases": {"acme/classifier": "acme/classifier-v1"}}
+    assert client.get("/v1/configs/export").json()["model_aliases"] == {"acme/classifier": "acme/classifier-v1"}
+    assert _epoch(client)["model_aliases_hash"] == rollback.json()["model_aliases_hash"] != EMPTY_ALIASES_HASH
+    assert ConfigStore(str(root / "store")).read_aliases() == {"acme/classifier": "acme/classifier-v1"}
+
+
+def test_rewriting_the_current_target_is_a_no_op(root: Path) -> None:
+    client = _client(root)
+    first = client.put("/v1/configs/aliases/acme/classifier", json={"target": "acme/classifier-v1"})
+    again = client.put("/v1/configs/aliases/acme/classifier", json={"target": "acme/classifier-v1"})
+
+    assert again.json()["changed"] is False
+    assert again.json()["epoch"] == first.json()["epoch"] == _epoch(client)["epoch"]
+
+
+def test_delete_alias(root: Path) -> None:
+    client = _client(root)
+    client.put("/v1/configs/aliases/acme/classifier", json={"target": "acme/classifier-v1"})
+
+    deleted = client.delete("/v1/configs/aliases/acme/classifier")
+    absent = client.delete("/v1/configs/aliases/acme/classifier")
+
+    assert deleted.json()["changed"] is True
+    assert deleted.json()["previous_target"] == "acme/classifier-v1"
+    assert absent.json()["changed"] is False
+    assert client.get("/v1/configs/aliases").json() == {"aliases": {}}
+    assert _epoch(client)["model_aliases_hash"] == EMPTY_ALIASES_HASH
+
+
+def test_targets_may_name_a_profile_or_bundle(root: Path) -> None:
+    client = _client(root)
+    pinned = client.put("/v1/configs/aliases/classifier", json={"target": "default:/acme/classifier-v2"})
+    wrong_bundle = client.put("/v1/configs/aliases/classifier", json={"target": "other:/acme/classifier-v2"})
+
+    assert pinned.status_code == 200
+    assert wrong_bundle.status_code == 422
+    assert wrong_bundle.json()["detail"]["error"] == "alias_target_bundle_conflict"
+
+
+@pytest.mark.parametrize(
+    ("alias", "body", "status", "error"),
+    [
+        ("acme/classifier", {"target": "acme/missing"}, 422, "alias_target_not_found"),
+        ("acme/classifier-v1", {"target": "acme/classifier-v2"}, 409, "alias_conflicts_with_model"),
+        ("acme/classifier:fast", {"target": "acme/classifier-v2"}, 400, "invalid_alias"),
+        ("acme__classifier", {"target": "acme/classifier-v2"}, 400, "invalid_alias"),
+        ("-classifier", {"target": "acme/classifier-v2"}, 400, "invalid_alias"),
+        ("acme/classifier", {"target": ""}, 400, "invalid_alias_body"),
+        ("acme/classifier", {"target": "acme/classifier-v2", "extra": 1}, 400, "invalid_alias_body"),
+    ],
+)
+def test_invalid_alias_writes_are_refused(root: Path, alias: str, body: dict, status: int, error: str) -> None:
+    client = _client(root)
+    epoch = _epoch(client)
+
+    response = client.put(f"/v1/configs/aliases/{alias}", json=body)
+
+    assert response.status_code == status
+    assert response.json()["detail"]["error"] == error
+    assert _epoch(client) == epoch
+
+
+def test_an_aliased_model_cannot_be_deleted(root: Path) -> None:
+    client = _client(root)
+    pinned = client.put("/v1/configs/aliases/acme/classifier", json={"target": "default:/acme/classifier-v2"})
+    assert pinned.status_code == 200
+
+    refused = client.delete("/v1/configs/models/acme/classifier-v2")
+    client.put("/v1/configs/aliases/acme/classifier", json={"target": "acme/classifier-v1"})
+    allowed = client.delete("/v1/configs/models/acme/classifier-v2")
+
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["aliases"] == ["acme/classifier"]
+    assert allowed.status_code == 200
+
+
+def test_alias_writes_need_the_admin_token(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _client(root)
+    monkeypatch.setenv("SIE_ADMIN_TOKEN", "admin-secret")
+    monkeypatch.setenv("SIE_CONFIG_READ_TOKEN", "read-secret")
+    read = {"Authorization": "Bearer read-secret"}
+    body = {"target": "acme/classifier-v2"}
+
+    assert client.put("/v1/configs/aliases/acme/classifier", json=body).status_code == 401
+    assert client.put("/v1/configs/aliases/acme/classifier", json=body, headers=read).status_code == 403
+    assert client.delete("/v1/configs/aliases/acme/classifier", headers=read).status_code == 403
+    assert client.get("/v1/configs/aliases").status_code == 401
+    assert client.get("/v1/configs/aliases", headers=read).status_code == 200
+    accepted = client.put(
+        "/v1/configs/aliases/acme/classifier", json=body, headers={"Authorization": "Bearer admin-secret"}
+    )
+    assert accepted.status_code == 200
+
+
+def test_aliases_without_a_store_move_the_fingerprint_not_the_epoch(root: Path) -> None:
+    client = _client(root, store=False)
+
+    switched = client.put("/v1/configs/aliases/acme/classifier", json={"target": "acme/classifier-v2"})
+
+    assert switched.json()["epoch"] == 0
+    assert _epoch(client)["epoch"] == 0
+    assert _epoch(client)["model_aliases_hash"] != EMPTY_ALIASES_HASH
+
+
+def test_alias_hash_matches_the_gateway_vector(root: Path) -> None:
+    registry = ModelRegistry(root / "bundles", root / "models")
+    assert registry.compute_model_aliases_hash() == EMPTY_ALIASES_HASH
+    registry.replace_model_aliases(PARITY_ALIASES)
+    assert registry.compute_model_aliases_hash() == PARITY_ALIASES_HASH
+
+
+def test_store_round_trips_aliases(root: Path) -> None:
+    store = ConfigStore(str(root / "store"))
+    assert store.read_aliases() == {}
+    store.write_aliases(PARITY_ALIASES)
+    assert store.read_aliases() == PARITY_ALIASES
+    assert store.list_models() == []

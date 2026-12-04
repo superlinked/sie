@@ -2217,7 +2217,7 @@ async fn resolve_routing(
     // whose target may carry a precision/profile bundle (see
     // resolve_model_spec_with_aliases).
     let (bundle_override, model_name) =
-        resolve_model_spec_with_aliases(&state.config.model_aliases, &model, |m| {
+        resolve_model_spec_with_aliases(&state.model_aliases(), &model, |m| {
             state.model_registry.resolve_canonical_model_name(m)
         });
     let caller_selected_route = !bundle_override.is_empty() || model_name.contains(':');
@@ -8750,7 +8750,7 @@ pub(crate) fn resolve_model_and_bundle(
     ext: &axum::http::Extensions,
 ) -> Result<(String, String), Response> {
     let (bundle_override, model_name) =
-        resolve_model_spec_with_aliases(&state.config.model_aliases, model_spec, |m| {
+        resolve_model_spec_with_aliases(&state.model_aliases(), model_spec, |m| {
             state.model_registry.resolve_canonical_model_name(m)
         });
     let bundle_override_ref = if bundle_override.is_empty() {
@@ -9726,7 +9726,7 @@ async fn proxy_chat_inner(
             Err(resp) => return resp,
         };
     let (explicit_bundle_override, _) =
-        resolve_model_spec_with_aliases(&state.config.model_aliases, &params.model, |model| {
+        resolve_model_spec_with_aliases(&state.model_aliases(), &params.model, |model| {
             state.model_registry.resolve_canonical_model_name(model)
         });
 
@@ -10660,7 +10660,7 @@ async fn proxy_completions_inner(state: Arc<AppState>, req: Request) -> Response
         return response;
     }
     let (explicit_bundle_override, _) =
-        resolve_model_spec_with_aliases(&state.config.model_aliases, &params.model, |model| {
+        resolve_model_spec_with_aliases(&state.model_aliases(), &params.model, |model| {
             state.model_registry.resolve_canonical_model_name(model)
         });
 

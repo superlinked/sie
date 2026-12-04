@@ -21,6 +21,7 @@ class ConfigStore:
 
     Layout (same for all backends):
         {base_dir}/models/{model_id}.yaml   # Per-model config files
+        {base_dir}/aliases.yaml              # Model aliases (alias -> target spec)
         {base_dir}/epoch                     # Monotonic counter (plain text integer)
 
     Args:
@@ -43,6 +44,7 @@ class ConfigStore:
         self._backend: StorageBackend = get_storage_backend(self._base_dir)
         self._models_path = join_path(self._base_dir, "models")
         self._epoch_path = join_path(self._base_dir, "epoch")
+        self._aliases_path = join_path(self._base_dir, "aliases.yaml")
         self._is_cloud = is_cloud_path(self._base_dir)
 
         # For local backend, ensure directories exist
@@ -216,3 +218,35 @@ class ConfigStore:
                 except yaml.YAMLError:
                     logger.exception("Failed to parse stored model config: %s", model_id)
         return result
+
+    def read_aliases(self) -> dict[str, str]:
+        """Read the stored model aliases, or an empty mapping when none are stored.
+
+        Raises:
+            ValueError: If the stored document is not a mapping of strings.
+        """
+        if not self._backend.exists(self._aliases_path):
+            return {}
+        loaded = yaml.safe_load(self._backend.read_text(self._aliases_path)) or {}
+        if not isinstance(loaded, dict) or not all(
+            isinstance(alias, str) and isinstance(target, str) for alias, target in loaded.items()
+        ):
+            msg = f"{self._aliases_path} is not a mapping of alias to target"
+            raise ValueError(msg)
+        return dict(loaded)
+
+    def write_aliases(self, aliases: dict[str, str]) -> None:
+        """Replace the stored model aliases with ``aliases``."""
+        content = yaml.safe_dump(dict(sorted(aliases.items())), default_flow_style=False)
+        try:
+            self._backend.write_text(self._aliases_path, content)
+        except Exception:
+            sie_metrics.record_store_write(
+                sie_metrics.STORE_OP_WRITE_ALIASES,
+                sie_metrics.STORE_RESULT_FAILURE,
+            )
+            raise
+        sie_metrics.record_store_write(
+            sie_metrics.STORE_OP_WRITE_ALIASES,
+            sie_metrics.STORE_RESULT_SUCCESS,
+        )
