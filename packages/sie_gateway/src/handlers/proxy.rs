@@ -1820,15 +1820,17 @@ fn gpu_not_configured_response(state: &AppState, gpu: &str) -> Response {
         .into_response()
 }
 
-/// The 400 `endpoint` answers for a malformed or conflicting
-/// `X-SIE-MACHINE-PROFILE` / `X-SIE-Pool`, for a route that answers without
+/// The refusal `endpoint` answers for `model` when `X-SIE-MACHINE-PROFILE` /
+/// `X-SIE-Pool` are malformed, conflict with each other or with the model's
+/// pool, or name an unconfigured profile, for a route that answers without
 /// dispatching.
-pub(crate) fn routing_header_refusal(
+pub(crate) async fn routing_header_refusal(
     state: &AppState,
     headers: &HeaderMap,
+    model: &str,
     endpoint: &str,
 ) -> Option<Response> {
-    let (param, message) = match parse_profile_and_pool_overrides(state, headers) {
+    let (param, message) = match resolve_profile_and_pool(state, headers, model).await {
         Ok(route) if !route.gpu_configured => {
             return Some(gpu_not_configured_response(state, &route.gpu))
         }

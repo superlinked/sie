@@ -162,6 +162,7 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         self._scoring = scoring
         self._has_none = none_label is not None
         self._yaml_calibration = calibration is not None
+        self._yaml_calibration_values = configured
         self._calibration = configured
         self._version: str | None = None
         self._segments: dict[str, frozenset[str]] | None = None
@@ -172,6 +173,8 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         return self._version
 
     def _configure(self, directory: Path) -> None:
+        # A reload starts from the model YAML, not from the previous checkpoint's scoring config.
+        self._version, self._calibration, self._segments = None, self._yaml_calibration_values, None
         path = directory / SCORING_CONFIG
         if not path.is_file():
             return

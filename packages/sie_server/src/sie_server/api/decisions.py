@@ -557,7 +557,10 @@ def normalize_fixed_request(body: Any, labels: tuple[str, ...]) -> FixedRequest:
             segment = _segment(entry["segment"], f"{param}.segment") if "segment" in entry else None
             items.append(_item(state, segment))
     else:
-        state = _text(body.get("input"), "input")
+        # Sized by the per-item byte limit, as a batch entry is.
+        state = body.get("input")
+        if not isinstance(state, str):
+            raise invalid("must be a string", "input")
         items.append(_item(state, _segment(body["segment"], "segment") if "segment" in body else None))
     names: list[str] = []
     if "questions" not in body:

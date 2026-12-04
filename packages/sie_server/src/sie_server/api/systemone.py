@@ -324,9 +324,13 @@ def input_error(result: Mapping[str, Any]) -> Mapping[str, Any] | None:
     data = result.get("data")
     if not isinstance(data, Mapping):
         return None
-    return next(
-        (answer for answer in data.values() if isinstance(answer, Mapping) and answer.get("type") == "input_error"),
-        None,
+    answers = [
+        answer for answer in data.values() if isinstance(answer, Mapping) and answer.get("type") == "input_error"
+    ]
+    # A refusal answer without an input code is a malformed reply, whichever question carries it.
+    supported = (ErrorCode.INPUT_TOO_LONG.value, ErrorCode.INVALID_INPUT.value)
+    return next((answer for answer in answers if answer.get("code") not in supported), None) or next(
+        iter(answers), None
     )
 
 
@@ -458,8 +462,8 @@ async def _system_one(
         output = cast("ExtractOutput", worker_result.output)
         result = ExtractHandler.format_output(output)[0]
         if refusal := _item_error(result):
-            failure = result.get("error") if isinstance(result.get("error"), Mapping) else input_error(result)
-            span.set_attribute("error", _error_code(failure) or ErrorCode.INVALID_INPUT.value)
+            detail = refusal.detail
+            span.set_attribute("error", detail["code"] if isinstance(detail, Mapping) else detail[0]["code"])
             raise refusal
 
         data = result.get("data") or {}

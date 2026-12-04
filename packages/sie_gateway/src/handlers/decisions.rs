@@ -554,6 +554,25 @@ fn oversize_error(item: &Value, limit: usize) -> Option<Value> {
     })
 }
 
+/// An item's `input_error` answer. One without an input code comes first: it
+/// is a malformed reply whichever question carries it.
+fn refusal_answer(result: &Value) -> Option<&Value> {
+    let answers: Vec<&Value> = result["data"]
+        .as_object()?
+        .values()
+        .filter(|answer| answer["type"] == "input_error")
+        .collect();
+    answers
+        .iter()
+        .find(|answer| {
+            !answer["code"]
+                .as_str()
+                .is_some_and(|code| INPUT_ERROR_CODES.contains(&code))
+        })
+        .or(answers.first())
+        .copied()
+}
+
 /// How a fixed-question extract result renders, or why it cannot.
 #[derive(Debug)]
 enum FixedRendering {
@@ -585,11 +604,7 @@ fn response_from_fixed_extract(
     // retryable one.
     let mut retryable: Option<(String, String)> = None;
     for result in results {
-        let refusal = result["data"].as_object().and_then(|answers| {
-            answers
-                .values()
-                .find(|answer| answer["type"] == "input_error")
-        });
+        let refusal = refusal_answer(result);
         if let Some(error) = result
             .get("error")
             .filter(|error| !error.is_null())
@@ -648,11 +663,7 @@ fn response_from_fixed_extract(
                 "decision answers mix versioned and unversioned results".into(),
             ));
         }
-        let refusal = result["data"].as_object().and_then(|answers| {
-            answers
-                .values()
-                .find(|answer| answer["type"] == "input_error")
-        });
+        let refusal = refusal_answer(result);
         if let Some(failure) = result
             .get("error")
             .filter(|error| !error.is_null())
@@ -965,7 +976,10 @@ async fn fixed_decisions(
         let options = Value::Object(options.clone());
         // The native path's refusals, in its order.
         let refusal = super::proxy::invalid_remote_header_response("extract", &parts.headers)
-            .or_else(|| super::proxy::routing_header_refusal(&state, &parts.headers, "extract"))
+            .or(
+                super::proxy::routing_header_refusal(&state, &parts.headers, model, "extract")
+                    .await,
+            )
             .or_else(|| {
                 super::proxy::undeclared_lora_refusal(
                     &state,
@@ -2078,6 +2092,32 @@ profiles:
                 json!({"message": "first", "type": "server_error", "param": null, "code": code})
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_pool_other_than_the_models_is_refused_whether_or_not_inputs_dispatch() {
+        let model = format!("pool: customer-a\n{FIXED_QUESTION_MODEL}");
+        let gateway = TestGateway::new(&[&model]).await;
+        let mut refusals = Vec::new();
+        for input in ["hi".to_string(), "\u{20ac}".repeat(MAX_FIELD_CHARS + 1)] {
+            let mut call = request(json!({
+                "model": "acme/policy",
+                "inputs": [{"input": input}],
+                "questions": [{"type": "predicate", "name": "spam"}],
+            }));
+            call.headers_mut()
+                .insert("x-sie-pool", HeaderValue::from_static("customer-b"));
+            let response = proxy_decisions(State(Arc::clone(&gateway.state)), call).await;
+            refusals.push((response.status(), body_json(response).await));
+        }
+        assert_eq!(
+            refusals[0].0,
+            StatusCode::BAD_REQUEST,
+            "{:?}",
+            refusals[0].1
+        );
+        assert_eq!(refusals[0], refusals[1]);
+        assert!(gateway.dispatcher.dispatched().is_empty());
     }
 
     #[tokio::test]

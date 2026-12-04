@@ -496,7 +496,7 @@ def test_the_published_request_takes_only_the_fields_the_route_reads():
 
 
 def test_a_full_batch_fits_the_default_queue():
-    assert EngineConfig().max_concurrent_requests >= decisions.MAX_INPUTS
+    assert EngineConfig.model_fields["max_concurrent_requests"].default >= decisions.MAX_INPUTS
 
 
 @pytest.mark.parametrize(
@@ -618,6 +618,18 @@ def test_a_batch_whose_inputs_are_all_over_the_limit_still_checks_the_machine_pr
     assert ok.status_code == 200, ok.text
     assert ok.json()["results"][0]["error"]["code"] == "INPUT_TOO_LONG"
     dispatch.worker.assert_not_awaited()
+
+
+def test_a_single_input_is_sized_by_the_item_byte_limit_as_a_batch_entry_is(dispatch, monkeypatch):
+    fixed_model(dispatch)
+    dispatch.output.data = [{"question_0": {"type": "noul", "noul": 0.25}}]
+    dispatch.output.errors = [None]
+    text = "x" * (decisions.MAX_FIELD_CHARS + 1)
+    request = {"model": "acme/decide", "input": text, "questions": [{"type": "predicate", "name": "spam"}]}
+    assert dispatch.client.post("/v1/decisions", json=request).status_code == 200
+    monkeypatch.setattr("sie_server.types.inputs.MAX_ITEM_TEXT_BYTES", len(text) - 1)
+    refused = dispatch.client.post("/v1/decisions", json=request)
+    assert (refused.status_code, refused.json()["error"]["param"]) == (400, "input")
 
 
 def test_version_is_published_as_an_optional_string():

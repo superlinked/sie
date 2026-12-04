@@ -2123,6 +2123,92 @@
         "code": "cancelled",
         "message": "The request was cancelled"
       }
+    },
+    {
+      "name": "a_refusal_answer_without_a_code_on_any_question_is_a_server_fault",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "hi"
+          },
+          {
+            "input": "there"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          },
+          {
+            "type": "predicate",
+            "name": "violence"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "hi"
+          },
+          {
+            "text": "there"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          },
+          "question_1": {
+            "type": "noul",
+            "name": "violence"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {
+            "question_0": {
+              "type": "noul",
+              "noul": 0.25,
+              "answer": false,
+              "confidence": 0.75
+            },
+            "question_1": {
+              "type": "noul",
+              "noul": 0.5,
+              "answer": true,
+              "confidence": 0.5
+            }
+          }
+        },
+        {
+          "data": {
+            "question_0": {
+              "type": "input_error",
+              "code": "INVALID_INPUT",
+              "message": "unreadable"
+            },
+            "question_1": {
+              "type": "input_error",
+              "message": "unreadable"
+            }
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "failed": {
+        "status": 500,
+        "code": "inference_error",
+        "message": "unreadable"
+      }
     }
   ],
   "fixed_invalid_requests": [

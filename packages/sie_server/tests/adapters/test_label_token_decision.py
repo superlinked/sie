@@ -537,3 +537,10 @@ def test_classification_labels_score_the_named_labels_at_their_positions(checkpo
         adapter.extract(item, labels=["spam"], options={"hypothesis_template": "about {}"})
     with pytest.raises(InvalidInputError, match="Unknown question name"):
         adapter.extract(item, labels=["weather"])
+
+
+def test_a_reload_without_a_scoring_config_drops_the_previous_one(scored, checkpoint, monkeypatch):
+    adapter, _ = loaded(scored, monkeypatch, none_label=" NONE")
+    assert (adapter.version, adapter._segments is not None) == ("policy-2026-12-01", True)
+    adapter._configure(checkpoint.path)
+    assert (adapter.version, adapter._segments, adapter._calibration) == (None, None, adapter._yaml_calibration_values)
