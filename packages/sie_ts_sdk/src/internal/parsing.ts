@@ -176,12 +176,40 @@ export function parseRequestMetadata(
     audioMs: "x-sie-units-audio-ms",
   } as const;
   const usage: NonNullable<RequestMetadata["usage"]> = {};
+  let hasMeterHeaders = false;
   for (const [field, header] of Object.entries(usageHeaders) as [
     keyof typeof usageHeaders,
     string,
   ][]) {
+    if (!headers.has(header)) continue;
+    hasMeterHeaders = true;
     const value = parseNonnegativeMeterHeader(headers, header);
     if (value !== undefined) usage[field] = value;
+  }
+
+  if (!hasMeterHeaders && typeof body === "object" && body !== null) {
+    const score = body as {
+      scores?: unknown;
+      usage?: { input_tokens?: unknown; input_tokens_details?: { content_tokens?: unknown } };
+    };
+    if (Array.isArray(score.scores)) {
+      const inputTokens = score.usage?.input_tokens;
+      const contentTokens = score.usage?.input_tokens_details?.content_tokens;
+      if (
+        typeof inputTokens === "number" &&
+        Number.isSafeInteger(inputTokens) &&
+        inputTokens >= 0
+      ) {
+        usage.inputTokens = inputTokens;
+      }
+      if (
+        typeof contentTokens === "number" &&
+        Number.isSafeInteger(contentTokens) &&
+        contentTokens >= 0
+      ) {
+        usage.contentInputTokens = contentTokens;
+      }
+    }
   }
 
   const settled = settledChargeFromBody(body);
