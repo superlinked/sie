@@ -1076,7 +1076,13 @@ fn extract_batch_up_to<I: HasCost, T>(
     } else {
         0
     };
-    let lora_admitted = admit_lora_selections(&mut inner.pending, inner.config.max_batch_loras);
+    // A batchable turn has already ordered its requests to keep room for the
+    // ones it owes (point 5), so within a turn the cap only stops the pack.
+    let lora_admitted = admit_lora_selections(
+        &mut inner.pending,
+        inner.config.max_batch_loras,
+        inner.batchable_turn.is_none(),
+    );
 
     // Greedy pack. Always take at least one item so a single large
     // request (cost ≥ max_cost) doesn't starve.
@@ -1173,13 +1179,27 @@ fn extract_batch_up_to<I: HasCost, T>(
 /// `max_loras` distinct ones in `pending`'s order behind all the others,
 /// keeping both groups in order, and returns how many lead: the most the
 /// next batch may take. The head request's selection always leads, so a
-/// batch is never empty. `0` is no limit and moves nothing.
+/// batch is never empty. `0` is no limit and moves nothing. Without
+/// `reorder`, nothing moves either: the count is of the requests before the
+/// first one whose selection would pass the limit.
 fn admit_lora_selections<I: HasCost, T>(
     pending: &mut Vec<PendingRequest<I, T>>,
     max_loras: usize,
+    reorder: bool,
 ) -> usize {
     if max_loras == 0 {
         return pending.len();
+    }
+    if !reorder {
+        let mut selections = std::collections::HashSet::with_capacity(max_loras);
+        return pending
+            .iter()
+            .take_while(|request| {
+                let selection = request.item.lora_selection();
+                selections.contains(&selection)
+                    || (selections.len() < max_loras && selections.insert(selection))
+            })
+            .count();
     }
     let admitted: Vec<bool> = {
         let mut selections = std::collections::HashSet::with_capacity(max_loras);
@@ -3430,11 +3450,23 @@ mod tests {
     struct LoraItem {
         lora: Option<&'static str>,
         cost: u64,
+        alone: bool,
+    }
+
+    fn lora_item(lora: Option<&'static str>, cost: u64) -> LoraItem {
+        LoraItem {
+            lora,
+            cost,
+            alone: false,
+        }
     }
 
     impl HasCost for LoraItem {
         fn cost(&self) -> u64 {
             self.cost
+        }
+        fn runs_alone(&self) -> bool {
+            self.alone
         }
         fn original_index(&self) -> usize {
             0
@@ -3472,7 +3504,7 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            b.submit(LoraItem { lora, cost: 1 }, i).await;
+            b.submit(lora_item(lora, 1), i).await;
         }
 
         let first = b.try_drain().await.expect("pending");
@@ -3490,7 +3522,7 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            b.submit(LoraItem { lora, cost: 1 }, i).await;
+            b.submit(lora_item(lora, 1), i).await;
         }
         let batch = b.try_drain().await.expect("pending");
         assert_eq!(batch.size(), 4);
@@ -3500,38 +3532,46 @@ mod tests {
     #[tokio::test]
     async fn the_base_model_counts_as_one_selection() {
         let b = BatchFormer::<LoraItem, usize>::new(lora_config(1));
-        b.submit(
-            LoraItem {
-                lora: None,
-                cost: 1,
-            },
-            0,
-        )
-        .await;
-        b.submit(
-            LoraItem {
-                lora: Some("a"),
-                cost: 1,
-            },
-            1,
-        )
-        .await;
-        b.submit(
-            LoraItem {
-                lora: None,
-                cost: 1,
-            },
-            2,
-        )
-        .await;
+        b.submit(lora_item(None, 1), 0).await;
+        b.submit(lora_item(Some("a"), 1), 1).await;
+        b.submit(lora_item(None, 1), 2).await;
         let batch = b.try_drain().await.expect("pending");
         assert_eq!(batch.metadata, vec![0, 2]);
     }
 
     #[tokio::test]
+    async fn within_a_batchable_turn_the_cap_stops_the_pack_without_reordering() {
+        let b = BatchFormer::<LoraItem, usize>::new(BatchConfig {
+            max_batch_cost: 10,
+            ..lora_config(1)
+        });
+        b.submit(
+            LoraItem {
+                lora: None,
+                cost: 1,
+                alone: true,
+            },
+            0,
+        )
+        .await;
+        for (i, (lora, cost)) in [(Some("a"), 2), (Some("b"), 3), (Some("a"), 4)]
+            .into_iter()
+            .enumerate()
+        {
+            b.submit(lora_item(lora, cost), i + 1).await;
+        }
+        let mut batches = Vec::new();
+        while let Some(batch) = b.try_drain().await {
+            assert!(distinct_loras(&batch) <= 1, "{batch:?}");
+            batches.push(batch.metadata);
+        }
+        assert_eq!(batches, vec![vec![0], vec![1], vec![2], vec![3]]);
+    }
+
+    #[tokio::test]
     async fn every_batch_respects_the_cap_and_every_item_is_served() {
         let loras = [None, Some("a"), Some("b"), Some("c"), Some("d"), Some("e")];
-        for cap in 1..=4 {
+        for (cap, with_alone) in (1..=4).flat_map(|cap| [(cap, false), (cap, true)]) {
             let b = BatchFormer::<LoraItem, usize>::new(BatchConfig {
                 max_batch_cost: 40,
                 max_batch_requests: 12,
@@ -3541,15 +3581,12 @@ mod tests {
             let mut served = Vec::new();
             for round in 0..50usize {
                 for k in 0..(round % 7 + 1) {
-                    let lora = loras[(round * 5 + k * 3) % loras.len()];
-                    b.submit(
-                        LoraItem {
-                            lora,
-                            cost: (k % 4 + 1) as u64,
-                        },
-                        submitted,
-                    )
-                    .await;
+                    let item = LoraItem {
+                        lora: loras[(round * 5 + k * 3) % loras.len()],
+                        cost: (k % 4 + 1) as u64,
+                        alone: with_alone && (round + k) % 11 == 0,
+                    };
+                    b.submit(item, submitted).await;
                     submitted += 1;
                 }
                 if let Some(batch) = b.try_drain_up_to(round % 9 + 1).await {

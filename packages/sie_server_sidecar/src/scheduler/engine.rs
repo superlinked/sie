@@ -342,7 +342,7 @@ where
         }
         // Same lock order as `record_completion` and `adopt_cost_budget`.
         let _controller = self.controller.lock().await;
-        if self.lora_batch_limit.swap(limit, Ordering::AcqRel) == limit {
+        if self.lora_batch_limit.load(Ordering::Acquire) == limit {
             return false;
         }
         let new_cfg = {
@@ -350,7 +350,9 @@ where
             cfg.max_batch_loras = limit;
             *cfg
         };
+        // Every queue caps its batches before a submit can route by the limit.
         self.propagate_config(new_cfg).await;
+        self.lora_batch_limit.store(limit, Ordering::Release);
         true
     }
 
