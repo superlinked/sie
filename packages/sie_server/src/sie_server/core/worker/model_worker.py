@@ -187,6 +187,16 @@ def _lora_is_adapter_global(adapter: object) -> bool:
     return callable(supports_lora) and bool(supports_lora()) and _per_request_lora_limit(adapter) is None
 
 
+def _requested_loras(batch: FormattedBatch[HasCost, RequestMetadata]) -> list[str]:
+    """Distinct LoRAs the batch's requests select in ``options["lora"]``, in order of first use."""
+    names: dict[str, None] = {}
+    for metadata in batch.metadata:
+        name = metadata.options.get("lora") if metadata.options else None
+        if isinstance(name, str):
+            names[name] = None
+    return list(names)
+
+
 def _extract_groups_share_one_call(adapter: object) -> bool:
     declared = getattr(adapter, "extract_groups_share_one_call", None)
     try:
@@ -782,8 +792,11 @@ class ModelWorker:
         except Exception as exc:  # noqa: BLE001
             self._fail_unselectable_batch(batch, lora, exc)
             return False
-        if lora is not None and self._registry_callbacks is not None and self._model_name is not None:
-            self._registry_callbacks.touch_lora_lru(self._model_name, lora, self._adapter)
+        if self._registry_callbacks is not None and self._model_name is not None:
+            # A batch without one LoRA can still mix requests that each select
+            # one (``extract_groups_share_one_call``); each of those is in use.
+            for name in [lora] if lora is not None else _requested_loras(batch):
+                self._registry_callbacks.touch_lora_lru(self._model_name, name, self._adapter)
         return True
 
     def _fail_unselectable_batch(
