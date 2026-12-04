@@ -60,18 +60,21 @@ class _EncodeOnce:
     The queue path estimates an item's cost by rendering and tokenizing it, and
     ``extract`` then renders the same item again; one SGLang call per row makes the
     second tokenization a large share of an item's worker time. Everything but
-    ``encode`` is the tokenizer's own.
+    ``encode`` is the tokenizer's own. Only texts up to ``max_chars`` are kept, so
+    the cache holds at most ``maxsize`` short texts and their ids (about 80 MB at
+    the defaults); it goes with the adapter's tokenizer on unload.
     """
 
-    def __init__(self, tokenizer: Any, maxsize: int = 8192) -> None:
+    def __init__(self, tokenizer: Any, maxsize: int = 4096, max_chars: int = 512) -> None:
         self._tokenizer = tokenizer
+        self._max_chars = max_chars
         self._encode = functools.lru_cache(maxsize=maxsize)(self._encode_uncached)
 
     def _encode_uncached(self, text: str, kwargs: tuple[tuple[str, Any], ...]) -> tuple[int, ...]:
         return tuple(self._tokenizer.encode(text, **dict(kwargs)))
 
     def encode(self, text: Any, **kwargs: Any) -> list[int]:
-        if not isinstance(text, str):
+        if not isinstance(text, str) or len(text) > self._max_chars:
             return self._tokenizer.encode(text, **kwargs)
         try:
             return list(self._encode(text, tuple(sorted(kwargs.items()))))

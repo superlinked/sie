@@ -275,3 +275,16 @@ def test_the_tokenizer_still_counts_input_tokens(checkpoint, monkeypatch):
 
     assert adapter._tokenizer("hello world") == adapter._tokenizer._tokenizer("hello world")
     assert adapter.count_input_tokens(items) is not None
+
+
+def test_a_long_text_is_not_kept_by_the_encode_cache(checkpoint, monkeypatch):
+    adapter, _ = loaded(checkpoint, monkeypatch)
+    tokenizer = adapter._tokenizer._tokenizer
+    calls = []
+    real_encode = tokenizer.encode
+    monkeypatch.setattr(tokenizer, "encode", lambda *args, **kwargs: calls.append(args) or real_encode(*args, **kwargs))
+    long_text = "word " * 200
+
+    assert adapter._tokenizer.encode(long_text) == adapter._tokenizer.encode(long_text)
+    assert adapter._tokenizer._encode.cache_info().currsize == 0
+    assert len(calls) == 2
