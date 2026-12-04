@@ -270,6 +270,13 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
             )
         return segment
 
+    def _refuses_segment(self, item: Item) -> bool:
+        try:
+            self._segment(item)
+        except InvalidInputError:
+            return True
+        return False
+
     def _segment_names(self) -> str:
         names = sorted(self._segments or ())
         listed = ", ".join(repr(name) for name in names[:_LISTED_SEGMENTS])
@@ -335,7 +342,8 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         """Answer every item; an item the model cannot read is answered ``input_error`` instead of failing.
 
         A cluster drops or rejects a failed item of a batch, so a refused input travels as
-        answers, one per question, which keep its neighbors and its position.
+        answers, one per question, which keep its neighbors and its position. A refusal of the
+        item's segment rather than its text names ``param: segment``.
         """
         output = super().extract(items, **kwargs)
         if output.data is None or output.errors is None:
@@ -346,6 +354,8 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         for index, error in enumerate(output.errors):
             if error is not None:
                 answer = {"type": "input_error", "code": error.code, "message": _bounded(error.message)}
+                if self._refuses_segment(items[index]):
+                    answer["param"] = "segment"
                 if self._version is not None:
                     answer["version"] = self._version
                 output.data[index] = {question.id: dict(answer) for question in questions}
@@ -356,11 +366,16 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         """Score batches of every size up to the largest one forward takes, before the worker is ready.
 
         A new engine serves its first batches of each size slowly; this pays that cost here.
+        The sample is the shortest of two that fits ``max_seq_length`` and ``max_forward_tokens``;
+        when neither fits, nothing is sent.
         """
         self._check_decision_loaded()
         question = self._parse_questions({self._label_names[0]: {"type": "noul"}})
         segment = None if self._segments is None else next(iter(self._segments))
-        row = self._row(0, "warm up", question, segment)
-        largest = max(1, min(MAX_WARMUP_ROWS, self._max_forward_tokens // row.length))
-        for size in range(1, largest + 1):
+        limit = min(self._max_seq_length, self._max_forward_tokens)
+        rows = (self._row(0, text, question, segment) for text in ("warm up", "x"))
+        row = next((row for row in rows if row.length <= limit), None)
+        if row is None:
+            return
+        for size in range(1, min(MAX_WARMUP_ROWS, self._max_forward_tokens // row.length) + 1):
             self._forward([row] * size)

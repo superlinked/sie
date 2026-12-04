@@ -1306,6 +1306,18 @@
           }
         ]
       },
+      "DecisionInputValue": {
+        "description": "A text, or text-only messages for the decision models that read them.",
+        "oneOf": [
+          {
+            "type": "string"
+          },
+          {
+            "items": {},
+            "type": "array"
+          }
+        ]
+      },
       "DecisionRequest": {
         "additionalProperties": false,
         "description": "OpenAI-compatible text decisions. Unsupported fields are rejected.",
@@ -1342,10 +1354,11 @@
         ],
         "properties": {
           "input": {
+            "$ref": "#/components/schemas/DecisionInputValue",
             "description": "A text string or 1 to 4096 text-only messages. Roles: user, developer,\nsystem, assistant. User/developer/system parts use input_text; assistant\nparts use output_text or refusal. Images, tools, and cache fields fail.\nA fixed-question model reads text only. Exactly one of `input` and\n`inputs`."
           },
           "inputs": {
-            "description": "Fixed-question models only: 1 to 1024 inputs scored in one request,\neach `{\"input\": <text>, \"segment\"?: <kind of content>}`; not with\n`segment`.\nThe response then has one entry per input in `results`.",
+            "description": "Fixed-question models only: 1 to 1024 inputs scored in one request,\neach `{\"input\": <text>, \"segment\"?: <kind of content>}`; not with\n`segment`.\nThe response then has one entry per input in `results`. Inputs times\nquestions is at most 16384; omitted `questions` count every label of\nthe model, before any segment applies.",
             "items": {
               "$ref": "#/components/schemas/DecisionInput"
             },
@@ -1358,7 +1371,7 @@
             "type": "string"
           },
           "questions": {
-            "description": "Ordered predicate, choice, or score questions with instructions and an\noptional name. Choices contain 2 to 255 unique string/boolean values;\nscore levels contain 1 to 10 labels. Both accept optional descriptions.\nA model whose questions are fixed by its weights reads each question's\nname, which must be one of its labels, and does not read instructions,\nwhich are then optional; for such a model `questions` may be omitted,\nmeaning every question that applies.",
+            "description": "Ordered predicate, choice, or score questions with instructions and an\noptional name. Choices contain 2 to 255 unique string/boolean values;\nscore levels contain 1 to 10 labels. Both accept optional descriptions.\nA model whose questions are fixed by its weights reads each question's\nname, which must be one of its labels, and does not read instructions,\nwhich are then optional; for such a model `questions` may be omitted,\nmeaning every question that applies, and inputs times questions is at\nmost 16384.",
             "items": {},
             "maxItems": 200,
             "minItems": 1,

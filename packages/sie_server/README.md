@@ -142,13 +142,15 @@ and has no runtime LoRA or image support in this adapter.
 `sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter` serves a causal
 LM fine-tuned so that the next-token logits of a few label tokens after a fixed
 prompt score a fixed set of policies. It runs on the `sglang-cu130` bundle and
-scores every label of an input in one forward; an `extract` batch is one engine
-call, bounded by the profile's `max_forward_tokens` (the engine's own
-`--max-prefill-tokens` can be set in `extra_launch_args`), and
+scores every label of an input in one forward. An `extract` batch goes to the
+engine in as few calls as `max_forward_tokens` allows: each call carries rows whose
+unpadded tokens sum to at most that bound, so a batch of long inputs can take several
+(the engine's own `--max-prefill-tokens` can be set in `extra_launch_args`).
 `max_concurrent_dispatch` (default 64) lets the worker keep that many batches in
 flight so the engine batches them itself; served capacity is about this width over
-one engine round trip, so a small value caps it. The worker sends
-batches of every size up to that bound before it reports ready.
+one engine round trip, so a small value caps it. Before the worker reports ready it
+scores batches of a short sample of every size from 1 up to what one call takes,
+at most 128 rows, independent of `max_concurrent_dispatch`.
 
 The model YAML holds what does not change between retrains:
 

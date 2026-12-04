@@ -181,15 +181,19 @@ def fixed_question_labels(registry: Any, model: Any) -> tuple[str, ...] | None:
     """The question names of a served decision model whose questions are fixed by its weights.
 
     ``None`` for any other model, including one that is not served. The names are the
-    ``labels`` of the profile, in their configured order.
+    ``labels`` of the ``default`` profile, which decision requests run on, in their
+    configured order.
     """
     if not isinstance(model, str) or not registry.has_model(model):
         return None
-    for profile in registry.get_config(model).profiles.values():
-        if profile.adapter_path in FIXED_QUESTION_ADAPTERS:
-            labels = (profile.adapter_options.loadtime or {}).get("labels") if profile.adapter_options else None
-            return tuple(labels) if isinstance(labels, Mapping) else ()
-    return None
+    config = registry.get_config(model)
+    if "default" not in config.profiles:
+        return None
+    default = config.resolve_profile("default")
+    if default.adapter_path not in FIXED_QUESTION_ADAPTERS:
+        return None
+    labels = default.loadtime.get("labels")
+    return tuple(labels) if isinstance(labels, Mapping) else ()
 
 
 def normalize_questions(questions: Mapping[str, Any]) -> dict[str, Any]:

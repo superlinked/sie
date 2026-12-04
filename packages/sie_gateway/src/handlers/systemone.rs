@@ -543,25 +543,16 @@ pub(crate) fn fixed_question_labels(
 ) -> Option<Vec<String>> {
     let (resolved, _) = resolve_model_and_bundle(state, model, ext).ok()?;
     let entry = state.model_registry.get_model_info(&resolved)?;
-    if !entry
-        .adapter_modules
-        .iter()
-        .any(|module| FIXED_QUESTION_ADAPTER_MODULES.contains(&module.as_str()))
-    {
+    // The profile a request to this route runs on, with `extends` already applied.
+    let profile = entry.profile_configs.get(&entry.canonical_profile)?;
+    let module = profile.adapter_path.as_deref()?.split(':').next()?;
+    if !FIXED_QUESTION_ADAPTER_MODULES.contains(&module) {
         return None;
     }
-    let labels = [entry.canonical_profile.as_str(), "default"]
-        .iter()
-        .filter_map(|profile| entry.profile_configs.get(*profile))
-        .find_map(|profile| {
-            profile
-                .adapter_options
-                .as_ref()?
-                .get("loadtime")?
-                .get("labels")?
-                .as_object()
-                .cloned()
-        });
+    let labels = profile
+        .adapter_options
+        .as_ref()
+        .and_then(|options| options.get("loadtime")?.get("labels")?.as_object().cloned());
     Some(
         labels
             .map(|labels| labels.keys().cloned().collect())

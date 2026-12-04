@@ -188,6 +188,7 @@ static OPENAPI_JSON: LazyLock<String> = LazyLock::new(|| {
         DecisionResponse,
         DecisionBatchResponse,
         DecisionInput,
+        DecisionInputValue,
         DecisionInputAnswers,
         DecisionInputError,
         DecisionInputRefusal,
@@ -3061,21 +3062,24 @@ pub struct DecisionRequest {
     /// `inputs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
-    pub input: Option<Value>,
+    pub input: Option<DecisionInputValue>,
     /// Ordered predicate, choice, or score questions with instructions and an
     /// optional name. Choices contain 2 to 255 unique string/boolean values;
     /// score levels contain 1 to 10 labels. Both accept optional descriptions.
     /// A model whose questions are fixed by its weights reads each question's
     /// name, which must be one of its labels, and does not read instructions,
     /// which are then optional; for such a model `questions` may be omitted,
-    /// meaning every question that applies.
+    /// meaning every question that applies, and inputs times questions is at
+    /// most 16384.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false, min_items = 1, max_items = 200)]
     pub questions: Option<Vec<Value>>,
     /// Fixed-question models only: 1 to 1024 inputs scored in one request,
     /// each `{"input": <text>, "segment"?: <kind of content>}`; not with
     /// `segment`.
-    /// The response then has one entry per input in `results`.
+    /// The response then has one entry per input in `results`. Inputs times
+    /// questions is at most 16384; omitted `questions` count every label of
+    /// the model, before any segment applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false, min_items = 1, max_items = 1024)]
     pub inputs: Option<Vec<DecisionInput>>,
@@ -3133,6 +3137,14 @@ pub struct DecisionBatchResponse {
     /// `{"error": {"message", "code"}}` for an input the model could not read.
     pub results: Vec<DecisionInputResult>,
     pub usage: DecisionUsage,
+}
+
+/// A text, or text-only messages for the decision models that read them.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(untagged)]
+pub enum DecisionInputValue {
+    Text(String),
+    Messages(Vec<Value>),
 }
 
 /// One entry of a fixed-question request's `inputs`.

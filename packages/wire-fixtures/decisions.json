@@ -888,12 +888,16 @@
             "question_0": {
               "type": "input_error",
               "code": "INVALID_INPUT",
-              "message": "Unknown segment 'email'; the model's segments are ['chat', 'comment']"
+              "message": "Unknown segment 'email'; the model's segments are ['chat', 'comment']",
+              "param": "segment",
+              "version": "policy-2026-12-01"
             },
             "question_1": {
               "type": "input_error",
               "code": "INVALID_INPUT",
-              "message": "Unknown segment 'email'; the model's segments are ['chat', 'comment']"
+              "message": "Unknown segment 'email'; the model's segments are ['chat', 'comment']",
+              "param": "segment",
+              "version": "policy-2026-12-01"
             }
           }
         },
@@ -1002,7 +1006,8 @@
             "question_0": {
               "type": "input_error",
               "code": "INVALID_INPUT",
-              "message": "This model needs a segment, one of ['chat', 'comment']"
+              "message": "This model needs a segment, one of ['chat', 'comment']",
+              "param": "segment"
             }
           }
         }
@@ -1010,7 +1015,8 @@
       "input_tokens": 0,
       "refused": {
         "code": "INVALID_INPUT",
-        "message": "This model needs a segment, one of ['chat', 'comment']"
+        "message": "This model needs a segment, one of ['chat', 'comment']",
+        "param": "segment"
       }
     },
     {
@@ -1215,6 +1221,70 @@
         "status": 500,
         "code": "inference_error",
         "message": "engine connection reset"
+      }
+    },
+    {
+      "name": "a_retryable_worker_failure_keeps_its_retry_status",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "hi"
+          },
+          {
+            "input": "there"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "hi"
+          },
+          {
+            "text": "there"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {
+            "question_0": {
+              "type": "noul",
+              "noul": 0.25
+            }
+          }
+        },
+        {
+          "data": {},
+          "error": {
+            "code": "QUEUE_FULL",
+            "message": "Queue full"
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "failed": {
+        "status": 503,
+        "code": "QUEUE_FULL",
+        "message": "Queue full"
       }
     }
   ],

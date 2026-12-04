@@ -130,12 +130,14 @@ def test_shared_fixed_question_contract(case):
     if "refused" in case:
         with pytest.raises(decisions.ItemRefusedError) as refused:
             decisions.response_from_extract(case["native_results"], request, case["input_tokens"])
-        assert (refused.value.code, refused.value.message) == (case["refused"]["code"], case["refused"]["message"])
+        refusal = {"code": refused.value.code, "message": refused.value.message, "param": refused.value.param}
+        assert refusal == {"param": "input"} | case["refused"]
         return
     if "failed" in case:
         with pytest.raises(decisions.ItemFailedError) as failed:
             decisions.response_from_extract(case["native_results"], request, case["input_tokens"])
-        assert {"status": 500, "code": failed.value.code, "message": failed.value.message} == case["failed"]
+        status = 503 if failed.value.code in decisions.RETRYABLE_ITEM_CODES else 500
+        assert {"status": status, "code": failed.value.code, "message": failed.value.message} == case["failed"]
         return
     response = decisions.response_from_extract(case["native_results"], request, case["input_tokens"])
     assert_contract(response, case["response"])
@@ -169,9 +171,10 @@ def test_fixed_question_route_runs_one_extract_of_every_input(dispatch, case):
     response = dispatch.client.post("/v1/decisions", json=request)
     if "refused" in case:
         assert response.status_code == 400
-        assert response.json()["error"] == case["refused"] | {"type": "invalid_request_error", "param": "input"}
+        assert response.json()["error"] == {"param": "input"} | case["refused"] | {"type": "invalid_request_error"}
     elif "failed" in case:
         assert response.status_code == case["failed"]["status"]
+        assert ("retry-after" in response.headers) == (case["failed"]["status"] == 503)
         assert response.json()["error"] == {
             "message": case["failed"]["message"],
             "type": "server_error",
@@ -469,3 +472,36 @@ def test_published_response_schema_takes_exactly_one_payload(body, valid):
     }
     validator = jsonschema.Draft202012Validator(schema)
     assert validator.is_valid({"model": "m", "usage": usage} | body) is valid
+
+
+def _labelled(adapter_path, labels):
+    return ProfileConfig(
+        adapter_path=adapter_path,
+        max_batch_tokens=8192,
+        adapter_options=AdapterOptions(loadtime={"labels": {name: f" {name.upper()}" for name in labels}}),
+    )
+
+
+@pytest.mark.parametrize(
+    ("default", "expected"),
+    [
+        (_labelled(FIXED_QUESTION_ADAPTER_PATH, ["spam", "violence"]), ("spam", "violence")),
+        (
+            ProfileConfig(
+                adapter_path="sie_server.adapters.gliner2.decide:GLiNER2DecideAdapter", max_batch_tokens=8192
+            ),
+            None,
+        ),
+    ],
+)
+def test_fixed_question_labels_come_from_the_default_profile(default, expected):
+    config = ModelConfig(
+        sie_id="acme/policy",
+        hf_id="acme/policy",
+        tasks=Tasks(extract=ExtractTask()),
+        profiles={"other": _labelled(FIXED_QUESTION_ADAPTER_PATH, ["harassment"]), "default": default},
+    )
+    registry = MagicMock(spec=ModelRegistry)
+    registry.has_model.return_value = True
+    registry.get_config.return_value = config
+    assert systemone.fixed_question_labels(registry, "acme/policy") == expected

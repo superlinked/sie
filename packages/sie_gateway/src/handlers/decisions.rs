@@ -509,8 +509,9 @@ fn normalize_fixed_request(parsed: &Value, labels: &[String]) -> Result<FixedReq
 #[derive(Debug)]
 enum FixedRendering {
     Body(Value),
-    /// The model refused the only input of a single-input request.
-    Refused(String, String),
+    /// The model refused the only input of a single-input request: code,
+    /// message and the request field it refused (`input` or `segment`).
+    Refused(String, String, &'static str),
     /// The worker failed an input for a reason other than the input.
     Failed(String, String),
 }
@@ -572,7 +573,12 @@ fn response_from_fixed_extract(
                 return Ok(FixedRendering::Failed(code.into(), message.into()));
             }
             if !request.batch {
-                return Ok(FixedRendering::Refused(code.into(), message.into()));
+                let param = if failure.get("param").and_then(Value::as_str) == Some("segment") {
+                    "segment"
+                } else {
+                    "input"
+                };
+                return Ok(FixedRendering::Refused(code.into(), message.into(), param));
             }
             rendered.push(json!({"error": {"message": message, "code": code}}));
             continue;
@@ -867,14 +873,20 @@ async fn fixed_decisions(
         Ok(FixedRendering::Body(body)) => {
             copy_response_parts(response_parts, Json(body).into_response())
         }
-        Ok(FixedRendering::Refused(code, message)) => copy_response_parts(
+        Ok(FixedRendering::Refused(code, message, param)) => copy_response_parts(
             response_parts,
-            api_error(StatusCode::BAD_REQUEST, &message, Some("input"), &code),
+            api_error(StatusCode::BAD_REQUEST, &message, Some(param), &code),
         ),
-        Ok(FixedRendering::Failed(code, message)) => copy_response_parts(
-            response_parts,
-            api_error(worker_error_http_status(&code), &message, None, &code),
-        ),
+        Ok(FixedRendering::Failed(code, message)) => {
+            let status = worker_error_http_status(&code);
+            let mut response = api_error(status, &message, None, &code);
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                response
+                    .headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            }
+            copy_response_parts(response_parts, response)
+        }
         Err(_) => translation_fault(response_parts, "format_decisions"),
     }
 }
@@ -1358,9 +1370,9 @@ profiles:
             .unwrap();
             let body = match rendered {
                 FixedRendering::Body(body) => body,
-                FixedRendering::Refused(code, message) => {
+                FixedRendering::Refused(code, message, param) => {
                     assert_eq!(
-                        json!({"code": code, "message": message}),
+                        json!({"code": code, "message": message, "param": param}),
                         case["refused"],
                         "{}",
                         case["name"]
@@ -1446,7 +1458,7 @@ profiles:
             json!([{"data": {}, "error": {"code": "INPUT_TOO_LONG", "message": "too long"}}]);
         assert!(matches!(
             response_from_fixed_extract(refused.as_array().unwrap(), &single, 0),
-            Ok(FixedRendering::Refused(code, message)) if code == "INPUT_TOO_LONG" && message == "too long"
+            Ok(FixedRendering::Refused(code, message, "input")) if code == "INPUT_TOO_LONG" && message == "too long"
         ));
     }
 
@@ -1508,7 +1520,7 @@ profiles:
         assert!(dispatched
             .iter()
             .all(|work| work.endpoint == "extract" && work.model == "acme/policy"));
-        let refusal = json!({"type": "input_error", "code": "INVALID_INPUT", "message": "This model needs a segment"});
+        let refusal = json!({"type": "input_error", "code": "INVALID_INPUT", "message": "This model needs a segment", "param": "segment"});
         gateway.dispatcher.return_extract_data(json!({
             "question_0": refusal, "question_1": refusal, "question_2": refusal,
         }));
@@ -1519,7 +1531,7 @@ profiles:
             body_json(response).await["error"],
             json!({
                 "message": "This model needs a segment", "type": "invalid_request_error",
-                "param": "input", "code": "INVALID_INPUT",
+                "param": "segment", "code": "INVALID_INPUT",
             })
         );
         for (body, param) in [

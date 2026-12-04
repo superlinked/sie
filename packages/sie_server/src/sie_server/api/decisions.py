@@ -34,6 +34,10 @@ MAX_ANSWERS = 16_384
 MAX_SEGMENT_CHARS = 128
 # Item error codes that mean the input itself could not be read; any other is a worker failure.
 INPUT_ERROR_CODES = frozenset({ErrorCode.INPUT_TOO_LONG.value, ErrorCode.INVALID_INPUT.value})
+# Worker failures a caller should retry, answered 503 as the gateway's worker-error table does.
+RETRYABLE_ITEM_CODES = frozenset(
+    {"RESOURCE_EXHAUSTED", "MODEL_LOADING", "LORA_LOADING", "QUEUE_FULL", "transport_failure"}
+)
 PROBABILITY_TOLERANCE = 1e-4
 
 
@@ -88,7 +92,8 @@ class DecisionRequest(BaseModel):
         description=(
             "Fixed-question models only: inputs scored in one request, each "
             '{"input": <text>, "segment"?: <kind of content>}, not with segment; the response has one '
-            "entry per input in results."
+            "entry per input in results. Inputs times questions is at most 16384; omitted questions count "
+            "every label of the model, before any segment applies."
         ),
     )
     segment: str | None = Field(
@@ -108,7 +113,7 @@ class DecisionRequest(BaseModel):
             "Predicate, choice, or score questions, in answer order. A model whose questions are fixed by its "
             "weights reads each question's name, which must be one of its labels, and does not read "
             "instructions, which are then optional; for such a model questions may be omitted, meaning every "
-            "question that applies."
+            "question that applies, and inputs times questions is at most 16384."
         ),
     )
     safety_identifier: str | None = Field(default=None, max_length=128)
@@ -514,11 +519,11 @@ def normalize_fixed_request(body: Any, labels: tuple[str, ...]) -> FixedRequest:
 
 
 class ItemRefusedError(Exception):
-    """The model refused the only input of a request."""
+    """The model refused the only input of a request; ``param`` names the field it refused."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, param: str = "input") -> None:
         super().__init__(message)
-        self.code, self.message = code, message
+        self.code, self.message, self.param = code, message, param
 
 
 class ItemFailedError(Exception):
@@ -560,7 +565,7 @@ def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, 
             if code not in INPUT_ERROR_CODES:
                 raise ItemFailedError(code, message)
             if not request.batch:
-                raise ItemRefusedError(code, message)
+                raise ItemRefusedError(code, message, "segment" if failure.get("param") == "segment" else "input")
             rendered.append({"error": {"message": message, "code": code}})
             continue
         answers: list[dict[str, Any]] = []
@@ -613,11 +618,14 @@ async def _fixed_decisions(request: FixedRequest, http_request: Request, x_machi
         body = response_from_extract(results, request, tokens or 0)
     except ItemRefusedError as exc:
         raise HTTPException(
-            400, {"message": exc.message, "type": "invalid_request_error", "param": "input", "code": exc.code}
+            400, {"message": exc.message, "type": "invalid_request_error", "param": exc.param, "code": exc.code}
         ) from exc
     except ItemFailedError as exc:
+        retryable = exc.code in RETRYABLE_ITEM_CODES
         raise HTTPException(
-            500, {"message": exc.message, "type": "server_error", "param": None, "code": exc.code}
+            503 if retryable else 500,
+            {"message": exc.message, "type": "server_error", "param": None, "code": exc.code},
+            headers={"Retry-After": "1"} if retryable else None,
         ) from exc
     except (ArithmeticError, AttributeError, LookupError, TypeError, ValueError) as exc:
         raise HTTPException(

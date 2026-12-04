@@ -1389,7 +1389,7 @@
                     "title": "Input"
                   },
                   "inputs": {
-                    "description": "Fixed-question models only: inputs scored in one request, each {\"input\": <text>, \"segment\"?: <kind of content>}, not with segment; the response has one entry per input in results.",
+                    "description": "Fixed-question models only: inputs scored in one request, each {\"input\": <text>, \"segment\"?: <kind of content>}, not with segment; the response has one entry per input in results. Inputs times questions is at most 16384; omitted questions count every label of the model, before any segment applies.",
                     "items": {
                       "additionalProperties": false,
                       "description": "One entry of a fixed-question request's ``inputs``.",
@@ -1426,7 +1426,7 @@
                     "type": "string"
                   },
                   "questions": {
-                    "description": "Predicate, choice, or score questions, in answer order. A model whose questions are fixed by its weights reads each question's name, which must be one of its labels, and does not read instructions, which are then optional; for such a model questions may be omitted, meaning every question that applies.",
+                    "description": "Predicate, choice, or score questions, in answer order. A model whose questions are fixed by its weights reads each question's name, which must be one of its labels, and does not read instructions, which are then optional; for such a model questions may be omitted, meaning every question that applies, and inputs times questions is at most 16384.",
                     "items": {
                       "additionalProperties": true,
                       "type": "object"

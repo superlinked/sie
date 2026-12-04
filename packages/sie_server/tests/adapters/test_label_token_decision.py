@@ -284,6 +284,7 @@ def test_missing_or_unknown_segment_is_an_input_error_without_losing_neighbors(s
     assert output.data[1]["spam"]["code"] == "INVALID_INPUT"
     assert match in output.data[1]["spam"]["message"]
     assert output.data[1]["spam"]["version"] == adapter.version == "policy-2026-12-01"
+    assert output.data[1]["spam"]["param"] == "segment"
     assert len(engine.payloads[0]["input_ids"]) == 1
 
 
@@ -332,6 +333,18 @@ def test_warmup_scores_every_batch_size_up_to_the_largest_forward(checkpoint, mo
     adapter._max_forward_tokens = 5 * row
     adapter.warmup()
     assert [len(payload["input_ids"]) for payload in engine.payloads] == [1, 2, 3, 4, 5]
+
+
+def test_warmup_sends_only_rows_the_profile_accepts(checkpoint, monkeypatch):
+    adapter, engine = loaded(checkpoint, monkeypatch)
+    short = len(checkpoint.tokenizer.encode(TEMPLATE.replace("{text}", "x"), add_special_tokens=False))
+    adapter._max_seq_length = adapter._max_forward_tokens = short
+    adapter.warmup()
+    assert [len(row) for payload in engine.payloads for row in payload["input_ids"]] == [short]
+    engine.payloads.clear()
+    adapter._max_seq_length = adapter._max_forward_tokens = short - 1
+    adapter.warmup()
+    assert engine.payloads == []
 
 
 @pytest.mark.parametrize(
