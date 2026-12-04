@@ -14,6 +14,7 @@ a profile may set ``disable_piecewise_cuda_graph: false`` to capture them.
 from __future__ import annotations
 
 import contextlib
+import functools
 import logging
 import math
 import threading
@@ -51,6 +52,58 @@ _PLANNED_CALLS: ContextVar[list[tuple[list[Row], list[list[int]], str | None]] |
 _REPLAYED_CALLS: ContextVar[deque[list[list[float]]] | None] = ContextVar("sie_decision_replayed_calls", default=None)
 # Primed outputs kept for the worker's per-configuration calls; a missed one is dropped.
 _MAX_PRIMED = 256
+
+
+class _EncodeOnce:
+    """The decision tokenizer with a cheaper, remembered ``encode``.
+
+    Tokenization runs under the adapter's tokenizer lock, so it is serial across
+    the worker's dispatch threads, and an item is tokenized up to three times: for
+    its queue cost estimate, and twice when ``prime_extract_groups`` plans and
+    replays a mixed-LoRA batch. Under load the dispatch threads queue on that lock.
+    ``encode`` therefore goes straight to the fast tokenizer's Rust backend when the
+    backend has no truncation or padding set (the same ids, without the Python
+    encoding wrapper), and is remembered for recent texts. Everything but ``encode``
+    is the tokenizer's own. Only texts up to ``max_chars`` are kept, so
+    the cache holds at most ``maxsize`` short texts and their ids (about 80 MB at
+    the defaults); it goes with the adapter's tokenizer on unload.
+    """
+
+    def __init__(self, tokenizer: Any, maxsize: int = 4096, max_chars: int = 512) -> None:
+        self._tokenizer = tokenizer
+        self._max_chars = max_chars
+        self._encode = functools.lru_cache(maxsize=maxsize)(self._encode_uncached)
+
+    def _encode_uncached(self, text: str, kwargs: tuple[tuple[str, Any], ...]) -> tuple[int, ...]:
+        options = dict(kwargs)
+        backend = getattr(self._tokenizer, "backend_tokenizer", None)
+        if (
+            backend is not None
+            and set(options) <= {"add_special_tokens"}
+            and backend.truncation is None
+            and backend.padding is None
+        ):
+            return tuple(backend.encode(text, add_special_tokens=options.get("add_special_tokens", True)).ids)
+        return tuple(self._tokenizer.encode(text, **options))
+
+    def encode(self, text: Any, **kwargs: Any) -> list[int]:
+        if not isinstance(text, str) or len(text) > self._max_chars:
+            return self._tokenizer.encode(text, **kwargs)
+        try:
+            return list(self._encode(text, tuple(sorted(kwargs.items()))))
+        except TypeError:  # an unhashable argument
+            return self._tokenizer.encode(text, **kwargs)
+
+    def clear(self) -> None:
+        """Drop every kept encoding now, rather than when the proxy is collected."""
+        self._encode.cache_clear()
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        # Special methods are looked up on the type, not through ``__getattr__``.
+        return self._tokenizer(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._tokenizer, name)
 
 
 def _split_lora(options: dict[str, Any] | None) -> tuple[str | None, dict[str, Any] | None]:
@@ -183,7 +236,7 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
         except BaseException:
             self.unload()
             raise
-        self._tokenizer, self._codes, self._code_ids, self._device = tokenizer, codes, ids, device
+        self._tokenizer, self._codes, self._code_ids, self._device = _EncodeOnce(tokenizer), codes, ids, device
 
     def _label_tokens(self, tokenizer: Any) -> tuple[tuple[str, ...], tuple[int, ...]]:
         return knowline.labels(tokenizer)
@@ -194,6 +247,8 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
         finally:
             if self._session is not None:
                 self._session.close()
+            if isinstance(self._tokenizer, _EncodeOnce):
+                self._tokenizer.clear()
             self._session, self._tokenizer, self._device = None, None, None
             self._codes, self._code_ids = (), ()
 

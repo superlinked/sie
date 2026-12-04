@@ -69,6 +69,9 @@ class Engine:
     def mount(self, prefix, adapter):
         self.mounted[prefix] = adapter
 
+    def close(self):
+        pass
+
     def logits(self, ids, lora):
         with torch.inference_mode():
             logits = self.model(torch.tensor([ids])).logits[0, -1].double()
@@ -251,3 +254,58 @@ def test_a_group_whose_lora_is_not_loaded_is_left_to_its_own_call(checkpoint, mo
     assert engine.payloads[0]["lora_path"] == ["a", "b"]
     with pytest.raises(LoraUnavailableError):
         adapter.extract(**groups[2])
+
+
+def test_an_item_is_tokenized_once_for_its_cost_and_its_scores(checkpoint, monkeypatch):
+    adapter, _ = loaded(checkpoint, monkeypatch)
+    expected = adapter.extract([Item(text="buy cheap watches now")], output_schema=SCHEMA).data
+    adapter, _ = loaded(checkpoint, monkeypatch)
+    items = [Item(text="buy cheap watches now")]
+
+    adapter.extract_item_costs(items, output_schema=SCHEMA)
+    assert adapter.extract(items, output_schema=SCHEMA).data == expected
+
+    info = adapter._tokenizer._encode.cache_info()
+    assert (info.misses, info.hits) == (1, 1)
+
+
+def test_the_tokenizer_still_counts_input_tokens(checkpoint, monkeypatch):
+    adapter, _ = loaded(checkpoint, monkeypatch)
+    items = [Item(text="buy cheap watches now")]
+
+    assert adapter._tokenizer("hello world") == adapter._tokenizer._tokenizer("hello world")
+    assert adapter.count_input_tokens(items) is not None
+
+
+def test_a_long_text_is_not_kept_by_the_encode_cache(checkpoint, monkeypatch):
+    adapter, _ = loaded(checkpoint, monkeypatch)
+    tokenizer = adapter._tokenizer._tokenizer
+    calls = []
+    real_encode = tokenizer.encode
+    monkeypatch.setattr(tokenizer, "encode", lambda *args, **kwargs: calls.append(args) or real_encode(*args, **kwargs))
+    long_text = "word " * 200
+
+    assert adapter._tokenizer.encode(long_text) == adapter._tokenizer.encode(long_text)
+    assert adapter._tokenizer._encode.cache_info().currsize == 0
+    assert len(calls) == 2
+
+
+def test_unload_drops_the_encode_cache(checkpoint, monkeypatch):
+    adapter, _ = loaded(checkpoint, monkeypatch)
+    tokenizer = adapter._tokenizer
+    tokenizer.encode("hello")
+    assert tokenizer._encode.cache_info().currsize == 1
+
+    adapter.unload()
+
+    assert tokenizer._encode.cache_info().currsize == 0
+
+
+@pytest.mark.parametrize("add_special_tokens", [True, False])
+def test_the_backend_encode_gives_the_tokenizers_ids(checkpoint, monkeypatch, add_special_tokens):
+    adapter, _ = loaded(checkpoint, monkeypatch)
+    tokenizer = adapter._tokenizer._tokenizer
+    for text in ["Message: buy cheap watches now\nLabel:", "hello", " spaced  out ", "ünïcödé text"]:
+        assert adapter._tokenizer.encode(text, add_special_tokens=add_special_tokens) == tokenizer.encode(
+            text, add_special_tokens=add_special_tokens
+        )
