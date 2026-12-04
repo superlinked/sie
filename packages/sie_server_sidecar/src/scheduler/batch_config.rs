@@ -84,6 +84,14 @@ pub struct BatchConfig {
     /// not apply inside the runs-alone lane's batchable turns or while a
     /// runs-alone item is pending (see `batch_former`'s module docs).
     pub max_request_items: usize,
+
+    /// Most distinct LoRA selections (see
+    /// [`crate::scheduler::LoraSelection`]) one batch takes, the base model
+    /// counting as one. `0`, the default, is no limit: a queue that holds
+    /// one LoRA's items needs none. The scheduler sets it for a model whose
+    /// backend selects LoRA per request, whose queue then mixes LoRAs, to
+    /// the engine's own per-batch limit (SGLang's `--max-loras-per-batch`).
+    pub max_batch_loras: usize,
 }
 
 impl BatchConfig {
@@ -227,6 +235,7 @@ impl Default for BatchConfig {
             coalesce_ms: 5.0,
             coalesce_ratio: 0.5,
             max_request_items: 0,
+            max_batch_loras: 0,
         }
     }
 }

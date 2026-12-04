@@ -2695,6 +2695,21 @@ impl Dispatcher {
         let scheduler_opt = self
             .resolve_scheduler(model_id, readiness_resp.max_batch_tokens)
             .await;
+        if let Some(sched) = scheduler_opt.as_ref() {
+            let limit = readiness_resp
+                .descriptor
+                .as_ref()
+                .and_then(|d| d.max_loras_per_batch)
+                .map(|limit| limit as usize)
+                .filter(|&limit| limit > 0);
+            if sched.set_lora_batch_limit(limit).await {
+                info!(
+                    model = %model_id,
+                    max_loras_per_batch = limit.unwrap_or(0),
+                    "rust-scheduler: LoRA batch limit recorded",
+                );
+            }
+        }
         let encode_fut = async {
             if encode_items.is_empty() {
                 return Ok(());
@@ -7820,6 +7835,9 @@ mod tests {
     /// batch's size and the most batches in flight at once.
     struct EngineBatchedBackend {
         width: std::sync::Mutex<Option<u32>>,
+        lora_limit: std::sync::Mutex<Option<u32>>,
+        /// Each `RunBatch`'s `lora_key` and the LoRAs its items' options name.
+        loras: std::sync::Mutex<Vec<(String, Vec<Option<String>>)>>,
         sizes: std::sync::Mutex<Vec<usize>>,
         active: std::sync::atomic::AtomicUsize,
         peak: std::sync::atomic::AtomicUsize,
@@ -7830,6 +7848,8 @@ mod tests {
         fn new(width: Option<u32>) -> Arc<Self> {
             Arc::new(Self {
                 width: std::sync::Mutex::new(width),
+                lora_limit: std::sync::Mutex::new(None),
+                loras: std::sync::Mutex::new(Vec::new()),
                 sizes: std::sync::Mutex::new(Vec::new()),
                 active: std::sync::atomic::AtomicUsize::new(0),
                 peak: std::sync::atomic::AtomicUsize::new(0),
@@ -7864,6 +7884,7 @@ mod tests {
                 descriptor: Some(ModelDescriptor {
                     supports_run_batch: true,
                     max_concurrent_dispatch: *self.width.lock().unwrap(),
+                    max_loras_per_batch: *self.lora_limit.lock().unwrap(),
                     ..Default::default()
                 }),
                 max_batch_tokens: None,
@@ -7893,6 +7914,22 @@ mod tests {
 
         async fn run_batch(&self, req: RunBatchRequest) -> Result<BatchOutcome, BackendError> {
             self.sizes.lock().unwrap().push(req.items.len());
+            let item_loras = req
+                .items
+                .iter()
+                .map(|item| {
+                    item.extract
+                        .as_ref()
+                        .and_then(|extract| extract.options.as_ref())
+                        .and_then(|options| options.get("lora"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect();
+            self.loras
+                .lock()
+                .unwrap()
+                .push((req.lora_key.clone(), item_loras));
             let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak.fetch_max(now, Ordering::SeqCst);
             self.release
@@ -7987,6 +8024,80 @@ mod tests {
         assert_eq!(depth, 8, "the model's pipeline depth follows its width");
         assert_eq!(sizes, vec![1; 6], "each page is its own RunBatch");
         assert_eq!(peak, 6, "every page is in flight before any finishes");
+    }
+
+    /// Dispatch one extract request per entry of `loras` (`None` the base
+    /// model) for model "ocr" and return each `RunBatch`'s `lora_key` and its
+    /// items' LoRAs.
+    async fn run_lora_group(
+        lora_limit: Option<u32>,
+        loras: &[Option<&str>],
+    ) -> Vec<(String, Vec<Option<String>>)> {
+        let backend = EngineBatchedBackend::new(None);
+        *backend.lora_limit.lock().unwrap() = lora_limit;
+        let (dispatcher, shutdown) = scheduled_dispatcher(backend.clone());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let group = loras
+            .iter()
+            .enumerate()
+            .map(|(slot, lora)| {
+                let mut work = wi(&format!("req-{slot}"), 0, "ocr", "extract");
+                work.options = lora.map(|lora| serde_json::json!({ "lora": lora }));
+                (
+                    work,
+                    Delivery::Local(LocalDelivery::new(slot, 0, tx.clone())),
+                )
+            })
+            .collect();
+        backend.release.add_permits(loras.len());
+        dispatcher
+            .dispatch_decoded(group, loras.len(), Instant::now())
+            .await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        stop_scheduled(&dispatcher, &shutdown).await;
+        let batches = std::mem::take(&mut *backend.loras.lock().unwrap());
+        let served: usize = batches.iter().map(|(_, items)| items.len()).sum();
+        assert_eq!(served, loras.len(), "every item is sent once: {batches:?}");
+        batches
+    }
+
+    const MIXED_LORAS: [Option<&str>; 8] = [
+        Some("a"),
+        Some("b"),
+        None,
+        Some("c"),
+        Some("a"),
+        Some("d"),
+        Some("b"),
+        None,
+    ];
+
+    #[tokio::test(start_paused = true)]
+    async fn per_request_lora_batches_mix_loras_up_to_the_engine_limit() {
+        let batches = run_lora_group(Some(3), &MIXED_LORAS).await;
+        assert!(
+            batches.iter().any(|(_, items)| items
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                > 1),
+            "some batch mixes LoRAs: {batches:?}"
+        );
+        for (lora_key, items) in &batches {
+            assert_eq!(lora_key, "", "each item selects its own LoRA");
+            let distinct: std::collections::HashSet<_> = items.iter().collect();
+            assert!(distinct.len() <= 3, "{items:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adapter_global_lora_batches_keep_one_lora_each() {
+        let batches = run_lora_group(None, &MIXED_LORAS).await;
+        for (lora_key, items) in &batches {
+            for lora in items {
+                assert_eq!(lora.as_deref().unwrap_or(""), lora_key, "{batches:?}");
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

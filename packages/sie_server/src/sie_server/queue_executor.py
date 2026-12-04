@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import os
 import tempfile
 import time
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
@@ -944,6 +946,9 @@ class QueueExecutor:
         * ``supports_run_batch`` — every Python adapter does.
         * ``max_concurrent_dispatch`` — the worker's dispatch width (see
           ``ModelWorker.dispatch_width``).
+        * ``max_loras_per_batch`` — distinct LoRAs one batch may mix when the
+          adapter selects LoRA per request (see
+          ``ModelWorker.max_loras_per_batch``).
 
         Cached after the first successful build; the dispatcher
         re-handshakes on every batch and we don't want to re-stat the
@@ -1011,6 +1016,7 @@ class QueueExecutor:
         default_query_template: str | None = None
         default_doc_template: str | None = None
         max_concurrent_dispatch: int | None = None
+        max_loras_per_batch: int | None = None
         try:
             worker = self._registry.get_worker(model_id)
             adapter = worker.adapter if worker is not None else None
@@ -1022,6 +1028,9 @@ class QueueExecutor:
         width = getattr(worker, "dispatch_width", None)
         if isinstance(width, int) and not isinstance(width, bool) and width > 0:
             max_concurrent_dispatch = width
+        lora_limit = getattr(worker, "max_loras_per_batch", None)
+        if isinstance(lora_limit, int) and not isinstance(lora_limit, bool) and lora_limit > 0:
+            max_loras_per_batch = lora_limit
         if adapter is not None:
             qt = getattr(adapter, "_query_template", None)
             if isinstance(qt, str):
@@ -1039,6 +1048,7 @@ class QueueExecutor:
             default_query_template=default_query_template,
             default_doc_template=default_doc_template,
             max_concurrent_dispatch=max_concurrent_dispatch,
+            max_loras_per_batch=max_loras_per_batch,
         )
         self._descriptor_cache[model_id] = descriptor
         return descriptor
@@ -1180,15 +1190,15 @@ class QueueExecutor:
         # One isolation budget for the whole batch: a systemic decoder failure
         # would otherwise pay the bisection cost again in every sub-group.
         isolation = _IsolationBudget(remaining=_MAX_ENCODE_ISOLATION_PASSES)
-        for group_key, group in groups.items():
-            (output_types_t, instruction, is_query, _packed_options, _profile_id, _bundle_hash) = group_key
-            await self._run_encode_group(
+        runs = [
+            functools.partial(
+                self._run_encode_group,
                 model_id=model_id,
                 config=config,
                 group=group,
-                output_types=list(output_types_t),
-                instruction=instruction,
-                is_query=is_query,
+                output_types=list(group_key[0]),
+                instruction=group_key[1],
+                is_query=group_key[2],
                 # The group's own options, not a msgpack round-trip of the
                 # grouping key: every item in the group packed to the same
                 # bytes by construction, and re-decoding would turn any tuple
@@ -1198,8 +1208,19 @@ class QueueExecutor:
                 isolation=isolation,
                 f16_bytes=req.accepts_batched_f16_multivectors,
             )
+            for group_key, group in groups.items()
+        ]
+        await _run_groups(runs, concurrently=self._worker_dispatch_width(model_id) > 1)
 
         return BatchOutcome(outcomes=[outcomes[bi.work_item_id] for bi in items])
+
+    def _worker_dispatch_width(self, model_id: str) -> int:
+        """Batches the model's worker runs at once (``ModelWorker.dispatch_width``), 1 when unknown."""
+        try:
+            width = getattr(self._registry.get_worker(model_id), "dispatch_width", 1)
+        except (KeyError, AttributeError):
+            return 1
+        return width if isinstance(width, int) and not isinstance(width, bool) and width > 0 else 1
 
     async def _run_encode_group(
         self,
@@ -1752,7 +1773,7 @@ class QueueExecutor:
                 logger.warning("Extract preparation failed for %s: %s", bi.work_item_id, e)
                 outcomes[bi.work_item_id] = _inference_exception_outcome(bi, e)
 
-        for lora, requests_for_lora in grouped_requests.items():
+        async def run_lora_group(lora: str | None, requests_for_lora: list[PreformedExtractRequest]) -> None:
             context = grouped_context[lora]
             try:
                 futures = await worker.submit_extract_preformed_batch(requests_for_lora, lora=lora)
@@ -1769,7 +1790,26 @@ class QueueExecutor:
                     else:
                         outcomes[bi.work_item_id] = _extract_success_outcome(extract_adapter, bi, server_item, result)
 
+        await _run_groups(
+            [functools.partial(run_lora_group, lora, requests) for lora, requests in grouped_requests.items()],
+            concurrently=self._worker_dispatch_width(model_id) > 1,
+        )
+
         return BatchOutcome(outcomes=[outcomes[bi.work_item_id] for bi in req.items])
+
+
+async def _run_groups(runs: Sequence[Callable[[], Awaitable[None]]], *, concurrently: bool) -> None:
+    """Run one batch's sub-groups, side by side when the worker runs several batches at once.
+
+    A worker with a dispatch width above 1 fronts an engine that batches
+    continuously, so groups sent together share its batches: the groups of
+    an adapter that selects LoRA per request are its LoRAs.
+    """
+    if concurrently and len(runs) > 1:
+        await asyncio.gather(*(run() for run in runs))
+        return
+    for run in runs:
+        await run()
 
 
 def _validate_prepared_audio(audio: Any) -> None:

@@ -299,6 +299,15 @@ pub struct ModelDescriptor {
     /// batching and the default pipeline depth.
     #[serde(default)]
     pub max_concurrent_dispatch: Option<u32>,
+    /// Set when the adapter selects LoRA per request (Python:
+    /// `ModelWorker.max_loras_per_batch`): one `RunBatch` may then mix items
+    /// for different LoRAs, at most this many distinct selections with the
+    /// base model counting as one, and goes with an empty `lora_key` so each
+    /// item's own `options` select its LoRA. `None` (older backends, and
+    /// adapters whose LoRA selection is adapter-global) keeps one LoRA per
+    /// `RunBatch`.
+    #[serde(default)]
+    pub max_loras_per_batch: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

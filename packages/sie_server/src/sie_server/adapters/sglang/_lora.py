@@ -28,6 +28,24 @@ from sie_server.adapters.peft_lora_mixin import is_lora_weight_key
 _FILES = ["adapter_config.json", "adapter_model.safetensors"]
 
 
+def _engine_applies(weight_name: str, target_modules: list[str]) -> bool:
+    """Whether SGLang loads ``weight_name`` rather than skipping it without an error.
+
+    SGLang keeps a LoRA weight only on a ``layers.<n>.`` decoder layer, or on
+    ``embed_tokens`` / ``lm_head`` when ``target_modules`` declares them; it
+    drops any other weight without an error. It checks only the declared
+    ``target_modules`` against what the engine can apply, so a weight outside
+    them is refused here as well.
+    """
+    module = weight_name.rsplit(".", 2)[0]
+    if not any(module == target or module.endswith(f".{target}") for target in target_modules):
+        return False
+    return re.search(r"(^|\.)layers\.\d+\.", module) is not None or module.rsplit(".", 1)[-1] in (
+        "embed_tokens",
+        "lm_head",
+    )
+
+
 def leased_generation(
     method: Callable[..., AsyncIterator[GenerationChunk]],
 ) -> Callable[..., AsyncIterator[GenerationChunk]]:
@@ -47,11 +65,11 @@ def leased_generation(
 
 
 def leased_encode(method: Callable[..., Any]) -> Callable[..., Any]:
-    """Keep an embedding request's selected adapter resident until its backend call returns."""
+    """Keep the adapter a call selects in ``options["lora"]`` resident until its backend call returns."""
 
     @functools.wraps(method)
     def wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
-        with self._lora.lease(self._active_lora):
+        with self._lora.lease((kwargs.get("options") or {}).get("lora")):
             return method(self, *args, **kwargs)
 
     return wrapped
@@ -79,6 +97,19 @@ class SGLangLoraMixin:
 
     def supports_lora(self) -> bool:
         return bool(self._lora.aliases)
+
+    def max_loras_per_batch(self) -> int:
+        return self._lora.max_per_batch
+
+    def set_active_lora(self, lora_name: str | None) -> None:
+        """Check that ``lora_name`` can be selected now; each call carries its own selection.
+
+        Raises:
+            ValueError: ``lora_name`` is not declared for the loaded profile.
+            LoraUnavailableError: the declared LoRA is loading or draining.
+        """
+        with self._lora.lease(lora_name):
+            pass
 
     def supports_hot_lora_reload(self) -> bool:
         return True
@@ -262,6 +293,11 @@ class SGLangLoraManager:
                 not is_lora_weight_key(name) or not name.endswith(("lora_A.weight", "lora_B.weight")) for name in names
             ):
                 raise ValueError("LoRA weights contain parameters outside the adapter")
+            if any(not _engine_applies(name, modules) for name in names):
+                raise ValueError(
+                    "LoRA weights target modules that SGLang would not apply: every weight must belong to one of "
+                    "the adapter's target_modules, on a numbered decoder layer, embed_tokens or lm_head"
+                )
         # SGLang's generic loader globs the whole directory. A Hub cache or
         # operator directory can also contain unrelated weights. Expose only
         # the validated pair, and keep it alive until confirmed engine removal.

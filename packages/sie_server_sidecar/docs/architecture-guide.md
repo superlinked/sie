@@ -54,7 +54,8 @@ Encode, score, and extract queue traffic follows this path:
    payload storage.
 5. The sidecar groups work by model.
 6. The sidecar calls `EnsureModelReady` over IPC.
-7. The scheduler batches compatible items by operation and LoRA key.
+7. The scheduler batches compatible items by operation and, unless the
+   backend selects LoRA per request, LoRA key.
 8. The sidecar sends scheduled batches over IPC with `RunBatch`.
 9. The backend returns per-item outcomes.
 10. The sidecar publishes a `WorkResult`, or a negotiated bounded sequence of
@@ -563,6 +564,17 @@ Batching keys include operation and LoRA key. Batch formation uses item cost,
 request count, coalescing windows, adaptive pull timing, and model-specific
 scheduler state. Oversize items flush alone. Per-item outcomes are published
 without dropping the rest of the batch.
+
+A backend whose adapter selects LoRA per request (SGLang, which takes the
+adapter with each call) reports `max_loras_per_batch` in its
+`EnsureModelReady` descriptor. The model's encode and extract items then share
+one queue: a batch takes items for at most that many distinct LoRA selections
+(the request's profile and its `lora_adapter`/`lora`/`lora_id` option, the base
+model counting as one) and leaves the others queued, in order, for the next
+batch. Such a `RunBatch` carries an empty `lora_key`, so each item's own
+options select its adapter. Without the descriptor field, as for in-process
+adapters whose LoRA selection is adapter-global, each LoRA keeps its own queue
+and every batch carries one LoRA.
 
 Each model's scheduler sizes its cost cap from the model's own
 `max_batch_tokens`, as the Python worker does for its own batcher: the static
