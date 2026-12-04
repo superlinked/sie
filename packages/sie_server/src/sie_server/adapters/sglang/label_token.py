@@ -112,6 +112,10 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
             name: (float(entry.get("scale", 1.0)), float(entry.get("bias", 0.0))) for name, entry in calibration.items()
         }
 
+    def extract_items_share_batches(self) -> bool:
+        """An ``extract`` batch is one engine forward of short rows that answers every item at once."""
+        return True
+
     def _label_tokens(self, tokenizer: Any) -> tuple[tuple[str, ...], tuple[int, ...]]:
         """Each label must be exactly one token right after the rendered prompt."""
         context = self._prompt_template.replace(_TEXT, "x")
