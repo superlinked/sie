@@ -80,6 +80,7 @@ adapters:
 - sie_server.adapters.sglang.gemma
 - sie_server.adapters.sglang.cuda13
 - sie_server.adapters.sglang.decision
+- sie_server.adapters.sglang.label_token
 deps:
   # sglang 1.0.0 (see the VERSION NOTE above). Its exact transitive closure:
   #   torch==2.14.1 (cu130), transformers==5.19.0, kernels==0.14.1,

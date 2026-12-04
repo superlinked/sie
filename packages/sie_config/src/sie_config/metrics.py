@@ -18,6 +18,7 @@ NATS_PUBLISH_FAILURE: Final = "failure"
 
 STORE_OP_WRITE_MODEL: Final = "write_model"
 STORE_OP_DELETE_MODEL: Final = "delete_model"
+STORE_OP_WRITE_ALIASES: Final = "write_aliases"
 STORE_OP_INCREMENT_EPOCH: Final = "increment_epoch"
 STORE_RESULT_SUCCESS: Final = "success"
 STORE_RESULT_FAILURE: Final = "failure"

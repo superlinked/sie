@@ -232,8 +232,10 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
                 (e.g. Qwen3-Embedding).
             lora_paths: LoRA adapters to load. Dict mapping adapter name to path.
                 Example: {"legal": "org/legal-lora", "medical": "/path/to/medical"}.
-                At request time, select via lora parameter in encode().
-            max_loras_per_batch: Maximum LoRA adapters per batch. Default 8.
+                At request time, select with the request's ``lora`` option.
+            max_loras_per_batch: Most distinct LoRA selections, the base model
+                included, in one SGLang batch (``--max-loras-per-batch``); SIE
+                mixes at most this many in one batch. Default 8.
             dense_dim: Configured dense embedding dimension.
             startup_timeout_s: SGLang startup-health timeout in seconds.
             embed_concurrency: Concurrent POSTs one batch is sharded into.
@@ -317,7 +319,6 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
         self._device: str | None = None
         self._configured_dense_dim: int | None = dense_dim
         self._dense_dim: int | None = dense_dim
-        self._active_lora: str | None = None  # Set by set_active_lora() before encode()
         self._output_file: tempfile._TemporaryFileWrapper | None = None
         # Lazy, weights-free tokenizer used ONLY for exact §7.3 input-token
         # metering (see ``_get_metering_tokenizer`` / ``_stamp_input_token_counts``).
@@ -619,12 +620,13 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
             ValueError: If active LoRA is not loaded.
 
         Note:
-            LoRA is set via set_active_lora() called by the worker before encode().
+            The LoRA comes from ``options["lora"]``: SGLang selects it per
+            request, so one batch's calls may each name a different one.
         """
         self._check_loaded()
 
-        # Validate active LoRA if specified
-        lora = self._lora.engine_name(self._active_lora) if self._active_lora is not None else None
+        selected = (options or {}).get("lora")
+        lora = self._lora.engine_name(selected) if selected is not None else None
 
         self._validate_output_types(output_types)
 
@@ -1006,23 +1008,7 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
         SGLang batches continuously, so while one batch waits on its HTTP
         round trips (and the JSON decode of its embeddings) the next can
         already be running on the GPU. With one batch at a time the GPU idles
-        through every round trip. The worker honours values above 1 only
-        when no LoRA adapters are configured.
+        through every round trip. LoRA does not change this: SGLang selects
+        the adapter per request, so batches for different LoRAs can share it.
         """
         return self._max_concurrent_dispatch
-
-    def set_active_lora(self, lora_name: str | None) -> None:
-        """Set the active LoRA for the next encode() call.
-
-        For SGLang, we store the active LoRA and use it as the model name
-        in the HTTP request to the SGLang server.
-
-        Args:
-            lora_name: LoRA adapter name, or None for base model.
-
-        Raises:
-            ValueError: ``lora_name`` is not one of the served names the engine launched with.
-        """
-        with self._lora.lease(lora_name):
-            pass
-        self._active_lora = lora_name

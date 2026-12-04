@@ -296,6 +296,99 @@
           "total_tokens": 42
         }
       }
+    },
+    {
+      "name": "fixed_question_names_reach_the_model",
+      "fixed_questions": true,
+      "request": {
+        "model": "acme/policy-classifier",
+        "input": "Buy cheap watches now, limited offer!",
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          },
+          {
+            "type": "predicate",
+            "name": "harassment",
+            "instructions": "Not read by a model whose questions are fixed by its weights."
+          },
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "systemone": {
+        "model": "acme/policy-classifier",
+        "state": "Buy cheap watches now, limited offer!",
+        "questions": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          },
+          "question_1": {
+            "type": "noul",
+            "name": "harassment"
+          },
+          "question_2": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_answers": {
+        "question_0": {
+          "type": "noul",
+          "noul": 0.92,
+          "answer": true,
+          "confidence": 0.92
+        },
+        "question_1": {
+          "type": "noul",
+          "noul": 0.03,
+          "answer": false,
+          "confidence": 0.97
+        },
+        "question_2": {
+          "type": "noul",
+          "noul": 0.92,
+          "answer": true,
+          "confidence": 0.92
+        }
+      },
+      "response": {
+        "model": "acme/policy-classifier",
+        "answers": [
+          {
+            "type": "predicate",
+            "name": "spam",
+            "probability": 0.92
+          },
+          {
+            "type": "predicate",
+            "name": "harassment",
+            "probability": 0.03
+          },
+          {
+            "type": "predicate",
+            "name": "spam",
+            "probability": 0.92
+          }
+        ],
+        "usage": {
+          "input_tokens": 42,
+          "input_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "output_tokens": 0,
+          "output_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "total_tokens": 42
+        }
+      }
     }
   ],
   "invalid_requests": [
@@ -471,6 +564,37 @@
         ]
       },
       "param": "model"
+    },
+    {
+      "name": "fixed_question_name_not_text",
+      "fixed_questions": true,
+      "request": {
+        "model": "m",
+        "input": "hello",
+        "questions": [
+          {
+            "type": "predicate",
+            "name": 7
+          }
+        ]
+      },
+      "param": "questions[0].name"
+    },
+    {
+      "name": "fixed_question_instructions_not_text",
+      "fixed_questions": true,
+      "request": {
+        "model": "m",
+        "input": "hello",
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam",
+            "instructions": null
+          }
+        ]
+      },
+      "param": "questions[0].instructions"
     }
   ]
 }

@@ -1383,12 +1383,20 @@ the inference mutation lock, while attachment may briefly pause SGLang's
 scheduler. Requests cannot supply a new repository or override its configured
 revision. Runtime adapters must contain ordinary LoRA A/B safetensors, without
 base-weight transforms, saved base modules, variable rank/alpha patterns,
-rsLoRA, or DoRA.
+rsLoRA, or DoRA. Every weight must belong to a module the adapter's
+`target_modules` declares, on a numbered decoder layer (`layers.<n>.`) or
+`embed_tokens`/`lm_head`: SGLang skips other LoRA weights without an error, so
+SIE rejects such an adapter when it loads.
 
 Generation streams keep independent adapter leases and can run concurrently
 through SGLang's continuous batcher. Eviction refuses new leases and waits for
-active streams to finish. Embedding dispatch remains serialized by selected
-LoRA; this change does not introduce a mixed-adapter embedding forward. Deferred
+active streams to finish. SGLang selects the adapter per request, so embedding
+batches are not serialized by LoRA either: the sidecar puts requests for
+different adapters in one batch, at most `max_loras_per_batch` distinct
+selections with the base model counting as one, the worker sends each
+adapter's part to SGLang at the same time, and `max_concurrent_dispatch`
+applies as for a profile without LoRA. In-process (PEFT) adapters keep one
+LoRA per batch, selected before each forward. Deferred
 LoRA profiles require one tokenizer worker and one data-parallel worker;
 LoRA generation on those profiles supports `n=1` and `best_of=1` because pinned
 upstream versions have unsafe multi-candidate unload accounting. SGLang

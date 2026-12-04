@@ -1638,6 +1638,46 @@ class TestProcessScoreBatch:
 
 class TestProcessExtractBatch:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(("width", "overlap"), [(2, 2), (1, 1)])
+    async def test_lora_groups_run_side_by_side_only_on_a_wide_worker(self, width: int, overlap: int) -> None:
+        reg = _make_registry()
+        reg.get_config.return_value = _runtime_profile_config()
+        worker = AsyncMock()
+        worker.dispatch_width = width
+        active: list[str | None] = []
+        peak = 0
+
+        async def submit(requests, *, lora):
+            nonlocal peak
+            active.append(lora)
+            peak = max(peak, len(active))
+            await asyncio.sleep(0.02)
+            active.remove(lora)
+            future: asyncio.Future[WorkerResult] = asyncio.Future()
+            future.set_result(WorkerResult(output=ExtractOutput(entities=[[]]), timing=RequestTiming()))
+            return [future for _ in requests]
+
+        worker.submit_extract_preformed_batch = AsyncMock(side_effect=submit)
+        reg.start_worker = AsyncMock(return_value=worker)
+        reg.get_worker.return_value = worker
+        outcome = await QueueExecutor(reg).process_extract_batch(
+            ProcessExtractBatchRequest(
+                model_id="test/model",
+                items=[
+                    _extract_item(wiid="a.0", options={"profile": "tuned", "lora": "request-lora"}),
+                    _extract_item(wiid="b.0", options={"profile": "tuned", "lora": "profile-lora"}),
+                ],
+            )
+        )
+
+        assert [item.disposition for item in outcome.outcomes] == ["publish_and_ack", "publish_and_ack"]
+        assert {call.kwargs["lora"] for call in worker.submit_extract_preformed_batch.await_args_list} == {
+            "request-lora",
+            "profile-lora",
+        }
+        assert peak == overlap
+
+    @pytest.mark.asyncio
     async def test_gliner2_invalid_request_does_not_fail_valid_sibling(self) -> None:
         adapter = GLiNER2Adapter("test-model")
         adapter._model = MagicMock()

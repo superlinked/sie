@@ -258,7 +258,7 @@ helm upgrade --install sie-cluster oci://ghcr.io/superlinked/charts/sie-cluster 
   -f https://raw.githubusercontent.com/superlinked/sie/main/deploy/helm/sie-cluster/values-gke.yaml
 ```
 
-See the [deployment guide](https://superlinked.com/docs/deployment/).
+See the [deployment guide](https://superlinked.com/docs/deployment/). To run one cluster per AWS region for region-local inference, see [multi-region deployment on AWS](docs/multi-region-aws.md).
 
 ### Telemetry
 

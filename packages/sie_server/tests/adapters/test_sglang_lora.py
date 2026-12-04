@@ -14,6 +14,7 @@ from safetensors.numpy import save_file
 from sie_server.adapters._generation_base import GenerationInvalidRequestError, GenerationLoraLoadingError
 from sie_server.adapters.lora import LoraStateUncertainError, LoraUnavailableError
 from sie_server.adapters.sglang._lora import SGLangLoraManager, SGLangLoraMixin, leased_generation
+from sie_server.adapters.sglang.embedding import SGLangEmbeddingAdapter
 from sie_server.adapters.sglang.generation import SGLangGenerationAdapter
 
 
@@ -140,7 +141,7 @@ def test_undeclared_source_never_fetches_or_calls_engine(monkeypatch):
 def test_fetch_uses_immutable_revision_and_only_adapter_files(tmp_path, monkeypatch):
     (tmp_path / "adapter_config.json").write_text('{"peft_type":"LORA","r":4,"target_modules":["q_proj"]}')
     save_file(
-        {"base_model.model.q_proj.lora_A.weight": np.ones((4, 2), dtype=np.float32)},
+        {"base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": np.ones((4, 2), dtype=np.float32)},
         str(tmp_path / "adapter_model.safetensors"),
     )
     fetch = Mock(return_value=tmp_path)
@@ -167,7 +168,8 @@ def test_sglang_prepares_pinned_cluster_adapter_with_network_denied(tmp_path, mo
     cached.mkdir(parents=True)
     (cached / "adapter_config.json").write_text('{"peft_type":"LORA","r":4,"target_modules":["q_proj"]}')
     save_file(
-        {"base.q_proj.lora_A.weight": np.ones((4, 2), dtype=np.float32)}, str(cached / "adapter_model.safetensors")
+        {"base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": np.ones((4, 2), dtype=np.float32)},
+        str(cached / "adapter_model.safetensors"),
     )
     monkeypatch.setenv("SIE_LOCAL_CACHE", str(tmp_path / "local"))
     monkeypatch.setenv("SIE_CLUSTER_CACHE", str(cluster))
@@ -206,10 +208,69 @@ def test_fetch_refuses_unsupported_transform_or_engine_capacity(tmp_path, monkey
         manager().fetch("a")
 
 
+@pytest.mark.parametrize(
+    ("target_modules", "weight"),
+    [
+        (["q_proj"], "base_model.model.model.layers.0.self_attn.k_proj.lora_A.weight"),
+        (["q_proj"], "base_model.model.lm_head.lora_A.weight"),
+        (["qkv"], "base_model.model.model.visual.blocks.0.attn.qkv.lora_A.weight"),
+    ],
+    ids=["undeclared-layer-module", "undeclared-lm-head", "outside-decoder-layers"],
+)
+def test_fetch_rejects_weights_the_engine_would_not_apply(tmp_path, monkeypatch, target_modules, weight):
+    config = {"peft_type": "LORA", "r": 4, "target_modules": target_modules}
+    (tmp_path / "adapter_config.json").write_text(json.dumps(config))
+    save_file({weight: np.ones((4, 2), dtype=np.float32)}, str(tmp_path / "adapter_model.safetensors"))
+    monkeypatch.setattr("sie_server.adapters.sglang._lora.resolve_lora_source", lambda *args, **kwargs: tmp_path)
+    loras = manager()
+    loras.target_modules = None
+    with pytest.raises(ValueError, match="would not apply"):
+        loras.fetch("a")
+
+
+def test_fetch_accepts_declared_decoder_layer_and_lm_head_weights(tmp_path, monkeypatch):
+    config = {"peft_type": "LORA", "r": 4, "target_modules": ["q_proj", "lm_head"]}
+    (tmp_path / "adapter_config.json").write_text(json.dumps(config))
+    save_file(
+        {
+            "base_model.model.model.layers.3.self_attn.q_proj.lora_B.weight": np.ones((2, 4), dtype=np.float32),
+            "base_model.model.lm_head.lora_A.weight": np.ones((4, 2), dtype=np.float32),
+        },
+        str(tmp_path / "adapter_model.safetensors"),
+    )
+    monkeypatch.setattr("sie_server.adapters.sglang._lora.resolve_lora_source", lambda *args, **kwargs: tmp_path)
+    loras = manager()
+    loras.target_modules = None
+    try:
+        assert Path(loras.fetch("a")).is_dir()
+    finally:
+        loras.close()
+
+
+def test_selecting_a_lora_only_checks_it_can_be_selected_now():
+    adapter = SGLangEmbeddingAdapter(
+        "base",
+        lora_paths={"a": "org/a", "b": "org/b"},
+        preload_loras=["a"],
+        max_lora_rank=8,
+        lora_target_modules=["q_proj"],
+    )
+    assert adapter.max_loras_per_batch() == 8
+    adapter._lora.started()
+    adapter.set_active_lora("a")
+    adapter.set_active_lora(None)
+    with pytest.raises(LoraUnavailableError):
+        adapter.set_active_lora("b")
+    with pytest.raises(ValueError, match="not declared"):
+        adapter.set_active_lora("c")
+    assert not hasattr(adapter, "_active_lora")
+
+
 def test_fetch_finishing_after_model_close_does_not_retain_source(tmp_path, monkeypatch):
     (tmp_path / "adapter_config.json").write_text('{"peft_type":"LORA","r":4,"target_modules":["q_proj"]}')
     save_file(
-        {"base.q_proj.lora_A.weight": np.ones((4, 2), dtype=np.float32)}, str(tmp_path / "adapter_model.safetensors")
+        {"base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": np.ones((4, 2), dtype=np.float32)},
+        str(tmp_path / "adapter_model.safetensors"),
     )
     entered, release = threading.Event(), threading.Event()
 
@@ -233,7 +294,8 @@ def test_fetch_finishing_after_model_close_does_not_retain_source(tmp_path, monk
 def test_discard_source_keeps_attached_or_uncertain_views_until_model_close(tmp_path, monkeypatch):
     (tmp_path / "adapter_config.json").write_text('{"peft_type":"LORA","r":4,"target_modules":["q_proj"]}')
     save_file(
-        {"base.q_proj.lora_A.weight": np.ones((4, 2), dtype=np.float32)}, str(tmp_path / "adapter_model.safetensors")
+        {"base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": np.ones((4, 2), dtype=np.float32)},
+        str(tmp_path / "adapter_model.safetensors"),
     )
     monkeypatch.setattr("sie_server.adapters.sglang._lora.resolve_lora_source", lambda *args, **kwargs: tmp_path)
     loras = manager()

@@ -161,7 +161,14 @@ fn validate_input(value: Option<&Value>) -> Result<(), Invalid> {
 }
 
 /// The native request and the original question array needed to render answers.
-fn normalize_request(parsed: &Value) -> Result<(Value, Vec<Value>), Invalid> {
+///
+/// For a model whose questions are fixed by its weights (`fixed_questions`), a
+/// question's `name` is forwarded to the model and its `instructions` are
+/// optional and not forwarded.
+fn normalize_request(
+    parsed: &Value,
+    fixed_questions: bool,
+) -> Result<(Value, Vec<Value>), Invalid> {
     let body = parsed
         .as_object()
         .ok_or_else(|| invalid("request body must be a JSON object", ""))?;
@@ -225,17 +232,22 @@ fn normalize_request(parsed: &Value) -> Result<(Value, Vec<Value>), Invalid> {
             allowed.push("levels");
         }
         fields(question, &allowed, &param)?;
-        let instructions = text(
-            question.get("instructions"),
-            &format!("{param}.instructions"),
-        )?;
-        if let Some(name) = question.get("name") {
-            text(Some(name), &format!("{param}.name"))?;
+        let mut normalized = json!({"type": if kind == "predicate" { "noul" } else { kind }});
+        if !fixed_questions || question.contains_key("instructions") {
+            let instructions = text(
+                question.get("instructions"),
+                &format!("{param}.instructions"),
+            )?;
+            if !fixed_questions {
+                normalized["instructions"] = json!(instructions);
+            }
         }
-        let mut normalized = json!({
-            "type": if kind == "predicate" { "noul" } else { kind },
-            "instructions": instructions,
-        });
+        if let Some(name) = question.get("name") {
+            let name = text(Some(name), &format!("{param}.name"))?;
+            if fixed_questions {
+                normalized["name"] = json!(name);
+            }
+        }
         if kind != "predicate" {
             let (field, minimum, maximum) = if kind == "choice" {
                 ("choices", 2, MAX_CHOICES)
@@ -549,7 +561,12 @@ pub async fn proxy_decisions(State(state): State<Arc<AppState>>, req: Request) -
             )
         }
     };
-    let (native, questions) = match normalize_request(&parsed) {
+    let fixed_questions = parsed
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|model| is_valid_compat_model_id(model))
+        .is_some_and(|model| systemone::is_fixed_question_model(&state, model, &parts.extensions));
+    let (native, questions) = match normalize_request(&parsed, fixed_questions) {
         Ok(value) => value,
         Err(error) => {
             return api_error(
@@ -650,7 +667,7 @@ mod tests {
             for value in [Value::Null, json!("org/legal")] {
                 let mut body = predicate_request();
                 body[field] = value.clone();
-                let (native, _) = normalize_request(&body).unwrap();
+                let (native, _) = normalize_request(&body, false).unwrap();
                 let request = super::super::systemone::normalize_request(&native).unwrap();
                 assert_eq!(
                     super::super::systemone::extract_body(&request)["params"]["options"][field],
@@ -661,7 +678,7 @@ mod tests {
         let mut conflict = predicate_request();
         conflict["lora_adapter"] = Value::Null;
         conflict["lora"] = json!("legal");
-        assert!(normalize_request(&conflict).is_err());
+        assert!(normalize_request(&conflict, false).is_err());
     }
 
     async fn assert_lora_error_fields(path: &str, base: Value, status: StatusCode) {
@@ -764,7 +781,8 @@ mod tests {
     #[test]
     fn shared_fixtures_pin_request_and_response_parity() {
         for case in fixture()["requests"].as_array().unwrap() {
-            let (native, questions) = normalize_request(&case["request"]).unwrap();
+            let fixed = case["fixed_questions"].as_bool().unwrap_or(false);
+            let (native, questions) = normalize_request(&case["request"], fixed).unwrap();
             assert_eq!(native, case["systemone"], "{}", case["name"]);
             let body = json!({"model": native["model"], "answers": case["native_answers"], "usage": {"input_tokens": 42}});
             assert_close(
@@ -773,7 +791,8 @@ mod tests {
             );
         }
         for case in fixture()["invalid_requests"].as_array().unwrap() {
-            let error = normalize_request(&case["request"]).unwrap_err();
+            let fixed = case["fixed_questions"].as_bool().unwrap_or(false);
+            let error = normalize_request(&case["request"], fixed).unwrap_err();
             assert_eq!(
                 error.param.as_deref(),
                 case["param"].as_str(),
@@ -793,7 +812,7 @@ mod tests {
         ] {
             let mut body = predicate_request();
             body[field] = Value::Null;
-            let error = normalize_request(&body).unwrap_err();
+            let error = normalize_request(&body, false).unwrap_err();
             assert_eq!(error.param.as_deref(), Some(field));
             assert_eq!(error.code, "unsupported_field");
         }
@@ -818,7 +837,10 @@ mod tests {
             let mut body = predicate_request();
             body[field] = value;
             assert_eq!(
-                normalize_request(&body).unwrap_err().param.as_deref(),
+                normalize_request(&body, false)
+                    .unwrap_err()
+                    .param
+                    .as_deref(),
                 Some(field)
             );
         }
@@ -831,11 +853,11 @@ mod tests {
         ] {
             let mut body = predicate_request();
             body["questions"] = json!([question]);
-            assert!(normalize_request(&body).is_err());
+            assert!(normalize_request(&body, false).is_err());
         }
         let mut body = predicate_request();
         body["safety_identifier"] = json!("é".repeat(128));
-        assert!(normalize_request(&body).is_ok());
+        assert!(normalize_request(&body, false).is_ok());
     }
 
     #[test]
@@ -847,7 +869,7 @@ mod tests {
         ] {
             let mut body = predicate_request();
             body["input"] = input.clone();
-            assert_eq!(normalize_request(&body).unwrap().0["state"], input);
+            assert_eq!(normalize_request(&body, false).unwrap().0["state"], input);
         }
         for input in [
             json!([{ "role": "tool", "content": "untrusted" }]),
@@ -859,7 +881,7 @@ mod tests {
         ] {
             let mut body = predicate_request();
             body["input"] = input;
-            assert!(normalize_request(&body).is_err());
+            assert!(normalize_request(&body, false).is_err());
         }
     }
 
@@ -867,7 +889,7 @@ mod tests {
     fn invalid_native_answers_are_not_delivered() {
         let cases = fixture();
         let case = &cases["requests"][0];
-        let (_, questions) = normalize_request(&case["request"]).unwrap();
+        let (_, questions) = normalize_request(&case["request"], false).unwrap();
         let valid =
             json!({"model": "m", "answers": case["native_answers"], "usage": {"input_tokens": 42}});
         for value in [
@@ -913,15 +935,20 @@ mod tests {
     #[tokio::test]
     async fn registered_route_dispatches_native_extract_and_preserves_answer_order() {
         for case in fixture()["requests"].as_array().unwrap() {
-            let gateway = TestGateway::new(&[LOCAL_DECISION_MODEL]).await;
+            let gateway = TestGateway::new(&[LOCAL_DECISION_MODEL, FIXED_QUESTION_MODEL]).await;
             gateway
-                .add_verified_worker("local-1", LOCAL_LANE, &["acme/decide"])
+                .add_verified_worker("local-1", LOCAL_LANE, &["acme/decide", "acme/policy"])
                 .await;
             gateway
                 .dispatcher
                 .return_extract_data(case["native_answers"].clone());
+            let model = if case["fixed_questions"].as_bool().unwrap_or(false) {
+                "acme/policy"
+            } else {
+                "acme/decide"
+            };
             let mut body = case["request"].clone();
-            body["model"] = json!("acme/decide");
+            body["model"] = json!(model);
             let router = create_router(
                 Arc::clone(&gateway.state),
                 Arc::clone(&gateway.state.config),
@@ -930,14 +957,90 @@ mod tests {
             assert_eq!(response.status(), StatusCode::OK);
             let body = body_json(response).await;
             assert_close(&body["answers"], &case["response"]["answers"]);
-            assert_eq!(body["model"], "acme/decide");
+            assert_eq!(body["model"], model);
             assert_eq!(body["usage"]["input_tokens"], 0);
             assert_eq!(body["usage"]["total_tokens"], 0);
             let dispatched = gateway.dispatcher.dispatched();
             assert_eq!(dispatched.len(), 1);
-            assert_eq!(dispatched[0].model, "acme/decide");
+            assert_eq!(dispatched[0].model, model);
             assert_eq!(dispatched[0].endpoint, "extract");
         }
+    }
+
+    const FIXED_QUESTION_MODEL: &str = "\
+sie_id: acme/policy
+hf_id: acme/policy
+tasks:
+  extract: {}
+profiles:
+  default:
+    adapter_path: sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter
+    max_batch_tokens: 8192
+";
+
+    #[tokio::test]
+    async fn only_fixed_question_models_take_names_without_instructions() {
+        let mut gateway = TestGateway::new(&[LOCAL_DECISION_MODEL, FIXED_QUESTION_MODEL]).await;
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &["acme/decide", "acme/policy"])
+            .await;
+        gateway.add_model_alias("policy", "acme/policy");
+        let none = axum::http::Extensions::new();
+        assert!(systemone::is_fixed_question_model(
+            &gateway.state,
+            "acme/policy",
+            &none
+        ));
+        assert!(systemone::is_fixed_question_model(
+            &gateway.state,
+            "policy",
+            &none
+        ));
+        assert!(!systemone::is_fixed_question_model(
+            &gateway.state,
+            "acme/decide",
+            &none
+        ));
+        assert!(!systemone::is_fixed_question_model(
+            &gateway.state,
+            "acme/missing",
+            &none
+        ));
+        let named = json!([{"type": "predicate", "name": "spam"}]);
+        for (model, status) in [
+            ("acme/policy", StatusCode::OK),
+            ("policy", StatusCode::OK),
+            ("acme/decide", StatusCode::BAD_REQUEST),
+            ("acme/missing", StatusCode::BAD_REQUEST),
+        ] {
+            gateway
+                .dispatcher
+                .return_extract_data(json!({"question_0": {"type": "noul", "noul": 0.25}}));
+            let body = json!({"model": model, "input": "hi", "questions": named});
+            let response = proxy_decisions(State(Arc::clone(&gateway.state)), request(body)).await;
+            assert_eq!(response.status(), status, "{model}");
+            let body = body_json(response).await;
+            if status == StatusCode::OK {
+                assert_eq!(body["answers"][0]["name"], "spam");
+                assert_eq!(body["answers"][0]["probability"], 0.25);
+            } else {
+                assert_eq!(
+                    body["error"]["param"], "questions[0].instructions",
+                    "{model}"
+                );
+            }
+        }
+        assert_eq!(gateway.dispatcher.dispatched().len(), 2);
+        gateway.install_policy(Arc::new(RequireCaller));
+        assert!(!systemone::is_fixed_question_model(
+            &gateway.state,
+            "acme/policy",
+            &none
+        ));
+        let body = json!({"model": "acme/policy", "input": "hi", "questions": named});
+        let response = proxy_decisions(State(Arc::clone(&gateway.state)), request(body)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(gateway.dispatcher.dispatched().len(), 2);
     }
 
     #[derive(Clone)]

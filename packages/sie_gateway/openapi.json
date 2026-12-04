@@ -1215,7 +1215,7 @@
             "type": "string"
           },
           "questions": {
-            "description": "Ordered predicate, choice, or score questions with required instructions\nand optional name. Choices contain 2 to 255 unique string/boolean values;\nscore levels contain 1 to 10 labels. Both accept optional descriptions.",
+            "description": "Ordered predicate, choice, or score questions with instructions and an\noptional name. Choices contain 2 to 255 unique string/boolean values;\nscore levels contain 1 to 10 labels. Both accept optional descriptions.\nA model whose questions are fixed by its weights reads each question's\nname, which must be one of its labels, and does not read instructions,\nwhich are then optional.",
             "items": {},
             "maxItems": 200,
             "minItems": 1,
