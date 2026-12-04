@@ -3036,9 +3036,12 @@ pub struct DecisionRequest {
     /// system, assistant. User/developer/system parts use input_text; assistant
     /// parts use output_text or refusal. Images, tools, and cache fields fail.
     pub input: Value,
-    /// Ordered predicate, choice, or score questions with required instructions
-    /// and optional name. Choices contain 2 to 255 unique string/boolean values;
+    /// Ordered predicate, choice, or score questions with instructions and an
+    /// optional name. Choices contain 2 to 255 unique string/boolean values;
     /// score levels contain 1 to 10 labels. Both accept optional descriptions.
+    /// A model whose questions are fixed by its weights reads each question's
+    /// name, which must be one of its labels, and does not read instructions,
+    /// which are then optional.
     #[schema(min_items = 1, max_items = 200)]
     pub questions: Vec<Value>,
     /// Caller-provided identifier; never used as authenticated identity.

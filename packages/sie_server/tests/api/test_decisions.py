@@ -38,7 +38,9 @@ def assert_contract(actual, expected):
 
 @pytest.mark.parametrize("case", FIXTURE["requests"], ids=lambda case: case["name"])
 def test_shared_contract(case):
-    request, questions = decisions.normalize_request(case["request"])
+    request, questions = decisions.normalize_request(
+        case["request"], fixed_questions=case.get("fixed_questions", False)
+    )
     assert request.model_dump() == case["systemone"]
     response = decisions.response_from_systemone(
         {"model": request.model, "answers": case["native_answers"], "usage": {"input_tokens": 42}}, questions
@@ -49,7 +51,7 @@ def test_shared_contract(case):
 @pytest.mark.parametrize("case", FIXTURE["invalid_requests"], ids=lambda case: case["name"])
 def test_shared_invalid_contract(case):
     with pytest.raises(HTTPException) as caught:
-        decisions.normalize_request(case["request"])
+        decisions.normalize_request(case["request"], fixed_questions=case.get("fixed_questions", False))
     assert caught.value.status_code == 400
     assert isinstance(caught.value.detail, dict)
     assert caught.value.detail["param"] == case["param"]
@@ -110,11 +112,43 @@ def test_openapi_publishes_optional_nullable_lora_extensions(dispatch):
 
 @pytest.mark.parametrize("case", FIXTURE["invalid_requests"], ids=lambda case: case["name"])
 def test_invalid_request_does_not_dispatch(dispatch, case):
+    if case.get("fixed_questions"):
+        dispatch.registry.get_config.return_value.profiles["default"].adapter_path = FIXED_QUESTION_ADAPTER_PATH
     response = dispatch.client.post("/v1/decisions", json=case["request"])
     assert response.status_code == 400
     assert response.json()["error"]["param"] == case["param"]
     dispatch.worker.assert_not_awaited()
     dispatch.route.assert_not_awaited()
+
+
+FIXED_QUESTION_ADAPTER_PATH = "sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter"
+
+
+@pytest.mark.parametrize("case", [case for case in FIXTURE["requests"] if case.get("fixed_questions")])
+def test_fixed_question_names_reach_the_model_without_instructions(dispatch, case):
+    dispatch.registry.get_config.return_value.profiles["default"].adapter_path = FIXED_QUESTION_ADAPTER_PATH
+    dispatch.output.data = [copy.deepcopy(case["native_answers"])]
+    response = dispatch.client.post("/v1/decisions", json=case["request"])
+    assert response.status_code == 200, response.text
+    assert_contract(response.json(), case["response"])
+    expected = systemone.normalize_questions(case["systemone"]["questions"])
+    assert dispatch.worker.call_args.kwargs["output_schema"] == expected
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_other_models_still_require_instructions_and_do_not_receive_names(dispatch, known):
+    dispatch.registry.has_model.return_value = known
+    request = {"model": "acme/decide", "input": "hi", "questions": [{"type": "predicate", "name": "spam"}]}
+    response = dispatch.client.post("/v1/decisions", json=request)
+    assert response.status_code == 400
+    assert response.json()["error"]["param"] == "questions[0].instructions"
+    dispatch.worker.assert_not_awaited()
+    request["questions"][0]["instructions"] = "Is this spam?"
+    dispatch.registry.has_model.return_value = True
+    assert dispatch.client.post("/v1/decisions", json=request).status_code == 200
+    assert dispatch.worker.call_args.kwargs["output_schema"] == {
+        "question_0": {"type": "noul", "instructions": "Is this spam?"}
+    }
 
 
 def test_unknown_model_error_is_openai_shaped(dispatch):
