@@ -214,6 +214,8 @@ def test_label_tokens_must_be_one_distinct_token_after_the_prompt(checkpoint, mo
         ({"calibration": {"spam": {"bias": float("nan")}}}, "positive finite scale"),
         ({"calibration": {"spam": {"offset": 1.0}}}, "positive finite scale"),
         ({"temperatures": {"noul": 1.0}}, "temperatures"),
+        ({"extra_launch_args": ["--revision", "abc"]}, "omit --revision"),
+        ({"extra_launch_args": ["--revision=abc"]}, "omit --revision"),
     ],
 )
 def test_invalid_configuration_fails_before_the_engine_starts(options, match):
@@ -535,6 +537,9 @@ def test_classification_labels_score_the_named_labels_at_their_positions(checkpo
     ]
     with pytest.raises(InvalidInputError, match="hypothesis_template"):
         adapter.extract(item, labels=["spam"], options={"hypothesis_template": "about {}"})
+    with pytest.raises(InvalidInputError, match="no exclusive choice"):
+        adapter.extract(item, labels=["violence", "spam"], options={"multi_label": False})
+    assert adapter.extract(item, labels=["spam"], options={"multi_label": False}).classifications
     with pytest.raises(InvalidInputError, match="Unknown question name"):
         adapter.extract(item, labels=["weather"])
 

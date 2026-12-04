@@ -1820,6 +1820,33 @@ fn gpu_not_configured_response(state: &AppState, gpu: &str) -> Response {
         .into_response()
 }
 
+/// The 400 `endpoint` answers for an `X-SIE-Engine` that is not valid UTF-8 or
+/// names no known engine.
+fn engine_pin_refusal(headers: &HeaderMap, endpoint: &str) -> Option<Response> {
+    let message = match parse_engine_pin(headers) {
+        EnginePinParse::None | EnginePinParse::Some(_) => return None,
+        EnginePinParse::Unknown(raw) => format!(
+            "X-SIE-Engine value {:?} is not in {:?}",
+            raw,
+            crate::types::bundle::KNOWN_ENGINES
+        ),
+        EnginePinParse::InvalidUtf8 => {
+            "X-SIE-Engine header must be valid UTF-8 (got non-printable bytes)".to_string()
+        }
+    };
+    // Through endpoint_error_response, so `generate` gets the OpenAI shape
+    // instead of the native `detail` one (#1567).
+    Some(endpoint_error_response(
+        endpoint,
+        StatusCode::BAD_REQUEST,
+        err_code::INVALID_REQUEST,
+        oai_type::INVALID_REQUEST,
+        oai_code::INVALID_REQUEST,
+        None,
+        message,
+    ))
+}
+
 /// The refusal `endpoint` answers for `model` when `X-SIE-MACHINE-PROFILE` /
 /// `X-SIE-Pool` are malformed, conflict with each other or with the model's
 /// pool, or name an unconfigured profile, for a route that answers without
@@ -1830,6 +1857,9 @@ pub(crate) async fn routing_header_refusal(
     model: &str,
     endpoint: &str,
 ) -> Option<Response> {
+    if let Some(refusal) = engine_pin_refusal(headers, endpoint) {
+        return Some(refusal);
+    }
     let (param, message) = match resolve_profile_and_pool(state, headers, model).await {
         Ok(route) if !route.gpu_configured => {
             return Some(gpu_not_configured_response(state, &route.gpu))
@@ -2386,31 +2416,11 @@ async fn resolve_routing(
     let engine_pin = match parse_engine_pin(headers) {
         EnginePinParse::None => None,
         EnginePinParse::Some(eng) => Some(eng),
-        EnginePinParse::Unknown(raw) => {
-            use crate::types::bundle::KNOWN_ENGINES;
-            // Route through endpoint_error_response so `generate` (an OpenAI-
-            // envelope endpoint that also flows through here) gets the OpenAI
-            // shape instead of the native `detail` one. See #1567.
-            return Err(Box::new(endpoint_error_response(
-                endpoint,
-                StatusCode::BAD_REQUEST,
-                err_code::INVALID_REQUEST,
-                oai_type::INVALID_REQUEST,
-                oai_code::INVALID_REQUEST,
-                None,
-                format!("X-SIE-Engine value {:?} is not in {:?}", raw, KNOWN_ENGINES),
-            )));
-        }
-        EnginePinParse::InvalidUtf8 => {
-            return Err(Box::new(endpoint_error_response(
-                endpoint,
-                StatusCode::BAD_REQUEST,
-                err_code::INVALID_REQUEST,
-                oai_type::INVALID_REQUEST,
-                oai_code::INVALID_REQUEST,
-                None,
-                "X-SIE-Engine header must be valid UTF-8 (got non-printable bytes)",
-            )));
+        EnginePinParse::Unknown(_) | EnginePinParse::InvalidUtf8 => {
+            if let Some(refusal) = engine_pin_refusal(headers, endpoint) {
+                return Err(Box::new(refusal));
+            }
+            None
         }
     };
 

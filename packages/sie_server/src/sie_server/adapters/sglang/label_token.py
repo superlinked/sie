@@ -249,8 +249,11 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
             raise InvalidInputError(f"Classification requires 1 to {MAX_LABELS} of the model's labels")
         rest = dict(options) if isinstance(options, dict) else options
         if isinstance(rest, dict):
-            if not isinstance(rest.pop("multi_label", False), bool):
+            multi_label = rest.pop("multi_label", None)
+            if multi_label is not None and not isinstance(multi_label, bool):
                 raise InvalidInputError("multi_label must be a boolean")
+            if multi_label is False and len(labels) > 1:
+                raise InvalidInputError("This model scores each label on its own; it has no exclusive choice")
             if "hypothesis_template" in rest:
                 raise InvalidInputError("This model scores its own labels and reads no hypothesis_template")
         named = {str(index): {"type": "noul", "name": label} for index, label in enumerate(labels)}

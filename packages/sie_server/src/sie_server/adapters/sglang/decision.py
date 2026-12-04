@@ -128,6 +128,8 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
             raise ValueError("request_timeout_s must be positive and finite")
         if type(max_concurrent_dispatch) is not int or max_concurrent_dispatch < 1:
             raise ValueError("max_concurrent_dispatch must be a positive integer")
+        if any(str(arg).split("=", 1)[0] == "--revision" for arg in extra_launch_args or []):
+            raise ValueError("Decision scoring serves the checkpoint revision it loads; omit --revision")
         forbidden = {"trust_remote_code", "grammar_backend", "speculative"}
         if forbidden.intersection(kwargs):
             raise ValueError(f"Decision scoring does not accept {sorted(forbidden.intersection(kwargs))}")

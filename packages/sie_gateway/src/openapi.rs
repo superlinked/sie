@@ -3130,8 +3130,10 @@ pub struct DecisionRequest {
     pub questions: Option<Vec<Value>>,
     /// Fixed-question models only: 1 to 512 inputs scored in one request,
     /// each `{"input": <text>, "segment"?: <kind of content>}`; not with
-    /// `segment`. A server whose queue holds fewer items refuses a larger
-    /// batch with 400 naming its limit.
+    /// `segment`. The inputs sent to the model count toward the server's
+    /// queue: a server whose queue holds fewer refuses the batch with 400
+    /// naming its limit, and inputs answered `INPUT_TOO_LONG` before dispatch
+    /// do not count.
     /// The response then has one entry per input in `results`. Inputs times
     /// questions is at most 16384; omitted `questions` count every label of
     /// the model, before any segment applies.

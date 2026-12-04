@@ -41,6 +41,8 @@ VERSION_CONFLICT = "MODEL_VERSION_CONFLICT"
 # The code a worker error without one is reported under: a server fault, not a refusal.
 MALFORMED_ERROR_CODE = "inference_error"
 ITEM_FAILED_MESSAGE = "the model failed to answer an input"
+# The public text of MODEL_LOAD_FAILED, as the gateway answers it: a worker's own text can name internal paths.
+MODEL_LOAD_FAILED_MESSAGE = "The requested model failed to load."
 RETRYABLE_ITEM_CODES = frozenset(
     {"RESOURCE_EXHAUSTED", "MODEL_LOADING", "LORA_LOADING", "QUEUE_FULL", "transport_failure", VERSION_CONFLICT}
 )
@@ -156,8 +158,9 @@ class DecisionRequest(BaseModel):
             "Fixed-question models only: inputs scored in one request, each "
             '{"input": <text>, "segment"?: <kind of content>}, not with segment; the response has one '
             "entry per input in results. Inputs times questions is at most 16384; omitted questions count "
-            "every label of the model, before any segment applies. A server whose queue holds fewer items "
-            "refuses a larger batch with 400 naming its limit."
+            "every label of the model, before any segment applies. The inputs sent to the model count toward "
+            "the server's queue: a server whose queue holds fewer refuses the batch with 400 naming its limit, "
+            "and inputs answered INPUT_TOO_LONG before dispatch do not count."
         ),
     )
     segment: str | None = Field(
@@ -646,7 +649,10 @@ def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, 
         if failure is not None and str(failure.get("code") or MALFORMED_ERROR_CODE) not in INPUT_ERROR_CODES:
             # A refusal answer without an input code is malformed model output, whatever code it names.
             code = MALFORMED_ERROR_CODE if refusal else str(failure.get("code") or MALFORMED_ERROR_CODE)
-            worker_failures.append(ItemFailedError(code, str(failure.get("message") or ITEM_FAILED_MESSAGE)))
+            message = str(failure.get("message") or ITEM_FAILED_MESSAGE)
+            if code == "MODEL_LOAD_FAILED":
+                message = MODEL_LOAD_FAILED_MESSAGE
+            worker_failures.append(ItemFailedError(code, message))
     if worker_failures:
         raise next((f for f in worker_failures if f.code not in RETRYABLE_ITEM_CODES), worker_failures[0])
     versions: set[str] = set()
@@ -793,6 +799,12 @@ def _translate_error(error: HTTPException) -> HTTPException:
     responses={
         400: {"description": "Invalid or unsupported input"},
         404: {"description": "Model not found"},
+        413: {
+            "description": (
+                "Request body too large, or a fixed-question input whose worker result exceeded the transport limit "
+                "(PAYLOAD_TOO_LARGE)"
+            )
+        },
         503: {
             "description": (
                 "Model loading, capacity exhausted, or a fixed-question request answered by two checkpoint versions "

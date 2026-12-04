@@ -1993,7 +1993,7 @@
       }
     },
     {
-      "name": "a_model_load_failed_worker_failure_keeps_the_gateway_status",
+      "name": "a_model_load_failed_worker_failure_keeps_the_gateway_status_and_public_message",
       "labels": [
         "spam",
         "harassment",
@@ -2047,7 +2047,7 @@
           "data": {},
           "error": {
             "code": "MODEL_LOAD_FAILED",
-            "message": "Model failed to load"
+            "message": "loading /srv/models/acme-policy failed: weights not found"
           }
         }
       ],
@@ -2055,7 +2055,7 @@
       "failed": {
         "status": 502,
         "code": "MODEL_LOAD_FAILED",
-        "message": "Model failed to load"
+        "message": "The requested model failed to load."
       }
     },
     {

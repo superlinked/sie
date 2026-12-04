@@ -626,6 +626,12 @@ fn response_from_fixed_extract(
                     .and_then(Value::as_str)
                     .filter(|message| !message.is_empty())
                     .unwrap_or(ITEM_FAILED_MESSAGE);
+                // A worker's own load-failure text can name internal paths.
+                let message = if code == "MODEL_LOAD_FAILED" {
+                    crate::queue::streaming::MODEL_LOAD_FAILED_PUBLIC_MESSAGE
+                } else {
+                    message
+                };
                 if fixed_failure_status(code) != StatusCode::SERVICE_UNAVAILABLE {
                     return Ok(FixedRendering::Failed(code.into(), message.into()));
                 }
@@ -1098,8 +1104,19 @@ async fn fixed_decisions(
                     .map(|(seconds, _)| seconds)
                     .or_else(|| hint.map(|seconds| seconds.to_string()))
                     .unwrap_or_else(|| "1".to_string());
-                if let Ok(value) = HeaderValue::from_str(&retry_after) {
-                    response.headers_mut().insert(header::RETRY_AFTER, value);
+                // The retry headers the native path sends for a retryable failure.
+                let millis = retry_after.parse::<u64>().map_or_else(
+                    |_| "1000".to_string(),
+                    |seconds| (seconds * 1000).to_string(),
+                );
+                for (name, value) in [
+                    (header::RETRY_AFTER, retry_after.as_str()),
+                    (HeaderName::from_static("retry-after-ms"), millis.as_str()),
+                    (HeaderName::from_static("x-sie-error-code"), code.as_str()),
+                ] {
+                    if let Ok(value) = HeaderValue::from_str(value) {
+                        response.headers_mut().insert(name, value);
+                    }
                 }
             }
             let response = copy_response_parts(response_parts, response);
@@ -2093,10 +2110,10 @@ profiles:
             });
             let response = proxy_decisions(State(Arc::clone(&gateway.state)), request(body)).await;
             assert_eq!(response.status(), status, "{first} {second}");
-            assert_eq!(
-                response.headers().contains_key(header::RETRY_AFTER),
-                status == StatusCode::SERVICE_UNAVAILABLE
-            );
+            let retryable = status == StatusCode::SERVICE_UNAVAILABLE;
+            for name in ["retry-after", "retry-after-ms", "x-sie-error-code"] {
+                assert_eq!(response.headers().contains_key(name), retryable, "{name}");
+            }
             assert_eq!(
                 body_json(response).await["error"],
                 json!({"message": "first", "type": "server_error", "param": null, "code": code})
@@ -2155,6 +2172,34 @@ profiles:
             body_json(response).await["error"]["code"],
             RESULT_DECODE_FAILED
         );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_engine_is_refused_whether_or_not_inputs_dispatch() {
+        let gateway = TestGateway::new(&[FIXED_QUESTION_MODEL]).await;
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &["acme/policy"])
+            .await;
+        let mut refusals = Vec::new();
+        for input in ["hi".to_string(), "\u{20ac}".repeat(MAX_FIELD_CHARS + 1)] {
+            let mut call = request(json!({
+                "model": "acme/policy",
+                "inputs": [{"input": input}],
+                "questions": [{"type": "predicate", "name": "spam"}],
+            }));
+            call.headers_mut()
+                .insert("x-sie-engine", HeaderValue::from_static("no-such-engine"));
+            let response = proxy_decisions(State(Arc::clone(&gateway.state)), call).await;
+            refusals.push((response.status(), body_json(response).await));
+        }
+        assert_eq!(
+            refusals[0].0,
+            StatusCode::BAD_REQUEST,
+            "{:?}",
+            refusals[0].1
+        );
+        assert_eq!(refusals[0], refusals[1]);
+        assert!(gateway.dispatcher.dispatched().is_empty());
     }
 
     #[tokio::test]

@@ -1316,6 +1316,9 @@
           "404": {
             "description": "Model not found"
           },
+          "413": {
+            "description": "Request body too large, or a fixed-question input whose worker result exceeded the transport limit (PAYLOAD_TOO_LARGE)"
+          },
           "503": {
             "description": "Model loading, capacity exhausted, or a fixed-question request answered by two checkpoint versions during a rollout (MODEL_VERSION_CONFLICT)"
           },
@@ -1523,7 +1526,7 @@
                     "title": "Input"
                   },
                   "inputs": {
-                    "description": "Fixed-question models only: inputs scored in one request, each {\"input\": <text>, \"segment\"?: <kind of content>}, not with segment; the response has one entry per input in results. Inputs times questions is at most 16384; omitted questions count every label of the model, before any segment applies. A server whose queue holds fewer items refuses a larger batch with 400 naming its limit.",
+                    "description": "Fixed-question models only: inputs scored in one request, each {\"input\": <text>, \"segment\"?: <kind of content>}, not with segment; the response has one entry per input in results. Inputs times questions is at most 16384; omitted questions count every label of the model, before any segment applies. The inputs sent to the model count toward the server's queue: a server whose queue holds fewer refuses the batch with 400 naming its limit, and inputs answered INPUT_TOO_LONG before dispatch do not count.",
                     "items": {
                       "additionalProperties": false,
                       "description": "One entry of a fixed-question request's ``inputs``.",

@@ -1498,7 +1498,7 @@
             "description": "A text string or 1 to 4096 text-only messages. Roles: user, developer,\nsystem, assistant. User/developer/system parts use input_text; assistant\nparts use output_text or refusal. Images, tools, and cache fields fail.\nA fixed-question model reads text only. Exactly one of `input` and\n`inputs`."
           },
           "inputs": {
-            "description": "Fixed-question models only: 1 to 512 inputs scored in one request,\neach `{\"input\": <text>, \"segment\"?: <kind of content>}`; not with\n`segment`. A server whose queue holds fewer items refuses a larger\nbatch with 400 naming its limit.\nThe response then has one entry per input in `results`. Inputs times\nquestions is at most 16384; omitted `questions` count every label of\nthe model, before any segment applies.",
+            "description": "Fixed-question models only: 1 to 512 inputs scored in one request,\neach `{\"input\": <text>, \"segment\"?: <kind of content>}`; not with\n`segment`. The inputs sent to the model count toward the server's\nqueue: a server whose queue holds fewer refuses the batch with 400\nnaming its limit, and inputs answered `INPUT_TOO_LONG` before dispatch\ndo not count.\nThe response then has one entry per input in `results`. Inputs times\nquestions is at most 16384; omitted `questions` count every label of\nthe model, before any segment applies.",
             "items": {
               "$ref": "#/components/schemas/DecisionInput"
             },
