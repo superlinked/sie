@@ -58,7 +58,13 @@ def test_a_p99_spike_after_the_switch_fails_the_rollout() -> None:
 
 def test_responses_are_attributed_by_their_output() -> None:
     rollout = rollout_with([])
+    rollout.references = {
+        V1: np.array([1.0, 0.0, 0.0], dtype=np.float32),
+        V2: np.array([0.0, 1.0, 0.0], dtype=np.float32),
+    }
+    assert rollout.classify(np.array([1.0, 0.001, 0.0], dtype=np.float32)) == V1
+    assert rollout.classify(np.array([0.0, 2.0, 0.0], dtype=np.float32)) == V2
+    assert rollout.classify(np.array([1.0, 1.0, 0.0], dtype=np.float32)) is None
+    assert rollout.classify(np.zeros(3, dtype=np.float32)) is None
     rollout.references = {V1: np.ones(4, dtype=np.float32), V2: np.ones(2, dtype=np.float32)}
-    assert rollout.classify(np.ones(4, dtype=np.float32)) == V1
     assert rollout.classify(np.ones(2, dtype=np.float32)) == V2
-    assert rollout.classify(np.zeros(4, dtype=np.float32)) is None

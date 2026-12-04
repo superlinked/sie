@@ -29,6 +29,7 @@ from sie_sdk import SIEClient
 PROBE = {"text": "a steady request during a model version rollout"}
 APPLY_TIMEOUT_S = 120.0
 WARM_TIMEOUT_S = 900.0
+MATCH_COSINE = 0.999
 
 
 @dataclass
@@ -82,11 +83,16 @@ class Rollout:
         return time.monotonic() - started
 
     def classify(self, vector: np.ndarray) -> str | None:
-        matches = [
-            version
-            for version, reference in self.references.items()
-            if reference.shape == vector.shape and np.allclose(reference, vector, atol=1e-4)
-        ]
+        """The version whose reference output this response matches, if exactly one does.
+
+        GPU kernels can differ slightly between batch shapes, so a match is a
+        cosine similarity of at least ``MATCH_COSINE`` rather than equality.
+        """
+        matches = []
+        for version, reference in self.references.items():
+            norm = float(np.linalg.norm(reference) * np.linalg.norm(vector))
+            if reference.shape == vector.shape and norm > 0 and float(reference @ vector) / norm >= MATCH_COSINE:
+                matches.append(version)
         return matches[0] if len(matches) == 1 else None
 
     def load(self) -> None:
