@@ -562,3 +562,19 @@ def test_an_unsegmented_model_scores_a_state_and_ignores_other_metadata(checkpoi
     assert by_state == by_text == traced["noul"]
     refused = adapter.extract([Item(metadata={"state": [{"role": "user", "content": "x"}]})], output_schema=schema)
     assert refused.data[0]["q"]["type"] == "input_error"
+
+
+def test_text_the_tokenizer_cannot_encode_is_that_inputs_own_refusal(checkpoint, monkeypatch):
+    adapter, _ = loaded(checkpoint, monkeypatch, none_label=" NONE")
+    encode = adapter._tokenizer.encode
+
+    def strict(text, **kwargs):
+        text.encode("utf-8")
+        return encode(text, **kwargs)
+
+    monkeypatch.setattr(adapter._tokenizer, "encode", strict)
+    output = adapter.extract(
+        [Item(text="hello"), Item(text="bad \ud800")], output_schema={"q": {"type": "noul", "name": "spam"}}
+    )
+    assert output.data[0]["q"]["type"] == "noul"
+    assert (output.data[1]["q"]["type"], output.data[1]["q"]["code"]) == ("input_error", "INVALID_INPUT")

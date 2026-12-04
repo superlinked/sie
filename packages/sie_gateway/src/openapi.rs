@@ -377,6 +377,13 @@ fn apply_gateway_openapi_overrides(value: &mut Value) {
             {
                 "if": {"required": ["input"], "properties": {"input": {"type": "array"}}},
                 "then": {"required": ["questions"]}
+            },
+            {
+                "if": {"anyOf": [{"required": ["inputs"]}, {"required": ["segment"]}]},
+                "then": {"properties": {"questions": {"items": {
+                    "required": ["type", "name"],
+                    "properties": {"type": {"const": "predicate"}, "name": {"type": "string"}}
+                }}}}
             }
         ]);
     }

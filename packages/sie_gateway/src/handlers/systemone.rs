@@ -301,11 +301,7 @@ pub(crate) fn response_from_extract(
     // A fixed-question model answers an item it could not read with
     // `input_error` answers, so the item keeps its place in a batch; one
     // state is refused here as a failed item is.
-    let refusal = item["data"].as_object().and_then(|answers| {
-        answers
-            .values()
-            .find(|answer| answer["type"] == "input_error")
-    });
+    let refusal = refusal_answer(item);
     if let Some(answer) = refusal {
         // A refusal answer names the input fault it reports; anything else is a malformed reply.
         if !answer
@@ -612,6 +608,25 @@ fn refused_fixed_question_model(
     state.model_access_policy.as_ref().is_some_and(|policy| {
         policy.visible(&name, ext) && policy.serving_refusal(&name, ext).is_some()
     }) && fixed_labels(state, &name).is_some()
+}
+
+/// An item's `input_error` answer. One without an input code comes first: it
+/// is a malformed reply whichever question carries it.
+pub(crate) fn refusal_answer(result: &Value) -> Option<&Value> {
+    let answers: Vec<&Value> = result["data"]
+        .as_object()?
+        .values()
+        .filter(|answer| answer["type"] == "input_error")
+        .collect();
+    answers
+        .iter()
+        .find(|answer| {
+            !answer["code"]
+                .as_str()
+                .is_some_and(|code| ["INPUT_TOO_LONG", "INVALID_INPUT"].contains(&code))
+        })
+        .or(answers.first())
+        .copied()
 }
 
 /// Run one native `extract` with a decision model for a compatibility route.
@@ -984,6 +999,14 @@ mod tests {
                 "INPUT_TOO_LONG".to_string()
             )
         );
+        // A malformed refusal answer on any question is a server fault, in either order.
+        for answers in [
+            json!({"q1": {"type": "input_error", "code": "INPUT_TOO_LONG", "message": "x"}, "q2": {"type": "input_error"}}),
+            json!({"q1": {"type": "input_error"}, "q2": {"type": "input_error", "code": "INPUT_TOO_LONG", "message": "x"}}),
+        ] {
+            let native = json!({"items": [{"id": "item-0", "data": answers}]});
+            assert!(response_from_extract(&native, "m", &questions).is_err());
+        }
         let unreadable = json!({
             "items": [{"id": "item-0", "data": {}, "error": {"code": "INVALID_INPUT", "message": "not JSON"}}],
         });

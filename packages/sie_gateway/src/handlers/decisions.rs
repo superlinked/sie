@@ -33,6 +33,9 @@ const MAX_INPUTS: usize = 512;
 /// Answers one fixed-question request may ask for (inputs times questions);
 /// this keeps the native reply well inside `dispatch_extract`'s 16 MiB read.
 const MAX_ANSWERS: usize = 16_384;
+/// Label-name bytes the answers of one request may repeat (inputs times the
+/// UTF-8 bytes of the question names); a model's labels are not bounded in length.
+const MAX_ANSWER_NAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SEGMENT_CHARS: usize = 128;
 /// Item error codes that mean the input itself could not be read; any other is
 /// a worker failure and keeps its server status.
@@ -499,6 +502,17 @@ fn normalize_fixed_request(parsed: &Value, labels: &[String]) -> Result<FixedReq
             param,
         ));
     }
+    if items.len() * names.iter().map(|name| name.len()).sum::<usize>() > MAX_ANSWER_NAME_BYTES {
+        let param = if body.contains_key("inputs") {
+            "inputs"
+        } else {
+            "questions"
+        };
+        return Err(invalid(
+            format!("inputs times question name bytes must be at most {MAX_ANSWER_NAME_BYTES}"),
+            param,
+        ));
+    }
     let output_schema = names
         .iter()
         .enumerate()
@@ -556,25 +570,6 @@ fn oversize_error(item: &Value, limit: usize) -> Option<Value> {
     })
 }
 
-/// An item's `input_error` answer. One without an input code comes first: it
-/// is a malformed reply whichever question carries it.
-fn refusal_answer(result: &Value) -> Option<&Value> {
-    let answers: Vec<&Value> = result["data"]
-        .as_object()?
-        .values()
-        .filter(|answer| answer["type"] == "input_error")
-        .collect();
-    answers
-        .iter()
-        .find(|answer| {
-            !answer["code"]
-                .as_str()
-                .is_some_and(|code| INPUT_ERROR_CODES.contains(&code))
-        })
-        .or(answers.first())
-        .copied()
-}
-
 /// How a fixed-question extract result renders, or why it cannot.
 #[derive(Debug)]
 enum FixedRendering {
@@ -607,7 +602,7 @@ fn response_from_fixed_extract(
     let mut retryable: Option<(String, String)> = None;
     for result in results {
         let item_error = result.get("error").filter(|error| !error.is_null());
-        if let Some(error) = item_error.or_else(|| refusal_answer(result)) {
+        if let Some(error) = item_error.or_else(|| systemone::refusal_answer(result)) {
             let code = error
                 .get("code")
                 .and_then(Value::as_str)
@@ -674,7 +669,7 @@ fn response_from_fixed_extract(
                 "decision answers mix versioned and unversioned results".into(),
             ));
         }
-        let refusal = refusal_answer(result);
+        let refusal = systemone::refusal_answer(result);
         if let Some(failure) = result
             .get("error")
             .filter(|error| !error.is_null())
@@ -1092,7 +1087,8 @@ async fn fixed_decisions(
                 }})),
             )
                 .into_response();
-            if status == StatusCode::SERVICE_UNAVAILABLE {
+            // A worker rate limit is retried later too; a cold-start refusal is final.
+            if status == StatusCode::SERVICE_UNAVAILABLE || code == "rate_limit_exceeded" {
                 // The longest retry delay a failed item's worker asked for, bounded
                 // as the native path bounds it.
                 let hint = native_items

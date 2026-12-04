@@ -1486,6 +1486,42 @@
                 "questions"
               ]
             }
+          },
+          {
+            "if": {
+              "anyOf": [
+                {
+                  "required": [
+                    "inputs"
+                  ]
+                },
+                {
+                  "required": [
+                    "segment"
+                  ]
+                }
+              ]
+            },
+            "then": {
+              "properties": {
+                "questions": {
+                  "items": {
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "type": {
+                        "const": "predicate"
+                      }
+                    },
+                    "required": [
+                      "type",
+                      "name"
+                    ]
+                  }
+                }
+              }
+            }
           }
         ],
         "description": "OpenAI-compatible text decisions. Unsupported fields are rejected.",

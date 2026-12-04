@@ -33,6 +33,9 @@ MAX_INPUTS = 512
 # reply well inside the 16 MiB native reply the gateway reads.
 MAX_ANSWERS = 16_384
 MAX_SEGMENT_CHARS = 128
+# Label-name bytes the answers of one request may repeat (inputs times the UTF-8 bytes of the
+# question names); a model's labels are not bounded in length.
+MAX_ANSWER_NAME_BYTES = 4 * 1024 * 1024
 # Item error codes that mean the input itself could not be read; any other is a worker failure.
 INPUT_ERROR_CODES = frozenset({ErrorCode.INPUT_TOO_LONG.value, ErrorCode.INVALID_INPUT.value})
 # Worker failures a caller should retry, answered 503 as the gateway's worker-error table does.
@@ -107,6 +110,20 @@ DECISION_REQUEST_RULES: list[dict[str, Any]] = [
     {
         "if": {"required": ["input"], "properties": {"input": {"type": "array"}}},
         "then": {"required": ["questions"]},
+    },
+    # inputs and segment belong to fixed-question models, which answer named predicates.
+    {
+        "if": {"anyOf": [{"required": ["inputs"]}, {"required": ["segment"]}]},
+        "then": {
+            "properties": {
+                "questions": {
+                    "items": {
+                        "required": ["type", "name"],
+                        "properties": {"type": {"const": "predicate"}, "name": {"type": "string"}},
+                    }
+                }
+            }
+        },
     },
 ]
 
@@ -603,6 +620,11 @@ def normalize_fixed_request(body: Any, labels: tuple[str, ...]) -> FixedRequest:
     if len(items) * len(names) > MAX_ANSWERS:
         raise invalid(
             f"inputs times questions must be at most {MAX_ANSWERS}", "inputs" if "inputs" in body else "questions"
+        )
+    if len(items) * sum(len(name.encode("utf-8", "surrogatepass")) for name in names) > MAX_ANSWER_NAME_BYTES:
+        raise invalid(
+            f"inputs times question name bytes must be at most {MAX_ANSWER_NAME_BYTES}",
+            "inputs" if "inputs" in body else "questions",
         )
     return FixedRequest(
         model=model,

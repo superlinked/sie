@@ -1382,6 +1382,42 @@
                         "questions"
                       ]
                     }
+                  },
+                  {
+                    "if": {
+                      "anyOf": [
+                        {
+                          "required": [
+                            "inputs"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "segment"
+                          ]
+                        }
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "questions": {
+                          "items": {
+                            "properties": {
+                              "type": {
+                                "const": "predicate"
+                              },
+                              "name": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "type",
+                              "name"
+                            ]
+                          }
+                        }
+                      }
+                    }
                   }
                 ],
                 "oneOf": [

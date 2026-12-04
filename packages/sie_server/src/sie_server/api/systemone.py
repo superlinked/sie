@@ -592,12 +592,20 @@ async def decision_extract(
             raise error_handler.handle_inference_error(
                 RuntimeError("model returned the wrong number of results"), "Decision"
             )
-        failures = [result.get("error") or input_error(result) for result in results]
-        refused = [error for error in failures if error is not None]
-        if refused:
-            code = _error_code(refused[0])
+        failures = [(result.get("error"), input_error(result)) for result in results]
+        refused = [error or refusal for error, refusal in failures if (error or refusal) is not None]
+        first = next(((error, refusal) for error, refusal in failures if (error or refusal) is not None), None)
+        if first is not None:
+            error, refusal = first
             input_codes = (ErrorCode.INPUT_TOO_LONG.value, ErrorCode.INVALID_INPUT.value)
-            span.set_attribute("error", code if code in input_codes else "inference_error")
+            if error is not None:
+                # A worker error keeps its code, so backpressure stays distinct from a failed inference.
+                code = _error_code(error) or "inference_error"
+            else:
+                # A refusal answer without an input code is malformed model output.
+                code = _error_code(refusal)
+                code = code if code in input_codes else "inference_error"
+            span.set_attribute("error", code)
 
         counted_tokens = validated_total(output.input_token_counts, len(items))
         if counted_tokens is None:

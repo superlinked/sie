@@ -314,7 +314,10 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
     def _row(self, index: int, state: str, questions: tuple[Question, ...], segment: str | None) -> Row:
         with self._tokenizer_guard():
             prompt = self._prompt_template.replace(_TEXT, content_text(self._tokenizer, state))
-            ids = self._tokenizer.encode(prompt, add_special_tokens=False)
+            try:
+                ids = self._tokenizer.encode(prompt, add_special_tokens=False)
+            except UnicodeEncodeError as exc:
+                raise InvalidInputError("The input is not valid Unicode text") from exc
         if not ids:
             raise InvalidInputError("The rendered decision prompt is empty")
         return Row(index, questions, {"input_ids": torch.tensor(ids, dtype=torch.long)}, segment=segment)

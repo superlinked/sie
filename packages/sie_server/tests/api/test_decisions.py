@@ -497,6 +497,11 @@ def test_a_segmented_request_publishes_text_input_only():
     assert not validator.is_valid({"model": "m", "input": messages, "questions": questions, "segment": "chat"})
     assert validator.is_valid({"model": "m", "input": "x", "segment": "chat"})
     assert validator.is_valid({"model": "m", "input": "x"})
+    batch = {"model": "m", "inputs": [{"input": "x"}]}
+    assert validator.is_valid(batch | {"questions": [{"type": "predicate", "name": "spam"}]})
+    assert not validator.is_valid(batch | {"questions": [{"type": "predicate"}]})
+    assert not validator.is_valid(batch | {"questions": [{"type": "score", "name": "spam"}]})
+    assert validator.is_valid({"model": "m", "input": "x", "questions": [{"type": "score", "instructions": "x"}]})
 
 
 def test_the_published_request_takes_only_the_fields_the_route_reads():
