@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.11.7](https://github.com/superlinked/sie/compare/v0.11.6...v0.11.7) (2026-12-04)
+
+
+### Features
+
+* **config:** publish a model version and roll it back through runtime aliases ([#1120](https://github.com/superlinked/sie/issues/1120)) ([ab0975c](https://github.com/superlinked/sie/commit/ab0975c0a226f1c41830e45ce585d4bda96cf163))
+* **decisions:** one-pass label-token decision adapter on the SGLang lane ([#1122](https://github.com/superlinked/sie/issues/1122)) ([49bb710](https://github.com/superlinked/sie/commit/49bb71021e12bcd666aa2a607531dee1de7d5229))
+* **gateway,server:** add OpenAI-compatible POST /v1/audio/speech ([#1102](https://github.com/superlinked/sie/issues/1102)) ([3fe6a67](https://github.com/superlinked/sie/commit/3fe6a672b8478f72526c6638a32e325ab974b6a9))
+* **helm:** add AWS l40s and rtx-pro-6000 machine profiles ([#1118](https://github.com/superlinked/sie/issues/1118)) ([8fd37b3](https://github.com/superlinked/sie/commit/8fd37b3494a2acefcb2ecf051aa834371a3559cf))
+* **server,sidecar:** mix LoRAs in one batch for adapters that select LoRA per request ([#1121](https://github.com/superlinked/sie/issues/1121)) ([aa1153b](https://github.com/superlinked/sie/commit/aa1153b3e51e454d18ce9b34be5f2be4cdd3ecf5))
+
+
+### Bug Fixes
+
+* **deps:** bump yanked pin-project-lite to 0.2.19 ([#1106](https://github.com/superlinked/sie/issues/1106)) ([f253220](https://github.com/superlinked/sie/commit/f25322056ef1f9959c61f0a40c00352af87dd938))
+
+
+### Performance Improvements
+
+* **kokoro:** skip cuDNN autotuning in Kokoro's convolutions ([#1105](https://github.com/superlinked/sie/issues/1105)) ([6f27353](https://github.com/superlinked/sie/commit/6f273530817fb15355f60703a2929d55a1ee8d3f))
+* **kokoro:** warm up the adapter at load time ([#1107](https://github.com/superlinked/sie/issues/1107)) ([f276b49](https://github.com/superlinked/sie/commit/f276b495243b05f22f2b95a21719400fd47cdfd3))
+
 ## [0.11.6](https://github.com/superlinked/sie/compare/v0.11.5...v0.11.6) (2026-12-02)
 
 
