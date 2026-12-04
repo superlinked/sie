@@ -107,9 +107,12 @@ The SDK handles this automatically with configurable retries.
   scale-to-zero suits batch and background lanes only.
 - **Warm a new worker up before it takes traffic.** A freshly started SGLang
   engine can be slow for its first minute under load. List the lane's models in
-  `preloadModels` so loading and the adapter's own `warmup()` finish before the
+  `preloadModels` so loading and the adapter's own `warmup()` run before the
   worker reports ready, and drive a short warm-up load at a new lane (a new
   profile, pool or model version) before moving latency-bound traffic onto it.
+  A model that fails to preload is logged and skipped, and the worker still
+  reports ready; check that the worker logs `Preload complete: N/N models
+  loaded` with both counts equal before admitting latency-bound traffic.
   Adapters whose warm-up does not yet exercise the engine, such as decision
   label scoring, are tracked in
   [#1116](https://github.com/superlinked/sie/issues/1116).
@@ -126,12 +129,16 @@ are off until you enable their worker pool:
 | `rtx-pro-6000` | NVIDIA RTX PRO 6000 Blackwell, 96 GB | `g7e.2xlarge` | 8 vCPU, 64 GiB | `rtx-pro-6000` |
 
 The `l40s` and `rtx-pro-6000` pools request 4 vCPU and 32 GiB for the worker,
-twice the `l4` pool, for the larger models these cards hold. `g6e.2xlarge` and
-`g7e.2xlarge` are the smallest size of each family that fits that request after
-kubelet reservations and the node DaemonSets (`g6e.xlarge` has 4 vCPU and
-32 GiB in total). A larger size in the same family keeps the one GPU and adds
-vCPUs and host memory; change the Terraform `instance_type`,
-`machineProfiles.<profile>.machineType` and the pool's `resources` together.
+twice the CPU and four times the memory of the `l4` pool, for the larger models
+these cards hold. `g6e.2xlarge` and `g7e.2xlarge` are the smallest size of each
+family that fits that request after kubelet reservations and the node
+DaemonSets (`g6e.xlarge` has 4 vCPU and 32 GiB in total). The other single-GPU
+sizes (`g6e.4xlarge`, `g6e.8xlarge`, `g6e.16xlarge`, `g7e.4xlarge` and
+`g7e.8xlarge`) add vCPUs and host memory. `g6e.12xlarge`, `g6e.24xlarge`,
+`g6e.48xlarge` and `g7e.12xlarge` and up carry more than one GPU; see
+[Multi-GPU Worker Shapes](#multi-gpu-worker-shapes) for `gpu.count`. Change the
+Terraform `instance_type`, `machineProfiles.<profile>.machineType` and the
+pool's `resources` together.
 
 Each profile needs its own
 [terraform-aws-sie](https://github.com/superlinked/terraform-aws-sie)
