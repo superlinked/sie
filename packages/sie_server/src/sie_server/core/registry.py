@@ -180,11 +180,17 @@ def _raise_after_release(error: RuntimeError, release: Callable[[], object]) -> 
     """Release a failed load outside its except clause, then raise its error.
 
     The error's traceback frames hold what the attempt allocated; clearing them first
-    lets the release reclaim it rather than freeze it with the heap.
+    lets the release's collection reclaim it at once.
     """
     traceback.clear_frames(error.__traceback__)
     release()
     raise error
+
+
+def _released(teardown: Callable[[], None]) -> None:
+    """Run ``teardown`` as a release, during which no load freezes the heap."""
+    with gc_heap.releasing():
+        teardown()
 
 
 def _collect_then_unload(adapter: ModelAdapter) -> None:
@@ -196,11 +202,9 @@ def _collect_then_unload(adapter: ModelAdapter) -> None:
     clause and, on the event loop, ended the task step that delivered it;
     the loader keeps the thread that ran the load from holding it.
     """
-    gc_heap.collect()
-    adapter.unload()
-    # An adapter whose unload() calls plain gc.collect() cannot reach what the first
-    # collection refroze; collect once more now that unload() dropped it.
-    gc_heap.collect()
+    with gc_heap.releasing():
+        gc_heap.collect()
+        adapter.unload()
 
 
 def _adapter_load_required_bytes(adapter: ModelAdapter, memory_manager: MemoryManager) -> int | None:
@@ -1825,7 +1829,7 @@ class ModelRegistry:
                             oom_message = str(e)
                         if final is not None:
                             # Outside the except clause, with the error's frames cleared, the
-                            # release can reclaim what the failed attempt allocated.
+                            # release's collection reclaims what the failed attempt allocated.
                             traceback.clear_frames(final.__traceback__)
                             await self._release_failed_load(adapter, name)
                             raise final
@@ -1886,12 +1890,8 @@ class ModelRegistry:
             _collect_then_unload(adapter)
         except Exception:
             logger.exception("Releasing the failed load of '%s' raised", name)
-        else:
-            return True
-        # Past the except clause the unload's exception no longer holds the adapter, so
-        # what the first collection refroze can be reclaimed.
-        gc_heap.collect()
-        return False
+            return False
+        return True
 
     async def _release_failed_load(self, adapter: ModelAdapter, name: str) -> bool:
         """Free the device memory a load that raised had already allocated; False if that raised."""
@@ -1908,12 +1908,8 @@ class ModelRegistry:
             await self._run_adapter_unload(adapter, name, teardown=teardown)
         except Exception:
             logger.exception("Releasing the failed load of '%s' raised", name)
-        else:
-            return True
-        # Past the except clause the unload's exception no longer holds the adapter, so
-        # what the first collection refroze can be reclaimed.
-        await asyncio.get_running_loop().run_in_executor(None, gc_heap.collect)
-        return False
+            return False
+        return True
 
     async def _evict_for_load_retry(
         self,
@@ -2196,7 +2192,8 @@ class ModelRegistry:
 
         try:
             # Adapter.unload() handles gc.collect + empty_cache
-            loaded.adapter.unload()
+            with gc_heap.releasing():
+                loaded.adapter.unload()
 
             # Unregister tokenizer, preprocessor, and clear metrics
             self._loader.unregister(name, device)
@@ -2247,7 +2244,7 @@ class ModelRegistry:
         every adapter and is safe off the loop.
         """
         loop = asyncio.get_running_loop()
-        unload_future = loop.run_in_executor(None, teardown or adapter.unload)
+        unload_future = loop.run_in_executor(None, _released, teardown or adapter.unload)
         try:
             await asyncio.shield(unload_future)
         except asyncio.CancelledError:

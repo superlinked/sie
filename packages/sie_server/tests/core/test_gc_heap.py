@@ -1,5 +1,7 @@
 import gc
+import re
 import weakref
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -18,6 +20,15 @@ def refrozen():
     gc.freeze()
 
 
+@pytest.fixture
+def freezes(monkeypatch):
+    """Serving mode, with every gc.freeze() call recorded instead of made."""
+    monkeypatch.setenv(gc_heap.ENV, "1")
+    calls = Mock()
+    monkeypatch.setattr(gc, "freeze", calls)
+    return calls
+
+
 def test_off_unless_enabled(monkeypatch):
     monkeypatch.delenv(gc_heap.ENV, raising=False)
     freeze = Mock()
@@ -27,7 +38,7 @@ def test_off_unless_enabled(monkeypatch):
     freeze.assert_not_called()
 
 
-def test_freeze_excludes_the_heap_and_collect_still_releases_frozen_cycles(monkeypatch):
+def test_collect_reclaims_frozen_cycles_and_leaves_the_heap_thawed(monkeypatch):
     monkeypatch.setenv(gc_heap.ENV, "1")
     node = Node()
     gone = weakref.ref(node)
@@ -36,48 +47,55 @@ def test_freeze_excludes_the_heap_and_collect_still_releases_frozen_cycles(monke
     del node
     gc.collect()
     assert gone() is not None, "a plain collection skips frozen objects"
-    gc_heap.collect()
-    assert gone() is None
-    assert gc.get_freeze_count() > 0, "survivors are frozen again"
-
-
-def test_collect_without_a_frozen_heap_is_a_plain_collection(monkeypatch):
-    monkeypatch.setenv(gc_heap.ENV, "1")
-    gc.unfreeze()
     freeze = Mock()
     monkeypatch.setattr(gc, "freeze", freeze)
-    node = Node()
-    gone = weakref.ref(node)
-    del node
     gc_heap.collect()
     assert gone() is None
     freeze.assert_not_called()
 
 
-def test_a_load_freezes_the_heap_when_serving(monkeypatch):
-    monkeypatch.setenv(gc_heap.ENV, "1")
-    gc.unfreeze()
+def test_a_load_freezes_the_heap_when_serving(freezes):
     model_loader._run_load_with_markers("m", "cpu", Mock())
-    assert gc.get_freeze_count() > 0
+    freezes.assert_called_once()
+
+
+def test_no_freeze_while_a_release_is_in_flight(freezes):
+    with gc_heap.releasing():
+        gc_heap.freeze()
+    freezes.assert_not_called()
+    gc_heap.freeze()
+    freezes.assert_called_once()
 
 
 def test_freeze_and_collect_hold_one_lock(monkeypatch):
     monkeypatch.setenv(gc_heap.ENV, "1")
     seen = []
     monkeypatch.setattr(gc, "collect", lambda *args: seen.append(gc_heap._LOCK._is_owned()) or 0)
+    monkeypatch.setattr(gc, "freeze", Mock())
     gc_heap.freeze()
     gc_heap.collect()
     assert seen
     assert all(seen)
 
 
-def test_a_failed_release_collects_once_its_exception_is_gone(monkeypatch):
-    calls = []
-    monkeypatch.setattr(gc_heap, "collect", lambda: calls.append("collect") or 0)
+@pytest.mark.parametrize("unload_raises", [False, True])
+def test_a_failed_load_release_never_freezes(freezes, unload_raises):
     adapter = Mock()
-    adapter.unload.side_effect = lambda: calls.append("unload") or (_ for _ in ()).throw(RuntimeError("unload"))
-    assert registry.ModelRegistry._release_failed_load_sync(Mock(), adapter, "m") is False
-    assert calls == ["collect", "unload", "collect"]
+
+    def unload():
+        gc_heap.freeze()  # a load on another thread finishing mid-release
+        if unload_raises:
+            raise RuntimeError("unload")
+
+    adapter.unload.side_effect = unload
+    released = registry.ModelRegistry._release_failed_load_sync(Mock(), adapter, "m")
+    assert released is not unload_raises
+    freezes.assert_not_called()
+
+
+def test_an_unload_teardown_never_freezes(freezes):
+    registry._released(gc_heap.freeze)
+    freezes.assert_not_called()
 
 
 def test_a_failed_load_error_no_longer_holds_its_allocations_at_release():
@@ -97,3 +115,14 @@ def test_a_failed_load_error_no_longer_holds_its_allocations_at_release():
             failure, lambda: alive_at_release.append(gc.collect() >= 0 and held[0]() is not None)
         )
     assert alive_at_release == [False]
+
+
+def test_every_release_collects_through_gc_heap():
+    """LoRA eviction, OCR and pruner unloads, OOM recovery: each thaws the heap via gc_heap.collect()."""
+    root = Path(gc_heap.__file__).parents[1]
+    plain = [
+        str(path.relative_to(root))
+        for path in root.rglob("*.py")
+        if path.name != "gc_heap.py" and re.search(r"^\s*gc\.collect\(\)", path.read_text(), re.MULTILINE)
+    ]
+    assert plain == []

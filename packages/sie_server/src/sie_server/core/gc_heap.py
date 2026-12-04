@@ -4,19 +4,26 @@ A loaded server holds hundreds of thousands of long-lived objects (framework mod
 tokenizers, model state). Every full collection walks all of them; under request load that
 is a pause of 100 ms or more every few seconds, while the objects a request creates are
 freed by reference counting. ``sie-server serve`` therefore freezes the heap after each
-model load and warm-up (``SIE_GC_FREEZE=0`` turns this off). Code that must release cyclic
-garbage, such as an unload or OOM recovery, calls :func:`collect`, which thaws the heap
-first so that frozen objects which have become garbage are reclaimed as well.
+successful model load and warm-up (``SIE_GC_FREEZE=0`` turns this off).
+
+Nothing that is being torn down may end up frozen, or it would outlive the automatic
+collections that should reclaim it. So the heap is frozen only by :func:`freeze`, after a
+successful load and never while a release is in flight (:func:`releasing`), and every
+release (an unload, a failed load, OOM recovery, a LoRA eviction) calls :func:`collect`,
+which thaws the whole heap and collects without freezing it again: what an exception or a
+traceback still held at that moment is reclaimed by a later automatic collection, and the
+next successful load freezes the heap again.
 """
 
+import contextlib
 import gc
 import os
 import threading
+from collections.abc import Iterator
 
 ENV = "SIE_GC_FREEZE"
-# A load's freeze and an unload's thaw-collect-refreeze run on different threads; one
-# lock keeps a freeze from landing between another thread's thaw and its collection.
 _LOCK = threading.RLock()
+_releases = 0
 
 
 def enabled() -> bool:
@@ -24,21 +31,35 @@ def enabled() -> bool:
 
 
 def freeze() -> None:
-    """Collect, then exclude every surviving object from later collections (serving only)."""
+    """After a successful load: collect, then exclude every surviving object from later collections.
+
+    Skipped while a release runs on another thread, whose garbage may still be reachable.
+    """
     if not enabled():
         return
     with _LOCK:
+        if _releases:
+            return
         gc.collect()
         gc.freeze()
 
 
 def collect() -> int:
-    """``gc.collect()`` over the whole heap, frozen objects included; survivors are refrozen."""
+    """Thaw the heap and run a full collection; the heap stays thawed until the next load."""
     with _LOCK:
-        if not enabled() or gc.get_freeze_count() == 0:
-            return gc.collect()
-        gc.unfreeze()
-        try:
-            return gc.collect()
-        finally:
-            gc.freeze()
+        if enabled():
+            gc.unfreeze()
+        return gc.collect()
+
+
+@contextlib.contextmanager
+def releasing() -> Iterator[None]:
+    """Mark a model or adapter teardown in flight, so no load freezes the heap meanwhile."""
+    global _releases
+    with _LOCK:
+        _releases += 1
+    try:
+        yield
+    finally:
+        with _LOCK:
+            _releases -= 1
