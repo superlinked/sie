@@ -6154,7 +6154,7 @@ fn decrement_gauge(gauge: &RuntimeGauge, value: i64) {
 /// width (see [`Dispatcher::pipeline_depth_for`]).
 const MAX_ENGINE_BATCHED_PIPELINE_DEPTH: usize = 1024;
 
-fn pipeline_depth() -> usize {
+pub(crate) fn pipeline_depth() -> usize {
     std::env::var("SIE_RUST_PIPELINE_DEPTH")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
