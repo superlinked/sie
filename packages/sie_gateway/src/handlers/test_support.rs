@@ -177,6 +177,7 @@ pub(crate) struct RecordingDispatcher {
     extract_data: Mutex<Option<serde_json::Value>>,
     extract_failure: Mutex<Option<(&'static str, &'static str)>>,
     extract_item_failures: Mutex<Vec<(u32, &'static str, &'static str)>>,
+    extract_undecodable: Mutex<Option<u32>>,
     stream_error: AtomicBool,
     stream_mid_error: AtomicBool,
     stream_terminal_failure: Mutex<Option<&'static str>>,
@@ -348,6 +349,11 @@ impl RecordingDispatcher {
     /// an input or option the model refuses.
     pub(crate) fn fail_extract_items(&self, code: &'static str, message: &'static str) {
         *self.extract_failure.lock().unwrap() = Some((code, message));
+    }
+
+    /// Answer the extract item at `index` successfully with bytes that do not decode.
+    pub(crate) fn corrupt_extract_item(&self, index: u32) {
+        *self.extract_undecodable.lock().unwrap() = Some(index);
     }
 
     /// Also fail the extract item at `index`; items not failed succeed.
@@ -627,17 +633,24 @@ impl WorkDispatcher for RecordingDispatcher {
                 .clone()
                 .unwrap_or_else(|| json!({"text":"hello world", "duration_ms":1234}));
             let item_failures = self.extract_item_failures.lock().unwrap().clone();
+            let undecodable = *self.extract_undecodable.lock().unwrap();
             (0..items.len() as u32)
                 .map(
                     |index| match item_failures.iter().find(|(failed, _, _)| *failed == index) {
                         Some((_, code, message)) => {
                             failed_result(&request_id, index, code, message)
                         }
-                        None => successful_result(
-                            &request_id,
-                            index,
-                            json!({"id":index.to_string(), "data":data}),
-                        ),
+                        None => {
+                            let mut result = successful_result(
+                                &request_id,
+                                index,
+                                json!({"id":index.to_string(), "data":data}),
+                            );
+                            if undecodable == Some(index) {
+                                result.result_msgpack = vec![0xc1];
+                            }
+                            result
+                        }
                     },
                 )
                 .collect()

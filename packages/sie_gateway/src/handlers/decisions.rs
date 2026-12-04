@@ -40,6 +40,8 @@ const INPUT_ERROR_CODES: [&str; 2] = ["INPUT_TOO_LONG", "INVALID_INPUT"];
 /// Answers from two checkpoint versions in one request: a rollout in progress,
 /// answered 503 so the caller retries.
 const VERSION_CONFLICT: &str = "MODEL_VERSION_CONFLICT";
+/// The code the gateway writes in a slot whose worker result it could not decode.
+const RESULT_DECODE_FAILED: &str = "RESULT_DECODE_FAILED";
 /// The code a worker error without one is reported under: a server fault, not
 /// a refusal of the input.
 const MALFORMED_ERROR_CODE: &str = "inference_error";
@@ -1091,18 +1093,22 @@ async fn fixed_decisions(
                     .filter_map(|seconds| u16::try_from(seconds).ok())
                     .filter(|seconds| (1..=60).contains(seconds))
                     .max();
+                // A code without a mapping (transport_failure) keeps the items' hint.
                 let retry_after = super::proxy::worker_error_retry_after(&code, hint)
-                    .map_or_else(|| "1".to_string(), |(seconds, _)| seconds);
+                    .map(|(seconds, _)| seconds)
+                    .or_else(|| hint.map(|seconds| seconds.to_string()))
+                    .unwrap_or_else(|| "1".to_string());
                 if let Ok(value) = HeaderValue::from_str(&retry_after) {
                     response.headers_mut().insert(header::RETRY_AFTER, value);
                 }
             }
             let response = copy_response_parts(response_parts, response);
-            // The workers answered; the gateway discards answers from two versions.
-            if code == VERSION_CONFLICT {
-                GatewayOwnedFault::new("version_conflict").mark(response)
-            } else {
-                response
+            // The workers answered; the gateway discards answers from two versions,
+            // or could not decode a result it received.
+            match code.as_str() {
+                VERSION_CONFLICT => GatewayOwnedFault::new("version_conflict").mark(response),
+                RESULT_DECODE_FAILED => GatewayOwnedFault::new("decode_result").mark(response),
+                _ => response,
             }
         }
         Err(reason) => {
@@ -1129,7 +1135,7 @@ async fn fixed_decisions(
         (status = 400, description = "Invalid or unsupported input", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 401, description = "Missing or invalid bearer token"),
         (status = 404, description = "Model not found", body = crate::openapi::OpenAIErrorEnvelope),
-        (status = 413, description = "Request body too large", body = crate::openapi::OpenAIErrorEnvelope),
+        (status = 413, description = "Request body too large, or a fixed-question input whose worker result exceeded the transport limit (PAYLOAD_TOO_LARGE)", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 500, description = "Invalid model result or a failed inference", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 502, description = "Model load failed", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 503, description = "Model loading, capacity exhausted, or a fixed-question request answered by two checkpoint versions during a rollout (MODEL_VERSION_CONFLICT); Retry-After at most 60 seconds", body = crate::openapi::OpenAIErrorEnvelope)
@@ -2122,6 +2128,33 @@ profiles:
         );
         assert_eq!(refusals[0], refusals[1]);
         assert!(gateway.dispatcher.dispatched().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_undecodable_result_is_a_gateway_owned_fault() {
+        let gateway = TestGateway::new(&[FIXED_QUESTION_MODEL]).await;
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &["acme/policy"])
+            .await;
+        gateway.dispatcher.corrupt_extract_item(0);
+        gateway
+            .dispatcher
+            .fail_extract_item(1, "QUEUE_FULL", "the queue is full");
+        let body = json!({
+            "model": "acme/policy",
+            "inputs": [{"input": "a"}, {"input": "b"}],
+            "questions": [{"type": "predicate", "name": "spam"}],
+        });
+        let response = proxy_decisions(State(Arc::clone(&gateway.state)), request(body)).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            response.extensions().get::<GatewayOwnedFault>(),
+            Some(&GatewayOwnedFault::new("decode_result"))
+        );
+        assert_eq!(
+            body_json(response).await["error"]["code"],
+            RESULT_DECODE_FAILED
+        );
     }
 
     #[tokio::test]

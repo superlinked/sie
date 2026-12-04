@@ -7160,7 +7160,7 @@
                 }
               }
             },
-            "description": "Request body too large"
+            "description": "Request body too large, or a fixed-question input whose worker result exceeded the transport limit (PAYLOAD_TOO_LARGE)"
           },
           "500": {
             "content": {
