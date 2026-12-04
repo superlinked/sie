@@ -102,6 +102,29 @@ def test_startup_only_capacity_does_not_mask_invalid_limits(field, invalid):
         manager(preload=None, **{field: invalid})
 
 
+def test_admin_key_is_issued_only_for_deferred_adapters_and_cleared_on_close():
+    deferred = manager()
+    assert deferred.issue_admin_key(required=False) is None
+    first = deferred.issue_admin_key(required=True)
+    second = deferred.issue_admin_key(required=True)
+    assert first
+    assert second
+    assert first != second
+    assert deferred.admin_headers() == {"Authorization": f"Bearer {second}"}
+    deferred.close()
+    assert deferred.admin_headers() == {}
+    assert manager(preload=None).issue_admin_key(required=True) is None
+
+
+def test_mutation_presents_the_admin_key(monkeypatch):
+    post = Mock(return_value=Mock(json=Mock(return_value={"success": True})))
+    monkeypatch.setattr("sie_server.adapters.sglang._lora.requests.post", post)
+    loras = manager()
+    key = loras.issue_admin_key(required=True)
+    loras._mutate("unload_lora_adapter", {"lora_name": "a"})
+    assert post.call_args.kwargs["headers"] == {"Authorization": f"Bearer {key}"}
+
+
 def test_undeclared_source_never_fetches_or_calls_engine(monkeypatch):
     fetch = Mock()
     post = Mock()

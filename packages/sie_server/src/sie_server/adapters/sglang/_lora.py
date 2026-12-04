@@ -7,6 +7,7 @@ import functools
 import json
 import os
 import re
+import secrets
 import tempfile
 import threading
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
@@ -212,6 +213,7 @@ class SGLangLoraManager:
         self.max_per_batch = max_per_batch
         self._server_url = server_url
         self._timeout = mutation_timeout_s
+        self._admin_key: str | None = None
         self._names = {source: name for name, source in reversed(list(self.aliases.items()))}
         self._condition = threading.Condition()
         self._mutation_lock = threading.Lock()
@@ -334,9 +336,22 @@ class SGLangLoraManager:
         if snapshot is not None:
             snapshot.cleanup()
 
+    def issue_admin_key(self, *, required: bool) -> str | None:
+        """A fresh key for the engine about to launch, when its LoRA routes need one.
+
+        Only an engine that loads adapters after launch calls those routes, so
+        no other engine gets a key.
+        """
+        self._admin_key = secrets.token_urlsafe(32) if required and self.deferred else None
+        return self._admin_key
+
+    def admin_headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self._admin_key}"} if self._admin_key else {}
+
     def close(self) -> None:
         """Release validated source views after the engine process has stopped."""
         self.stop_mutations()
+        self._admin_key = None
         with self._condition:
             snapshots = list(self._snapshots.values())
             self._snapshots.clear()
@@ -392,7 +407,9 @@ class SGLangLoraManager:
             url = self._server_url()
             if url is None:
                 raise RuntimeError("SGLang is not running")
-            response = requests.post(f"{url}/{endpoint}", json=payload, timeout=self._timeout)
+            response = requests.post(
+                f"{url}/{endpoint}", json=payload, headers=self.admin_headers(), timeout=self._timeout
+            )
             response.raise_for_status()
             body = response.json()
             if not isinstance(body, dict) or body.get("success") is not True:

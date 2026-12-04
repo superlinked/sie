@@ -28,28 +28,76 @@
     },
     "cuda13-sglang-cu130-amd64": {
       "flashinfer-jit-cache": {
-        "reason": "FlashInfer's prebuilt JIT modules for the bundle's flashinfer-python 0.6.18 on CUDA 13.0. FlashInfer publishes this wheel on its own cu130 index, which omits upload timestamps, so uv0.9.28 excludes it under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
-        "sha256": "428a47a554ade93c30a818e142b781df58582bf056bab94611fb4c906cc366bf",
-        "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.6.18/flashinfer_jit_cache-0.6.18+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
-        "version": "0.6.18+cu130"
+        "reason": "FlashInfer's JIT cache provider shim for the bundle's flashinfer-python 0.7.4 on CUDA 13.0; from 0.7.4 the prebuilt modules ship in one provider wheel per GPU architecture, which the shim requires exactly. FlashInfer publishes these wheels on its own cu130 index, which omits upload timestamps, so uv0.9.28 excludes them under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
+        "sha256": "1256c38c50de1fb8d74fddbd5a31c8b7cc3a6be1d93a1d2e2b048a3fb8734671",
+        "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.4/flashinfer_jit_cache-0.7.4+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
+        "version": "0.7.4+cu130"
+      },
+      "flashinfer-jit-cache-sm100a": {
+        "reason": "FlashInfer's prebuilt JIT modules for sm100a GPUs, required exactly by the flashinfer-jit-cache 0.7.4 provider shim. FlashInfer publishes this wheel on its own cu130 index, which omits upload timestamps, so uv0.9.28 excludes it under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
+        "sha256": "357f746a48c9038497ea46a70c019699e5a2d0228ce3bc0364ca889b2d9f9fd1",
+        "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.4/flashinfer_jit_cache_sm100a-0.7.4+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
+        "version": "0.7.4+cu130"
+      },
+      "flashinfer-jit-cache-sm103a": {
+        "reason": "FlashInfer's prebuilt JIT modules for sm103a GPUs, required exactly by the flashinfer-jit-cache 0.7.4 provider shim. FlashInfer publishes this wheel on its own cu130 index, which omits upload timestamps, so uv0.9.28 excludes it under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
+        "sha256": "2ea25d8ab62a0f935d0408bf1f2d307c56cacd7a6ac58e7190eb6b6fb0aabd78",
+        "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.4/flashinfer_jit_cache_sm103a-0.7.4+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
+        "version": "0.7.4+cu130"
+      },
+      "flashinfer-jit-cache-sm120f": {
+        "reason": "FlashInfer's prebuilt JIT modules for sm120f GPUs, required exactly by the flashinfer-jit-cache 0.7.4 provider shim. FlashInfer publishes this wheel on its own cu130 index, which omits upload timestamps, so uv0.9.28 excludes it under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
+        "sha256": "e9e1325bd3f94911c174a6c904ae7a4812efeb39f57c6d546098bc5113da04bc",
+        "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.4/flashinfer_jit_cache_sm120f-0.7.4+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
+        "version": "0.7.4+cu130"
+      },
+      "flashinfer-jit-cache-sm80": {
+        "reason": "FlashInfer's prebuilt JIT modules for sm80 GPUs, required exactly by the flashinfer-jit-cache 0.7.4 provider shim. FlashInfer publishes this wheel on its own cu130 index, which omits upload timestamps, so uv0.9.28 excludes it under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
+        "sha256": "8f4cb3f1cb0353f8d22e39a4c453e44e1f3ac2b254e2061892c9744f10b30d54",
+        "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.4/flashinfer_jit_cache_sm80-0.7.4+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
+        "version": "0.7.4+cu130"
+      },
+      "flashinfer-jit-cache-sm89": {
+        "reason": "FlashInfer's prebuilt JIT modules for sm89 GPUs, required exactly by the flashinfer-jit-cache 0.7.4 provider shim. FlashInfer publishes this wheel on its own cu130 index, which omits upload timestamps, so uv0.9.28 excludes it under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
+        "sha256": "ecaa682ca4359b2f0f84697cb8056f5a1516b540087bebaddcab07ba7baca050",
+        "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.4/flashinfer_jit_cache_sm89-0.7.4+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
+        "version": "0.7.4+cu130"
+      },
+      "flashinfer-jit-cache-sm90a": {
+        "reason": "FlashInfer's prebuilt JIT modules for sm90a GPUs, required exactly by the flashinfer-jit-cache 0.7.4 provider shim. FlashInfer publishes this wheel on its own cu130 index, which omits upload timestamps, so uv0.9.28 excludes it under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
+        "sha256": "2947da0e5096d18876b53d54d58193cd2d840c31f744428f4813c9344ffddbd2",
+        "url": "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.4/flashinfer_jit_cache_sm90a-0.7.4+cu130-cp39-abi3-manylinux_2_28_x86_64.whl",
+        "version": "0.7.4+cu130"
       },
       "sgl-deep-ep": {
         "reason": "Preserve the CUDA13 bundle's native cu130 variant. The official cu130 index omits upload timestamps, so uv0.9.28 excludes this artifact under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
-        "sha256": "9c15cb83b56bcc1ec1a838f47a06e9e067c69e0f0b16498d0e7451a548c2047a",
-        "url": "https://github.com/sgl-project/whl/releases/download/v0.1.2/sgl_deep_ep-0.1.2+cu130-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
-        "version": "0.1.2+cu130"
+        "sha256": "7acd294e71b14793dfec3d26d050bd8e455922347f8fcf4acaed95d3257bbb4f",
+        "url": "https://github.com/sgl-project/whl/releases/download/v0.1.2.post1/sgl_deep_ep-0.1.2.post1+cu130-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+        "version": "0.1.2.post1+cu130"
       },
       "sgl-deep-gemm": {
-        "reason": "Preserve the CUDA13 compatibility smoke's required 0.2.0+cu130 variant. The official cu130 index omits upload timestamps, so uv0.9.28 excludes this artifact under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
-        "sha256": "acdb102d1e0ba82b64af343412214d92e0f192f4ddc07101e8763c0c1e638ac0",
-        "url": "https://github.com/sgl-project/whl/releases/download/v0.2.0/sgl_deep_gemm-0.2.0+cu130-py3-none-manylinux2014_x86_64.whl",
-        "version": "0.2.0+cu130"
+        "reason": "Preserve the CUDA13 compatibility smoke's required 0.2.9+cu130 variant. The official cu130 index omits upload timestamps, so uv0.9.28 excludes this artifact under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
+        "sha256": "c483f82be177562052155858c78aed3230535af3d001ae5666b3a1b3bd34565f",
+        "url": "https://github.com/sgl-project/whl/releases/download/sgl-deep-gemm-v0.2.9/sgl_deep_gemm-0.2.9+cu130-py3-none-manylinux2014_x86_64.whl",
+        "version": "0.2.9+cu130"
+      },
+      "sgl-fa3": {
+        "reason": "Preserve the CUDA13 bundle's native cu130 variant, as for the other SGLang native wheels. The official cu130 index omits upload timestamps, so uv0.9.28 excludes this artifact under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
+        "sha256": "fb0c5c5fd18b85ef0472e885de45bc0c5672f32a58ce2e9a90daf6e35eb5f453",
+        "url": "https://github.com/sgl-project/whl/releases/download/sgl-fa3-v0.1.0/sgl_fa3-0.1.0+cu130-cp310-abi3-manylinux2014_x86_64.whl",
+        "version": "0.1.0+cu130"
+      },
+      "sgl-flash-mla": {
+        "reason": "Preserve the CUDA13 bundle's native cu130 variant, as for the other SGLang native wheels. The official cu130 index omits upload timestamps, so uv0.9.28 excludes this artifact under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
+        "sha256": "49bf1bfe6ba758f62eefd9a7a0e46c718d6b6259e4d8e137d8d5a83ef9f0ea48",
+        "url": "https://github.com/sgl-project/whl/releases/download/sgl-flash-mla-v1.0.5/sgl_flash_mla-1.0.5+cu130-cp310-abi3-manylinux2014_x86_64.whl",
+        "version": "1.0.5+cu130"
       },
       "sglang-kernel": {
-        "reason": "Preserve the CUDA13 compatibility smoke's required 0.4.7+cu130 variant. The official cu130 index omits upload timestamps, so uv0.9.28 excludes this artifact under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
-        "sha256": "d312128f33e95dec2f7e9f6b7f4295d092e430cb9ef3e07a3a970e0741c7023e",
-        "url": "https://github.com/sgl-project/whl/releases/download/v0.4.7/sglang_kernel-0.4.7+cu130-cp310-abi3-manylinux2014_x86_64.whl",
-        "version": "0.4.7+cu130"
+        "reason": "Preserve the CUDA13 compatibility smoke's required 0.4.11+cu130 variant. The official cu130 index omits upload timestamps, so uv0.9.28 excludes this artifact under the global cutoff. This exact public wheel and SHA256 are an explicit source exception; the cutoff still applies to index-resolved candidates.",
+        "sha256": "dca2af3f597d5cac191eec9f803413d26ec48277530975ef8694014bf71c4320",
+        "url": "https://github.com/sgl-project/whl/releases/download/sglang-kernel-v0.4.11/sglang_kernel-0.4.11+cu130-cp311-abi3-manylinux2014_x86_64.whl",
+        "version": "0.4.11+cu130"
       }
     }
   },
@@ -735,15 +783,30 @@
       }
     },
     "cuda13-sglang-cu130-amd64": {
+      "blake3": {
+        "artifacts_sha256": "fc4d5bd1a1fd878f266b5d754f8e49e44b745cd1f360318eb3df26395a73c601",
+        "reason": "The pinned SGLang engine requires blake3>=1.0.0, excluding root0.4.1; 1.0.11 is the newest release before the root cutoff.",
+        "version": "1.0.11"
+      },
+      "click": {
+        "artifacts_sha256": "fdfbcc702c1754414f909fd05b95ed26339ea1aaac935c60665629acd8bad0cd",
+        "reason": "huggingface-hub 1.31, required by the pinned SGLang engine's Transformers 5.19.0, requires click>=8.4.2, excluding root8.1.8.",
+        "version": "8.4.2"
+      },
       "grpcio": {
-        "artifacts_sha256": "6998304d93ff54fc5f18a24951ae987db7a4d08b68706087bc6a191e41e9e783",
-        "reason": "The pinned SGLang cu130 dependency requires grpcio>=1.81.1, excluding root1.78.0.",
-        "version": "1.85.0rc1"
+        "artifacts_sha256": "99bed168fe963c365710bec52bc324437f4a1a3235634503483dda3dd98f90c7",
+        "reason": "The pinned SGLang cu130 dependency requires grpcio>=1.81.1, excluding root1.78.0. 1.85.0rc1 is yanked upstream with a security advisory; 1.85.1 is the newest 1.85 release before the root cutoff.",
+        "version": "1.85.1"
+      },
+      "hf-xet": {
+        "artifacts_sha256": "c03513d0f600776b272102e9c2203c06876e20d3fb4932b660cb120482c98f35",
+        "reason": "huggingface-hub 1.31, required by the pinned SGLang engine's Transformers 5.19.0, requires hf-xet>=1.5.2,<2 on x86_64, excluding root1.4.3.",
+        "version": "1.5.2"
       },
       "huggingface-hub": {
-        "artifacts_sha256": "56260e3b49b08c3efc9997034700913e0708522013d2e317b8098bf92208636e",
-        "reason": "The required Transformers5 version requires huggingface-hub>=1.3 or>=1.5,<2, excluding root0.36.2.",
-        "version": "1.16.1"
+        "artifacts_sha256": "4d122c2f3537ddb35a48e39648c82e0771b4318f9cb5d03396711c9d2ce2aebd",
+        "reason": "The pinned SGLang engine's Transformers 5.19.0 requires huggingface-hub>=1.31.0,<3, excluding root0.36.2; this is the lowest release that satisfies it.",
+        "version": "1.31.0"
       },
       "jinja2": {
         "artifacts_sha256": "e96bf6559614ddf31a67929e5839cdc59a172438780be978dcf32c576c1dae0e",
@@ -761,34 +824,49 @@
         "version": "2.3.5"
       },
       "openai": {
-        "artifacts_sha256": "23eae015c24806c96e0b7c0fe8b6d3106e9562f5aee9792eb8d7c22ca240e175",
+        "artifacts_sha256": "3b56b37c44c80449e8785c619bbeced6b45a757481b8d84a6102f1d69e7c6b8f",
         "reason": "The declared pinned SGLang engine requires this exact version, excluding the root version; retained solver conflict identifies the package pin.",
-        "version": "2.6.1"
+        "version": "2.8.0"
+      },
+      "safetensors": {
+        "artifacts_sha256": "fa734f2119039a9ecdbccada46a9e199e91f2376597acb480847a60246950ba1",
+        "reason": "The pinned SGLang engine's Transformers 5.19.0 requires safetensors>=0.8.0, excluding root0.7.0.",
+        "version": "0.8.0"
       },
       "timm": {
-        "artifacts_sha256": "ac1e32d187b99339dc83ba4640957cba61df08f7055b3c1c05aa09f58d2dcad5",
+        "artifacts_sha256": "033038cd65234fb54b06deca069e67d0e876a0f07924d1a5ff87ae5395f3be92",
         "reason": "The declared pinned SGLang engine requires this exact version, excluding the root version; retained solver conflict identifies the package pin.",
-        "version": "1.0.16"
+        "version": "1.0.25"
+      },
+      "tokenizers": {
+        "artifacts_sha256": "3ed2b28ac1fea381c73d55991e0edfeb678a6a107e3d042782c81959dc5ccea1",
+        "reason": "The pinned SGLang engine requires tokenizers==0.23.2 exactly, excluding root0.22.2.",
+        "version": "0.23.2"
       },
       "torch": {
-        "artifacts_sha256": "41bdb56a153ea74938b435fd5a8c72f8befe0d6b1901397b4cf0020eee311068",
+        "artifacts_sha256": "82e4881fa05932b6edf5bbef6a58bbcc8fa8c98862a76cf7cd8bdd29fa4d32ec",
         "reason": "Preserve the existing platform-specific public-index route and the engine Torch/vision/triton pairing. CPU and cu130 artifacts are explicit variants; exact source/version is recorded instead of silently inheriting the root CUDA12.9 build.",
-        "version": "2.13.0+cu130"
+        "version": "2.14.1+cu130"
       },
       "torchvision": {
-        "artifacts_sha256": "293481015a497abcbb8bb61e0bdc3a1bea29cfcb5243e61c98ddf7bccbaf51bf",
+        "artifacts_sha256": "0f067aff3a7e012c3dec63ea88597bab21db0810f22ee9f0a7bd882e576475a1",
         "reason": "Preserve the existing platform-specific public-index route and the engine Torch/vision/triton pairing. CPU and cu130 artifacts are explicit variants; exact source/version is recorded instead of silently inheriting the root CUDA12.9 build.",
-        "version": "0.28.0+cu130"
+        "version": "0.29.1+cu130"
       },
       "transformers": {
-        "artifacts_sha256": "3e2e3fea948e0afaadd128eec5e96a8cedd9a33c106d0c085c905fe45998d090",
+        "artifacts_sha256": "c922c38695d32b5886466675d04741323dc3112c838be09f1ecf97f085334829",
         "reason": "Declared TF5 bundle requires transformers>=5.17,<6, or the pinned SGLang/TensorRT engine requires its own exact TF5 version; root4.57.6 is incompatible.",
-        "version": "5.12.1"
+        "version": "5.19.0"
       },
       "triton": {
-        "artifacts_sha256": "fbf9f785095b8fe790eecd3bceff3b493ee6f89c8aaf5736f58d1430665fdba0",
+        "artifacts_sha256": "691cdc3c60d8b6893fc4b779101c5296ee860c6ed973715a4cee71c2b52d1fc2",
         "reason": "Preserve the existing platform-specific public-index route and the engine Torch/vision/triton pairing. CPU and cu130 artifacts are explicit variants; exact source/version is recorded instead of silently inheriting the root CUDA12.9 build.",
-        "version": "3.7.1"
+        "version": "3.8.0"
+      },
+      "uvicorn": {
+        "artifacts_sha256": "6f4942392fe6e131a0e141cdeb9e1cda196c8b24d6d26fc2a0b6a3c4d25d3954",
+        "reason": "The pinned SGLang engine requires uvicorn>=0.51, excluding root0.46.0; this is the lowest release that satisfies it.",
+        "version": "0.51.0"
       }
     },
     "cuda13-tensorrt-llm-amd64": {
