@@ -211,6 +211,10 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
             segments = {name: frozenset(applicable) for name, applicable in segments.items()}
         self._version, self._calibration, self._segments = version, calibration, segments
 
+    def extract_items_share_batches(self) -> bool:
+        """An ``extract`` batch is one engine forward of short rows that answers every item at once."""
+        return True
+
     def _label_tokens(self, tokenizer: Any) -> tuple[tuple[str, ...], tuple[int, ...]]:
         """Each label must be exactly one token right after the rendered prompt."""
         context = self._prompt_template.replace(_TEXT, "x")

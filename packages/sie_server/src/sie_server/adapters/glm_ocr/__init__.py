@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import gc
 import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -10,6 +9,7 @@ import torch
 from sie_server.adapters._transformers_compat import install_transformers_security_fixes
 from sie_server.adapters._vision_patch_embed import rebind_vision_patch_embed
 from sie_server.adapters.base import ModelAdapter, ModelCapabilities, ModelDims
+from sie_server.core import gc_heap
 from sie_server.core.inference_output import EncodeOutput, ExtractOutput
 from sie_server.types.inputs import decode_image
 from sie_server.types.responses import Entity
@@ -190,7 +190,7 @@ class GlmOcrAdapter(ModelAdapter):
 
         self._device = None
 
-        gc.collect()
+        gc_heap.collect()
         if device and device.startswith("cuda"):
             torch.cuda.empty_cache()
         elif device == "mps":

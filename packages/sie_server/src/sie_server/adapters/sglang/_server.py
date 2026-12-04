@@ -19,6 +19,7 @@ import logging
 import math
 import os
 import random
+import re
 import signal
 import socket
 import subprocess
@@ -39,7 +40,7 @@ from sie_server.config.device_groups import (
     resolve_device_group,
     validate_tensor_parallel_size,
 )
-from sie_server.core.load_errors import EngineExitedError, EngineStartupError
+from sie_server.core.load_errors import EngineExitedError, EngineStartupError, ModelConfigurationError
 from sie_server.core.oom import is_oom_error
 
 __all__ = [
@@ -780,6 +781,13 @@ def raise_if_engine_exited(process: subprocess.Popen[bytes] | None, served_name:
     raise EngineExitedError(msg)
 
 
+# SGLang checks every startup LoRA against the engine's LoRA target modules and
+# exits with a ValueError when one cannot be applied. Relaunching gives the same
+# answer, so the load must fail as a configuration error rather than be retried.
+_LORA_REFUSAL = re.compile(r"^.*?ValueError: (.*(?:LoRA|--lora-).*)$", re.MULTILINE)
+_LORA_REFUSAL_CHARS = 600
+
+
 def startup_failure_error(
     output_file: tempfile._TemporaryFileWrapper | None,
     crash_exit_code: int | None = None,
@@ -800,6 +808,9 @@ def startup_failure_error(
     output = read_subprocess_output_tail(output_file).strip()
     if output and is_oom_error(RuntimeError(output)):
         return error_type(f"{prefix}: out of memory detected in startup log")
+    refusals = _LORA_REFUSAL.findall(output) if crash_exit_code is not None else []
+    if refusals:
+        return ModelConfigurationError(f"{prefix}: {refusals[-1].strip()[:_LORA_REFUSAL_CHARS]}")
     return error_type(prefix)
 
 

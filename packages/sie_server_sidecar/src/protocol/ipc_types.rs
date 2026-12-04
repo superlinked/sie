@@ -299,6 +299,14 @@ pub struct ModelDescriptor {
     /// batching and the default pipeline depth.
     #[serde(default)]
     pub max_concurrent_dispatch: Option<u32>,
+    /// `true` when the adapter answers every extract item of a batch in one
+    /// engine call that finishes for all of them together (Python:
+    /// `BaseAdapter.extract_items_share_batches()`): queued extract items of
+    /// such a model then share a `RunBatch` even with a width above 1, which
+    /// saves a call per item. `None` (older backends) and `false` keep each
+    /// item alone at a width above 1.
+    #[serde(default)]
+    pub extract_items_share_batches: Option<bool>,
     /// Set when the adapter selects LoRA per request (Python:
     /// `ModelWorker.max_loras_per_batch`): one `RunBatch` may then mix items
     /// for different LoRAs, at most this many distinct selections with the

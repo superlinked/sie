@@ -14,6 +14,7 @@ from sie_server.adapters.sglang import decision, label_token
 from sie_server.adapters.sglang.label_token import SGLangLabelTokenAdapter
 from sie_server.api.decisions import MAX_ANSWERS
 from sie_server.config.model import ModelConfig
+from sie_server.core.extract_cost import dispatches_items_alone
 from sie_server.types.inputs import InvalidInputError, Item
 from tokenizers import Tokenizer, models, pre_tokenizers
 
@@ -511,3 +512,9 @@ def test_a_label_outside_the_segment_is_left_out_of_its_classifications():
     data = [{"0": {"type": "noul", "noul": 0.9}, "1": {"type": "not_applicable"}}]
     rows = classifications(data, ["spam", "violence"], (SimpleNamespace(kind="noul"),))
     assert rows == [[{"label": "spam", "score": 0.9}]]
+
+
+def test_extract_items_share_batches(checkpoint, monkeypatch):
+    adapter, _ = loaded(checkpoint, monkeypatch, max_concurrent_dispatch=32)
+    assert adapter.extract_items_share_batches() is True
+    assert dispatches_items_alone(adapter) is False
