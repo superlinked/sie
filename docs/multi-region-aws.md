@@ -205,7 +205,10 @@ for the full list.
   caller to service, and the CIDRs may overlap. The controller does not create
   the endpoint service; create it for the NLB with Terraform or the AWS CLI.
   The NLB's security group applies to PrivateLink traffic by default, with the
-  caller's private address as the source, so admit those ranges too.
+  caller's private address as the source, so admit those ranges too. A caller
+  VPC that reaches the region only through PrivateLink cannot reach the NLB's
+  own addresses: give it a private hosted zone of its own in which the
+  regional name is an alias of its interface endpoint's DNS name.
 
 ### A public endpoint is optional
 
@@ -249,11 +252,16 @@ on them. Every caller VPC that can resolve the shared name must reach every
 region the name can return, through peering, Transit Gateway or a PrivateLink
 endpoint in each region, and each region's NLB security group must admit
 those callers. Otherwise failover returns an address the caller cannot reach.
+Records seen by peered or Transit Gateway callers target each region's NLB;
+records seen by PrivateLink callers, in their own hosted zone, target their
+interface endpoint for each region.
 
 Route 53's public health checkers run outside your VPCs and cannot reach an
 internal NLB. Use a health check of type `CLOUDWATCH_METRIC` instead, or a
 private-endpoint health check (`EndpointType: PRIVATE` with a health check
-source in the VPC) against the gateway's `/readyz`. For the CloudWatch
+source in the VPC) over HTTPS on the TLS listener port (`8080`) against the
+gateway's `/readyz`; admit the health check source's addresses in the NLB's
+security group, separately from the caller ranges. For the CloudWatch
 variant, alarm for example on the NLB target group's `HealthyHostCount`
 (namespace `AWS/NetworkELB`) falling below 1. The metric can stop reporting when no
 targets are registered, for example when every gateway pod is gone, so set the
@@ -277,7 +285,14 @@ one nearest the caller. Its endpoints can be internal NLBs, so the gateways keep
 private addresses; the VPC that holds an internal endpoint needs an internet
 gateway attached, which the Terraform module's VPC has. Because the accelerator
 is reachable from the internet, treat it as a public endpoint: keep gateway
-token auth on and terminate TLS on the NLB as above. See
+token auth on and terminate TLS on the NLB as above. The NLB's security group
+must also admit the accelerator's traffic, whose source is the client's public
+address when client IP preservation is on, and an address owned by Global
+Accelerator otherwise. Admitting public sources leaves the gateway token and
+the NLB's TLS as the only access control on that listener; to keep the
+internal listener limited to caller ranges, put the accelerator in front of a
+separate load balancer, such as the one of the ingress controller that serves
+the chart's Ingress. See
 [endpoint requirements](https://docs.aws.amazon.com/global-accelerator/latest/dg/about-endpoints-caveats.html).
 
 ### What a health check sees
@@ -363,7 +378,8 @@ There are two ways to serve such a model from another region:
   certificate on the other region's NLB. Its credential is a token the other
   region's gateway accepts, in a Secret you create. The remote lane's egress
   NetworkPolicy blocks private address ranges, so admit the other region's
-  NLB range and port with `workers.remote.networkPolicy.extraEgress`.
+  NLB range and port with `workers.remote.networkPolicy.extraEgress`, and
+  admit this cluster's VPC range in the other region's NLB security group.
 
 Either way, that model's requests and data cross regions. A caller that must
 not send data to a remote upstream can pass `SIEClient(..., remote="forbid")`;
