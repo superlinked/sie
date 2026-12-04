@@ -393,3 +393,22 @@ def test_systemone_keeps_the_refusal_of_an_input_a_fixed_question_model_answers_
     assert response.json()["detail"] == [
         {"type": "value_error", "loc": ["body", "state"], "msg": "cannot read", "code": code}
     ]
+
+
+def test_fixed_question_requests_are_bounded_by_their_answers():
+    labels = tuple(f"label_{index}" for index in range(17))
+    inputs = [{"input": "x"}] * (decisions.MAX_ANSWERS // 16)
+    assert decisions.normalize_fixed_request(
+        {"model": "m", "inputs": inputs, "questions": [{"type": "predicate", "name": name} for name in labels[:16]]},
+        labels,
+    ).batch
+    for body, param in (
+        ({"model": "m", "inputs": inputs}, "inputs"),
+        ({"model": "m", "input": "x", "questions": [{"type": "predicate", "name": "label_0"}] * 200}, None),
+    ):
+        if param is None:
+            decisions.normalize_fixed_request(body, labels)
+            continue
+        with pytest.raises(HTTPException) as caught:
+            decisions.normalize_fixed_request(body, labels)
+        assert caught.value.detail["param"] == param

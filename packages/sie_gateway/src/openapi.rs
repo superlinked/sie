@@ -286,6 +286,14 @@ fn openapi_document() -> utoipa::openapi::OpenApi {
     OPENAPI_DOC.clone()
 }
 
+/// Exactly one of `input` and `inputs`; `segment` goes with `input` only.
+fn decision_input_shapes() -> Value {
+    json!([
+        {"required": ["input"], "not": {"required": ["inputs"]}},
+        {"required": ["inputs"], "not": {"anyOf": [{"required": ["input"]}, {"required": ["segment"]}]}}
+    ])
+}
+
 fn apply_gateway_openapi_overrides(value: &mut Value) {
     value["info"]["license"] = json!({
         "name": "Apache-2.0",
@@ -313,6 +321,13 @@ fn apply_gateway_openapi_overrides(value: &mut Value) {
         }
     });
 
+    if let Some(request) = value
+        .get_mut("components")
+        .and_then(|components| components.get_mut("schemas"))
+        .and_then(|schemas| schemas.get_mut("DecisionRequest"))
+    {
+        request["oneOf"] = decision_input_shapes();
+    }
     if let Some(chunk) = value
         .get_mut("components")
         .and_then(|components| components.get_mut("schemas"))
@@ -3967,6 +3982,11 @@ mod tests {
         );
         let request = &spec["components"]["schemas"]["DecisionRequest"];
         assert_eq!(request["additionalProperties"], false);
+        let exported: Value = serde_json::from_str(&OPENAPI_JSON).unwrap();
+        assert_eq!(
+            exported["components"]["schemas"]["DecisionRequest"]["oneOf"],
+            decision_input_shapes()
+        );
         assert_eq!(request["properties"]["questions"]["minItems"], 1);
         assert_eq!(request["properties"]["questions"]["maxItems"], 200);
         assert_eq!(request["properties"]["safety_identifier"]["maxLength"], 128);

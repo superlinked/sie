@@ -1012,6 +1012,100 @@
         "code": "INVALID_INPUT",
         "message": "This model needs a segment, one of ['chat', 'comment']"
       }
+    },
+    {
+      "name": "every_input_refused_keeps_the_version",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "a"
+          },
+          {
+            "input": "b"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "a"
+          },
+          {
+            "text": "b"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {
+            "question_0": {
+              "type": "input_error",
+              "code": "INVALID_INPUT",
+              "message": "This model needs a segment, one of ['chat', 'comment']",
+              "version": "policy-2026-12-01"
+            }
+          }
+        },
+        {
+          "data": {
+            "question_0": {
+              "type": "input_error",
+              "code": "INVALID_INPUT",
+              "message": "This model needs a segment, one of ['chat', 'comment']",
+              "version": "policy-2026-12-01"
+            }
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "response": {
+        "model": "acme/policy-classifier",
+        "version": "policy-2026-12-01",
+        "results": [
+          {
+            "error": {
+              "message": "This model needs a segment, one of ['chat', 'comment']",
+              "code": "INVALID_INPUT"
+            }
+          },
+          {
+            "error": {
+              "message": "This model needs a segment, one of ['chat', 'comment']",
+              "code": "INVALID_INPUT"
+            }
+          }
+        ],
+        "usage": {
+          "input_tokens": 0,
+          "input_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "output_tokens": 0,
+          "output_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "total_tokens": 0
+        }
+      }
     }
   ],
   "fixed_invalid_requests": [

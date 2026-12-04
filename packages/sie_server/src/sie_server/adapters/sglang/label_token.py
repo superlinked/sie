@@ -293,6 +293,8 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         for index, error in enumerate(output.errors):
             if error is not None:
                 answer = {"type": "input_error", "code": error.code, "message": error.message}
+                if self._version is not None:
+                    answer["version"] = self._version
                 output.data[index] = {question.id: dict(answer) for question in questions}
                 output.errors[index] = None
         return output

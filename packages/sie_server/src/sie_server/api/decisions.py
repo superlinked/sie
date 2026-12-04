@@ -27,6 +27,9 @@ MAX_MESSAGES = 4096
 MAX_FIELD_CHARS = 1_048_576
 MAX_SAFETY_IDENTIFIER_CHARS = 128
 MAX_INPUTS = 1024
+# Answers one fixed-question request may ask for (inputs times questions); this keeps the
+# reply well inside the 16 MiB native reply the gateway reads.
+MAX_ANSWERS = 16_384
 MAX_SEGMENT_CHARS = 128
 PROBABILITY_TOLERANCE = 1e-4
 
@@ -38,7 +41,10 @@ def _request_schema(schema: dict[str, Any]) -> None:
         options = [option for option in field.pop("anyOf") if option.get("type") != "null"]
         field.pop("default", None)
         field.update(options[0] if len(options) == 1 else {"anyOf": options})
-    schema["oneOf"] = [{"required": ["input"]}, {"required": ["inputs"], "not": {"required": ["segment"]}}]
+    schema["oneOf"] = [
+        {"required": ["input"], "not": {"required": ["inputs"]}},
+        {"required": ["inputs"], "not": {"anyOf": [{"required": ["input"]}, {"required": ["segment"]}]}},
+    ]
 
 
 class DecisionRequest(BaseModel):
@@ -425,6 +431,10 @@ def normalize_fixed_request(body: Any, labels: tuple[str, ...]) -> FixedRequest:
             if name not in labels:
                 raise invalid(f"unknown question name; this model answers {list(labels)}", f"{param}.name")
             names.append(name)
+    if len(items) * len(names) > MAX_ANSWERS:
+        raise invalid(
+            f"inputs times questions must be at most {MAX_ANSWERS}", "inputs" if "inputs" in body else "questions"
+        )
     return FixedRequest(
         model=model,
         items=items,
@@ -462,6 +472,11 @@ def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, 
     versions: set[str] = set()
     rendered: list[dict[str, Any]] = []
     for result in results:
+        for answer in (result.get("data") or {}).values():
+            if isinstance(answer, dict) and "version" in answer:
+                if not isinstance(answer["version"], str):
+                    raise TypeError("decision version must be a string")
+                versions.add(answer["version"])
         failure = result.get("error") or systemone.input_error(result)
         if failure is not None:
             code = str(failure.get("code") or "INVALID_INPUT")
@@ -473,10 +488,6 @@ def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, 
         answers: list[dict[str, Any]] = []
         for index, name in enumerate(request.names):
             answer = result["data"][f"question_{index}"]
-            if "version" in answer:
-                if not isinstance(answer["version"], str):
-                    raise TypeError("decision version must be a string")
-                versions.add(answer["version"])
             kind = answer.get("type")
             if kind == "not_applicable":
                 if not request.omitted:

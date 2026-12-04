@@ -1232,6 +1232,37 @@
       "DecisionRequest": {
         "additionalProperties": false,
         "description": "OpenAI-compatible text decisions. Unsupported fields are rejected.",
+        "oneOf": [
+          {
+            "not": {
+              "required": [
+                "inputs"
+              ]
+            },
+            "required": [
+              "input"
+            ]
+          },
+          {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "input"
+                  ]
+                },
+                {
+                  "required": [
+                    "segment"
+                  ]
+                }
+              ]
+            },
+            "required": [
+              "inputs"
+            ]
+          }
+        ],
         "properties": {
           "input": {
             "description": "A text string or 1 to 4096 text-only messages. Roles: user, developer,\nsystem, assistant. User/developer/system parts use input_text; assistant\nparts use output_text or refusal. Images, tools, and cache fields fail.\nA fixed-question model reads text only. Exactly one of `input` and\n`inputs`."

@@ -30,6 +30,9 @@ const MAX_CHOICES: usize = 255;
 const MAX_MESSAGES: usize = 4096;
 const MAX_FIELD_CHARS: usize = 1_048_576;
 const MAX_INPUTS: usize = 1024;
+/// Answers one fixed-question request may ask for (inputs times questions);
+/// this keeps the native reply well inside `dispatch_extract`'s 16 MiB read.
+const MAX_ANSWERS: usize = 16_384;
 const MAX_SEGMENT_CHARS: usize = 128;
 const PROBABILITY_TOLERANCE: f64 = 1e-4;
 
@@ -467,6 +470,17 @@ fn normalize_fixed_request(parsed: &Value, labels: &[String]) -> Result<FixedReq
             }
         }
     }
+    if items.len() * names.len() > MAX_ANSWERS {
+        let param = if body.contains_key("inputs") {
+            "inputs"
+        } else {
+            "questions"
+        };
+        return Err(invalid(
+            format!("inputs times questions must be at most {MAX_ANSWERS}"),
+            param,
+        ));
+    }
     let output_schema = names
         .iter()
         .enumerate()
@@ -513,6 +527,21 @@ fn response_from_fixed_extract(
     let mut version: Option<&str> = None;
     let mut rendered = Vec::with_capacity(results.len());
     for result in results {
+        for answer in result["data"]
+            .as_object()
+            .into_iter()
+            .flat_map(|answers| answers.values())
+        {
+            if let Some(answered) = answer.get("version") {
+                let answered = answered
+                    .as_str()
+                    .ok_or("decision version must be a string")?;
+                if version.is_some_and(|version| version != answered) {
+                    return Err("decision answers disagree on the model version");
+                }
+                version = Some(answered);
+            }
+        }
         let refusal = result["data"].as_object().and_then(|answers| {
             answers
                 .values()
@@ -545,15 +574,6 @@ fn response_from_fixed_extract(
                 .get(format!("question_{index}"))
                 .and_then(Value::as_object)
                 .ok_or("missing decision answer")?;
-            if let Some(answered) = answer.get("version") {
-                let answered = answered
-                    .as_str()
-                    .ok_or("decision version must be a string")?;
-                if version.is_some_and(|version| version != answered) {
-                    return Err("decision answers disagree on the model version");
-                }
-                version = Some(answered);
-            }
             match answer.get("type").and_then(Value::as_str) {
                 Some("not_applicable") => {
                     if !request.omitted {
@@ -1350,6 +1370,24 @@ profiles:
                 case["name"]
             );
         }
+    }
+
+    #[test]
+    fn fixed_question_requests_are_bounded_by_their_answers() {
+        let labels: Vec<String> = (0..17).map(|index| format!("label_{index}")).collect();
+        let inputs = vec![json!({"input": "x"}); MAX_ANSWERS / 16];
+        let questions: Vec<Value> = labels[..16]
+            .iter()
+            .map(|name| json!({"type": "predicate", "name": name}))
+            .collect();
+        assert!(normalize_fixed_request(
+            &json!({"model": "m", "inputs": inputs, "questions": questions}),
+            &labels
+        )
+        .is_ok());
+        let error =
+            normalize_fixed_request(&json!({"model": "m", "inputs": inputs}), &labels).unwrap_err();
+        assert_eq!(error.param.as_deref(), Some("inputs"));
     }
 
     #[test]

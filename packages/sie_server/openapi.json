@@ -1337,14 +1337,28 @@
               "schema": {
                 "oneOf": [
                   {
+                    "not": {
+                      "required": [
+                        "inputs"
+                      ]
+                    },
                     "required": [
                       "input"
                     ]
                   },
                   {
                     "not": {
-                      "required": [
-                        "segment"
+                      "anyOf": [
+                        {
+                          "required": [
+                            "input"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "segment"
+                          ]
+                        }
                       ]
                     },
                     "required": [
