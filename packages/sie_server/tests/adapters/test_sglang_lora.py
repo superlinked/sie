@@ -106,7 +106,9 @@ def test_admin_key_is_issued_only_for_deferred_adapters_and_cleared_on_close():
     assert deferred.issue_admin_key(required=False) is None
     first = deferred.issue_admin_key(required=True)
     second = deferred.issue_admin_key(required=True)
-    assert first and second and first != second
+    assert first
+    assert second
+    assert first != second
     assert deferred.admin_headers() == {"Authorization": f"Bearer {second}"}
     deferred.close()
     assert deferred.admin_headers() == {}
