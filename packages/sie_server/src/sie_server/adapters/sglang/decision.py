@@ -62,6 +62,7 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
         request_timeout_s: float = 120.0,
         mem_fraction_static: float | None = None,
         extra_launch_args: list[str] | None = None,
+        max_concurrent_dispatch: int = 1,
         **kwargs: Any,
     ) -> None:
         if type(max_seq_length) is not int or not 1 <= max_seq_length <= 16384:
@@ -85,6 +86,8 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
             or request_timeout_s <= 0
         ):
             raise ValueError("request_timeout_s must be positive and finite")
+        if type(max_concurrent_dispatch) is not int or max_concurrent_dispatch < 1:
+            raise ValueError("max_concurrent_dispatch must be a positive integer")
         forbidden = {"trust_remote_code", "grammar_backend", "speculative"}
         if forbidden.intersection(kwargs):
             raise ValueError(f"Decision scoring does not accept {sorted(forbidden.intersection(kwargs))}")
@@ -106,6 +109,7 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
             **kwargs,
         )
         self._lora = self._engine._lora
+        self._max_concurrent_dispatch = max_concurrent_dispatch
         self._tokenizer: Any = None
         self._codes: tuple[str, ...] = ()
         self._code_ids: tuple[int, ...] = ()
@@ -162,6 +166,14 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
 
     def engine_exit_code(self) -> int | None:
         return self._engine.engine_exit_code()
+
+    def max_concurrent_dispatch(self) -> int:
+        """Calls the worker may have in flight to SGLang at once; the engine batches their rows together.
+
+        Above 1, calls for different LoRAs reach the engine side by side, so
+        one forward can serve several adapters.
+        """
+        return self._max_concurrent_dispatch
 
     def extract(self, items: list[Item], *, options: dict[str, Any] | None = None, **kwargs: Any) -> ExtractOutput:
         """Score ``items`` with the LoRA ``options["lora"]`` selects, held resident until the call returns."""

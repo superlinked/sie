@@ -114,11 +114,17 @@ def expected(checkpoint, engine, text, lora):
 
 
 def test_the_adapter_selects_lora_per_request_up_to_the_engine_limit(checkpoint, monkeypatch):
-    adapter, _ = loaded(checkpoint, monkeypatch)
+    adapter, _ = loaded(checkpoint, monkeypatch, max_concurrent_dispatch=4)
     assert adapter.supports_lora()
     assert adapter.max_loras_per_batch() == 3
     assert _per_request_lora_limit(adapter) == 3
-    assert _dispatch_width(adapter) == adapter.max_concurrent_dispatch()
+    assert _dispatch_width(adapter) == 4
+
+
+@pytest.mark.parametrize("width", [0, -1, True, 2.0])
+def test_dispatch_width_must_be_a_positive_integer(width):
+    with pytest.raises(ValueError, match="max_concurrent_dispatch"):
+        SGLangLabelTokenAdapter("acme/x", prompt_template=TEMPLATE, labels=LABELS, max_concurrent_dispatch=width)
 
 
 @pytest.mark.parametrize("lora", ["a", "b", None])
