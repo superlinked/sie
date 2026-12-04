@@ -2931,9 +2931,10 @@ print("single-image-bound-ready")
     assert completed.stdout.strip() == "single-image-bound-ready"
 
 
+@pytest.mark.parametrize("raised", ["RuntimeError", "ValueError"])
 @pytest.mark.parametrize("loader_owner", ["BaseMultimodalProcessor", "MultimodalProcessorMixin"])
-def test_mm_process_config_compat_redacts_media_load_failures(tmp_path: Path, loader_owner: str) -> None:
-    """SGLang 1.0 moved the loader from the base processor to a mixin it inherits."""
+def test_mm_process_config_compat_redacts_media_load_failures(tmp_path: Path, loader_owner: str, raised: str) -> None:
+    """SGLang 1.0 moved the loader to a mixin it inherits and raises ValueError where 0.5 raised RuntimeError."""
     package_root = tmp_path / "fake-package"
     processors = package_root / "sglang" / "srt" / "multimodal" / "processors"
     processors.mkdir(parents=True)
@@ -2952,8 +2953,8 @@ def test_mm_process_config_compat_redacts_media_load_failures(tmp_path: Path, lo
                 return "loaded"
             raise ValueError(f"cannot decode {data}")
         except Exception as e:
-            raise RuntimeError(f"Error while loading data {data}: {e}")
-"""
+            raise RAISED(f"Error while loading data {data}: {e}") from e
+""".replace("RAISED", raised)
     mixin = loader if loader_owner == "MultimodalProcessorMixin" else "    pass\n"
     base = loader if loader_owner == "BaseMultimodalProcessor" else ""
     (processors / "base_processor.py").write_text(
