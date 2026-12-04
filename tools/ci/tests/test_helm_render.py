@@ -5250,3 +5250,93 @@ def test_dcgm_exporter_tolerates_the_aks_spot_taint(tmp_path: Path) -> None:
         "value": "spot",
         "effect": "NoSchedule",
     } in tolerations
+
+
+# What a terraform-aws-sie gpu_node_groups entry puts on its nodes: the module's
+# node-type label plus the entry's own `labels`, and the module's GPU taint.
+AWS_GPU_NODE_TAINT = {"key": "nvidia.com/gpu", "value": "present", "effect": "NoSchedule"}
+AWS_GPU_PROFILES = {
+    "l40s": ("g6e.2xlarge", "NVIDIA-L40S"),
+    "rtx-pro-6000": ("g7e.2xlarge", "NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition"),
+}
+
+
+def aws_gpu_node_labels(gpu_type: str) -> dict[str, str]:
+    return {"sie.superlinked.com/node-type": "gpu", "sie.superlinked.com/gpu-type": gpu_type}
+
+
+def tolerates(tolerations: list[dict], taint: dict) -> bool:
+    return any(
+        toleration.get("effect") in (None, taint["effect"])
+        and toleration.get("key") in (None, taint["key"])
+        and (
+            toleration.get("operator") == "Exists"
+            or (toleration.get("operator", "Equal") == "Equal" and toleration.get("value") == taint["value"])
+        )
+        for toleration in tolerations
+    )
+
+
+def profile_workloads(documents: list[dict], kind: str, profile: str) -> list[dict]:
+    return [
+        doc
+        for doc in documents
+        if doc["kind"] == kind and doc["metadata"]["labels"].get("sie.superlinked.com/machine-profile") == profile
+    ]
+
+
+def test_aws_gpu_profiles_are_off_until_enabled(tmp_path: Path) -> None:
+    documents = rendered_documents(tmp_path, {}, ("values-aws.yaml",))
+    for profile in AWS_GPU_PROFILES:
+        assert profile_workloads(documents, "StatefulSet", profile) == []
+
+
+@pytest.mark.parametrize("profile", sorted(AWS_GPU_PROFILES))
+def test_aws_gpu_profile_schedules_on_its_terraform_node_group(tmp_path: Path, profile: str) -> None:
+    machine_type, product = AWS_GPU_PROFILES[profile]
+    values = {"workers": {"pools": {profile: {"enabled": True}}}}
+    documents = rendered_documents(tmp_path, values, ("values-aws.yaml",))
+    node_labels = aws_gpu_node_labels(profile)
+    other_labels = [aws_gpu_node_labels(gpu) for gpu in ("nvidia-l4", *AWS_GPU_PROFILES) if gpu != profile]
+
+    workers = profile_workloads(documents, "StatefulSet", profile)
+    assert {worker["metadata"]["name"] for worker in workers} == {
+        f"sie-worker-{profile}-default",
+        f"sie-worker-{profile}-sglang",
+    }
+    prepulls = profile_workloads(documents, "DaemonSet", profile)
+    assert len(prepulls) == len(workers)
+    for workload in (*workers, *prepulls):
+        spec = workload["spec"]["template"]["spec"]
+        assert spec["nodeSelector"].items() <= node_labels.items()
+        assert not any(spec["nodeSelector"].items() <= labels.items() for labels in other_labels)
+        assert tolerates(spec["tolerations"], AWS_GPU_NODE_TAINT)
+    for worker in workers:
+        (adapter,) = [c for c in worker["spec"]["template"]["spec"]["containers"] if c["name"] != "worker-sidecar"]
+        assert adapter["resources"]["requests"]["nvidia.com/gpu"] == "1"
+        assert adapter["resources"]["limits"]["nvidia.com/gpu"] == "1"
+        assert worker["metadata"]["labels"]["sie.superlinked.com/gpu-type"] == profile
+
+    (gpu_config,) = [
+        doc for doc in documents if doc["kind"] == "ConfigMap" and doc["metadata"]["name"] == "sie-gpu-config"
+    ]
+    assert profile in gpu_config["data"]["available-gpus"].split(",")
+    machine_profiles = json.loads(gpu_config["data"]["machine-profiles"])
+    assert machine_profiles[profile]["machineType"] == machine_type
+    assert machine_profiles[profile]["spot"] is False
+    values_aws = yaml.safe_load((helm.CHART_DIR / "values-aws.yaml").read_text())
+    assert values_aws["workers"]["pools"][profile]["gpu"]["product"] == product
+
+
+def test_collector_keeps_every_shipped_machine_profile() -> None:
+    template = (ROOT / helm.CHART_DIR / "templates/_otel-collector-config.tpl").read_text()
+    (allowlist,) = re.findall(r'IsMatch\(attributes\["machine_profile"\], "\^\(([^)]*)\)\$"\)', template)
+    allowed = set(allowlist.split("|"))
+    shipped = set()
+    for values_file in sorted((ROOT / helm.CHART_DIR).glob("values*.yaml")):
+        values = yaml.safe_load(values_file.read_text()) or {}
+        shipped |= set(values.get("machineProfiles") or {})
+        pools = (values.get("workers") or {}).get("pools") or {}
+        shipped |= {pool.get("machineProfile", name) for name, pool in pools.items()}
+    assert shipped
+    assert shipped <= allowed, sorted(shipped - allowed)
