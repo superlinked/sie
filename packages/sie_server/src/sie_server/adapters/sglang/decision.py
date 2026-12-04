@@ -78,6 +78,10 @@ class _EncodeOnce:
         except TypeError:  # an unhashable argument
             return self._tokenizer.encode(text, **kwargs)
 
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        # Special methods are looked up on the type, not through ``__getattr__``.
+        return self._tokenizer(*args, **kwargs)
+
     def __getattr__(self, name: str) -> Any:
         return getattr(self._tokenizer, name)
 

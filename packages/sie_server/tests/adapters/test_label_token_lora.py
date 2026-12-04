@@ -267,3 +267,11 @@ def test_an_item_is_tokenized_once_for_its_cost_and_its_scores(checkpoint, monke
     assert adapter.extract(items, output_schema=SCHEMA).data == expected
 
     assert len(calls) == 1
+
+
+def test_the_tokenizer_still_counts_input_tokens(checkpoint, monkeypatch):
+    adapter, _ = loaded(checkpoint, monkeypatch)
+    items = [Item(text="buy cheap watches now")]
+
+    assert adapter._tokenizer("hello world") == adapter._tokenizer._tokenizer("hello world")
+    assert adapter.count_input_tokens(items) is not None
