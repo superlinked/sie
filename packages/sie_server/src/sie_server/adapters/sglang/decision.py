@@ -14,6 +14,7 @@ a profile may set ``disable_piecewise_cuda_graph: false`` to capture them.
 from __future__ import annotations
 
 import contextlib
+import functools
 import logging
 import math
 import threading
@@ -51,6 +52,34 @@ _PLANNED_CALLS: ContextVar[list[tuple[list[Row], list[list[int]], str | None]] |
 _REPLAYED_CALLS: ContextVar[deque[list[list[float]]] | None] = ContextVar("sie_decision_replayed_calls", default=None)
 # Primed outputs kept for the worker's per-configuration calls; a missed one is dropped.
 _MAX_PRIMED = 256
+
+
+class _EncodeOnce:
+    """The decision tokenizer with ``encode`` remembered for recent texts.
+
+    The queue path estimates an item's cost by rendering and tokenizing it, and
+    ``extract`` then renders the same item again; one SGLang call per row makes the
+    second tokenization a large share of an item's worker time. Everything but
+    ``encode`` is the tokenizer's own.
+    """
+
+    def __init__(self, tokenizer: Any, maxsize: int = 8192) -> None:
+        self._tokenizer = tokenizer
+        self._encode = functools.lru_cache(maxsize=maxsize)(self._encode_uncached)
+
+    def _encode_uncached(self, text: str, kwargs: tuple[tuple[str, Any], ...]) -> tuple[int, ...]:
+        return tuple(self._tokenizer.encode(text, **dict(kwargs)))
+
+    def encode(self, text: Any, **kwargs: Any) -> list[int]:
+        if not isinstance(text, str):
+            return self._tokenizer.encode(text, **kwargs)
+        try:
+            return list(self._encode(text, tuple(sorted(kwargs.items()))))
+        except TypeError:  # an unhashable argument
+            return self._tokenizer.encode(text, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._tokenizer, name)
 
 
 def _split_lora(options: dict[str, Any] | None) -> tuple[str | None, dict[str, Any] | None]:
@@ -183,7 +212,7 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
         except BaseException:
             self.unload()
             raise
-        self._tokenizer, self._codes, self._code_ids, self._device = tokenizer, codes, ids, device
+        self._tokenizer, self._codes, self._code_ids, self._device = _EncodeOnce(tokenizer), codes, ids, device
 
     def _label_tokens(self, tokenizer: Any) -> tuple[tuple[str, ...], tuple[int, ...]]:
         return knowline.labels(tokenizer)

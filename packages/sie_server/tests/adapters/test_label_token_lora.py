@@ -251,3 +251,19 @@ def test_a_group_whose_lora_is_not_loaded_is_left_to_its_own_call(checkpoint, mo
     assert engine.payloads[0]["lora_path"] == ["a", "b"]
     with pytest.raises(LoraUnavailableError):
         adapter.extract(**groups[2])
+
+
+def test_an_item_is_tokenized_once_for_its_cost_and_its_scores(checkpoint, monkeypatch):
+    adapter, _ = loaded(checkpoint, monkeypatch)
+    expected = adapter.extract([Item(text="buy cheap watches now")], output_schema=SCHEMA).data
+    adapter, _ = loaded(checkpoint, monkeypatch)
+    tokenizer = adapter._tokenizer._tokenizer
+    calls = []
+    real_encode = tokenizer.encode
+    monkeypatch.setattr(tokenizer, "encode", lambda *args, **kwargs: calls.append(args) or real_encode(*args, **kwargs))
+    items = [Item(text="buy cheap watches now")]
+
+    adapter.extract_item_costs(items, output_schema=SCHEMA)
+    assert adapter.extract(items, output_schema=SCHEMA).data == expected
+
+    assert len(calls) == 1
