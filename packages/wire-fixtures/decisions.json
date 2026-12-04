@@ -1541,6 +1541,588 @@
         "code": "inference_error",
         "message": "engine connection reset"
       }
+    },
+    {
+      "name": "a_terminal_worker_failure_outranks_a_retryable_one_that_comes_after_it",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "hi"
+          },
+          {
+            "input": "there"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "hi"
+          },
+          {
+            "text": "there"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {},
+          "error": {
+            "code": "inference_error",
+            "message": "engine connection reset"
+          }
+        },
+        {
+          "data": {},
+          "error": {
+            "code": "QUEUE_FULL",
+            "message": "Queue full"
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "failed": {
+        "status": 500,
+        "code": "inference_error",
+        "message": "engine connection reset"
+      }
+    },
+    {
+      "name": "retryable_worker_failures_with_different_codes_answer_the_first_in_input_order",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "hi"
+          },
+          {
+            "input": "there"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "hi"
+          },
+          {
+            "text": "there"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {},
+          "error": {
+            "code": "RESOURCE_EXHAUSTED",
+            "message": "Out of memory"
+          }
+        },
+        {
+          "data": {},
+          "error": {
+            "code": "QUEUE_FULL",
+            "message": "Queue full"
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "failed": {
+        "status": 503,
+        "code": "RESOURCE_EXHAUSTED",
+        "message": "Out of memory"
+      }
+    },
+    {
+      "name": "a_retryable_failure_of_the_only_input_keeps_its_retry_status",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "input": "hi",
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "hi"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {},
+          "error": {
+            "code": "MODEL_LOADING",
+            "message": "Model is loading"
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "failed": {
+        "status": 503,
+        "code": "MODEL_LOADING",
+        "message": "Model is loading"
+      }
+    },
+    {
+      "name": "a_worker_failure_wins_over_a_refused_input",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "a"
+          },
+          {
+            "input": "b"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "a"
+          },
+          {
+            "text": "b"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {
+            "question_0": {
+              "type": "input_error",
+              "code": "INVALID_INPUT",
+              "message": "This model needs a segment, one of ['chat', 'comment']",
+              "version": "policy-2026-12-01"
+            }
+          }
+        },
+        {
+          "data": {},
+          "error": {
+            "code": "inference_error",
+            "message": "engine connection reset"
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "failed": {
+        "status": 500,
+        "code": "inference_error",
+        "message": "engine connection reset"
+      }
+    },
+    {
+      "name": "versioned_and_unversioned_answers_are_a_retryable_failure",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "hi"
+          },
+          {
+            "input": "there"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "hi"
+          },
+          {
+            "text": "there"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {
+            "question_0": {
+              "type": "noul",
+              "noul": 0.25,
+              "answer": false,
+              "confidence": 0.75,
+              "version": "policy-2026-12-01"
+            }
+          }
+        },
+        {
+          "data": {
+            "question_0": {
+              "type": "noul",
+              "noul": 0.5,
+              "answer": true,
+              "confidence": 0.5
+            }
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "failed": {
+        "status": 503,
+        "code": "MODEL_VERSION_CONFLICT",
+        "message": "decision answers mix versioned and unversioned results"
+      }
+    },
+    {
+      "name": "a_refused_input_from_another_version_is_a_version_conflict",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "hi"
+          },
+          {
+            "input": "there"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "hi"
+          },
+          {
+            "text": "there"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {
+            "question_0": {
+              "type": "noul",
+              "noul": 0.25,
+              "answer": false,
+              "confidence": 0.75,
+              "version": "policy-2026-12-01"
+            }
+          }
+        },
+        {
+          "data": {
+            "question_0": {
+              "type": "input_error",
+              "code": "INVALID_INPUT",
+              "message": "This model needs a segment, one of ['chat', 'comment']",
+              "version": "policy-2026-12-08"
+            }
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "failed": {
+        "status": 503,
+        "code": "MODEL_VERSION_CONFLICT",
+        "message": "decision answers disagree on the model version"
+      }
+    },
+    {
+      "name": "a_batch_of_one_refused_input_answers_in_results",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "hi"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "hi"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {
+            "question_0": {
+              "type": "input_error",
+              "code": "INPUT_TOO_LONG",
+              "message": "Decision rows exceed the token budget; no input was truncated",
+              "version": "policy-2026-12-01"
+            }
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "response": {
+        "model": "acme/policy-classifier",
+        "version": "policy-2026-12-01",
+        "results": [
+          {
+            "error": {
+              "message": "Decision rows exceed the token budget; no input was truncated",
+              "code": "INPUT_TOO_LONG"
+            }
+          }
+        ],
+        "usage": {
+          "input_tokens": 0,
+          "input_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "output_tokens": 0,
+          "output_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "total_tokens": 0
+        }
+      }
+    },
+    {
+      "name": "a_model_load_failed_worker_failure_keeps_the_gateway_status",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "hi"
+          },
+          {
+            "input": "there"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "hi"
+          },
+          {
+            "text": "there"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {
+            "question_0": {
+              "type": "noul",
+              "noul": 0.25,
+              "answer": false,
+              "confidence": 0.75
+            }
+          }
+        },
+        {
+          "data": {},
+          "error": {
+            "code": "MODEL_LOAD_FAILED",
+            "message": "Model failed to load"
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "failed": {
+        "status": 502,
+        "code": "MODEL_LOAD_FAILED",
+        "message": "Model failed to load"
+      }
+    },
+    {
+      "name": "a_cancelled_worker_failure_keeps_the_gateway_status",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "hi"
+          },
+          {
+            "input": "there"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "hi"
+          },
+          {
+            "text": "there"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {
+            "question_0": {
+              "type": "noul",
+              "noul": 0.25,
+              "answer": false,
+              "confidence": 0.75
+            }
+          }
+        },
+        {
+          "data": {},
+          "error": {
+            "code": "cancelled",
+            "message": "The request was cancelled"
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "failed": {
+        "status": 408,
+        "code": "cancelled",
+        "message": "The request was cancelled"
+      }
     }
   ],
   "fixed_invalid_requests": [

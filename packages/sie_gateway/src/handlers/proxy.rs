@@ -591,8 +591,8 @@ pub(crate) enum RouteKind {
 pub(crate) struct CompatibilityRoute;
 
 /// Marks an inner extract whose items answer one request together: a failed
-/// item fails the request with its worker status instead of being dropped from
-/// a 200.
+/// item answers in its slot as its error, instead of being dropped from a 200
+/// or deciding the request here, so the caller weighs every item's outcome.
 #[derive(Clone, Copy)]
 pub(crate) struct WholeBatch;
 
@@ -4980,12 +4980,19 @@ async fn queue_mode_proxy(
     // Assemble response matching Python's envelope: {"model": "...", "items": [...]}
     let successful: Vec<&publisher::WorkResult> = results.iter().filter(|r| r.success).collect();
     let errors: Vec<&publisher::WorkResult> = results.iter().filter(|r| !r.success).collect();
+    // A whole batch answers every item in its slot, a failed one as its error,
+    // and its caller decides the request from all of them at once.
+    let whole_batch =
+        request_extensions.get::<WholeBatch>().is_some() && !use_msgpack && !errors.is_empty();
 
     // Input validation is request-wide: returning a partial 200 after one
     // malformed item would hide the caller-fixable error and make native and
     // local execution disagree. Only a homogeneous INVALID_INPUT failure set
     // is translated; mixed worker failures retain the existing error handling.
-    if let Some(message) = unanimous_worker_error_message(&errors, INVALID_INPUT_ERROR_CODE) {
+    if let Some(message) = (!whole_batch)
+        .then(|| unanimous_worker_error_message(&errors, INVALID_INPUT_ERROR_CODE))
+        .flatten()
+    {
         telemetry::record_rejected_request(
             state.demand_tracker.as_ref(),
             physical_lane,
@@ -4994,8 +5001,7 @@ async fn queue_mode_proxy(
         return build_invalid_input_response(&message);
     }
 
-    let whole_batch = request_extensions.get::<WholeBatch>().is_some();
-    if (successful.is_empty() || whole_batch) && !errors.is_empty() {
+    if successful.is_empty() && !errors.is_empty() && !whole_batch {
         if let Some(code) = unanimous_client_error_code(&errors) {
             let first_msg = errors
                 .first()
@@ -5062,19 +5068,6 @@ async fn queue_mode_proxy(
                 longest_worker_retry_after(&errors),
             );
         }
-        if let Some((code, failure)) = whole_batch
-            .then(|| whole_batch_retryable_failure(&errors))
-            .flatten()
-        {
-            return build_retryable_error_response(
-                code,
-                failure
-                    .error
-                    .as_deref()
-                    .unwrap_or("Worker reported a retryable error"),
-                longest_worker_retry_after(&errors),
-            );
-        }
         if let Some((status, code)) = unanimous_terminal_client_error(&errors) {
             let first_msg = errors
                 .first()
@@ -5128,7 +5121,11 @@ async fn queue_mode_proxy(
 
     let status: u16 = 200;
 
-    let resp_body = build_queue_success_body(endpoint, display_model, &successful, use_msgpack);
+    let resp_body = if whole_batch {
+        whole_batch_body(display_model, &results, &successful)
+    } else {
+        build_queue_success_body(endpoint, display_model, &successful, use_msgpack)
+    };
 
     // §10 spine: emit at INFO so there is ONE greppable per-request success line
     // (carrying request_id) at the prod default RUST_LOG=info — the log anchor
@@ -11174,29 +11171,6 @@ fn retryable_error_code(code: &str) -> Option<&'static str> {
     }
 }
 
-/// For a [`WholeBatch`] request whose failed items are all retryable, though
-/// not with one code: the failure whose retry delay is longest, so the retry it
-/// asks for waits out every item's cause. `None` if any failure is terminal.
-fn whole_batch_retryable_failure<'a>(
-    errors: &[&'a publisher::WorkResult],
-) -> Option<(&'static str, &'a publisher::WorkResult)> {
-    let mut failures = Vec::with_capacity(errors.len());
-    for result in errors {
-        let code = retryable_error_code(result.error_code.as_deref()?)?;
-        let hint = result
-            .retry_after_s
-            .and_then(|value| u16::try_from(value).ok());
-        let delay = worker_error_retry_after(code, hint)
-            .and_then(|(seconds, _)| seconds.parse::<u64>().ok())
-            .unwrap_or(0);
-        failures.push((delay, code, *result));
-    }
-    failures
-        .into_iter()
-        .max_by_key(|(delay, _, _)| *delay)
-        .map(|(_, code, result)| (code, result))
-}
-
 fn unanimous_retryable_error_code(errors: &[&publisher::WorkResult]) -> Option<&'static str> {
     let first = errors.first()?.error_code.as_deref()?;
     let canonical = retryable_error_code(first)?;
@@ -12191,6 +12165,39 @@ fn aggregate_result_usage(successful: &[&publisher::WorkResult]) -> Option<Value
         );
     }
     Some(Value::Object(usage))
+}
+
+/// A [`WholeBatch`] extract reply: every item in input order, a failed one as
+/// `{"error": {"code", "message"}}` in its slot.
+fn whole_batch_body(
+    model: &str,
+    results: &[publisher::WorkResult],
+    successful: &[&publisher::WorkResult],
+) -> Vec<u8> {
+    let mut ordered: Vec<&publisher::WorkResult> = results.iter().collect();
+    ordered.sort_by_key(|result| result.item_index);
+    let items: Vec<Value> = ordered
+        .into_iter()
+        .map(|result| {
+            if !result.success {
+                return json!({"error": {"code": result.error_code, "message": result.error}});
+            }
+            match rmp_serde::from_slice::<rmpv::Value>(&result.result_msgpack) {
+                Ok(value) => rmpv_to_response_json(value),
+                Err(err) => result_decode_error_value(
+                    result,
+                    format!("failed to decode result_msgpack: {err}"),
+                ),
+            }
+        })
+        .collect();
+    let mut response = Map::new();
+    response.insert("model".to_string(), json!(model));
+    response.insert("items".to_string(), Value::Array(items));
+    if let Some(usage) = aggregate_result_usage(successful) {
+        response.insert("usage".to_string(), usage);
+    }
+    serde_json::to_vec(&response).unwrap_or_default()
 }
 
 fn build_queue_success_body(

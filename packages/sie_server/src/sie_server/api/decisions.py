@@ -45,6 +45,22 @@ RETRYABLE_ITEM_CODES = frozenset(
     {"RESOURCE_EXHAUSTED", "MODEL_LOADING", "LORA_LOADING", "QUEUE_FULL", "transport_failure", VERSION_CONFLICT}
 )
 PROBABILITY_TOLERANCE = 1e-4
+# The status of any other worker failure, as the gateway's worker error table maps it; else 500.
+TERMINAL_ITEM_STATUS = {
+    "invalid_request": 400,
+    "unsupported_field": 400,
+    "context_exceeded": 400,
+    "PAYLOAD_TOO_LARGE": 413,
+    "cancelled": 408,
+    "rate_limit_exceeded": 429,
+    "COLD_START_RATE_LIMITED": 429,
+    "MODEL_LOAD_FAILED": 502,
+}
+
+
+def failure_status(code: str) -> int:
+    """The HTTP status of a request failed by a worker failure with ``code``."""
+    return 503 if code in RETRYABLE_ITEM_CODES else TERMINAL_ITEM_STATUS.get(code, 500)
 
 
 def _part_schema(kind: str, field: str) -> dict[str, Any]:
@@ -731,11 +747,11 @@ async def _fixed_decisions(request: FixedRequest, http_request: Request, x_machi
             400, {"message": exc.message, "type": "invalid_request_error", "param": exc.param, "code": exc.code}
         ) from exc
     except ItemFailedError as exc:
-        retryable = exc.code in RETRYABLE_ITEM_CODES
+        status_code = failure_status(exc.code)
         raise HTTPException(
-            503 if retryable else 500,
+            status_code,
             {"message": exc.message, "type": "server_error", "param": None, "code": exc.code},
-            headers={"Retry-After": "1"} if retryable else None,
+            headers={"Retry-After": "1"} if exc.code in RETRYABLE_ITEM_CODES else None,
         ) from exc
     except (ArithmeticError, AttributeError, LookupError, TypeError, ValueError) as exc:
         raise HTTPException(

@@ -137,7 +137,7 @@ def test_shared_fixed_question_contract(case):
     if "failed" in case:
         with pytest.raises(decisions.ItemFailedError) as failed:
             decisions.response_from_extract(case["native_results"], request, case["input_tokens"])
-        status = 503 if failed.value.code in decisions.RETRYABLE_ITEM_CODES else 500
+        status = decisions.failure_status(failed.value.code)
         assert {"status": status, "code": failed.value.code, "message": failed.value.message} == case["failed"]
         return
     response = decisions.response_from_extract(case["native_results"], request, case["input_tokens"])

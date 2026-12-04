@@ -947,12 +947,7 @@ async fn fixed_decisions(
     let oversized: Vec<Option<Value>> = request
         .items
         .iter()
-        .map(|item| {
-            request
-                .batch
-                .then(|| oversize_error(item, state.config.max_item_text_bytes))
-                .flatten()
-        })
+        .map(|item| oversize_error(item, state.config.max_item_text_bytes))
         .collect();
     let sent: Vec<&Value> = request
         .items
@@ -968,8 +963,10 @@ async fn fixed_decisions(
             .map_or(resolved, |(_, model)| model);
         let display_model = parsed["model"].as_str().unwrap_or(model);
         let options = Value::Object(options.clone());
-        if let Some(refusal) =
-            super::proxy::routing_header_refusal(&state, &parts.headers, "extract").or_else(|| {
+        // The native path's refusals, in its order.
+        let refusal = super::proxy::invalid_remote_header_response("extract", &parts.headers)
+            .or_else(|| super::proxy::routing_header_refusal(&state, &parts.headers, "extract"))
+            .or_else(|| {
                 super::proxy::undeclared_lora_refusal(
                     &state,
                     "extract",
@@ -977,16 +974,20 @@ async fn fixed_decisions(
                     display_model,
                     Some(&options),
                 )
-            })
-        {
+            });
+        if let Some(refusal) = refusal {
             return translate_response(systemone::translate_error(refusal).await, &[]).await;
         }
-        if let Err(message) = super::serving_disclosure::remote_forbidden(&parts.headers) {
+        // A single input refuses the request, as sie-server does.
+        if !request.batch {
+            let message = oversized[0].as_ref().map_or("", |error| {
+                error["error"]["message"].as_str().unwrap_or_default()
+            });
             return api_error(
                 StatusCode::BAD_REQUEST,
                 message,
-                Some("X-SIE-Remote"),
-                "INVALID_INPUT",
+                Some("input"),
+                "invalid_request",
             );
         }
         (HeaderMap::new(), json!({"items": []}))
@@ -1006,7 +1007,17 @@ async fn fixed_decisions(
         .await;
         match dispatched {
             Ok(result) => result,
-            Err(response) => return translate_response(response, &[]).await,
+            Err(response) => {
+                // A retryable failure keeps a retry hint, as sie-server sends.
+                let mut response = translate_response(response, &[]).await;
+                if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+                    response
+                        .headers_mut()
+                        .entry(header::RETRY_AFTER)
+                        .or_insert(HeaderValue::from_static("1"));
+                }
+                return response;
+            }
         }
     };
     let mut carrier = Response::new(Body::empty());
@@ -1872,19 +1883,37 @@ profiles:
             json!({"answers": [{"type": "predicate", "name": "spam", "probability": 0.25}]})
         );
         assert_eq!(gateway.dispatcher.dispatched().len(), 1);
-        let mut all_over = request(json!({
-            "model": "acme/policy",
-            "inputs": [{"input": "\u{20ac}".repeat(MAX_FIELD_CHARS + 1)}],
-            "questions": [{"type": "predicate", "name": "spam"}],
-        }));
-        for value in ["forbid", "forbid"] {
-            all_over
-                .headers_mut()
-                .append("x-sie-remote", HeaderValue::from_static(value));
+        // A bad X-SIE-Remote gets the same refusal whether or not any input dispatches.
+        let mut refusals = Vec::new();
+        for input in ["hi".to_string(), "\u{20ac}".repeat(MAX_FIELD_CHARS + 1)] {
+            let mut call = request(json!({
+                "model": "acme/policy",
+                "inputs": [{"input": input}],
+                "questions": [{"type": "predicate", "name": "spam"}],
+            }));
+            for value in ["forbid", "forbid"] {
+                call.headers_mut()
+                    .append("x-sie-remote", HeaderValue::from_static(value));
+            }
+            let response = proxy_decisions(State(Arc::clone(&gateway.state)), call).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            refusals.push(body_json(response).await["error"].clone());
         }
-        let response = proxy_decisions(State(Arc::clone(&gateway.state)), all_over).await;
+        assert_eq!(refusals[0], refusals[1]);
+        assert_eq!(gateway.dispatcher.dispatched().len(), 1);
+        // A single input over the limit refuses the request, naming the input.
+        let single = json!({
+            "model": "acme/policy",
+            "input": "\u{20ac}".repeat(MAX_FIELD_CHARS + 1),
+            "questions": [{"type": "predicate", "name": "spam"}],
+        });
+        let response = proxy_decisions(State(Arc::clone(&gateway.state)), request(single)).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(body_json(response).await["error"]["param"], "X-SIE-Remote");
+        let error = body_json(response).await["error"].clone();
+        assert_eq!(
+            (error["param"].clone(), error["code"].clone()),
+            (json!("input"), json!("invalid_request"))
+        );
         assert_eq!(gateway.dispatcher.dispatched().len(), 1);
         assert!(oversize_error(&json!({"text": "hi"}), 2).is_none());
         assert_eq!(
@@ -1948,6 +1977,45 @@ profiles:
     }
 
     #[tokio::test]
+    async fn an_input_the_worker_refuses_as_a_failed_item_answers_in_its_slot() {
+        let gateway = TestGateway::new(&[FIXED_QUESTION_MODEL]).await;
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &["acme/policy"])
+            .await;
+        gateway.dispatcher.return_extract_data(json!({
+            "question_0": {"type": "noul", "noul": 0.25},
+        }));
+        gateway
+            .dispatcher
+            .fail_extract_item(0, "INPUT_TOO_LONG", "the input is too long");
+        let body = json!({
+            "model": "acme/policy",
+            "inputs": [{"input": "a"}, {"input": "b"}],
+            "questions": [{"type": "predicate", "name": "spam"}],
+        });
+        let response = proxy_decisions(State(Arc::clone(&gateway.state)), request(body)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let results = body_json(response).await["results"].clone();
+        assert_eq!(
+            results[0],
+            json!({"error": {"message": "the input is too long", "code": "INPUT_TOO_LONG"}})
+        );
+        assert_eq!(results[1]["answers"][0]["probability"], 0.25);
+        let single = json!({
+            "model": "acme/policy",
+            "input": "a",
+            "questions": [{"type": "predicate", "name": "spam"}],
+        });
+        let response = proxy_decisions(State(Arc::clone(&gateway.state)), request(single)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = body_json(response).await["error"].clone();
+        assert_eq!(
+            (error["param"].clone(), error["code"].clone()),
+            (json!("input"), json!("INPUT_TOO_LONG"))
+        );
+    }
+
+    #[tokio::test]
     async fn a_retryable_failure_of_one_batch_input_fails_the_request_with_its_retry() {
         let gateway = TestGateway::new(&[FIXED_QUESTION_MODEL]).await;
         gateway
@@ -1975,9 +2043,26 @@ profiles:
             .fail_extract_item(2, "QUEUE_FULL", "the queue is full");
         let mut mixed = body;
         mixed["inputs"] = json!([{"input": "a"}, {"input": "b"}, {"input": "c"}]);
-        let response = proxy_decisions(State(Arc::clone(&gateway.state)), request(mixed)).await;
+        let response =
+            proxy_decisions(State(Arc::clone(&gateway.state)), request(mixed.clone())).await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(response.headers().contains_key(header::RETRY_AFTER));
+        assert_eq!(
+            body_json(response).await["error"]["code"],
+            "RESOURCE_EXHAUSTED"
+        );
+        // A terminal failure outranks the retryable ones before it.
+        gateway
+            .dispatcher
+            .fail_extract_item(3, "inference_error", "engine connection reset");
+        mixed["inputs"] = json!([{"input": "a"}, {"input": "b"}, {"input": "c"}, {"input": "d"}]);
+        let response = proxy_decisions(State(Arc::clone(&gateway.state)), request(mixed)).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!response.headers().contains_key(header::RETRY_AFTER));
+        assert_eq!(
+            body_json(response).await["error"]["code"],
+            "inference_error"
+        );
     }
 
     #[derive(Clone)]
