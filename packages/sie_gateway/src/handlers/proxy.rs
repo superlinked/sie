@@ -1847,53 +1847,35 @@ fn engine_pin_refusal(headers: &HeaderMap, endpoint: &str) -> Option<Response> {
     ))
 }
 
-/// The refusal `endpoint` answers for `model` when `X-SIE-MACHINE-PROFILE` /
-/// `X-SIE-Pool` are malformed, conflict with each other or with the model's
-/// pool, or name an unconfigured profile, for a route that answers without
-/// dispatching.
-pub(crate) async fn routing_header_refusal(
+/// The routing refusal a native `endpoint` request for `model` gets before it
+/// is dispatched: the same resolver (engine pin, profile and pool headers,
+/// model pool, bundle), then an unconfigured profile and an unknown pool, for
+/// a route that answers without dispatching.
+pub(crate) async fn routing_refusal(
     state: &AppState,
     headers: &HeaderMap,
+    ext: &Extensions,
     model: &str,
     endpoint: &str,
 ) -> Option<Response> {
-    if let Some(refusal) = engine_pin_refusal(headers, endpoint) {
-        return Some(refusal);
-    }
-    let (param, message) = match resolve_profile_and_pool(state, headers, model).await {
-        Ok(route) if !route.gpu_configured => {
-            return Some(gpu_not_configured_response(state, &route.gpu))
-        }
-        Ok(route) => {
-            if queue_pool_for_request(Some(&state.pool_manager), &route.pool_name)
-                .await
-                .is_some()
-            {
-                return None;
-            }
-            return Some(build_pool_not_found_response_for_surface(
-                &normalize_pool_name(&route.pool_name),
-                provisioning_surface_for_endpoint(endpoint),
-            ));
-        }
-        Err(ProfilePoolError::InvalidHeader { header }) => {
-            (header, format!("{header} header must be valid UTF-8"))
-        }
-        Err(ProfilePoolError::InvalidPool) => (
-            "pool",
-            "Invalid pool name: only [A-Za-z0-9_-] are allowed (max 128 chars)".to_string(),
-        ),
-        Err(ProfilePoolError::PoolMismatch { message }) => ("pool", message),
+    let uri = compatibility_model_uri(endpoint, model).ok()?;
+    let routing = match resolve_routing(state, headers, ext, uri.path(), endpoint, None).await {
+        Ok(routing) => routing,
+        Err(response) => return Some(*response),
     };
-    Some(endpoint_error_response(
-        endpoint,
-        StatusCode::BAD_REQUEST,
-        err_code::INVALID_REQUEST,
-        oai_type::INVALID_REQUEST,
-        oai_code::INVALID_REQUEST,
-        Some(param),
-        message,
-    ))
+    if !routing.gpu_configured {
+        return Some(gpu_not_configured_response(state, &routing.gpu));
+    }
+    if queue_pool_for_request(Some(&state.pool_manager), &routing.pool_name)
+        .await
+        .is_none()
+    {
+        return Some(build_pool_not_found_response_for_surface(
+            &normalize_pool_name(&routing.pool_name),
+            provisioning_surface_for_endpoint(endpoint),
+        ));
+    }
+    None
 }
 
 /// Resolve the machine-profile + pool routing carried by the request headers.

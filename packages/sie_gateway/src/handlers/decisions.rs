@@ -986,9 +986,11 @@ async fn fixed_decisions(
         let display_model = parsed["model"].as_str().unwrap_or(model);
         let options = Value::Object(options.clone());
         // The native path's refusals, in its order.
+        let mut ext = parts.extensions.clone();
+        ext.insert(super::proxy::CompatibilityRoute);
         let refusal = super::proxy::invalid_remote_header_response("extract", &parts.headers)
             .or(
-                super::proxy::routing_header_refusal(&state, &parts.headers, model, "extract")
+                super::proxy::routing_refusal(&state, &parts.headers, &ext, resolved, "extract")
                     .await,
             )
             .or_else(|| {
@@ -1153,9 +1155,11 @@ async fn fixed_decisions(
         (status = 401, description = "Missing or invalid bearer token"),
         (status = 404, description = "Model not found", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 413, description = "Request body too large, or a fixed-question input whose worker result exceeded the transport limit (PAYLOAD_TOO_LARGE)", body = crate::openapi::OpenAIErrorEnvelope),
+        (status = 408, description = "A fixed-question input's worker request was cancelled (cancelled)", body = crate::openapi::OpenAIErrorEnvelope),
+        (status = 429, description = "A fixed-question input's worker was rate limited (rate_limit_exceeded, COLD_START_RATE_LIMITED)", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 500, description = "Invalid model result or a failed inference", body = crate::openapi::OpenAIErrorEnvelope),
-        (status = 502, description = "Model load failed", body = crate::openapi::OpenAIErrorEnvelope),
-        (status = 503, description = "Model loading, capacity exhausted, or a fixed-question request answered by two checkpoint versions during a rollout (MODEL_VERSION_CONFLICT); Retry-After at most 60 seconds", body = crate::openapi::OpenAIErrorEnvelope)
+        (status = 502, description = "Model load failed (MODEL_LOAD_FAILED)", body = crate::openapi::OpenAIErrorEnvelope),
+        (status = 503, description = "Model loading, capacity exhausted, or a fixed-question request whose answers came from two checkpoint versions, or from versioned and unversioned weights, during a rollout (MODEL_VERSION_CONFLICT); Retry-After at most 60 seconds", body = crate::openapi::OpenAIErrorEnvelope)
     )
 )]
 pub async fn proxy_decisions(State(state): State<Arc<AppState>>, req: Request) -> Response {
@@ -2198,6 +2202,29 @@ profiles:
             "{:?}",
             refusals[0].1
         );
+        assert_eq!(refusals[0], refusals[1]);
+        assert!(gateway.dispatcher.dispatched().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_engine_no_bundle_provides_is_refused_whether_or_not_inputs_dispatch() {
+        let gateway = TestGateway::new(&[FIXED_QUESTION_MODEL]).await;
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &["acme/policy"])
+            .await;
+        let mut refusals = Vec::new();
+        for input in ["hi".to_string(), "\u{20ac}".repeat(MAX_FIELD_CHARS + 1)] {
+            let mut call = request(json!({
+                "model": "acme/policy",
+                "inputs": [{"input": input}],
+                "questions": [{"type": "predicate", "name": "spam"}],
+            }));
+            call.headers_mut()
+                .insert("x-sie-engine", HeaderValue::from_static("candle"));
+            let response = proxy_decisions(State(Arc::clone(&gateway.state)), call).await;
+            refusals.push((response.status(), body_json(response).await));
+        }
+        assert_ne!(refusals[0].0, StatusCode::OK, "{:?}", refusals[0].1);
         assert_eq!(refusals[0], refusals[1]);
         assert!(gateway.dispatcher.dispatched().is_empty());
     }

@@ -1455,12 +1455,40 @@
       },
       "DecisionRequest": {
         "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "required": [
+                "segment"
+              ]
+            },
+            "then": {
+              "properties": {
+                "input": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "input": {
+                  "type": "array"
+                }
+              },
+              "required": [
+                "input"
+              ]
+            },
+            "then": {
+              "required": [
+                "questions"
+              ]
+            }
+          }
+        ],
         "description": "OpenAI-compatible text decisions. Unsupported fields are rejected.",
-        "if": {
-          "required": [
-            "segment"
-          ]
-        },
         "oneOf": [
           {
             "not": {
@@ -1535,13 +1563,6 @@
         "required": [
           "model"
         ],
-        "then": {
-          "properties": {
-            "input": {
-              "type": "string"
-            }
-          }
-        },
         "type": "object"
       },
       "DecisionResponse": {
@@ -7152,6 +7173,16 @@
             },
             "description": "Model not found"
           },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "A fixed-question input's worker request was cancelled (cancelled)"
+          },
           "413": {
             "content": {
               "application/json": {
@@ -7161,6 +7192,16 @@
               }
             },
             "description": "Request body too large, or a fixed-question input whose worker result exceeded the transport limit (PAYLOAD_TOO_LARGE)"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "A fixed-question input's worker was rate limited (rate_limit_exceeded, COLD_START_RATE_LIMITED)"
           },
           "500": {
             "content": {
@@ -7187,7 +7228,7 @@
                 }
               }
             },
-            "description": "Model load failed",
+            "description": "Model load failed (MODEL_LOAD_FAILED)",
             "headers": {
               "X-SIE-Error-Code": {
                 "description": "SDK-stable gateway or worker error code",
@@ -7223,7 +7264,7 @@
                 }
               }
             },
-            "description": "Model loading, capacity exhausted, or a fixed-question request answered by two checkpoint versions during a rollout (MODEL_VERSION_CONFLICT); Retry-After at most 60 seconds",
+            "description": "Model loading, capacity exhausted, or a fixed-question request whose answers came from two checkpoint versions, or from versioned and unversioned weights, during a rollout (MODEL_VERSION_CONFLICT); Retry-After at most 60 seconds",
             "headers": {
               "Retry-After": {
                 "description": "Suggested retry delay in seconds, when retryable",

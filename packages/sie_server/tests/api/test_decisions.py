@@ -476,7 +476,8 @@ def test_batch_entries_and_results_are_typed_in_the_published_schema():
 def test_published_messages_take_only_the_fields_the_route_reads(message, valid):
     schema = decisions._inlined(decisions.DecisionRequest.model_json_schema())
     validator = jsonschema.Draft202012Validator(schema)
-    assert validator.is_valid({"model": "m", "input": [message]}) is valid
+    questions = [{"type": "predicate", "instructions": "x"}]
+    assert validator.is_valid({"model": "m", "input": [message], "questions": questions}) is valid
     try:
         decisions._input([message])
     except HTTPException:
@@ -490,9 +491,12 @@ def test_a_segmented_request_publishes_text_input_only():
     schema = decisions._inlined(decisions.DecisionRequest.model_json_schema())
     validator = jsonschema.Draft202012Validator(schema)
     messages = [{"role": "user", "content": "x"}]
-    assert validator.is_valid({"model": "m", "input": messages})
-    assert not validator.is_valid({"model": "m", "input": messages, "segment": "chat"})
+    questions = [{"type": "predicate", "instructions": "x"}]
+    assert validator.is_valid({"model": "m", "input": messages, "questions": questions})
+    assert not validator.is_valid({"model": "m", "input": messages})
+    assert not validator.is_valid({"model": "m", "input": messages, "questions": questions, "segment": "chat"})
     assert validator.is_valid({"model": "m", "input": "x", "segment": "chat"})
+    assert validator.is_valid({"model": "m", "input": "x"})
 
 
 def test_the_published_request_takes_only_the_fields_the_route_reads():

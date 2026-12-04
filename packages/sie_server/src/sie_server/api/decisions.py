@@ -100,6 +100,17 @@ MESSAGE_SCHEMA: dict[str, Any] = {
 }
 
 
+# A segment belongs to a fixed-question model, which reads text only; a message list belongs to
+# a model that reads explicit questions. The gateway publishes the same rules.
+DECISION_REQUEST_RULES: list[dict[str, Any]] = [
+    {"if": {"required": ["segment"]}, "then": {"properties": {"input": {"type": "string"}}}},
+    {
+        "if": {"required": ["input"], "properties": {"input": {"type": "array"}}},
+        "then": {"required": ["questions"]},
+    },
+]
+
+
 def _request_schema(schema: dict[str, Any]) -> None:
     """Publish the optional request fields as non-null, with exactly one of ``input`` and ``inputs``."""
     for name in ("input", "inputs", "segment", "questions"):
@@ -110,9 +121,7 @@ def _request_schema(schema: dict[str, Any]) -> None:
     for option in schema["properties"]["input"]["anyOf"]:
         if option.get("type") == "array":
             option.update(minItems=1, maxItems=MAX_MESSAGES, items=MESSAGE_SCHEMA)
-    # A segment belongs to a fixed-question model, which reads text only.
-    schema["if"] = {"required": ["segment"]}
-    schema["then"] = {"properties": {"input": {"type": "string"}}}
+    schema["allOf"] = DECISION_REQUEST_RULES
     schema["oneOf"] = [
         {"required": ["input"], "not": {"required": ["inputs"]}},
         {"required": ["inputs"], "not": {"anyOf": [{"required": ["input"]}, {"required": ["segment"]}]}},
@@ -805,10 +814,19 @@ def _translate_error(error: HTTPException) -> HTTPException:
                 "(PAYLOAD_TOO_LARGE)"
             )
         },
+        408: {"description": "A fixed-question input's worker request was cancelled (cancelled)"},
+        429: {
+            "description": (
+                "A fixed-question input's worker was rate limited (rate_limit_exceeded, COLD_START_RATE_LIMITED)"
+            )
+        },
+        500: {"description": "Invalid model result or a failed inference"},
+        502: {"description": "Model load failed (MODEL_LOAD_FAILED)"},
         503: {
             "description": (
-                "Model loading, capacity exhausted, or a fixed-question request answered by two checkpoint versions "
-                "during a rollout (MODEL_VERSION_CONFLICT)"
+                "Model loading, capacity exhausted, or a fixed-question request whose answers came from two "
+                "checkpoint versions, or from versioned and unversioned weights, during a rollout "
+                "(MODEL_VERSION_CONFLICT)"
             )
         },
     },

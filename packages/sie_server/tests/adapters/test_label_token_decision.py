@@ -537,6 +537,8 @@ def test_classification_labels_score_the_named_labels_at_their_positions(checkpo
     ]
     with pytest.raises(InvalidInputError, match="hypothesis_template"):
         adapter.extract(item, labels=["spam"], options={"hypothesis_template": "about {}"})
+    with pytest.raises(InvalidInputError, match="multi_label must be a boolean"):
+        adapter.extract(item, labels=["spam"], options={"multi_label": None})
     with pytest.raises(InvalidInputError, match="no exclusive choice"):
         adapter.extract(item, labels=["violence", "spam"], options={"multi_label": False})
     assert adapter.extract(item, labels=["spam"], options={"multi_label": False}).classifications
@@ -549,3 +551,14 @@ def test_a_reload_without_a_scoring_config_drops_the_previous_one(scored, checkp
     assert (adapter.version, adapter._segments is not None) == ("policy-2026-12-01", True)
     adapter._configure(checkpoint.path)
     assert (adapter.version, adapter._segments, adapter._calibration) == (None, None, adapter._yaml_calibration_values)
+
+
+def test_an_unsegmented_model_scores_a_state_and_ignores_other_metadata(checkpoint, monkeypatch):
+    adapter, _ = loaded(checkpoint, monkeypatch, none_label=" NONE")
+    schema = {"q": {"type": "noul", "name": "spam"}}
+    by_text = adapter.extract([Item(text="hello")], output_schema=schema).data[0]["q"]["noul"]
+    by_state = adapter.extract([Item(metadata={"state": "hello"})], output_schema=schema).data[0]["q"]["noul"]
+    traced = adapter.extract([Item(text="hello", metadata={"trace_id": "1"})], output_schema=schema).data[0]["q"]
+    assert by_state == by_text == traced["noul"]
+    refused = adapter.extract([Item(metadata={"state": [{"role": "user", "content": "x"}]})], output_schema=schema)
+    assert refused.data[0]["q"]["type"] == "input_error"

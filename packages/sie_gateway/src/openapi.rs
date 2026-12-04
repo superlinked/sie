@@ -370,9 +370,15 @@ fn apply_gateway_openapi_overrides(value: &mut Value) {
         .and_then(|schemas| schemas.get_mut("DecisionRequest"))
     {
         request["oneOf"] = decision_input_shapes();
-        // A segment belongs to a fixed-question model, which reads text only.
-        request["if"] = json!({"required": ["segment"]});
-        request["then"] = json!({"properties": {"input": {"type": "string"}}});
+        // A segment belongs to a fixed-question model, which reads text only; a
+        // message list belongs to a model that reads explicit questions.
+        request["allOf"] = json!([
+            {"if": {"required": ["segment"]}, "then": {"properties": {"input": {"type": "string"}}}},
+            {
+                "if": {"required": ["input"], "properties": {"input": {"type": "array"}}},
+                "then": {"required": ["questions"]}
+            }
+        ]);
     }
     if let Some(shapes) = value
         .get_mut("components")
@@ -4163,12 +4169,8 @@ mod tests {
         assert_eq!(messages["items"], server_messages["items"]);
         let server_request = &server["paths"]["/v1/decisions"]["post"]["requestBody"]["content"]
             ["application/json"]["schema"];
-        for key in ["if", "then"] {
-            assert_eq!(
-                schemas["DecisionRequest"][key], server_request[key],
-                "{key}"
-            );
-        }
+        assert!(server_request["allOf"].is_array());
+        assert_eq!(schemas["DecisionRequest"]["allOf"], server_request["allOf"]);
         assert_eq!(
             schemas["DecisionBatchResponse"]["properties"]["results"]["minItems"],
             json!(1)
