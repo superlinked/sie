@@ -9,6 +9,7 @@ from uuid import uuid4
 
 import requests
 import torch
+from requests.adapters import HTTPAdapter
 
 from sie_server.adapters._checkpoint import resolve_checkpoint
 from sie_server.adapters._spec import AdapterSpec
@@ -119,6 +120,8 @@ class SGLangDecisionAdapter(DecisionBatchAdapter):
             self._engine.load(device)
             self._session = requests.Session()
             self._session.trust_env = False
+            pool = max(10, self.max_concurrent_dispatch())
+            self._session.mount("http://", HTTPAdapter(pool_connections=pool, pool_maxsize=pool))
         except BaseException:
             self.unload()
             raise

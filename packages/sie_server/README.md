@@ -144,7 +144,9 @@ LM fine-tuned so that the next-token logits of a few label tokens after a fixed
 prompt score a fixed set of policies. It runs on the `sglang-cu130` bundle and
 scores every label of an input in one forward; an `extract` batch is one engine
 call, bounded by the profile's `max_forward_tokens` (the engine's own
-`--max-prefill-tokens` can be set in `extra_launch_args`). The worker sends
+`--max-prefill-tokens` can be set in `extra_launch_args`), and
+`max_concurrent_dispatch` lets the worker keep several batches in flight so the
+engine does not idle between them. The worker sends
 batches of every size up to that bound before it reports ready.
 
 The model YAML holds what does not change between retrains:

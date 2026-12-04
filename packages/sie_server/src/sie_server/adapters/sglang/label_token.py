@@ -16,7 +16,9 @@ Model YAML (``adapter_options.loadtime``):
   The engine returns log-probabilities, not raw logits, so a label's margin is taken
   against the other labels (softmax) or against ``none_label`` (sigmoid);
 - ``calibration``: optional ``{name: {scale, bias}}``; a label's probability becomes
-  ``sigmoid(scale * z + bias)``, where ``z`` is the log-odds of its uncalibrated probability.
+  ``sigmoid(scale * z + bias)``, where ``z`` is the log-odds of its uncalibrated probability;
+- ``max_concurrent_dispatch``: ``extract`` batches the worker may have in flight at once
+  (default 1).
 
 Values refitted on every retrain live with the weights, in the checkpoint's
 ``decision_config.json`` (``format_id: label-token-scoring-v1``):
@@ -101,6 +103,7 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         none_label: str | None = None,
         scoring: str = "softmax",
         calibration: dict[str, dict[str, float]] | None = None,
+        max_concurrent_dispatch: int = 1,
         **kwargs: Any,
     ) -> None:
         if not isinstance(prompt_template, str) or prompt_template.count(_TEXT) != 1:
@@ -124,6 +127,8 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         if scoring == "softmax" and len(tokens) < 2:
             raise ValueError("softmax scoring needs at least two label tokens, none_label included")
         configured = _calibration({} if calibration is None else calibration, tuple(labels))
+        if type(max_concurrent_dispatch) is not int or max_concurrent_dispatch < 1:
+            raise ValueError("max_concurrent_dispatch must be a positive integer")
         if "temperatures" in kwargs or "structured_noul" in kwargs:
             raise ValueError("Label-token decisions do not take KnowLine temperatures or structured_noul")
         super().__init__(model_name_or_path, **kwargs)
@@ -131,11 +136,20 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         self._label_names = tuple(labels)
         self._label_tokens_text = tuple(tokens)
         self._scoring = scoring
+        self._max_concurrent_dispatch = max_concurrent_dispatch
         self._has_none = none_label is not None
         self._yaml_calibration = calibration is not None
         self._calibration = configured
         self._version: str | None = None
         self._segments: dict[str, frozenset[str]] | None = None
+
+    def max_concurrent_dispatch(self) -> int:
+        """Batches the worker may have in flight to the engine at once.
+
+        SGLang batches continuously, so while one batch waits on its round trip the next can
+        already run; with one batch at a time the engine idles between batches.
+        """
+        return self._max_concurrent_dispatch
 
     @property
     def version(self) -> str | None:

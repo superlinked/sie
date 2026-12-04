@@ -67,6 +67,10 @@ class Engine:
     def __init__(self, model):
         self.model = model
         self.payloads = []
+        self.mounted = {}
+
+    def mount(self, prefix, adapter):
+        self.mounted[prefix] = adapter
 
     def post(self, url, *, json, timeout):
         _ = timeout
@@ -384,3 +388,19 @@ def test_a_profile_can_cap_the_engine_prefill_with_a_declared_flag(tmp_path):
     version = bundle.split("sglang: '==", 1)[1].split("'", 1)[0]
     declared = frozenset((root / f"conformance/engine-flags/sglang-{version}.txt").read_text().split())
     assert probe.undeclared_flags(argv, declared) == []
+
+
+def test_concurrent_dispatch_is_a_profile_option(checkpoint, monkeypatch):
+    assert (
+        SGLangLabelTokenAdapter(
+            "unused", prompt_template=TEMPLATE, labels=LABELS, none_label=" N"
+        ).max_concurrent_dispatch()
+        == 1
+    )
+    adapter, engine = loaded(checkpoint, monkeypatch, none_label=" NONE", max_concurrent_dispatch=16)
+    assert adapter.max_concurrent_dispatch() == 16
+    assert engine.mounted["http://"]._pool_maxsize == 16
+    assert adapter.max_loras_per_batch() is None
+    for value in (0, True, 1.5):
+        with pytest.raises(ValueError, match="max_concurrent_dispatch"):
+            SGLangLabelTokenAdapter("unused", prompt_template=TEMPLATE, labels=LABELS, max_concurrent_dispatch=value)
