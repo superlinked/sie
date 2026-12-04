@@ -1615,11 +1615,17 @@ def _aliases_broken_by_profiles(
 
     A bare ``model_id`` target routes through the ``default`` profile.
     """
-    declared = {str(name).lower() for name in (config.get("profiles") or {})}
+    profile_names = [str(name) for name in (config.get("profiles") or {})]
+    declared = {name.lower() for name in profile_names}
     broken = []
     for alias, target in _aliases_targeting(model_registry, aliases, model_id).items():
         name = parse_model_spec(target)[1]
-        profile = "default" if name.lower() == model_id.lower() else _alias_profile(model_registry, model_id, name)
+        if name.lower() == model_id.lower():
+            # The bare id routes only through the profile named exactly `default`.
+            if "default" not in profile_names:
+                broken.append(alias)
+            continue
+        profile = _alias_profile(model_registry, model_id, name)
         if profile is not None and profile not in declared:
             broken.append(alias)
     return sorted(broken)

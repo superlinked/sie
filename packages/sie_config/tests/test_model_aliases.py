@@ -267,12 +267,13 @@ def test_a_model_id_with_a_colon_is_not_a_profile_of_its_prefix(root: Path) -> N
 def test_a_replacement_cannot_drop_the_default_profile_of_a_bare_alias_target(root: Path) -> None:
     client = _client(root)
     client.put("/v1/configs/aliases/acme/classifier", json={"target": "acme/classifier-v2"})
-    only_fast = yaml.safe_dump({"sie_id": "acme/classifier-v2", "profiles": {"fast": {"adapter_path": ADAPTER}}})
+    for profile in ("fast", "DEFAULT"):
+        replacement = yaml.safe_dump({"sie_id": "acme/classifier-v2", "profiles": {profile: {"adapter_path": ADAPTER}}})
 
-    refused = client.put("/v1/configs/models/acme/classifier-v2", content=only_fast)
+        refused = client.put("/v1/configs/models/acme/classifier-v2", content=replacement)
 
-    assert refused.status_code == 409
-    assert refused.json()["detail"]["aliases"] == ["acme/classifier"]
+        assert refused.status_code == 409, profile
+        assert refused.json()["detail"]["aliases"] == ["acme/classifier"]
 
 
 @pytest.mark.parametrize("document", ["[]\n", "false\n", "0\n", "''\n"])
