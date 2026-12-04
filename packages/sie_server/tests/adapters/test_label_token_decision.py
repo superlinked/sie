@@ -503,3 +503,11 @@ def test_a_malformed_engine_label_entry_is_a_server_fault(checkpoint, monkeypatc
     monkeypatch.setattr(engine, "post", lambda *args, **kwargs: response)
     with pytest.raises(decision.EngineResponseError, match=r"malformed decision label entry|non-integer"):
         adapter._label_logprobs([row], [[1]])
+
+
+def test_a_label_outside_the_segment_is_left_out_of_its_classifications():
+    from sie_server.adapters.decision.classification import classifications
+
+    data = [{"0": {"type": "noul", "noul": 0.9}, "1": {"type": "not_applicable"}}]
+    rows = classifications(data, ["spam", "violence"], (SimpleNamespace(kind="noul"),))
+    assert rows == [[{"label": "spam", "score": 0.9}]]

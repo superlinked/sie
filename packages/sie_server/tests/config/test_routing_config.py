@@ -18,6 +18,7 @@ from sie_server.adapters._generation_base import GenerationAdapter, GenerationCh
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.config.model import ModelConfig
 from sie_server.config.routing import (
+    fixed_question_fallback_refusal,
     hybrid_equivalence_refusal,
     numerical_evidence_refusal,
     remote_output_refusal,
@@ -469,3 +470,18 @@ def test_queue_worker_accepts_hybrid_numerical_routing_without_evidence(
     validate_model_routing(config)
     assert numerical_evidence_refusal(config, device="cpu") is not None
     assert numerical_evidence_refusal(config, device=None) == "hybrid execution device is ambiguous"
+
+
+def test_a_fixed_question_model_cannot_fall_back() -> None:
+    labels = {"spam": " A", "harassment": " B"}
+    fixed = {
+        "adapter_path": "sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter",
+        "max_batch_tokens": 8192,
+        "adapter_options": {"loadtime": {"prompt_template": "Message: {text}\nLabel:", "labels": labels}},
+    }
+    config = ModelConfig.model_validate(hybrid(profiles={"default": fixed, "remote": remote_profile()}))
+    refusal = fixed_question_fallback_refusal(config)
+    assert refusal is not None
+    assert "cannot fall back" in refusal
+    with pytest.raises(ValueError, match="cannot fall back"):
+        validate_model_routing(config)

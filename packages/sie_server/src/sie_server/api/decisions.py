@@ -40,6 +40,7 @@ INPUT_ERROR_CODES = frozenset({ErrorCode.INPUT_TOO_LONG.value, ErrorCode.INVALID
 VERSION_CONFLICT = "MODEL_VERSION_CONFLICT"
 # The code a worker error without one is reported under: a server fault, not a refusal.
 MALFORMED_ERROR_CODE = "inference_error"
+ITEM_FAILED_MESSAGE = "the model failed to answer an input"
 RETRYABLE_ITEM_CODES = frozenset(
     {"RESOURCE_EXHAUSTED", "MODEL_LOADING", "LORA_LOADING", "QUEUE_FULL", "transport_failure", VERSION_CONFLICT}
 )
@@ -569,9 +570,9 @@ def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, 
     # any answers are compared.
     for result in results:
         failure = result.get("error")
-        if failure and str(failure.get("code") or MALFORMED_ERROR_CODE) not in INPUT_ERROR_CODES:
+        if failure is not None and str(failure.get("code") or MALFORMED_ERROR_CODE) not in INPUT_ERROR_CODES:
             raise ItemFailedError(
-                str(failure.get("code") or MALFORMED_ERROR_CODE), str(failure.get("message") or "invalid input")
+                str(failure.get("code") or MALFORMED_ERROR_CODE), str(failure.get("message") or ITEM_FAILED_MESSAGE)
             )
     versions: set[str] = set()
     unversioned = False
@@ -588,12 +589,14 @@ def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, 
         # workers; one response version must cover every answer.
         if versions and unversioned:
             raise ItemFailedError(VERSION_CONFLICT, "decision answers mix versioned and unversioned results")
-        failure = result.get("error") or systemone.input_error(result)
+        failure = result.get("error")
+        if failure is None:
+            failure = systemone.input_error(result)
         if failure is not None:
             code = str(failure.get("code") or MALFORMED_ERROR_CODE)
-            message = str(failure.get("message") or "invalid input")
             if code not in INPUT_ERROR_CODES:
-                raise ItemFailedError(code, message)
+                raise ItemFailedError(code, str(failure.get("message") or ITEM_FAILED_MESSAGE))
+            message = str(failure.get("message") or "invalid input")
             if not request.batch:
                 raise ItemRefusedError(code, message, "segment" if failure.get("param") == "segment" else "input")
             rendered.append({"error": {"message": message, "code": code}})
@@ -662,6 +665,8 @@ async def _fixed_decisions(request: FixedRequest, http_request: Request, x_machi
         results, tokens, headers = await systemone.decision_extract(
             http_request, x_machine_profile, request.model, dispatched, request.output_schema, request.lora
         )
+    if len(results) != len(dispatched):
+        raise HTTPException(500, {"message": "model returned an invalid decision result", "code": "INTERNAL_ERROR"})
     answered = iter(results)
     results = [oversized[index] if index in oversized else next(answered, {}) for index in range(len(items))]
     try:

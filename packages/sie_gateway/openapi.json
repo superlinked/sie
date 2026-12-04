@@ -1313,7 +1313,9 @@
             "type": "string"
           },
           {
-            "items": {},
+            "items": {
+              "type": "object"
+            },
             "maxItems": 4096,
             "minItems": 1,
             "type": "array"

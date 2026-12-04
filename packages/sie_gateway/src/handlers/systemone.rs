@@ -545,8 +545,12 @@ pub(crate) fn fixed_question_labels(
 ) -> Option<(String, Vec<String>)> {
     let (resolved, bundle) = resolve_model_and_bundle(state, model, ext).ok()?;
     let entry = state.model_registry.get_model_info(&resolved)?;
-    // The profile a request to this route runs on, with `extends` already applied.
-    let profile = entry.profile_configs.get(&entry.canonical_profile)?;
+    // The profile a request to this route runs on, `extends` applied. A profile
+    // variant (`model:profile`) keeps its effective profile under `default`.
+    let profile = entry
+        .profile_configs
+        .get("default")
+        .or_else(|| entry.profile_configs.get(&entry.canonical_profile))?;
     let module = profile.adapter_path.as_deref()?.split(':').next()?;
     if !FIXED_QUESTION_ADAPTER_MODULES.contains(&module) {
         return None;

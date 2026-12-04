@@ -345,6 +345,7 @@ fn apply_gateway_openapi_overrides(value: &mut Value) {
         for shape in shapes.iter_mut().filter(|shape| shape["type"] == "array") {
             shape["minItems"] = json!(1);
             shape["maxItems"] = json!(4096);
+            shape["items"] = json!({"type": "object"});
         }
     }
     if let Some(chunk) = value
@@ -4101,6 +4102,7 @@ mod tests {
             (messages["minItems"].clone(), messages["maxItems"].clone()),
             (json!(1), json!(4096))
         );
+        assert_eq!(messages["items"], json!({"type": "object"}));
         for shape in ["DecisionResponse", "DecisionBatchResponse"] {
             assert_eq!(
                 schemas[shape]["additionalProperties"],

@@ -334,7 +334,7 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         item's segment rather than its text names ``param: segment``.
         """
         output = super().extract(items, **kwargs)
-        if output.data is None or output.errors is None:
+        if output.data is None or output.errors is None or all(error is None for error in output.errors):
             return output
         questions = self._extract_questions(
             kwargs.get("labels"),

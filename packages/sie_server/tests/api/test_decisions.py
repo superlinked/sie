@@ -572,3 +572,28 @@ def test_version_is_published_as_an_optional_string():
         assert schema["properties"]["version"]["type"] == "string"
         assert "anyOf" not in schema["properties"]["version"]
         assert "version" not in schema["required"]
+
+
+def test_a_worker_error_without_a_code_or_message_reads_as_a_server_fault():
+    request = decisions.normalize_fixed_request({"model": "m", "input": "a"}, ("spam",))
+    with pytest.raises(decisions.ItemFailedError) as failed:
+        decisions.response_from_extract([{"data": {}, "error": {}}], request, 0)
+    assert (failed.value.code, failed.value.message) == ("inference_error", decisions.ITEM_FAILED_MESSAGE)
+
+
+def test_more_results_than_dispatched_inputs_is_a_server_fault(dispatch, monkeypatch):
+    fixed_model(dispatch)
+    monkeypatch.setattr("sie_server.types.inputs.MAX_ITEM_TEXT_BYTES", 8)
+
+    async def extract(*args, **kwargs):
+        answer = {"data": {"question_0": {"type": "noul", "noul": 0.5}}}
+        return [answer, answer], 0, {}
+
+    monkeypatch.setattr(systemone, "decision_extract", extract)
+    request = {
+        "model": "acme/decide",
+        "inputs": [{"input": "x" * 20}, {"input": "hello"}],
+        "questions": [{"type": "predicate", "name": "spam"}],
+    }
+    response = dispatch.client.post("/v1/decisions", json=request)
+    assert response.status_code == 500

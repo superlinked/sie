@@ -93,6 +93,26 @@ def numerical_evidence_refusal(
     return check(config, device=device, engine_config=engine_config)
 
 
+_FIXED_QUESTION_MODULE = "sie_server.adapters.sglang.label_token"
+
+
+def fixed_question_fallback_refusal(config: ModelConfig) -> str | None:
+    """Why a fixed-question model may not fall back to its routing profile, or ``None``.
+
+    Its requests carry the ``default`` profile's labels as their questions, and a remote
+    fallback profile cannot declare labels, so nothing shows it answers the same questions.
+    """
+    routing = config.routing
+    if routing is None or routing.fallback_profile is None:
+        return None
+    if config.resolve_profile("default").adapter_path.split(":", 1)[0] != _FIXED_QUESTION_MODULE:
+        return None
+    return (
+        f"Model '{config.sie_id}': a fixed-question model cannot fall back to '{routing.fallback_profile}', "
+        "whose labels cannot be checked against the default profile's"
+    )
+
+
 def validate_model_routing(
     config: ModelConfig, *, device: str | None = None, engine_config: EngineConfig | None = None
 ) -> None:
@@ -126,6 +146,6 @@ def validate_model_routing(
     elif refusal is not None and device is not None:
         reason = numerical_evidence_refusal(config, device=device, engine_config=engine_config)
         refusal = f"{refusal}: {reason}" if reason is not None else None
-    refusal = refusal or remote_output_refusal(config)
+    refusal = refusal or remote_output_refusal(config) or fixed_question_fallback_refusal(config)
     if refusal is not None:
         raise ValueError(refusal)

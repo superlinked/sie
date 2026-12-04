@@ -43,6 +43,7 @@ const VERSION_CONFLICT: &str = "MODEL_VERSION_CONFLICT";
 /// The code a worker error without one is reported under: a server fault, not
 /// a refusal of the input.
 const MALFORMED_ERROR_CODE: &str = "inference_error";
+const ITEM_FAILED_MESSAGE: &str = "the model failed to answer an input";
 const PROBABILITY_TOLERANCE: f64 = 1e-4;
 
 #[derive(Debug)]
@@ -593,7 +594,7 @@ fn response_from_fixed_extract(
                     .get("message")
                     .and_then(Value::as_str)
                     .filter(|message| !message.is_empty())
-                    .unwrap_or("invalid input");
+                    .unwrap_or(ITEM_FAILED_MESSAGE);
                 return Ok(FixedRendering::Failed(code.into(), message.into()));
             }
         }
@@ -648,11 +649,12 @@ fn response_from_fixed_extract(
             let message = failure
                 .get("message")
                 .and_then(Value::as_str)
-                .filter(|message| !message.is_empty())
-                .unwrap_or("invalid input");
+                .filter(|message| !message.is_empty());
             if !INPUT_ERROR_CODES.contains(&code) {
+                let message = message.unwrap_or(ITEM_FAILED_MESSAGE);
                 return Ok(FixedRendering::Failed(code.into(), message.into()));
             }
+            let message = message.unwrap_or("invalid input");
             if !request.batch {
                 let param = if failure.get("param").and_then(Value::as_str) == Some("segment") {
                     "segment"
@@ -966,12 +968,19 @@ async fn fixed_decisions(
     let mut carrier = Response::new(Body::empty());
     *carrier.headers_mut() = headers;
     let (response_parts, _) = carrier.into_parts();
-    let mut answered = native
+    let native_items = native
         .get("items")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
-        .unwrap_or_default()
-        .iter();
+        .unwrap_or_default();
+    if native_items.len() != sent.len() {
+        tracing::warn!(
+            reason = "decision result count does not match the dispatched inputs",
+            "fixed-question decision result could not be rendered"
+        );
+        return translation_fault(response_parts, "format_decisions");
+    }
+    let mut answered = native_items.iter();
     let results: Vec<Value> = oversized
         .into_iter()
         .map(|error| error.unwrap_or_else(|| answered.next().cloned().unwrap_or(Value::Null)))
@@ -1724,6 +1733,32 @@ profiles:
                 .as_deref(),
             Some("input")
         );
+    }
+
+    #[test]
+    fn a_worker_error_without_a_code_or_message_is_a_server_fault() {
+        let labels = vec!["spam".to_string()];
+        let single =
+            normalize_fixed_request(&json!({"model": "m", "input": "a"}), &labels).unwrap();
+        let results = json!([{"data": {}, "error": {}}]);
+        assert!(matches!(
+            response_from_fixed_extract(results.as_array().unwrap(), &single, 0),
+            Ok(FixedRendering::Failed(code, message))
+                if code == MALFORMED_ERROR_CODE && message == ITEM_FAILED_MESSAGE
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_profile_variant_reads_its_labels_from_its_effective_profile() {
+        let model = format!(
+            "{FIXED_QUESTION_MODEL}  alternate:\n    extends: default\n    max_batch_tokens: 4096\n"
+        );
+        let gateway = TestGateway::new(&[&model]).await;
+        let none = axum::http::Extensions::new();
+        let (_, labels) =
+            systemone::fixed_question_labels(&gateway.state, "acme/policy:alternate", &none)
+                .unwrap();
+        assert_eq!(labels, vec!["violence", "spam", "harassment"]);
     }
 
     #[tokio::test]
