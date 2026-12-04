@@ -550,6 +550,12 @@ def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, 
     """
     if len(results) != len(request.items):
         raise ValueError("decision result count does not match the inputs")
+    # A worker failure decides the response whatever order the items came back in, before
+    # any answers are compared.
+    for result in results:
+        failure = result.get("error")
+        if failure and str(failure.get("code") or "INVALID_INPUT") not in INPUT_ERROR_CODES:
+            raise ItemFailedError(str(failure["code"]), str(failure.get("message") or "invalid input"))
     versions: set[str] = set()
     unversioned = False
     rendered: list[dict[str, Any]] = []

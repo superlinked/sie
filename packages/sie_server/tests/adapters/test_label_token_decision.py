@@ -442,3 +442,24 @@ def test_concurrent_dispatch_is_a_profile_option(checkpoint, monkeypatch):
     for value in (0, True, 1.5):
         with pytest.raises(ValueError, match="max_concurrent_dispatch"):
             SGLangLabelTokenAdapter("unused", prompt_template=TEMPLATE, labels=LABELS, max_concurrent_dispatch=value)
+
+
+def test_the_engine_launches_at_the_commit_the_scoring_config_came_from(scored, tmp_path, monkeypatch):
+    snapshot = tmp_path / ("c0ffee" + "0" * 34)
+    snapshot.symlink_to(scored.path, target_is_directory=True)
+    adapter, _ = loaded(SimpleNamespace(path=snapshot, model=scored.model), monkeypatch, none_label=" NONE")
+    assert adapter.version == "policy-2026-12-01"
+    assert adapter._engine._revision == snapshot.name
+
+
+def test_an_engine_response_that_breaks_the_contract_is_a_server_fault(checkpoint, monkeypatch):
+    adapter, engine = loaded(checkpoint, monkeypatch)
+    monkeypatch.setattr(
+        engine,
+        "post",
+        lambda *args, **kwargs: SimpleNamespace(
+            raise_for_status=lambda: None, json=lambda: (_ for _ in ()).throw(ValueError("not JSON"))
+        ),
+    )
+    with pytest.raises(decision.EngineResponseError, match="unreadable"):
+        adapter.extract([Item(text="x")], output_schema={"spam": {"type": "noul"}})

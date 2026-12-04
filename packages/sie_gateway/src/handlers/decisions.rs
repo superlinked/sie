@@ -531,6 +531,25 @@ fn response_from_fixed_extract(
     if results.len() != request.items.len() {
         return Err("decision result count does not match the inputs");
     }
+    // A worker failure decides the response whatever order the items came back
+    // in, before any answers are compared.
+    for result in results {
+        if let Some(error) = result.get("error").filter(|error| !error.is_null()) {
+            let code = error
+                .get("code")
+                .and_then(Value::as_str)
+                .filter(|code| !code.is_empty())
+                .unwrap_or("INVALID_INPUT");
+            if !INPUT_ERROR_CODES.contains(&code) {
+                let message = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .filter(|message| !message.is_empty())
+                    .unwrap_or("invalid input");
+                return Ok(FixedRendering::Failed(code.into(), message.into()));
+            }
+        }
+    }
     let mut version: Option<&str> = None;
     let mut unversioned = false;
     let mut rendered = Vec::with_capacity(results.len());
@@ -1492,11 +1511,17 @@ profiles:
             .add_verified_worker("local-1", LOCAL_LANE, &["acme/decide", "acme/policy"])
             .await;
         gateway.add_model_alias("policy", "acme/policy");
+        gateway.add_model_alias("pinned", "default:/acme/policy");
         let none = axum::http::Extensions::new();
+        assert_eq!(
+            systemone::fixed_question_labels(&gateway.state, "pinned", &none)
+                .map(|(target, _)| target),
+            Some("default:/acme/policy".to_string())
+        );
         assert_eq!(
             systemone::fixed_question_labels(&gateway.state, "policy", &none),
             Some((
-                "acme/policy".to_string(),
+                "default:/acme/policy".to_string(),
                 vec![
                     "violence".to_string(),
                     "spam".to_string(),
@@ -1543,9 +1568,9 @@ profiles:
         assert_eq!(body["results"][1]["answers"][1]["type"], "not_applicable");
         let dispatched = gateway.dispatcher.dispatched();
         assert_eq!(dispatched.len(), 2);
-        assert!(dispatched
-            .iter()
-            .all(|work| work.endpoint == "extract" && work.model == "acme/policy"));
+        assert!(dispatched.iter().all(|work| work.endpoint == "extract"
+            && work.model == "acme/policy"
+            && work.bundle == "default"));
         let refusal = json!({"type": "input_error", "code": "INVALID_INPUT", "message": "This model needs a segment", "param": "segment"});
         gateway.dispatcher.return_extract_data(json!({
             "question_0": refusal, "question_1": refusal, "question_2": refusal,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from pathlib import Path
 from typing import Any, ClassVar, cast
 from uuid import uuid4
@@ -20,6 +21,15 @@ from sie_server.adapters.decision.base import MAX_ITEM_TOKENS, DecisionBatchAdap
 from sie_server.adapters.decision.questions import Question, entropy_confidence
 from sie_server.adapters.sglang.cuda13 import SGLangCuda13Adapter
 from sie_server.types.inputs import InvalidInputError, Item
+
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+
+
+class EngineResponseError(RuntimeError):
+    """The engine answered a decision request with a response that breaks its contract.
+
+    A server-side fault, not an input the caller can fix.
+    """
 
 
 class SGLangDecisionAdapter(DecisionBatchAdapter):
@@ -115,6 +125,10 @@ class SGLangDecisionAdapter(DecisionBatchAdapter):
         install_transformers_security_fixes()
         tokenizer = AutoTokenizer.from_pretrained(str(directory), local_files_only=True, trust_remote_code=False)
         self._configure(directory)
+        if self._revision is None and _COMMIT.fullmatch(directory.name):
+            # The engine downloads its own snapshot; launching it at the commit read here keeps
+            # the configuration and the weights from one revision.
+            self._engine._revision = directory.name
         codes, ids = self._label_tokens(tokenizer)
         try:
             self._engine.load(device)
@@ -235,26 +249,29 @@ class SGLangDecisionAdapter(DecisionBatchAdapter):
             except requests.RequestException:
                 pass
             raise
-        results = response.json()
+        try:
+            results = response.json()
+        except ValueError as exc:
+            raise EngineResponseError("SGLang returned an unreadable decision response") from exc
         if not isinstance(results, list) or len(results) != len(rows):
-            raise ValueError("SGLang returned the wrong decision batch size")
+            raise EngineResponseError("SGLang returned the wrong decision batch size")
         logprobs: list[list[float]] = []
         for row, selected, result in zip(rows, ids, results, strict=True):
             if not isinstance(result, dict):
-                raise ValueError("SGLang returned an invalid decision result")
+                raise EngineResponseError("SGLang returned an invalid decision result")
             meta = cast("dict[str, Any]", result)["meta_info"]
             if meta.get("prompt_tokens") != row.length:
-                raise ValueError("SGLang changed a decision row's input token count")
+                raise EngineResponseError("SGLang changed a decision row's input token count")
             steps = meta.get("output_token_ids_logprobs")
             if not isinstance(steps, list) or len(steps) != 1:
-                raise ValueError("SGLang did not return exactly one decision readout")
+                raise EngineResponseError("SGLang did not return exactly one decision readout")
             entries = steps[0]
             got = {int(entry[1]): entry[0] for entry in entries}
             if set(got) != set(selected) or len(entries) != len(selected):
-                raise ValueError("SGLang did not return every selected label exactly once")
+                raise EngineResponseError("SGLang did not return every selected label exactly once")
             values = [got[token] for token in selected]
             if any(type(value) not in (int, float) or not math.isfinite(value) for value in values):
-                raise ValueError("SGLang returned nonfinite decision label probabilities")
+                raise EngineResponseError("SGLang returned nonfinite decision label probabilities")
             logprobs.append([float(value) for value in values])
         return logprobs
 

@@ -535,14 +535,15 @@ fn is_decision_model(state: &AppState, model: &str) -> Option<bool> {
 /// The model `model` resolves to for this caller and its question names, when
 /// its questions are fixed by its weights: the `labels` of its profile, in
 /// their configured order. `None` for any other model, and for a hidden or
-/// absent one. A request dispatches to the returned model, so an alias that
-/// moves mid-request cannot pair these labels with another model.
+/// absent one. A request dispatches to the returned `bundle:/model`, so an
+/// alias that moves mid-request cannot pair these labels with another model or
+/// bundle.
 pub(crate) fn fixed_question_labels(
     state: &AppState,
     model: &str,
     ext: &axum::http::Extensions,
 ) -> Option<(String, Vec<String>)> {
-    let (resolved, _) = resolve_model_and_bundle(state, model, ext).ok()?;
+    let (resolved, bundle) = resolve_model_and_bundle(state, model, ext).ok()?;
     let entry = state.model_registry.get_model_info(&resolved)?;
     // The profile a request to this route runs on, with `extends` already applied.
     let profile = entry.profile_configs.get(&entry.canonical_profile)?;
@@ -557,7 +558,13 @@ pub(crate) fn fixed_question_labels(
     let labels = labels
         .map(|labels| labels.keys().cloned().collect())
         .unwrap_or_default();
-    Some((resolved, labels))
+    // Pin the bundle the alias or caller selected along with the model.
+    let target = if bundle.is_empty() {
+        resolved
+    } else {
+        format!("{bundle}:/{resolved}")
+    };
+    Some((target, labels))
 }
 
 /// Run one native `extract` with a decision model for a compatibility route.
