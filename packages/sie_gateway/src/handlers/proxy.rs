@@ -1800,6 +1800,26 @@ fn parse_profile_and_pool_overrides(
     })
 }
 
+/// The 503 a native route answers for a machine profile this cluster does
+/// not configure.
+fn gpu_not_configured_response(state: &AppState, gpu: &str) -> Response {
+    let mut m = Map::new();
+    m.insert("gpu".to_string(), json!(gpu));
+    m.insert(
+        "configured_gpu_types".to_string(),
+        json!(&state.config.configured_gpus),
+    );
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json_detail_merge(
+            err_code::GPU_NOT_CONFIGURED,
+            format!("GPU type '{gpu}' is not configured in this cluster."),
+            m,
+        )),
+    )
+        .into_response()
+}
+
 /// The 400 `endpoint` answers for a malformed or conflicting
 /// `X-SIE-MACHINE-PROFILE` / `X-SIE-Pool`, for a route that answers without
 /// dispatching.
@@ -1809,6 +1829,9 @@ pub(crate) fn routing_header_refusal(
     endpoint: &str,
 ) -> Option<Response> {
     let (param, message) = match parse_profile_and_pool_overrides(state, headers) {
+        Ok(route) if !route.gpu_configured => {
+            return Some(gpu_not_configured_response(state, &route.gpu))
+        }
         Ok(_) => return None,
         Err(ProfilePoolError::InvalidHeader { header }) => {
             (header, format!("{header} header must be valid UTF-8"))
@@ -3462,21 +3485,7 @@ async fn proxy_request_inner(
     // configured set (see how `gpu_configured` is computed), so no outer
     // guard is needed.
     if !gpu_configured {
-        let mut m = Map::new();
-        m.insert("gpu".to_string(), json!(&gpu));
-        m.insert(
-            "configured_gpu_types".to_string(),
-            json!(&state.config.configured_gpus),
-        );
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json_detail_merge(
-                err_code::GPU_NOT_CONFIGURED,
-                format!("GPU type '{}' is not configured in this cluster.", gpu),
-                m,
-            )),
-        )
-            .into_response();
+        return gpu_not_configured_response(&state, &gpu);
     }
 
     let Some(work_publisher) = state.work_publisher.as_ref() else {
@@ -4962,28 +4971,32 @@ async fn queue_mode_proxy(
     let elapsed = start.elapsed();
     let use_msgpack = use_msgpack_out;
 
+    let errors: Vec<&publisher::WorkResult> = results.iter().filter(|r| !r.success).collect();
+    // A whole batch answers every item in its slot, a failed one as its error,
+    // and its caller decides the request from all of them at once.
+    let whole_batch =
+        request_extensions.get::<WholeBatch>().is_some() && !use_msgpack && !errors.is_empty();
+
     // A result that cannot fit the negotiated NATS payload ceiling means the
     // response is incomplete. Reject the whole request even when sibling items
     // succeeded; returning a shortened 200 would silently break positional and
     // id correspondence for multi-item encode calls.
-    if let Some(oversized) = result_payload_too_large_error(&results) {
+    if let Some(oversized) = (!whole_batch)
+        .then(|| result_payload_too_large_error(&results))
+        .flatten()
+    {
         let message = oversized
             .error
             .as_deref()
             .unwrap_or("Encoded worker result exceeds the transport limit");
         return build_result_payload_too_large_response(endpoint, message);
     }
-    if result_transport_failure_error(&results).is_some() {
+    if !whole_batch && result_transport_failure_error(&results).is_some() {
         return build_result_transport_failure_response(endpoint);
     }
 
     // Assemble response matching Python's envelope: {"model": "...", "items": [...]}
     let successful: Vec<&publisher::WorkResult> = results.iter().filter(|r| r.success).collect();
-    let errors: Vec<&publisher::WorkResult> = results.iter().filter(|r| !r.success).collect();
-    // A whole batch answers every item in its slot, a failed one as its error,
-    // and its caller decides the request from all of them at once.
-    let whole_batch =
-        request_extensions.get::<WholeBatch>().is_some() && !use_msgpack && !errors.is_empty();
 
     // Input validation is request-wide: returning a partial 200 after one
     // malformed item would hide the caller-fixable error and make native and
@@ -6227,7 +6240,7 @@ pub(crate) fn worker_error_openai_type(code: &str) -> &'static str {
 /// (SIE-native [`build_retryable_error_response`]) paths — the two surfaces
 /// render the error body differently but agree on the retry semantics. Pairs
 /// with [`worker_error_http_status`] / [`worker_error_openai_type`].
-fn worker_error_retry_after(
+pub(crate) fn worker_error_retry_after(
     code: &str,
     worker_retry_after_s: Option<u16>,
 ) -> Option<(String, &'static str)> {
@@ -12180,7 +12193,11 @@ fn whole_batch_body(
         .into_iter()
         .map(|result| {
             if !result.success {
-                return json!({"error": {"code": result.error_code, "message": result.error}});
+                return json!({"error": {
+                    "code": result.error_code,
+                    "message": result.error,
+                    "retry_after_s": result.retry_after_s,
+                }});
             }
             match rmp_serde::from_slice::<rmpv::Value>(&result.result_msgpack) {
                 Ok(value) => rmpv_to_response_json(value),

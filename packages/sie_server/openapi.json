@@ -1335,6 +1335,7 @@
           "content": {
             "application/json": {
               "schema": {
+                "additionalProperties": false,
                 "oneOf": [
                   {
                     "not": {

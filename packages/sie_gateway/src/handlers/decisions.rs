@@ -996,11 +996,14 @@ async fn fixed_decisions(
             "items": sent,
             "params": {"output_schema": request.output_schema, "options": options},
         });
+        // Every input answers in its slot, so this renderer decides the request.
+        let mut extensions = parts.extensions;
+        extensions.insert(super::proxy::WholeBatch);
         let dispatched = systemone::dispatch_extract(
             state,
             &parts.headers,
             parts.version,
-            parts.extensions,
+            extensions,
             resolved,
             &extract,
         )
@@ -1054,11 +1057,27 @@ async fn fixed_decisions(
         ),
         Ok(FixedRendering::Failed(code, message)) => {
             let status = fixed_failure_status(&code);
-            let mut response = api_error(status, &message, None, &code);
+            // A worker failure is the server's, whatever its status.
+            let mut response = (
+                status,
+                Json(json!({"error": {
+                    "message": message, "type": "server_error", "param": null, "code": code,
+                }})),
+            )
+                .into_response();
             if status == StatusCode::SERVICE_UNAVAILABLE {
-                response
-                    .headers_mut()
-                    .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                // The longest retry delay a failed item's worker asked for, bounded
+                // as the native path bounds it.
+                let hint = native_items
+                    .iter()
+                    .filter_map(|item| item["error"]["retry_after_s"].as_u64())
+                    .filter_map(|seconds| u16::try_from(seconds).ok())
+                    .max();
+                let retry_after = super::proxy::worker_error_retry_after(&code, hint)
+                    .map_or_else(|| "1".to_string(), |(seconds, _)| seconds);
+                if let Ok(value) = HeaderValue::from_str(&retry_after) {
+                    response.headers_mut().insert(header::RETRY_AFTER, value);
+                }
             }
             let response = copy_response_parts(response_parts, response);
             // The workers answered; the gateway discards answers from two versions.
@@ -2013,6 +2032,77 @@ profiles:
             (error["param"].clone(), error["code"].clone()),
             (json!("input"), json!("INPUT_TOO_LONG"))
         );
+    }
+
+    #[tokio::test]
+    async fn transport_and_payload_failures_answer_in_their_slots() {
+        for (first, second, status, code) in [
+            (
+                "inference_error",
+                "transport_failure",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "inference_error",
+            ),
+            (
+                "cancelled",
+                "PAYLOAD_TOO_LARGE",
+                StatusCode::REQUEST_TIMEOUT,
+                "cancelled",
+            ),
+            (
+                "transport_failure",
+                "QUEUE_FULL",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "transport_failure",
+            ),
+        ] {
+            let gateway = TestGateway::new(&[FIXED_QUESTION_MODEL]).await;
+            gateway
+                .add_verified_worker("local-1", LOCAL_LANE, &["acme/policy"])
+                .await;
+            gateway.dispatcher.fail_extract_item(0, first, "first");
+            gateway.dispatcher.fail_extract_item(1, second, "second");
+            let body = json!({
+                "model": "acme/policy",
+                "inputs": [{"input": "a"}, {"input": "b"}],
+                "questions": [{"type": "predicate", "name": "spam"}],
+            });
+            let response = proxy_decisions(State(Arc::clone(&gateway.state)), request(body)).await;
+            assert_eq!(response.status(), status, "{first} {second}");
+            assert_eq!(
+                response.headers().contains_key(header::RETRY_AFTER),
+                status == StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(
+                body_json(response).await["error"],
+                json!({"message": "first", "type": "server_error", "param": null, "code": code})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unconfigured_machine_profile_is_refused_whether_or_not_inputs_dispatch() {
+        let gateway = TestGateway::new(&[FIXED_QUESTION_MODEL]).await;
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &["acme/policy"])
+            .await;
+        let mut refusals = Vec::new();
+        for input in ["hi".to_string(), "\u{20ac}".repeat(MAX_FIELD_CHARS + 1)] {
+            let mut call = request(json!({
+                "model": "acme/policy",
+                "inputs": [{"input": input}],
+                "questions": [{"type": "predicate", "name": "spam"}],
+            }));
+            call.headers_mut().insert(
+                "x-sie-machine-profile",
+                HeaderValue::from_static("unconfigured-gpu"),
+            );
+            let response = proxy_decisions(State(Arc::clone(&gateway.state)), call).await;
+            refusals.push((response.status(), body_json(response).await));
+        }
+        assert_eq!(refusals[0].0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refusals[0], refusals[1]);
+        assert!(gateway.dispatcher.dispatched().is_empty());
     }
 
     #[tokio::test]

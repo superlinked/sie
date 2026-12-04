@@ -135,7 +135,7 @@ class DecisionInput(BaseModel):
 
 
 class DecisionRequest(BaseModel):
-    model_config = ConfigDict(json_schema_extra=_request_schema)
+    model_config = ConfigDict(extra="forbid", json_schema_extra=_request_schema)
 
     model: str = Field(description="SIE decision model id, for example fastino/GLiNER2.5-Decide.")
     input: str | list[dict[str, Any]] | None = Field(

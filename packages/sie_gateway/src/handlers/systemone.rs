@@ -37,7 +37,7 @@ use super::proxy::{
     check_sdk_version, compatibility_model_uri, is_openai_compat_forwarded_header,
     is_openai_compat_inner_request_header, is_valid_compat_model_id, proxy_request,
     request_body_error, resolve_model_and_bundle, resolve_model_spec_with_aliases,
-    CompatibilityRoute, WholeBatch,
+    CompatibilityRoute,
 };
 
 /// Request body cap. A System One request is one text state and its
@@ -693,7 +693,6 @@ pub(crate) async fn dispatch_extract(
     };
     *inner.extensions_mut() = extensions;
     inner.extensions_mut().insert(CompatibilityRoute);
-    inner.extensions_mut().insert(WholeBatch);
     let response = proxy_request(State(state), inner, "extract").await;
     if response.status() != StatusCode::OK {
         return Err(translate_error(response).await);
@@ -1150,6 +1149,35 @@ mod tests {
         assert_eq!(dispatched.len(), 1);
         assert_eq!(dispatched[0].endpoint, "extract");
         assert_eq!(dispatched[0].model, "acme/decide");
+    }
+
+    #[tokio::test]
+    async fn a_worker_failure_keeps_its_status() {
+        for (code, status) in [
+            ("MODEL_LOADING", StatusCode::SERVICE_UNAVAILABLE),
+            ("MODEL_LOAD_FAILED", StatusCode::BAD_GATEWAY),
+        ] {
+            let gateway = TestGateway::new(&[LOCAL_DECISION_MODEL]).await;
+            gateway
+                .add_verified_worker("local-1", LOCAL_LANE, &["acme/decide"])
+                .await;
+            gateway
+                .dispatcher
+                .fail_extract_items(code, "the model is not ready");
+            let request = systemone_request(json!({
+                "model": "acme/decide",
+                "state": "I was charged twice.",
+                "questions": {"spam": {"type": "noul"}},
+            }));
+            let response = proxy_systemone(State(Arc::clone(&gateway.state)), request).await;
+            assert_eq!(response.status(), status, "{code}");
+            assert_eq!(
+                response
+                    .headers()
+                    .contains_key(axum::http::header::RETRY_AFTER),
+                status == StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
     }
 
     #[tokio::test]

@@ -486,6 +486,14 @@ def test_published_messages_take_only_the_fields_the_route_reads(message, valid)
     assert accepted is valid
 
 
+def test_the_published_request_takes_only_the_fields_the_route_reads():
+    schema = decisions._inlined(decisions.DecisionRequest.model_json_schema())
+    validator = jsonschema.Draft202012Validator(schema)
+    batch = {"model": "m", "inputs": [{"input": "x"}]}
+    assert validator.is_valid(batch | {"lora_adapter": "legal", "safety_identifier": "user-1"})
+    assert not validator.is_valid(batch | {"segments": "chat"})
+
+
 def test_a_full_batch_fits_the_default_queue():
     assert EngineConfig().max_concurrent_requests >= decisions.MAX_INPUTS
 
