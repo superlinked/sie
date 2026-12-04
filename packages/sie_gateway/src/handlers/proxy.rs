@@ -1834,7 +1834,18 @@ pub(crate) async fn routing_header_refusal(
         Ok(route) if !route.gpu_configured => {
             return Some(gpu_not_configured_response(state, &route.gpu))
         }
-        Ok(_) => return None,
+        Ok(route) => {
+            if queue_pool_for_request(Some(&state.pool_manager), &route.pool_name)
+                .await
+                .is_some()
+            {
+                return None;
+            }
+            return Some(build_pool_not_found_response_for_surface(
+                &normalize_pool_name(&route.pool_name),
+                provisioning_surface_for_endpoint(endpoint),
+            ));
+        }
         Err(ProfilePoolError::InvalidHeader { header }) => {
             (header, format!("{header} header must be valid UTF-8"))
         }

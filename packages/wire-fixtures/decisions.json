@@ -2209,6 +2209,74 @@
         "code": "inference_error",
         "message": "unreadable"
       }
+    },
+    {
+      "name": "a_refusal_answer_naming_a_worker_code_is_a_server_fault",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "hi"
+          },
+          {
+            "input": "there"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "hi"
+          },
+          {
+            "text": "there"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {
+            "question_0": {
+              "type": "noul",
+              "noul": 0.25,
+              "answer": false,
+              "confidence": 0.75
+            }
+          }
+        },
+        {
+          "data": {
+            "question_0": {
+              "type": "input_error",
+              "code": "QUEUE_FULL",
+              "message": "Queue full"
+            }
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "failed": {
+        "status": 500,
+        "code": "inference_error",
+        "message": "Queue full"
+      }
     }
   ],
   "fixed_invalid_requests": [

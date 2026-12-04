@@ -486,6 +486,15 @@ def test_published_messages_take_only_the_fields_the_route_reads(message, valid)
     assert accepted is valid
 
 
+def test_a_segmented_request_publishes_text_input_only():
+    schema = decisions._inlined(decisions.DecisionRequest.model_json_schema())
+    validator = jsonschema.Draft202012Validator(schema)
+    messages = [{"role": "user", "content": "x"}]
+    assert validator.is_valid({"model": "m", "input": messages})
+    assert not validator.is_valid({"model": "m", "input": messages, "segment": "chat"})
+    assert validator.is_valid({"model": "m", "input": "x", "segment": "chat"})
+
+
 def test_the_published_request_takes_only_the_fields_the_route_reads():
     schema = decisions._inlined(decisions.DecisionRequest.model_json_schema())
     validator = jsonschema.Draft202012Validator(schema)
@@ -626,6 +635,7 @@ def test_a_single_input_is_sized_by_the_item_byte_limit_as_a_batch_entry_is(disp
     dispatch.output.errors = [None]
     text = "x" * (decisions.MAX_FIELD_CHARS + 1)
     request = {"model": "acme/decide", "input": text, "questions": [{"type": "predicate", "name": "spam"}]}
+    monkeypatch.setattr("sie_server.types.inputs.MAX_ITEM_TEXT_BYTES", len(text))
     assert dispatch.client.post("/v1/decisions", json=request).status_code == 200
     monkeypatch.setattr("sie_server.types.inputs.MAX_ITEM_TEXT_BYTES", len(text) - 1)
     refused = dispatch.client.post("/v1/decisions", json=request)
@@ -682,7 +692,7 @@ def test_a_malformed_refusal_answer_is_a_worker_failure_before_versions_are_comp
 def test_a_system_one_refusal_answer_without_an_input_code_is_a_server_fault():
     error = systemone._item_error({"data": {"q": {"type": "input_error"}}})
     assert error is not None
-    assert error.status_code == 500
+    assert (error[0].status_code, error[1]) == (500, "INTERNAL_ERROR")
     refused = systemone._item_error({"data": {"q": {"type": "input_error", "code": "INPUT_TOO_LONG"}}})
     assert refused is not None
-    assert refused.status_code == 422
+    assert (refused[0].status_code, refused[1]) == (422, "INPUT_TOO_LONG")

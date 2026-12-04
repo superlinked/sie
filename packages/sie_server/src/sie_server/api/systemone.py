@@ -334,10 +334,11 @@ def input_error(result: Mapping[str, Any]) -> Mapping[str, Any] | None:
     )
 
 
-def _item_error(result: Mapping[str, Any]) -> HTTPException | None:
-    """The 422 for an item the adapter refused (a state that does not fit, an unreadable state).
+def _item_error(result: Mapping[str, Any]) -> tuple[HTTPException, str] | None:
+    """The 422 and its code for an item the adapter refused (a state that does not fit, an unreadable state).
 
-    The entry carries the adapter's code (``INPUT_TOO_LONG``, ``INVALID_INPUT``).
+    The entry carries the adapter's code (``INPUT_TOO_LONG``, ``INVALID_INPUT``); a malformed refusal
+    answer is a 500 ``INTERNAL_ERROR``.
     """
     error = result.get("error")
     if not isinstance(error, Mapping):
@@ -350,7 +351,7 @@ def _item_error(result: Mapping[str, Any]) -> HTTPException | None:
             return HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail={"message": "model returned an invalid refusal answer", "code": ErrorCode.INTERNAL_ERROR.value},
-            )
+            ), ErrorCode.INTERNAL_ERROR.value
     if error is None:
         return None
     code = _error_code(error) or ErrorCode.INVALID_INPUT.value
@@ -358,7 +359,7 @@ def _item_error(result: Mapping[str, Any]) -> HTTPException | None:
     return HTTPException(
         status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         detail=[{"type": "value_error", "loc": ["body", "state"], "msg": message, "code": code}],
-    )
+    ), code
 
 
 @router.post(
@@ -461,9 +462,9 @@ async def _system_one(
 
         output = cast("ExtractOutput", worker_result.output)
         result = ExtractHandler.format_output(output)[0]
-        if refusal := _item_error(result):
-            detail = refusal.detail
-            span.set_attribute("error", detail["code"] if isinstance(detail, Mapping) else detail[0]["code"])
+        if refused := _item_error(result):
+            refusal, code = refused
+            span.set_attribute("error", code)
             raise refusal
 
         data = result.get("data") or {}
@@ -594,7 +595,9 @@ async def decision_extract(
         failures = [result.get("error") or input_error(result) for result in results]
         refused = [error for error in failures if error is not None]
         if refused:
-            span.set_attribute("error", _error_code(refused[0]) or ErrorCode.INVALID_INPUT.value)
+            code = _error_code(refused[0])
+            input_codes = (ErrorCode.INPUT_TOO_LONG.value, ErrorCode.INVALID_INPUT.value)
+            span.set_attribute("error", code if code in input_codes else "inference_error")
 
         counted_tokens = validated_total(output.input_token_counts, len(items))
         if counted_tokens is None:

@@ -1456,6 +1456,11 @@
       "DecisionRequest": {
         "additionalProperties": false,
         "description": "OpenAI-compatible text decisions. Unsupported fields are rejected.",
+        "if": {
+          "required": [
+            "segment"
+          ]
+        },
         "oneOf": [
           {
             "not": {
@@ -1530,6 +1535,13 @@
         "required": [
           "model"
         ],
+        "then": {
+          "properties": {
+            "input": {
+              "type": "string"
+            }
+          }
+        },
         "type": "object"
       },
       "DecisionResponse": {

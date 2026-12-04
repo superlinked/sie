@@ -1336,6 +1336,11 @@
             "application/json": {
               "schema": {
                 "additionalProperties": false,
+                "if": {
+                  "required": [
+                    "segment"
+                  ]
+                },
                 "oneOf": [
                   {
                     "not": {
@@ -1617,6 +1622,13 @@
                 "required": [
                   "model"
                 ],
+                "then": {
+                  "properties": {
+                    "input": {
+                      "type": "string"
+                    }
+                  }
+                },
                 "title": "DecisionRequest",
                 "type": "object"
               }

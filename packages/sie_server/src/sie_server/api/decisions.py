@@ -108,6 +108,9 @@ def _request_schema(schema: dict[str, Any]) -> None:
     for option in schema["properties"]["input"]["anyOf"]:
         if option.get("type") == "array":
             option.update(minItems=1, maxItems=MAX_MESSAGES, items=MESSAGE_SCHEMA)
+    # A segment belongs to a fixed-question model, which reads text only.
+    schema["if"] = {"required": ["segment"]}
+    schema["then"] = {"properties": {"input": {"type": "string"}}}
     schema["oneOf"] = [
         {"required": ["input"], "not": {"required": ["inputs"]}},
         {"required": ["inputs"], "not": {"anyOf": [{"required": ["input"]}, {"required": ["segment"]}]}},
@@ -637,15 +640,13 @@ def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, 
     worker_failures: list[ItemFailedError] = []
     for result in results:
         failure = result.get("error")
-        if failure is None:
+        refusal = failure is None
+        if refusal:
             failure = systemone.input_error(result)
         if failure is not None and str(failure.get("code") or MALFORMED_ERROR_CODE) not in INPUT_ERROR_CODES:
-            worker_failures.append(
-                ItemFailedError(
-                    str(failure.get("code") or MALFORMED_ERROR_CODE),
-                    str(failure.get("message") or ITEM_FAILED_MESSAGE),
-                )
-            )
+            # A refusal answer without an input code is malformed model output, whatever code it names.
+            code = MALFORMED_ERROR_CODE if refusal else str(failure.get("code") or MALFORMED_ERROR_CODE)
+            worker_failures.append(ItemFailedError(code, str(failure.get("message") or ITEM_FAILED_MESSAGE)))
     if worker_failures:
         raise next((f for f in worker_failures if f.code not in RETRYABLE_ITEM_CODES), worker_failures[0])
     versions: set[str] = set()

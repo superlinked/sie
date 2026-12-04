@@ -604,18 +604,21 @@ fn response_from_fixed_extract(
     // retryable one.
     let mut retryable: Option<(String, String)> = None;
     for result in results {
-        let refusal = refusal_answer(result);
-        if let Some(error) = result
-            .get("error")
-            .filter(|error| !error.is_null())
-            .or(refusal)
-        {
+        let item_error = result.get("error").filter(|error| !error.is_null());
+        if let Some(error) = item_error.or_else(|| refusal_answer(result)) {
             let code = error
                 .get("code")
                 .and_then(Value::as_str)
                 .filter(|code| !code.is_empty())
                 .unwrap_or(MALFORMED_ERROR_CODE);
             if !INPUT_ERROR_CODES.contains(&code) {
+                // A refusal answer without an input code is malformed model output,
+                // whatever code it names.
+                let code = if item_error.is_none() {
+                    MALFORMED_ERROR_CODE
+                } else {
+                    code
+                };
                 let message = error
                     .get("message")
                     .and_then(Value::as_str)
@@ -1086,6 +1089,7 @@ async fn fixed_decisions(
                     .iter()
                     .filter_map(|item| item["error"]["retry_after_s"].as_u64())
                     .filter_map(|seconds| u16::try_from(seconds).ok())
+                    .filter(|seconds| (1..=60).contains(seconds))
                     .max();
                 let retry_after = super::proxy::worker_error_retry_after(&code, hint)
                     .map_or_else(|| "1".to_string(), |(seconds, _)| seconds);
@@ -2116,6 +2120,29 @@ profiles:
             "{:?}",
             refusals[0].1
         );
+        assert_eq!(refusals[0], refusals[1]);
+        assert!(gateway.dispatcher.dispatched().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unknown_pool_is_refused_whether_or_not_inputs_dispatch() {
+        let gateway = TestGateway::new(&[FIXED_QUESTION_MODEL]).await;
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &["acme/policy"])
+            .await;
+        let mut refusals = Vec::new();
+        for input in ["hi".to_string(), "\u{20ac}".repeat(MAX_FIELD_CHARS + 1)] {
+            let mut call = request(json!({
+                "model": "acme/policy",
+                "inputs": [{"input": input}],
+                "questions": [{"type": "predicate", "name": "spam"}],
+            }));
+            call.headers_mut()
+                .insert("x-sie-pool", HeaderValue::from_static("no-such-pool"));
+            let response = proxy_decisions(State(Arc::clone(&gateway.state)), call).await;
+            refusals.push((response.status(), body_json(response).await));
+        }
+        assert_ne!(refusals[0].0, StatusCode::OK, "{:?}", refusals[0].1);
         assert_eq!(refusals[0], refusals[1]);
         assert!(gateway.dispatcher.dispatched().is_empty());
     }
