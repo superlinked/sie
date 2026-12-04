@@ -1402,18 +1402,23 @@
                       "properties": {
                         "questions": {
                           "items": {
+                            "additionalProperties": false,
                             "properties": {
                               "type": {
                                 "const": "predicate"
                               },
                               "name": {
                                 "type": "string"
+                              },
+                              "instructions": {
+                                "type": "string"
                               }
                             },
                             "required": [
                               "type",
                               "name"
-                            ]
+                            ],
+                            "type": "object"
                           }
                         }
                       }

@@ -501,6 +501,9 @@ def test_a_segmented_request_publishes_text_input_only():
     assert validator.is_valid(batch | {"questions": [{"type": "predicate", "name": "spam"}]})
     assert not validator.is_valid(batch | {"questions": [{"type": "predicate"}]})
     assert not validator.is_valid(batch | {"questions": [{"type": "score", "name": "spam"}]})
+    assert not validator.is_valid(batch | {"questions": [42]})
+    assert not validator.is_valid(batch | {"questions": [{"type": "predicate", "name": "spam", "instructions": None}]})
+    assert validator.is_valid(batch | {"questions": [{"type": "predicate", "name": "spam", "instructions": "x"}]})
     assert validator.is_valid({"model": "m", "input": "x", "questions": [{"type": "score", "instructions": "x"}]})
 
 
@@ -511,6 +514,13 @@ def test_the_published_request_takes_only_the_fields_the_route_reads():
     for selector in ("lora_adapter", "lora", "lora_id"):
         assert validator.is_valid(batch | {selector: "legal", "safety_identifier": "user-1"})
     assert not validator.is_valid(batch | {"segments": "chat"})
+
+
+def test_a_segment_must_be_valid_unicode():
+    body = {"model": "m", "inputs": [{"input": "x", "segment": "\ud800"}]}
+    with pytest.raises(HTTPException) as caught:
+        decisions.normalize_fixed_request(body, ("spam",))
+    assert caught.value.detail["param"] == "inputs[0].segment"
 
 
 def test_a_full_batch_fits_the_default_queue():
@@ -648,7 +658,8 @@ def test_a_single_input_is_sized_by_the_item_byte_limit_as_a_batch_entry_is(disp
     assert dispatch.client.post("/v1/decisions", json=request).status_code == 200
     monkeypatch.setattr("sie_server.types.inputs.MAX_ITEM_TEXT_BYTES", len(text) - 1)
     refused = dispatch.client.post("/v1/decisions", json=request)
-    assert (refused.status_code, refused.json()["error"]["param"]) == (400, "input")
+    error = refused.json()["error"]
+    assert (refused.status_code, error["param"], error["code"]) == (400, "input", "INPUT_TOO_LONG")
 
 
 def test_version_is_published_as_an_optional_string():

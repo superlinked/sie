@@ -163,12 +163,18 @@ def score_confidence(probabilities: list[float]) -> float:
     return min(1.0, max(0.0, 1.0 - spread / even))
 
 
-def _invalid(message: str, loc: list[str | int]) -> HTTPException:
+# Worker failures a caller should retry; any other worker failure is terminal and outranks them.
+RETRYABLE_WORKER_CODES = frozenset(
+    {"RESOURCE_EXHAUSTED", "MODEL_LOADING", "LORA_LOADING", "QUEUE_FULL", "transport_failure"}
+)
+
+
+def _invalid(message: str, loc: list[str | int], code: str | None = None) -> HTTPException:
     """A 422 in FastAPI's validation-error shape, which System One clients parse."""
-    return HTTPException(
-        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-        detail=[{"type": "value_error", "loc": ["body", *loc], "msg": message}],
-    )
+    entry: dict[str, Any] = {"type": "value_error", "loc": ["body", *loc], "msg": message}
+    if code is not None:
+        entry["code"] = code
+    return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=[entry])
 
 
 def _is_decision_model(config: ModelConfig) -> bool:
@@ -560,7 +566,7 @@ async def decision_extract(
 
         for item, loc in items:
             if size_error := item_size_error(item, "state"):
-                raise _invalid(size_error, loc)
+                raise _invalid(size_error, loc, ErrorCode.INPUT_TOO_LONG.value)
 
         request_options = {"overflow_policy": "error", **lora_fields}
         options = resolve_runtime_options(config, request_options, span)
@@ -594,7 +600,16 @@ async def decision_extract(
             )
         failures = [(result.get("error"), input_error(result)) for result in results]
         refused = [error or refusal for error, refusal in failures if (error or refusal) is not None]
-        first = next(((error, refusal) for error, refusal in failures if (error or refusal) is not None), None)
+        # The failure the response reports: the first terminal worker error, else the first failure.
+        present = [(error, refusal) for error, refusal in failures if (error or refusal) is not None]
+        first = next(
+            (
+                (error, refusal)
+                for error, refusal in present
+                if error and _error_code(error) not in RETRYABLE_WORKER_CODES
+            ),
+            present[0] if present else None,
+        )
         if first is not None:
             error, refusal = first
             input_codes = (ErrorCode.INPUT_TOO_LONG.value, ErrorCode.INVALID_INPUT.value)

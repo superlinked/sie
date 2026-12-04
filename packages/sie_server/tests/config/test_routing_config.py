@@ -485,3 +485,7 @@ def test_a_fixed_question_model_cannot_fall_back() -> None:
     assert "cannot fall back" in refusal
     with pytest.raises(ValueError, match="cannot fall back"):
         validate_model_routing(config)
+    # The open-question adapter imported into the same module may fall back.
+    open_question = fixed | {"adapter_path": "sie_server.adapters.sglang.label_token:SGLangDecisionAdapter"}
+    config = ModelConfig.model_validate(hybrid(profiles={"default": open_question, "remote": remote_profile()}))
+    assert fixed_question_fallback_refusal(config) is None

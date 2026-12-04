@@ -362,11 +362,10 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         return result
 
     def extract(self, items: list[Item], **kwargs: Any) -> ExtractOutput:
-        """Answer every item; an item the model cannot read is answered ``input_error`` instead of failing.
+        """Answer every item; an item the model cannot read keeps its ``error`` and is answered ``input_error``.
 
-        A cluster drops or rejects a failed item of a batch, so a refused input travels as
-        answers, one per question, which keep its neighbors and its position. A refusal of the
-        item's segment rather than its text names ``param: segment``.
+        The answers, one per question, carry what the item error cannot: the version of the weights
+        and ``param: segment`` for a refusal of the item's segment rather than its text.
         """
         output = super().extract(items, **kwargs)
         if output.data is None or output.errors is None or all(error is None for error in output.errors):
@@ -385,7 +384,6 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
                 if self._version is not None:
                     answer["version"] = self._version
                 output.data[index] = {question.id: dict(answer) for question in questions}
-                output.errors[index] = None
         return output
 
     def warmup(self) -> None:
@@ -399,9 +397,14 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         question = self._parse_questions({self._label_names[0]: {"type": "noul"}})
         segment = None if self._segments is None else next(iter(self._segments))
         limit = min(self._max_seq_length, self._max_forward_tokens)
-        fitting = [
-            row for row in (self._row(0, text, question, segment) for text in ("warm up", "x")) if row.length <= limit
-        ]
+        fitting = []
+        for text in ("warm up", "x"):
+            try:
+                row = self._row(0, text, question, segment)
+            except InvalidInputError:
+                continue
+            if row.length <= limit:
+                fitting.append(row)
         row = min(fitting, key=lambda row: row.length, default=None)
         if row is None:
             return

@@ -183,7 +183,8 @@ def test_non_text_state_is_answered_as_an_input_error_without_losing_neighbors(c
         [Item(text="hello"), Item(metadata={"state": [{"role": "user", "content": "hi"}]}), Item(text="x")],
         output_schema={"spam": {"type": "noul"}},
     )
-    assert output.errors == [None, None, None]
+    # Native extract keeps the item error; the answers carry it for the decision routes.
+    assert [error and error.code for error in output.errors] == [None, "INVALID_INPUT", None]
     assert output.data[1]["spam"]["type"] == "input_error"
     assert output.data[1]["spam"]["code"] == "INVALID_INPUT"
     assert output.data[0]["spam"]["type"] == output.data[2]["spam"]["type"] == "noul"
@@ -282,7 +283,7 @@ def test_missing_or_unknown_segment_is_an_input_error_without_losing_neighbors(s
     adapter, engine = loaded(scored, monkeypatch, none_label=" NONE")
     items = [Item(text="hello", metadata={"segment": "chat"}), Item(text="x", metadata=metadata)]
     output = adapter.extract(items, output_schema={"spam": {"type": "noul"}})
-    assert output.errors == [None, None]
+    assert [error and error.code for error in output.errors] == [None, "INVALID_INPUT"]
     assert output.data[0]["spam"]["type"] == "noul"
     assert output.data[1]["spam"]["type"] == "input_error"
     assert output.data[1]["spam"]["code"] == "INVALID_INPUT"
@@ -345,6 +346,20 @@ def test_warmup_uses_the_shortest_sample_that_fits(checkpoint, monkeypatch):
     adapter._max_forward_tokens = 2 * short
     adapter.warmup()
     assert [len(payload["input_ids"]) for payload in engine.payloads] == [1, 2]
+
+
+def test_warmup_skips_a_sample_that_renders_no_row(checkpoint, monkeypatch):
+    adapter, engine = loaded(checkpoint, monkeypatch)
+    row = adapter._row
+
+    def refuse_warm_up(index, text, questions, segment):
+        if text == "warm up":
+            raise InvalidInputError("The rendered decision prompt is empty")
+        return row(index, text, questions, segment)
+
+    monkeypatch.setattr(adapter, "_row", refuse_warm_up)
+    adapter.warmup()
+    assert engine.payloads
 
 
 def test_warmup_sends_only_rows_the_profile_accepts(checkpoint, monkeypatch):

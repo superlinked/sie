@@ -2277,6 +2277,64 @@
         "code": "inference_error",
         "message": "Queue full"
       }
+    },
+    {
+      "name": "an_item_error_beside_its_refusal_answers_refuses_with_the_answers_param",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "input": "hi",
+        "segment": "email",
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "hi",
+            "metadata": {
+              "segment": "email"
+            }
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {
+            "question_0": {
+              "type": "input_error",
+              "code": "INVALID_INPUT",
+              "message": "Unknown segment 'email'; the model's segments are ['chat', 'comment']",
+              "param": "segment",
+              "version": "policy-2026-12-01"
+            }
+          },
+          "error": {
+            "code": "INVALID_INPUT",
+            "message": "Unknown segment 'email'; the model's segments are ['chat', 'comment']"
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "refused": {
+        "code": "INVALID_INPUT",
+        "message": "Unknown segment 'email'; the model's segments are ['chat', 'comment']",
+        "param": "segment"
+      }
     }
   ],
   "fixed_invalid_requests": [

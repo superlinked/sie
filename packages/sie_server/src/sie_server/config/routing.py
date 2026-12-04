@@ -93,7 +93,8 @@ def numerical_evidence_refusal(
     return check(config, device=device, engine_config=engine_config)
 
 
-_FIXED_QUESTION_MODULE = "sie_server.adapters.sglang.label_token"
+# The adapter classes whose questions are fixed by their weights (sie_server.api.systemone.FIXED_QUESTION_ADAPTERS).
+_FIXED_QUESTION_ADAPTERS = frozenset({"sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter"})
 
 
 def fixed_question_fallback_refusal(config: ModelConfig) -> str | None:
@@ -105,7 +106,7 @@ def fixed_question_fallback_refusal(config: ModelConfig) -> str | None:
     routing = config.routing
     if routing is None or routing.fallback_profile is None:
         return None
-    if config._resolve_profile_uncached("default").adapter_path.split(":", 1)[0] != _FIXED_QUESTION_MODULE:
+    if config._resolve_profile_uncached("default").adapter_path not in _FIXED_QUESTION_ADAPTERS:
         return None
     return (
         f"Model '{config.sie_id}': a fixed-question model cannot fall back to '{routing.fallback_profile}', "

@@ -670,11 +670,20 @@ fn response_from_fixed_extract(
             ));
         }
         let refusal = systemone::refusal_answer(result);
-        if let Some(failure) = result
-            .get("error")
-            .filter(|error| !error.is_null())
-            .or(refusal)
-        {
+        let item_error = result.get("error").filter(|error| !error.is_null());
+        // The adapter's refusal answer, when it sent one beside the item error,
+        // names the segment.
+        let input_item_error = item_error.is_some_and(|error| {
+            error["code"]
+                .as_str()
+                .is_some_and(|code| INPUT_ERROR_CODES.contains(&code))
+        });
+        let chosen = if input_item_error {
+            refusal.or(item_error)
+        } else {
+            item_error.or(refusal)
+        };
+        if let Some(failure) = chosen {
             let code = failure
                 .get("code")
                 .and_then(Value::as_str)
@@ -1009,7 +1018,7 @@ async fn fixed_decisions(
                 StatusCode::BAD_REQUEST,
                 message,
                 Some("input"),
-                "invalid_request",
+                "INPUT_TOO_LONG",
             );
         }
         (HeaderMap::new(), json!({"items": []}))
@@ -1972,7 +1981,7 @@ profiles:
         let error = body_json(response).await["error"].clone();
         assert_eq!(
             (error["param"].clone(), error["code"].clone()),
-            (json!("input"), json!("invalid_request"))
+            (json!("input"), json!("INPUT_TOO_LONG"))
         );
         assert_eq!(gateway.dispatcher.dispatched().len(), 1);
         assert!(oversize_error(&json!({"text": "hi"}), 2).is_none());

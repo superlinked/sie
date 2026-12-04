@@ -46,9 +46,7 @@ MALFORMED_ERROR_CODE = "inference_error"
 ITEM_FAILED_MESSAGE = "the model failed to answer an input"
 # The public text of MODEL_LOAD_FAILED, as the gateway answers it: a worker's own text can name internal paths.
 MODEL_LOAD_FAILED_MESSAGE = "The requested model failed to load."
-RETRYABLE_ITEM_CODES = frozenset(
-    {"RESOURCE_EXHAUSTED", "MODEL_LOADING", "LORA_LOADING", "QUEUE_FULL", "transport_failure", VERSION_CONFLICT}
-)
+RETRYABLE_ITEM_CODES = systemone.RETRYABLE_WORKER_CODES | {VERSION_CONFLICT}
 PROBABILITY_TOLERANCE = 1e-4
 # The status of any other worker failure, as the gateway's worker error table maps it; else 500.
 TERMINAL_ITEM_STATUS = {
@@ -118,8 +116,14 @@ DECISION_REQUEST_RULES: list[dict[str, Any]] = [
             "properties": {
                 "questions": {
                     "items": {
+                        "type": "object",
+                        "additionalProperties": False,
                         "required": ["type", "name"],
-                        "properties": {"type": {"const": "predicate"}, "name": {"type": "string"}},
+                        "properties": {
+                            "type": {"const": "predicate"},
+                            "name": {"type": "string"},
+                            "instructions": {"type": "string"},
+                        },
                     }
                 }
             }
@@ -544,6 +548,10 @@ class FixedRequest:
 def _segment(value: Any, param: str) -> str:
     if not isinstance(value, str) or not 1 <= len(value) <= MAX_SEGMENT_CHARS:
         raise invalid(f"must be a string of 1 to {MAX_SEGMENT_CHARS} characters", param)
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise invalid("must be valid Unicode text", param) from exc
     return value
 
 
@@ -702,8 +710,10 @@ def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, 
         if versions and unversioned:
             raise ItemFailedError(VERSION_CONFLICT, "decision answers mix versioned and unversioned results")
         failure = result.get("error")
-        if failure is None:
-            failure = systemone.input_error(result)
+        answer_refusal = systemone.input_error(result)
+        # The adapter's refusal answer, when it sent one beside the item error, names the segment.
+        if failure is None or (answer_refusal is not None and failure.get("code") in INPUT_ERROR_CODES):
+            failure = answer_refusal if answer_refusal is not None else failure
         if failure is not None:
             code = str(failure.get("code") or MALFORMED_ERROR_CODE)
             if code not in INPUT_ERROR_CODES:
