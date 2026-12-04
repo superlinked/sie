@@ -158,6 +158,10 @@ struct RegistrySnapshot {
     model_names_lower: HashMap<String, String>,
     bundle_config_hashes: HashMap<String, String>,
     bundle_pool_config_hashes: HashMap<(String, String), String>,
+    /// Model aliases distributed by the control plane (alias -> target spec),
+    /// kept exactly as exported so [`ModelRegistry::model_aliases_hash`]
+    /// matches the fingerprint `sie-config` serves on `/v1/configs/epoch`.
+    model_aliases: Arc<HashMap<String, String>>,
 }
 
 #[derive(Default)]
@@ -453,6 +457,7 @@ impl ModelRegistry {
             model_names_lower: new_model_names_lower,
             bundle_config_hashes,
             bundle_pool_config_hashes,
+            model_aliases: Arc::clone(&self.snapshot.load().model_aliases),
         };
         self.snapshot.store(Arc::new(snap));
         self.authoritative_surface.store(false, Ordering::Release);
@@ -1689,6 +1694,25 @@ impl ModelRegistry {
         !self.snapshot.load().models.is_empty()
     }
 
+    /// Model aliases the control plane distributed (alias -> target spec).
+    pub fn model_aliases(&self) -> Arc<HashMap<String, String>> {
+        Arc::clone(&self.snapshot.load().model_aliases)
+    }
+
+    /// SHA-256 over [`Self::model_aliases`], computed exactly as `sie-config`
+    /// computes the `model_aliases_hash` it serves on `/v1/configs/epoch`
+    /// (compact JSON, keys sorted, UTF-8 unescaped). The epoch poller
+    /// re-fetches the export when the two differ.
+    pub fn model_aliases_hash(&self) -> String {
+        let aliases = self.model_aliases();
+        let sorted: BTreeMap<&String, &String> = aliases.iter().collect();
+        let payload = serde_json::to_string(&sorted).expect("a string map serializes");
+        Sha256::digest(payload.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
     pub fn list_models(&self) -> Vec<String> {
         let snap = self.snapshot.load();
         let mut names: Vec<String> = snap.models.keys().cloned().collect();
@@ -2616,7 +2640,7 @@ impl ModelRegistry {
         &self,
         configs: Vec<ModelConfig>,
     ) -> Result<usize, String> {
-        self.apply_authoritative(None, configs, None, AuthoritativeHashes::default())
+        self.apply_authoritative(None, configs, None, AuthoritativeHashes::default(), None)
     }
 
     /// Install a matched bundle set and model export as ONE snapshot.
@@ -2632,17 +2656,33 @@ impl ModelRegistry {
         bundles: Vec<BundleInfo>,
         configs: Vec<ModelConfig>,
     ) -> Result<usize, String> {
-        self.apply_authoritative(Some(bundles), configs, None, AuthoritativeHashes::default())
+        self.apply_authoritative(
+            Some(bundles),
+            configs,
+            None,
+            AuthoritativeHashes::default(),
+            None,
+        )
     }
 
+    /// Install the bundles, models and model aliases of one control-plane
+    /// export as ONE snapshot, so an alias never names a model the same
+    /// snapshot lacks.
     pub(crate) fn replace_authoritative_surface_if_current(
         &self,
         generation: &ModelRegistryGeneration,
         bundles: Vec<BundleInfo>,
         configs: Vec<ModelConfig>,
         hashes: AuthoritativeHashes,
+        model_aliases: HashMap<String, String>,
     ) -> Result<usize, String> {
-        self.apply_authoritative(Some(bundles), configs, Some(generation), hashes)
+        self.apply_authoritative(
+            Some(bundles),
+            configs,
+            Some(generation),
+            hashes,
+            Some(model_aliases),
+        )
     }
 
     fn apply_authoritative(
@@ -2651,6 +2691,7 @@ impl ModelRegistry {
         configs: Vec<ModelConfig>,
         generation: Option<&ModelRegistryGeneration>,
         hashes: AuthoritativeHashes,
+        model_aliases: Option<HashMap<String, String>>,
     ) -> Result<usize, String> {
         let _write = self
             .write_lock
@@ -2732,12 +2773,17 @@ impl ModelRegistry {
             "replaced model configs from authoritative export"
         );
 
+        let model_aliases = match model_aliases {
+            Some(aliases) => Arc::new(aliases),
+            None => Arc::clone(&old_snap.model_aliases),
+        };
         self.snapshot.store(Arc::new(RegistrySnapshot {
             bundles: new_bundles,
             models: new_models,
             model_names_lower: new_model_names_lower,
             bundle_config_hashes,
             bundle_pool_config_hashes,
+            model_aliases,
         }));
         self.authoritative_surface.store(true, Ordering::Release);
 
@@ -6544,9 +6590,14 @@ adapters:
                         HashMap::from([(" CUSTOM ".into(), "pool-hash".into())]),
                     )]),
                 },
+                HashMap::from([("test/public".into(), "test/model".into())]),
             )
             .unwrap();
         let installed = registry.capture_generation();
+        assert_eq!(
+            *registry.model_aliases(),
+            HashMap::from([("test/public".to_string(), "test/model".to_string())])
+        );
         assert_eq!(
             installed.snapshot.bundle_config_hashes["default"],
             "authority-hash"
@@ -6561,6 +6612,7 @@ adapters:
                 bundles,
                 vec![named_cfg_for_test("test/other")],
                 AuthoritativeHashes::default(),
+                HashMap::new(),
             )
             .is_err());
         assert!(registry
@@ -6568,6 +6620,59 @@ adapters:
             .is_some());
         assert!(registry.get_model_info("test/model").is_some());
         assert!(registry.get_model_info("test/other").is_none());
+        assert_eq!(registry.model_aliases().len(), 1);
+    }
+
+    /// Shared with `sie-config`'s `test_alias_hash_matches_the_gateway_vector`:
+    /// both sides must hash one alias map to one digest, or the epoch poller
+    /// re-fetches the export on every tick.
+    #[test]
+    fn model_aliases_hash_matches_the_control_plane_vector() {
+        let temp = TempDir::new().unwrap();
+        let registry = ModelRegistry::new(temp.path(), temp.path(), false);
+        assert_eq!(
+            registry.model_aliases_hash(),
+            "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+        );
+        registry
+            .replace_authoritative_surface_if_current(
+                &registry.capture_generation(),
+                Vec::new(),
+                Vec::new(),
+                AuthoritativeHashes::default(),
+                HashMap::from([
+                    ("sql".into(), "bf16:/Qwen/Qwen3-4B".into()),
+                    ("acme/classifier".into(), "acme/classifier-v2".into()),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(
+            registry.model_aliases_hash(),
+            "8f148dd94bc17272f5e65f1e3cf576bba154eec674877c518d8170c554973711"
+        );
+    }
+
+    #[test]
+    fn filesystem_reload_keeps_control_plane_aliases() {
+        let temp = TempDir::new().unwrap();
+        let registry = ModelRegistry::new(temp.path(), temp.path(), false);
+        registry
+            .replace_authoritative_surface_if_current(
+                &registry.capture_generation(),
+                Vec::new(),
+                Vec::new(),
+                AuthoritativeHashes::default(),
+                HashMap::from([("acme/classifier".into(), "acme/classifier-v2".into())]),
+            )
+            .unwrap();
+        registry.reload();
+        registry
+            .replace_model_configs_authoritative(Vec::new())
+            .unwrap();
+        assert_eq!(
+            registry.model_aliases()["acme/classifier"],
+            "acme/classifier-v2"
+        );
     }
 
     #[test]

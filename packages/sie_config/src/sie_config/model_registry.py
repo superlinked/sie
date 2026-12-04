@@ -671,6 +671,9 @@ class ModelRegistry:
         # reconstruct the full YAML across multiple profile-append writes.
         self._model_full_configs: dict[str, dict] = {}
         self._bundle_hash_cache: dict[str, str] = {}
+        # Model aliases (lower-cased alias -> target spec). Written only
+        # through the alias API, so a filesystem reload leaves them in place.
+        self._model_aliases: dict[str, str] = {}
 
         if auto_load:
             self.reload()
@@ -1145,6 +1148,31 @@ class ModelRegistry:
                     "model_pools": model_pools,
                 }
         payload = json.dumps(by_bundle, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def get_model_aliases(self) -> dict[str, str]:
+        """Return a copy of the model aliases (alias -> target spec)."""
+        with self._lock:
+            return dict(self._model_aliases)
+
+    def replace_model_aliases(self, aliases: dict[str, str]) -> None:
+        """Replace every model alias at once."""
+        with self._lock:
+            self._model_aliases = dict(aliases)
+
+    def compute_model_aliases_hash(self) -> str:
+        """SHA-256 over the model aliases, served on ``GET /v1/configs/epoch``.
+
+        The gateway computes the same digest over the aliases it installed
+        (``ModelRegistry::model_aliases_hash`` in the gateway) and re-fetches
+        the export when the two differ, so both sides must serialize the map
+        identically: compact JSON with sorted keys and unescaped UTF-8. An
+        empty map hashes ``{}``; the empty string stays the "registry
+        unavailable" sentinel.
+        """
+        with self._lock:
+            aliases = dict(self._model_aliases)
+        payload = json.dumps(aliases, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     def get_bundle_info(self, bundle: str) -> BundleInfo | None:

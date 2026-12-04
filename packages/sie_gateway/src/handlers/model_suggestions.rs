@@ -113,7 +113,7 @@ pub(crate) fn not_found_hint(
     };
     hint_for(
         requested,
-        crate::handlers::proxy::names_model_alias(&state.config.model_aliases, requested),
+        crate::handlers::proxy::names_model_alias(&state.model_aliases(), requested),
         &state.config.retired_models,
         state.model_registry.list_models(),
         visible,

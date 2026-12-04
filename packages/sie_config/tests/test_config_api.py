@@ -2454,6 +2454,7 @@ class TestMissingRegistryReturns503:
             "epoch": 0,
             "bundles_hash": "",
             "bundle_config_hashes_hash": "",
+            "model_aliases_hash": "",
         }
 
     def test_export_returns_503_when_registry_none(self) -> None:

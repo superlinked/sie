@@ -326,10 +326,12 @@ put it behind a shared failover or latency record or an accelerator.
 Treat each region as a separate release: change one region, verify it, then
 continue with the next. While regions differ, a caller that fails over can be
 served by a different model version than its home region, so finish a
-roll-out promptly or hold failover during it. The steps for publishing and
-rolling back a model version are tracked in
-[#1113](https://github.com/superlinked/sie/issues/1113); until that guide lands,
-apply the procedure you use for a single cluster to each region in turn.
+roll-out promptly or hold failover during it. Publish and roll back a model
+version in each region with
+[Publish a model version and roll it back](model-version-rollout.md), which
+switches one cluster's public model name at a time; its
+[Rolling out across clusters and regions](model-version-rollout.md#rolling-out-across-clusters-and-regions)
+section gives the order.
 
 Upgrade the chart region by region as well, with the same pinned chart version
 and values in each, following
