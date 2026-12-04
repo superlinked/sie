@@ -46,6 +46,13 @@ _MAX_CONFIG_BODY_BYTES = 1_048_576  # 1 MiB
 # '/' -> '__' on disk while ':'/'@' are ordinary POSIX filename chars that
 # introduce no separator and cannot escape the models dir.
 _MODEL_ID_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._/:@-]*$")
+# An alias is matched lower-cased by the gateway, which also reads a trailing
+# ':profile' and a '__' path spelling on the requested name, so neither may
+# appear in the alias itself.
+_ALIAS_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._/-]*$")
+_MAX_ALIAS_LENGTH = 256
+_MAX_ALIAS_BODY_BYTES = 65_536
+_MAX_ALIASES = 1024
 
 # In-memory idempotency cache: maps Idempotency-Key -> (status_code, response_body, payload_hash).
 # The cache, its guarding lock, and the in-flight event map are all held
@@ -708,6 +715,7 @@ async def add_model(request: Request) -> Response:
         # -------------------------------------------------------------
         write_lock = _get_write_lock(request.app.state)
         async with write_lock:
+            _reject_alias_shadowing(await _current_aliases(model_registry, config_store), model_id)
             # 1. Validate without mutating the registry so a 422 (invalid
             #    YAML shape, unroutable adapter, append-only conflict)
             #    never leaves the registry inconsistent with disk.
@@ -1158,6 +1166,8 @@ async def replace_model(request: Request, model_id: str) -> Response:
 
         write_lock = _get_write_lock(request.app.state)
         async with write_lock:
+            aliases = await _current_aliases(model_registry, config_store)
+            _reject_alias_shadowing(aliases, model_id)
             # Validate WITHOUT the append-only conflict gate — replace is
             # deliberate — so a malformed/unroutable body is still rejected.
             try:
@@ -1169,6 +1179,17 @@ async def replace_model(request: Request, model_id: str) -> Response:
                 ) from e
             written_profiles = config.get("profiles") or {}
             _reject_undeclared_upstreams(config["sie_id"], written_profiles, written_profiles)
+            broken_aliases = _aliases_broken_by_profiles(model_registry, aliases, model_id, config)
+            if broken_aliases:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "error": "model_aliased",
+                        "model_id": model_id,
+                        "aliases": broken_aliases,
+                        "message": "The replacement drops profiles these aliases target; move them first.",
+                    },
+                )
 
             # Unchanged-content no-op: compare the incoming config against the
             # registry's current merged config. Equal => no epoch bump, no
@@ -1376,6 +1397,18 @@ async def delete_model(request: Request, model_id: str) -> Response:
     try:
         write_lock = _get_write_lock(request.app.state)
         async with write_lock:
+            aliases = await _current_aliases(model_registry, config_store)
+            aliased_by = sorted(_aliases_targeting(model_registry, aliases, model_id))
+            if aliased_by:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "error": "model_aliased",
+                        "model_id": model_id,
+                        "aliases": aliased_by,
+                        "message": "Move or delete the aliases that point at this model before deleting it.",
+                    },
+                )
             fallback_config: dict[str, Any] | None = None
             fallback_yaml = await asyncio.to_thread(
                 _load_filesystem_yaml,
@@ -1492,6 +1525,289 @@ async def delete_model(request: Request, model_id: str) -> Response:
         raise asyncio.CancelledError
 
     return Response(content=response_json, status_code=status_code, media_type="application/json")
+
+
+def _normalize_alias(alias: str) -> str:
+    normalized = alias.strip().lower()
+    if (
+        len(normalized) > _MAX_ALIAS_LENGTH
+        or ".." in normalized
+        or "__" in normalized
+        or not _ALIAS_PATTERN.fullmatch(normalized)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "invalid_alias",
+                "message": (
+                    "Alias must start with a letter or digit and contain only letters, digits, "
+                    "'.', '_', '/' and '-', without '..' or '__'."
+                ),
+            },
+        )
+    return normalized
+
+
+async def _current_aliases(model_registry: ModelRegistry, config_store: ConfigStore | None) -> dict[str, str]:
+    """The authoritative alias map, installed in the registry. Call under the write lock.
+
+    With a store, the stored map is authoritative: the registry misses stored
+    aliases when a restore failed or was not requested, so it is brought in
+    line here. An unreadable store refuses the write that needs the map.
+    """
+    if config_store is None:
+        return model_registry.get_model_aliases()
+    try:
+        stored = await asyncio.to_thread(config_store.read_aliases)
+    except Exception as e:
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "aliases_unavailable", "message": f"Stored model aliases are unreadable: {e}"},
+        ) from e
+    if stored != model_registry.get_model_aliases():
+        model_registry.replace_model_aliases(stored)
+    return stored
+
+
+def _reject_alias_shadowing(aliases: dict[str, str], model_id: str) -> None:
+    """Refuse a model id that names an alias: the gateway resolves a model id first."""
+    if model_id.strip().lower() in aliases:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "model_id_is_alias",
+                "model_id": model_id,
+                "message": f"'{model_id}' is a model alias; delete the alias before publishing a model with its name.",
+            },
+        )
+
+
+def _alias_profile(model_registry: ModelRegistry, model_id: str, name: str) -> str | None:
+    """The profile of ``model_id`` that the target model name ``name`` selects, if it selects one.
+
+    A model id may itself contain ``:``, so ``model_id:suffix`` is a profile
+    variant only when ``suffix`` is one of ``model_id``'s registered profiles.
+    """
+    prefix = model_id.lower() + ":"
+    if not name.lower().startswith(prefix):
+        return None
+    suffix = name[len(prefix) :].lower()
+    profiles = {profile.lower() for profile in model_registry.get_model_profile_names(model_id)}
+    return suffix if suffix in profiles else None
+
+
+def _aliases_targeting(model_registry: ModelRegistry, aliases: dict[str, str], model_id: str) -> dict[str, str]:
+    """Aliases whose target names ``model_id`` or one of its profiles."""
+    found = {}
+    for alias, target in aliases.items():
+        try:
+            _bundle, model_name = parse_model_spec(target)
+        except ValueError:
+            continue
+        if model_name.lower() == model_id.lower() or _alias_profile(model_registry, model_id, model_name):
+            found[alias] = target
+    return found
+
+
+def _aliases_broken_by_profiles(
+    model_registry: ModelRegistry, aliases: dict[str, str], model_id: str, config: dict[str, Any]
+) -> list[str]:
+    """Aliases that target a profile of ``model_id`` that ``config`` no longer declares.
+
+    A bare ``model_id`` target routes through the ``default`` profile.
+    """
+    profile_names = [str(name) for name in (config.get("profiles") or {})]
+    declared = {name.lower() for name in profile_names}
+    broken = []
+    for alias, target in _aliases_targeting(model_registry, aliases, model_id).items():
+        name = parse_model_spec(target)[1]
+        if name.lower() == model_id.lower():
+            # The bare id routes only through the profile named exactly `default`.
+            if "default" not in profile_names:
+                broken.append(alias)
+            continue
+        profile = _alias_profile(model_registry, model_id, name)
+        if profile is not None and profile not in declared:
+            broken.append(alias)
+    return sorted(broken)
+
+
+def _validate_alias_target(model_registry: ModelRegistry, alias: str, target: str) -> None:
+    """Refuse an alias that a model id shadows or whose target does not resolve."""
+    if model_registry.model_exists(alias):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "alias_conflicts_with_model",
+                "alias": alias,
+                "message": f"'{alias}' is a model id; a model id always resolves before an alias.",
+            },
+        )
+    try:
+        bundle_override, model_name = parse_model_spec(target)
+    except ValueError as e:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_model_spec", "message": str(e)},
+        ) from e
+    try:
+        model_registry.resolve_bundle(model_name, bundle_override)
+    except ModelNotFoundError as e:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "alias_target_not_found",
+                "target": target,
+                "message": f"Alias target model '{model_name}' is not routable in the catalog.",
+            },
+        ) from e
+    except BundleConflictError as e:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "alias_target_bundle_conflict",
+                "target": target,
+                "compatible_bundles": e.compatible_bundles,
+                "message": str(e),
+            },
+        ) from e
+
+
+@router.get("/aliases")
+async def list_aliases(request: Request) -> dict[str, Any]:
+    """List the model aliases this control plane distributes to gateways."""
+    _check_read_auth(request)
+    model_registry = _require_model_registry(request)
+    return {"aliases": dict(sorted(model_registry.get_model_aliases().items()))}
+
+
+async def _write_alias(request: Request, alias: str, target: str | None, *, event: str, body_bytes: int) -> Response:
+    """Set (``target`` given) or remove (``target`` None) one alias under the write lock.
+
+    The alias map is persisted first, then installed in the registry, then the
+    epoch is bumped. Gateways pick the change up through the epoch/export path
+    (and the ``model_aliases_hash`` fingerprint on ``/epoch`` when no store
+    keeps an epoch); there is no NATS delta for aliases.
+    """
+    start_time = time.monotonic()
+    model_registry = _require_model_registry(request)
+    config_store: ConfigStore | None = getattr(request.app.state, "config_store", None)
+
+    def commit(aliases: dict[str, str]) -> int:
+        if config_store:
+            config_store.write_aliases(aliases)
+        model_registry.replace_model_aliases(aliases)
+        return config_store.increment_epoch() if config_store else 0
+
+    async with _get_write_lock(request.app.state):
+        if target is not None:
+            _validate_alias_target(model_registry, alias, target)
+        aliases = dict(await _current_aliases(model_registry, config_store))
+        previous = aliases.get(alias)
+        changed = previous != target
+        if changed and previous is None and len(aliases) >= _MAX_ALIASES:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": "too_many_aliases", "message": f"At most {_MAX_ALIASES} model aliases are stored."},
+            )
+        if changed:
+            if target is None:
+                aliases.pop(alias, None)
+            else:
+                aliases[alias] = target
+            # Persist, install and bump the epoch as one unit: a cancelled
+            # request must not leave the store ahead of the live registry.
+            committing = asyncio.ensure_future(asyncio.to_thread(commit, aliases))
+            try:
+                epoch = await asyncio.shield(committing)
+            except asyncio.CancelledError:
+                await asyncio.wait({committing})
+                raise
+        else:
+            epoch = await asyncio.to_thread(config_store.read_epoch) if config_store else 0
+        model_aliases_hash = model_registry.compute_model_aliases_hash()
+
+    response_body: dict[str, Any] = {
+        "alias": alias,
+        "target": target,
+        "previous_target": previous,
+        "changed": changed,
+        "epoch": epoch,
+        "model_aliases_hash": model_aliases_hash,
+        "distribution": "epoch_export",
+    }
+    _emit_audit_log(
+        request,
+        event=event,
+        status=200,
+        model=alias,
+        latency_ms=round((time.monotonic() - start_time) * 1000, 2),
+        body_bytes=body_bytes,
+    )
+    return Response(content=orjson.dumps(response_body), status_code=200, media_type="application/json")
+
+
+@router.put("/aliases/{alias:path}")
+async def put_alias(request: Request, alias: str) -> Response:
+    """Point a model alias at a target model spec, creating or moving it.
+
+    The body is a YAML or JSON mapping with one key, ``target``: a model id, a
+    ``model:profile`` variant or a ``bundle:/model`` spec that resolves in the
+    catalog. Writing the current target again is a no-op that keeps the epoch.
+    """
+    _check_write_auth(request)
+    return await _audited_alias_write(request, alias, "config.put_alias", _put_alias(request, alias))
+
+
+async def _audited_alias_write(request: Request, alias: str, event: str, write: Any) -> Response:
+    """Await an alias write, auditing a refusal with its status as model writes do."""
+    start_time = time.monotonic()
+    try:
+        return await write
+    except HTTPException as e:
+        _emit_audit_log(
+            request,
+            event=event,
+            status=e.status_code,
+            model=alias,
+            latency_ms=round((time.monotonic() - start_time) * 1000, 2),
+        )
+        raise
+
+
+async def _put_alias(request: Request, alias: str) -> Response:
+    normalized = _normalize_alias(alias)
+    body = await request.body()
+    if len(body) > _MAX_ALIAS_BODY_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail={"error": "payload_too_large", "message": f"Alias body exceeds {_MAX_ALIAS_BODY_BYTES} bytes."},
+        )
+    try:
+        parsed = yaml.safe_load(body.decode()) if body else None
+    except (yaml.YAMLError, UnicodeDecodeError) as e:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "parse_error", "message": f"Invalid YAML: {e}"},
+        ) from e
+    target = parsed.get("target") if isinstance(parsed, dict) and set(parsed) == {"target"} else None
+    if not isinstance(target, str) or not target.strip():
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_alias_body", "message": "Body must be a mapping with exactly one key, 'target'."},
+        )
+    return await _write_alias(request, normalized, target.strip(), event="config.put_alias", body_bytes=len(body))
+
+
+@router.delete("/aliases/{alias:path}")
+async def delete_alias(request: Request, alias: str) -> Response:
+    """Remove a model alias. Removing an absent alias is a no-op."""
+    _check_write_auth(request)
+
+    async def delete() -> Response:
+        return await _write_alias(request, _normalize_alias(alias), None, event="config.delete_alias", body_bytes=0)
+
+    return await _audited_alias_write(request, alias, "config.delete_alias", delete())
 
 
 @router.post("/resolve")
@@ -1621,7 +1937,7 @@ async def latest_epoch(request: Request) -> dict[str, int | str]:
     """Return the current config epoch counter and control-plane fingerprints.
 
     Lightweight complement to `GET /v1/configs/export`. Called periodically
-    by the Rust gateway's `state::config_poller` to detect drift on three
+    by the Rust gateway's `state::config_poller` to detect drift on four
     independent axes:
 
     - ``epoch`` (int, monotonic): bumped on every model-config write. If the
@@ -1643,6 +1959,11 @@ async def latest_epoch(request: Request) -> dict[str, int | str]:
       no-store config drift where the epoch remains unchanged but workers and
       sie-config agree on a new ``bundle_config_hash`` or model pool
       assignment that stale gateways have not installed yet.
+    - ``model_aliases_hash`` (hex sha256, may be empty): fingerprint over
+      the model aliases (``ModelRegistry.compute_model_aliases_hash``). The
+      gateway compares it with the digest of the aliases it installed and
+      re-fetches the export on a mismatch, which also covers no-store
+      deployments whose epoch stays at zero.
 
     Intentionally uses read auth rather than admin auth — the epoch is a
     monotonic integer counter and the hash is a one-way digest; neither
@@ -1661,10 +1982,12 @@ async def latest_epoch(request: Request) -> dict[str, int | str]:
     model_registry: ModelRegistry | None = getattr(request.app.state, "model_registry", None)
     bundles_hash = model_registry.compute_bundles_hash() if model_registry is not None else ""
     bundle_config_hashes_hash = model_registry.compute_bundle_config_hashes_hash() if model_registry is not None else ""
+    model_aliases_hash = model_registry.compute_model_aliases_hash() if model_registry is not None else ""
     return {
         "epoch": epoch,
         "bundles_hash": bundles_hash,
         "bundle_config_hashes_hash": bundle_config_hashes_hash,
+        "model_aliases_hash": model_aliases_hash,
     }
 
 
@@ -1759,6 +2082,7 @@ async def export_snapshot(request: Request) -> Response:
         }
         bundle_pool_config_hashes = model_registry.compute_bundle_pool_config_hashes()
         bundle_adapters = model_registry.get_bundle_adapters()
+        model_aliases = dict(sorted(model_registry.get_model_aliases().items()))
 
     snapshot = {
         "snapshot_version": 1,
@@ -1768,5 +2092,6 @@ async def export_snapshot(request: Request) -> Response:
         "bundle_pool_config_hashes": bundle_pool_config_hashes,
         "bundle_adapters": bundle_adapters,
         "models": models,
+        "model_aliases": model_aliases,
     }
     return Response(content=orjson.dumps(snapshot), media_type="application/json")

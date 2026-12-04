@@ -263,7 +263,7 @@ pub async fn get_model(
 ///
 /// Built per request rather than per model — the map is small and the listing
 /// walks hundreds of entries. Only [`Config::published_model_aliases`] members
-/// appear, so the compiled-in `code`/`sql`/`guard` routing defaults stay
+/// and control-plane aliases appear, so the compiled-in `code`/`sql`/`guard` routing defaults stay
 /// private (#2843); publishing them would name a model absent from the managed
 /// catalog and freeze an internal default into public contract.
 ///
@@ -273,14 +273,19 @@ pub async fn get_model(
 /// which to emit it. That ordering is the whole guard; keep it.
 fn published_aliases_by_target(state: &AppState) -> HashMap<String, Vec<String>> {
     let mut by_target: HashMap<String, Vec<String>> = HashMap::new();
-    for (alias, target) in &state.config.model_aliases {
-        if !state.config.published_model_aliases.contains(alias) {
+    for (alias, target) in state.model_aliases().iter() {
+        if !state.publishes_model_alias(alias) {
             continue;
         }
-        by_target
-            .entry(target.clone())
-            .or_default()
-            .push(alias.clone());
+        // Keyed by the model the target resolves to, as a request through
+        // the alias would, so a `bundle:/model` or `model:profile` target
+        // lands on the listed model.
+        let (_bundle, model) = crate::handlers::proxy::parse_model_spec(target);
+        let model = state
+            .model_registry
+            .resolve_canonical_model_name(&model)
+            .unwrap_or(model);
+        by_target.entry(model).or_default().push(alias.clone());
     }
     for aliases in by_target.values_mut() {
         aliases.sort();
@@ -855,6 +860,35 @@ mod route_tests {
         let body = body_json(response).await;
         let models = body["models"].as_array().unwrap();
         assert_eq!(models[0]["aliases"], serde_json::json!(["rerank-fast"]));
+    }
+
+    #[tokio::test]
+    async fn test_list_models_lists_bundle_and_profile_targets_on_their_model() {
+        // A request through `bf16-sql` or `fast-bge` reaches `BAAI/bge-m3`, so
+        // the listing names both aliases on that model.
+        let mut aliases = HashMap::new();
+        aliases.insert("bf16-sql".to_string(), "default:/BAAI/bge-m3".to_string());
+        aliases.insert("fast-bge".to_string(), "baai/BGE-M3".to_string());
+        let (app, state, _bundles_dir, _models_dir) =
+            build_router_with_aliases(aliases, vec!["bf16-sql", "fast-bge"]).await;
+        seed_model(&state, "BAAI/bge-m3");
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let body = body_json(response).await;
+        let models = body["models"].as_array().unwrap();
+        assert_eq!(
+            models[0]["aliases"],
+            serde_json::json!(["bf16-sql", "fast-bge"])
+        );
     }
 
     #[tokio::test]

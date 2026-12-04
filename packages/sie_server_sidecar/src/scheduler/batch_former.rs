@@ -77,6 +77,11 @@
 //!    cap still cuts. Like point 3's promotion, this applies only outside
 //!    batchable turns with nothing flagged pending: a turn's batches keep
 //!    the item cap and their cost order (point 5). Python has no such rule.
+//! 7. **Distinct LoRAs are capped** (`max_batch_loras`, off by default): a
+//!    queue that mixes LoRAs takes the first that many distinct
+//!    [`LoraSelection`]s in packing order, the head request's always among
+//!    them, and leaves the other selections' requests pending, in their
+//!    order, for a later batch. Python keeps one queue per LoRA instead.
 //!
 //! Python currently retains its original first/last timers after a partial
 //! extract and clears them only when empty. Rust re-anchors them to the actual
@@ -156,6 +161,26 @@ pub trait HasCost {
     fn request_key(&self) -> Option<&str> {
         None
     }
+
+    /// The LoRA this item may run with, for the distinct-LoRA cap of a
+    /// queue that mixes LoRAs ([`BatchConfig::max_batch_loras`]). The
+    /// default, the base model, suits items that never select one.
+    fn lora_selection(&self) -> LoraSelection<'_> {
+        LoraSelection::default()
+    }
+}
+
+/// What decides the LoRA an item runs with, as far as the sidecar can see:
+/// the profile it names, whose defaults may select a LoRA, and the selection
+/// its own options make, if any (`Some(None)` asks for the base model).
+/// Items with equal selections run the same adapter; unequal ones may not,
+/// so a batch counts each distinct selection against
+/// [`BatchConfig::max_batch_loras`]. The default is the base model under the
+/// default profile.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct LoraSelection<'a> {
+    pub profile: Option<&'a str>,
+    pub lora: Option<Option<&'a str>>,
 }
 
 /// A single request waiting to be batched, together with
@@ -1051,13 +1076,20 @@ fn extract_batch_up_to<I: HasCost, T>(
     } else {
         0
     };
+    // A batchable turn has already ordered its requests to keep room for the
+    // ones it owes (point 5), so within a turn the cap only stops the pack.
+    let lora_admitted = admit_lora_selections(
+        &mut inner.pending,
+        inner.config.max_batch_loras,
+        inner.batchable_turn.is_none(),
+    );
 
     // Greedy pack. Always take at least one item so a single large
     // request (cost ≥ max_cost) doesn't starve.
     let mut batch_cost: u64 = 0;
     let mut take_count: usize = 0;
     for req in &inner.pending {
-        if take_count >= max_items {
+        if take_count >= max_items || take_count >= lora_admitted {
             break;
         }
         let runs_alone = req.item.runs_alone();
@@ -1141,6 +1173,60 @@ fn extract_batch_up_to<I: HasCost, T>(
         total_cost: batch_cost,
         flush_reason,
     }
+}
+
+/// Moves the requests whose LoRA selection is not among the first
+/// `max_loras` distinct ones in `pending`'s order behind all the others,
+/// keeping both groups in order, and returns how many lead: the most the
+/// next batch may take. The head request's selection always leads, so a
+/// batch is never empty. `0` is no limit and moves nothing. Without
+/// `reorder`, nothing moves either: the count is of the requests before the
+/// first one whose selection would pass the limit.
+fn admit_lora_selections<I: HasCost, T>(
+    pending: &mut Vec<PendingRequest<I, T>>,
+    max_loras: usize,
+    reorder: bool,
+) -> usize {
+    if max_loras == 0 {
+        return pending.len();
+    }
+    if !reorder {
+        let mut selections = std::collections::HashSet::with_capacity(max_loras);
+        return pending
+            .iter()
+            .take_while(|request| {
+                let selection = request.item.lora_selection();
+                selections.contains(&selection)
+                    || (selections.len() < max_loras && selections.insert(selection))
+            })
+            .count();
+    }
+    let admitted: Vec<bool> = {
+        let mut selections = std::collections::HashSet::with_capacity(max_loras);
+        pending
+            .iter()
+            .map(|request| {
+                let selection = request.item.lora_selection();
+                selections.contains(&selection)
+                    || (selections.len() < max_loras && selections.insert(selection))
+            })
+            .collect()
+    };
+    let leading = admitted.iter().filter(|&&admit| admit).count();
+    if leading < pending.len() {
+        let mut held = Vec::with_capacity(pending.len() - leading);
+        let mut kept = Vec::with_capacity(pending.len());
+        for (request, admit) in std::mem::take(pending).into_iter().zip(admitted) {
+            if admit {
+                kept.push(request);
+            } else {
+                held.push(request);
+            }
+        }
+        kept.append(&mut held);
+        *pending = kept;
+    }
+    leading
 }
 
 /// Number of requests among `taken` that have no item left in `pending`.
@@ -3356,5 +3442,164 @@ mod tests {
             turns_with_left_over >= 3_000,
             "the load leaves clips over: {turns_with_left_over} turns began with some"
         );
+    }
+
+    /// An item that selects a LoRA, as encode items of a model whose backend
+    /// selects LoRA per request do.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct LoraItem {
+        lora: Option<&'static str>,
+        cost: u64,
+        alone: bool,
+    }
+
+    fn lora_item(lora: Option<&'static str>, cost: u64) -> LoraItem {
+        LoraItem {
+            lora,
+            cost,
+            alone: false,
+        }
+    }
+
+    impl HasCost for LoraItem {
+        fn cost(&self) -> u64 {
+            self.cost
+        }
+        fn runs_alone(&self) -> bool {
+            self.alone
+        }
+        fn original_index(&self) -> usize {
+            0
+        }
+        fn lora_selection(&self) -> LoraSelection<'_> {
+            LoraSelection {
+                profile: None,
+                lora: self.lora.map(Some),
+            }
+        }
+    }
+
+    fn lora_config(max_batch_loras: usize) -> BatchConfig {
+        BatchConfig {
+            max_batch_cost: 1_000_000,
+            max_batch_requests: 64,
+            max_batch_loras,
+            ..BatchConfig::default()
+        }
+    }
+
+    fn distinct_loras(batch: &FormattedBatch<LoraItem, usize>) -> usize {
+        batch
+            .items
+            .iter()
+            .map(LoraItem::lora_selection)
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    }
+
+    #[tokio::test]
+    async fn a_batch_takes_at_most_the_distinct_lora_cap() {
+        let b = BatchFormer::<LoraItem, usize>::new(lora_config(2));
+        for (i, lora) in [Some("a"), Some("b"), None, Some("a"), Some("c"), Some("b")]
+            .into_iter()
+            .enumerate()
+        {
+            b.submit(lora_item(lora, 1), i).await;
+        }
+
+        let first = b.try_drain().await.expect("pending");
+        assert_eq!(distinct_loras(&first), 2);
+        assert_eq!(first.metadata, vec![0, 1, 3, 5], "a and b, in order");
+        let second = b.try_drain().await.expect("pending");
+        assert_eq!(second.metadata, vec![2, 4], "base and c wait, in order");
+        assert!(b.try_drain().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn without_a_lora_cap_one_batch_mixes_every_selection() {
+        let b = BatchFormer::<LoraItem, usize>::new(lora_config(0));
+        for (i, lora) in [Some("a"), Some("b"), None, Some("c")]
+            .into_iter()
+            .enumerate()
+        {
+            b.submit(lora_item(lora, 1), i).await;
+        }
+        let batch = b.try_drain().await.expect("pending");
+        assert_eq!(batch.size(), 4);
+        assert_eq!(distinct_loras(&batch), 4);
+    }
+
+    #[tokio::test]
+    async fn the_base_model_counts_as_one_selection() {
+        let b = BatchFormer::<LoraItem, usize>::new(lora_config(1));
+        b.submit(lora_item(None, 1), 0).await;
+        b.submit(lora_item(Some("a"), 1), 1).await;
+        b.submit(lora_item(None, 1), 2).await;
+        let batch = b.try_drain().await.expect("pending");
+        assert_eq!(batch.metadata, vec![0, 2]);
+    }
+
+    #[tokio::test]
+    async fn within_a_batchable_turn_the_cap_stops_the_pack_without_reordering() {
+        let b = BatchFormer::<LoraItem, usize>::new(BatchConfig {
+            max_batch_cost: 10,
+            ..lora_config(1)
+        });
+        b.submit(
+            LoraItem {
+                lora: None,
+                cost: 1,
+                alone: true,
+            },
+            0,
+        )
+        .await;
+        for (i, (lora, cost)) in [(Some("a"), 2), (Some("b"), 3), (Some("a"), 4)]
+            .into_iter()
+            .enumerate()
+        {
+            b.submit(lora_item(lora, cost), i + 1).await;
+        }
+        let mut batches = Vec::new();
+        while let Some(batch) = b.try_drain().await {
+            assert!(distinct_loras(&batch) <= 1, "{batch:?}");
+            batches.push(batch.metadata);
+        }
+        assert_eq!(batches, vec![vec![0], vec![1], vec![2], vec![3]]);
+    }
+
+    #[tokio::test]
+    async fn every_batch_respects_the_cap_and_every_item_is_served() {
+        let loras = [None, Some("a"), Some("b"), Some("c"), Some("d"), Some("e")];
+        for (cap, with_alone) in (1..=4).flat_map(|cap| [(cap, false), (cap, true)]) {
+            let b = BatchFormer::<LoraItem, usize>::new(BatchConfig {
+                max_batch_cost: 40,
+                max_batch_requests: 12,
+                ..lora_config(cap)
+            });
+            let mut submitted = 0usize;
+            let mut served = Vec::new();
+            for round in 0..50usize {
+                for k in 0..(round % 7 + 1) {
+                    let item = LoraItem {
+                        lora: loras[(round * 5 + k * 3) % loras.len()],
+                        cost: (k % 4 + 1) as u64,
+                        alone: with_alone && (round + k) % 11 == 0,
+                    };
+                    b.submit(item, submitted).await;
+                    submitted += 1;
+                }
+                if let Some(batch) = b.try_drain_up_to(round % 9 + 1).await {
+                    assert!(distinct_loras(&batch) <= cap, "cap {cap}: {batch:?}");
+                    served.extend(batch.metadata);
+                }
+            }
+            while let Some(batch) = b.try_drain().await {
+                assert!(distinct_loras(&batch) <= cap, "cap {cap}: {batch:?}");
+                served.extend(batch.metadata);
+            }
+            served.sort_unstable();
+            assert_eq!(served, (0..submitted).collect::<Vec<_>>(), "cap {cap}");
+        }
     }
 }

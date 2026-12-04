@@ -378,7 +378,7 @@ pub async fn resolve_config(
     // of failing a literal model lookup.
     let (parsed_bundle_override, model_name) =
         crate::handlers::proxy::resolve_model_spec_with_aliases(
-            &state.config.model_aliases,
+            &state.model_aliases(),
             &req.model,
             |m| state.model_registry.resolve_canonical_model_name(m),
         );

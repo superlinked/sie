@@ -125,6 +125,12 @@ Model-ID validation (`_validate_model_id`):
 
 The gateway does not serve `POST /v1/configs/models`. The route is not registered. Axum returns `405 Method Not Allowed`. There is no `410 Gone` shim and no redirect body.
 
+### 3.1 Model aliases
+
+`PUT /v1/configs/aliases/{alias}` (body `{"target": "<model spec>"}`) and `DELETE /v1/configs/aliases/{alias}` set and remove model aliases, with the same admin auth as model writes. Under the same write lock, `sie-config` refuses an alias that names an existing model (`409`) or whose target does not resolve in its registry (`422`), persists the whole alias map to `ConfigStore` (`aliases.yaml`) when a store is configured, installs it in the registry, and bumps the epoch when a store is configured. Rewriting the current target is a no-op. Aliases are restored from the store on startup with `SIE_CONFIG_RESTORE=true`, like models. `DELETE /v1/configs/models/{id}` refuses (`409 model_aliased`) a model an alias targets.
+
+Aliases have no NATS delta. They reach gateways through the export (`model_aliases`) and the `model_aliases_hash` fingerprint on `/epoch` (§4.2), and the gateway installs them together with the models of the same export, so an alias never names a model that snapshot lacks. A gateway resolves a request's model through the built-in aliases and `SIE_GATEWAY_MODEL_ALIASES`, overlaid by the `sie-config` aliases, and lists a `sie-config` alias in the `aliases` of its target on `GET /v1/models`. Workers do not consume aliases. The rollout procedure built on this is in [Publish a model version and roll it back](../../../docs/model-version-rollout.md).
+
 ## 4. Gateway Bootstrap and Recovery
 
 The gateway does not block startup on `sie-config`. Startup is:
@@ -188,17 +194,18 @@ During the bootstrap-retry window (before the first successful fetch):
 
 ### 4.2 Epoch poll
 
-`state::config_poller::spawn` runs independently of bootstrap with `DEFAULT_POLL_INTERVAL = 30s`. It skips its first tick (to let the initial bootstrap attempt run without contention), then on every tick calls `GET /v1/configs/epoch` on `sie-config` (sending the same `SIE_CONFIG_SERVICE_TOKEN` bearer; `/epoch`, like every sie-config read route, accepts `SIE_CONFIG_READ_TOKEN`, `SIE_AUTH_TOKEN`, or `SIE_ADMIN_TOKEN`). The `/epoch` response carries three drift signals:
+`state::config_poller::spawn` runs independently of bootstrap with `DEFAULT_POLL_INTERVAL = 30s`. It skips its first tick (to let the initial bootstrap attempt run without contention), then on every tick calls `GET /v1/configs/epoch` on `sie-config` (sending the same `SIE_CONFIG_SERVICE_TOKEN` bearer; `/epoch`, like every sie-config read route, accepts `SIE_CONFIG_READ_TOKEN`, `SIE_AUTH_TOKEN`, or `SIE_ADMIN_TOKEN`). The `/epoch` response carries four drift signals:
 
 - `epoch` — monotonic counter bumped on every model-config write.
 - `bundles_hash` — sha256 fingerprint over `sie-config`'s loaded bundle set. Bundles are filesystem artifacts inside the `sie-config` image, so their effective "version" is redeploy time, which the model-write counter does not observe.
 - `bundle_config_hashes_hash` — sha256 fingerprint over the per-bundle `bundle_config_hash` map from `sie-config` plus model-level pool ownership. This catches no-store/filesystem-baseline redeploys where the epoch and bundle set stay unchanged but the expected routing hashes or model pool assignment move.
+- `model_aliases_hash` — sha256 over the compact, key-sorted JSON of `sie-config`'s model aliases. Unlike the other hashes, the gateway does not store the value it last saw: it compares the remote value with the same digest of the aliases it installed, so an alias change is caught in no-store deployments whose epoch stays at 0, and matching aliases never trigger a fetch.
 
 All signals funnel into the same `bootstrap_once` call — that function re-fetches bundles and models together, which is the correct blanket response to any control-plane drift.
 
 Per-tick decisions:
 
-- If `remote_epoch > local_epoch`, `remote_bundles_hash != stored_bundles_hash`, or `remote_bundle_config_hashes_hash != stored_bundle_config_hashes_hash` (with empty-string sentinels skipped), the poller calls `bootstrap_once`. On success, `ConfigEpoch`, `BundlesHash`, and `BundleConfigHashesHash` are updated.
+- If `remote_epoch > local_epoch`, `remote_bundles_hash != stored_bundles_hash`, `remote_bundle_config_hashes_hash != stored_bundle_config_hashes_hash`, or `remote_model_aliases_hash` differs from the digest of the installed aliases (with empty-string sentinels skipped), the poller calls `bootstrap_once`. On success, `ConfigEpoch`, `BundlesHash`, and `BundleConfigHashesHash` are updated.
 - If `remote_epoch < local_epoch`, the local counter has run ahead of authority. Most innocent cause: `sie-config` lost its persisted epoch file and restarted at a lower value. Most worrying cause: a forged/untrusted NATS delta wedged the gateway ahead of authority (this is defense-in-depth alongside the producer allowlist — see §4.3). The poller refetches the full export first and only calls `ConfigEpoch::force_set(remote)` if the export succeeded; a failed recovery export keeps `local > remote`, so the next tick re-enters this branch and retries. Successful recovery replaces the gateway model set with the authority's export, including removals. Logged at ERROR.
 - A remote hash of `""` is the documented "sie-config registry unavailable" / legacy-field sentinel. The poller skips that hash-mismatch branch rather than thrash fetching against a degraded control plane. The epoch branch still runs normally.
 - Transient `/epoch` failures are logged and swallowed. The next tick retries. Neither the local epoch nor the stored hashes are reset on poll failure.
@@ -585,11 +592,14 @@ Config writes (admin auth: `SIE_ADMIN_TOKEN`):
 - `POST /v1/configs/models`
 - `PUT /v1/configs/models/{model_id:path}`
 - `DELETE /v1/configs/models/{model_id:path}`
+- `PUT /v1/configs/aliases/{alias:path}`
+- `DELETE /v1/configs/aliases/{alias:path}`
 
 Config reads (read auth: `SIE_CONFIG_READ_TOKEN`, `SIE_AUTH_TOKEN`, or `SIE_ADMIN_TOKEN`):
 
 - `GET /v1/configs/models`
 - `GET /v1/configs/models/{model_id:path}`
+- `GET /v1/configs/aliases`
 - `GET /v1/configs/bundles`
 - `GET /v1/configs/bundles/{bundle_id}`
 - `POST /v1/configs/resolve`

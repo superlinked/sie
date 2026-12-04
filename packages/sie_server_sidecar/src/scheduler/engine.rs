@@ -15,7 +15,10 @@
 //!
 //! * **Encode / Extract** route by `options["lora"]` → per-LoRA batcher.
 //!   `None` (or the empty-string normalisation, see [`LoraKey`]) means
-//!   the base model.
+//!   the base model. For a model whose backend selects LoRA per request
+//!   ([`Scheduler::set_lora_batch_limit`]) they all go to the base queue
+//!   instead, which mixes LoRAs up to the engine's per-batch limit
+//!   ([`BatchConfig::max_batch_loras`]).
 //! * **Score** always goes to the base batcher regardless of
 //!   `options["lora"]`. Keeping score on the base queue avoids a
 //!   head-of-line-blocking class of incidents that fired the last
@@ -39,7 +42,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -232,6 +235,10 @@ pub struct Scheduler<I: HasCost, T> {
     /// Monotonic origin shared by per-batcher FCFS head timestamps so
     /// comparisons are unaffected by wall-clock jumps.
     epoch: Instant,
+    /// Distinct LoRAs one batch may mix; `0` keeps one queue per LoRA. See
+    /// [`Self::set_lora_batch_limit`]. Mirrors `config.max_batch_loras` so
+    /// the submit path routes without the config lock.
+    lora_batch_limit: AtomicUsize,
 }
 
 impl<I, T> Scheduler<I, T>
@@ -308,6 +315,7 @@ where
         // the operator's `SIE_ADAPTIVE_BATCH_*_COST` range.
         let new_cfg = BatchConfig {
             max_batch_cost: controller.current_batch_cost(),
+            max_batch_loras: self.lora_batch_limit.load(Ordering::Acquire),
             ..budget_cfg
         };
         *self.config.write().await = new_cfg;
@@ -315,6 +323,42 @@ where
         self.cost_budget.store(max_batch_tokens, Ordering::Release);
         self.propagate_config(new_cfg).await;
         true
+    }
+
+    /// Let one batch mix up to `limit` distinct LoRAs, the base model counting
+    /// as one, or keep one LoRA per batch (`None`, the default).
+    ///
+    /// A limit is for a model whose backend selects LoRA per request (an
+    /// engine such as SGLang, given the LoRA with each call): encode and
+    /// extract items then share the base queue, whose batches take at most
+    /// `limit` distinct [`super::LoraSelection`]s, and leave with the base
+    /// [`LoraKey`] so each item's own options select its LoRA. Items already
+    /// queued per LoRA drain from their queues as before. Returns whether
+    /// the limit changed.
+    pub async fn set_lora_batch_limit(&self, limit: Option<usize>) -> bool {
+        let limit = limit.unwrap_or(0);
+        if self.lora_batch_limit.load(Ordering::Acquire) == limit {
+            return false;
+        }
+        // Same lock order as `record_completion` and `adopt_cost_budget`.
+        let _controller = self.controller.lock().await;
+        if self.lora_batch_limit.load(Ordering::Acquire) == limit {
+            return false;
+        }
+        let new_cfg = {
+            let mut cfg = self.config.write().await;
+            cfg.max_batch_loras = limit;
+            *cfg
+        };
+        // Every queue caps its batches before a submit can route by the limit.
+        self.propagate_config(new_cfg).await;
+        self.lora_batch_limit.store(limit, Ordering::Release);
+        true
+    }
+
+    /// Distinct LoRAs one batch may mix; `0` means one LoRA per batch.
+    pub fn lora_batch_limit(&self) -> usize {
+        self.lora_batch_limit.load(Ordering::Acquire)
     }
 
     /// Sum of pending items across every (op, lora) batcher.
@@ -366,7 +410,7 @@ where
     /// `(op, lora)`; score always forces `lora = base` regardless of
     /// what the caller passed.
     pub async fn submit(&self, op: Op, lora: LoraKey, item: I, metadata: T) {
-        let key = Self::route_key(op, lora);
+        let key = self.submit_key(op, lora);
         let entry = self.get_or_create(&key).await;
         entry.former.submit(item, metadata).await;
         self.lane().on_arrival(Instant::now(), 1);
@@ -379,7 +423,7 @@ where
         if items.is_empty() {
             return;
         }
-        let key = Self::route_key(op, lora);
+        let key = self.submit_key(op, lora);
         let entry = self.get_or_create(&key).await;
         let requests = distinct_requests(items.iter().map(|(item, _)| item));
         entry.former.submit_many(items).await;
@@ -693,6 +737,15 @@ where
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// The queue a new item joins: [`Self::route_key`], or the base queue for
+    /// every op when batches may mix LoRAs.
+    fn submit_key(&self, op: Op, lora: LoraKey) -> BatcherKey {
+        if self.lora_batch_limit.load(Ordering::Acquire) > 0 {
+            return (op, LoraKey::base());
+        }
+        Self::route_key(op, lora)
+    }
+
     fn route_key(op: Op, lora: LoraKey) -> BatcherKey {
         match op {
             // Score always lives on the base queue, regardless of
@@ -883,6 +936,7 @@ where
             gather_quiet_us: AtomicU64::new(whole_micros(self.config.effective_coalesce_ms())),
             gather_longest_us: AtomicU64::new(whole_micros(self.config.max_batch_wait_ms)),
             epoch: Instant::now(),
+            lora_batch_limit: AtomicUsize::new(self.config.max_batch_loras),
         }
     }
 }
@@ -2183,5 +2237,126 @@ mod tests {
             .await;
         assert_eq!(s.total_pending_count().await, 3);
         assert_eq!(s.total_pending_cost().await, 15);
+    }
+
+    /// An encode item that names its LoRA in its options, as production
+    /// items do.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct LoraStub {
+        lora: Option<&'static str>,
+    }
+    impl HasCost for LoraStub {
+        fn cost(&self) -> u64 {
+            1
+        }
+        fn original_index(&self) -> usize {
+            0
+        }
+        fn lora_selection(&self) -> super::super::LoraSelection<'_> {
+            super::super::LoraSelection {
+                profile: None,
+                lora: self.lora.map(Some),
+            }
+        }
+    }
+
+    fn lora_key(lora: Option<&str>) -> LoraKey {
+        lora.map_or_else(LoraKey::base, LoraKey::from_name)
+    }
+
+    #[tokio::test]
+    async fn a_lora_batch_limit_mixes_loras_in_the_base_queue_up_to_the_limit() {
+        let s: Arc<Scheduler<LoraStub, usize>> = Arc::new(
+            Scheduler::builder()
+                .config(BatchConfig {
+                    max_batch_cost: 1_000_000,
+                    max_batch_requests: 1000,
+                    ..BatchConfig::default()
+                })
+                .build(),
+        );
+        assert!(s.set_lora_batch_limit(Some(3)).await);
+        assert!(!s.set_lora_batch_limit(Some(3)).await);
+        let loras = [Some("a"), None, Some("b"), Some("c"), Some("a"), Some("d")];
+        for (i, lora) in loras.into_iter().enumerate() {
+            s.submit(Op::Encode, lora_key(lora), LoraStub { lora }, i)
+                .await;
+        }
+        assert_eq!(s.batchers.read().await.len(), 1, "one shared queue");
+
+        let mut served = Vec::new();
+        while s.total_pending_count().await > 0 {
+            let dispatch = timeout(TDuration::from_millis(500), s.next_dispatch(true))
+                .await
+                .expect("a batch leaves");
+            assert!(dispatch.lora.is_base(), "items carry their own LoRA");
+            let distinct: HashSet<_> = dispatch
+                .batch
+                .items
+                .iter()
+                .map(LoraStub::lora_selection)
+                .collect();
+            assert!(distinct.len() <= 3, "{:?}", dispatch.batch.items);
+            served.extend(dispatch.batch.metadata);
+            s.note_return(dispatch.completes, Duration::from_millis(1));
+        }
+        served.sort_unstable();
+        assert_eq!(served, (0..loras.len()).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn without_a_lora_batch_limit_each_lora_keeps_its_queue() {
+        let s: Scheduler<LoraStub, usize> = Scheduler::new(BatchConfig::default());
+        for (i, lora) in [Some("a"), Some("b"), None].into_iter().enumerate() {
+            s.submit(Op::Encode, lora_key(lora), LoraStub { lora }, i)
+                .await;
+        }
+        assert_eq!(s.batchers.read().await.len(), 3);
+        assert_eq!(s.config().await.max_batch_loras, 0);
+    }
+
+    #[tokio::test]
+    async fn queues_formed_per_lora_still_drain_after_the_limit_is_set() {
+        let s: Scheduler<LoraStub, usize> = Scheduler::new(BatchConfig::default());
+        s.submit(
+            Op::Encode,
+            lora_key(Some("a")),
+            LoraStub { lora: Some("a") },
+            0,
+        )
+        .await;
+        assert!(s.set_lora_batch_limit(Some(2)).await);
+        s.submit(
+            Op::Encode,
+            lora_key(Some("b")),
+            LoraStub { lora: Some("b") },
+            1,
+        )
+        .await;
+        let (_, lora, batch) = s.consume_next(true).await;
+        assert_eq!(lora, LoraKey::from_name("a"));
+        assert_eq!(batch.metadata, vec![0]);
+        assert!(s.try_drain_same(Op::Encode, lora).await.is_none());
+        let (_, lora, batch) = s.consume_next(true).await;
+        assert!(lora.is_base());
+        assert_eq!(batch.metadata, vec![1]);
+    }
+
+    #[tokio::test]
+    async fn the_lora_batch_limit_survives_a_new_cost_budget() {
+        let s: Scheduler<LoraStub, usize> = Scheduler::new(BatchConfig::default());
+        assert!(s.set_lora_batch_limit(Some(4)).await);
+        s.submit(Op::Encode, LoraKey::base(), LoraStub { lora: None }, 0)
+            .await;
+        assert!(s.adopt_cost_budget(720_000).await);
+        assert_eq!(s.config().await.max_batch_loras, 4);
+        let former = {
+            let map = s.batchers.read().await;
+            Arc::clone(&map[&(Op::Encode, LoraKey::base())].former)
+        };
+        assert_eq!(former.config().await.max_batch_loras, 4);
+        assert!(s.set_lora_batch_limit(None).await);
+        assert_eq!(former.config().await.max_batch_loras, 0);
+        assert_eq!(s.lora_batch_limit(), 0);
     }
 }
