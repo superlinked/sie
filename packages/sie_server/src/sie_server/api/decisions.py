@@ -153,6 +153,8 @@ _VERSION_DESCRIPTION = "Fixed-question models with a versioned scoring config: t
 
 
 class DecisionResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     model: str
     version: str | None = Field(default=None, description=_VERSION_DESCRIPTION)
     answers: list[dict[str, Any]] = Field(description="One answer per question, in question order.")
@@ -183,6 +185,8 @@ class DecisionInputRefusal(BaseModel):
 
 
 class DecisionBatchResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     model: str
     version: str | None = Field(default=None, description=_VERSION_DESCRIPTION)
     results: list[DecisionInputAnswers | DecisionInputRefusal] = Field(

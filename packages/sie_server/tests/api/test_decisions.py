@@ -6,9 +6,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import jsonschema
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from pydantic import TypeAdapter
 from sie_server.api import decisions, systemone
 from sie_server.config.model import AdapterOptions, ExtractTask, ModelConfig, ProfileConfig, Tasks
 from sie_server.core.inference_output import ExtractItemError, ExtractOutput
@@ -442,3 +444,28 @@ def test_batch_entries_and_results_are_typed_in_the_published_schema():
     assert "$defs" not in str(request)
     results = decisions.DecisionBatchResponse.model_json_schema()["properties"]["results"]["items"]["anyOf"]
     assert [option["$ref"].rsplit("/", 1)[1] for option in results] == ["DecisionInputAnswers", "DecisionInputRefusal"]
+
+
+@pytest.mark.parametrize(
+    ("body", "valid"),
+    [
+        ({"answers": []}, True),
+        ({"version": "v1", "results": [{"answers": []}, {"error": {"message": "m", "code": "INVALID_INPUT"}}]}, True),
+        ({}, False),
+        ({"answers": [], "results": []}, False),
+        ({"answers": [], "results": None}, False),
+        ({"results": [], "answers": None}, False),
+        ({"results": [{"answers": [], "error": {"message": "m", "code": "c"}}]}, False),
+    ],
+)
+def test_published_response_schema_takes_exactly_one_payload(body, valid):
+    schema = TypeAdapter(decisions.DecisionResponse | decisions.DecisionBatchResponse).json_schema()
+    usage = {
+        "input_tokens": 0,
+        "input_tokens_details": {},
+        "output_tokens": 0,
+        "output_tokens_details": {},
+        "total_tokens": 0,
+    }
+    validator = jsonschema.Draft202012Validator(schema)
+    assert validator.is_valid({"model": "m", "usage": usage} | body) is valid

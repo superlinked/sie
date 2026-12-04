@@ -18,7 +18,7 @@ Model YAML (``adapter_options.loadtime``):
 - ``calibration``: optional ``{name: {scale, bias}}``; a label's probability becomes
   ``sigmoid(scale * z + bias)``, where ``z`` is the log-odds of its uncalibrated probability;
 - ``max_concurrent_dispatch``: ``extract`` batches the worker may have in flight at once
-  (default 1).
+  (default 64; SGLang's ``--max-running-requests`` bounds what the engine runs together).
 
 Values refitted on every retrain live with the weights, in the checkpoint's
 ``decision_config.json`` (``format_id: label-token-scoring-v1``):
@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, ClassVar
@@ -55,9 +56,11 @@ MAX_LABELS = 255
 MAX_WARMUP_ROWS = 128
 # A request names its segment in at most this many characters.
 MAX_SEGMENT_CHARS = 128
-# A refused input repeats its message in one answer per question, up to the request's
-# answer bound, inside one bounded native reply.
-MAX_REFUSAL_CHARS = 160
+# A refused input repeats its message and the version in one answer per question, up to
+# the request's answer bound, inside one bounded native reply: both are bounded in
+# JSON-encoded bytes, the message here and the version by its printable-ASCII form.
+MAX_REFUSAL_BYTES = 160
+_VERSION = re.compile(r"[ -!#-\[\]-~]{1,128}")
 _LISTED_SEGMENTS = 8
 SCORING_CONFIG = "decision_config.json"
 SCORING_FORMAT = "label-token-scoring-v1"
@@ -77,6 +80,23 @@ def _logsumexp(values: list[float]) -> float:
         return -math.inf
     peak = max(values)
     return peak + math.log(math.fsum(math.exp(value - peak) for value in values))
+
+
+def _json_bytes(text: str) -> int:
+    return len(json.dumps(text))
+
+
+def _bounded(message: str) -> str:
+    """``message`` cut to at most ``MAX_REFUSAL_BYTES`` once JSON-encoded, escapes and all."""
+    if _json_bytes(message) <= MAX_REFUSAL_BYTES:
+        return message
+    kept, size = [], _json_bytes("...")
+    for char in message:
+        size += _json_bytes(char) - 2
+        if size > MAX_REFUSAL_BYTES:
+            break
+        kept.append(char)
+    return "".join(kept) + "..."
 
 
 def _calibration(value: Any, labels: tuple[str, ...]) -> dict[str, tuple[float, float]]:
@@ -109,7 +129,7 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         none_label: str | None = None,
         scoring: str = "softmax",
         calibration: dict[str, dict[str, float]] | None = None,
-        max_concurrent_dispatch: int = 1,
+        max_concurrent_dispatch: int = 64,
         **kwargs: Any,
     ) -> None:
         if not isinstance(prompt_template, str) or prompt_template.count(_TEXT) != 1:
@@ -153,7 +173,8 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         """Batches the worker may have in flight to the engine at once.
 
         SGLang batches continuously, so while one batch waits on its round trip the next can
-        already run; with one batch at a time the engine idles between batches.
+        already run. With several in flight the worker dispatches each batch as it forms, often
+        a single request, so served capacity is about this width over one engine round trip.
         """
         return self._max_concurrent_dispatch
 
@@ -172,8 +193,10 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         if set(config) - {"format_id", "version", "calibration", "segments"}:
             raise ValueError(f"{SCORING_CONFIG} accepts only format_id, version, calibration and segments")
         version = config.get("version")
-        if not isinstance(version, str) or not version or len(version) > 128:
-            raise ValueError(f"{SCORING_CONFIG} needs a version id of 1 to 128 characters")
+        if not isinstance(version, str) or not _VERSION.fullmatch(version):
+            raise ValueError(
+                f"{SCORING_CONFIG} needs a version id of 1 to 128 printable ASCII characters, without quotes or backslashes"
+            )
         calibration = self._calibration
         if "calibration" in config:
             if self._yaml_calibration:
@@ -322,10 +345,7 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         )
         for index, error in enumerate(output.errors):
             if error is not None:
-                message = error.message
-                if len(message) > MAX_REFUSAL_CHARS:
-                    message = message[: MAX_REFUSAL_CHARS - 3] + "..."
-                answer = {"type": "input_error", "code": error.code, "message": message}
+                answer = {"type": "input_error", "code": error.code, "message": _bounded(error.message)}
                 if self._version is not None:
                     answer["version"] = self._version
                 output.data[index] = {question.id: dict(answer) for question in questions}

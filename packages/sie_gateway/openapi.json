@@ -1204,6 +1204,7 @@
         "type": "object"
       },
       "DecisionBatchResponse": {
+        "additionalProperties": false,
         "description": "Answers to a fixed-question model's `inputs`, one entry per input.",
         "properties": {
           "model": {
@@ -1384,6 +1385,7 @@
         "type": "object"
       },
       "DecisionResponse": {
+        "additionalProperties": false,
         "description": "Ordered OpenAI-style answers retaining boolean/string choice identities.",
         "properties": {
           "answers": {

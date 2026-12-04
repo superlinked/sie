@@ -3105,6 +3105,7 @@ pub struct DecisionUsage {
 
 /// Ordered OpenAI-style answers retaining boolean/string choice identities.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DecisionResponse {
     pub model: String,
     /// Fixed-question models with a versioned scoring config: the version id
@@ -3121,6 +3122,7 @@ pub struct DecisionResponse {
 
 /// Answers to a fixed-question model's `inputs`, one entry per input.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DecisionBatchResponse {
     pub model: String,
     /// The version id of the weights that answered, when the model has one.
@@ -4064,6 +4066,13 @@ mod tests {
             "#/components/schemas/DecisionInput"
         );
         assert_eq!(schemas["DecisionInput"]["required"], json!(["input"]));
+        for shape in ["DecisionResponse", "DecisionBatchResponse"] {
+            assert_eq!(
+                schemas[shape]["additionalProperties"],
+                json!(false),
+                "{shape}"
+            );
+        }
         assert_eq!(
             schemas["DecisionBatchResponse"]["properties"]["results"]["items"]["$ref"],
             "#/components/schemas/DecisionInputResult"

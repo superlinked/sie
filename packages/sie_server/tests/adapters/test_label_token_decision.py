@@ -12,6 +12,7 @@ import torch
 import transformers
 from sie_server.adapters.sglang import decision, label_token
 from sie_server.adapters.sglang.label_token import SGLangLabelTokenAdapter
+from sie_server.api.decisions import MAX_ANSWERS
 from sie_server.config.model import ModelConfig
 from sie_server.types.inputs import InvalidInputError, Item
 from tokenizers import Tokenizer, models, pre_tokenizers
@@ -287,15 +288,19 @@ def test_missing_or_unknown_segment_is_an_input_error_without_losing_neighbors(s
 
 
 def test_segment_diagnostics_stay_bounded(scored, monkeypatch):
-    segments = {f"{index:02d}" + "s" * 62: ["spam", "harassment"] for index in range(32)}
-    (scored.path / "decision_config.json").write_text(json.dumps(SCORING | {"segments": segments}))
+    segments = {f"{index:02d}" + "\U0001f600\x07" * 63: ["spam", "harassment"] for index in range(32)}
+    version = "v" + "~" * 127
+    (scored.path / "decision_config.json").write_text(json.dumps(SCORING | {"segments": segments, "version": version}))
     adapter, _ = loaded(scored, monkeypatch, none_label=" NONE")
-    items = [Item(text="x"), Item(text="x", metadata={"segment": "u" * 128})]
+    items = [Item(text="x"), Item(text="x", metadata={"segment": "\U0001f600\x07" * 64})]
     output = adapter.extract(items, output_schema={name: {"type": "noul"} for name in LABELS})
     for data in output.data:
         messages = {answer["message"] for answer in data.values()}
         assert len(messages) == 1
-        assert len(messages.pop()) <= label_token.MAX_REFUSAL_CHARS
+        assert len(json.dumps(messages.pop())) <= label_token.MAX_REFUSAL_BYTES
+        # Every answer of a fully refused batch at the request's answer bound fits the gateway's 16 MiB read.
+        largest = max(len(json.dumps({f"question_{MAX_ANSWERS}": answer})) for answer in data.values())
+        assert largest * MAX_ANSWERS < 8 * 1024 * 1024
 
 
 def test_a_segment_is_refused_by_a_model_without_segments(checkpoint, monkeypatch):
@@ -334,6 +339,9 @@ def test_warmup_scores_every_batch_size_up_to_the_largest_forward(checkpoint, mo
     [
         ({"format_id": "d3-code-readout-v1"}, "format_id"),
         ({"version": ""}, "version id"),
+        ({"version": "v" * 129}, "version id"),
+        ({"version": 'say "hi"'}, "version id"),
+        ({"version": "v\u00e9"}, "version id"),
         ({"threshold": 0.5}, "accepts only"),
         ({"segments": {"chat": ["fraud"]}}, "segment 'chat'"),
         ({"segments": {"chat": []}}, "segment 'chat'"),
@@ -412,7 +420,7 @@ def test_concurrent_dispatch_is_a_profile_option(checkpoint, monkeypatch):
         SGLangLabelTokenAdapter(
             "unused", prompt_template=TEMPLATE, labels=LABELS, none_label=" N"
         ).max_concurrent_dispatch()
-        == 1
+        == 64
     )
     adapter, engine = loaded(checkpoint, monkeypatch, none_label=" NONE", max_concurrent_dispatch=16)
     assert adapter.max_concurrent_dispatch() == 16

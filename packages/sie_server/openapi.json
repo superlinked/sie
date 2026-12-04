@@ -1557,6 +1557,7 @@
             "$ref": "#/components/schemas/DecisionUsage"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "model",
@@ -1648,6 +1649,7 @@
             "$ref": "#/components/schemas/DecisionUsage"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "model",
