@@ -11,6 +11,17 @@ ARG UV_VERSION=0.9.28
 # download the binary from a GitHub release on every build.
 FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
 
+# The bundle overlays install OpenTelemetry at the uv.lock versions ahead of the
+# shared venv on sys.path, so the venv takes the same versions: an API and SDK of
+# one release meet at runtime.
+FROM python:3.12-slim AS otel-pins
+COPY uv.lock /tmp/uv.lock
+RUN python -c "import tomllib, sys; \
+versions = {}; \
+[versions.setdefault(p['name'], set()).add(p['version']) for p in tomllib.load(open('/tmp/uv.lock', 'rb'))['package'] if p['name'].startswith('opentelemetry-')]; \
+pins = [f'{name}=={next(iter(found))}' for name, found in sorted(versions.items()) if len(found) == 1]; \
+sys.exit('no opentelemetry pins in uv.lock') if not pins else print(*pins, sep=chr(10))" > /otel-constraints.txt
+
 # Build the internal Rust extension from checked-in source; it is not published
 # to PyPI.
 FROM ghcr.io/pyo3/maturin:v1.13.3 AS audio-prep-builder
@@ -58,6 +69,7 @@ WORKDIR /app
 COPY packages/sie_sdk/pyproject.toml /tmp/sie_sdk/pyproject.toml
 COPY packages/sie_server/pyproject.toml ./pyproject.toml
 COPY --from=audio-prep-builder /dist /tmp/audio-prep-dist
+COPY --from=otel-pins /otel-constraints.txt /tmp/otel-constraints.txt
 
 # Stubs for editable metadata generation — bundles/ and models/ are referenced
 # by force-include in pyproject.toml and must exist; real contents are copied
@@ -70,6 +82,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     python3.12 -m venv .venv \
     && .venv/bin/pip install --upgrade pip \
     && .venv/bin/pip install \
+        --constraint /tmp/otel-constraints.txt \
         /tmp/audio-prep-dist/*.whl \
         -e "/tmp/sie_sdk[storage]" \
         -e ".[gpu-metrics]"
