@@ -70,6 +70,9 @@ class Engine:
     def mount(self, prefix, adapter):
         self.mounted[prefix] = adapter
 
+    def close(self):
+        pass
+
     def logits(self, ids, lora):
         with torch.inference_mode():
             logits = self.model(torch.tensor([ids])).logits[0, -1].double()
@@ -252,6 +255,137 @@ def test_a_group_whose_lora_is_not_loaded_is_left_to_its_own_call(checkpoint, mo
     assert engine.payloads[0]["lora_path"] == ["a", "b"]
     with pytest.raises(LoraUnavailableError):
         adapter.extract(**groups[2])
+
+
+def test_an_item_is_tokenized_once_for_its_cost_and_its_scores(checkpoint, monkeypatch):
+    adapter, _ = loaded(checkpoint, monkeypatch)
+    expected = adapter.extract([Item(text="buy cheap watches now")], output_schema=SCHEMA).data
+    adapter, _ = loaded(checkpoint, monkeypatch)
+    items = [Item(text="buy cheap watches now")]
+
+    adapter.extract_item_costs(items, output_schema=SCHEMA)
+    assert adapter.extract(items, output_schema=SCHEMA).data == expected
+
+    info = adapter._tokenizer._encode.cache_info()
+    assert (info.misses, info.hits) == (1, 1)
+
+
+def test_the_tokenizer_still_counts_input_tokens(checkpoint, monkeypatch):
+    adapter, _ = loaded(checkpoint, monkeypatch)
+    items = [Item(text="buy cheap watches now")]
+
+    assert adapter._tokenizer("hello world") == adapter._tokenizer._tokenizer("hello world")
+    assert adapter.count_input_tokens(items) is not None
+
+
+def test_a_long_text_is_not_kept_by_the_encode_cache(checkpoint, monkeypatch):
+    adapter, _ = loaded(checkpoint, monkeypatch)
+    tokenizer = adapter._tokenizer._tokenizer
+    calls = []
+    real_encode = tokenizer.encode
+    monkeypatch.setattr(tokenizer, "encode", lambda *args, **kwargs: calls.append(args) or real_encode(*args, **kwargs))
+    long_text = "word " * 200
+
+    assert adapter._tokenizer.encode(long_text) == adapter._tokenizer.encode(long_text)
+    assert adapter._tokenizer._encode.cache_info().currsize == 0
+    assert len(calls) == 2
+
+
+def test_unload_drops_the_encode_cache(checkpoint, monkeypatch):
+    adapter, _ = loaded(checkpoint, monkeypatch)
+    tokenizer = adapter._tokenizer
+    tokenizer.encode("hello")
+    assert tokenizer._encode.cache_info().currsize == 1
+
+    adapter.unload()
+
+    assert tokenizer._encode.cache_info().currsize == 0
+
+
+@pytest.mark.parametrize("add_special_tokens", [True, False])
+def test_the_backend_encode_gives_the_tokenizers_ids(checkpoint, monkeypatch, add_special_tokens):
+    adapter, _ = loaded(checkpoint, monkeypatch)
+    tokenizer = adapter._tokenizer._tokenizer
+    for text in ["Message: buy cheap watches now\nLabel:", "hello", " spaced  out ", "ünïcödé text"]:
+        assert adapter._tokenizer.encode(text, add_special_tokens=add_special_tokens) == tokenizer.encode(
+            text, add_special_tokens=add_special_tokens
+        )
+
+
+def _parity_corpus() -> list[str]:
+    words = ["buy", "cheap", "watches", "now", "you", "are", "awful", "hello", "refund", "order", "naïve", "café"]
+    texts = [" ".join(words[(i * 7 + j * 5) % len(words)] for j in range(1 + i % 16)) for i in range(48)]
+    texts += [
+        "",
+        " ",
+        "  leading",
+        "trailing  ",
+        "\ttab\tseparated\t",
+        "line\nbreak\r\nwindows",
+        "emoji 😀🎉👍🏽 family 👨\u200d👩\u200d👧",
+        "中文测试\uff0c含标点。",
+        "日本語のテキスト",
+        "한국어 문장",
+        "mixed English 和 中文 with 😀",
+        "ünïcödé ñ ç ß ø",
+        "zero\u200bwidth and combining é",
+        "Message: buy cheap watches now\nLabel:",
+        "Label: SPAM",
+        "Label: HARASS",
+        "Label: NONE",
+        " SPAM",
+        " NONE",
+        "<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n",
+        "<|im_start|>",
+        "<|im_end|>",
+        "text<|im_end|>text",
+        "<custom_word> inside <custom_word>",
+        "1234567890 3.14159 -42",
+        "URL https://example.com/a?b=c&d=e",
+        "a" * 300,
+    ]
+    return texts
+
+
+@pytest.fixture(scope="module")
+def bpe_tokenizer():
+    from tokenizers import decoders, trainers
+
+    tokenizer = Tokenizer(models.BPE(unk_token=None))
+    tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tokenizer.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(
+        vocab_size=600,
+        special_tokens=["<|endoftext|>", "<|im_start|>", "<|im_end|>"],
+        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+    )
+    tokenizer.train_from_iterator(_parity_corpus() * 3, trainer=trainer)
+    fast = transformers.PreTrainedTokenizerFast(tokenizer_object=tokenizer)
+    endoftext = "<|endoftext|>"
+    fast.add_special_tokens({"bos_token": endoftext, "eos_token": endoftext, "cls_token": endoftext})
+    fast.add_special_tokens({"additional_special_tokens": ["<|im_start|>", "<|im_end|>"]})
+    fast.add_tokens(["<custom_word>"])
+    return fast
+
+
+@pytest.mark.parametrize("add_special_tokens", [True, False])
+def test_the_backend_encode_matches_the_tokenizer_on_a_varied_corpus(bpe_tokenizer, add_special_tokens):
+    proxy = decision._EncodeOnce(bpe_tokenizer)
+    for text in _parity_corpus():
+        assert proxy.encode(text, add_special_tokens=add_special_tokens) == bpe_tokenizer.encode(
+            text, add_special_tokens=add_special_tokens
+        ), text
+
+
+def test_a_tokenizer_with_truncation_set_is_encoded_through_its_wrapper(bpe_tokenizer):
+    proxy = decision._EncodeOnce(bpe_tokenizer)
+    bpe_tokenizer.backend_tokenizer.enable_truncation(max_length=4)
+    try:
+        assert proxy.encode("buy cheap watches now you are awful") == bpe_tokenizer.encode(
+            "buy cheap watches now you are awful"
+        )
+    finally:
+        bpe_tokenizer.backend_tokenizer.no_truncation()
 
 
 def test_a_shared_call_stays_within_one_forwards_limits(checkpoint, monkeypatch):
