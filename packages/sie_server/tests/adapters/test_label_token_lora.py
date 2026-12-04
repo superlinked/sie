@@ -309,3 +309,79 @@ def test_the_backend_encode_gives_the_tokenizers_ids(checkpoint, monkeypatch, ad
         assert adapter._tokenizer.encode(text, add_special_tokens=add_special_tokens) == tokenizer.encode(
             text, add_special_tokens=add_special_tokens
         )
+
+
+def _parity_corpus() -> list[str]:
+    words = ["buy", "cheap", "watches", "now", "you", "are", "awful", "hello", "refund", "order", "naïve", "café"]
+    texts = [" ".join(words[(i * 7 + j * 5) % len(words)] for j in range(1 + i % 16)) for i in range(48)]
+    texts += [
+        "",
+        " ",
+        "  leading",
+        "trailing  ",
+        "\ttab\tseparated\t",
+        "line\nbreak\r\nwindows",
+        "emoji 😀🎉👍🏽 family 👨\u200d👩\u200d👧",
+        "中文测试\uff0c含标点。",
+        "日本語のテキスト",
+        "한국어 문장",
+        "mixed English 和 中文 with 😀",
+        "ünïcödé ñ ç ß ø",
+        "zero\u200bwidth and combining é",
+        "Message: buy cheap watches now\nLabel:",
+        "Label: SPAM",
+        "Label: HARASS",
+        "Label: NONE",
+        " SPAM",
+        " NONE",
+        "<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n",
+        "<|im_start|>",
+        "<|im_end|>",
+        "text<|im_end|>text",
+        "<custom_word> inside <custom_word>",
+        "1234567890 3.14159 -42",
+        "URL https://example.com/a?b=c&d=e",
+        "a" * 300,
+    ]
+    return texts
+
+
+@pytest.fixture(scope="module")
+def bpe_tokenizer():
+    from tokenizers import decoders, trainers
+
+    tokenizer = Tokenizer(models.BPE(unk_token=None))
+    tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tokenizer.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(
+        vocab_size=600,
+        special_tokens=["<|endoftext|>", "<|im_start|>", "<|im_end|>"],
+        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+    )
+    tokenizer.train_from_iterator(_parity_corpus() * 3, trainer=trainer)
+    fast = transformers.PreTrainedTokenizerFast(tokenizer_object=tokenizer)
+    endoftext = "<|endoftext|>"
+    fast.add_special_tokens({"bos_token": endoftext, "eos_token": endoftext, "cls_token": endoftext})
+    fast.add_special_tokens({"additional_special_tokens": ["<|im_start|>", "<|im_end|>"]})
+    fast.add_tokens(["<custom_word>"])
+    return fast
+
+
+@pytest.mark.parametrize("add_special_tokens", [True, False])
+def test_the_backend_encode_matches_the_tokenizer_on_a_varied_corpus(bpe_tokenizer, add_special_tokens):
+    proxy = decision._EncodeOnce(bpe_tokenizer)
+    for text in _parity_corpus():
+        assert proxy.encode(text, add_special_tokens=add_special_tokens) == bpe_tokenizer.encode(
+            text, add_special_tokens=add_special_tokens
+        ), text
+
+
+def test_a_tokenizer_with_truncation_set_is_encoded_through_its_wrapper(bpe_tokenizer):
+    proxy = decision._EncodeOnce(bpe_tokenizer)
+    bpe_tokenizer.backend_tokenizer.enable_truncation(max_length=4)
+    try:
+        assert proxy.encode("buy cheap watches now you are awful") == bpe_tokenizer.encode(
+            "buy cheap watches now you are awful"
+        )
+    finally:
+        bpe_tokenizer.backend_tokenizer.no_truncation()
