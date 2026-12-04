@@ -63,6 +63,13 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
         mem_fraction_static: float | None = None,
         extra_launch_args: list[str] | None = None,
         max_concurrent_dispatch: int = 1,
+        lora_paths: dict[str, str] | None = None,
+        max_loras_per_batch: int = 4,
+        max_loaded_loras: int | None = None,
+        preload_loras: list[str] | None = None,
+        lora_revisions: dict[str, str | None] | None = None,
+        max_lora_rank: int | None = None,
+        lora_target_modules: list[str] | None = None,
         **kwargs: Any,
     ) -> None:
         if type(max_seq_length) is not int or not 1 <= max_seq_length <= 16384:
@@ -106,6 +113,13 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
             grammar_backend=None,
             mem_fraction_static=mem_fraction_static,
             extra_launch_args=extra_launch_args,
+            lora_paths=lora_paths,
+            max_loras_per_batch=max_loras_per_batch,
+            max_loaded_loras=max_loaded_loras,
+            preload_loras=preload_loras,
+            lora_revisions=lora_revisions,
+            max_lora_rank=max_lora_rank,
+            lora_target_modules=lora_target_modules,
             **kwargs,
         )
         self._lora = self._engine._lora

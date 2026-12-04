@@ -11,6 +11,7 @@ import transformers
 from sie_server.adapters.lora import LoraUnavailableError
 from sie_server.adapters.sglang import decision
 from sie_server.adapters.sglang.label_token import SGLangLabelTokenAdapter
+from sie_server.core.loader import reject_unknown_loadtime_options
 from sie_server.core.worker.model_worker import _dispatch_width, _per_request_lora_limit
 from sie_server.types.inputs import Item
 from tokenizers import Tokenizer, models, pre_tokenizers
@@ -172,4 +173,21 @@ def test_batching_cost_ignores_the_lora_selection(checkpoint, monkeypatch):
     items = [Item(text="buy cheap watches now")]
     assert adapter.extract_item_costs(items, output_schema=SCHEMA, options={"lora": "a"}) == (
         adapter.extract_item_costs(items, output_schema=SCHEMA)
+    )
+
+
+def test_a_profile_may_declare_every_runtime_lora_option():
+    reject_unknown_loadtime_options(
+        SGLangLabelTokenAdapter,
+        {
+            "lora_paths": {"a": "acme/policy-a"},
+            "preload_loras": [],
+            "lora_revisions": {"acme/policy-a": "a" * 40},
+            "max_loras_per_batch": 4,
+            "max_loaded_loras": 8,
+            "max_lora_rank": 8,
+            "lora_target_modules": ["all"],
+            "max_concurrent_dispatch": 4,
+        },
+        model_name="acme/policy-classifier",
     )
