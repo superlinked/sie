@@ -227,7 +227,9 @@ class ConfigStore:
         """
         if not self._backend.exists(self._aliases_path):
             return {}
-        loaded = yaml.safe_load(self._backend.read_text(self._aliases_path)) or {}
+        loaded = yaml.safe_load(self._backend.read_text(self._aliases_path))
+        if loaded is None:
+            return {}
         if not isinstance(loaded, dict) or not all(
             isinstance(alias, str) and isinstance(target, str) for alias, target in loaded.items()
         ):

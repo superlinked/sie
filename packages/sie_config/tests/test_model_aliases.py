@@ -1,3 +1,4 @@
+import asyncio
 import tempfile
 from pathlib import Path
 
@@ -5,6 +6,7 @@ import pytest
 import yaml
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sie_config.app_factory import AppFactory
 from sie_config.config_api import router as config_router
 from sie_config.config_store import ConfigStore
 from sie_config.model_registry import ModelRegistry
@@ -260,3 +262,45 @@ def test_a_model_id_with_a_colon_is_not_a_profile_of_its_prefix(root: Path) -> N
     assert client.put("/v1/configs/models/acme/base", content=_model_yaml("acme/base")).status_code == 200
     assert client.delete("/v1/configs/models/acme/base").status_code == 200
     assert client.delete("/v1/configs/models/acme/base:v1").status_code == 409
+
+
+def test_a_replacement_cannot_drop_the_default_profile_of_a_bare_alias_target(root: Path) -> None:
+    client = _client(root)
+    client.put("/v1/configs/aliases/acme/classifier", json={"target": "acme/classifier-v2"})
+    only_fast = yaml.safe_dump({"sie_id": "acme/classifier-v2", "profiles": {"fast": {"adapter_path": ADAPTER}}})
+
+    refused = client.put("/v1/configs/models/acme/classifier-v2", content=only_fast)
+
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["aliases"] == ["acme/classifier"]
+
+
+@pytest.mark.parametrize("document", ["[]\n", "false\n", "0\n", "''\n"])
+def test_a_stored_alias_document_that_is_not_a_mapping_is_unreadable(root: Path, document: str) -> None:
+    store = ConfigStore(str(root / "store"))
+    (root / "store" / "aliases.yaml").write_text(document)
+    with pytest.raises(ValueError, match="not a mapping"):
+        store.read_aliases()
+
+
+def test_an_empty_stored_alias_document_is_an_empty_map(root: Path) -> None:
+    store = ConfigStore(str(root / "store"))
+    (root / "store" / "aliases.yaml").write_text("")
+    assert store.read_aliases() == {}
+
+
+def test_an_unreadable_stored_alias_map_fails_startup(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store_dir = root / "store"
+    store_dir.mkdir()
+    (store_dir / "aliases.yaml").write_text("- not a mapping\n")
+    monkeypatch.setenv("SIE_CONFIG_STORE_DIR", str(store_dir))
+    monkeypatch.setenv("SIE_CONFIG_RESTORE", "true")
+    app = FastAPI()
+    app.state.model_registry = ModelRegistry(root / "bundles", root / "models")
+
+    async def start() -> None:
+        async with AppFactory._config_store(app):
+            pass
+
+    with pytest.raises(ValueError, match="not a mapping"):
+        asyncio.run(start())

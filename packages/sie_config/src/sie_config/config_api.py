@@ -1611,11 +1611,15 @@ def _aliases_targeting(model_registry: ModelRegistry, aliases: dict[str, str], m
 def _aliases_broken_by_profiles(
     model_registry: ModelRegistry, aliases: dict[str, str], model_id: str, config: dict[str, Any]
 ) -> list[str]:
-    """Aliases that target a profile of ``model_id`` that ``config`` no longer declares."""
+    """Aliases that target a profile of ``model_id`` that ``config`` no longer declares.
+
+    A bare ``model_id`` target routes through the ``default`` profile.
+    """
     declared = {str(name).lower() for name in (config.get("profiles") or {})}
     broken = []
     for alias, target in _aliases_targeting(model_registry, aliases, model_id).items():
-        profile = _alias_profile(model_registry, model_id, parse_model_spec(target)[1])
+        name = parse_model_spec(target)[1]
+        profile = "default" if name.lower() == model_id.lower() else _alias_profile(model_registry, model_id, name)
         if profile is not None and profile not in declared:
             broken.append(alias)
     return sorted(broken)
