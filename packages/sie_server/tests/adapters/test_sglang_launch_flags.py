@@ -124,6 +124,11 @@ def test_the_0_5_20_renames_fail_against_the_engine_that_made_them() -> None:
     assert old_spellings == set(_RENAMED_IN_0_5_20.values())
 
 
+def test_the_cu130_engine_declares_the_prefill_cap_label_token_profiles_set() -> None:
+    """A label-token profile caps prefill through ``extra_launch_args``, which no adapter literal covers."""
+    assert "--max-prefill-tokens" in _declared(_sglang_bundles()["sglang-cu130"])
+
+
 def test_every_adapter_flag_literal_is_declared_by_a_pinned_engine() -> None:
     """Covers launch paths no shipped profile exercises, such as LoRA or a width above one."""
     declared = frozenset().union(*(_declared(version) for version in set(_sglang_bundles().values())))
