@@ -1391,7 +1391,26 @@
                   "inputs": {
                     "description": "Fixed-question models only: inputs scored in one request, each {\"input\": <text>, \"segment\"?: <kind of content>}, not with segment; the response has one entry per input in results.",
                     "items": {
-                      "additionalProperties": true,
+                      "additionalProperties": false,
+                      "description": "One entry of a fixed-question request's ``inputs``.",
+                      "properties": {
+                        "input": {
+                          "description": "The text to score.",
+                          "title": "Input",
+                          "type": "string"
+                        },
+                        "segment": {
+                          "description": "The kind of content of input, one of the model's segments.",
+                          "maxLength": 128,
+                          "minLength": 1,
+                          "title": "Segment",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "input"
+                      ],
+                      "title": "DecisionInput",
                       "type": "object"
                     },
                     "maxItems": 1024,
@@ -1521,8 +1540,14 @@
           },
           "results": {
             "items": {
-              "additionalProperties": true,
-              "type": "object"
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/DecisionInputAnswers"
+                },
+                {
+                  "$ref": "#/components/schemas/DecisionInputRefusal"
+                }
+              ]
             },
             "type": "array",
             "title": "Results",
@@ -1539,6 +1564,58 @@
           "usage"
         ],
         "title": "DecisionBatchResponse"
+      },
+      "DecisionInputAnswers": {
+        "properties": {
+          "answers": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Answers"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "answers"
+        ],
+        "title": "DecisionInputAnswers",
+        "description": "The answers to one of ``inputs``, in question order."
+      },
+      "DecisionInputError": {
+        "properties": {
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "code": {
+            "type": "string",
+            "title": "Code"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "message",
+          "code"
+        ],
+        "title": "DecisionInputError"
+      },
+      "DecisionInputRefusal": {
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/DecisionInputError"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "title": "DecisionInputRefusal",
+        "description": "One of ``inputs`` that the model could not read."
       },
       "DecisionResponse": {
         "properties": {

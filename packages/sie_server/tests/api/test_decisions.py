@@ -425,3 +425,20 @@ def test_fixed_question_requests_are_bounded_by_their_answers():
         with pytest.raises(HTTPException) as caught:
             decisions.normalize_fixed_request(body, labels)
         assert caught.value.detail["param"] == param
+
+
+def test_batch_entries_and_results_are_typed_in_the_published_schema():
+    request = decisions._inlined(decisions.DecisionRequest.model_json_schema())
+    entry = request["properties"]["inputs"]["items"]
+    assert entry["required"] == ["input"]
+    assert entry["additionalProperties"] is False
+    assert entry["properties"]["segment"] == {
+        "description": "The kind of content of input, one of the model's segments.",
+        "maxLength": decisions.MAX_SEGMENT_CHARS,
+        "minLength": 1,
+        "title": "Segment",
+        "type": "string",
+    }
+    assert "$defs" not in str(request)
+    results = decisions.DecisionBatchResponse.model_json_schema()["properties"]["results"]["items"]["anyOf"]
+    assert [option["$ref"].rsplit("/", 1)[1] for option in results] == ["DecisionInputAnswers", "DecisionInputRefusal"]

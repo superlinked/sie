@@ -1211,7 +1211,9 @@
           },
           "results": {
             "description": "One entry per input in request order: `{\"answers\": [...]}`, or\n`{\"error\": {\"message\", \"code\"}}` for an input the model could not read.",
-            "items": {},
+            "items": {
+              "$ref": "#/components/schemas/DecisionInputResult"
+            },
             "type": "array"
           },
           "usage": {
@@ -1228,6 +1230,80 @@
           "usage"
         ],
         "type": "object"
+      },
+      "DecisionInput": {
+        "additionalProperties": false,
+        "description": "One entry of a fixed-question request's `inputs`.",
+        "properties": {
+          "input": {
+            "description": "The text to score.",
+            "type": "string"
+          },
+          "segment": {
+            "description": "The kind of content of `input`, one of the model's segments.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "input"
+        ],
+        "type": "object"
+      },
+      "DecisionInputAnswers": {
+        "additionalProperties": false,
+        "description": "The answers to one of `inputs`, in question order.",
+        "properties": {
+          "answers": {
+            "items": {},
+            "type": "array"
+          }
+        },
+        "required": [
+          "answers"
+        ],
+        "type": "object"
+      },
+      "DecisionInputError": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "message",
+          "code"
+        ],
+        "type": "object"
+      },
+      "DecisionInputRefusal": {
+        "additionalProperties": false,
+        "description": "One of `inputs` that the model could not read.",
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/DecisionInputError"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "DecisionInputResult": {
+        "description": "The outcome for one of `inputs`.",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/DecisionInputAnswers"
+          },
+          {
+            "$ref": "#/components/schemas/DecisionInputRefusal"
+          }
+        ]
       },
       "DecisionRequest": {
         "additionalProperties": false,
@@ -1269,7 +1345,9 @@
           },
           "inputs": {
             "description": "Fixed-question models only: 1 to 1024 inputs scored in one request,\neach `{\"input\": <text>, \"segment\"?: <kind of content>}`; not with\n`segment`.\nThe response then has one entry per input in `results`.",
-            "items": {},
+            "items": {
+              "$ref": "#/components/schemas/DecisionInput"
+            },
             "maxItems": 1024,
             "minItems": 1,
             "type": "array"

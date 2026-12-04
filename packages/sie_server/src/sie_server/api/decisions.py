@@ -50,6 +50,26 @@ def _request_schema(schema: dict[str, Any]) -> None:
     ]
 
 
+def _input_schema(schema: dict[str, Any]) -> None:
+    field = schema["properties"]["segment"]
+    field.update(next(option for option in field.pop("anyOf") if option.get("type") != "null"))
+    field.pop("default", None)
+
+
+class DecisionInput(BaseModel):
+    """One entry of a fixed-question request's ``inputs``."""
+
+    model_config = ConfigDict(extra="forbid", json_schema_extra=_input_schema)
+
+    input: str = Field(description="The text to score.")
+    segment: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=MAX_SEGMENT_CHARS,
+        description="The kind of content of input, one of the model's segments.",
+    )
+
+
 class DecisionRequest(BaseModel):
     model_config = ConfigDict(json_schema_extra=_request_schema)
 
@@ -61,7 +81,7 @@ class DecisionRequest(BaseModel):
             "Exactly one of input and inputs."
         ),
     )
-    inputs: list[dict[str, Any]] | None = Field(
+    inputs: list[DecisionInput] | None = Field(
         default=None,
         min_length=1,
         max_length=MAX_INPUTS,
@@ -104,6 +124,23 @@ class DecisionRequest(BaseModel):
     )
 
 
+def _inlined(schema: dict[str, Any]) -> dict[str, Any]:
+    """The schema with its local ``$defs`` inlined, as an OpenAPI ``requestBody`` cannot resolve them."""
+    definitions = schema.pop("$defs", {})
+
+    def resolve(node: Any) -> Any:
+        if isinstance(node, dict):
+            reference = node.get("$ref", "")
+            if reference.startswith("#/$defs/"):
+                return resolve(definitions[reference.removeprefix("#/$defs/")])
+            return {key: resolve(value) for key, value in node.items()}
+        if isinstance(node, list):
+            return [resolve(value) for value in node]
+        return node
+
+    return resolve(schema)
+
+
 class DecisionUsage(BaseModel):
     input_tokens: int
     input_tokens_details: dict[str, int]
@@ -122,10 +159,33 @@ class DecisionResponse(BaseModel):
     usage: DecisionUsage
 
 
+class DecisionInputAnswers(BaseModel):
+    """The answers to one of ``inputs``, in question order."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    answers: list[dict[str, Any]]
+
+
+class DecisionInputError(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    message: str
+    code: str
+
+
+class DecisionInputRefusal(BaseModel):
+    """One of ``inputs`` that the model could not read."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    error: DecisionInputError
+
+
 class DecisionBatchResponse(BaseModel):
     model: str
     version: str | None = Field(default=None, description=_VERSION_DESCRIPTION)
-    results: list[dict[str, Any]] = Field(
+    results: list[DecisionInputAnswers | DecisionInputRefusal] = Field(
         description='One entry per input in request order: {"answers": [...]} or {"error": {"message", "code"}}.'
     )
     usage: DecisionUsage
@@ -585,7 +645,7 @@ def _translate_error(error: HTTPException) -> HTTPException:
     openapi_extra={
         "requestBody": {
             "required": True,
-            "content": {"application/json": {"schema": DecisionRequest.model_json_schema()}},
+            "content": {"application/json": {"schema": _inlined(DecisionRequest.model_json_schema())}},
         }
     },
     responses={

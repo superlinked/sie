@@ -187,6 +187,11 @@ static OPENAPI_JSON: LazyLock<String> = LazyLock::new(|| {
         DecisionRequest,
         DecisionResponse,
         DecisionBatchResponse,
+        DecisionInput,
+        DecisionInputAnswers,
+        DecisionInputError,
+        DecisionInputRefusal,
+        DecisionInputResult,
         DecisionResponses,
         DecisionUsage,
         ScoreUsage,
@@ -3073,7 +3078,7 @@ pub struct DecisionRequest {
     /// The response then has one entry per input in `results`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false, min_items = 1, max_items = 1024)]
-    pub inputs: Option<Vec<Value>>,
+    pub inputs: Option<Vec<DecisionInput>>,
     /// Fixed-question models only: the kind of content of `input`, one of the
     /// model's segments. Required by a model that defines segments; a question
     /// whose label does not apply in the segment is answered `not_applicable`.
@@ -3124,8 +3129,49 @@ pub struct DecisionBatchResponse {
     pub version: Option<String>,
     /// One entry per input in request order: `{"answers": [...]}`, or
     /// `{"error": {"message", "code"}}` for an input the model could not read.
-    pub results: Vec<Value>,
+    pub results: Vec<DecisionInputResult>,
     pub usage: DecisionUsage,
+}
+
+/// One entry of a fixed-question request's `inputs`.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionInput {
+    /// The text to score.
+    pub input: String,
+    /// The kind of content of `input`, one of the model's segments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false, min_length = 1, max_length = 128)]
+    pub segment: Option<String>,
+}
+
+/// The answers to one of `inputs`, in question order.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionInputAnswers {
+    pub answers: Vec<Value>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionInputError {
+    pub message: String,
+    pub code: String,
+}
+
+/// One of `inputs` that the model could not read.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionInputRefusal {
+    pub error: DecisionInputError,
+}
+
+/// The outcome for one of `inputs`.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(untagged)]
+pub enum DecisionInputResult {
+    Answers(DecisionInputAnswers),
+    Refused(DecisionInputRefusal),
 }
 
 /// The answers to `input`, or to each of `inputs`.
@@ -4012,6 +4058,23 @@ mod tests {
         assert!(operation["responses"]["503"]["headers"]
             .get("Retry-After")
             .is_some());
+        let schemas = &exported["components"]["schemas"];
+        assert_eq!(
+            schemas["DecisionRequest"]["properties"]["inputs"]["items"]["$ref"],
+            "#/components/schemas/DecisionInput"
+        );
+        assert_eq!(schemas["DecisionInput"]["required"], json!(["input"]));
+        assert_eq!(
+            schemas["DecisionBatchResponse"]["properties"]["results"]["items"]["$ref"],
+            "#/components/schemas/DecisionInputResult"
+        );
+        assert_eq!(
+            schemas["DecisionInputResult"]["oneOf"],
+            json!([
+                {"$ref": "#/components/schemas/DecisionInputAnswers"},
+                {"$ref": "#/components/schemas/DecisionInputRefusal"},
+            ])
+        );
     }
 
     #[test]
