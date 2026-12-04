@@ -118,8 +118,8 @@ controller uses to place internal load balancers.
 Create the namespace and the gateway's token Secrets before installing, in each
 region. The client Secret holds comma-separated tokens (see
 [Gateway token](../deploy/helm/sie-cluster/README.md#gateway-token)); the
-admin Secret holds the token for the pool and admin routes, which must differ
-from the client tokens:
+admin Secret holds the token for the pool and admin routes; keep it separate
+from the client tokens and from the sie-config tokens:
 
 ```bash
 kubectl create namespace sie
@@ -325,9 +325,9 @@ done
 An offering does not guarantee capacity: also check your EC2 service quota for
 the instance family in that region. The Terraform module runs the same
 offering check and fails the plan when no availability zone in the region
-offers a requested type. Machine profiles for g6e and g7e instances (`l40s`
-and `rtx-pro-6000`) are tracked in
-[#1112](https://github.com/superlinked/sie/issues/1112).
+offers a requested type. `values-aws.yaml` defines the `l40s` (g6e) and
+`rtx-pro-6000` (g7e) machine profiles; see
+[AWS GPU machine profiles](../deploy/helm/sie-cluster/README.md#aws-gpu-machine-profiles).
 
 There are two ways to serve such a model from another region:
 
