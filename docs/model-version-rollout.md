@@ -57,6 +57,9 @@ existing model.
 - Decide where `v2` loads ([Choose where the new version loads](#choose-where-the-new-version-loads)).
 - Enable the config store (`config.configStore.enabled=true` in Helm) so the
   model configs and aliases written below survive a `sie-config` restart.
+  Helm then also sets `SIE_CONFIG_RESTORE=true`; outside Helm, set both
+  `SIE_CONFIG_STORE_DIR` and `SIE_CONFIG_RESTORE=true`, since `sie-config`
+  reloads stored models and aliases only with the restore flag.
   Without a store they live only in `sie-config`'s memory: a restart forgets
   them, and gateways then drop the aliases too, so the public name stops
   resolving until you write it again.

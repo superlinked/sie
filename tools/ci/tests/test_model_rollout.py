@@ -87,3 +87,9 @@ def test_responses_are_attributed_by_their_output() -> None:
     assert rollout.classify(np.zeros(3, dtype=np.float32)) is None
     rollout.references = {V1: np.ones(4, dtype=np.float32), V2: np.ones(2, dtype=np.float32)}
     assert rollout.classify(np.ones(2, dtype=np.float32)) == V2
+
+
+def test_a_run_whose_baseline_failed_reports_instead_of_crashing() -> None:
+    samples = [Sample(s.started, s.latency_s, None, "ServerError: down") if s.started < 10.0 else s for s in steady()]
+    with pytest.raises(RuntimeError, match="no baseline request succeeded"):
+        verify(rollout_with(samples).report())

@@ -212,10 +212,13 @@ def verify(report: dict, *, p99_factor: float = 3.0, p99_slack_ms: float = 250.0
         if tail != {expected}:
             problems.append(f"the last seconds before {mark} served {tail or 'nothing'}, expected only {expected}")
     baseline_p99 = phases["baseline"]["p99_ms"]
-    limit = max(baseline_p99 * p99_factor, baseline_p99 + p99_slack_ms)
-    for name in ("switched", "rolled_back"):
-        if phases[name]["p99_ms"] is None or phases[name]["p99_ms"] > limit:
-            problems.append(f"{name} p99 {phases[name]['p99_ms']} ms exceeds {limit:.1f} ms")
+    if baseline_p99 is None:
+        problems.append("no baseline request succeeded, so there is no p99 to compare against")
+    else:
+        limit = max(baseline_p99 * p99_factor, baseline_p99 + p99_slack_ms)
+        for name in ("switched", "rolled_back"):
+            if phases[name]["p99_ms"] is None or phases[name]["p99_ms"] > limit:
+                problems.append(f"{name} p99 {phases[name]['p99_ms']} ms exceeds {limit:.1f} ms")
     if problems:
         raise RuntimeError("model rollout failed: " + "; ".join(problems))
 
