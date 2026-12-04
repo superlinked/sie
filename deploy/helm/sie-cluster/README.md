@@ -2088,6 +2088,10 @@ ignored whenever `ingress.hosts` is non-empty. With neither set the chart render
 host-less catch-all Ingress. All hosts share the single `ingress.tlsConfig.secretName`
 (one multi-SAN certificate).
 
+To expose the gateway on an internal AWS Network Load Balancer instead, for
+callers in other VPCs or regions, see
+[multi-region deployment on AWS](../../../docs/multi-region-aws.md).
+
 ### Authentication and TLS requirements
 
 The gateway authenticates nothing by default (`gateway.auth.mode: none`). The
