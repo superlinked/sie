@@ -866,7 +866,7 @@ class TestSGLangLoRA:
 
     @patch("sie_server.adapters.sglang.embedding.requests.post")
     def test_encode_with_lora(self, mock_post: MagicMock) -> None:
-        """Encode uses LoRA adapter name when set_active_lora() is called first."""
+        """Encode selects the LoRA its options name, as SGLang's ``base:adapter`` model name."""
         embeddings = _RNG.standard_normal((1, 4096)).astype(np.float32)
         mock_response = MagicMock()
         mock_response.json.return_value = {"data": [{"embedding": embeddings[0].tolist(), "index": 0}]}
@@ -882,8 +882,7 @@ class TestSGLangLoRA:
 
         items = [Item(text="test")]
         adapter._lora.started()
-        adapter.set_active_lora("legal")
-        adapter.encode(items, output_types=["dense"])
+        adapter.encode(items, output_types=["dense"], options={"lora": "legal"})
 
         # Verify LoRA name is used as model name in request
         call_args = mock_post.call_args
@@ -922,18 +921,16 @@ class TestSGLangLoRA:
             adapter.set_active_lora("unknown")
 
         assert "legal" not in str(raised.value)
-        assert adapter._active_lora is None
 
-    def test_encode_with_an_unknown_active_lora_raises_without_naming_the_served_ones(self) -> None:
+    def test_encode_with_an_unknown_lora_raises_without_naming_the_served_ones(self) -> None:
         adapter = SGLangEmbeddingAdapter(
             "test-model",
             lora_paths={"legal": "org/legal-lora"},
         )
         adapter._server_url = "http://localhost:30000"
-        adapter._active_lora = "unknown"
 
         with pytest.raises(ValueError, match="not declared") as raised:
-            adapter.encode([Item(text="test")], output_types=["dense"])
+            adapter.encode([Item(text="test")], output_types=["dense"], options={"lora": "unknown"})
 
         assert "legal" not in str(raised.value)
 

@@ -169,6 +169,13 @@ class ModelDescriptor(msgspec.Struct):
     # and keeps up to this many in flight, as the worker does for direct
     # requests. ``None`` (older servers) and 1 keep sidecar batching.
     max_concurrent_dispatch: int | None = None
+    # Set when the adapter selects LoRA per request (``BaseAdapter.
+    # max_loras_per_batch``): the sidecar may then put items for different
+    # LoRAs in one ``RunBatch``, at most this many distinct selections with the
+    # base model counting as one, and leaves ``lora_key`` empty so each item's
+    # own ``options["lora"]`` applies. ``None`` (older servers, adapter-global
+    # LoRA) keeps one LoRA per ``RunBatch``.
+    max_loras_per_batch: int | None = None
 
 
 class EnsureModelReadyResponse(msgspec.Struct):
