@@ -20,6 +20,7 @@ import nats
 from sie_sdk import SIEClient
 
 from tools.ci.live_sdk import smoke_python, wait_for_api
+from tools.ci.model_rollout import Rollout, print_report, verify
 
 SERVICES = ("sie-config", "sie-gateway", "sie-server-sidecar", "sie-mcp", "sie-server-rust-cpu")
 NATS_SERVER_CONFIG = Path(__file__).resolve().parent / "fixtures" / "sie-cluster-nats.conf"
@@ -120,6 +121,56 @@ def require_sidecar_export_reconcile(container: str, timeout: float = 150) -> No
             return
         time.sleep(2)
     raise RuntimeError(f"Worker sidecar did not complete an export reconcile with the read token; latest: {latest}")
+
+
+# Two versions of one weightless model. They differ in dense width only, so
+# the rollout can tell from each response which version served it.
+ROLLOUT_ALIAS = "ci/rollout"
+ROLLOUT_VERSIONS = {"ci/rollout-v1": 384, "ci/rollout-v2": 256}
+
+
+def rollout_model_yaml(sie_id: str, dim: int) -> bytes:
+    return json.dumps(
+        {
+            "sie_id": sie_id,
+            "package_backed": True,
+            "tasks": {"encode": {"dense": {"dim": dim}}},
+            "profiles": {
+                "default": {
+                    "adapter_path": "sie_server.adapters.fake.adapter:FakeAdapter",
+                    "max_batch_tokens": 16384,
+                    "adapter_options": {
+                        "loadtime": {
+                            "memory_footprint_bytes": 67108864,
+                            "fault_key": sie_id,
+                            "faults": {"slow_load_s": 3.0},
+                        },
+                        "runtime": {},
+                    },
+                }
+            },
+        }
+    ).encode()
+
+
+def require_model_rollout(config_url: str, admin_token: str, gateway_url: str) -> None:
+    for sie_id, dim in ROLLOUT_VERSIONS.items():
+        status = config_status(config_url, "/v1/configs/models", admin_token, rollout_model_yaml(sie_id, dim))
+        if status not in (200, 201):
+            raise RuntimeError(f"sie-config refused {sie_id}: {status}")
+    deadline = time.monotonic() + 120
+    with SIEClient(gateway_url, timeout_s=10) as client:
+        while not set(ROLLOUT_VERSIONS) <= {model["name"] for model in client.list_models()}:
+            if time.monotonic() > deadline:
+                raise RuntimeError("Gateway did not list both rollout versions")
+            time.sleep(1)
+    v1, v2 = ROLLOUT_VERSIONS
+    rollout = Rollout(gateway_url, config_url, admin_token, ROLLOUT_ALIAS, v1, v2, concurrency=4, phase_s=10.0)
+    report = rollout.run()
+    (Path(".cache/ci-logs") / "model-rollout.json").write_text(json.dumps(report, indent=2))
+    print_report(report)
+    verify(report)
+    print("Model version publish and rollback through a runtime alias served every request.")
 
 
 def require_gateway_catalog(gateway_url: str, catalog: set[str]) -> None:
@@ -238,10 +289,11 @@ def main() -> None:
                 volumes=(f"{NATS_SERVER_CONFIG}:/etc/nats/sie-cluster.conf:ro",),
             ).replace("http://", "nats://")
             read_token = secrets.token_urlsafe(32)
+            admin_token = secrets.token_urlsafe(32)
             config_env = {
                 **nats_client_env("config"),
                 "SIE_DEPLOYMENT_ENV": "production",
-                "SIE_ADMIN_TOKEN": secrets.token_urlsafe(32),
+                "SIE_ADMIN_TOKEN": admin_token,
                 "SIE_CONFIG_READ_TOKEN": read_token,
             }
             config_url = start("config", image("sie-config"), env=config_env, port=8080)
@@ -302,6 +354,7 @@ def main() -> None:
             require_gateway_catalog(gateway_url, catalog)
             wait_for_api(gateway_url)
             smoke_python(gateway_url)
+            require_model_rollout(config_url, admin_token, gateway_url)
             asyncio.run(assert_nats_refuses_anonymous(nats_url))
             mcp_url = start(
                 "mcp",

@@ -1668,8 +1668,8 @@ async def put_alias(request: Request, alias: str) -> Response:
             status_code=400,
             detail={"error": "parse_error", "message": f"Invalid YAML: {e}"},
         ) from e
-    target = parsed.get("target") if isinstance(parsed, dict) else None
-    if not isinstance(target, str) or not target.strip() or set(parsed) != {"target"}:
+    target = parsed.get("target") if isinstance(parsed, dict) and set(parsed) == {"target"} else None
+    if not isinstance(target, str) or not target.strip():
         raise HTTPException(
             status_code=400,
             detail={"error": "invalid_alias_body", "message": "Body must be a mapping with exactly one key, 'target'."},

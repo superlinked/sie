@@ -1,0 +1,227 @@
+# Publish a model version and roll it back
+
+This guide publishes a new version of a model, for example a fine-tuned
+checkpoint, on a cluster with `sie-config` and the gateway (the
+`sie-cluster` Helm chart), and rolls it back, without failing a request and
+without restarting a gateway or worker.
+
+Clients keep calling one public name. Each version is its own model id, and
+the public name is a model alias that `sie-config` distributes to every
+gateway. Publishing moves the alias to the new version; rolling back moves it
+to the old one.
+
+## How it works
+
+- **One id per version.** A model id always maps to the same weights. A new
+  version, for example `acme/classifier-v2`, is a new model id with its weights
+  at a new path. The old version, `acme/classifier-v1`, stays in the catalog.
+- **The public name is an alias.** `PUT /v1/configs/aliases/{alias}` on
+  `sie-config` points an alias such as `acme/classifier` at a version. Clients
+  send `model="acme/classifier"`, as they would send a model id.
+- **Gateways apply an alias change without a restart.** `sie-config` serves the
+  aliases in `GET /v1/configs/export` and a fingerprint of them,
+  `model_aliases_hash`, on `GET /v1/configs/epoch`. Each gateway polls the epoch
+  every 30 seconds and fetches the export again when the fingerprint differs
+  from the aliases it holds, so an alias change takes effect on every gateway
+  within one poll interval. Aliases do not travel over NATS.
+- **In-flight requests finish on the version they started on.** A gateway
+  resolves the alias when it admits a request and queues the work for that
+  version's model id. Work already queued for `v1` runs on `v1` after the alias
+  moves.
+- **Both versions serve during the switch.** Until every gateway has polled,
+  some gateways route the alias to `v1` and others to `v2`. Both are loaded, so
+  either answers.
+- **The old version stays loaded for rollback.** A worker unloads a model only
+  to make room for another (least recently used first) or, when
+  `SIE_IDLE_EVICT_S` is set, after it has been idle that long. While `v1` stays
+  loaded, a rollback is an alias move with no load time.
+
+An alias written through `sie-config` replaces an alias of the same name from
+`SIE_GATEWAY_MODEL_ALIASES` or the gateway's built-in aliases. A model id always
+resolves before an alias, so `sie-config` refuses an alias named like an
+existing model.
+
+## Before you start
+
+- `sie-config` must be reachable with its admin token (`SIE_ADMIN_TOKEN`); every
+  write below needs it as a bearer token. Read tokens cannot write.
+- Gateways must read their configuration from `sie-config`
+  (`SIE_CONFIG_SERVICE_URL`, the Helm default).
+- A worker of the model's pool must have memory for both versions at once.
+  Otherwise loading `v2` evicts `v1` while `v1` still serves the alias.
+- Enable the config store (`config.configStore.enabled=true` in Helm) so the
+  model configs and aliases written below survive a `sie-config` restart.
+  Without a store they live only in `sie-config`'s memory. Gateways still pick
+  up alias changes through the fingerprint.
+- Leave `SIE_IDLE_EVICT_S` unset on the workers, or longer than the window in
+  which you may roll back, so an idle `v1` stays loaded. A model in a pool's
+  `pinnedModels` is never evicted from that pool's workers.
+
+The examples use these variables:
+
+```bash
+CONFIG_URL=http://sie-config:8080   # sie-config, for example through kubectl port-forward
+GATEWAY_URL=http://sie-gateway:8080
+ADMIN="Authorization: Bearer $SIE_ADMIN_TOKEN"
+```
+
+## 1. Store the new weights under a new path
+
+Write the new version's weights next to the old ones, never over them. With
+the cluster cache (`workers.common.clusterCache.url`), give each version its
+own repository directory in the Hugging Face cache layout:
+
+```text
+s3://<bucket>/models/models--acme--classifier-v1/snapshots/<revision>/...
+s3://<bucket>/models/models--acme--classifier-v2/snapshots/<revision>/...
+```
+
+Workers read the local cache, then the cluster cache, then the Hugging Face
+Hub. For weights mounted into the worker instead, use a new directory and set
+`weights_path` to it.
+
+## 2. Add the new version beside the old one
+
+Write the new version's model config to `sie-config`. Copy the old version's
+config and change only the id and the weights location:
+
+```bash
+curl -fsS -X PUT "$CONFIG_URL/v1/configs/models/acme/classifier-v2" -H "$ADMIN" \
+  --data-binary @- <<'YAML'
+sie_id: acme/classifier-v2
+hf_id: acme/classifier-v2
+hf_revision: <revision>
+tasks:
+  encode:
+    dense:
+      dim: 768
+profiles:
+  default:
+    adapter_path: sie_server.adapters.bert_flash:BertFlashAdapter
+    max_batch_tokens: 16384
+YAML
+```
+
+`sie-config` distributes the config to gateways and workers. The weights load
+on the first request for `acme/classifier-v2`, so adding the version does not
+move traffic or memory yet.
+
+If the public name is not an alias yet, point it at the current version once
+before the rollout, and move clients to the public name:
+
+```bash
+curl -fsS -X PUT "$CONFIG_URL/v1/configs/aliases/acme/classifier" -H "$ADMIN" \
+  -d '{"target": "acme/classifier-v1"}'
+```
+
+## 3. Warm up the new version
+
+Send requests to the new version by its id. The first one loads the weights;
+the SDK waits while the model loads:
+
+```python
+from sie_sdk import SIEClient
+
+with SIEClient(GATEWAY_URL) as client:
+    client.encode("acme/classifier-v2", {"text": "warm-up"}, provision_timeout_s=900)
+    assert client.get_model("acme/classifier-v2")["loaded"]
+```
+
+Each worker loads a version the first time it takes work for it, and that work
+waits for the load. Keep sending warm-up requests until every worker of the
+model's pool has loaded the new version; the gateway's `GET /health` lists
+each worker's `loaded_models`:
+
+```bash
+curl -fsS "$GATEWAY_URL/health" | jq '[.workers[] | {name, loaded: (.loaded_models | index("acme/classifier-v2") != null)}]'
+```
+
+Compare the new version's outputs with what you expect before you move any
+traffic. Clients of `acme/classifier` still reach `v1` throughout.
+
+## 4. Switch the public name
+
+```bash
+curl -fsS -X PUT "$CONFIG_URL/v1/configs/aliases/acme/classifier" -H "$ADMIN" \
+  -d '{"target": "acme/classifier-v2"}'
+```
+
+The response names the previous target, so record it for the rollback:
+
+```json
+{"alias": "acme/classifier", "target": "acme/classifier-v2", "previous_target": "acme/classifier-v1",
+ "changed": true, "epoch": 12, "model_aliases_hash": "…", "distribution": "epoch_export"}
+```
+
+A gateway has applied the switch when it lists the alias on the new version:
+
+```python
+with SIEClient(GATEWAY_URL) as client:
+    assert "acme/classifier" in client.get_model("acme/classifier-v2")["aliases"]
+```
+
+`GATEWAY_URL` reaches one gateway replica per request, so wait one poll
+interval (30 seconds) after the first replica reports the alias before you
+treat the switch as complete everywhere.
+
+## 5. Roll back
+
+Move the alias back. Nothing loads, because `v1` is still in memory:
+
+```bash
+curl -fsS -X PUT "$CONFIG_URL/v1/configs/aliases/acme/classifier" -H "$ADMIN" \
+  -d '{"target": "acme/classifier-v1"}'
+```
+
+If `v1` was evicted in the meantime, warm it up by its id first (step 3), then
+move the alias.
+
+## 6. Retire the old version
+
+Once you no longer need a rollback, delete the old version's config (and drop
+it from `pinnedModels` if you pinned it):
+
+```bash
+curl -fsS -X DELETE "$CONFIG_URL/v1/configs/models/acme/classifier-v1" -H "$ADMIN"
+```
+
+`sie-config` refuses to delete a model an alias points at (`409
+model_aliased`), so a deletion cannot take the public name down. Delete its
+weights from the cache after the delete has reached the workers.
+
+## Alias API reference
+
+All routes are on `sie-config`. Writes need `SIE_ADMIN_TOKEN`; reads accept
+`SIE_CONFIG_READ_TOKEN`, `SIE_AUTH_TOKEN` or `SIE_ADMIN_TOKEN`.
+
+| Route | Effect |
+|---|---|
+| `GET /v1/configs/aliases` | `{"aliases": {alias: target}}` |
+| `PUT /v1/configs/aliases/{alias}` | Body `{"target": "<spec>"}`. Creates or moves the alias |
+| `DELETE /v1/configs/aliases/{alias}` | Removes the alias; removing an absent alias is a no-op |
+
+- An alias is stored lower-cased. It starts with a letter or digit and may
+  contain letters, digits, `.`, `_`, `/` and `-`, but not `..` or `__`.
+- A target is a model id, a profile variant (`acme/classifier-v2:fast`) or a
+  bundle-qualified spec (`default:/acme/classifier-v2`) that resolves in the
+  catalog. Otherwise the write is refused with `422`.
+- Writing the current target again changes nothing and keeps the epoch.
+- A request for `acme/classifier:fast` reaches the `fast` profile of the
+  alias's target unless the target names a profile itself.
+
+## Single server without a gateway
+
+A single `sie-server` has no aliases. With hot reload enabled, editing a
+model's config file in place makes the server drain that model's in-flight
+requests, unload it and load it again, so the model refuses requests while it
+loads. For a release without downtime,
+serve both versions under their own ids and move clients from one id to the
+other.
+
+## Verification
+
+The CPU stack check in CI (`mise run cpu-stack`) publishes two versions of a
+weightless model through `sie-config`, switches the alias to the new version and
+back while four clients send requests through the gateway, and fails on any
+failed request or a p99 above the baseline's outside the warm-up.
+`tools/ci/model_rollout.py` runs the same sequence against any cluster.
