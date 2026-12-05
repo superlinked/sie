@@ -630,7 +630,7 @@ already bounds each item's wait. The Python batcher applies the same rule, but
 there only the Whisper adapter flags audio as long-form, a turn is always one
 batch, and it is ordered by cost alone.
 
-The item cap (`SIE_BATCHER_MAX_BATCH_REQUESTS`, default 12) cuts a request of
+The item cap (`SIE_BATCHER_MAX_BATCH_REQUESTS`, default 32) cuts a request of
 more items than the cap into batches that run one after another.
 `SIE_BATCHER_MAX_REQUEST_ITEMS` (default 0, off) keeps a request of up to that
 many items in one batch past the item cap; the cost cap and the per-item media
@@ -639,8 +639,8 @@ the long-recording lane. It is off by default because whether one large batch
 beats several smaller ones is the adapter's property: one that pads a batch to
 its longest row can be slower on the whole request.
 
-The item cap counts items, not cost. Twelve text items of about ten tokens use
-under 1% of the 16,384-token default cost budget, so a lane that serves very
+The item cap counts items, not cost. Thirty-two text items of about ten tokens
+use about 2% of the 16,384-token default cost budget, so a lane that serves very
 short items reaches the item cap long before the cost cap. In the Helm chart,
 `workers.common.workerSidecar.batcher` sets these knobs for every lane, and a
 lane's own `workerSidecar.batcher` replaces any of `coalesceMs`,

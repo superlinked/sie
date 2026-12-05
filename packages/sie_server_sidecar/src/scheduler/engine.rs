@@ -2231,6 +2231,7 @@ mod tests {
                     max_batch_wait_ms: 10_000.0,
                     coalesce_ms: 40.0,
                     coalesce_ratio: 1.0,
+                    max_batch_requests: 12,
                     ..BatchConfig::default()
                 })
                 .env_lookup(Arc::new(|_| None))

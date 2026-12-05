@@ -542,7 +542,10 @@ mod tests {
             ),
         ] {
             let reg: SchedulerRegistry<SchedulerItem, String> =
-                SchedulerRegistry::new(BatchConfig::default());
+                SchedulerRegistry::new(BatchConfig {
+                    max_batch_requests: 12,
+                    ..BatchConfig::default()
+                });
             let (sched, _) = reg.get_or_create(WHISPER, budget).await;
             let base = LoraKey::base;
 
