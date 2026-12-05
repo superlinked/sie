@@ -30,6 +30,7 @@ from __future__ import annotations
 import contextlib
 import itertools
 import json
+import math
 import re
 import threading
 from collections.abc import Iterator, Mapping, Sequence
@@ -105,9 +106,19 @@ class LabelConfig:
             raise ValueError("scoring must be softmax or sigmoid")
         if scoring == "sigmoid" and none_label is None:
             raise ValueError("sigmoid scoring compares each label with none_label, which is required")
+        if scoring == "softmax" and len(labels) + (none_label is not None) < 2:
+            raise ValueError("softmax scoring needs at least two label tokens, none_label included")
         calibration = dict(calibration or {})
         if set(calibration) - set(labels):
             raise ValueError("calibration must map configured label names to {scale, bias}")
+        for name, entry in calibration.items():
+            if (
+                not isinstance(entry, Mapping)
+                or set(entry) - {"scale", "bias"}
+                or any(type(value) not in (int, float) or not math.isfinite(value) for value in entry.values())
+                or entry.get("scale", 1.0) <= 0
+            ):
+                raise ValueError(f"calibration for {name!r} needs a positive finite scale and a finite bias")
         self.prompt_template, self.scoring = prompt_template, scoring
         self.names = tuple(labels)
         self.tokens = (*labels.values(), *(() if none_label is None else (none_label,)))

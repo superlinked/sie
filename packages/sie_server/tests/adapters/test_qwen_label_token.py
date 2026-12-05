@@ -179,11 +179,19 @@ def _groups(texts_by_lora):
         ({"linear": "fp8_triton", "lora_paths": {"a b": "acme/a"}}, "served names"),
         ({"linear": "fp8_triton", "lora_paths": {"a": "b", "b": "acme/b"}}, "shadow"),
         ({"max_seq_length": 512, "max_forward_tokens": 256}, "max_forward_tokens"),
+        ({"calibration": {"spam": {"scale": 0}}}, "positive finite scale"),
+        ({"calibration": {"spam": {"scale": 1.0, "bias": float("nan")}}}, "finite bias"),
+        ({"calibration": {"spam": {"shift": 1.0}}}, "positive finite scale"),
     ],
 )
 def test_invalid_configuration_fails_before_the_engine_starts(options, match):
     with pytest.raises(ValueError, match=match):
         QwenLabelTokenAdapter("acme/policy", prompt_template=TEMPLATE, labels=LABELS, none_label=" NONE", **options)
+
+
+def test_softmax_scoring_needs_a_second_label_token():
+    with pytest.raises(ValueError, match="at least two label tokens"):
+        QwenLabelTokenAdapter("acme/policy", prompt_template=TEMPLATE, labels={"spam": " SPAM"}, none_label=None)
 
 
 def test_a_profile_may_declare_every_option():
@@ -476,7 +484,7 @@ def test_softmax_margins_keep_their_precision_far_from_the_boundary():
 @pytest.mark.parametrize("token", [-1, 10_000, True])
 def test_a_label_given_as_a_token_id_must_name_a_tokenizer_token(cuda_free, checkpoint, tmp_path, token):
     adapter, _, _ = loaded(checkpoint, tmp_path)
-    config = qwen_label_token.LabelConfig(TEMPLATE, {"spam": token}, None, "softmax", None)
+    config = qwen_label_token.LabelConfig(TEMPLATE, {"spam": token}, " NONE", "softmax", None)
 
     with pytest.raises(ValueError, match="token"):
         config.token_ids(adapter._tokenizer)
