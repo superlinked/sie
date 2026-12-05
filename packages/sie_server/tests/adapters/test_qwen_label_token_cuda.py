@@ -41,23 +41,35 @@ TARGETS = {
     "mlp.down_proj": "down",
 }
 RANK = 8
+LABEL_IDS = [WORDS.index(token.strip()) + 1 for token in (*LABELS.values(), " NONE")]
+# Qwen3.5-27B's head counts: 24 query and 48 value heads, neither a power of two.
+QWEN3_5_27B_HEADS = {
+    "num_attention_heads": 24,
+    "num_key_value_heads": 4,
+    "linear_num_key_heads": 16,
+    "linear_num_value_heads": 48,
+}
 
 
-def tiny_config():
+def tiny_config(**heads):
+    heads = {
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "linear_num_key_heads": 4,
+        "linear_num_value_heads": 4,
+        **heads,
+    }
     return configs.Qwen3_5TextConfig(
         vocab_size=256,
         hidden_size=512,
         intermediate_size=2048,
         num_hidden_layers=4,
-        num_attention_heads=2,
-        num_key_value_heads=1,
         head_dim=256,
         linear_key_head_dim=128,
         linear_value_head_dim=128,
-        linear_num_key_heads=4,
-        linear_num_value_heads=4,
         layer_types=["linear_attention", "linear_attention", "linear_attention", "full_attention"],
         tie_word_embeddings=False,
+        **heads,
         rope_parameters={
             "rope_type": "default",
             "rope_theta": 10000000.0,
@@ -67,10 +79,10 @@ def tiny_config():
     )
 
 
-@pytest.fixture(scope="module")
-def checkpoint(tmp_path_factory):
-    root = tmp_path_factory.mktemp("qwen3-5-label-token")
-    path = root / "checkpoint"
+def save_checkpoint(path, config, *, wrapped=True, extra=None):
+    """A random Qwen3.5 causal LM and its tokenizer in ``path``, the backbone under ``model.language_model.`` (the
+    multimodal checkpoint's layout) or under ``model.`` (the causal LM's own); returns the model.
+    """
     path.mkdir()
     tokenizer = Tokenizer(models.WordLevel({"[UNK]": 0, **{w: i + 1 for i, w in enumerate(WORDS)}}, "[UNK]"))
     tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
@@ -79,7 +91,6 @@ def checkpoint(tmp_path_factory):
         json.dumps({"tokenizer_class": "PreTrainedTokenizerFast", "unk_token": "[UNK]"})
     )
     torch.manual_seed(2026)
-    config = tiny_config()
     config._attn_implementation = "sdpa"
     model = qwen.Qwen3_5ForCausalLM(config).eval()
     with torch.no_grad():
@@ -89,12 +100,20 @@ def checkpoint(tmp_path_factory):
             else:
                 parameter.normal_(0.0, 0.02)
     state = {
-        key.replace("model.", "model.language_model.", 1): value.contiguous()
+        (key.replace("model.", "model.language_model.", 1) if wrapped else key): value.contiguous()
         for key, value in model.state_dict().items()
     }
-    save_file(state, str(path / "model.safetensors"))
+    save_file({**state, **(extra or {})}, str(path / "model.safetensors"))
     (path / "config.json").write_text(config.to_json_string())
-    label_ids = [WORDS.index(token.strip()) + 1 for token in (*LABELS.values(), " NONE")]
+    return model
+
+
+@pytest.fixture(scope="module")
+def checkpoint(tmp_path_factory):
+    root = tmp_path_factory.mktemp("qwen3-5-label-token")
+    path = root / "checkpoint"
+    model = save_checkpoint(path, tiny_config())
+    label_ids = LABEL_IDS
     adapters = {}
     for name, seed in (("a", 1), ("b", 2), ("c", 3)):
         adapters[name] = lora(root / name, model, seed)
@@ -161,6 +180,19 @@ def test_the_bf16_engine_matches_the_reference_model(checkpoint):
         got = engine.run_exact(rows).float()
 
     torch.testing.assert_close(got, reference(model, None, rows, label_ids), rtol=0.05, atol=0.05)
+
+
+@pytest.mark.parametrize("linear", ["bf16", pytest.param("fp8_triton", marks=needs_fp8)])
+def test_head_counts_that_are_not_powers_of_two_match_the_reference_model(tmp_path, linear):
+    model = save_checkpoint(tmp_path / "checkpoint", tiny_config(**QWEN3_5_27B_HEADS))
+    rows = rows_of(LENGTHS)
+    engine = fast.Engine(fast.Model(tmp_path / "checkpoint", LABEL_IDS, "cuda", linear))
+    with torch.inference_mode():
+        engine.prime(2048)
+        got = engine.run_exact(rows).float()
+    expected = reference(model, None, rows, LABEL_IDS)
+
+    assert (got - expected).norm() / expected.norm() < (0.05 if linear == "bf16" else 0.2)
 
 
 @pytest.fixture(scope="module")

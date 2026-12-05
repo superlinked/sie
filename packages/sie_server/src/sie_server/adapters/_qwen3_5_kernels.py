@@ -590,20 +590,33 @@ def gdn_masked(
 
 
 @triton.jit
-def _gated_norm_kernel(o, z, z_stride, w, out, scale_out, eps, HV: tl.constexpr, V: tl.constexpr, QUANT: tl.constexpr):
+def _gated_norm_kernel(
+    o,
+    z,
+    z_stride,
+    w,
+    out,
+    scale_out,
+    eps,
+    HV: tl.constexpr,
+    HV_TILE: tl.constexpr,
+    V: tl.constexpr,
+    QUANT: tl.constexpr,
+):
     t = tl.program_id(0).to(tl.int64)
-    rows = tl.arange(0, HV)[:, None]
+    rows = tl.arange(0, HV_TILE)[:, None]
     cols = tl.arange(0, V)[None, :]
-    x = tl.load(o + t * HV * V + rows * V + cols).to(tl.float32)
-    g = tl.load(z + t * z_stride + rows * V + cols).to(tl.float32)
+    real = rows < HV
+    x = tl.load(o + t * HV * V + rows * V + cols, mask=real, other=0.0).to(tl.float32)
+    g = tl.load(z + t * z_stride + rows * V + cols, mask=real, other=0.0).to(tl.float32)
     x = x * tl.rsqrt(tl.sum(x * x, 1) / V + eps)[:, None] * tl.load(w + cols).to(tl.float32)
     y = x * g * tl.sigmoid(g)
     if QUANT:
-        s = tl.maximum(tl.max(tl.max(tl.abs(y), 1), 0), 1e-12) / 448.0
-        tl.store(out + t * HV * V + rows * V + cols, (y / s).to(tl.float8e4nv))
+        s = tl.maximum(tl.max(tl.max(tl.where(real, tl.abs(y), 0.0), 1), 0), 1e-12) / 448.0
+        tl.store(out + t * HV * V + rows * V + cols, (y / s).to(tl.float8e4nv), mask=real)
         tl.store(scale_out + t, s)
     else:
-        tl.store(out + t * HV * V + rows * V + cols, y.to(tl.bfloat16))
+        tl.store(out + t * HV * V + rows * V + cols, y.to(tl.bfloat16), mask=real)
 
 
 def gated_norm(o: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, eps: float, heads: int, quant: bool) -> Any:
@@ -612,7 +625,20 @@ def gated_norm(o: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, eps: floa
     dim = width // heads
     out = torch.empty(tokens, width, dtype=FP8 if quant else torch.bfloat16, device=o.device)
     scale = torch.empty(tokens, 1, dtype=torch.float32, device=o.device) if quant else out
-    _gated_norm_kernel[(tokens,)](o, z, z.stride(0), weight, out, scale, eps, HV=heads, V=dim, QUANT=quant, num_warps=8)
+    _gated_norm_kernel[(tokens,)](
+        o,
+        z,
+        z.stride(0),
+        weight,
+        out,
+        scale,
+        eps,
+        HV=heads,
+        HV_TILE=triton.next_power_of_2(heads),
+        V=dim,
+        QUANT=quant,
+        num_warps=8,
+    )
     return (out, scale) if quant else out
 
 
@@ -722,26 +748,28 @@ def _norm_rope_kernel(
     out,
     eps,
     NH: tl.constexpr,
+    NH_TILE: tl.constexpr,
     HD: tl.constexpr,
     ROT: tl.constexpr,
     HAS_INDEX: tl.constexpr,
 ):
     r = tl.program_id(0).to(tl.int64)
     row = tl.load(index + r).to(tl.int64) if HAS_INDEX else r
-    heads = tl.arange(0, NH)[:, None]
+    heads = tl.arange(0, NH_TILE)[:, None]
     j = tl.arange(0, HD)[None, :]
+    real = heads < NH
     half = ROT // 2
     partner = tl.where(j < half, j + half, tl.where(j < ROT, j - half, j))
     base = src + row * src_stride + col + heads * head_stride
-    x = tl.load(base + j).to(tl.float32)
-    xp = tl.load(base + partner).to(tl.float32)
+    x = tl.load(base + j, mask=real, other=0.0).to(tl.float32)
+    xp = tl.load(base + partner, mask=real, other=0.0).to(tl.float32)
     rstd = tl.rsqrt(tl.sum(x * x, 1) / HD + eps)[:, None]
     y = x * rstd * tl.load(w + j)
     yp = xp * rstd * tl.load(w + partner)
     angle = tl.load(pos + row).to(tl.float32) * tl.load(inv_freq + (j % half), mask=j < ROT, other=0.0)
     rotated = tl.where(j < half, y * tl.cos(angle) - yp * tl.sin(angle), y * tl.cos(angle) + yp * tl.sin(angle))
     y = tl.where(j < ROT, rotated, y)
-    tl.store(out + r * NH * HD + heads * HD + j, y.to(tl.bfloat16))
+    tl.store(out + r * NH * HD + heads * HD + j, y.to(tl.bfloat16), mask=real)
 
 
 def norm_rope(
@@ -776,6 +804,7 @@ def norm_rope(
         out,
         eps,
         NH=heads,
+        NH_TILE=triton.next_power_of_2(heads),
         HD=dim,
         ROT=rotary,
         HAS_INDEX=index is not None,
@@ -795,22 +824,24 @@ def _gate_kernel(
     out,
     scale_out,
     NH: tl.constexpr,
+    NH_TILE: tl.constexpr,
     HD: tl.constexpr,
     HAS_INDEX: tl.constexpr,
     QUANT: tl.constexpr,
 ):
     r = tl.program_id(0).to(tl.int64)
     row = tl.load(index + r).to(tl.int64) if HAS_INDEX else r
-    heads = tl.arange(0, NH)[:, None]
+    heads = tl.arange(0, NH_TILE)[:, None]
     j = tl.arange(0, HD)[None, :]
-    g = tl.load(src + row * src_stride + col + heads * head_stride + j).to(tl.float32)
-    y = tl.load(x + r * NH * HD + heads * HD + j).to(tl.float32) * tl.sigmoid(g)
+    real = heads < NH
+    g = tl.load(src + row * src_stride + col + heads * head_stride + j, mask=real, other=0.0).to(tl.float32)
+    y = tl.load(x + r * NH * HD + heads * HD + j, mask=real, other=0.0).to(tl.float32) * tl.sigmoid(g)
     if QUANT:
-        s = tl.maximum(tl.max(tl.max(tl.abs(y), 1), 0), 1e-12) / 448.0
-        tl.store(out + r * NH * HD + heads * HD + j, (y / s).to(tl.float8e4nv))
+        s = tl.maximum(tl.max(tl.max(tl.where(real, tl.abs(y), 0.0), 1), 0), 1e-12) / 448.0
+        tl.store(out + r * NH * HD + heads * HD + j, (y / s).to(tl.float8e4nv), mask=real)
         tl.store(scale_out + r, s)
     else:
-        tl.store(out + r * NH * HD + heads * HD + j, y.to(tl.bfloat16))
+        tl.store(out + r * NH * HD + heads * HD + j, y.to(tl.bfloat16), mask=real)
 
 
 def gate(
@@ -837,6 +868,7 @@ def gate(
         out,
         scale,
         NH=heads,
+        NH_TILE=triton.next_power_of_2(heads),
         HD=dim,
         HAS_INDEX=index is not None,
         QUANT=quant,
