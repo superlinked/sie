@@ -1,13 +1,16 @@
 """The in-process Qwen3.5 label-token engine on a tiny random checkpoint: the reference model's logits, LoRA slots
-against merged weights, and rows that score the same whatever adapters share their forward.
+against merged weights, rows that score the same whatever adapters share their forward, and the delta rule's closed
+form against a float64 recurrence.
 """
 
+import itertools
 import json
 
 import pytest
 import torch
 from safetensors.torch import save_file
 from tokenizers import Tokenizer, models, pre_tokenizers
+from torch.nn import functional as F
 
 qwen = pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5", reason="requires transformers5")
 configs = pytest.importorskip("transformers.models.qwen3_5.configuration_qwen3_5")
@@ -281,6 +284,63 @@ def test_requests_select_their_adapter(adapter):
 
     assert all(set(row) == {"q0", "q1"} for row in base + tuned)
     assert base != tuned
+
+
+def delta_rule(proj, conv_w, a_log, dt_bias, heads):
+    """Float64 gated delta rule of one sequence, token by token, on the layout ``gdn_grouped`` reads."""
+    h, hv, k, v = heads
+    x = proj.double()
+    tokens, width = x.shape[0], 2 * h * k + hv * v
+    pad = torch.cat([x.new_zeros(3, width), x[:, :width]])
+    conv = F.silu(sum(pad[tap : tap + tokens] * conv_w.double()[:, tap] for tap in range(4)))
+    q, key, value = conv.split([h * k, h * k, hv * v], 1)
+    q, key = q.view(tokens, h, k), key.view(tokens, h, k)
+    q = q * k**-0.5 / (q.square().sum(-1, keepdim=True) + 1e-6).sqrt()
+    key = key / (key.square().sum(-1, keepdim=True) + 1e-6).sqrt()
+    q, key = q.repeat_interleave(hv // h, 1), key.repeat_interleave(hv // h, 1)
+    value = value.view(tokens, hv, v)
+    gates = x[:, width + hv * v :]
+    beta = torch.sigmoid(gates[:, :hv])
+    decay = torch.exp(-torch.exp(a_log.double()) * F.softplus(gates[:, hv:] + dt_bias.double()))
+    state = x.new_zeros(hv, k, v)
+    out = []
+    for t in range(tokens):
+        state = state * decay[t, :, None, None]
+        update = beta[t, :, None] * (value[t] - torch.einsum("hkv,hk->hv", state, key[t]))
+        state = state + key[t, :, :, None] * update[:, None, :]
+        out.append(torch.einsum("hkv,hk->hv", state, q[t]))
+    return torch.stack(out).reshape(tokens, hv * v)
+
+
+@pytest.mark.parametrize("ieee", [False, True])
+def test_the_delta_rule_closed_form_stays_exact_when_keys_are_nearly_parallel(ieee):
+    """Nearly parallel keys, beta near 1 and almost no decay make ``N`` in ``(I - N)^-1`` close to minus the lower
+    triangle of ones, whose powers grow like binomial coefficients: about 1e17 at 64 tokens.
+    """
+    heads = (2, 4, 64, 64)
+    h, hv, k, v = heads
+    lengths = [70, 64, 48, 33, 32, 17, 16, 5]
+    generator = torch.Generator().manual_seed(0)
+    tokens, qkv = sum(lengths), 2 * h * k + hv * v
+    proj = torch.randn(tokens, qkv + hv * v + 2 * hv, generator=generator)
+    proj[:, h * k : 2 * h * k] = 1 + torch.rand(h * k, generator=generator)
+    proj[:, h * k : 2 * h * k] += 1e-3 * torch.randn(tokens, h * k, generator=generator)
+    proj[:, qkv + hv * v : qkv + hv * v + hv] = 8.0
+    proj[:, qkv + hv * v + hv :] = -30.0
+    proj = proj.to("cuda", torch.bfloat16)
+    conv_w = torch.zeros(qkv, 4, device="cuda", dtype=torch.bfloat16)
+    conv_w[:, 3] = 1.0
+    a_log, dt_bias = torch.zeros(hv, device="cuda"), torch.zeros(hv, device="cuda")
+    cu = torch.tensor([0, *itertools.accumulate(lengths)], device="cuda")
+
+    groups = ((16, 4), (32, 4), (64, 8))
+    got = kernels.gdn_grouped(proj, conv_w, None, a_log, dt_bias, cu, lengths, heads, groups=groups, ieee=ieee)
+
+    errors = []
+    for start, end in itertools.pairwise(cu.tolist()):
+        want = delta_rule(proj[start:end], conv_w, a_log, dt_bias, heads)
+        errors.append(float((got[start:end].double() - want).norm() / want.norm()))
+    assert max(errors) < (3e-3 if ieee else 1e-2), errors
 
 
 @pytest.mark.parametrize("quant", [False, True])

@@ -253,7 +253,7 @@ def _gdn_short_kernel(
     K: tl.constexpr,
     V: tl.constexpr,
     BT: tl.constexpr,
-    STEPS: tl.constexpr,
+    LEVELS: tl.constexpr,
     B_OFF: tl.constexpr,
     A_OFF: tl.constexpr,
     HAS_BIAS: tl.constexpr,
@@ -266,8 +266,8 @@ def _gdn_short_kernel(
     """Closed form of the gated delta rule for one sequence of at most BT tokens and one key head.
 
     With cumulative log decay G and N[t, s] = -beta_t exp(G_t - G_s) k_t.k_s (s < t), the updates are
-    U = (I - N)^-1 diag(beta) V = (I + N)(I + N^2)(I + N^4)... diag(beta) V (N is nilpotent), and the output
-    O = (Q K^T * exp(G_t - G_s), s <= t) U. Both value heads that share the key head run in this program.
+    U = (I - N)^-1 diag(beta) V (``_unit_lower_inverse``) and the output O = (Q K^T * exp(G_t - G_s), s <= t) U.
+    Both value heads that share the key head run in this program.
     """
     i_h = tl.program_id(1)
     if MASKED:
@@ -295,7 +295,7 @@ def _gdn_short_kernel(
                 K,
                 V,
                 BT,
-                STEPS,
+                LEVELS,
                 B_OFF,
                 A_OFF,
                 HAS_BIAS,
@@ -324,7 +324,7 @@ def _gdn_short_kernel(
             K,
             V,
             BT,
-            STEPS,
+            LEVELS,
             B_OFF,
             A_OFF,
             HAS_BIAS,
@@ -352,7 +352,7 @@ def _gdn_closed(
     K: tl.constexpr,
     V: tl.constexpr,
     BT: tl.constexpr,
-    STEPS: tl.constexpr,
+    LEVELS: tl.constexpr,
     B_OFF: tl.constexpr,
     A_OFF: tl.constexpr,
     HAS_BIAS: tl.constexpr,
@@ -372,7 +372,6 @@ def _gdn_closed(
     qk = tl.dot(q, tl.trans(k), input_precision="ieee" if IEEE else "tf32")
     lower = t[:, None] > t[None, :]
     causal = t[:, None] >= t[None, :]
-    eye = tl.where(t[:, None] == t[None, :], 1.0, 0.0)
     for j in tl.static_range(HV // H):
         i_hv = i_h * (HV // H) + j
         v = _conv_rows(proj, pre, stride_t, bos, valid, t, 2 * H * K + i_hv * V + o_v, conv_w, conv_b, HAS_BIAS, PRE)
@@ -382,19 +381,36 @@ def _gdn_closed(
         cum = tl.cumsum(tl.where(valid, g, 0.0), 0)
         beta = tl.where(valid, tl.sigmoid(b_raw), 0.0)
         decay = tl.exp(tl.where(causal, cum[:, None] - cum[None, :], -float("inf")))
-        n = tl.where(lower, -beta[:, None] * decay * kk, 0.0)
-        r = eye + n
-        power = n
-        for _ in tl.static_range(STEPS):
-            power = tl.dot(power, power, input_precision="ieee")
-            r = tl.dot(r, eye + power, input_precision="ieee")
-        u = tl.dot(r, beta[:, None] * v, input_precision="ieee" if IEEE else "tf32")
+        inverse = _unit_lower_inverse(tl.where(lower, -beta[:, None] * decay * kk, 0.0), t, LEVELS)
+        u = tl.dot(inverse, beta[:, None] * v, input_precision="ieee" if IEEE else "tf32")
         o = tl.dot(qk * decay, u, input_precision="ieee" if IEEE else "tf32")
         tl.store(
             out + ((bos + t - PRE) * HV + i_hv)[:, None] * V + o_v[None, :],
             o.to(out.dtype.element_ty),
             mask=(valid & (t >= PRE))[:, None],
         )
+
+
+@triton.jit
+def _unit_lower_inverse(n, t, LEVELS: tl.constexpr):
+    """``(I - N)^-1`` for a strictly lower triangular ``N`` of ``16 * 2**LEVELS`` rows: forward substitution inside
+    each 16-row diagonal block, then ``LEVELS`` doublings ``X += X N' X`` that join neighbouring blocks, ``N'`` being
+    ``N`` from the first block of a pair to the second. Every intermediate is the inverse of a diagonal block of
+    ``I - N`` and stays bounded; the powers of ``N`` in a series do not.
+    """
+    rows, cols = t[:, None], t[None, :]
+    same = rows // 16 == cols // 16
+    inner = tl.where(same, n, 0.0)
+    x = tl.where(rows == cols, 1.0, 0.0)
+    for r in tl.static_range(15):
+        col = tl.sum(tl.where(cols % 16 == r, inner, 0.0), 1)
+        row = tl.sum(tl.where(rows % 16 == r, x, 0.0), 0)
+        x += tl.where(same, col[:, None] * row[None, :], 0.0)
+    for level in tl.static_range(LEVELS):
+        row_block, col_block = rows // (16 << level), cols // (16 << level)
+        join = (row_block // 2 == col_block // 2) & (row_block % 2 == 1) & (col_block % 2 == 0)
+        x += tl.dot(tl.dot(x, tl.where(join, n, 0.0), input_precision="ieee"), x, input_precision="ieee")
+    return x
 
 
 def gdn_grouped(
@@ -406,7 +422,7 @@ def gdn_grouped(
     cu: torch.Tensor,
     lengths: list[int],
     heads: tuple[int, int, int, int],
-    groups: tuple[tuple[int, int], ...] = ((16, 4), (32, 4), (64, 8)),
+    groups: tuple[tuple[int, int], ...] = ((16, 4), (32, 4)),
     block_v: int = 16,
     num_warps: int = 1,
     ieee: bool = True,
@@ -475,7 +491,7 @@ def gdn_grouped(
                 0,
                 BT=bt,
                 MASKED=False,
-                STEPS=max(0, bt.bit_length() - 2),
+                LEVELS=(bt // 16).bit_length() - 1,
                 IEEE=ieee,
                 num_warps=warps,
                 **common,
@@ -494,7 +510,7 @@ def gdn_masked(
     slots: int,
     heads: tuple[int, int, int, int],
     bounds: torch.Tensor,
-    groups: tuple[tuple[int, int], ...] = ((16, 4), (32, 4), (64, 8)),
+    groups: tuple[tuple[int, int], ...] = ((16, 4), (32, 4)),
     block_v: int = 16,
     num_warps: int = 1,
     ieee: bool = True,
@@ -565,7 +581,7 @@ def gdn_masked(
             bounds,
             index + 1,
             BT=bt,
-            STEPS=max(0, bt.bit_length() - 2),
+            LEVELS=(bt // 16).bit_length() - 1,
             IEEE=ieee,
             num_warps=warps,
             **common,

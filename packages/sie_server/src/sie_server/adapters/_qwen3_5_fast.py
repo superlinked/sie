@@ -62,7 +62,7 @@ def _side_stream(device: torch.device) -> torch.cuda.Stream:
 
 
 FILLER = 16
-GROUPS = (16, 32, 64)
+GROUPS = (16, 32)
 _CONV_BLOCK = 64
 
 
