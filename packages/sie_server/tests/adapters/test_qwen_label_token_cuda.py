@@ -18,6 +18,9 @@ pytest.importorskip("flash_attn")
 pytest.importorskip("triton")
 if not torch.cuda.is_available():
     pytest.skip("needs CUDA", allow_module_level=True)
+needs_fp8 = pytest.mark.skipif(
+    torch.cuda.get_device_capability() < (8, 9), reason="Triton's FP8 type needs SM89 or newer"
+)
 
 from sie_server.adapters import _qwen3_5_fast as fast
 from sie_server.adapters import _qwen3_5_kernels as kernels
@@ -162,6 +165,8 @@ def test_the_bf16_engine_matches_the_reference_model(checkpoint):
 
 @pytest.fixture(scope="module")
 def adapter(checkpoint):
+    if torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("Triton's FP8 type needs SM89 or newer")
     path, _, _, adapters = checkpoint
     loaded = QwenLabelTokenAdapter(
         str(path),
@@ -359,7 +364,7 @@ def test_a_row_scores_the_same_alone_and_in_a_forward_of_any_size(adapter, check
     torch.testing.assert_close(replayed, graphed, rtol=0, atol=1e-5)
 
 
-@pytest.mark.parametrize("quant", [False, True])
+@pytest.mark.parametrize("quant", [False, pytest.param(True, marks=needs_fp8)])
 def test_silu_mul_covers_a_width_that_is_not_a_multiple_of_its_block(quant):
     torch.manual_seed(0)
     gate_up = torch.randn(5, 2 * 3584, device="cuda", dtype=torch.bfloat16)
