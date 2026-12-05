@@ -55,6 +55,8 @@ _TILES = (
 
 
 _TUNE_STEP = 128
+# Every tile's K step divides this; the K loop reads whole steps.
+K_MULTIPLE = 128
 
 
 def m_bucket(rows: int) -> int:
@@ -118,6 +120,8 @@ def _matmul(
 def matmul(xq: torch.Tensor, xs: torch.Tensor, wq: torch.Tensor, ws: torch.Tensor) -> torch.Tensor:
     """``(xq * xs) @ (wq * ws).T`` in bf16; ``wq`` is ``[N, K]`` row-major, ``K`` a multiple of the tile."""
     rows, width = xq.shape
+    if width % K_MULTIPLE:
+        raise ValueError(f"K={width} is not a multiple of {K_MULTIPLE}")
     n = wq.shape[0]
     out = torch.empty(rows, n, device=xq.device, dtype=torch.bfloat16)
     bucket = m_bucket(rows)

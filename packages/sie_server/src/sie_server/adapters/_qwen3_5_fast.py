@@ -47,6 +47,7 @@ _UNSUPPORTED_LORA = (
     "use_rslora",
     "rank_pattern",
     "alpha_pattern",
+    "alora_invocation_tokens",
 )
 # Above this many rows the LoRA output is added in the GEMM's epilogue; up to it, the LoRA input projection runs on
 # a side stream beside the GEMM and the output is added after it.
@@ -92,6 +93,8 @@ class Linear:
         if mode == "bf16":
             self.weight = weight
             return
+        if mode == "fp8_triton" and weight.shape[1] % 128:
+            raise ValueError(f"FP8 Triton projections need an input width divisible by 128, not {weight.shape[1]}")
         scale = weight.abs().amax(-1).float().clamp_min(1e-12) / _FP8_MAX
         self.qweight = (weight.float() / scale[:, None]).clamp(-_FP8_MAX, _FP8_MAX).to(FP8)
         self.scale = scale
@@ -230,7 +233,7 @@ class Model:
         rank, alpha = cfg.get("r"), cfg.get("lora_alpha")
         if rank != self.lora_rank or not isinstance(alpha, int | float) or isinstance(alpha, bool):
             raise ValueError(f"LoRA slots take rank {self.lora_rank} adapters with a numeric lora_alpha")
-        place: dict[tuple[int, str], tuple[str, int, int]] = {}
+        place: dict[tuple[int, str], tuple[str, int, int, int]] = {}
         blocks: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]] = {}
         for index, layer in enumerate(self.layers):
             for key in list(layer):
@@ -238,7 +241,7 @@ class Model:
                     name = key[: -len("_keys")]
                     offsets = np.cumsum([0, *layer[name + "_sizes"]])
                     for member, module in enumerate(layer[key]):
-                        place[(index, module)] = (name, member, int(offsets[member]))
+                        place[(index, module)] = (name, member, int(offsets[member]), layer[name + "_sizes"][member])
             for name, linear in layer.items():
                 if isinstance(linear, Linear) and linear.lora_a is not None:
                     blocks[(index, name)] = (
@@ -252,14 +255,17 @@ class Model:
                 if match is None or (int(match[1]), match[2]) not in place:
                     raise ValueError(f"unplaced LoRA tensor {tensor_key}")
                 index = int(match[1])
-                name, member, offset = place[(index, match[2])]
+                name, member, offset, width = place[(index, match[2])]
                 a, b = blocks[(index, name)]
                 value = handle.get_tensor(tensor_key).to(torch.float32)
+                expected = (rank, a.shape[1]) if match[3] == "A" else (width, rank)
+                if tuple(value.shape) != expected:
+                    raise ValueError(f"LoRA tensor {tensor_key} has shape {tuple(value.shape)}, expected {expected}")
                 cols = slice(member * rank, (member + 1) * rank)
                 if match[3] == "A":
                     a[cols].copy_(value)
                 else:
-                    b[offset : offset + value.shape[0], cols].copy_(value * (alpha / rank))
+                    b[offset : offset + width, cols].copy_(value * (alpha / rank))
         return {key: (a.pin_memory(), b.pin_memory()) for key, (a, b) in blocks.items()}
 
     def place_lora(
@@ -341,23 +347,24 @@ class Engine:
         self._prefix: dict[int, Any] = {}
 
     def prime(self, tokens: int) -> None:
-        """Tune each linear's GEMM at the top of every row bucket up to ``tokens``, so no bucket keeps a tile chosen
-        for a much smaller batch.
+        """Tune each linear's GEMM for every autotune row bucket up to ``tokens``, so no forward tunes on the
+        request path.
         """
+        from sie_server.adapters._fp8_triton import m_bucket
+
+        buckets = sorted({m_bucket(rows) for rows in range(1, tokens + 1)})
         seen = set()
         for layer in self.m.layers:
             for linear in layer.values():
                 if not isinstance(linear, Linear) or linear.mode != "fp8_triton" or linear.qweight.shape in seen:
                     continue
                 seen.add(linear.qweight.shape)
-                rows = 16
-                while rows < 2 * tokens:
+                for rows in buckets:
                     x = torch.randn(rows, linear.qweight.shape[1], device=linear.qweight.device, dtype=torch.bfloat16)
                     if linear.lora_a is not None:
                         slots = torch.arange(rows, device=x.device, dtype=torch.int32) // 24 % linear.lora_a.shape[0]
                         linear(x, slots)
                     linear(x)
-                    rows *= 2
 
     def set_prefix(self, ids: Sequence[int]) -> None:
         """Compute once the per-layer state of tokens that start every row; rows that start with them skip them.
@@ -576,9 +583,10 @@ class Bucket:
     def __init__(
         self, tokens: int, slots: int, max_len: int, device: torch.device, prefix: int, base_block: int = 0
     ) -> None:
+        self.filler = max(1, GROUPS[0] - prefix)
+        slots = max(slots, 1 + -(-(tokens - 1) // self.filler))
         self.tokens, self.slots, self.max_len, self.prefix = tokens, slots, max_len, prefix
         self.base_block = base_block
-        self.filler = max(1, GROUPS[0] - prefix)
         self.lengths: list[int] | None = None
         sizes = {"ids": tokens, "pos": tokens, "cu": slots + 1, "last": slots, "bounds": len(GROUPS) + 2}
         if prefix:

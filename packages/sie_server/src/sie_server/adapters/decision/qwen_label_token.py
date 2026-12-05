@@ -9,7 +9,8 @@ Model YAML (``adapter_options.loadtime``): ``prompt_template``, ``labels``, ``no
 
 - ``linear``: ``bf16``, or ``fp8_triton`` (FP8 weights and activations with per-channel and per-token scales);
 - ``max_prompt_tokens``: cut the rendered prompt to this many tokens, as the checkpoint was trained; unset, a longer
-  prompt than ``max_seq_length`` is an error;
+  prompt than ``max_seq_length`` is an error. With it set, an item's text is read up to 64 characters per allowed
+  token before tokenizing, which bounds tokenizer work on very long inputs;
 - ``reuse_prefix``: run the prompt's leading tokens shared by every message once at load and start every row from
   their state (exact);
 - ``graph_tokens``: token buckets with one CUDA graph each, rows packed exactly; a forward is capped at the largest
@@ -19,7 +20,8 @@ Model YAML (``adapter_options.loadtime``): ``prompt_template``, ``labels``, ``no
 - ``lora_paths`` (with ``lora_revisions``, ``max_loaded_loras`` up to 16 and ``lora_rank``): declared PEFT adapters
   of that rank that a request selects with its LoRA option (``fp8_triton`` only). Each resident adapter has a slot
   that loading writes in place while the model serves, so the recorded graphs serve it without being recorded again;
-  rows of different adapters share one forward, each with the result it has alone. A ``head.pt`` beside the adapter
+  rows of different adapters share one forward, each with the result it has alone in a forward of the same size. A
+  ``head.pt`` beside the adapter
   weights (rows in its ``label_tokens.json`` order) replaces the label rows for that adapter.
 """
 
@@ -71,6 +73,19 @@ _MAX_PRIMED = 256
 _DRAIN_S = 30.0
 
 
+def _logsumexp_of_others(logits: torch.Tensor) -> torch.Tensor:
+    """``[rows, n]``: for each column, the log-sum-exp of the row's other columns.
+
+    The row's largest term stays in every other column's sum, so subtracting a column's own share does not cancel;
+    the largest column's own value is computed with that column left out.
+    """
+    peak = logits.max(-1, keepdim=True).values
+    weights = (logits - peak).exp()
+    others = peak + (weights.sum(-1, keepdim=True) - weights).log()
+    top = logits.argmax(-1, keepdim=True)
+    return others.scatter(-1, top, torch.logsumexp(logits.scatter(-1, top, float("-inf")), -1, keepdim=True))
+
+
 class LabelConfig:
     """Prompt, label tokens, scoring and calibration of a label-token checkpoint."""
 
@@ -106,9 +121,13 @@ class LabelConfig:
         base = tokenizer.encode(context, add_special_tokens=False)
         ids = []
         for token in self.tokens:
-            if isinstance(token, int):
+            if type(token) is int:
+                if not 0 <= token < len(tokenizer):
+                    raise ValueError(f"Label token id {token} is outside the tokenizer's {len(tokenizer)} ids")
                 ids.append(token)
                 continue
+            if not isinstance(token, str):
+                raise ValueError(f"Label token {token!r} must be a string or a token id")
             full = tokenizer.encode(context + token, add_special_tokens=False)
             if len(full) != len(base) + 1 or full[: len(base)] != base:
                 raise ValueError(f"Label token {token!r} is not one token after the prompt template")
@@ -124,9 +143,7 @@ class LabelConfig:
         if self.scoring == "sigmoid":
             margin = logits[:, :count] - logits[:, -1:]
         else:
-            total = torch.logsumexp(logits, -1, keepdim=True)
-            share = (logits[:, :count] - total).exp().clamp(max=1 - 1e-7)
-            margin = logits[:, :count] - (total + torch.log1p(-share))
+            margin = logits[:, :count] - _logsumexp_of_others(logits)[:, :count]
         return torch.sigmoid(self.scale.to(logits.device) * margin + self.bias.to(logits.device))
 
     def parse_questions(self, schema: Mapping[str, Any] | None) -> tuple[Question, ...]:
@@ -255,7 +272,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         self._engine, self._tokenizer, self._device = engine, tokenizer, device
         self._graphs = None
         with torch.inference_mode():
-            engine.prime(self._max_forward_tokens)
+            engine.prime(min(self._max_forward_tokens, max(self._graph_tokens, default=self._max_forward_tokens)))
             if self._reuse_prefix:
                 engine.set_prefix(self._shared_prefix(tokenizer))
         self._warm_up(tokenizer)

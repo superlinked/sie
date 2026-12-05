@@ -6,8 +6,9 @@
 Every row carries an adapter slot, or -1 for none. ``shrink`` computes ``x @ A[slot].T`` per row as partial sums over
 slices of ``K``; ``matmul_lora`` adds the partials and then ``h @ B[slot].T`` in the GEMM's epilogue, so the output is
 written once and results do not depend on scheduling. Every kernel visits only the slots present in its row tile,
-so rows grouped by slot keep that to one or two, and a row's arithmetic does not depend on the other rows of its
-tile or batch.
+so rows grouped by slot keep that to one or two, and within one forward size a row's arithmetic does not depend on
+the other rows of its tile or batch. Across sizes it can: ``expand`` adds to the GEMM's bf16 output, the epilogue
+before rounding, and the GEMM's tile follows the row count.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ import torch
 import triton  # ty: ignore[unresolved-import]
 import triton.language as tl  # ty: ignore[unresolved-import]
 
-from sie_server.adapters._fp8_triton import _configs, m_bucket
+from sie_server.adapters._fp8_triton import K_MULTIPLE, _configs, m_bucket
 
 _SLICE = 512
 _ROWS = 16
@@ -202,6 +203,8 @@ def matmul_lora(
     ``shrink``.
     """
     m, k = xq.shape
+    if k % K_MULTIPLE:
+        raise ValueError(f"K={k} is not a multiple of {K_MULTIPLE}")
     n = wq.shape[0]
     slots, _, r = b_pool.shape
     out = torch.empty(m, n, device=xq.device, dtype=torch.bfloat16)

@@ -650,7 +650,7 @@ adapters the other rows of its forward use. An adapter directory may carry
 `head.pt` and `label_tokens.json` to replace the model's label rows for that
 adapter. Slots require `linear: fp8_triton` and plain PEFT LoRA weights of
 rank `lora_rank`, without DoRA, rsLoRA, rank or alpha patterns, saved
-modules, or bias.
+modules, bias, or activated-LoRA invocation tokens.
 
 ### GLiNER2.5 entity extraction
 

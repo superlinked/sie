@@ -665,28 +665,28 @@ def _silu_mul_kernel(gu, out, scale_out, WIDTH: tl.constexpr, BLOCK: tl.constexp
     if QUANT:
         for start in tl.range(0, WIDTH, BLOCK):
             offs = start + tl.arange(0, BLOCK)
-            g = tl.load(gu + t * 2 * WIDTH + offs).to(tl.float32)
-            u = tl.load(gu + t * 2 * WIDTH + WIDTH + offs).to(tl.float32)
+            inside = offs < WIDTH
+            g = tl.load(gu + t * 2 * WIDTH + offs, mask=inside, other=0.0).to(tl.float32)
+            u = tl.load(gu + t * 2 * WIDTH + WIDTH + offs, mask=inside, other=0.0).to(tl.float32)
             amax = tl.maximum(amax, tl.abs(g * tl.sigmoid(g) * u))
         s = tl.maximum(tl.max(amax), 1e-12) / 448.0
         tl.store(scale_out + t, s)
     for start in tl.range(0, WIDTH, BLOCK):
         offs = start + tl.arange(0, BLOCK)
-        g = tl.load(gu + t * 2 * WIDTH + offs).to(tl.float32)
-        u = tl.load(gu + t * 2 * WIDTH + WIDTH + offs).to(tl.float32)
+        inside = offs < WIDTH
+        g = tl.load(gu + t * 2 * WIDTH + offs, mask=inside, other=0.0).to(tl.float32)
+        u = tl.load(gu + t * 2 * WIDTH + WIDTH + offs, mask=inside, other=0.0).to(tl.float32)
         y = g * tl.sigmoid(g) * u
         if QUANT:
-            tl.store(out + t * WIDTH + offs, (y / s).to(tl.float8e4nv))
+            tl.store(out + t * WIDTH + offs, (y / s).to(tl.float8e4nv), mask=inside)
         else:
-            tl.store(out + t * WIDTH + offs, y.to(tl.bfloat16))
+            tl.store(out + t * WIDTH + offs, y.to(tl.bfloat16), mask=inside)
 
 
 def silu_mul(gate_up: torch.Tensor, quant: bool) -> Any:
     """``silu(gate) * up`` for ``gate_up = [gate | up]``; FP8 with row scales when ``quant``."""
     tokens, width = gate_up.shape
     inner = width // 2
-    if inner % 2048:
-        raise ValueError("silu_mul needs an intermediate size divisible by 2048")
     out = torch.empty(tokens, inner, dtype=FP8 if quant else torch.bfloat16, device=gate_up.device)
     scale = torch.empty(tokens, 1, dtype=torch.float32, device=gate_up.device) if quant else out
     _silu_mul_kernel[(tokens,)](gate_up, out, scale, WIDTH=inner, BLOCK=2048, QUANT=quant, num_warps=8)

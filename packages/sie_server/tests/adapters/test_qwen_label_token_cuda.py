@@ -17,6 +17,7 @@ if not torch.cuda.is_available():
     pytest.skip("needs CUDA", allow_module_level=True)
 
 from sie_server.adapters import _qwen3_5_fast as fast
+from sie_server.adapters import _qwen3_5_kernels as kernels
 from sie_server.adapters.decision.qwen_label_token import QwenLabelTokenAdapter
 from sie_server.types.inputs import Item
 
@@ -280,3 +281,22 @@ def test_requests_select_their_adapter(adapter):
 
     assert all(set(row) == {"q0", "q1"} for row in base + tuned)
     assert base != tuned
+
+
+@pytest.mark.parametrize("quant", [False, True])
+def test_silu_mul_covers_a_width_that_is_not_a_multiple_of_its_block(quant):
+    torch.manual_seed(0)
+    gate_up = torch.randn(5, 2 * 3584, device="cuda", dtype=torch.bfloat16)
+    gate, up = gate_up.float().chunk(2, -1)
+    expected = torch.nn.functional.silu(gate) * up
+
+    got = kernels.silu_mul(gate_up, quant)
+
+    if quant:
+        values, scale = got
+        got = values.float() * scale
+        peak = expected.abs().amax(-1, keepdim=True)
+        assert scale.view(-1).tolist() == pytest.approx((peak / 448.0).view(-1).tolist(), rel=1e-2)
+        assert bool(((got - expected).abs() <= 0.07 * expected.abs() + 1e-3 * peak).all())
+    else:
+        torch.testing.assert_close(got.float(), expected, rtol=1e-2, atol=1e-2)

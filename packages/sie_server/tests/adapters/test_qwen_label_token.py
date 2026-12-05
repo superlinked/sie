@@ -3,10 +3,12 @@
 import contextlib
 import json
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
 import torch
+from safetensors.torch import save_file
 from sie_server.adapters import _qwen3_5_fast as fast
 from sie_server.adapters.decision import qwen_label_token
 from sie_server.adapters.decision.qwen_label_token import QwenLabelTokenAdapter
@@ -134,6 +136,15 @@ def loaded(checkpoint, tmp_path, loras=("a", "b", "c"), **options):
     adapter._engine.calls.clear()
     adapter._engine.entered.clear()
     return adapter, adapter._engine, sources
+
+
+def wait_until(condition, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.005)
+    return True
 
 
 def attach(adapter, sources, *names):
@@ -327,12 +338,13 @@ def test_eviction_waits_for_calls_that_hold_the_lora_and_refuses_new_ones(cuda_f
     assert engine.entered.wait(5)
     evicting = threading.Thread(target=adapter.unload_lora, args=("a",))
     evicting.start()
-
-    evicting.join(0.2)
-    assert evicting.is_alive()
-    with pytest.raises(LoraUnavailableError):
-        adapter.set_active_lora("a")
-    engine.hold.set()
+    try:
+        assert wait_until(lambda: str(sources["a"]) in adapter._draining)
+        with pytest.raises(LoraUnavailableError):
+            adapter.set_active_lora("a")
+        assert evicting.is_alive()
+    finally:
+        engine.hold.set()
     serving.join(5)
     evicting.join(5)
 
@@ -351,13 +363,14 @@ def test_a_load_during_an_eviction_waits_and_attaches_the_lora_again(cuda_free, 
     assert engine.entered.wait(5)
     evicting = threading.Thread(target=adapter.unload_lora, args=("a",))
     evicting.start()
-    evicting.join(0.1)
     loading = threading.Thread(target=attach, args=(adapter, sources, "a"))
-    loading.start()
-
-    loading.join(0.2)
-    assert loading.is_alive()
-    engine.hold.set()
+    try:
+        assert wait_until(lambda: str(sources["a"]) in adapter._draining)
+        loading.start()
+        loading.join(0.2)
+        assert loading.is_alive()
+    finally:
+        engine.hold.set()
     for thread in (serving, evicting, loading):
         thread.join(5)
 
@@ -418,7 +431,52 @@ def test_the_engine_refuses_adapters_it_cannot_reproduce(tmp_path):
         ({"peft_type": "LORA", "r": 4, "lora_alpha": 16}, "rank 8"),
         ({"peft_type": "LORA", "r": 8, "lora_alpha": 16, "bias": "all"}, "bias"),
         ({"peft_type": "IA3"}, "PEFT LoRA"),
+        ({"peft_type": "LORA", "r": 8, "lora_alpha": 16, "alora_invocation_tokens": [5]}, "alora_invocation_tokens"),
     ]:
         (tmp_path / "adapter_config.json").write_text(json.dumps(config))
         with pytest.raises(ValueError, match=match):
             fast.Model.read_lora(model, tmp_path)
+
+
+def test_a_lora_tensor_must_have_the_shape_of_its_projection_member(tmp_path):
+    linear = fast.Linear(torch.zeros(6, 4), "bf16")
+    linear.lora_a = torch.zeros(1, 16, 4, dtype=torch.bfloat16)
+    linear.lora_b = torch.zeros(1, 6, 16, dtype=torch.bfloat16)
+    layer = {"gate_up": linear, "gate_up_keys": ["mlp.gate_proj", "mlp.up_proj"], "gate_up_sizes": [3, 3]}
+    model = SimpleNamespace(lora_rank=8, layers=[layer])
+    (tmp_path / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 8, "lora_alpha": 16}))
+    prefix = "base_model.model.model.layers.0.mlp.gate_proj."
+    tensors = {prefix + "lora_A.weight": torch.zeros(8, 4), prefix + "lora_B.weight": torch.zeros(4, 8)}
+    save_file(tensors, str(tmp_path / "adapter_model.safetensors"))
+
+    with pytest.raises(ValueError, match=r"expected \(3, 8\)"):
+        fast.Model.read_lora(model, tmp_path)
+
+
+def test_a_graph_bucket_holds_a_one_token_row_behind_a_long_shared_prefix():
+    bucket = fast.Bucket(128, 128 // 3 + 8, 64, torch.device("cpu"), prefix=20)
+
+    assert bucket.fits([[0]])
+
+
+def test_softmax_margins_keep_their_precision_far_from_the_boundary():
+    calibration = {"spam": {"scale": 0.1, "bias": -1.8}}
+    config = qwen_label_token.LabelConfig(TEMPLATE, LABELS, " NONE", "softmax", calibration)
+    logits = torch.tensor([[20.0, 0.0, 0.0], [0.5, 2.0, -1.0], [-3.0, 1.0, 40.0]])
+
+    got = config.probabilities(logits).double()
+
+    for row, probabilities in zip(logits.double(), got, strict=True):
+        for index, (scale, bias) in enumerate([(0.1, -1.8), (1.0, 0.0)]):
+            margin = row[index] - torch.logsumexp(torch.cat([row[:index], row[index + 1 :]]), 0)
+            assert probabilities[index].item() == pytest.approx(torch.sigmoid(scale * margin + bias).item(), abs=1e-6)
+    assert got[0, 0] > 0.5
+
+
+@pytest.mark.parametrize("token", [-1, 10_000, True])
+def test_a_label_given_as_a_token_id_must_name_a_tokenizer_token(cuda_free, checkpoint, tmp_path, token):
+    adapter, _, _ = loaded(checkpoint, tmp_path)
+    config = qwen_label_token.LabelConfig(TEMPLATE, {"spam": token}, None, "softmax", None)
+
+    with pytest.raises(ValueError, match="token"):
+        config.token_ids(adapter._tokenizer)
