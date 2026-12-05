@@ -435,7 +435,7 @@ def test_eviction_waits_for_calls_that_hold_the_lora_and_refuses_new_ones(cuda_f
         score(adapter, ["hello"], lora="a")
 
 
-def test_a_load_during_an_eviction_waits_and_attaches_the_lora_again(cuda_free, checkpoint, tmp_path):
+def test_a_load_during_an_eviction_waits_and_attaches_the_lora_again(cuda_free, checkpoint, tmp_path, monkeypatch):
     adapter, engine, sources = loaded(checkpoint, tmp_path)
     attach(adapter, sources, "a")
     engine.hold = threading.Event()
@@ -445,10 +445,19 @@ def test_a_load_during_an_eviction_waits_and_attaches_the_lora_again(cuda_free, 
     evicting = threading.Thread(target=adapter.unload_lora, args=("a",))
     evicting.start()
     loading = threading.Thread(target=attach, args=(adapter, sources, "a"))
+    blocked = threading.Event()
+    wait_for = adapter._lora_lock.wait_for
+
+    def watched_wait_for(predicate, timeout=None):
+        if threading.current_thread() is loading and not predicate():
+            blocked.set()
+        return wait_for(predicate, timeout)
+
+    monkeypatch.setattr(adapter._lora_lock, "wait_for", watched_wait_for)
     try:
         assert wait_until(lambda: str(sources["a"]) in adapter._draining)
         loading.start()
-        loading.join(0.2)
+        assert blocked.wait(5)
         assert loading.is_alive()
     finally:
         engine.hold.set()
