@@ -51,6 +51,7 @@ from sie_server.adapters._types import ERR_NOT_LOADED
 from sie_server.adapters.decision.base import MAX_ITEM_TOKENS, DecisionBatchAdapter, Row
 from sie_server.adapters.decision.classification import classifications
 from sie_server.adapters.decision.questions import Question, neutralize
+from sie_server.adapters.errors import InputTooLongError
 from sie_server.adapters.lora import LoraRuntimeConfig, LoraUnavailableError
 from sie_server.core.inference_output import ExtractItemError, ExtractOutput
 from sie_server.types.inputs import InvalidInputError, Item
@@ -650,7 +651,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         for item in items:
             try:
                 prompts.append(self._render(self._raw_state(item)))
-            except InvalidInputError:
+            except (InvalidInputError, InputTooLongError):
                 prompts.append(None)
         encoded = iter(self._encode([p for p in prompts if p is not None]))
         return [MAX_ITEM_TOKENS * 4 if prompt is None else len(next(encoded)) for prompt in prompts]
@@ -726,6 +727,8 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             try:
                 prompts.append(self._render(self._raw_state(item)))
                 valid.append(index)
+            except InputTooLongError as exc:
+                call.errors[index] = ExtractItemError(code=ErrorCode.INPUT_TOO_LONG.value, message=str(exc))
             except InvalidInputError as exc:
                 call.errors[index] = ExtractItemError(code=ErrorCode.INVALID_INPUT.value, message=str(exc))
         for index, ids in zip(valid, self._encode(prompts), strict=True):

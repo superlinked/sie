@@ -16,6 +16,7 @@ from sie_server.adapters.lora import LoraUnavailableError
 from sie_server.core.loader import reject_unknown_loadtime_options
 from sie_server.core.worker.model_worker import _per_request_lora_limit
 from sie_server.types.inputs import InvalidInputError, Item
+from sie_server.types.responses import ErrorCode
 from tokenizers import Tokenizer, models, pre_tokenizers
 
 TEMPLATE = "Message: {text}\nLabel:"
@@ -702,6 +703,19 @@ def test_classification_labels_name_the_models_own_labels(cuda_free, checkpoint,
     ]:
         with pytest.raises(InvalidInputError, match=match):
             adapter.extract(items, labels=labels, options=options)
+
+
+def test_an_input_over_the_character_budget_fails_alone(cuda_free, checkpoint, tmp_path):
+    adapter, engine, _ = loaded(checkpoint, tmp_path, loras=(), max_seq_length=64, reuse_prefix=False)
+    items = [Item(text="hello " * 1000), Item(text="buy cheap watches now")]
+
+    output = adapter.extract(items, output_schema=SCHEMA)
+
+    assert output.errors[0].code == ErrorCode.INPUT_TOO_LONG.value
+    assert output.errors[1] is None
+    assert set(output.data[1]) == {"q0", "q1"}
+    assert len(engine.calls) == 1
+    assert adapter.extract_item_costs(items)[0] == qwen_label_token.MAX_ITEM_TOKENS * 4
 
 
 def test_the_token_cache_keeps_accepted_rows_within_its_byte_budget(cuda_free, checkpoint, tmp_path, monkeypatch):
