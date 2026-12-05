@@ -282,20 +282,22 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         self._escapes, self._escape_starts = escapes, frozenset(token[0] for token in escapes if token)
         self._engine, self._tokenizer, self._device = engine, tokenizer, device
         self._graphs = None
+        row_limit = min(self._max_prompt_tokens or self._max_seq_length, self._max_seq_length)
         with torch.inference_mode():
-            engine.prime(min(self._max_forward_tokens, max(self._graph_tokens, default=self._max_forward_tokens)))
+            engine.prime(
+                max(row_limit, min(self._max_forward_tokens, max(self._graph_tokens, default=self._max_forward_tokens)))
+            )
             if self._reuse_prefix:
                 engine.set_prefix(self._shared_prefix(tokenizer))
         self._warm_up(tokenizer)
         if self._graph_tokens:
-            limit = min(self._max_prompt_tokens or self._max_seq_length, self._max_seq_length)
             sample = [
                 tokenizer.encode(
                     self._config.prompt_template.replace(_TEXT, "warm up " * (i % 24)), add_special_tokens=False
-                )[:limit]
+                )[:row_limit]
                 for i in range(512)
             ]
-            graphs = fast.PackedGraphs(engine, self._graph_tokens, limit, engine.m.head.device)
+            graphs = fast.PackedGraphs(engine, self._graph_tokens, row_limit, engine.m.head.device)
             with torch.inference_mode():
                 graphs.capture(sample)
             self._graphs = graphs

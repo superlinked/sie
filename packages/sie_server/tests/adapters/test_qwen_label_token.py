@@ -74,7 +74,7 @@ class Engine:
         self.entered = threading.Event()
 
     def prime(self, tokens):
-        pass
+        self.primed = tokens
 
     def set_prefix(self, ids):
         self.prefix = list(ids)
@@ -431,6 +431,26 @@ def test_unloading_the_model_forgets_its_slots(cuda_free, checkpoint, tmp_path):
         score(adapter, ["hello"])
 
 
+class Graphs:
+    def __init__(self, engine, tokens, limit, device):
+        self.largest = max(tokens)
+
+    def capture(self, rows):
+        pass
+
+    def run(self, rows, adapters=None):
+        return None
+
+
+def test_warm_up_primes_a_row_longer_than_the_largest_graph(cuda_free, checkpoint, tmp_path, monkeypatch):
+    monkeypatch.setattr(fast, "PackedGraphs", Graphs)
+    _, engine, _ = loaded(
+        checkpoint, tmp_path, max_seq_length=512, max_forward_tokens=2048, graph_tokens=[128, 256], reuse_prefix=False
+    )
+
+    assert engine.primed == 512
+
+
 def test_the_engine_refuses_adapters_it_cannot_reproduce(tmp_path):
     model = SimpleNamespace(lora_rank=8, layers=[])
     for config, match in [
@@ -440,6 +460,7 @@ def test_the_engine_refuses_adapters_it_cannot_reproduce(tmp_path):
         ({"peft_type": "LORA", "r": 8, "lora_alpha": 16, "bias": "all"}, "bias"),
         ({"peft_type": "IA3"}, "PEFT LoRA"),
         ({"peft_type": "LORA", "r": 8, "lora_alpha": 16, "alora_invocation_tokens": [5]}, "alora_invocation_tokens"),
+        ({"peft_type": "LORA", "r": 8, "lora_alpha": 16, "alora_invocation_tokens": []}, "alora_invocation_tokens"),
     ]:
         (tmp_path / "adapter_config.json").write_text(json.dumps(config))
         with pytest.raises(ValueError, match=match):

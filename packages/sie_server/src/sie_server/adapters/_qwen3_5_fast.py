@@ -47,7 +47,6 @@ _UNSUPPORTED_LORA = (
     "use_rslora",
     "rank_pattern",
     "alpha_pattern",
-    "alora_invocation_tokens",
 )
 # Above this many rows the LoRA output is added in the GEMM's epilogue; up to it, the LoRA input projection runs on
 # a side stream beside the GEMM and the output is added after it.
@@ -228,8 +227,11 @@ class Model:
         cfg = json.loads((Path(directory) / "adapter_config.json").read_text())
         if not isinstance(cfg, dict) or cfg.get("peft_type") != "LORA" or cfg.get("bias", "none") != "none":
             raise ValueError("LoRA slots take PEFT LoRA adapters without bias")
-        if any(cfg.get(key) for key in _UNSUPPORTED_LORA):
-            raise ValueError(f"LoRA slots do not support {', '.join(key for key in _UNSUPPORTED_LORA if cfg.get(key))}")
+        refused = [key for key in _UNSUPPORTED_LORA if cfg.get(key)]
+        if cfg.get("alora_invocation_tokens") is not None:
+            refused.append("alora_invocation_tokens")
+        if refused:
+            raise ValueError(f"LoRA slots do not support {', '.join(refused)}")
         rank, alpha = cfg.get("r"), cfg.get("lora_alpha")
         if rank != self.lora_rank or not isinstance(alpha, int | float) or isinstance(alpha, bool):
             raise ValueError(f"LoRA slots take rank {self.lora_rank} adapters with a numeric lora_alpha")
