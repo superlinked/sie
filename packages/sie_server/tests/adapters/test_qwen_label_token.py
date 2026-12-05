@@ -380,6 +380,35 @@ def test_an_adapter_head_must_cover_the_models_labels(cuda_free, checkpoint, tmp
     assert torch.equal(engine.m.heads[0], weight.flip(0))
 
 
+@pytest.mark.parametrize("present", ["head.pt", "label_tokens.json"])
+def test_an_adapter_head_needs_both_of_its_files(cuda_free, checkpoint, tmp_path, present):
+    adapter, engine, sources = loaded(checkpoint, tmp_path)
+    order = list(adapter._label_ids)
+    if present == "head.pt":
+        torch.save({"weight": torch.zeros(len(order), HIDDEN)}, sources["a"] / "head.pt")
+    else:
+        (sources["a"] / "label_tokens.json").write_text(json.dumps({"label_token_ids": order}))
+
+    with pytest.raises(ValueError, match=r"head\.pt needs its label_tokens\.json"):
+        attach(adapter, sources, "a")
+    assert adapter._lora_slots == {}
+    assert engine.m.placed == {}
+
+
+def test_a_lora_is_fetched_with_its_head_at_its_revision(cuda_free, checkpoint, tmp_path, monkeypatch):
+    adapter, _, sources = loaded(checkpoint, tmp_path)
+    fetched = []
+
+    def resolve(source, revision=None, *, optional=()):
+        fetched.append((source, revision, optional))
+        return sources["a"]
+
+    monkeypatch.setattr(qwen_label_token, "resolve_lora_source", resolve)
+
+    assert adapter.fetch_lora("a") == str(sources["a"])
+    assert fetched == [(str(sources["a"]), None, ("head.pt", "label_tokens.json"))]
+
+
 def test_eviction_waits_for_calls_that_hold_the_lora_and_refuses_new_ones(cuda_free, checkpoint, tmp_path):
     adapter, engine, sources = loaded(checkpoint, tmp_path)
     attach(adapter, sources, "a")

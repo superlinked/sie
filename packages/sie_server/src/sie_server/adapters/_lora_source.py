@@ -16,9 +16,11 @@ from sie_server.config.serving_artifacts import _is_cache_owned_file
 _FILES = ("adapter_config.json", "adapter_model.safetensors")
 
 
-def _check_files(directory: Path, *, repo_root: Path | None = None) -> Path:
-    for filename in _FILES:
+def _check_files(directory: Path, *, repo_root: Path | None = None, optional: tuple[str, ...] = ()) -> Path:
+    for filename in (*_FILES, *optional):
         path = directory / filename
+        if filename in optional and not path.is_symlink() and not path.exists():
+            continue
         resolved = path.resolve()
         # Ownership (not location) is the policy: repository blobs and the
         # cache-level shared Xet blob store are both legitimate targets.
@@ -40,8 +42,11 @@ def _check_repository(repository: Path) -> None:
             raise ValueError("LoRA cache repository directories cannot be aliases")
 
 
-def resolve_lora_source(source: str, revision: str | None = None) -> Path:
+def resolve_lora_source(source: str, revision: str | None = None, *, optional: tuple[str, ...] = ()) -> Path:
     """Return the admitted two-file adapter from local, cluster or allowed Hub storage.
+
+    ``optional`` names further files of the adapter: a Hub download fetches those the revision has, and
+    each one present passes the same ownership checks as the adapter weights.
 
     Explicit local directories (including a selected root symlink) are supported
     without a Hub revision. Hub pins must be immutable commits. An unpinned Hub
@@ -61,8 +66,8 @@ def resolve_lora_source(source: str, revision: str | None = None) -> Path:
             and repository.name.startswith("models--")
         ):
             _check_repository(repository)
-            return _check_files(directory, repo_root=repository)
-        return _check_files(directory)
+            return _check_files(directory, repo_root=repository, optional=optional)
+        return _check_files(directory, optional=optional)
 
     validate_repo_id(source)
     if revision is not None and not is_immutable_revision(revision):
@@ -80,7 +85,7 @@ def resolve_lora_source(source: str, revision: str | None = None) -> Path:
         source,
         config,
         revision=revision or "main",
-        allow_patterns=list(_FILES),
+        allow_patterns=[*_FILES, *optional],
         required_files=list(_FILES),
     )
     if cached.resolve() != repository:
@@ -97,4 +102,4 @@ def resolve_lora_source(source: str, revision: str | None = None) -> Path:
     directory = repository / "snapshots" / revision
     if directory.resolve() != directory:
         raise ValueError("LoRA snapshot cannot alias another revision or repository")
-    return _check_files(directory, repo_root=repository)
+    return _check_files(directory, repo_root=repository, optional=optional)

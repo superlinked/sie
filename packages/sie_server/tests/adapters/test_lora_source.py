@@ -197,6 +197,32 @@ def test_hub_fallback_uses_the_configured_cache_and_exact_pin(
     assert download.call_args.kwargs["allow_patterns"] == list(FILES)
 
 
+def test_hub_fallback_fetches_the_optional_files_of_the_same_revision(
+    cache_policy: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local, _ = cache_policy
+    monkeypatch.setenv("SIE_HF_FALLBACK", "true")
+    download = Mock(side_effect=lambda *_args, **_kwargs: str(snapshot(local)))
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", download)
+    monkeypatch.setattr(huggingface_hub, "file_exists", Mock(return_value=False))
+
+    directory = resolve_lora_source("tenant-a/adapter", SHA, optional=("head.pt",))
+
+    assert directory == local / "models--tenant-a--adapter" / "snapshots" / SHA
+    assert download.call_args.kwargs["revision"] == SHA
+    assert download.call_args.kwargs["allow_patterns"] == [*FILES, "head.pt"]
+
+
+def test_an_optional_file_passes_the_same_ownership_checks(cache_policy: tuple[Path, Path], tmp_path: Path) -> None:
+    directory = snapshot(tmp_path / "fixtures")
+    assert resolve_lora_source(str(directory), optional=("head.pt",)) == directory
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"not this adapter's head")
+    (directory / "head.pt").symlink_to(outside)
+    with pytest.raises(ValueError, match="escapes"):
+        resolve_lora_source(str(directory), optional=("head.pt",))
+
+
 @pytest.mark.parametrize("selected_alias", [False, True])
 def test_explicit_local_hf_snapshot_supports_owned_blob_links(
     cache_policy: tuple[Path, Path], tmp_path: Path, selected_alias: bool

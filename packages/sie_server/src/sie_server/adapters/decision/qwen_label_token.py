@@ -22,8 +22,8 @@ Model YAML (``adapter_options.loadtime``): ``prompt_template``, ``labels``, ``no
   of that rank that a request selects with its LoRA option (``fp8_triton`` only). Each resident adapter has a slot
   that loading writes in place while the model serves, so the recorded graphs serve it without being recorded again;
   rows of different adapters share one forward, each with the result it has alone in a forward of the same size. A
-  ``head.pt`` beside the adapter
-  weights (rows in its ``label_tokens.json`` order) replaces the label rows for that adapter. The model allocates
+  ``head.pt`` with its ``label_tokens.json`` (the order of its rows), fetched with the adapter weights at their
+  revision, replaces the label rows for that adapter. The model allocates
   every slot on the device when it loads, so its memory grows with ``max_loaded_loras``: each slot holds an adapter's
   projections, its label rows and its state for the shared prompt prefix (about 90 MB at rank 8 on Qwen3.5-9B).
 """
@@ -73,6 +73,8 @@ _FILES = (
 )
 _ID_CACHE = 65536
 _CHARS_PER_TOKEN_BOUND = 64
+# An adapter's own label rows, fetched with its weights at the same revision.
+_HEAD_FILES = ("head.pt", "label_tokens.json")
 # Primed outputs kept for the worker's per-configuration calls; a missed one is dropped.
 _MAX_PRIMED = 256
 # Seconds an eviction waits for the calls that hold the adapter.
@@ -404,7 +406,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         pinned = self._lora_revisions[canonical]
         if revision is not None and revision != pinned:
             raise ValueError("LoRA revision differs from the declared source")
-        return str(resolve_lora_source(canonical, pinned))
+        return str(resolve_lora_source(canonical, pinned, optional=_HEAD_FILES))
 
     def load_lora(self, lora_path: str, revision: str | None = None, *, source: str | None = None) -> int:
         """Write a declared adapter into a free slot while the model serves; returns the bytes one slot holds.
@@ -418,7 +420,10 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         directory = Path(source if source is not None else self.fetch_lora(canonical, revision))
         engine = self._engine
         head = None
-        if (directory / "head.pt").is_file():
+        present = [(directory / name).is_file() for name in _HEAD_FILES]
+        if any(present) and not all(present):
+            raise ValueError("An adapter's head.pt needs its label_tokens.json, and the other way round")
+        if all(present):
             weight = torch.load(directory / "head.pt", map_location="cpu", weights_only=True)["weight"]
             order = json.loads((directory / "label_tokens.json").read_text())["label_token_ids"]
             if sorted(order) != sorted(self._label_ids) or tuple(weight.shape) != (len(order), engine.m.head.shape[1]):
