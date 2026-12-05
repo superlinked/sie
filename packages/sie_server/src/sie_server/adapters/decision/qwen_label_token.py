@@ -49,6 +49,7 @@ from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._transformers_compat import install_transformers_security_fixes
 from sie_server.adapters._types import ERR_NOT_LOADED
 from sie_server.adapters.decision.base import MAX_ITEM_TOKENS, DecisionBatchAdapter, Row
+from sie_server.adapters.decision.classification import classifications
 from sie_server.adapters.decision.questions import Question, neutralize
 from sie_server.adapters.lora import LoraRuntimeConfig, LoraUnavailableError
 from sie_server.core.inference_output import ExtractItemError, ExtractOutput
@@ -564,6 +565,32 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
     def _parse_questions(self, schema: dict[str, Any] | None) -> tuple[Question, ...]:
         return self._config.parse_questions(schema)
 
+    def _extract_questions(
+        self,
+        labels: list[str] | None,
+        output_schema: dict[str, Any] | None,
+        instruction: str | None,
+        options: dict[str, Any] | None,
+    ) -> tuple[Question, ...]:
+        """Classification labels name the model's own labels: one predicate each, at its position."""
+        if labels is None:
+            return super()._extract_questions(labels, output_schema, instruction, options)
+        if output_schema is not None:
+            raise InvalidInputError("Supply either classification labels or typed output_schema questions")
+        if not isinstance(labels, list) or not labels:
+            raise InvalidInputError(f"Classification requires 1 to {MAX_LABELS} of the model's labels")
+        rest = dict(options) if isinstance(options, dict) else options
+        if isinstance(rest, dict):
+            multi_label = rest.pop("multi_label", True)
+            if not isinstance(multi_label, bool):
+                raise InvalidInputError("multi_label must be a boolean")
+            if multi_label is False and len(labels) > 1:
+                raise InvalidInputError("This model scores each label on its own; it has no exclusive choice")
+            if "hypothesis_template" in rest:
+                raise InvalidInputError("This model scores its own labels and reads no hypothesis_template")
+        named = {str(index): {"type": "noul", "name": label} for index, label in enumerate(labels)}
+        return super()._extract_questions(None, named, instruction, rest)
+
     def _render(self, state: Any) -> str:
         if not isinstance(state, str):
             raise InvalidInputError("This model reads one text, not messages or a JSON state")
@@ -693,7 +720,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
     ) -> _Call:
         """Questions, token rows and per-item errors of one ``extract`` call, before any forward."""
         self._check_decision_loaded()
-        call = _Call(self._extract_questions(labels, output_schema, instruction, options), len(items))
+        call = _Call(self._extract_questions(labels, output_schema, instruction, options), len(items), labels)
         valid, prompts = [], []
         for index, item in enumerate(items):
             try:
@@ -733,8 +760,8 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
                 }
         return ExtractOutput(
             entities=[[] for _ in range(call.items)],
-            classifications=None,
-            data=data,
+            classifications=None if call.labels is None else classifications(data, call.labels, call.questions),
+            data=data if call.labels is None else None,
             errors=list(call.errors),
             input_token_counts=counts,
         )
@@ -767,8 +794,8 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
 class _Call:
     """One ``extract`` call's questions, token rows (with the items they answer) and per-item errors."""
 
-    def __init__(self, questions: tuple[Question, ...], items: int) -> None:
-        self.questions, self.items = questions, items
+    def __init__(self, questions: tuple[Question, ...], items: int, labels: list[str] | None = None) -> None:
+        self.questions, self.items, self.labels = questions, items, labels
         self.rows: list[list[int]] = []
         self.owners: list[int] = []
         self.errors: list[ExtractItemError | None] = [None] * items

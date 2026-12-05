@@ -681,6 +681,29 @@ def test_a_label_given_as_a_token_id_must_name_a_tokenizer_token(cuda_free, chec
         config.token_ids(adapter._tokenizer)
 
 
+def test_classification_labels_name_the_models_own_labels(cuda_free, checkpoint, tmp_path):
+    adapter, _, _ = loaded(checkpoint, tmp_path, loras=())
+    items = [Item(text="buy cheap watches now"), Item(text="hello")]
+
+    labeled = adapter.extract(items, labels=["harassment", "spam"])
+    typed = adapter.extract(items, output_schema=SCHEMA).data
+
+    assert labeled.data is None
+    for row, answers in zip(labeled.classifications, typed, strict=True):
+        assert {c["label"]: c["score"] for c in row} == {
+            "spam": answers["q0"]["noul"],
+            "harassment": answers["q1"]["noul"],
+        }
+        assert [c["score"] for c in row] == sorted((c["score"] for c in row), reverse=True)
+    for labels, options, match in [
+        (["violence"], None, "Unknown question name"),
+        (["spam", "harassment"], {"multi_label": False}, "no exclusive choice"),
+        (["spam"], {"hypothesis_template": "About {}."}, "hypothesis_template"),
+    ]:
+        with pytest.raises(InvalidInputError, match=match):
+            adapter.extract(items, labels=labels, options=options)
+
+
 def test_the_token_cache_keeps_accepted_rows_within_its_byte_budget(cuda_free, checkpoint, tmp_path, monkeypatch):
     adapter, _, _ = loaded(checkpoint, tmp_path, loras=(), max_seq_length=16, reuse_prefix=False)
     adapter._ids.clear()
