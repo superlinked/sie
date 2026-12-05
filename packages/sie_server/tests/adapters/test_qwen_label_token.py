@@ -522,6 +522,24 @@ def test_a_lora_tensor_must_have_the_shape_of_its_projection_member(tmp_path):
         fast.Model.read_lora(model, tmp_path)
 
 
+@pytest.mark.parametrize("half", ["lora_A", "lora_B"])
+def test_a_lora_projection_needs_both_of_its_halves(tmp_path, half):
+    linear = fast.Linear(torch.zeros(6, 4), "bf16")
+    linear.lora_a = torch.zeros(1, 16, 4, dtype=torch.bfloat16)
+    linear.lora_b = torch.zeros(1, 6, 16, dtype=torch.bfloat16)
+    layer = {"gate_up": linear, "gate_up_keys": ["mlp.gate_proj", "mlp.up_proj"], "gate_up_sizes": [3, 3]}
+    model = SimpleNamespace(lora_rank=8, layers=[layer])
+    (tmp_path / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 8, "lora_alpha": 16}))
+    prefix = "base_model.model.model.layers.0.mlp."
+    shapes = {"lora_A": (8, 4), "lora_B": (3, 8)}
+    tensors = {f"{prefix}up_proj.{name}.weight": torch.zeros(shape) for name, shape in shapes.items()}
+    tensors[f"{prefix}gate_proj.{half}.weight"] = torch.zeros(shapes[half])
+    save_file(tensors, str(tmp_path / "adapter_model.safetensors"))
+
+    with pytest.raises(ValueError, match=r"both lora_A and lora_B: layers\.0\.mlp\.gate_proj$"):
+        fast.Model.read_lora(model, tmp_path)
+
+
 def backbone_tensors():
     """Random tensors of a one linear-attention, one full-attention Qwen3.5 text backbone, by backbone name."""
     generator = torch.Generator().manual_seed(0)

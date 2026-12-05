@@ -241,11 +241,16 @@ class Model:
                         torch.zeros(linear.lora_b.shape[1:], dtype=torch.bfloat16),
                     )
         pattern = re.compile(r"layers\.(\d+)\.(.+)\.lora_([AB])\.weight$")
+        halves: dict[tuple[int, str], set[str]] = {}
         with safe_open(str(Path(directory) / "adapter_model.safetensors"), "pt") as handle:
             for tensor_key in handle.keys():  # noqa: SIM118 - safe_open handles are not mappings
                 match = pattern.search(tensor_key)
                 if match is None or (int(match[1]), match[2]) not in place:
                     raise ValueError(f"unplaced LoRA tensor {tensor_key}")
+                seen = halves.setdefault((int(match[1]), match[2]), set())
+                if match[3] in seen:
+                    raise ValueError(f"LoRA tensor {tensor_key} repeats its projection's lora_{match[3]}")
+                seen.add(match[3])
                 index = int(match[1])
                 name, member, offset, width = place[(index, match[2])]
                 a, b = blocks[(index, name)]
@@ -258,6 +263,9 @@ class Model:
                     a[cols].copy_(value)
                 else:
                     b[offset : offset + width, cols].copy_(value * (alpha / rank))
+        unpaired = sorted(f"layers.{index}.{module}" for (index, module), seen in halves.items() if len(seen) != 2)
+        if unpaired:
+            raise ValueError(f"LoRA projections need both lora_A and lora_B: {', '.join(unpaired)}")
         return {key: (a.pin_memory(), b.pin_memory()) for key, (a, b) in blocks.items()}
 
     def place_lora(
