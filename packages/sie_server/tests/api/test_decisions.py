@@ -523,6 +523,18 @@ def test_every_decision_error_status_publishes_the_error_envelope():
     for status_code in ("400", "404", "408", "413", "429", "500", "502", "503"):
         schema = responses[status_code]["content"]["application/json"]["schema"]
         assert schema["$ref"].endswith("/DecisionError"), status_code
+    envelope = TypeAdapter(decisions.DecisionError).json_schema()
+    profile_error = {
+        "error": {
+            "message": "machine profile mismatch",
+            "type": "invalid_request_error",
+            "param": None,
+            "code": "INVALID_INPUT",
+            "requested_profile": "l4",
+            "worker_identity": "cpu",
+        }
+    }
+    assert jsonschema.Draft202012Validator(envelope).is_valid(profile_error)
 
 
 def test_the_published_request_takes_only_the_fields_the_route_reads():

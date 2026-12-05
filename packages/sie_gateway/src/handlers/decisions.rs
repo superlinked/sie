@@ -36,6 +36,9 @@ const MAX_ANSWERS: usize = 16_384;
 /// Label-name bytes the answers of one request may repeat (inputs times the
 /// UTF-8 bytes of the question names); a model's labels are not bounded in length.
 const MAX_ANSWER_NAME_BYTES: usize = 4 * 1024 * 1024;
+/// Labels an unknown-name error lists; a model's labels are not bounded in
+/// number or length.
+const LISTED_LABELS: usize = 8;
 const MAX_SEGMENT_CHARS: usize = 128;
 /// Item error codes that mean the input itself could not be read; any other is
 /// a worker failure and keeps its server status.
@@ -484,12 +487,18 @@ fn normalize_fixed_request(parsed: &Value, labels: &[String]) -> Result<FixedReq
                 if !labels.iter().any(|label| label == name) {
                     return Err(invalid(
                         format!(
-                            "unknown question name; this model answers [{}]",
+                            "unknown question name; this model answers [{}]{}",
                             labels
                                 .iter()
+                                .take(LISTED_LABELS)
                                 .map(|label| serde_json::to_string(label).unwrap_or_default())
                                 .collect::<Vec<_>>()
-                                .join(", ")
+                                .join(", "),
+                            if labels.len() > LISTED_LABELS {
+                                format!(" and {} more", labels.len() - LISTED_LABELS)
+                            } else {
+                                String::new()
+                            }
                         ),
                         &format!("{param}.name"),
                     ));

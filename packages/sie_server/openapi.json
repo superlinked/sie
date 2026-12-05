@@ -1464,6 +1464,7 @@
                                 "const": "predicate"
                               },
                               "name": {
+                                "maxLength": 1048576,
                                 "type": "string"
                               },
                               "instructions": {
@@ -1883,7 +1884,7 @@
             "title": "Code"
           }
         },
-        "additionalProperties": false,
+        "additionalProperties": true,
         "type": "object",
         "required": [
           "message",

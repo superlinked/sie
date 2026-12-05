@@ -2685,6 +2685,60 @@
         "message": "Rate limited",
         "retry_after": "1"
       }
+    },
+    {
+      "name": "a_refusal_answer_with_a_non_text_code_is_a_server_fault",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "a"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "a"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {
+            "question_0": {
+              "type": "input_error",
+              "code": [
+                "INVALID_INPUT"
+              ],
+              "message": "unreadable"
+            }
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "failed": {
+        "status": 500,
+        "code": "inference_error",
+        "message": "unreadable"
+      }
     }
   ],
   "fixed_invalid_requests": [
@@ -7871,6 +7925,34 @@
       "param": "safety_identifier",
       "code": "invalid_request",
       "message": "must be a string"
+    },
+    {
+      "name": "unknown_name_lists_at_most_eight_labels",
+      "labels": [
+        "label_0",
+        "label_1",
+        "label_2",
+        "label_3",
+        "label_4",
+        "label_5",
+        "label_6",
+        "label_7",
+        "label_8",
+        "label_9"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "input": "x",
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "other"
+          }
+        ]
+      },
+      "param": "questions[0].name",
+      "code": "invalid_request",
+      "message": "unknown question name; this model answers [\"label_0\", \"label_1\", \"label_2\", \"label_3\", \"label_4\", \"label_5\", \"label_6\", \"label_7\"] and 2 more"
     }
   ],
   "fixed_route_refusals": [

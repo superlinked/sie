@@ -73,6 +73,20 @@ def failure_headers(code: str) -> dict[str, str] | None:
     return {"Retry-After": str(seconds), "retry-after-ms": str(seconds * 1000), "X-SIE-Error-Code": code}
 
 
+# Labels an unknown-name error lists; a model's labels are not bounded in number or length.
+_LISTED_LABELS = 8
+
+
+def _input_code(code: Any) -> bool:
+    """Whether ``code`` names an input the model could not read."""
+    return isinstance(code, str) and code in INPUT_ERROR_CODES
+
+
+def _worker_code(code: Any) -> str:
+    """A worker failure's code, or the server-fault code when it sent none a client can read."""
+    return code if isinstance(code, str) and code else MALFORMED_ERROR_CODE
+
+
 def failure_status(code: str) -> int:
     """The HTTP status of a request failed by a worker failure with ``code``."""
     return 503 if code in RETRYABLE_ITEM_CODES else TERMINAL_ITEM_STATUS.get(code, 500)
@@ -133,7 +147,7 @@ DECISION_REQUEST_RULES: list[dict[str, Any]] = [
                         "required": ["type", "name"],
                         "properties": {
                             "type": {"const": "predicate"},
-                            "name": {"type": "string"},
+                            "name": {"type": "string", "maxLength": MAX_FIELD_CHARS},
                             "instructions": {"type": "string", "maxLength": MAX_FIELD_CHARS},
                         },
                     }
@@ -315,7 +329,8 @@ class DecisionInputRefusal(BaseModel):
 
 
 class DecisionErrorDetail(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    # Some refusals add their own fields, such as a machine-profile mismatch's profiles.
+    model_config = ConfigDict(extra="allow")
 
     message: str
     type: str
@@ -655,7 +670,9 @@ def normalize_fixed_request(body: Any, labels: tuple[str, ...]) -> FixedRequest:
                 _text(question["instructions"], f"{param}.instructions")
             name = _text(question.get("name"), f"{param}.name")
             if name not in labels:
-                listed = json.dumps(list(labels), ensure_ascii=False)
+                listed = json.dumps(list(labels[:_LISTED_LABELS]), ensure_ascii=False)
+                if len(labels) > _LISTED_LABELS:
+                    listed += f" and {len(labels) - _LISTED_LABELS} more"
                 raise invalid(f"unknown question name; this model answers {listed}", f"{param}.name")
             names.append(name)
     if len(items) * len(names) > MAX_ANSWERS:
@@ -718,10 +735,10 @@ def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, 
         answer = systemone.input_error(result)
         # A refusal answer without an input code is malformed model output, whatever code it names and
         # whatever error the item carries; otherwise an item error with another code is a worker failure.
-        if answer is not None and answer.get("code") not in INPUT_ERROR_CODES:
+        if answer is not None and not _input_code(answer.get("code")):
             failure, code = answer, MALFORMED_ERROR_CODE
-        elif item_error is not None and str(item_error.get("code") or MALFORMED_ERROR_CODE) not in INPUT_ERROR_CODES:
-            failure, code = item_error, str(item_error.get("code") or MALFORMED_ERROR_CODE)
+        elif item_error is not None and not _input_code(item_error.get("code")):
+            failure, code = item_error, _worker_code(item_error.get("code"))
         else:
             failure = None
         if failure is not None:
@@ -754,7 +771,7 @@ def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, 
         failure = result.get("error")
         answer_refusal = systemone.input_error(result)
         # The adapter's refusal answer, when it sent one beside the item error, names the segment.
-        if failure is None or (answer_refusal is not None and failure.get("code") in INPUT_ERROR_CODES):
+        if failure is None or (answer_refusal is not None and _input_code(failure.get("code"))):
             failure = answer_refusal if answer_refusal is not None else failure
         if failure is not None:
             code = str(failure.get("code") or MALFORMED_ERROR_CODE)
