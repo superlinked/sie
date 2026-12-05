@@ -403,3 +403,17 @@ def test_a_shared_call_stays_within_one_forwards_limits(checkpoint, monkeypatch)
         assert len(lengths) <= MAX_FORWARD_ROWS
         assert max(lengths) * len(lengths) <= adapter._max_forward_tokens
     assert [adapter.extract(**group).data for group in groups] == solo
+
+
+def test_warmup_runs_every_batch_size_again_spread_over_the_loaded_loras(checkpoint, monkeypatch):
+    adapter, engine = loaded(checkpoint, monkeypatch)
+
+    adapter.warmup()
+
+    base = [payload for payload in engine.payloads if "lora_path" not in payload]
+    mixed = [payload for payload in engine.payloads if "lora_path" in payload]
+    assert base
+    assert [len(payload["input_ids"]) for payload in mixed] == [len(payload["input_ids"]) for payload in base]
+    assert {name for payload in mixed for name in payload["lora_path"]} == {"a", "b"}
+    assert all(len(set(payload["lora_path"])) <= adapter.max_loras_per_batch() for payload in mixed)
+    assert mixed[-1]["lora_path"][:2] == ["a", "b"]

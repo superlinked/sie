@@ -55,6 +55,8 @@ class EngineResponseError(RuntimeError):
 logger = logging.getLogger(__name__)
 
 _CALL_LORA: ContextVar[str | None] = ContextVar("sie_decision_call_lora", default=None)
+# Engine names to spread a call's rows over, one per row in turn; only warm-up sets it.
+_ROW_LORAS: ContextVar[tuple[str, ...] | None] = ContextVar("sie_decision_row_loras", default=None)
 # While ``prime_extract_groups`` plans a batch, the engine calls an ``extract`` would make,
 # as (rows, label ids, engine LoRA); then the answers to replay in the same order.
 _PLANNED_CALLS: ContextVar[list[tuple[list[Row], list[list[int]], str | None]] | None] = ContextVar(
@@ -293,6 +295,23 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
         """
         return self._max_concurrent_dispatch
 
+    def _warm_lora_mix(self, rows: list[Row]) -> bool:
+        """Score ``rows`` spread over the loaded LoRAs, as many distinct as one engine batch takes.
+
+        The engine builds the kernels for a batch that mixes adapters the first time it
+        runs one, which on a live worker stalls the first mixed traffic for seconds.
+        Returns False, sending nothing, when no LoRA is loaded.
+        """
+        names = tuple(self._lora.engine_name(name) for name in self._lora.available)[: self._lora.max_per_batch]
+        if not names:
+            return False
+        token = _ROW_LORAS.set(names)
+        try:
+            self._forward(rows)
+        finally:
+            _ROW_LORAS.reset(token)
+        return True
+
     def extract_groups_share_one_call(self) -> bool:
         """One batch's configurations, LoRAs included, are answered by one engine call.
 
@@ -474,7 +493,11 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
         }
         if loras is None:
             lora = _CALL_LORA.get()
-            loras = None if lora is None else [lora] * len(rows)
+            row_loras = _ROW_LORAS.get()
+            if row_loras:
+                loras = [row_loras[index % len(row_loras)] for index in range(len(rows))]
+            elif lora is not None:
+                loras = [lora] * len(rows)
         if loras is not None and any(name is not None for name in loras):
             payload["lora_path"] = loras
         try:

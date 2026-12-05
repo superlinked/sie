@@ -402,7 +402,9 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
     def warmup(self) -> None:
         """Score batches of every size up to the largest one forward takes, before the worker is ready.
 
-        A new engine serves its first batches of each size slowly; this pays that cost here.
+        A new engine serves its first batches of each size slowly; this pays that cost here,
+        on the base model and, when LoRAs are loaded, again with each batch's rows spread
+        over them as the dispatcher mixes adapters.
         The sample is the shorter of two that fit ``max_seq_length`` and ``max_forward_tokens``;
         when neither fits, nothing is sent.
         """
@@ -421,5 +423,9 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         row = min(fitting, key=lambda row: row.length, default=None)
         if row is None:
             return
-        for size in range(1, min(MAX_WARMUP_ROWS, self._max_forward_tokens // row.length) + 1):
+        sizes = range(1, min(MAX_WARMUP_ROWS, self._max_forward_tokens // row.length) + 1)
+        for size in sizes:
             self._forward([row] * size)
+        for size in sizes:
+            if not self._warm_lora_mix([row] * size):
+                break
