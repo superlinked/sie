@@ -522,6 +522,61 @@ def test_a_lora_tensor_must_have_the_shape_of_its_projection_member(tmp_path):
         fast.Model.read_lora(model, tmp_path)
 
 
+def backbone_tensors():
+    """Random tensors of a one linear-attention, one full-attention Qwen3.5 text backbone, by backbone name."""
+    generator = torch.Generator().manual_seed(0)
+    shapes = {"embed_tokens.weight": (16, 4), "norm.weight": (4,)}
+    linear = ["in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj"]
+    attention = ["q_proj", "k_proj", "v_proj", "o_proj"]
+    for index, (block, projections) in enumerate([("linear_attn", linear), ("self_attn", attention)]):
+        p = f"layers.{index}."
+        for name in ["input_layernorm", "post_attention_layernorm"]:
+            shapes[f"{p}{name}.weight"] = (4,)
+        for name in [*(f"{block}.{projection}" for projection in projections), "mlp.gate_proj", "mlp.up_proj"]:
+            shapes[f"{p}{name}.weight"] = (4, 4)
+        shapes[f"{p}mlp.down_proj.weight"] = (4, 4)
+    shapes.update({"layers.0.linear_attn.conv1d.weight": (4, 1, 4), "layers.0.linear_attn.norm.weight": (4,)})
+    shapes.update({"layers.0.linear_attn.A_log": (1,), "layers.0.linear_attn.dt_bias": (1,)})
+    shapes.update({"layers.1.self_attn.q_norm.weight": (4,), "layers.1.self_attn.k_norm.weight": (4,)})
+    return {name: torch.randn(shape, generator=generator).to(torch.bfloat16) for name, shape in shapes.items()}
+
+
+def save_backbone(directory, prefix, tensors):
+    directory.mkdir()
+    config = {
+        "layer_types": ["linear_attention", "full_attention"],
+        "num_hidden_layers": 2,
+        "rms_norm_eps": 1e-6,
+        "linear_num_key_heads": 1,
+        "linear_num_value_heads": 1,
+        "linear_key_head_dim": 4,
+        "linear_value_head_dim": 4,
+        "num_attention_heads": 1,
+        "num_key_value_heads": 1,
+        "head_dim": 4,
+        "rope_theta": 10000.0,
+    }
+    (directory / "config.json").write_text(json.dumps(config))
+    state = {prefix + name: value for name, value in tensors.items()}
+    state["model.visual.blocks.0.norm1.weight"] = torch.ones(4)
+    save_file(state, str(directory / "model.safetensors"))
+
+
+def test_the_backbone_loads_from_the_causal_lm_and_the_multimodal_layouts(tmp_path):
+    tensors = backbone_tensors()
+    save_backbone(tmp_path / "causal", "model.", tensors)
+    save_backbone(tmp_path / "multimodal", "model.language_model.", tensors)
+
+    causal = fast.Model(tmp_path / "causal", [1, 2], "cpu", "bf16")
+    multimodal = fast.Model(tmp_path / "multimodal", [1, 2], "cpu", "bf16")
+
+    for model in (causal, multimodal):
+        assert torch.equal(model.embed, tensors["embed_tokens.weight"])
+        assert torch.equal(model.head, tensors["embed_tokens.weight"][[1, 2]].float())
+        assert torch.equal(model.layers[0]["conv"], tensors["layers.0.linear_attn.conv1d.weight"].squeeze(1))
+        assert torch.equal(model.layers[1]["o_proj"].weight, tensors["layers.1.self_attn.o_proj.weight"])
+
+
 def test_a_graph_bucket_holds_a_one_token_row_behind_a_long_shared_prefix():
     bucket = fast.Bucket(128, 128 // 3 + 8, 64, torch.device("cpu"), prefix=20)
 

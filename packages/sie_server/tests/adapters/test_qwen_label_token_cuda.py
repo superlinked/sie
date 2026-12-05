@@ -195,6 +195,29 @@ def test_head_counts_that_are_not_powers_of_two_match_the_reference_model(tmp_pa
     assert (got - expected).norm() / expected.norm() < (0.05 if linear == "bf16" else 0.2)
 
 
+def test_a_causal_lm_checkpoint_loads_its_backbone_and_not_a_vision_tower(tmp_path):
+    vision = {"model.visual.blocks.0.norm1.weight": torch.ones(512)}
+    model = save_checkpoint(tmp_path / "checkpoint", tiny_config(), wrapped=False, extra=vision)
+    loaded = QwenLabelTokenAdapter(
+        str(tmp_path / "checkpoint"),
+        prompt_template=TEMPLATE,
+        labels=LABELS,
+        none_label=" NONE",
+        max_seq_length=128,
+        max_forward_tokens=512,
+        reuse_prefix=False,
+    )
+    loaded.load("cuda")
+    rows = rows_of(LENGTHS)
+    try:
+        with torch.inference_mode():
+            got = loaded.label_logits(rows).float()
+    finally:
+        loaded.unload()
+
+    torch.testing.assert_close(got, reference(model, None, rows, LABEL_IDS), rtol=0.05, atol=0.05)
+
+
 @pytest.fixture(scope="module")
 def adapter(checkpoint):
     if torch.cuda.get_device_capability() < (8, 9):

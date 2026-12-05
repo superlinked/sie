@@ -68,6 +68,17 @@ def text_config(directory: Path) -> dict[str, Any]:
     return config.get("text_config", config)
 
 
+def backbone_name(key: str) -> str | None:
+    """The text backbone's name for checkpoint tensor ``key``: under ``model.language_model.`` in a multimodal
+    checkpoint, under ``model.`` in a causal LM; ``None`` for any other tensor, such as the vision tower's.
+    """
+    for prefix in ("model.language_model.", "model."):
+        name = key[len(prefix) :]
+        if key.startswith(prefix) and name.startswith(("embed_tokens.", "layers.", "norm.")):
+            return name
+    return None
+
+
 class Linear:
     """``x @ W.T`` in bf16, or FP8 with per-channel weight and per-token activation scales."""
 
@@ -127,12 +138,14 @@ class Model:
         )
         weights: dict[str, torch.Tensor] = {}
         head = None
-        prefix = "model.language_model."
         for file in sorted(directory.glob("*.safetensors")):
             with safe_open(str(file), "pt") as handle:
                 for key in handle.keys():  # noqa: SIM118 - safe_open handles are not mappings
-                    if key.startswith(prefix):
-                        weights[key[len(prefix) :]] = handle.get_tensor(key).to(device, torch.bfloat16)
+                    name = backbone_name(key)
+                    if name is not None:
+                        if name in weights:
+                            raise ValueError(f"The checkpoint holds the backbone tensor {name} twice")
+                        weights[name] = handle.get_tensor(key).to(device, torch.bfloat16)
                     elif key == "lm_head.weight":
                         head = handle.get_tensor(key)[list(label_ids)]
         if head is None:
