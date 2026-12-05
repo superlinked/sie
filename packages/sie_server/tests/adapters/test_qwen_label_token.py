@@ -491,6 +491,31 @@ def test_an_eviction_that_times_out_leaves_the_lora_selectable(cuda_free, checkp
     assert score(adapter, ["hello"], lora="a")
 
 
+def test_a_second_eviction_of_a_draining_lora_is_refused(cuda_free, checkpoint, tmp_path):
+    adapter, engine, sources = loaded(checkpoint, tmp_path)
+    attach(adapter, sources, "a")
+    engine.hold = threading.Event()
+    serving = threading.Thread(target=score, args=(adapter, ["hello"], "a"))
+    serving.start()
+    assert engine.entered.wait(5)
+    evicting = threading.Thread(target=adapter.unload_lora, args=("a",))
+    evicting.start()
+    try:
+        assert wait_until(lambda: str(sources["a"]) in adapter._draining)
+        with pytest.raises(LoraUnavailableError, match="already being evicted"):
+            adapter.unload_lora("a")
+        assert str(sources["a"]) in adapter._draining
+    finally:
+        engine.hold.set()
+    serving.join(5)
+    evicting.join(5)
+    attach(adapter, sources, "a")
+
+    assert not evicting.is_alive()
+    assert adapter._draining == set()
+    assert score(adapter, ["hello"], lora="a")
+
+
 def test_unloading_the_model_forgets_its_slots(cuda_free, checkpoint, tmp_path):
     adapter, _, sources = loaded(checkpoint, tmp_path)
     attach(adapter, sources, "a")

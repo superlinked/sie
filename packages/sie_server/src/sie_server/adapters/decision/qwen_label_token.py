@@ -459,6 +459,8 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         with self._lora_lock:
             if canonical not in self._lora_slots:
                 raise LoraUnavailableError("Runtime LoRA is not resident")
+            if canonical in self._draining:
+                raise LoraUnavailableError("Runtime LoRA is already being evicted")
             self._draining.add(canonical)
             try:
                 if not self._lora_lock.wait_for(lambda: not self._leases.get(canonical), timeout=_DRAIN_S):
