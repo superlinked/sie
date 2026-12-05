@@ -609,6 +609,49 @@ space is read only in its last 4,096 characters, and reading stops there. An ite
 not fit whole with `options={"overflow_policy": "error"}`, returns a per-item
 `INPUT_TOO_LONG` error while the other items succeed.
 
+### Qwen3.5 label-token decisions in process
+
+`sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter` serves
+label-token checkpoints, the contract of the SGLang label-token adapter, in the
+server process on CUDA (transformers5 bundle). A label-token checkpoint is a
+Qwen3.5 causal LM fine-tuned so that the logits of label tokens after a fixed
+prompt score its policies, usually with a `none` label. Every question about
+every item of a batch is answered from one forward.
+
+```yaml
+adapter_path: sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter
+adapter_options:
+  loadtime:
+    prompt_template: "Message: {text}\nLabel:"
+    labels: {spam: " SPAM", harassment: " HARASS"}
+    none_label: " NONE"
+    linear: fp8_triton
+    max_prompt_tokens: 96
+    graph_tokens: [128, 256, 384, 512, 768, 1024, 1536, 2048]
+    max_forward_tokens: 2048
+    lora_paths:
+      support: acme/support-lora
+    max_loaded_loras: 16
+    lora_rank: 8
+```
+
+`linear: fp8_triton` runs the projections in FP8 with per-channel weight and
+per-token activation scales (`bf16` is the default). `graph_tokens` records one
+CUDA graph per token bucket; a forward replays the smallest bucket that fits.
+`reuse_prefix` (on by default) computes the prompt's leading tokens once at
+load and starts every row from their state.
+
+LoRA adapters of rank `lora_rank` load into one of `max_loaded_loras` fixed
+slots (at most 16) while the model serves. Recorded graphs read a slot in
+place, so loading or evicting an adapter records nothing again. A batch mixes
+every resident adapter and the base model, each row with its own, selected
+per request with `options.lora`. A row's result does not depend on which
+adapters the other rows of its forward use. An adapter directory may carry
+`head.pt` and `label_tokens.json` to replace the model's label rows for that
+adapter. Slots require `linear: fp8_triton` and plain PEFT LoRA weights of
+rank `lora_rank`, without DoRA, rsLoRA, rank or alpha patterns, saved
+modules, or bias.
+
 ### GLiNER2.5 entity extraction
 
 `fastino/gliner2.5-base-v1`, `fastino/gliner2.5-small-v1`,
@@ -1399,7 +1442,8 @@ different adapters in one batch, at most `max_loras_per_batch` distinct
 selections with the base model counting as one, the worker sends each
 adapter's part to SGLang at the same time, and `max_concurrent_dispatch`
 applies as for a profile without LoRA. In-process (PEFT) adapters keep one
-LoRA per batch, selected before each forward. Deferred
+LoRA per batch, selected before each forward; the in-process Qwen3.5
+label-token adapter mixes its LoRA slots in one forward instead. Deferred
 LoRA profiles require one tokenizer worker and one data-parallel worker;
 LoRA generation on those profiles supports `n=1` and `best_of=1` because pinned
 upstream versions have unsafe multi-candidate unload accounting. SGLang

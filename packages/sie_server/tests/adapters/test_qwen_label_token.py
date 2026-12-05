@@ -1,0 +1,424 @@
+"""The in-process label-token adapter's LoRA slots, leases and shared forwards, against a recording engine."""
+
+import contextlib
+import json
+import threading
+from types import SimpleNamespace
+
+import pytest
+import torch
+from sie_server.adapters import _qwen3_5_fast as fast
+from sie_server.adapters.decision import qwen_label_token
+from sie_server.adapters.decision.qwen_label_token import QwenLabelTokenAdapter
+from sie_server.adapters.lora import LoraUnavailableError
+from sie_server.core.loader import reject_unknown_loadtime_options
+from sie_server.core.worker.model_worker import _per_request_lora_limit
+from sie_server.types.inputs import InvalidInputError, Item
+from tokenizers import Tokenizer, models, pre_tokenizers
+
+TEMPLATE = "Message: {text}\nLabel:"
+LABELS = {"spam": " SPAM", "harassment": " HARASS"}
+WORDS = ["Message", ":", "Label", "x", "buy", "cheap", "watches", "now", "you", "are", "awful", "hello", "fine"]
+SCHEMA = {"q0": {"type": "noul", "name": "spam"}, "q1": {"type": "noul", "name": "harassment"}}
+HIDDEN = 4
+
+
+@pytest.fixture(scope="module")
+def checkpoint(tmp_path_factory):
+    path = tmp_path_factory.mktemp("label-token-fast") / "checkpoint"
+    path.mkdir()
+    vocab = {"[UNK]": 0, **{word: index + 1 for index, word in enumerate(WORDS)}}
+    for token in ("SPAM", "HARASS", "NONE"):
+        vocab[token] = len(vocab)
+    tokenizer = Tokenizer(models.WordLevel(vocab, "[UNK]"))
+    tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer.save(str(path / "tokenizer.json"))
+    (path / "tokenizer_config.json").write_text(
+        json.dumps({"tokenizer_class": "PreTrainedTokenizerFast", "unk_token": "[UNK]"})
+    )
+    return path
+
+
+class Model:
+    """Slot bookkeeping of ``_qwen3_5_fast.Model``: what was read and which slot holds it."""
+
+    def __init__(self, directory, label_ids, device, linear):
+        self.label_ids, self.linear = tuple(label_ids), linear
+        self.head = torch.zeros(len(label_ids), HIDDEN)
+        self.placed: dict[int, str] = {}
+        self.heads: dict[int, torch.Tensor | None] = {}
+
+    def enable_lora(self, slots, rank):
+        self.slots, self.rank = slots, rank
+        return 1000
+
+    def read_lora(self, directory):
+        return directory.name
+
+    def place_lora(self, slot, blocks, head=None):
+        self.placed[slot] = blocks
+        self.heads[slot] = head
+        return 1
+
+
+class Engine:
+    """Label logits that show each row's tokens and slot; records every forward it runs."""
+
+    def __init__(self, model):
+        self.m = model
+        self.calls: list[tuple[list[list[int]], list[int] | None]] = []
+        self.refreshed: list[int] = []
+        self.hold: threading.Event | None = None
+        self.entered = threading.Event()
+
+    def prime(self, tokens):
+        pass
+
+    def set_prefix(self, ids):
+        self.prefix = list(ids)
+
+    def refresh_prefix(self, slot):
+        self.refreshed.append(slot)
+
+    def run_exact(self, rows, adapters=None):
+        self.calls.append(([list(row) for row in rows], None if adapters is None else list(adapters)))
+        self.entered.set()
+        if self.hold is not None:
+            self.hold.wait(5)
+        logits = torch.zeros(len(rows), len(self.m.label_ids))
+        for index, row in enumerate(rows):
+            slot = -1 if adapters is None else adapters[index]
+            logits[index, 0] = (slot + 2) * 0.5
+            logits[index, 1] = len(row) * 0.1
+        return logits
+
+
+class Stream:
+    def __init__(self, device=None):
+        pass
+
+    def wait_stream(self, other):
+        pass
+
+    def synchronize(self):
+        pass
+
+
+@pytest.fixture
+def cuda_free(monkeypatch, checkpoint):
+    monkeypatch.setattr(fast, "Model", Model)
+    monkeypatch.setattr(fast, "Engine", Engine)
+    monkeypatch.setattr(qwen_label_token, "resolve_checkpoint", lambda *args, **kwargs: checkpoint)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: 0)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
+    monkeypatch.setattr(torch.cuda, "Stream", Stream)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: Stream())
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
+
+
+def loaded(checkpoint, tmp_path, loras=("a", "b", "c"), **options):
+    sources = {}
+    for name in loras:
+        sources[name] = tmp_path / name
+        sources[name].mkdir(exist_ok=True)
+    adapter = QwenLabelTokenAdapter(
+        str(checkpoint),
+        prompt_template=TEMPLATE,
+        labels=LABELS,
+        none_label=" NONE",
+        linear="fp8_triton",
+        lora_paths={name: str(path) for name, path in sources.items()},
+        **options,
+    )
+    adapter.load("cuda:0")
+    adapter._engine.calls.clear()
+    adapter._engine.entered.clear()
+    return adapter, adapter._engine, sources
+
+
+def attach(adapter, sources, *names):
+    for name in names:
+        adapter.load_lora(name, source=str(sources[name]))
+
+
+def score(adapter, texts, lora=None):
+    options = None if lora is None else {"lora": lora}
+    return adapter.extract([Item(text=text) for text in texts], output_schema=SCHEMA, options=options).data
+
+
+def _groups(texts_by_lora):
+    return [
+        {
+            "items": [Item(text=text) for text in texts],
+            "labels": None,
+            "output_schema": SCHEMA,
+            "instruction": None,
+            "options": {"lora": lora} if lora is not None else None,
+        }
+        for lora, texts in texts_by_lora
+    ]
+
+
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"linear": "fp8"}, "linear"),
+        ({"linear": "bf16", "lora_paths": {"a": "acme/a"}}, "fp8_triton"),
+        ({"linear": "fp8_triton", "lora_paths": {"a": "acme/a"}, "max_loaded_loras": 17}, "max_loaded_loras"),
+        ({"linear": "fp8_triton", "lora_paths": {"a b": "acme/a"}}, "served names"),
+        ({"linear": "fp8_triton", "lora_paths": {"a": "b", "b": "acme/b"}}, "shadow"),
+        ({"max_seq_length": 512, "max_forward_tokens": 256}, "max_forward_tokens"),
+    ],
+)
+def test_invalid_configuration_fails_before_the_engine_starts(options, match):
+    with pytest.raises(ValueError, match=match):
+        QwenLabelTokenAdapter("acme/policy", prompt_template=TEMPLATE, labels=LABELS, none_label=" NONE", **options)
+
+
+def test_a_profile_may_declare_every_option():
+    reject_unknown_loadtime_options(
+        QwenLabelTokenAdapter,
+        {
+            "prompt_template": TEMPLATE,
+            "labels": LABELS,
+            "none_label": " NONE",
+            "scoring": "sigmoid",
+            "calibration": {"spam": {"scale": 1.0, "bias": 0.0}},
+            "linear": "fp8_triton",
+            "max_prompt_tokens": 96,
+            "max_seq_length": 512,
+            "max_forward_tokens": 2048,
+            "reuse_prefix": True,
+            "graph_tokens": [128, 256],
+            "lora_paths": {"a": "acme/policy-a"},
+            "lora_revisions": {"acme/policy-a": "a" * 40},
+            "max_loaded_loras": 16,
+            "lora_rank": 8,
+        },
+        model_name="acme/policy-classifier",
+    )
+
+
+def test_a_batch_may_mix_every_slot_and_the_base_model(cuda_free, checkpoint, tmp_path):
+    adapter, _, _ = loaded(checkpoint, tmp_path, max_loaded_loras=4)
+
+    assert _per_request_lora_limit(adapter) == 5
+    assert adapter.extract_groups_share_one_call()
+    assert adapter.extract_items_share_batches()
+    assert adapter.lora_runtime_config().max_loaded == 4
+
+
+def test_a_model_without_loras_selects_none_per_request(cuda_free, checkpoint, tmp_path):
+    adapter, _, _ = loaded(checkpoint, tmp_path, loras=())
+
+    assert not adapter.supports_lora()
+    assert _per_request_lora_limit(adapter) is None
+    assert adapter.lora_runtime_config() is None
+    with pytest.raises(InvalidInputError):
+        score(adapter, ["hello"], lora="a")
+
+
+def test_each_call_scores_every_row_with_its_own_slot(cuda_free, checkpoint, tmp_path):
+    adapter, engine, sources = loaded(checkpoint, tmp_path)
+    attach(adapter, sources, "a", "b")
+    slot_b = adapter._lora_slots[str(sources["b"])]
+
+    with_b = score(adapter, ["buy cheap watches now", "hello"], lora="b")
+    base = score(adapter, ["buy cheap watches now", "hello"])
+
+    assert [adapters for _, adapters in engine.calls] == [[slot_b, slot_b], None]
+    assert with_b != base
+    assert engine.refreshed == sorted(adapter._lora_slots.values())
+
+
+def test_a_mixed_batch_is_scored_in_one_forward_with_each_rows_slot(cuda_free, checkpoint, tmp_path):
+    adapter, engine, sources = loaded(checkpoint, tmp_path)
+    attach(adapter, sources, "a", "b")
+    texts_by_lora = [("a", ["buy cheap watches now", "hello"]), ("b", ["you are awful"]), (None, ["fine"])]
+    solo = [adapter.extract(**group).data for group in _groups(texts_by_lora)]
+    engine.calls.clear()
+
+    groups = _groups(texts_by_lora)
+    adapter.prime_extract_groups(groups)
+
+    assert len(engine.calls) == 1
+    slots = adapter._lora_slots
+    assert sorted(engine.calls[0][1]) == sorted([slots[str(sources["a"])]] * 2 + [slots[str(sources["b"])], -1])
+    assert [adapter.extract(**group).data for group in groups] == solo
+    assert len(engine.calls) == 1
+    assert [adapter.extract(**group).data for group in groups] == solo
+    assert len(engine.calls) == 4
+
+
+def test_a_group_whose_lora_is_not_resident_is_left_to_its_own_call(cuda_free, checkpoint, tmp_path):
+    adapter, engine, sources = loaded(checkpoint, tmp_path)
+    attach(adapter, sources, "a", "b")
+    groups = _groups([("a", ["hello"]), ("b", ["fine"]), ("c", ["late"]), ("unknown", ["x"])])
+
+    adapter.prime_extract_groups(groups)
+
+    assert len(engine.calls) == 1
+    assert len(engine.calls[0][0]) == 2
+    with pytest.raises(LoraUnavailableError):
+        adapter.extract(**groups[2])
+    with pytest.raises(InvalidInputError):
+        adapter.extract(**groups[3])
+
+
+def test_rows_run_by_length_group_then_slot_and_return_in_request_order(cuda_free, checkpoint, tmp_path):
+    adapter, engine, _ = loaded(checkpoint, tmp_path)
+    rows = [[1] * 5, [2] * 40, [3] * 7, [4] * 20, [5] * 6]
+    slots = [2, 0, 1, 2, -1]
+
+    logits = adapter.label_logits(rows, slots)
+
+    ran, ran_slots = engine.calls[0]
+    keys = [(-fast.group_of(len(row)), slot, -len(row)) for row, slot in zip(ran, ran_slots, strict=True)]
+    assert keys == sorted(keys)
+    assert logits[:, 1].tolist() == pytest.approx([len(row) * 0.1 for row in rows])
+    assert logits[:, 0].tolist() == pytest.approx([(slot + 2) * 0.5 for slot in slots])
+
+
+def test_forwards_hold_at_most_max_forward_tokens(cuda_free, checkpoint, tmp_path):
+    adapter, engine, _ = loaded(checkpoint, tmp_path, max_seq_length=64, max_forward_tokens=64)
+
+    adapter.label_logits([[1] * 30] * 5)
+
+    assert [sum(map(len, rows)) for rows, _ in engine.calls] == [60, 60, 30]
+
+
+def test_loading_fills_the_lowest_free_slot_and_refuses_when_full(cuda_free, checkpoint, tmp_path):
+    adapter, engine, sources = loaded(checkpoint, tmp_path, max_loaded_loras=2)
+
+    attach(adapter, sources, "a", "b")
+    with pytest.raises(ValueError, match="full"):
+        attach(adapter, sources, "c")
+    adapter.unload_lora("a")
+    attach(adapter, sources, "c")
+    attach(adapter, sources, "c")
+
+    assert adapter._lora_slots == {str(sources["c"]): 0, str(sources["b"]): 1}
+    assert engine.m.placed == {0: "c", 1: "b"}
+    assert adapter.load_lora("b", source=str(sources["b"])) == 1000
+
+
+def test_an_adapter_head_must_cover_the_models_labels(cuda_free, checkpoint, tmp_path):
+    adapter, engine, sources = loaded(checkpoint, tmp_path)
+    order = list(reversed(adapter._label_ids))
+    weight = torch.arange(len(order) * HIDDEN, dtype=torch.float32).reshape(len(order), HIDDEN)
+    torch.save({"weight": weight}, sources["a"] / "head.pt")
+    (sources["a"] / "label_tokens.json").write_text(json.dumps({"label_token_ids": order}))
+    torch.save({"weight": weight[:2]}, sources["b"] / "head.pt")
+    (sources["b"] / "label_tokens.json").write_text(json.dumps({"label_token_ids": order[:2]}))
+
+    attach(adapter, sources, "a")
+    with pytest.raises(ValueError, match="labels"):
+        attach(adapter, sources, "b")
+
+    assert torch.equal(engine.m.heads[0], weight.flip(0))
+
+
+def test_eviction_waits_for_calls_that_hold_the_lora_and_refuses_new_ones(cuda_free, checkpoint, tmp_path):
+    adapter, engine, sources = loaded(checkpoint, tmp_path)
+    attach(adapter, sources, "a")
+    engine.hold = threading.Event()
+    serving = threading.Thread(target=score, args=(adapter, ["hello"], "a"))
+    serving.start()
+    assert engine.entered.wait(5)
+    evicting = threading.Thread(target=adapter.unload_lora, args=("a",))
+    evicting.start()
+
+    evicting.join(0.2)
+    assert evicting.is_alive()
+    with pytest.raises(LoraUnavailableError):
+        adapter.set_active_lora("a")
+    engine.hold.set()
+    serving.join(5)
+    evicting.join(5)
+
+    assert not evicting.is_alive()
+    assert adapter._lora_slots == {}
+    with pytest.raises(LoraUnavailableError):
+        score(adapter, ["hello"], lora="a")
+
+
+def test_a_load_during_an_eviction_waits_and_attaches_the_lora_again(cuda_free, checkpoint, tmp_path):
+    adapter, engine, sources = loaded(checkpoint, tmp_path)
+    attach(adapter, sources, "a")
+    engine.hold = threading.Event()
+    serving = threading.Thread(target=score, args=(adapter, ["hello"], "a"))
+    serving.start()
+    assert engine.entered.wait(5)
+    evicting = threading.Thread(target=adapter.unload_lora, args=("a",))
+    evicting.start()
+    evicting.join(0.1)
+    loading = threading.Thread(target=attach, args=(adapter, sources, "a"))
+    loading.start()
+
+    loading.join(0.2)
+    assert loading.is_alive()
+    engine.hold.set()
+    for thread in (serving, evicting, loading):
+        thread.join(5)
+
+    assert not loading.is_alive()
+    assert str(sources["a"]) in adapter._lora_slots
+    assert score(adapter, ["hello"], lora="a")
+
+
+def test_loading_a_lora_needs_the_model_loaded(checkpoint, tmp_path):
+    adapter = QwenLabelTokenAdapter(
+        str(checkpoint),
+        prompt_template=TEMPLATE,
+        labels=LABELS,
+        none_label=" NONE",
+        linear="fp8_triton",
+        lora_paths={"a": str(tmp_path)},
+    )
+
+    with pytest.raises(RuntimeError):
+        adapter.load_lora("a", source=str(tmp_path))
+
+
+def test_an_eviction_that_times_out_leaves_the_lora_selectable(cuda_free, checkpoint, tmp_path, monkeypatch):
+    adapter, engine, sources = loaded(checkpoint, tmp_path)
+    attach(adapter, sources, "a")
+    monkeypatch.setattr(qwen_label_token, "_DRAIN_S", 0.05)
+    engine.hold = threading.Event()
+    serving = threading.Thread(target=score, args=(adapter, ["hello"], "a"))
+    serving.start()
+    assert engine.entered.wait(5)
+
+    with pytest.raises(TimeoutError):
+        adapter.unload_lora("a")
+    engine.hold.set()
+    serving.join(5)
+
+    adapter.set_active_lora("a")
+    assert score(adapter, ["hello"], lora="a")
+
+
+def test_unloading_the_model_forgets_its_slots(cuda_free, checkpoint, tmp_path):
+    adapter, _, sources = loaded(checkpoint, tmp_path)
+    attach(adapter, sources, "a")
+
+    adapter.unload()
+
+    assert adapter._lora_slots == {}
+    assert adapter.memory_footprint() == 0
+    with pytest.raises(RuntimeError):
+        score(adapter, ["hello"])
+
+
+def test_the_engine_refuses_adapters_it_cannot_reproduce(tmp_path):
+    model = SimpleNamespace(lora_rank=8, layers=[])
+    for config, match in [
+        ({"peft_type": "LORA", "r": 8, "lora_alpha": 16, "use_dora": True}, "use_dora"),
+        ({"peft_type": "LORA", "r": 8, "lora_alpha": 16, "modules_to_save": ["lm_head"]}, "modules_to_save"),
+        ({"peft_type": "LORA", "r": 4, "lora_alpha": 16}, "rank 8"),
+        ({"peft_type": "LORA", "r": 8, "lora_alpha": 16, "bias": "all"}, "bias"),
+        ({"peft_type": "IA3"}, "PEFT LoRA"),
+    ]:
+        (tmp_path / "adapter_config.json").write_text(json.dumps(config))
+        with pytest.raises(ValueError, match=match):
+            fast.Model.read_lora(model, tmp_path)

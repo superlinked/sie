@@ -53,7 +53,7 @@ pub(crate) const MAX_RETRY_AFTER_S: u64 = 60;
 /// Adapter modules that answer typed questions: the modules of the single
 /// server's `DECISION_ADAPTERS` (`sie_server.api.systemone`), which names
 /// their classes.
-const DECISION_ADAPTER_MODULES: [&str; 9] = [
+const DECISION_ADAPTER_MODULES: [&str; 10] = [
     "sie_server.adapters.gliner2.decide",
     "sie_server.adapters.gliner2.decide_lora",
     "sie_server.adapters.laya.adapter",
@@ -63,11 +63,15 @@ const DECISION_ADAPTER_MODULES: [&str; 9] = [
     "sie_server.adapters.decision.qwen",
     "sie_server.adapters.sglang.decision",
     "sie_server.adapters.sglang.label_token",
+    "sie_server.adapters.decision.qwen_label_token",
 ];
 /// Decision adapter modules whose questions are fixed by the weights: the
 /// modules of the single server's `FIXED_QUESTION_ADAPTERS`. A question's
 /// `name` selects what is asked, and its `instructions` are not read.
-const FIXED_QUESTION_ADAPTER_MODULES: [&str; 1] = ["sie_server.adapters.sglang.label_token"];
+const FIXED_QUESTION_ADAPTER_MODULES: [&str; 2] = [
+    "sie_server.adapters.sglang.label_token",
+    "sie_server.adapters.decision.qwen_label_token",
+];
 /// Request fields for media the decision models cannot read.
 const MEDIA_FIELDS: [&str; 3] = ["images", "audio", "videos"];
 

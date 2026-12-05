@@ -1,0 +1,282 @@
+"""The in-process Qwen3.5 label-token engine on a tiny random checkpoint: the reference model's logits, LoRA slots
+against merged weights, and rows that score the same whatever adapters share their forward.
+"""
+
+import json
+
+import pytest
+import torch
+from safetensors.torch import save_file
+from tokenizers import Tokenizer, models, pre_tokenizers
+
+qwen = pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5", reason="requires transformers5")
+configs = pytest.importorskip("transformers.models.qwen3_5.configuration_qwen3_5")
+pytest.importorskip("flash_attn")
+pytest.importorskip("triton")
+if not torch.cuda.is_available():
+    pytest.skip("needs CUDA", allow_module_level=True)
+
+from sie_server.adapters import _qwen3_5_fast as fast
+from sie_server.adapters.decision.qwen_label_token import QwenLabelTokenAdapter
+from sie_server.types.inputs import Item
+
+TEMPLATE = "Message: {text}\nLabel:"
+WORDS = ["Message", ":", "Label", *(f"w{index}" for index in range(200)), "YES", "NO", "NONE"]
+LABELS = {"spam": " YES", "harassment": " NO"}
+SCHEMA = {"q0": {"type": "noul", "name": "spam"}, "q1": {"type": "noul", "name": "harassment"}}
+TARGETS = {
+    "linear_attn.in_proj_qkv": "in",
+    "linear_attn.out_proj": "out",
+    "self_attn.q_proj": "q",
+    "self_attn.v_proj": "v",
+    "self_attn.o_proj": "o",
+    "mlp.gate_proj": "gate",
+    "mlp.down_proj": "down",
+}
+RANK = 8
+
+
+def tiny_config():
+    return configs.Qwen3_5TextConfig(
+        vocab_size=256,
+        hidden_size=512,
+        intermediate_size=2048,
+        num_hidden_layers=4,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=256,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_num_key_heads=4,
+        linear_num_value_heads=4,
+        layer_types=["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+        tie_word_embeddings=False,
+        rope_parameters={
+            "rope_type": "default",
+            "rope_theta": 10000000.0,
+            "partial_rotary_factor": 0.25,
+            "mrope_section": [11, 11, 10],
+        },
+    )
+
+
+@pytest.fixture(scope="module")
+def checkpoint(tmp_path_factory):
+    root = tmp_path_factory.mktemp("qwen3-5-label-token")
+    path = root / "checkpoint"
+    path.mkdir()
+    tokenizer = Tokenizer(models.WordLevel({"[UNK]": 0, **{w: i + 1 for i, w in enumerate(WORDS)}}, "[UNK]"))
+    tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer.save(str(path / "tokenizer.json"))
+    (path / "tokenizer_config.json").write_text(
+        json.dumps({"tokenizer_class": "PreTrainedTokenizerFast", "unk_token": "[UNK]"})
+    )
+    torch.manual_seed(2026)
+    config = tiny_config()
+    config._attn_implementation = "sdpa"
+    model = qwen.Qwen3_5ForCausalLM(config).eval()
+    with torch.no_grad():
+        for name, parameter in model.named_parameters():
+            if name.endswith(("A_log", "dt_bias")) or "norm" in name:
+                parameter.add_(0.1 * torch.randn_like(parameter))
+            else:
+                parameter.normal_(0.0, 0.02)
+    state = {
+        key.replace("model.", "model.language_model.", 1): value.contiguous()
+        for key, value in model.state_dict().items()
+    }
+    save_file(state, str(path / "model.safetensors"))
+    (path / "config.json").write_text(config.to_json_string())
+    label_ids = [WORDS.index(token.strip()) + 1 for token in (*LABELS.values(), " NONE")]
+    adapters = {}
+    for name, seed in (("a", 1), ("b", 2), ("c", 3)):
+        adapters[name] = lora(root / name, model, seed)
+    return path, model, label_ids, adapters
+
+
+def lora(directory, model, seed):
+    """A PEFT LoRA directory with random A and B, and the deltas it adds to each weight."""
+    directory.mkdir()
+    generator = torch.Generator().manual_seed(seed)
+    alpha = 16
+    tensors, deltas = {}, {}
+    for index, layer in enumerate(model.model.layers):
+        for module in TARGETS:
+            parent, child = module.split(".")
+            block = getattr(layer, parent, None)
+            if block is None or not hasattr(block, child):
+                continue
+            weight = getattr(block, child).weight
+            a = torch.randn(RANK, weight.shape[1], generator=generator) * 0.05
+            b = torch.randn(weight.shape[0], RANK, generator=generator) * 0.05
+            key = f"base_model.model.model.layers.{index}.{module}"
+            tensors[f"{key}.lora_A.weight"], tensors[f"{key}.lora_B.weight"] = a, b
+            deltas[(index, module)] = (alpha / RANK) * b @ a
+    save_file(tensors, str(directory / "adapter_model.safetensors"))
+    (directory / "adapter_config.json").write_text(
+        json.dumps(
+            {"peft_type": "LORA", "r": RANK, "lora_alpha": alpha, "target_modules": list(TARGETS), "bias": "none"}
+        )
+    )
+    return directory, deltas
+
+
+def reference(model, deltas, rows, label_ids):
+    """Label logits of the bf16 reference model, with ``deltas`` merged into its weights."""
+    merged = qwen.Qwen3_5ForCausalLM(model.config).eval()
+    merged.load_state_dict(model.state_dict())
+    with torch.no_grad():
+        for (index, module), delta in (deltas or {}).items():
+            parent, child = module.split(".")
+            getattr(getattr(merged.model.layers[index], parent), child).weight.add_(delta)
+    merged = merged.to("cuda", torch.bfloat16)
+    out = []
+    with torch.inference_mode():
+        for row in rows:
+            logits = merged(input_ids=torch.tensor([row], device="cuda")).logits[0, -1]
+            out.append(logits[label_ids].float())
+    return torch.stack(out)
+
+
+def rows_of(lengths):
+    return [[1 + (i * 7 + j * 3) % 200 + 3 for j in range(length)] for i, length in enumerate(lengths)]
+
+
+LENGTHS = [5, 12, 17, 30, 33, 47, 64, 70, 90, 120]
+
+
+def test_the_bf16_engine_matches_the_reference_model(checkpoint):
+    path, model, label_ids, _ = checkpoint
+    rows = rows_of(LENGTHS)
+    engine = fast.Engine(fast.Model(path, label_ids, "cuda", "bf16"))
+    with torch.inference_mode():
+        engine.prime(2048)
+        got = engine.run_exact(rows).float()
+
+    torch.testing.assert_close(got, reference(model, None, rows, label_ids), rtol=0.05, atol=0.05)
+
+
+@pytest.fixture(scope="module")
+def adapter(checkpoint):
+    path, _, _, adapters = checkpoint
+    loaded = QwenLabelTokenAdapter(
+        str(path),
+        prompt_template=TEMPLATE,
+        labels=LABELS,
+        none_label=" NONE",
+        linear="fp8_triton",
+        max_seq_length=128,
+        max_forward_tokens=512,
+        graph_tokens=[128, 256, 512],
+        lora_paths={name: str(directory) for name, (directory, _) in adapters.items()},
+        max_loaded_loras=4,
+        lora_rank=RANK,
+    )
+    loaded.load("cuda")
+    loaded.load_lora("a")
+    loaded.load_lora("b")
+    yield loaded
+    loaded.unload()
+
+
+def slot(adapter, name, checkpoint):
+    return adapter._lora_slots[str(checkpoint[3][name][0])]
+
+
+def prompts(adapter, lengths=LENGTHS):
+    """Token rows of rendered prompts, which start with the template's shared prefix; 488 tokens fit one forward."""
+    texts = [" ".join(f"w{(index * 7 + j * 3) % 200}" for j in range(length)) for index, length in enumerate(lengths)]
+    return adapter._encode([adapter._render(text) for text in texts])
+
+
+def ordered(rows, slots):
+    """Rows and slots in the order a forward takes them: length group, then slot, then longest first."""
+    order = sorted(range(len(rows)), key=lambda i: (-fast.group_of(len(rows[i])), slots[i], -len(rows[i])))
+    return [rows[i] for i in order], [slots[i] for i in order]
+
+
+def test_a_slot_adds_what_merging_the_adapter_adds(adapter, checkpoint):
+    _, model, label_ids, adapters = checkpoint
+    rows = prompts(adapter)
+    a = slot(adapter, "a", checkpoint)
+    with torch.inference_mode():
+        base = adapter.label_logits(rows).float()
+        tuned = adapter.label_logits(rows, [a] * len(rows)).float()
+    expected = reference(model, adapters["a"][1], rows, label_ids) - reference(model, None, rows, label_ids)
+
+    noise = (base - reference(model, None, rows, label_ids)).norm() / base.norm()
+    error = (tuned - base - expected).norm() / expected.norm()
+    assert noise < 0.2
+    assert error < 0.2
+
+
+def test_a_row_scores_the_same_whatever_adapters_share_its_forward(adapter, checkpoint):
+    rows = prompts(adapter)
+    a, b = slot(adapter, "a", checkpoint), slot(adapter, "b", checkpoint)
+    mixed = [(a, b, -1)[index % 3] for index in range(len(rows))]
+    with torch.inference_mode():
+        together = adapter.label_logits(rows, mixed)
+        alone = {s: adapter.label_logits(rows, [s] * len(rows)) for s in (a, b, -1)}
+
+    for index, s in enumerate(mixed):
+        assert torch.equal(together[index], alone[s][index])
+
+
+def test_a_graph_replay_is_the_same_forward_run_eagerly(adapter, checkpoint):
+    rows = prompts(adapter)
+    a, b = slot(adapter, "a", checkpoint), slot(adapter, "b", checkpoint)
+    rows, slots = ordered(rows, [(a, b, -1)[index % 3] for index in range(len(rows))])
+    graphs, engine = adapter._graphs, adapter._engine
+    own = [row[len(graphs.prefix) :] for row in rows]
+    with torch.inference_mode():
+        graphed = graphs.run(rows, slots).clone()
+        bucket = next(batch for batch in graphs.batches.values() if batch.fits(own))
+        bucket.fill(own, slots)
+        engine.lora_rows = (bucket.adapter_tok, bucket.adapter_slot)
+        try:
+            eager = engine._forward_fused(bucket)[: len(own)]
+        finally:
+            engine.lora_rows = None
+
+    assert torch.equal(graphed, eager)
+
+
+def test_reusing_the_prompt_prefix_keeps_results_close(adapter, checkpoint):
+    rows = prompts(adapter)
+    a = slot(adapter, "a", checkpoint)
+    with torch.inference_mode():
+        for slots in ([-1] * len(rows), [a] * len(rows)):
+            reused = adapter.label_logits(rows, slots).float()
+            whole = adapter._engine.run_exact(rows, slots).float()
+            assert (reused - whole).norm() / whole.norm() < 0.2
+
+
+def test_reusing_a_slot_restores_each_adapters_results_exactly(adapter, checkpoint):
+    rows = prompts(adapter)
+    a, b = slot(adapter, "a", checkpoint), slot(adapter, "b", checkpoint)
+    with torch.inference_mode():
+        before_a = adapter.label_logits(rows, [a] * len(rows))
+        before_b = adapter.label_logits(rows, [b] * len(rows))
+    adapter.unload_lora("a")
+    adapter.load_lora("c")
+    c = slot(adapter, "c", checkpoint)
+    with torch.inference_mode():
+        with_c = adapter.label_logits(rows, [c] * len(rows))
+    adapter.unload_lora("c")
+    adapter.load_lora("a")
+
+    assert c == a
+    assert slot(adapter, "a", checkpoint) == a
+    assert not torch.equal(with_c, before_a)
+    with torch.inference_mode():
+        assert torch.equal(adapter.label_logits(rows, [a] * len(rows)), before_a)
+        assert torch.equal(adapter.label_logits(rows, [b] * len(rows)), before_b)
+
+
+def test_requests_select_their_adapter(adapter):
+    items = [Item(text=" ".join(f"w{(i * 13 + j) % 200}" for j in range(5 + i))) for i in range(6)]
+    base = adapter.extract(items, output_schema=SCHEMA).data
+    tuned = adapter.extract(items, output_schema=SCHEMA, options={"lora": "a"}).data
+
+    assert all(set(row) == {"q0", "q1"} for row in base + tuned)
+    assert base != tuned

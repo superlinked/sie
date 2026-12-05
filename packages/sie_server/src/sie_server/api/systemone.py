@@ -72,12 +72,18 @@ DECISION_ADAPTERS = frozenset(
         "sie_server.adapters.decision.qwen:QwenDecisionAdapter",
         "sie_server.adapters.sglang.decision:SGLangDecisionAdapter",
         "sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter",
+        "sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter",
     }
 )
 
 # Decision adapters whose questions are fixed by the weights: a question's ``name`` selects
 # what is asked, and its ``instructions`` are not read.
-FIXED_QUESTION_ADAPTERS = frozenset({"sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter"})
+FIXED_QUESTION_ADAPTERS = frozenset(
+    {
+        "sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter",
+        "sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter",
+    }
+)
 
 # Score levels per question, as the System One API accepts.
 MAX_SCORE_LEVELS = 10
