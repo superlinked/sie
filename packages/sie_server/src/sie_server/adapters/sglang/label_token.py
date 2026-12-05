@@ -41,6 +41,7 @@ import json
 import math
 import re
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -54,6 +55,11 @@ from sie_server.types.inputs import InvalidInputError, Item
 
 MAX_LABELS = 255
 MAX_WARMUP_ROWS = 128
+# Rounds of overlapping engine calls at the end of warm-up, the largest batch each sends,
+# and how many sample lengths (one to this many words) their rows mix.
+WARMUP_OVERLAP_ROUNDS = 3
+WARMUP_OVERLAP_ROWS = 4
+WARMUP_OVERLAP_LENGTHS = 16
 # A request names its segment in at most this many characters.
 MAX_SEGMENT_CHARS = 128
 # A refused input repeats its message and the version in one answer per question, up to
@@ -403,6 +409,10 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         """Score batches of every size up to the largest one forward takes, before the worker is ready.
 
         A new engine serves its first batches of each size slowly; this pays that cost here.
+        When the worker dispatches more than one batch at a time, the engine also compiles
+        kernels the first time a call arrives while another is running, and again for each
+        new way its rows line up in memory, so warm-up ends with rounds of
+        ``max_concurrent_dispatch()`` calls sent at once, of rows with varied lengths.
         The sample is the shorter of two that fit ``max_seq_length`` and ``max_forward_tokens``;
         when neither fits, nothing is sent.
         """
@@ -421,5 +431,30 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         row = min(fitting, key=lambda row: row.length, default=None)
         if row is None:
             return
-        for size in range(1, min(MAX_WARMUP_ROWS, self._max_forward_tokens // row.length) + 1):
+        largest = min(MAX_WARMUP_ROWS, self._max_forward_tokens // row.length)
+        for size in range(1, largest + 1):
             self._forward([row] * size)
+        width = self.max_concurrent_dispatch()
+        if width > 1:
+            varied = {row.length: row}
+            for words in range(2, WARMUP_OVERLAP_LENGTHS + 1):
+                try:
+                    sample = self._row(0, " ".join(["x"] * words), question, segment)
+                except InvalidInputError:
+                    continue
+                if sample.length <= limit:
+                    varied.setdefault(sample.length, sample)
+            samples = list(varied.values())
+            batches = []
+            for index in range(width):
+                batch, tokens = [], 0
+                for offset in range(1 + index % WARMUP_OVERLAP_ROWS):
+                    sample = samples[(index + offset) % len(samples)]
+                    if batch and tokens + sample.length > self._max_forward_tokens:
+                        break
+                    batch.append(sample)
+                    tokens += sample.length
+                batches.append(batch)
+            with ThreadPoolExecutor(max_workers=width, thread_name_prefix="label-token-warmup") as pool:
+                for _ in range(WARMUP_OVERLAP_ROUNDS):
+                    list(pool.map(self._forward, batches))
