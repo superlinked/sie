@@ -34,7 +34,8 @@ const MAX_INPUTS: usize = 512;
 /// this keeps the native reply well inside `dispatch_extract`'s 16 MiB read.
 const MAX_ANSWERS: usize = 16_384;
 /// Label-name bytes the answers of one request may repeat (inputs times the
-/// UTF-8 bytes of the question names); a model's labels are not bounded in length.
+/// JSON-encoded bytes of the question names, as the response writes them); a
+/// model's labels are not bounded in length.
 const MAX_ANSWER_NAME_BYTES: usize = 4 * 1024 * 1024;
 /// Labels an unknown-name error lists; a model's labels are not bounded in
 /// number or length.
@@ -518,14 +519,20 @@ fn normalize_fixed_request(parsed: &Value, labels: &[String]) -> Result<FixedReq
             param,
         ));
     }
-    if items.len() * names.iter().map(|name| name.len()).sum::<usize>() > MAX_ANSWER_NAME_BYTES {
+    let name_bytes: usize = names
+        .iter()
+        .map(|name| serde_json::to_string(name).map_or(usize::MAX, |encoded| encoded.len()))
+        .sum();
+    if items.len().saturating_mul(name_bytes) > MAX_ANSWER_NAME_BYTES {
         let param = if body.contains_key("inputs") {
             "inputs"
         } else {
             "questions"
         };
         return Err(invalid(
-            format!("inputs times question name bytes must be at most {MAX_ANSWER_NAME_BYTES}"),
+            format!(
+                "inputs times the JSON-encoded bytes of the question names must be at most {MAX_ANSWER_NAME_BYTES}"
+            ),
             param,
         ));
     }
@@ -595,6 +602,9 @@ enum FixedRendering {
     Refused(String, String, &'static str),
     /// The worker failed an input for a reason other than the input.
     Failed(String, String),
+    /// The worker answered an input with a malformed refusal: a server fault
+    /// whose answers the gateway discards.
+    Malformed(String),
 }
 
 /// Render per-input extract results in request and question order. An input
@@ -627,9 +637,16 @@ fn response_from_fixed_extract(
         // A refusal answer without an input code is malformed model output,
         // whatever code it names and whatever error the item carries; otherwise
         // an item error with another code is a worker failure.
-        let failure = match (answer, item_error) {
-            (Some(answer), _) if !input_code(answer) => Some((answer, MALFORMED_ERROR_CODE)),
-            (_, Some(error)) if !input_code(error) => Some((
+        if let Some(answer) = answer.filter(|answer| !input_code(answer)) {
+            let message = answer
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|message| !message.is_empty())
+                .unwrap_or(ITEM_FAILED_MESSAGE);
+            return Ok(FixedRendering::Malformed(message.into()));
+        }
+        let failure = match item_error {
+            Some(error) if !input_code(error) => Some((
                 error,
                 error
                     .get("code")
@@ -1118,6 +1135,19 @@ async fn fixed_decisions(
             response_parts,
             api_error(StatusCode::BAD_REQUEST, &message, Some(param), &code),
         ),
+        Ok(FixedRendering::Malformed(message)) => {
+            let response = (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": {
+                    "message": message, "type": "server_error", "param": null,
+                    "code": MALFORMED_ERROR_CODE,
+                }})),
+            )
+                .into_response();
+            // The worker answered; the gateway discards a malformed answer.
+            GatewayOwnedFault::new("malformed_result")
+                .mark(copy_response_parts(response_parts, response))
+        }
         Ok(FixedRendering::Failed(code, message)) => {
             let status = fixed_failure_status(&code);
             // A worker failure is the server's, whatever its status.
@@ -1673,6 +1703,16 @@ profiles:
                     );
                     continue;
                 }
+                FixedRendering::Malformed(message) => {
+                    let failed = &case["failed"];
+                    assert_eq!(
+                        json!({"status": 500, "code": MALFORMED_ERROR_CODE, "message": message}),
+                        json!({"status": failed["status"], "code": failed["code"], "message": failed["message"]}),
+                        "{}",
+                        case["name"]
+                    );
+                    continue;
+                }
                 FixedRendering::Failed(code, message) => {
                     let failed = &case["failed"];
                     assert_eq!(
@@ -1755,6 +1795,33 @@ profiles:
     }
 
     #[tokio::test]
+    async fn a_malformed_refusal_answer_is_a_gateway_owned_fault() {
+        let labels = vec!["spam".to_string(), "ham".to_string()];
+        let gateway = TestGateway::new(&[&fixture_model(&labels)]).await;
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &["acme/policy-classifier"])
+            .await;
+        gateway.dispatcher.return_extract_results(vec![json!({
+            "data": {"question_0": {"type": "input_error", "code": ["INVALID_INPUT"], "message": "x"}},
+        })]);
+        let body = json!({
+            "model": "acme/policy-classifier",
+            "inputs": [{"input": "a"}],
+            "questions": [{"type": "predicate", "name": "spam"}],
+        });
+        let response = proxy_decisions(State(Arc::clone(&gateway.state)), request(body)).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            response.extensions().get::<GatewayOwnedFault>(),
+            Some(&GatewayOwnedFault::new("malformed_result"))
+        );
+        assert_eq!(
+            body_json(response).await["error"]["code"],
+            MALFORMED_ERROR_CODE
+        );
+    }
+
+    #[tokio::test]
     async fn shared_fixtures_pin_the_fixed_question_route() {
         for case in fixture()["fixed_requests"].as_array().unwrap() {
             let labels: Vec<String> = serde_json::from_value(case["labels"].clone()).unwrap();
@@ -1803,8 +1870,16 @@ profiles:
                 }
             } else {
                 assert_eq!(status, 200, "{name}: {body}");
+                // The fake worker reports no token units, so usage is all zero here;
+                // the renderer tests pin the fixtures' counts.
                 let mut expected = case["response"].clone();
-                expected["usage"] = body["usage"].clone();
+                expected["usage"] = json!({
+                    "input_tokens": 0,
+                    "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+                    "output_tokens": 0,
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                    "total_tokens": 0,
+                });
                 assert_close(&body, &expected);
             }
         }
@@ -2071,7 +2146,7 @@ profiles:
         ]);
         assert!(matches!(
             response_from_fixed_extract(results.as_array().unwrap(), &batch, 0),
-            Ok(FixedRendering::Failed(code, _)) if code == MALFORMED_ERROR_CODE
+            Ok(FixedRendering::Malformed(_))
         ));
     }
 

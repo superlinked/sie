@@ -33,8 +33,8 @@ MAX_INPUTS = 512
 # reply well inside the 16 MiB native reply the gateway reads.
 MAX_ANSWERS = 16_384
 MAX_SEGMENT_CHARS = 128
-# Label-name bytes the answers of one request may repeat (inputs times the UTF-8 bytes of the
-# question names); a model's labels are not bounded in length.
+# Label-name bytes the answers of one request may repeat (inputs times the JSON-encoded bytes of
+# the question names, as the response writes them); a model's labels are not bounded in length.
 MAX_ANSWER_NAME_BYTES = 4 * 1024 * 1024
 # Item error codes that mean the input itself could not be read; any other is a worker failure.
 INPUT_ERROR_CODES = frozenset({ErrorCode.INPUT_TOO_LONG.value, ErrorCode.INVALID_INPUT.value})
@@ -214,7 +214,7 @@ class DecisionRequest(BaseModel):
             "Fixed-question models only: inputs scored in one request, each "
             '{"input": <text>, "segment"?: <kind of content>}, not with segment; the response has one '
             "entry per input in results. Inputs times questions is at most 16384; omitted questions count "
-            "every label of the model, before any segment applies, and inputs times the UTF-8 bytes of those "
+            "every label of the model, before any segment applies, and inputs times the JSON-encoded bytes of those "
             "question names is at most 4 MiB. On a standalone sie-server the inputs sent to the model count "
             "toward its queue: a queue that holds fewer refuses the batch with 400 naming its limit, and inputs "
             "answered INPUT_TOO_LONG before dispatch do not count. Through the gateway each input is queued as "
@@ -681,9 +681,10 @@ def normalize_fixed_request(body: Any, labels: tuple[str, ...]) -> FixedRequest:
         raise invalid(
             f"inputs times questions must be at most {MAX_ANSWERS}", "inputs" if "inputs" in body else "questions"
         )
-    if len(items) * sum(len(name.encode("utf-8", "surrogatepass")) for name in names) > MAX_ANSWER_NAME_BYTES:
+    name_bytes = sum(len(json.dumps(name, ensure_ascii=False).encode("utf-8", "surrogatepass")) for name in names)
+    if len(items) * name_bytes > MAX_ANSWER_NAME_BYTES:
         raise invalid(
-            f"inputs times question name bytes must be at most {MAX_ANSWER_NAME_BYTES}",
+            f"inputs times the JSON-encoded bytes of the question names must be at most {MAX_ANSWER_NAME_BYTES}",
             "inputs" if "inputs" in body else "questions",
         )
     return FixedRequest(

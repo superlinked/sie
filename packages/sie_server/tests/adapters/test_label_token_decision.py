@@ -358,8 +358,12 @@ def test_warmup_skips_a_sample_that_renders_no_row(checkpoint, monkeypatch):
         return row(index, text, questions, segment)
 
     monkeypatch.setattr(adapter, "_row", refuse_warm_up)
+    # One fitting row of "x" keeps the sweep to one forward.
+    adapter._max_forward_tokens = len(
+        checkpoint.tokenizer.encode(TEMPLATE.replace("{text}", "x"), add_special_tokens=False)
+    )
     adapter.warmup()
-    assert engine.payloads
+    assert [len(payload["input_ids"]) for payload in engine.payloads] == [1]
 
 
 def test_warmup_sends_only_rows_the_profile_accepts(checkpoint, monkeypatch):
@@ -401,6 +405,13 @@ def test_invalid_scoring_config_fails_the_load(scored, monkeypatch, changes, mat
 def test_a_scoring_config_that_is_not_a_file_fails_the_load(scored, monkeypatch):
     (scored.path / "decision_config.json").unlink()
     (scored.path / "decision_config.json").mkdir()
+    with pytest.raises(ValueError, match="must be a file"):
+        loaded(scored, monkeypatch, none_label=" NONE")
+
+
+def test_a_broken_scoring_config_link_fails_the_load(scored, monkeypatch):
+    (scored.path / "decision_config.json").unlink()
+    (scored.path / "decision_config.json").symlink_to(scored.path / "missing.json")
     with pytest.raises(ValueError, match="must be a file"):
         loaded(scored, monkeypatch, none_label=" NONE")
 

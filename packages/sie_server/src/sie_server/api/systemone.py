@@ -350,7 +350,8 @@ def _item_error(result: Mapping[str, Any]) -> tuple[HTTPException, str] | None:
     answer = input_error(result)
     # A refusal answer names the input fault it reports; anything else is a malformed reply, whatever
     # error the item carries.
-    if answer is not None and _error_code(answer) not in (
+    # The answer's own code; a nested envelope does not make an answer a refusal.
+    if answer is not None and answer.get("code") not in (
         ErrorCode.INPUT_TOO_LONG.value,
         ErrorCode.INVALID_INPUT.value,
     ):

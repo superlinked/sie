@@ -1457,6 +1457,12 @@ fn inject_inference_response_headers(paths: &mut serde_json::Map<String, Value>)
         if let Some(response) = responses.get_mut("503") {
             merge_headers(response, &retryable_error_headers);
         }
+        // A worker rate limit on a fixed-question input is retried after Retry-After.
+        if path == "/v1/decisions" {
+            if let Some(response) = responses.get_mut("429") {
+                merge_headers(response, &retryable_error_headers);
+            }
+        }
     }
 }
 
@@ -3155,8 +3161,8 @@ pub struct DecisionRequest {
     /// 400 naming its limit.
     /// The response then has one entry per input in `results`. Inputs times
     /// questions is at most 16384; omitted `questions` count every label of
-    /// the model, before any segment applies; and inputs times the UTF-8 bytes
-    /// of those question names is at most 4 MiB.
+    /// the model, before any segment applies; and inputs times the JSON-encoded
+    /// bytes of those question names is at most 4 MiB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false, min_items = 1, max_items = 512)]
     pub inputs: Option<Vec<DecisionInput>>,

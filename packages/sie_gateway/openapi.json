@@ -1570,7 +1570,7 @@
             "description": "A text string or 1 to 4096 text-only messages. Roles: user, developer,\nsystem, assistant. User/developer/system parts use input_text; assistant\nparts use output_text or refusal. Images, tools, and cache fields fail.\nA fixed-question model reads text only. Exactly one of `input` and\n`inputs`."
           },
           "inputs": {
-            "description": "Fixed-question models only: 1 to 512 inputs scored in one request,\neach `{\"input\": <text>, \"segment\"?: <kind of content>}`; not with\n`segment`. Through the gateway each input is queued as its own work\nitem; on a standalone sie-server the inputs sent to the model count\ntoward its queue, and a queue that holds fewer refuses the batch with\n400 naming its limit.\nThe response then has one entry per input in `results`. Inputs times\nquestions is at most 16384; omitted `questions` count every label of\nthe model, before any segment applies; and inputs times the UTF-8 bytes\nof those question names is at most 4 MiB.",
+            "description": "Fixed-question models only: 1 to 512 inputs scored in one request,\neach `{\"input\": <text>, \"segment\"?: <kind of content>}`; not with\n`segment`. Through the gateway each input is queued as its own work\nitem; on a standalone sie-server the inputs sent to the model count\ntoward its queue, and a queue that holds fewer refuses the batch with\n400 naming its limit.\nThe response then has one entry per input in `results`. Inputs times\nquestions is at most 16384; omitted `questions` count every label of\nthe model, before any segment applies; and inputs times the JSON-encoded\nbytes of those question names is at most 4 MiB.",
             "items": {
               "$ref": "#/components/schemas/DecisionInput"
             },
@@ -7266,7 +7266,33 @@
                 }
               }
             },
-            "description": "A fixed-question input's worker was rate limited (rate_limit_exceeded, COLD_START_RATE_LIMITED)"
+            "description": "A fixed-question input's worker was rate limited (rate_limit_exceeded, COLD_START_RATE_LIMITED)",
+            "headers": {
+              "Retry-After": {
+                "description": "Suggested retry delay in seconds, when retryable",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Error-Code": {
+                "description": "SDK-stable gateway or worker error code",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Server-Version": {
+                "description": "Gateway-compatible server version advertised by this gateway",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Version": {
+                "description": "Gateway package version that handled the request",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "500": {
             "content": {

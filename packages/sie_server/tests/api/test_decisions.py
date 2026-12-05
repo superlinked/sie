@@ -743,6 +743,9 @@ def test_a_system_one_refusal_answer_without_an_input_code_is_a_server_fault():
     error = systemone._item_error({"data": {"q": {"type": "input_error"}}})
     assert error is not None
     assert (error[0].status_code, error[1]) == (500, "INTERNAL_ERROR")
+    nested = systemone._item_error({"data": {"q": {"type": "input_error", "error": {"code": "INVALID_INPUT"}}}})
+    assert nested is not None
+    assert (nested[0].status_code, nested[1]) == (500, "INTERNAL_ERROR")
     beside = systemone._item_error({"error": {"code": "INVALID_INPUT"}, "data": {"q": {"type": "input_error"}}})
     assert beside is not None
     assert (beside[0].status_code, beside[1]) == (500, "INTERNAL_ERROR")

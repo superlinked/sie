@@ -188,7 +188,7 @@ optional. `questions` may be omitted, meaning every question that applies;
 `max_concurrent_requests` queue is set smaller on a standalone server; a larger batch is refused naming the
 limit, and inputs answered `INPUT_TOO_LONG` before dispatch do not count; through the gateway each input is
 queued as its own work item),
-each with its own `segment`; inputs times questions may be at most 16,384 (and inputs times the UTF-8
+each with its own `segment`; inputs times questions may be at most 16,384 (and inputs times the JSON-encoded
 bytes of the selected question names at most 4 MiB), and an
 omitted `questions` counts every configured label, so split a batch or select fewer
 questions above that. When the checkpoint carries a scoring config with a

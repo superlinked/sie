@@ -184,7 +184,8 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         # A reload starts from the model YAML, not from the previous checkpoint's scoring config.
         self._version, self._calibration, self._segments = None, self._yaml_calibration_values, None
         path = directory / SCORING_CONFIG
-        if not path.exists():
+        # Only an absent entry means no scoring config; a broken link is a broken checkpoint.
+        if not path.exists() and not path.is_symlink():
             return
         if not path.is_file():
             raise ValueError(f"{SCORING_CONFIG} must be a file")
