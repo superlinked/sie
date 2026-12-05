@@ -728,8 +728,9 @@ per-token activation scales (`bf16` is the default). `graph_tokens` records one
 CUDA graph per token bucket, each at most `max_forward_tokens`; a forward
 replays the smallest bucket that fits its rows. A forward that no bucket fits
 runs eagerly, its kernel launches holding the GIL: a row longer than the
-largest bucket, more rows than a bucket has slots, or, with `reuse_prefix`,
-rows that do not all start with the shared prefix. With `reuse_prefix: false`
+largest bucket (with `reuse_prefix`, counting the tokens after the shared
+prefix), more rows than a bucket has slots, or, with `reuse_prefix`, rows that
+do not all start with the shared prefix. With `reuse_prefix: false`
 and `graph_tokens: [128]`, for example, a 200-token row runs eagerly.
 `reuse_prefix` (on by default) computes the prompt's leading tokens once at
 load and starts every row from their state.
@@ -745,7 +746,9 @@ every resident adapter and the base model, each row with its own, selected
 per request with `options.lora`. A row's result does not depend on which
 adapters the other rows of its forward use. An adapter may carry `head.pt` and
 `label_tokens.json`, both or neither, to replace the model's label rows for
-that adapter; they are fetched with its weights, at the same revision. Slots
+that adapter; they are fetched with its weights, at the same revision. With
+Hub fallback, a cached adapter that lacks them asks the Hub for them once;
+without it, the cache is used as it stands. Slots
 require `linear: fp8_triton` and plain PEFT LoRA weights of
 rank `lora_rank`, without DoRA, rsLoRA, rank or alpha patterns, saved
 modules, bias, or activated-LoRA invocation tokens.
