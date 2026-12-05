@@ -236,9 +236,19 @@ def test_a_cut_prompt_keeps_the_template_after_the_text(cuda_free, checkpoint, t
     assert engine.calls[-1][0][0] == [vocab[word] for word in ("Message", ":", "buy", "cheap", "Label", ":")]
 
 
-def test_max_prompt_tokens_must_leave_room_for_text(cuda_free, checkpoint, tmp_path):
-    with pytest.raises(ValueError, match="leave room"):
-        loaded(checkpoint, tmp_path, loras=(), max_prompt_tokens=2, reuse_prefix=False)
+@pytest.mark.parametrize("limit", [2, 3, 4])
+def test_max_prompt_tokens_must_hold_the_template_and_some_text(cuda_free, checkpoint, tmp_path, limit):
+    with pytest.raises(ValueError, match="whole prompt template"):
+        loaded(checkpoint, tmp_path, loras=(), max_prompt_tokens=limit, reuse_prefix=False)
+
+
+def test_the_smallest_prompt_budget_keeps_one_token_of_text(cuda_free, checkpoint, tmp_path):
+    adapter, engine, _ = loaded(checkpoint, tmp_path, loras=(), max_prompt_tokens=5, reuse_prefix=False)
+
+    score(adapter, ["buy cheap watches now"])
+
+    vocab = adapter._tokenizer.get_vocab()
+    assert engine.calls[-1][0][0] == [vocab[word] for word in ("Message", ":", "buy", "Label", ":")]
 
 
 def test_a_model_without_loras_selects_none_per_request(cuda_free, checkpoint, tmp_path):

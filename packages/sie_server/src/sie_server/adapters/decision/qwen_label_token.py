@@ -276,10 +276,11 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         tokenizer = AutoTokenizer.from_pretrained(str(directory), local_files_only=True, trust_remote_code=False)
         label_ids = self._config.token_ids(tokenizer)
         self._label_ids = tuple(label_ids)
-        suffix = self._config.prompt_template.split(_TEXT, 1)[1]
+        prefix, suffix = self._config.prompt_template.split(_TEXT, 1)
+        prefix_ids = tokenizer(prefix, add_special_tokens=False)["input_ids"] if prefix else []
         self._suffix_ids = tokenizer(suffix, add_special_tokens=False)["input_ids"] if suffix else []
-        if self._max_prompt_tokens is not None and self._max_prompt_tokens <= len(self._suffix_ids):
-            raise ValueError("max_prompt_tokens must leave room for text before the template's label cue")
+        if self._max_prompt_tokens is not None and self._max_prompt_tokens <= len(prefix_ids) + len(self._suffix_ids):
+            raise ValueError("max_prompt_tokens must hold the whole prompt template and at least one token of text")
         engine = fast.Engine(fast.Model(directory, label_ids, device, self._linear))
         if self._lora_aliases:
             self._slot_bytes = engine.m.enable_lora(self._max_loaded_loras, self._lora_rank)
