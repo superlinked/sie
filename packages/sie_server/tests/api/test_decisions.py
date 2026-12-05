@@ -511,7 +511,18 @@ def test_a_segmented_request_publishes_text_input_only():
     assert not validator.is_valid(batch | {"questions": [42]})
     assert not validator.is_valid(batch | {"questions": [{"type": "predicate", "name": "spam", "instructions": None}]})
     assert validator.is_valid(batch | {"questions": [{"type": "predicate", "name": "spam", "instructions": "x"}]})
+    long = "x" * (decisions.MAX_FIELD_CHARS + 1)
+    assert not validator.is_valid(batch | {"questions": [{"type": "predicate", "name": "spam", "instructions": long}]})
     assert validator.is_valid({"model": "m", "input": "x", "questions": [{"type": "score", "instructions": "x"}]})
+
+
+def test_every_decision_error_status_publishes_the_error_envelope():
+    app = FastAPI()
+    app.include_router(decisions.router)
+    responses = app.openapi()["paths"]["/v1/decisions"]["post"]["responses"]
+    for status_code in ("400", "404", "408", "413", "429", "500", "502", "503"):
+        schema = responses[status_code]["content"]["application/json"]["schema"]
+        assert schema["$ref"].endswith("/DecisionError"), status_code
 
 
 def test_the_published_request_takes_only_the_fields_the_route_reads():

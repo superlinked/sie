@@ -642,7 +642,11 @@ fn response_from_fixed_extract(
             } else {
                 message
             };
-            if fixed_failure_status(code) != StatusCode::SERVICE_UNAVAILABLE {
+            // A rate-limited input is retried later too, so it does not outrank a
+            // terminal failure; a cold-start refusal is final.
+            if fixed_failure_status(code) != StatusCode::SERVICE_UNAVAILABLE
+                && code != "rate_limit_exceeded"
+            {
                 return Ok(FixedRendering::Failed(code.into(), message.into()));
             }
             retryable.get_or_insert((code.into(), message.into()));

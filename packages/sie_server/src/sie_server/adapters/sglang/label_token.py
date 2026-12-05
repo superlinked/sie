@@ -86,6 +86,14 @@ def _json_bytes(text: str) -> int:
     return len(json.dumps(text))
 
 
+def _valid_unicode(text: str) -> bool:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _bounded(message: str) -> str:
     """``message`` cut to at most ``MAX_REFUSAL_BYTES`` once JSON-encoded, escapes and all."""
     if _json_bytes(message) <= MAX_REFUSAL_BYTES:
@@ -205,6 +213,7 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
                 if (
                     not isinstance(name, str)
                     or not 1 <= len(name) <= MAX_SEGMENT_CHARS
+                    or not _valid_unicode(name)
                     or not isinstance(applicable, list)
                     or len(applicable) < minimum
                     or len(set(applicable)) != len(applicable)

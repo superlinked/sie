@@ -387,7 +387,7 @@ fn apply_gateway_openapi_overrides(value: &mut Value) {
                     "properties": {
                         "type": {"const": "predicate"},
                         "name": {"type": "string"},
-                        "instructions": {"type": "string"}
+                        "instructions": {"type": "string", "maxLength": 1_048_576}
                     }
                 }}}}
             }

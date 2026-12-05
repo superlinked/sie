@@ -134,7 +134,7 @@ DECISION_REQUEST_RULES: list[dict[str, Any]] = [
                         "properties": {
                             "type": {"const": "predicate"},
                             "name": {"type": "string"},
-                            "instructions": {"type": "string"},
+                            "instructions": {"type": "string", "maxLength": MAX_FIELD_CHARS},
                         },
                     }
                 }
@@ -312,6 +312,23 @@ class DecisionInputRefusal(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     error: DecisionInputError
+
+
+class DecisionErrorDetail(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    message: str
+    type: str
+    param: str | None
+    code: str | None
+
+
+class DecisionError(BaseModel):
+    """The OpenAI error envelope of every refused or failed decision request."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    error: DecisionErrorDetail
 
 
 class DecisionBatchResponse(BaseModel):
@@ -713,7 +730,9 @@ def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, 
                 message = MODEL_LOAD_FAILED_MESSAGE
             worker_failures.append(ItemFailedError(code, message))
     if worker_failures:
-        raise next((f for f in worker_failures if f.code not in RETRYABLE_ITEM_CODES), worker_failures[0])
+        # A rate-limited input is retried later too, so it does not outrank a terminal failure.
+        retryable = RETRYABLE_ITEM_CODES | {"rate_limit_exceeded"}
+        raise next((f for f in worker_failures if f.code not in retryable), worker_failures[0])
     # During a checkpoint rollout the items of one request can be answered by different workers;
     # one response version must cover every answer. Checked over all answers before any renders.
     versions: set[str] = set()
@@ -859,28 +878,34 @@ def _translate_error(error: HTTPException) -> HTTPException:
         }
     },
     responses={
-        400: {"description": "Invalid or unsupported input"},
-        404: {"description": "Model not found"},
+        400: {"model": DecisionError, "description": "Invalid or unsupported input"},
+        404: {"model": DecisionError, "description": "Model not found"},
         413: {
+            "model": DecisionError,
             "description": (
                 "Request body too large, or a fixed-question input whose worker result exceeded the transport limit "
                 "(PAYLOAD_TOO_LARGE)"
-            )
+            ),
         },
-        408: {"description": "A fixed-question input's worker request was cancelled (cancelled)"},
+        408: {
+            "model": DecisionError,
+            "description": "A fixed-question input's worker request was cancelled (cancelled)",
+        },
         429: {
+            "model": DecisionError,
             "description": (
                 "A fixed-question input's worker was rate limited (rate_limit_exceeded, COLD_START_RATE_LIMITED)"
-            )
+            ),
         },
-        500: {"description": "Invalid model result or a failed inference"},
-        502: {"description": "Model load failed (MODEL_LOAD_FAILED)"},
+        500: {"model": DecisionError, "description": "Invalid model result or a failed inference"},
+        502: {"model": DecisionError, "description": "Model load failed (MODEL_LOAD_FAILED)"},
         503: {
+            "model": DecisionError,
             "description": (
                 "Model loading, capacity exhausted, or a fixed-question request whose answers came from two "
                 "checkpoint versions, or from versioned and unversioned weights, during a rollout "
                 "(MODEL_VERSION_CONFLICT)"
-            )
+            ),
         },
     },
 )

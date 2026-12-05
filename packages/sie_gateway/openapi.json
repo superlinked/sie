@@ -1510,6 +1510,7 @@
                     "additionalProperties": false,
                     "properties": {
                       "instructions": {
+                        "maxLength": 1048576,
                         "type": "string"
                       },
                       "name": {

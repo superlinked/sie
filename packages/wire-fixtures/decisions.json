@@ -2571,6 +2571,120 @@
         "code": "inference_error",
         "message": "not a refusal"
       }
+    },
+    {
+      "name": "a_terminal_failure_outranks_a_rate_limited_input_before_it",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "t0"
+          },
+          {
+            "input": "t1"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "t0"
+          },
+          {
+            "text": "t1"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {},
+          "error": {
+            "code": "rate_limit_exceeded",
+            "message": "Rate limited"
+          }
+        },
+        {
+          "data": {},
+          "error": {
+            "code": "inference_error",
+            "message": "engine connection reset"
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "failed": {
+        "status": 500,
+        "code": "inference_error",
+        "message": "engine connection reset"
+      }
+    },
+    {
+      "name": "a_rate_limited_input_alone_keeps_its_retry",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "t0"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "t0"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {},
+          "error": {
+            "code": "rate_limit_exceeded",
+            "message": "Rate limited"
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "failed": {
+        "status": 429,
+        "code": "rate_limit_exceeded",
+        "message": "Rate limited",
+        "retry_after": "1"
+      }
     }
   ],
   "fixed_invalid_requests": [
