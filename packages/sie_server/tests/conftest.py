@@ -30,6 +30,9 @@ logger = logging.getLogger(__name__)
 # Project root (for finding models directory, Dockerfiles, etc.)
 _project_root = Path(__file__).parent.parent.parent.parent
 
+# Tests launch no real engine; reading every library in the local environment would only slow them.
+os.environ.setdefault("SIE_SGLANG_PREREAD_LIBRARIES", "0")
+
 
 @pytest.fixture(scope="module", autouse=True)
 def _freeze_session_heap() -> None:

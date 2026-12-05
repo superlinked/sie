@@ -24,6 +24,7 @@ import signal
 import socket
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import threading
 import time
@@ -77,6 +78,7 @@ STARTUP_TIMEOUT_ENV_VARS = (
 )
 LIVENESS_BUDGET_ENV_VAR = "SIE_WORKER_LIVENESS_BUDGET_S"
 KERNEL_CACHE_ROOT_ENV_VAR = "SIE_SGLANG_KERNEL_CACHE_ROOT"
+LIBRARY_PREREAD_ENV_VAR = "SIE_SGLANG_PREREAD_LIBRARIES"
 STARTUP_TIMEOUT_S = DEFAULT_STARTUP_TIMEOUT_S
 HEALTH_CHECK_INTERVAL_S = 2.0
 BASE_PORT = 30000  # Starting port for SGLang servers
@@ -127,6 +129,10 @@ _KERNEL_CACHE_DIRS = {
     "XDG_CACHE_HOME": "xdg",
 }
 _KERNEL_CACHE_READ_WORKERS = 8
+_LIBRARY_READ_WORKERS = 16
+_LIBRARY_FILE = re.compile(r"\.so(\.\d+)*$|\.cubin$")
+_LIBRARIES_READ = threading.Lock()
+_libraries_read = False
 
 
 def _installed_jit_abi_key() -> str:
@@ -224,6 +230,55 @@ def _read_kernel_cache(namespace: Path) -> tuple[int, int]:
     files = [path for path in namespace.rglob("*") if path.is_file() and not path.is_symlink()]
     with ThreadPoolExecutor(max_workers=_KERNEL_CACHE_READ_WORKERS) as pool:
         return len(files), sum(pool.map(_read_file, files))
+
+
+def _library_roots() -> list[Path]:
+    paths = sysconfig.get_paths()
+    return [Path(root) for root in dict.fromkeys((paths["purelib"], paths["platlib"])) if Path(root).is_dir()]
+
+
+def _read_libraries(roots: Sequence[Path]) -> tuple[int, int]:
+    """Read every shared library and CUDA binary under ``roots`` once; unreadable files are skipped."""
+    files = [
+        path
+        for root in roots
+        for path in root.rglob("*")
+        if _LIBRARY_FILE.search(path.name) and path.is_file() and not path.is_symlink()
+    ]
+
+    def read(path: Path) -> int:
+        try:
+            return _read_file(path)
+        except OSError:
+            return 0
+
+    with ThreadPoolExecutor(max_workers=_LIBRARY_READ_WORKERS) as pool:
+        return len(files), sum(pool.map(read, files))
+
+
+def preread_libraries() -> None:
+    """Read the environment's shared libraries once per process, before the first engine starts.
+
+    The engine maps them and pages them in on first use. A kernel or code path that
+    warm-up did not reach is otherwise first read from disk under live traffic, which
+    on a cold container disk stalls the first seconds after the worker is ready. One
+    sequential read per file is far faster than those page faults and leaves the
+    pages cached. ``SIE_SGLANG_PREREAD_LIBRARIES=0`` turns it off.
+    """
+    global _libraries_read
+    if os.environ.get(LIBRARY_PREREAD_ENV_VAR, "1").strip() == "0":
+        return
+    with _LIBRARIES_READ:
+        if _libraries_read:
+            return
+        _libraries_read = True
+        started = time.monotonic()
+        try:
+            files, size = _read_libraries(_library_roots())
+        except OSError as exc:
+            logger.warning("SGLang library pre-read skipped: %s", exc)
+            return
+        logger.info("SGLang library pre-read: %d files (%d bytes) in %.1fs", files, size, time.monotonic() - started)
 
 
 def _kernel_cache_env(env: dict[str, str], *, device_indices: Sequence[int]) -> dict[str, str]:
@@ -606,6 +661,7 @@ def launch_sglang_server(
     env["CUDA_VISIBLE_DEVICES"] = mask
     for name, value in _kernel_cache_env(env, device_indices=device_indices).items():
         env.setdefault(name, value)
+    preread_libraries()
     logger.info("SGLang subprocess output will be logged to: %s", output_file.name)
     process = subprocess.Popen(  # noqa: S603 — intentional subprocess call
         cmd,
