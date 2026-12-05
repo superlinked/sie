@@ -8091,7 +8091,10 @@ mod tests {
         let shutdown = Arc::new(Shutdown::new());
         let mutable = Arc::get_mut(&mut dispatcher).unwrap();
         mutable.scheduler_registry = Some(Arc::new(ProductionSchedulerRegistry::new(
-            crate::scheduler::BatchConfig::default(),
+            crate::scheduler::BatchConfig {
+                max_batch_requests: 12,
+                ..crate::scheduler::BatchConfig::default()
+            },
         )));
         mutable.shutdown = Some(Arc::clone(&shutdown));
         (dispatcher, shutdown)
@@ -8309,7 +8312,7 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
 
         send_extract_requests(&dispatcher, "first", 0..1, &tx).await;
-        // Twelve requests fill the default item cap: holding them cannot
+        // Twelve requests fill the item cap: holding them cannot
         // improve the batch, so it takes the second pipeline slot.
         send_extract_requests(&dispatcher, "burst", 1..13, &tx).await;
         // One more is held: both slots are taken.
@@ -8328,7 +8331,7 @@ mod tests {
         let (dispatcher, shutdown) = scheduled_dispatcher(backend.clone());
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
 
-        // Default caps: 12 items a batch. One request of 32 items: two full
+        // An item cap of 12. One request of 32 items: two full
         // batches take the two pipeline slots and the last 8 follow as soon
         // as one frees, as they always did. The caller is waiting on the
         // earlier parts, so the rest is neither held nor gathered for.

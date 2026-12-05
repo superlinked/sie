@@ -895,7 +895,7 @@ workers:
         # -- Hard cap on items per batch. This gives the scheduler
         # headroom for short arrival bursts without unbounded
         # tail-batch growth.
-        maxBatchRequests: 12
+        maxBatchRequests: 32
         # -- Flush the first item after an idle gap immediately.
         # Default true preserves low-load p50. Disable selectively
         # for passthrough GPU runtimes when multi-worker fanout
