@@ -14,9 +14,9 @@ Model YAML (``adapter_options.loadtime``): ``prompt_template``, ``labels``, ``no
   token before tokenizing, which bounds tokenizer work on very long inputs;
 - ``reuse_prefix``: run the prompt's leading tokens shared by every message once at load and start every row from
   their state (exact);
-- ``graph_tokens``: token buckets with one CUDA graph each, rows packed exactly; a forward is capped at the largest
-  bucket and replays the smallest that fits (for example 128 to 2,048 by 128); empty runs eager forwards, whose
-  kernel launches hold the GIL;
+- ``graph_tokens``: token buckets of at most ``max_forward_tokens`` with one CUDA graph each, rows packed exactly; a
+  forward is capped at the largest bucket and replays the smallest that fits (for example 128 to 2,048 by 128), and
+  one that no bucket fits runs eagerly; empty runs eager forwards, whose kernel launches hold the GIL;
 - ``max_forward_tokens``: tokens per forward;
 - ``lora_paths`` (with ``lora_revisions``, ``max_loaded_loras`` up to 256 and ``lora_rank``): declared PEFT adapters
   of that rank that a request selects with its LoRA option (``fp8_triton`` only). Each resident adapter has a slot
@@ -235,6 +235,8 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             type(max_prompt_tokens) is not int or not 1 <= max_prompt_tokens <= max_seq_length
         ):
             raise ValueError("max_prompt_tokens must be between 1 and max_seq_length")
+        if any(type(tokens) is not int or not 1 <= tokens <= max_forward_tokens for tokens in graph_tokens or ()):
+            raise ValueError("graph_tokens must be token counts between 1 and max_forward_tokens")
         self._config = LabelConfig(prompt_template, labels, none_label, scoring, calibration)
         self._model_name_or_path, self._revision = str(model_name_or_path), revision
         self._linear = linear

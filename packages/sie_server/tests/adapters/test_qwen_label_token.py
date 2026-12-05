@@ -182,6 +182,9 @@ def _groups(texts_by_lora):
         ({"calibration": {"spam": {"scale": 0}}}, "positive finite scale"),
         ({"calibration": {"spam": {"scale": 1.0, "bias": float("nan")}}}, "finite bias"),
         ({"calibration": {"spam": {"shift": 1.0}}}, "positive finite scale"),
+        ({"max_forward_tokens": 2048, "graph_tokens": [128, 4096]}, "graph_tokens"),
+        ({"graph_tokens": [0, 128]}, "graph_tokens"),
+        ({"graph_tokens": [128.0]}, "graph_tokens"),
     ],
 )
 def test_invalid_configuration_fails_before_the_engine_starts(options, match):
