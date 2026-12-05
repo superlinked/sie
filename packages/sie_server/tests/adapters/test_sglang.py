@@ -1189,6 +1189,65 @@ def test_startup_failure_error_distinguishes_crash_from_timeout() -> None:
     assert "failed to start within timeout" not in str(crash_error)
 
 
+class TestLibraryPreread:
+    """The environment's shared libraries are read once, before the first engine starts."""
+
+    @pytest.fixture(autouse=True)
+    def enabled(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv(_server.LIBRARY_PREREAD_ENV_VAR, "1")
+        monkeypatch.setattr(_server, "_libraries_read", False)
+
+    def test_reads_each_shared_library_and_cuda_binary_once(self, tmp_path: Path) -> None:
+        (tmp_path / "torch" / "lib").mkdir(parents=True)
+        (tmp_path / "torch" / "lib" / "libtorch_cuda.so").write_bytes(b"a" * 3_000_000)
+        (tmp_path / "nvidia").mkdir()
+        (tmp_path / "nvidia" / "libcublasLt.so.12").write_bytes(b"b" * 7)
+        (tmp_path / "nvidia" / "kernel.cubin").write_bytes(b"c" * 5)
+        (tmp_path / "nvidia" / "notes.txt").write_bytes(b"d" * 11)
+        (tmp_path / "nvidia" / "libcublasLt.so").symlink_to(tmp_path / "nvidia" / "libcublasLt.so.12")
+
+        assert _server._read_libraries([tmp_path]) == (3, 3_000_012)
+
+    def test_runs_once_per_process(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        read = MagicMock(return_value=(1, 2))
+        monkeypatch.setattr(_server, "_read_libraries", read)
+        monkeypatch.setattr(_server, "_library_roots", lambda: [tmp_path])
+
+        _server.preread_libraries()
+        _server.preread_libraries()
+
+        read.assert_called_once_with([tmp_path])
+
+    def test_off_when_disabled(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        read = MagicMock(return_value=(1, 2))
+        monkeypatch.setattr(_server, "_read_libraries", read)
+        monkeypatch.setenv(_server.LIBRARY_PREREAD_ENV_VAR, "0")
+
+        _server.preread_libraries()
+
+        read.assert_not_called()
+
+    def test_a_failed_pre_read_still_launches(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(_server, "_read_libraries", MagicMock(side_effect=OSError("transient read error")))
+
+        _server.preread_libraries()
+
+    @patch("sie_server.adapters.sglang._server.follow_engine_output")
+    @patch("sie_server.adapters.sglang._server.subprocess.Popen")
+    def test_the_engine_starts_after_the_pre_read(
+        self, popen: MagicMock, follow: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        order: list[str] = []
+        monkeypatch.setattr(_server, "_read_libraries", lambda roots: order.append("read") or (0, 0))
+        popen.side_effect = lambda *args, **kwargs: order.append("engine") or MagicMock()
+
+        with _server.open_output_log() as output:
+            _server.launch_sglang_server(["python"], device_indices=[0], output_file=output)
+
+        assert order == ["read", "engine"]
+        follow.assert_called_once()
+
+
 class TestWidthAgainstModelShape:
     """A width must divide the dimensions the engine shards across ranks.
 
