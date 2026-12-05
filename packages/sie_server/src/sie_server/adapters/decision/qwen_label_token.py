@@ -8,8 +8,9 @@ Model YAML (``adapter_options.loadtime``): ``prompt_template``, ``labels``, ``no
 ``calibration`` as on the SGLang lane, plus:
 
 - ``linear``: ``bf16``, or ``fp8_triton`` (FP8 weights and activations with per-channel and per-token scales);
-- ``max_prompt_tokens``: cut the rendered prompt to this many tokens, as the checkpoint was trained; unset, a longer
-  prompt than ``max_seq_length`` is an error. With it set, an item's text is read up to 64 characters per allowed
+- ``max_prompt_tokens``: cut a longer rendered prompt to this many tokens by dropping the end of the text, keeping
+  the template after ``{text}`` so the label cue stays last; unset, a longer prompt than ``max_seq_length`` is an
+  error. With it set, an item's text is read up to 64 characters per allowed
   token before tokenizing, which bounds tokenizer work on very long inputs;
 - ``reuse_prefix``: run the prompt's leading tokens shared by every message once at load and start every row from
   their state (exact);
@@ -258,6 +259,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         self._tokenizer: Any = None
         self._device: str | None = None
         self._ids: dict[str, list[int]] = {}
+        self._suffix_ids: list[int] = []
         self._escapes: list[str] = []
         self._escape_starts: frozenset[str] = frozenset()
 
@@ -274,6 +276,10 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         tokenizer = AutoTokenizer.from_pretrained(str(directory), local_files_only=True, trust_remote_code=False)
         label_ids = self._config.token_ids(tokenizer)
         self._label_ids = tuple(label_ids)
+        suffix = self._config.prompt_template.split(_TEXT, 1)[1]
+        self._suffix_ids = tokenizer(suffix, add_special_tokens=False)["input_ids"] if suffix else []
+        if self._max_prompt_tokens is not None and self._max_prompt_tokens <= len(self._suffix_ids):
+            raise ValueError("max_prompt_tokens must leave room for text before the template's label cue")
         engine = fast.Engine(fast.Model(directory, label_ids, device, self._linear))
         if self._lora_aliases:
             self._slot_bytes = engine.m.enable_lora(self._max_loaded_loras, self._lora_rank)
@@ -556,12 +562,18 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         if missing:
             with self._tokenizer_guard():
                 encoded = self._tokenizer(missing, add_special_tokens=False)["input_ids"]
-            fresh = {prompt: ids[: self._max_prompt_tokens] for prompt, ids in zip(missing, encoded, strict=True)}
+            fresh = {prompt: self._cut(ids) for prompt, ids in zip(missing, encoded, strict=True)}
         cache.update(fresh)
         if len(cache) > _ID_CACHE:
             for key in list(itertools.islice(cache, len(cache) - _ID_CACHE // 2)):
                 cache.pop(key, None)
         return [fresh[p] if ids is None else ids for p, ids in zip(prompts, found, strict=True)]
+
+    def _cut(self, ids: list[int]) -> list[int]:
+        limit = self._max_prompt_tokens
+        if limit is None or len(ids) <= limit:
+            return ids
+        return ids[: limit - len(self._suffix_ids)] + self._suffix_ids
 
     def _item_rows(self, index: int, item: Item, questions: tuple[Question, ...]) -> list[Row]:
         ids = self._encode([self._render(self._raw_state(item))])[0]
