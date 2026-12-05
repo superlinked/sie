@@ -1,0 +1,804 @@
+r"""One-pass label-token decisions on a native Qwen3.5 checkpoint, run in process.
+
+The same model contract as the SGLang lane's label-token adapter: a causal LM fine-tuned so that the logits of K
+label tokens after a fixed prompt (for example ``Message: {text}\nLabel:``) score K policies, usually with an extra
+``none`` label. Every question about an item is answered from one forward of ``_qwen3_5_fast``.
+
+Model YAML (``adapter_options.loadtime``): ``prompt_template``, ``labels``, ``none_label``, ``scoring`` and
+``calibration`` as on the SGLang lane, plus:
+
+- ``linear``: ``bf16``, or ``fp8_triton`` (FP8 weights and activations with per-channel and per-token scales);
+- ``max_prompt_tokens``: cut a longer rendered prompt to this many tokens by dropping the end of the text, keeping
+  the template after ``{text}`` so the label cue stays last; unset, a longer prompt than ``max_seq_length`` is an
+  error. With it set, an item's text is read up to 64 characters per allowed
+  token before tokenizing, which bounds tokenizer work on very long inputs;
+- ``reuse_prefix``: run the prompt's leading tokens shared by every message once at load and start every row from
+  their state (exact);
+- ``graph_tokens``: token buckets of at most ``max_forward_tokens`` with one CUDA graph each, rows packed exactly; a
+  forward is capped at the largest bucket and replays the smallest that fits (for example 128 to 2,048 by 128), and
+  one that no bucket fits runs eagerly; empty runs eager forwards, whose kernel launches hold the GIL;
+- ``max_forward_tokens``: tokens per forward;
+- ``lora_paths`` (with ``lora_revisions``, ``max_loaded_loras`` up to 256 and ``lora_rank``): declared PEFT adapters
+  of that rank that a request selects with its LoRA option (``fp8_triton`` only). Each resident adapter has a slot
+  that loading writes in place while the model serves, so the recorded graphs serve it without being recorded again;
+  rows of different adapters share one forward, each with the result it has alone in a forward of the same size. A
+  ``head.pt`` with its ``label_tokens.json`` (the order of its rows), fetched with the adapter weights at their
+  revision, replaces the label rows for that adapter. The model allocates
+  every slot on the device when it loads, so its memory grows with ``max_loaded_loras``: each slot holds an adapter's
+  projections, its label rows and its state for the shared prompt prefix (about 90 MB at rank 8 on Qwen3.5-9B).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import itertools
+import json
+import math
+import re
+import sys
+import threading
+from collections.abc import Iterator, Mapping, Sequence
+from pathlib import Path
+from typing import Any, ClassVar
+
+import torch
+
+from sie_server.adapters._checkpoint import resolve_checkpoint
+from sie_server.adapters._lora_source import resolve_lora_source
+from sie_server.adapters._spec import AdapterSpec
+from sie_server.adapters._transformers_compat import install_transformers_security_fixes
+from sie_server.adapters._types import ERR_NOT_LOADED
+from sie_server.adapters.decision.base import MAX_ITEM_TOKENS, DecisionBatchAdapter, Row
+from sie_server.adapters.decision.classification import classifications
+from sie_server.adapters.decision.questions import Question, neutralize
+from sie_server.adapters.errors import InputTooLongError
+from sie_server.adapters.lora import LoraRuntimeConfig, LoraUnavailableError
+from sie_server.core.inference_output import ExtractItemError, ExtractOutput
+from sie_server.types.inputs import InvalidInputError, Item
+from sie_server.types.lora import InvalidLoraSelectionError, split_lora_selection
+from sie_server.types.responses import ErrorCode
+
+MAX_LABELS = 255
+# The LoRA kernels address a slot's weights with 32-bit offsets; 256 slots keep every Qwen3.5 dense projection's pool
+# in range up to lora_rank 64.
+MAX_LORA_SLOTS = 256
+_TEXT = "{text}"
+_FILES = (
+    "config.json",
+    "model*.safetensors",
+    "model*.safetensors.index.json",
+    "tokenizer*",
+    "special_tokens_map.json",
+    "added_tokens.json",
+    "vocab.json",
+    "merges.txt",
+    "chat_template*",
+)
+# Bytes of rendered prompts and their token ids that the tokenization cache keeps.
+_ID_CACHE_BYTES = 64 * 2**20
+_CHARS_PER_TOKEN_BOUND = 64
+# An adapter's own label rows, fetched with its weights at the same revision.
+_HEAD_FILES = ("head.pt", "label_tokens.json")
+# Primed outputs kept for the worker's per-configuration calls; a missed one is dropped.
+_MAX_PRIMED = 256
+# Seconds an eviction waits for the calls that hold the adapter.
+_DRAIN_S = 30.0
+
+
+def _cached_bytes(prompt: str, ids: list[int]) -> int:
+    return sys.getsizeof(prompt) + sys.getsizeof(ids) + sum(map(sys.getsizeof, ids))
+
+
+def _logsumexp_of_others(logits: torch.Tensor) -> torch.Tensor:
+    """``[rows, n]``: for each column, the log-sum-exp of the row's other columns.
+
+    The row's largest term stays in every other column's sum, so subtracting a column's own share does not cancel;
+    the largest column's own value is computed with that column left out.
+    """
+    peak = logits.max(-1, keepdim=True).values
+    weights = (logits - peak).exp()
+    others = peak + (weights.sum(-1, keepdim=True) - weights).log()
+    top = logits.argmax(-1, keepdim=True)
+    return others.scatter(-1, top, torch.logsumexp(logits.scatter(-1, top, float("-inf")), -1, keepdim=True))
+
+
+class LabelConfig:
+    """Prompt, label tokens, scoring and calibration of a label-token checkpoint."""
+
+    def __init__(
+        self,
+        prompt_template: str,
+        labels: Mapping[str, str | int],
+        none_label: str | int | None,
+        scoring: str,
+        calibration: Mapping[str, Mapping[str, float]] | None,
+    ) -> None:
+        if not isinstance(prompt_template, str) or prompt_template.count(_TEXT) != 1:
+            raise ValueError("prompt_template must contain exactly one {text} slot")
+        if not isinstance(labels, Mapping) or not 1 <= len(labels) <= MAX_LABELS:
+            raise ValueError(f"labels must map 1 to {MAX_LABELS} question names to label tokens")
+        if scoring not in ("softmax", "sigmoid"):
+            raise ValueError("scoring must be softmax or sigmoid")
+        if scoring == "sigmoid" and none_label is None:
+            raise ValueError("sigmoid scoring compares each label with none_label, which is required")
+        if scoring == "softmax" and len(labels) + (none_label is not None) < 2:
+            raise ValueError("softmax scoring needs at least two label tokens, none_label included")
+        calibration = dict(calibration or {})
+        if set(calibration) - set(labels):
+            raise ValueError("calibration must map configured label names to {scale, bias}")
+        for name, entry in calibration.items():
+            if (
+                not isinstance(entry, Mapping)
+                or set(entry) - {"scale", "bias"}
+                or any(type(value) not in (int, float) or not math.isfinite(value) for value in entry.values())
+                or entry.get("scale", 1.0) <= 0
+            ):
+                raise ValueError(f"calibration for {name!r} needs a positive finite scale and a finite bias")
+        self.prompt_template, self.scoring = prompt_template, scoring
+        self.names = tuple(labels)
+        self.tokens = (*labels.values(), *(() if none_label is None else (none_label,)))
+        self.has_none = none_label is not None
+        self.scale = torch.tensor([float(calibration.get(n, {}).get("scale", 1.0)) for n in self.names])
+        self.bias = torch.tensor([float(calibration.get(n, {}).get("bias", 0.0)) for n in self.names])
+
+    def token_ids(self, tokenizer: Any) -> tuple[int, ...]:
+        """Each label is one token right after the rendered prompt (or given as its token id)."""
+        context = self.prompt_template.replace(_TEXT, "x")
+        base = tokenizer.encode(context, add_special_tokens=False)
+        ids = []
+        for token in self.tokens:
+            if type(token) is int:
+                if not 0 <= token < len(tokenizer):
+                    raise ValueError(f"Label token id {token} is outside the tokenizer's {len(tokenizer)} ids")
+                ids.append(token)
+                continue
+            if not isinstance(token, str):
+                raise ValueError(f"Label token {token!r} must be a string or a token id")
+            full = tokenizer.encode(context + token, add_special_tokens=False)
+            if len(full) != len(base) + 1 or full[: len(base)] != base:
+                raise ValueError(f"Label token {token!r} is not one token after the prompt template")
+            ids.append(full[-1])
+        if len(set(ids)) != len(ids):
+            raise ValueError("Label tokens must have distinct token ids")
+        return tuple(ids)
+
+    def probabilities(self, logits: torch.Tensor) -> torch.Tensor:
+        """``[rows, len(names)]`` label probabilities from ``[rows, len(tokens)]`` label logits."""
+        logits = logits.float()
+        count = len(self.names)
+        if self.scoring == "sigmoid":
+            margin = logits[:, :count] - logits[:, -1:]
+        else:
+            margin = logits[:, :count] - _logsumexp_of_others(logits)[:, :count]
+        return torch.sigmoid(self.scale.to(logits.device) * margin + self.bias.to(logits.device))
+
+    def parse_questions(self, schema: Mapping[str, Any] | None) -> tuple[Question, ...]:
+        if not isinstance(schema, Mapping) or not 1 <= len(schema) <= MAX_LABELS:
+            raise InvalidInputError(f"Decisions require 1 to {MAX_LABELS} questions")
+        questions = []
+        for qid, definition in schema.items():
+            if not isinstance(qid, str) or not qid or not isinstance(definition, Mapping):
+                raise InvalidInputError("Decision questions need nonempty string IDs and object definitions")
+            if set(definition) - {"type", "name", "instructions", "criteria"}:
+                raise InvalidInputError("Decision questions accept only type, name, instructions and criteria")
+            if definition.get("type") != "noul" or definition.get("criteria") is not None:
+                raise InvalidInputError("This model answers predicate questions only")
+            name = definition.get("name", qid)
+            if not isinstance(name, str) or name not in self.names:
+                raise InvalidInputError(f"Unknown question name {name!r}; the model's names are {list(self.names)}")
+            questions.append(Question(qid, "noul", "", ("false", "true"), ("", ""), (), {**definition, "name": name}))
+        return tuple(questions)
+
+
+class QwenLabelTokenAdapter(DecisionBatchAdapter):
+    """Score every named label of a fine-tuned Qwen3.5 classification head in one in-process forward."""
+
+    spec: ClassVar[AdapterSpec] = AdapterSpec(
+        inputs=("text",), outputs=("json",), unload_fields=("_engine", "_graphs", "_tokenizer")
+    )
+
+    def __init__(
+        self,
+        model_name_or_path: str | Path,
+        *,
+        prompt_template: str,
+        labels: dict[str, str | int],
+        none_label: str | int | None = None,
+        scoring: str = "softmax",
+        calibration: dict[str, dict[str, float]] | None = None,
+        linear: str = "bf16",
+        max_prompt_tokens: int | None = None,
+        max_seq_length: int = 512,
+        max_forward_tokens: int = 2048,
+        reuse_prefix: bool = True,
+        graph_tokens: Sequence[int] = (),
+        revision: str | None = None,
+        lora_paths: dict[str, str] | None = None,
+        lora_revisions: dict[str, str | None] | None = None,
+        max_loaded_loras: int = MAX_LORA_SLOTS,
+        lora_rank: int = 8,
+        **kwargs: Any,
+    ) -> None:
+        _ = kwargs
+        if linear not in ("bf16", "fp8_triton"):
+            raise ValueError("linear must be bf16 or fp8_triton")
+        if lora_paths:
+            if not isinstance(lora_paths, dict) or any(
+                not isinstance(k, str) or not k or not isinstance(v, str) or not v for k, v in lora_paths.items()
+            ):
+                raise ValueError("lora_paths must map nonempty aliases to nonempty sources")
+            if any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", alias) for alias in lora_paths):
+                raise ValueError("LoRA served names may contain only letters, digits, dots, underscores, and hyphens")
+            if any(alias in lora_paths.values() and alias != source for alias, source in lora_paths.items()):
+                raise ValueError("A LoRA served name cannot shadow another declared source id")
+            if linear != "fp8_triton":
+                raise ValueError("LoRA slots need linear fp8_triton")
+            if type(max_loaded_loras) is not int or not 1 <= max_loaded_loras <= MAX_LORA_SLOTS:
+                raise ValueError(f"max_loaded_loras must be between 1 and {MAX_LORA_SLOTS}")
+            if type(lora_rank) is not int or not 1 <= lora_rank <= 64:
+                raise ValueError("lora_rank must be between 1 and 64")
+        if type(max_seq_length) is not int or not 1 <= max_seq_length <= 16384:
+            raise ValueError("max_seq_length must be between 1 and 16384")
+        if type(max_forward_tokens) is not int or not max_seq_length <= max_forward_tokens <= MAX_ITEM_TOKENS:
+            raise ValueError("max_forward_tokens must cover one full row and be at most 32768")
+        if max_prompt_tokens is not None and (
+            type(max_prompt_tokens) is not int or not 1 <= max_prompt_tokens <= max_seq_length
+        ):
+            raise ValueError("max_prompt_tokens must be between 1 and max_seq_length")
+        if any(type(tokens) is not int or not 1 <= tokens <= max_forward_tokens for tokens in graph_tokens or ()):
+            raise ValueError("graph_tokens must be token counts between 1 and max_forward_tokens")
+        self._config = LabelConfig(prompt_template, labels, none_label, scoring, calibration)
+        self._model_name_or_path, self._revision = str(model_name_or_path), revision
+        self._linear = linear
+        self._max_seq_length, self._max_forward_tokens = max_seq_length, max_forward_tokens
+        self._max_prompt_tokens = max_prompt_tokens
+        self._reuse_prefix = bool(reuse_prefix)
+        self._graph_tokens = tuple(sorted(graph_tokens or ()))
+        self._lora_aliases: dict[str, str] = dict(lora_paths or {})
+        self._lora_revisions = {source: (lora_revisions or {}).get(source) for source in self._lora_aliases.values()}
+        self._max_loaded_loras, self._lora_rank = max_loaded_loras, lora_rank
+        self._lora_slots: dict[str, int] = {}
+        self._leases: dict[str, int] = {}
+        self._draining: set[str] = set()
+        self._lora_lock = threading.Condition()
+        self._load_lock = threading.Lock()
+        self._load_stream: Any = None
+        self._primed: dict[int, tuple[list[Item], ExtractOutput]] = {}
+        self._primed_lock = threading.Lock()
+        self._label_ids: tuple[int, ...] = ()
+        self._graph_lock = threading.Lock()
+        self._launch_lock = threading.Lock()
+        self._engine: Any = None
+        self._slot_bytes = 0
+        self._footprint = 0
+        self._graphs: Any = None
+        self._tokenizer: Any = None
+        self._device: str | None = None
+        self._ids: dict[str, list[int]] = {}
+        self._ids_bytes = 0
+        self._ids_lock = threading.Lock()
+        self._suffix_ids: list[int] = []
+        self._escapes: list[str] = []
+        self._escape_starts: frozenset[str] = frozenset()
+
+    def load(self, device: str) -> None:
+        from transformers import AutoTokenizer
+
+        from sie_server.adapters import _qwen3_5_fast as fast
+
+        if not device.startswith("cuda"):
+            raise ValueError("The in-process label-token engine runs on CUDA devices only")
+        directory = resolve_checkpoint(self._model_name_or_path, revision=self._revision, allow_patterns=_FILES)
+        reserved = torch.cuda.memory_reserved(device)
+        install_transformers_security_fixes()
+        tokenizer = AutoTokenizer.from_pretrained(str(directory), local_files_only=True, trust_remote_code=False)
+        label_ids = self._config.token_ids(tokenizer)
+        self._label_ids = tuple(label_ids)
+        prefix, suffix = self._config.prompt_template.split(_TEXT, 1)
+        prefix_ids = tokenizer(prefix, add_special_tokens=False)["input_ids"] if prefix else []
+        self._suffix_ids = tokenizer(suffix, add_special_tokens=False)["input_ids"] if suffix else []
+        if self._max_prompt_tokens is not None and self._max_prompt_tokens <= len(prefix_ids) + len(self._suffix_ids):
+            raise ValueError("max_prompt_tokens must hold the whole prompt template and at least one token of text")
+        engine = fast.Engine(fast.Model(directory, label_ids, device, self._linear))
+        if self._lora_aliases:
+            self._slot_bytes = engine.m.enable_lora(self._max_loaded_loras, self._lora_rank)
+        escapes = [str(token) for token in tokenizer.all_special_tokens]
+        escapes.sort(key=len, reverse=True)
+        self._escapes, self._escape_starts = escapes, frozenset(token[0] for token in escapes if token)
+        self._engine, self._tokenizer, self._device = engine, tokenizer, device
+        self._graphs = None
+        row_limit = min(self._max_prompt_tokens or self._max_seq_length, self._max_seq_length)
+        with torch.inference_mode():
+            engine.prime(
+                max(row_limit, min(self._max_forward_tokens, max(self._graph_tokens, default=self._max_forward_tokens)))
+            )
+            if self._reuse_prefix:
+                engine.set_prefix(self._shared_prefix(tokenizer))
+        self._warm_up(tokenizer)
+        if self._graph_tokens:
+            sample = [
+                tokenizer.encode(
+                    self._config.prompt_template.replace(_TEXT, "warm up " * (i % 24)), add_special_tokens=False
+                )[:row_limit]
+                for i in range(512)
+            ]
+            graphs = fast.PackedGraphs(engine, self._graph_tokens, row_limit, engine.m.head.device)
+            with torch.inference_mode():
+                graphs.capture(sample)
+            self._graphs = graphs
+        self._footprint = torch.cuda.memory_reserved(device) - reserved
+
+    def memory_footprint(self) -> int:
+        """Device memory the load reserved: weights, LoRA slots, prefix state and CUDA graph pools."""
+        return self._footprint if self._engine is not None else 0
+
+    def unload(self) -> None:
+        with self._lora_lock:
+            self._lora_slots.clear()
+            self._leases.clear()
+            self._draining.clear()
+            self._lora_lock.notify_all()
+        with self._primed_lock:
+            self._primed.clear()
+        with self._ids_lock:
+            self._ids, self._ids_bytes = {}, 0
+        self._load_stream, self._footprint = None, 0
+        super().unload()
+
+    def _shared_prefix(self, tokenizer: Any) -> list[int]:
+        """Leading token ids that the template gives every prompt, judged on very different texts.
+
+        The engine reuses them only for rows that start with them, so a wrong guess costs speed, not results.
+        """
+        probes = ("a", "1", "!", " ", "\n", "Hello world", "你好", "\U0001f600", "x" * 64, "")
+        encoded = tokenizer([self._render(probe) for probe in probes], add_special_tokens=False)["input_ids"]
+        common = list(encoded[0])
+        for ids in encoded[1:]:
+            size = 0
+            while size < min(len(common), len(ids)) and common[size] == ids[size]:
+                size += 1
+            common = common[:size]
+        limit = min(self._max_prompt_tokens or self._max_seq_length, self._max_seq_length)
+        return common[: limit - 1]
+
+    def _warm_up(self, tokenizer: Any) -> None:
+        """Run one forward per power-of-two token count, so kernel autotuning happens at load, not on a request."""
+        limit = min(self._max_prompt_tokens or self._max_seq_length, self._max_seq_length)
+        rows = [
+            tokenizer.encode(self._config.prompt_template.replace(_TEXT, "warm up " * words), add_special_tokens=False)
+            for words in (2, 10, 20, 40, 80)
+        ]
+        rows = [row[:limit] for row in rows]
+        bucket = 16
+        while bucket // 2 < self._max_forward_tokens:
+            target = min(bucket, self._max_forward_tokens)
+            for mixed in (True, False):
+                batch, used = [], 0
+                for i in itertools.count():
+                    row = rows[i % len(rows)] if mixed else rows[0]
+                    if used + len(row) > target:
+                        break
+                    batch.append(row)
+                    used += len(row)
+                self.label_logits(batch or [rows[0][:target]])
+            bucket *= 2
+        torch.cuda.synchronize()
+
+    def extract_items_share_batches(self) -> bool:
+        """An ``extract`` batch is one forward of short rows that answers every item at once."""
+        return True
+
+    def supports_lora(self) -> bool:
+        return bool(self._lora_aliases)
+
+    def supports_hot_lora_reload(self) -> bool:
+        return bool(self._lora_aliases)
+
+    def max_loras_per_batch(self) -> int | None:
+        """Every row carries its own adapter slot, so a batch can use every slot and the base model."""
+        return self._max_loaded_loras + 1 if self._lora_aliases else None
+
+    def extract_groups_share_one_call(self) -> bool:
+        """One forward answers every configuration of a batch, each row with its own adapter."""
+        return True
+
+    def lora_runtime_config(self) -> LoraRuntimeConfig | None:
+        if not self._lora_aliases:
+            return None
+        return LoraRuntimeConfig(dict(self._lora_aliases), frozenset(), frozenset(), self._max_loaded_loras)
+
+    def _lora_source(self, name: str) -> str:
+        source = self._lora_aliases.get(name, name)
+        if source not in self._lora_revisions:
+            raise LoraUnavailableError("LoRA is not declared for this profile")
+        return source
+
+    def fetch_lora(self, lora_path: str, revision: str | None = None) -> str:
+        canonical = self._lora_source(lora_path)
+        pinned = self._lora_revisions[canonical]
+        if revision is not None and revision != pinned:
+            raise ValueError("LoRA revision differs from the declared source")
+        return str(resolve_lora_source(canonical, pinned, optional=_HEAD_FILES))
+
+    def load_lora(self, lora_path: str, revision: str | None = None, *, source: str | None = None) -> int:
+        """Write a declared adapter into a free slot while the model serves; returns the bytes one slot holds.
+
+        The file is read before any lock. A free slot is read by no row once the forwards queued before it was freed
+        have run, so the copy and the slot's prefix state run on their own stream while recorded graphs keep
+        replaying, and the slot is published only when they are done.
+        """
+        self._check_decision_loaded()
+        canonical = self._lora_source(lora_path)
+        directory = Path(source if source is not None else self.fetch_lora(canonical, revision))
+        engine = self._engine
+        head = None
+        present = [(directory / name).is_file() for name in _HEAD_FILES]
+        if any(present) and not all(present):
+            raise ValueError("An adapter's head.pt needs its label_tokens.json, and the other way round")
+        if all(present):
+            weight = torch.load(directory / "head.pt", map_location="cpu", weights_only=True)["weight"]
+            order = json.loads((directory / "label_tokens.json").read_text())["label_token_ids"]
+            if sorted(order) != sorted(self._label_ids) or tuple(weight.shape) != (len(order), engine.m.head.shape[1]):
+                raise ValueError("The adapter's head.pt and label_tokens.json do not match this model's labels")
+            head = weight[[order.index(token) for token in self._label_ids]]
+        blocks = engine.m.read_lora(directory)
+        with self._load_lock:
+            with self._lora_lock:
+                self._lora_lock.wait_for(lambda: canonical not in self._draining)
+                resident = canonical in self._lora_slots
+                free = sorted(set(range(self._max_loaded_loras)) - set(self._lora_slots.values()))
+            if not resident:
+                if not free:
+                    raise ValueError("LoRA slots are full; evict before attaching")
+                device = engine.m.head.device
+                if self._load_stream is None:
+                    self._load_stream = torch.cuda.Stream(device=device)
+                stream = self._load_stream
+                with self._graph_lock, self._launch_lock:
+                    stream.wait_stream(torch.cuda.current_stream(device))
+                with self._launch_lock, torch.inference_mode(), torch.cuda.stream(stream):
+                    engine.m.place_lora(free[0], blocks, head)
+                    if self._reuse_prefix:
+                        engine.refresh_prefix(free[0])
+                stream.synchronize()
+                with self._lora_lock:
+                    self._lora_slots[canonical] = free[0]
+        return self._slot_bytes
+
+    def unload_lora(self, lora_name: str) -> None:
+        """Free an adapter's slot once the calls that leased it return; new calls are refused meanwhile."""
+        canonical = self._lora_source(lora_name)
+        with self._lora_lock:
+            if canonical not in self._lora_slots:
+                raise LoraUnavailableError("Runtime LoRA is not resident")
+            if canonical in self._draining:
+                raise LoraUnavailableError("Runtime LoRA is already being evicted")
+            self._draining.add(canonical)
+            try:
+                if not self._lora_lock.wait_for(lambda: not self._leases.get(canonical), timeout=_DRAIN_S):
+                    raise TimeoutError("Active LoRA requests did not drain before eviction")
+                del self._lora_slots[canonical]
+            finally:
+                self._draining.discard(canonical)
+                self._lora_lock.notify_all()
+
+    def set_active_lora(self, lora_name: str | None) -> None:
+        """Check that ``lora_name`` can be selected now; each call selects its own adapter."""
+        if lora_name is not None:
+            with self._lease(lora_name):
+                pass
+
+    @contextlib.contextmanager
+    def _lease(self, name: str | None) -> Iterator[int | None]:
+        """Hold ``name``'s slot (None for the base model) until the block ends, so it is not evicted under a call."""
+        if name is None:
+            yield None
+            return
+        if not self._lora_aliases:
+            raise InvalidInputError("This model serves no LoRA adapters")
+        try:
+            canonical = self._lora_source(name)
+        except LoraUnavailableError as error:
+            raise InvalidInputError(str(error)) from error
+        with self._lora_lock:
+            slot = self._lora_slots.get(canonical)
+            if slot is None or canonical in self._draining:
+                raise LoraUnavailableError("The declared LoRA is loading or draining; retry the request")
+            self._leases[canonical] = self._leases.get(canonical, 0) + 1
+        try:
+            yield slot
+        finally:
+            with self._lora_lock:
+                count = self._leases.pop(canonical, 0) - 1
+                if count > 0:
+                    self._leases[canonical] = count
+                self._lora_lock.notify_all()
+
+    def _split_lora(self, options: dict[str, Any] | None) -> tuple[str | None, dict[str, Any] | None]:
+        if not isinstance(options, dict):
+            return None, options
+        try:
+            selection, rest = split_lora_selection(options)
+        except InvalidLoraSelectionError as error:
+            raise InvalidInputError(str(error)) from error
+        return selection.value, rest
+
+    def prime_extract_groups(self, groups: Sequence[Mapping[str, Any]]) -> None:
+        """Score the rows of every configuration of one batch in one forward, each row with its own adapter.
+
+        Each configuration's output waits for the worker's own call with the same ``items``. A configuration whose
+        adapter cannot be leased, or that cannot be read, is left to that call, which reports it.
+        """
+        with contextlib.ExitStack() as leases:
+            plans = []
+            for group in groups:
+                try:
+                    name, options = self._split_lora(group.get("options"))
+                    slot = leases.enter_context(self._lease(name))
+                    call = self._plan(
+                        group["items"],
+                        group.get("labels"),
+                        group.get("output_schema"),
+                        group.get("instruction"),
+                        options,
+                    )
+                except (InvalidInputError, LoraUnavailableError):
+                    continue
+                plans.append((group["items"], call, -1 if slot is None else slot))
+            if len(plans) < 2:
+                return
+            rows = [row for _items, call, _slot in plans for row in call.rows]
+            slots = [slot for _items, call, slot in plans for _row in call.rows]
+            logits = self.label_logits(rows, slots if any(slot >= 0 for slot in slots) else None).float().cpu()
+            start = 0
+            for items, call, _slot in plans:
+                output = self._answer_call(call, logits[start : start + len(call.rows)])
+                start += len(call.rows)
+                with self._primed_lock:
+                    if len(self._primed) >= _MAX_PRIMED:
+                        self._primed.clear()
+                    self._primed[id(items)] = (items, output)
+
+    def _check_decision_loaded(self) -> None:
+        if self._engine is None or self._tokenizer is None:
+            raise RuntimeError(ERR_NOT_LOADED)
+
+    def _parse_questions(self, schema: dict[str, Any] | None) -> tuple[Question, ...]:
+        return self._config.parse_questions(schema)
+
+    def _extract_questions(
+        self,
+        labels: list[str] | None,
+        output_schema: dict[str, Any] | None,
+        instruction: str | None,
+        options: dict[str, Any] | None,
+    ) -> tuple[Question, ...]:
+        """Classification labels name the model's own labels: one predicate each, at its position."""
+        if labels is None:
+            return super()._extract_questions(labels, output_schema, instruction, options)
+        if output_schema is not None:
+            raise InvalidInputError("Supply either classification labels or typed output_schema questions")
+        if not isinstance(labels, list) or not labels:
+            raise InvalidInputError(f"Classification requires 1 to {MAX_LABELS} of the model's labels")
+        rest = dict(options) if isinstance(options, dict) else options
+        if isinstance(rest, dict):
+            multi_label = rest.pop("multi_label", True)
+            if not isinstance(multi_label, bool):
+                raise InvalidInputError("multi_label must be a boolean")
+            if multi_label is False and len(labels) > 1:
+                raise InvalidInputError("This model scores each label on its own; it has no exclusive choice")
+            if "hypothesis_template" in rest:
+                raise InvalidInputError("This model scores its own labels and reads no hypothesis_template")
+        named = {str(index): {"type": "noul", "name": label} for index, label in enumerate(labels)}
+        return super()._extract_questions(None, named, instruction, rest)
+
+    def _render(self, state: Any) -> str:
+        if not isinstance(state, str):
+            raise InvalidInputError("This model reads one text, not messages or a JSON state")
+        if self._max_prompt_tokens is not None:
+            state = state[: _CHARS_PER_TOKEN_BOUND * self._max_prompt_tokens]
+        if any(char in state for char in self._escape_starts):
+            state = neutralize(state, self._escapes)
+        return self._config.prompt_template.replace(_TEXT, state)
+
+    def _encode(self, prompts: Sequence[str]) -> list[list[int]]:
+        """Token ids of rendered prompts, cut to ``max_prompt_tokens``; cached so the cost hook's work is reused.
+
+        Only tokenizing takes the tokenizer lock: the inference thread finds its prompts cached by the cost hook and
+        must not queue behind request threads that are tokenizing new ones. Rows that ``extract`` refuses are not
+        cached, and the cache keeps at most ``_ID_CACHE_BYTES`` of prompts and ids, oldest dropped first.
+        """
+        cache = self._ids
+        found = [cache.get(p) for p in prompts]
+        missing = list(dict.fromkeys(p for p, ids in zip(prompts, found, strict=True) if ids is None))
+        fresh: dict[str, list[int]] = {}
+        if missing:
+            with self._tokenizer_guard():
+                encoded = self._tokenizer(missing, add_special_tokens=False)["input_ids"]
+            fresh = {prompt: self._cut(ids) for prompt, ids in zip(missing, encoded, strict=True)}
+            with self._ids_lock:
+                cache = self._ids
+                for prompt, ids in fresh.items():
+                    if 0 < len(ids) <= self._max_seq_length and prompt not in cache:
+                        cache[prompt] = ids
+                        self._ids_bytes += _cached_bytes(prompt, ids)
+                if self._ids_bytes > _ID_CACHE_BYTES:
+                    for prompt in list(cache):
+                        if self._ids_bytes <= _ID_CACHE_BYTES // 2:
+                            break
+                        self._ids_bytes -= _cached_bytes(prompt, cache.pop(prompt))
+        return [fresh[p] if ids is None else ids for p, ids in zip(prompts, found, strict=True)]
+
+    def _cut(self, ids: list[int]) -> list[int]:
+        limit = self._max_prompt_tokens
+        if limit is None or len(ids) <= limit:
+            return ids
+        return ids[: limit - len(self._suffix_ids)] + self._suffix_ids
+
+    def _item_rows(self, index: int, item: Item, questions: tuple[Question, ...]) -> list[Row]:
+        ids = self._encode([self._render(self._raw_state(item))])[0]
+        if not ids:
+            raise InvalidInputError("The rendered decision prompt is empty")
+        return [Row(index, questions, {"input_ids": torch.tensor(ids, dtype=torch.long)})]
+
+    def extract_item_costs(self, items: list[Item], **kwargs: Any) -> list[int] | None:
+        """Prompt tokens per item; tokenizing here, off the inference thread, fills the cache ``extract`` reads."""
+        try:
+            self._check_decision_loaded()
+        except RuntimeError:
+            return super().extract_item_costs(items, **kwargs)
+        prompts: list[str | None] = []
+        for item in items:
+            try:
+                prompts.append(self._render(self._raw_state(item)))
+            except (InvalidInputError, InputTooLongError):
+                prompts.append(None)
+        encoded = iter(self._encode([p for p in prompts if p is not None]))
+        return [MAX_ITEM_TOKENS * 4 if prompt is None else len(next(encoded)) for prompt in prompts]
+
+    def label_logits(self, rows: Sequence[Sequence[int]], slots: Sequence[int] | None = None) -> torch.Tensor:
+        """Label logits ``[len(rows), labels]`` for token rows, in forwards of at most ``max_forward_tokens``.
+
+        Rows run longest first, so the longest recurrences start first in every forward. With ``slots`` (a LoRA slot,
+        or -1 for the base model, per row) rows run by delta-rule length group, then slot, then longest first.
+        """
+        from sie_server.adapters._qwen3_5_fast import group_of
+
+        self._check_decision_loaded()
+        if not rows:
+            return torch.empty(0, len(self._config.tokens))
+        if slots is None:
+            order = sorted(range(len(rows)), key=lambda i: -len(rows[i]))
+        else:
+            order = sorted(range(len(rows)), key=lambda i: (-group_of(len(rows[i])), slots[i], -len(rows[i])))
+        limit = min(self._max_forward_tokens, getattr(self._graphs, "largest", self._max_forward_tokens))
+        out: list[torch.Tensor] = []
+        chunk: list[Sequence[int]] = []
+        owners: list[int] = []
+        used = 0
+        with torch.inference_mode():
+            for i in [*order, None]:
+                row = rows[i] if i is not None else None
+                if i is not None and row is not None and (not chunk or used + len(row) <= limit):
+                    chunk.append(row)
+                    owners.append(i)
+                    used += len(row)
+                    continue
+                adapters = None if slots is None else [slots[j] for j in owners]
+                logits = None
+                if self._graphs is not None:
+                    with self._graph_lock:
+                        logits = self._graphs.run(chunk, adapters)
+                        logits = logits.clone() if logits is not None else None
+                if logits is None:
+                    with self._launch_lock:
+                        logits = self._engine.run_exact(chunk, adapters)
+                out.append(logits)
+                chunk, owners, used = ([row], [i], len(row)) if row is not None and i is not None else ([], [], 0)
+            logits = torch.cat(out)
+            inverse = torch.empty(len(order), dtype=torch.long)
+            inverse[torch.tensor(order, dtype=torch.long)] = torch.arange(len(order))
+            return logits[inverse.to(logits.device)]
+
+    def _forward(self, rows: list[Row]) -> list[list[float]]:
+        logits = self.label_logits([row.inputs["input_ids"].tolist() for row in rows])
+        probabilities = self._config.probabilities(logits).cpu().tolist()
+        index = {name: i for i, name in enumerate(self._config.names)}
+        result = []
+        for row, values in zip(rows, probabilities, strict=True):
+            for question in row.questions:
+                p = values[index[question.source["name"]]]
+                result.append([1.0 - p, p])
+        return result
+
+    def _plan(
+        self,
+        items: list[Item],
+        labels: list[str] | None,
+        output_schema: dict[str, Any] | None,
+        instruction: str | None,
+        options: dict[str, Any] | None,
+    ) -> _Call:
+        """Questions, token rows and per-item errors of one ``extract`` call, before any forward."""
+        self._check_decision_loaded()
+        call = _Call(self._extract_questions(labels, output_schema, instruction, options), len(items), labels)
+        valid, prompts = [], []
+        for index, item in enumerate(items):
+            try:
+                prompts.append(self._render(self._raw_state(item)))
+                valid.append(index)
+            except InputTooLongError as exc:
+                call.errors[index] = ExtractItemError(code=ErrorCode.INPUT_TOO_LONG.value, message=str(exc))
+            except InvalidInputError as exc:
+                call.errors[index] = ExtractItemError(code=ErrorCode.INVALID_INPUT.value, message=str(exc))
+        for index, ids in zip(valid, self._encode(prompts), strict=True):
+            if not ids:
+                call.errors[index] = ExtractItemError(
+                    code=ErrorCode.INVALID_INPUT.value, message="The rendered decision prompt is empty"
+                )
+            elif len(ids) > self._max_seq_length:
+                call.errors[index] = ExtractItemError(
+                    code=ErrorCode.INPUT_TOO_LONG.value,
+                    message="Decision rows exceed the token budget; no input was truncated",
+                )
+            else:
+                call.rows.append(ids)
+                call.owners.append(index)
+        return call
+
+    def _answer_call(self, call: _Call, logits: torch.Tensor | None) -> ExtractOutput:
+        data: list[dict[str, Any]] = [{} for _ in range(call.items)]
+        counts = [0] * call.items
+        if call.rows and logits is not None:
+            probabilities = self._config.probabilities(logits)
+            if not bool(torch.isfinite(probabilities).all()):
+                raise ValueError("Decision model returned an invalid probability distribution")
+            columns = [self._config.names.index(question.source["name"]) for question in call.questions]
+            values = probabilities[:, columns].cpu().tolist()
+            for index, ids, row in zip(call.owners, call.rows, values, strict=True):
+                counts[index] = len(ids)
+                data[index] = {
+                    question.id: {"type": "noul", "noul": p, "answer": p > 0.5, "confidence": max(p, 1.0 - p)}
+                    for question, p in zip(call.questions, row, strict=True)
+                }
+        return ExtractOutput(
+            entities=[[] for _ in range(call.items)],
+            classifications=None if call.labels is None else classifications(data, call.labels, call.questions),
+            data=data if call.labels is None else None,
+            errors=list(call.errors),
+            input_token_counts=counts,
+        )
+
+    def extract(
+        self,
+        items: list[Item],
+        *,
+        labels: list[str] | None = None,
+        output_schema: dict[str, Any] | None = None,
+        instruction: str | None = None,
+        options: dict[str, Any] | None = None,
+        prepared_items: list[Any] | None = None,
+    ) -> ExtractOutput:
+        """Score ``items`` with the adapter ``options["lora"]`` selects, held resident until the call returns."""
+        _ = prepared_items
+        with self._primed_lock:
+            primed = self._primed.pop(id(items), None)
+        if primed is not None and primed[0] is items:
+            return primed[1]
+        name, options = self._split_lora(options)
+        with self._lease(name) as slot:
+            call = self._plan(items, labels, output_schema, instruction, options)
+            logits = None
+            if call.rows:
+                logits = self.label_logits(call.rows, None if slot is None else [slot] * len(call.rows))
+            return self._answer_call(call, logits)
+
+
+class _Call:
+    """One ``extract`` call's questions, token rows (with the items they answer) and per-item errors."""
+
+    def __init__(self, questions: tuple[Question, ...], items: int, labels: list[str] | None = None) -> None:
+        self.questions, self.items, self.labels = questions, items, labels
+        self.rows: list[list[int]] = []
+        self.owners: list[int] = []
+        self.errors: list[ExtractItemError | None] = [None] * items
