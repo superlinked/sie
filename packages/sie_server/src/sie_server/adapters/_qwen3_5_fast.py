@@ -48,19 +48,6 @@ _UNSUPPORTED_LORA = (
     "rank_pattern",
     "alpha_pattern",
 )
-# Above this many rows the LoRA output is added in the GEMM's epilogue; up to it, the LoRA input projection runs on
-# a side stream beside the GEMM and the output is added after it.
-_LORA_FUSED_MIN_ROWS = 512
-_SIDE: dict[int, torch.cuda.Stream] = {}
-
-
-def _side_stream(device: torch.device) -> torch.cuda.Stream:
-    index = device.index if device.index is not None else torch.cuda.current_device()
-    if index not in _SIDE:
-        _SIDE[index] = torch.cuda.Stream(device=index)
-    return _SIDE[index]
-
-
 FILLER = 16
 GROUPS = (16, 32)
 _CONV_BLOCK = 64
@@ -113,18 +100,8 @@ class Linear:
         if rows is not None and self.lora_a is not None and self.lora_b is not None:
             from sie_server.adapters import _lora_triton
 
-            if xq.shape[0] > _LORA_FUSED_MIN_ROWS:
-                h = _lora_triton.shrink((xq, xs), self.lora_a, rows)
-                return _lora_triton.matmul_lora(xq, xs, self.qweight, self.scale, h, self.lora_b, rows)
-            main = torch.cuda.current_stream(xq.device)
-            side = _side_stream(xq.device)
-            side.wait_stream(main)
-            with torch.cuda.stream(side):
-                h = _lora_triton.shrink((xq, xs), self.lora_a, rows)
-            y = _fp8_triton.matmul(xq, xs, self.qweight, self.scale)
-            main.wait_stream(side)
-            h.record_stream(main)
-            return _lora_triton.expand(y, h, self.lora_b, rows)
+            h = _lora_triton.shrink((xq, xs), self.lora_a, rows)
+            return _lora_triton.matmul_lora(xq, xs, self.qweight, self.scale, h, self.lora_b, rows)
         return _fp8_triton.matmul(xq, xs, self.qweight, self.scale)
 
 

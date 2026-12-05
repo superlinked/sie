@@ -6,9 +6,8 @@
 Every row carries an adapter slot, or -1 for none. ``shrink`` computes ``x @ A[slot].T`` per row as partial sums over
 slices of ``K``; ``matmul_lora`` adds the partials and then ``h @ B[slot].T`` in the GEMM's epilogue, so the output is
 written once and results do not depend on scheduling. Every kernel visits only the slots present in its row tile,
-so rows grouped by slot keep that to one or two, and within one forward size a row's arithmetic does not depend on
-the other rows of its tile or batch. Across sizes it can: ``expand`` adds to the GEMM's bf16 output, the epilogue
-before rounding, and the GEMM's tile follows the row count.
+so rows grouped by slot keep that to one or two, and a row's arithmetic does not depend on the other rows of its
+tile or batch, or on the row count that picks the GEMM's tile.
 """
 
 from __future__ import annotations
@@ -67,7 +66,7 @@ def shrink(
 ) -> torch.Tensor:
     """Partial sums ``[K / slice, M, R]`` float32 of each row of ``x`` times ``A[slot].T`` (``a_pool [S, R, K]``),
     zero for rows of a slotted tile whose slot is -1 and unwritten for tiles without any slot (readers mask by slot).
-    ``matmul_lora`` and ``expand`` add the slices up.
+    ``matmul_lora`` adds the slices up.
     """
     xq, xs = x if isinstance(x, tuple) else (x.contiguous(), None)
     m, k = xq.shape
@@ -153,41 +152,6 @@ def _matmul_lora(
             out += tl.dot(tl.where((slot == s)[:, None], h, 0.0).to(tl.bfloat16), lb)
             s = tl.min(tl.where(slot > s, slot, S), 0)
     tl.store(c_ptr + om[:, None] * N + on[None, :], out.to(tl.bfloat16), mask=(om[:, None] < M) & (on[None, :] < N))
-
-
-@triton.jit
-def _expand(y_ptr, h_ptr, lb_ptr, rows_ptr, M, N, S, PARTS, R: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr):
-    om = tl.program_id(0) * BM + tl.arange(0, BM)
-    on = tl.program_id(1) * BN + tl.arange(0, BN)
-    live = om < M
-    slot = tl.load(rows_ptr + om, mask=live, other=-1)
-    hi = tl.max(slot, 0)
-    if hi >= 0:
-        lo = tl.min(tl.where(slot >= 0, slot, S), 0)
-        orr = tl.arange(0, R)
-        h = tl.zeros((BM, R), dtype=tl.float32)
-        for part in range(PARTS):
-            h += tl.load(h_ptr + part * M * R + om[:, None] * R + orr[None, :], mask=(slot >= 0)[:, None], other=0.0)
-        acc = tl.zeros((BM, BN), dtype=tl.float32)
-        s = lo
-        while s <= hi:
-            lb = tl.load(lb_ptr + s * N * R + on[None, :] * R + orr[:, None], mask=on[None, :] < N, other=0.0)
-            acc += tl.dot(tl.where((slot == s)[:, None], h, 0.0).to(tl.bfloat16), lb)
-            s = tl.min(tl.where(slot > s, slot, S), 0)
-        mask = (slot >= 0)[:, None] & (on[None, :] < N)
-        ptrs = y_ptr + om[:, None] * N + on[None, :]
-        y = tl.load(ptrs, mask=mask, other=0.0).to(tl.float32)
-        tl.store(ptrs, (y + acc).to(tl.bfloat16), mask=mask)
-
-
-def expand(y: torch.Tensor, h: torch.Tensor, b_pool: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
-    """Add ``h @ B[slot].T`` to the rows of ``y [M, N]`` (bf16, in place) that carry a slot; ``h`` from ``shrink``."""
-    m, n = y.shape
-    slots, _, r = b_pool.shape
-    _expand[(triton.cdiv(m, _ROWS), triton.cdiv(n, 128))](
-        y, h, b_pool, rows, m, n, slots, h.shape[0], R=r, BM=_ROWS, BN=128, num_warps=4
-    )
-    return y
 
 
 def matmul_lora(

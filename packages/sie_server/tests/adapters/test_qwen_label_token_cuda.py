@@ -1,6 +1,6 @@
 """The in-process Qwen3.5 label-token engine on a tiny random checkpoint: the reference model's logits, LoRA slots
-against merged weights, rows that score the same whatever adapters share their forward, and the delta rule's closed
-form against a float64 recurrence.
+against merged weights, rows that score the same whatever adapters share their forward and whatever its size, and the
+delta rule's closed form against a float64 recurrence.
 """
 
 import itertools
@@ -341,6 +341,22 @@ def test_the_delta_rule_closed_form_stays_exact_when_keys_are_nearly_parallel(ie
         want = delta_rule(proj[start:end], conv_w, a_log, dt_bias, heads)
         errors.append(float((got[start:end].double() - want).norm() / want.norm()))
     assert max(errors) < (3e-3 if ieee else 1e-2), errors
+
+
+def test_a_row_scores_the_same_alone_and_in_a_forward_of_any_size(adapter, checkpoint):
+    rows = prompts(adapter, LENGTHS * 3)
+    a = slot(adapter, "a", checkpoint)
+    slots = [(a, -1)[index % 2] for index in range(len(rows))]
+    assert sum(map(len, rows)) > 1024
+    with torch.inference_mode():
+        together = adapter._engine.run_exact(rows, slots)
+        graphed = adapter.label_logits(rows, slots)
+        alone = torch.cat([adapter._engine.run_exact([row], [s]) for row, s in zip(rows, slots, strict=True)])
+        replayed = torch.cat([adapter.label_logits([row], [s]) for row, s in zip(rows, slots, strict=True)])
+
+    # Projections match bitwise at any row count; the float32 cuBLAS label readout does not.
+    torch.testing.assert_close(alone, together, rtol=0, atol=1e-5)
+    torch.testing.assert_close(replayed, graphed, rtol=0, atol=1e-5)
 
 
 @pytest.mark.parametrize("quant", [False, True])
