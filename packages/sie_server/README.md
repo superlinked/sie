@@ -695,8 +695,17 @@ not fit whole with `options={"overflow_policy": "error"}`, returns a per-item
 label-token checkpoints, the contract of the SGLang label-token adapter, in the
 server process on CUDA (transformers5 bundle). A label-token checkpoint is a
 Qwen3.5 causal LM fine-tuned so that the logits of label tokens after a fixed
-prompt score its policies, usually with a `none` label. Every question about
-every item of a batch is answered from one forward.
+prompt score its policies, usually with a `none` label. Every question about an
+item is answered from one forward of its row. A batch whose rows hold more than
+`max_forward_tokens` runs in several forwards; no item is cut or refused for it.
+On `/v1/extract`, `labels` name the model's own labels and return
+`classifications`, as on the SGLang adapter.
+
+Unlike the SGLang adapter, this one reads no `decision_config.json`:
+calibration comes from the YAML alone, answers carry no `version`, and there
+are no `segments`, so every label is scored for every input and none is
+answered `not_applicable`. Serve a checkpoint that relies on that file with the
+SGLang adapter.
 
 ```yaml
 adapter_path: sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter
@@ -711,24 +720,33 @@ adapter_options:
     max_forward_tokens: 2048
     lora_paths:
       support: acme/support-lora
-    max_loaded_loras: 16
     lora_rank: 8
 ```
 
 `linear: fp8_triton` runs the projections in FP8 with per-channel weight and
 per-token activation scales (`bf16` is the default). `graph_tokens` records one
-CUDA graph per token bucket; a forward replays the smallest bucket that fits.
+CUDA graph per token bucket, each at most `max_forward_tokens`; a forward
+replays the smallest bucket that fits its rows. A forward that no bucket fits
+runs eagerly, its kernel launches holding the GIL: a row longer than the
+largest bucket, more rows than a bucket has slots, or, with `reuse_prefix`,
+rows that do not all start with the shared prefix. With `reuse_prefix: false`
+and `graph_tokens: [128]`, for example, a 200-token row runs eagerly.
 `reuse_prefix` (on by default) computes the prompt's leading tokens once at
 load and starts every row from their state.
 
 LoRA adapters of rank `lora_rank` load into one of `max_loaded_loras` fixed
-slots (at most 16) while the model serves. Recorded graphs read a slot in
+slots (at most 256) while the model serves. The server sets
+`max_loaded_loras` from its `max_loras_per_model` engine setting
+(`SIE_MAX_LORAS_PER_MODEL`, default 10), which replaces a value in the
+profile, so set that for the number of slots. Every slot is allocated on the
+device when the model loads. Recorded graphs read a slot in
 place, so loading or evicting an adapter records nothing again. A batch mixes
 every resident adapter and the base model, each row with its own, selected
 per request with `options.lora`. A row's result does not depend on which
-adapters the other rows of its forward use. An adapter directory may carry
-`head.pt` and `label_tokens.json` to replace the model's label rows for that
-adapter. Slots require `linear: fp8_triton` and plain PEFT LoRA weights of
+adapters the other rows of its forward use. An adapter may carry `head.pt` and
+`label_tokens.json`, both or neither, to replace the model's label rows for
+that adapter; they are fetched with its weights, at the same revision. Slots
+require `linear: fp8_triton` and plain PEFT LoRA weights of
 rank `lora_rank`, without DoRA, rsLoRA, rank or alpha patterns, saved
 modules, bias, or activated-LoRA invocation tokens.
 
