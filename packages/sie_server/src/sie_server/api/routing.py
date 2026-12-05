@@ -214,6 +214,11 @@ async def route_request(
     return ServingRoute(key=key)
 
 
+def check_remote_header(request: Request) -> None:
+    """Refuse an ``X-SIE-Remote`` value other than ``forbid`` for a request that routes nowhere."""
+    _remote_forbidden(request)
+
+
 def _remote_forbidden(request: Request) -> bool:
     values = request.headers.getlist(REMOTE_HEADER)
     if not values:
