@@ -5,8 +5,11 @@ served alias and admit its source/revision before calling this load-time helper.
 It has no PEFT, GLiNER or model-runtime dependency.
 """
 
+import os
 from pathlib import Path
 
+import huggingface_hub
+from huggingface_hub.errors import EntryNotFoundError, LocalEntryNotFoundError
 from huggingface_hub.utils import validate_repo_id
 from sie_sdk.cache import ensure_model_cached, get_cache_config
 
@@ -33,6 +36,23 @@ def _check_files(directory: Path, *, repo_root: Path | None = None, optional: tu
     return directory
 
 
+def _fetch_unsettled(source: str, revision: str, repository: Path, optional: tuple[str, ...], cache: Path) -> None:
+    for filename in optional:
+        if any(
+            path.is_symlink() or path.exists()
+            for path in (repository / "snapshots" / revision / filename, repository / ".no_exist" / revision / filename)
+        ):
+            continue
+        try:
+            huggingface_hub.hf_hub_download(
+                source, filename, revision=revision, cache_dir=str(cache), token=os.environ.get("HF_TOKEN")
+            )
+        except EntryNotFoundError as error:
+            # LocalEntryNotFoundError, a subclass, means the Hub was not reached: the file is not known to be absent.
+            if isinstance(error, LocalEntryNotFoundError):
+                raise
+
+
 def _check_repository(repository: Path) -> None:
     # The configured cache root may intentionally be a symlink; it is already
     # canonicalized. Derived repositories and layout directories may not alias
@@ -45,8 +65,9 @@ def _check_repository(repository: Path) -> None:
 def resolve_lora_source(source: str, revision: str | None = None, *, optional: tuple[str, ...] = ()) -> Path:
     """Return the admitted two-file adapter from local, cluster or allowed Hub storage.
 
-    ``optional`` names further files of the adapter: a Hub download fetches those the revision has, and
-    each one present passes the same ownership checks as the adapter weights.
+    ``optional`` names further files of the adapter: with Hub fallback, those the cached revision neither
+    holds nor is recorded by the Hub cache to lack are fetched from that revision, and each one present
+    passes the same ownership checks as the adapter weights.
 
     Explicit local directories (including a selected root symlink) are supported
     without a Hub revision. Hub pins must be immutable commits. An unpinned Hub
@@ -102,4 +123,6 @@ def resolve_lora_source(source: str, revision: str | None = None, *, optional: t
     directory = repository / "snapshots" / revision
     if directory.resolve() != directory:
         raise ValueError("LoRA snapshot cannot alias another revision or repository")
+    if config.hf_fallback:
+        _fetch_unsettled(source, revision, repository, optional, config.local_cache)
     return _check_files(directory, repo_root=repository, optional=optional)
