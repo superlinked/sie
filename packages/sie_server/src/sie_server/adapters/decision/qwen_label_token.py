@@ -18,12 +18,14 @@ Model YAML (``adapter_options.loadtime``): ``prompt_template``, ``labels``, ``no
   bucket and replays the smallest that fits (for example 128 to 2,048 by 128); empty runs eager forwards, whose
   kernel launches hold the GIL;
 - ``max_forward_tokens``: tokens per forward;
-- ``lora_paths`` (with ``lora_revisions``, ``max_loaded_loras`` up to 16 and ``lora_rank``): declared PEFT adapters
+- ``lora_paths`` (with ``lora_revisions``, ``max_loaded_loras`` up to 256 and ``lora_rank``): declared PEFT adapters
   of that rank that a request selects with its LoRA option (``fp8_triton`` only). Each resident adapter has a slot
   that loading writes in place while the model serves, so the recorded graphs serve it without being recorded again;
   rows of different adapters share one forward, each with the result it has alone in a forward of the same size. A
   ``head.pt`` beside the adapter
-  weights (rows in its ``label_tokens.json`` order) replaces the label rows for that adapter.
+  weights (rows in its ``label_tokens.json`` order) replaces the label rows for that adapter. The model allocates
+  every slot on the device when it loads, so its memory grows with ``max_loaded_loras``: each slot holds an adapter's
+  projections, its label rows and its state for the shared prompt prefix (about 90 MB at rank 8 on Qwen3.5-9B).
 """
 
 from __future__ import annotations
@@ -54,7 +56,9 @@ from sie_server.types.lora import InvalidLoraSelectionError, split_lora_selectio
 from sie_server.types.responses import ErrorCode
 
 MAX_LABELS = 255
-MAX_LORA_SLOTS = 16
+# The LoRA kernels address a slot's weights with 32-bit offsets; 256 slots keep every Qwen3.5 dense projection's pool
+# in range up to lora_rank 64.
+MAX_LORA_SLOTS = 256
 _TEXT = "{text}"
 _FILES = (
     "config.json",

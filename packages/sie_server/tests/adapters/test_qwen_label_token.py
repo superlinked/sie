@@ -175,7 +175,7 @@ def _groups(texts_by_lora):
     [
         ({"linear": "fp8"}, "linear"),
         ({"linear": "bf16", "lora_paths": {"a": "acme/a"}}, "fp8_triton"),
-        ({"linear": "fp8_triton", "lora_paths": {"a": "acme/a"}, "max_loaded_loras": 17}, "max_loaded_loras"),
+        ({"linear": "fp8_triton", "lora_paths": {"a": "acme/a"}, "max_loaded_loras": 257}, "max_loaded_loras"),
         ({"linear": "fp8_triton", "lora_paths": {"a b": "acme/a"}}, "served names"),
         ({"linear": "fp8_triton", "lora_paths": {"a": "b", "b": "acme/b"}}, "shadow"),
         ({"max_seq_length": 512, "max_forward_tokens": 256}, "max_forward_tokens"),
@@ -225,6 +225,22 @@ def test_a_batch_may_mix_every_slot_and_the_base_model(cuda_free, checkpoint, tm
     assert adapter.extract_groups_share_one_call()
     assert adapter.extract_items_share_batches()
     assert adapter.lora_runtime_config().max_loaded == 4
+
+
+def test_sixty_four_resident_adapters_share_one_forward_with_the_base_model(cuda_free, checkpoint, tmp_path):
+    names = [f"p{index}" for index in range(65)]
+    adapter, engine, sources = loaded(checkpoint, tmp_path, loras=names, max_loaded_loras=64)
+    attach(adapter, sources, *names[:64])
+    texts_by_lora = [(name, ["hello"]) for name in names[:64]] + [(None, ["fine"])]
+
+    adapter.prime_extract_groups(_groups(texts_by_lora))
+
+    assert sorted(adapter._lora_slots.values()) == list(range(64))
+    assert _per_request_lora_limit(adapter) == 65
+    assert len(engine.calls) == 1
+    assert sorted(engine.calls[0][1]) == [-1, *range(64)]
+    with pytest.raises(ValueError, match="full"):
+        attach(adapter, sources, names[64])
 
 
 def test_a_cut_prompt_keeps_the_template_after_the_text(cuda_free, checkpoint, tmp_path):
