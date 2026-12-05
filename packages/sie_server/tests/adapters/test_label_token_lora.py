@@ -97,13 +97,15 @@ def loaded(checkpoint, monkeypatch, **options):
         prompt_template=TEMPLATE,
         labels=LABELS,
         none_label=" NONE",
-        lora_paths={"a": "acme/policy-a", "b": "acme/policy-b", "cold": "acme/policy-cold"},
-        preload_loras=["a", "b"],
         max_lora_rank=8,
         lora_target_modules=["all"],
-        max_loras_per_batch=3,
         mem_fraction_static=0.8,
-        **options,
+        **{
+            "lora_paths": {"a": "acme/policy-a", "b": "acme/policy-b", "cold": "acme/policy-cold"},
+            "preload_loras": ["a", "b"],
+            "max_loras_per_batch": 3,
+            **options,
+        },
     )
     engine = Engine(checkpoint)
     adapter._engine = SimpleNamespace(
@@ -417,3 +419,28 @@ def test_warmup_runs_every_batch_size_again_spread_over_the_loaded_loras(checkpo
     assert {name for payload in mixed for name in payload["lora_path"]} == {"a", "b"}
     assert all(len(set(payload["lora_path"])) <= adapter.max_loras_per_batch() for payload in mixed)
     assert mixed[-1]["lora_path"][:2] == ["a", "b"]
+
+
+def test_warmup_mixes_no_more_loras_than_one_engine_batch_takes(checkpoint, monkeypatch):
+    adapter, engine = loaded(checkpoint, monkeypatch, max_loras_per_batch=1)
+
+    adapter.warmup()
+
+    mixed = [payload for payload in engine.payloads if "lora_path" in payload]
+    assert mixed
+    assert all(len(set(payload["lora_path"])) == 1 for payload in mixed)
+
+
+def test_warmup_counts_aliases_of_one_lora_once_against_the_batch_limit(checkpoint, monkeypatch):
+    adapter, engine = loaded(
+        checkpoint,
+        monkeypatch,
+        lora_paths={"a": "acme/policy-a", "alias-a": "acme/policy-a", "b": "acme/policy-b"},
+        preload_loras=["a", "alias-a", "b"],
+        max_loras_per_batch=2,
+    )
+
+    adapter.warmup()
+
+    mixed = [payload for payload in engine.payloads if "lora_path" in payload]
+    assert len(set(mixed[-1]["lora_path"])) == 2

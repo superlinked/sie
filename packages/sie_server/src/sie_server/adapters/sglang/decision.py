@@ -302,7 +302,8 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
         runs one, which on a live worker stalls the first mixed traffic for seconds.
         Returns False, sending nothing, when no LoRA is loaded.
         """
-        names = tuple(self._lora.engine_name(name) for name in self._lora.available)[: self._lora.max_per_batch]
+        engine_names = dict.fromkeys(self._lora.engine_name(name) for name in self._lora.available)
+        names = tuple(engine_names)[: self._lora.max_per_batch]
         if not names:
             return False
         token = _ROW_LORAS.set(names)
