@@ -163,12 +163,18 @@ def score_confidence(probabilities: list[float]) -> float:
     return min(1.0, max(0.0, 1.0 - spread / even))
 
 
-def _invalid(message: str, loc: list[str | int]) -> HTTPException:
+# Worker failures a caller should retry; any other worker failure is terminal and outranks them.
+RETRYABLE_WORKER_CODES = frozenset(
+    {"RESOURCE_EXHAUSTED", "MODEL_LOADING", "LORA_LOADING", "QUEUE_FULL", "transport_failure"}
+)
+
+
+def _invalid(message: str, loc: list[str | int], code: str | None = None) -> HTTPException:
     """A 422 in FastAPI's validation-error shape, which System One clients parse."""
-    return HTTPException(
-        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-        detail=[{"type": "value_error", "loc": ["body", *loc], "msg": message}],
-    )
+    entry: dict[str, Any] = {"type": "value_error", "loc": ["body", *loc], "msg": message}
+    if code is not None:
+        entry["code"] = code
+    return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=[entry])
 
 
 def _is_decision_model(config: ModelConfig) -> bool:
@@ -177,13 +183,23 @@ def _is_decision_model(config: ModelConfig) -> bool:
     )
 
 
-def is_fixed_question_model(registry: Any, model: Any) -> bool:
-    """Whether ``model`` is a served decision model whose questions are fixed by its weights."""
+def fixed_question_labels(registry: Any, model: Any) -> tuple[str, ...] | None:
+    """The question names of a served decision model whose questions are fixed by its weights.
+
+    ``None`` for any other model, including one that is not served. The names are the
+    ``labels`` of the ``default`` profile, which decision requests run on, in their
+    configured order.
+    """
     if not isinstance(model, str) or not registry.has_model(model):
-        return False
-    return any(
-        profile.adapter_path in FIXED_QUESTION_ADAPTERS for profile in registry.get_config(model).profiles.values()
-    )
+        return None
+    config = registry.get_config(model)
+    if "default" not in config.profiles:
+        return None
+    default = config.resolve_profile("default")
+    if default.adapter_path not in FIXED_QUESTION_ADAPTERS:
+        return None
+    labels = default.loadtime.get("labels")
+    return tuple(labels) if isinstance(labels, Mapping) else ()
 
 
 def normalize_questions(questions: Mapping[str, Any]) -> dict[str, Any]:
@@ -305,20 +321,54 @@ def error_response(error: HTTPException) -> JSONResponse:
     return JSONResponse(status_code=error.status_code, content={"detail": detail}, headers=headers)
 
 
-def _item_error(result: Mapping[str, Any]) -> HTTPException | None:
-    """The 422 for an item the adapter refused (a state that does not fit, an unreadable state).
+def input_error(result: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The ``input_error`` answer of an item a fixed-question model could not read, if any.
 
-    The entry carries the adapter's code (``INPUT_TOO_LONG``, ``INVALID_INPUT``).
+    Such a model answers a refused item instead of failing it, so the item keeps its position
+    in a batch; the answer carries the refusal's ``code`` and ``message``.
+    """
+    data = result.get("data")
+    if not isinstance(data, Mapping):
+        return None
+    answers = [
+        answer for answer in data.values() if isinstance(answer, Mapping) and answer.get("type") == "input_error"
+    ]
+    # A refusal answer without an input code is a malformed reply, whichever question carries it.
+    supported = (ErrorCode.INPUT_TOO_LONG.value, ErrorCode.INVALID_INPUT.value)
+    return next((answer for answer in answers if answer.get("code") not in supported), None) or next(
+        iter(answers), None
+    )
+
+
+def _item_error(result: Mapping[str, Any]) -> tuple[HTTPException, str] | None:
+    """The 422 and its code for an item the adapter refused (a state that does not fit, an unreadable state).
+
+    The entry carries the adapter's code (``INPUT_TOO_LONG``, ``INVALID_INPUT``); a malformed refusal
+    answer is a 500 ``INTERNAL_ERROR``.
     """
     error = result.get("error")
+    answer = input_error(result)
+    # A refusal answer names the input fault it reports; anything else is a malformed reply, whatever
+    # error the item carries.
+    # The answer's own code; a nested envelope does not make an answer a refusal.
+    if answer is not None and answer.get("code") not in (
+        ErrorCode.INPUT_TOO_LONG.value,
+        ErrorCode.INVALID_INPUT.value,
+    ):
+        return HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"message": "model returned an invalid refusal answer", "code": ErrorCode.INTERNAL_ERROR.value},
+        ), ErrorCode.INTERNAL_ERROR.value
     if not isinstance(error, Mapping):
+        error = answer
+    if error is None:
         return None
     code = _error_code(error) or ErrorCode.INVALID_INPUT.value
     message = str(error.get("message", "the state could not be read"))
     return HTTPException(
         status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         detail=[{"type": "value_error", "loc": ["body", "state"], "msg": message, "code": code}],
-    )
+    ), code
 
 
 @router.post(
@@ -421,8 +471,9 @@ async def _system_one(
 
         output = cast("ExtractOutput", worker_result.output)
         result = ExtractHandler.format_output(output)[0]
-        if refusal := _item_error(result):
-            span.set_attribute("error", _error_code(result.get("error")) or ErrorCode.INVALID_INPUT.value)
+        if refused := _item_error(result):
+            refusal, code = refused
+            span.set_attribute("error", code)
             raise refusal
 
         data = result.get("data") or {}
@@ -459,3 +510,141 @@ async def _system_one(
         headers = ResponseBuilder.build_headers(timing)
         headers.update(route.headers())
         return JSONResponse(content=body.model_dump(), headers=headers)
+
+
+def _decision_config(http_request: Request, model: str, span: Any) -> Any:
+    """The config of ``model``, refusing a model that is absent or does not answer typed questions."""
+    registry = http_request.app.state.registry
+    ModelStateChecker(registry, model, span).check_exists()
+    config = registry.get_config(model)
+    if not _is_decision_model(config):
+        span.set_attribute("error", "unsupported_operation")
+        raise _invalid(
+            f"Model '{model}' does not answer typed questions. Use a decision model such as "
+            "fastino/GLiNER2.5-Decide or convaiinnovations/laya-typed-decisions.",
+            ["model"],
+        )
+    return config
+
+
+def check_decision_request(
+    http_request: Request, x_machine_profile: str | None, model: str, lora_fields: dict[str, Any]
+) -> None:
+    """Refuse what ``decision_extract`` refuses regardless of its items, for a request that dispatches none.
+
+    Raises:
+        HTTPException: A bad machine profile header, an unknown model, or an undeclared LoRA selector.
+    """
+    validate_machine_profile_header(x_machine_profile)
+    with tracer.start_as_current_span("decisions") as span:
+        span.set_attribute("model", model)
+        config = _decision_config(http_request, model, span)
+        resolve_runtime_options(config, {"overflow_policy": "error", **lora_fields}, span)
+
+
+async def decision_extract(
+    http_request: Request,
+    x_machine_profile: str | None,
+    model: str,
+    items: list[tuple[Item, list[str | int]]],
+    output_schema: dict[str, Any],
+    lora_fields: dict[str, Any],
+) -> tuple[list[dict[str, Any]], int | None, dict[str, str]]:
+    """Run one ``extract`` of several items with a decision model, as ``/v1/systemone`` runs one.
+
+    ``items`` pairs each item with the request location its size error names. Returns the
+    per-item results (an item the model refused carries its ``error``), the counted input
+    tokens and the response headers.
+
+    Raises:
+        HTTPException: A request the model cannot answer, or a failed inference.
+    """
+    validate_machine_profile_header(x_machine_profile)
+    check_sdk_version(http_request)
+
+    with tracer.start_as_current_span("decisions") as span:
+        span.set_attribute("model", model)
+        registry = http_request.app.state.registry
+        config = _decision_config(http_request, model, span)
+
+        # The request's own refusals come before an input's size, as on the gateway.
+        request_options = {"overflow_policy": "error", **lora_fields}
+        options = resolve_runtime_options(config, request_options, span)
+        for item, loc in items:
+            if size_error := item_size_error(item, "input"):
+                raise _invalid(size_error, loc, ErrorCode.INPUT_TOO_LONG.value)
+        route = await route_request(http_request, model, span, queued_items=len(items), request_options=request_options)
+        error_handler = InferenceErrorHandler(
+            model,
+            "extract",
+            span,
+            oom_retry_after_s=oom_retry_after_from_registry(registry),
+            profile="default",
+            item_count=len(items),
+        )
+        try:
+            worker_result = await _extract_via_worker(
+                registry, route.key, [item for item, _ in items], output_schema=output_schema, options=options
+            )
+        except QueueFullError as e:
+            raise error_handler.handle_queue_full(e) from e
+        except InputTooLongError as e:
+            raise error_handler.handle_input_too_long(e) from e
+        except ValueError as e:
+            raise error_handler.handle_value_error(e) from e
+        except Exception as e:
+            raise error_handler.handle_inference_error(e, "Decision") from e
+
+        output = cast("ExtractOutput", worker_result.output)
+        try:
+            results = ExtractHandler.format_output(output)
+        except (IndexError, KeyError, TypeError, ValueError) as e:
+            raise error_handler.handle_inference_error(e, "Decision") from e
+        if len(results) != len(items):
+            raise error_handler.handle_inference_error(
+                RuntimeError("model returned the wrong number of results"), "Decision"
+            )
+        failures = [(result.get("error"), input_error(result)) for result in results]
+        refused = [error or refusal for error, refusal in failures if (error or refusal) is not None]
+        # The failure the response reports: the first terminal worker error, else the first failure.
+        present = [(error, refusal) for error, refusal in failures if (error or refusal) is not None]
+        first = next(
+            (
+                (error, refusal)
+                for error, refusal in present
+                if error and _error_code(error) not in RETRYABLE_WORKER_CODES
+            ),
+            present[0] if present else None,
+        )
+        if first is not None:
+            error, refusal = first
+            input_codes = (ErrorCode.INPUT_TOO_LONG.value, ErrorCode.INVALID_INPUT.value)
+            if error is not None:
+                # A worker error keeps its code, so backpressure stays distinct from a failed inference.
+                code = _error_code(error) or "inference_error"
+            else:
+                # A refusal answer without an input code is malformed model output.
+                code = _error_code(refusal)
+                code = code if code in input_codes else "inference_error"
+            span.set_attribute("error", code)
+
+        counted_tokens = validated_total(output.input_token_counts, len(items))
+        if counted_tokens is None:
+            logger.warning("Model %s reported no input token count for a decision request", model)
+        timing = worker_result.timing
+        if worker_telemetry_enabled() and len(refused) < len(items):
+            worker_telemetry().item_completed(
+                operation="extract",
+                outcome="success",
+                model=model,
+                profile="default",
+                duration_s=timing.total_ms / 1000.0,
+                item_count=len(items) - len(refused),
+                tokenization_s=timing.tokenization_ms / 1000.0,
+                inference_s=timing.inference_ms / 1000.0,
+                postprocessing_s=timing.postprocessing_ms / 1000.0,
+                units={} if counted_tokens is None else {"input_tokens": counted_tokens},
+            )
+        headers = ResponseBuilder.build_headers(timing)
+        headers.update(route.headers())
+        return results, counted_tokens, headers

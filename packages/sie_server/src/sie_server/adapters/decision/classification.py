@@ -55,6 +55,7 @@ def classifications(
     independent = questions[0].kind == "noul"
     result: list[list[Classification]] = []
     for item in data:
+        # A label outside the item's segment is answered not_applicable and left out of its row.
         row = (
             [
                 Classification(
@@ -62,6 +63,7 @@ def classifications(
                     score=item[str(index)]["noul"] if independent else item["0"]["probabilities"][str(index)],
                 )
                 for index, label in enumerate(labels)
+                if not independent or item[str(index)].get("type") != "not_applicable"
             ]
             if item
             else []

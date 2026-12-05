@@ -590,6 +590,12 @@ pub(crate) enum RouteKind {
 #[derive(Clone, Copy)]
 pub(crate) struct CompatibilityRoute;
 
+/// Marks an inner extract whose items answer one request together: a failed
+/// item answers in its slot as its error, instead of being dropped from a 200
+/// or deciding the request here, so the caller weighs every item's outcome.
+#[derive(Clone, Copy)]
+pub(crate) struct WholeBatch;
+
 /// A request's route kind: a compatibility route when its wrapper marked it
 /// with [`CompatibilityRoute`], a native route otherwise.
 fn route_kind(extensions: &Extensions) -> RouteKind {
@@ -1794,6 +1800,84 @@ fn parse_profile_and_pool_overrides(
     })
 }
 
+/// The 503 a native route answers for a machine profile this cluster does
+/// not configure.
+fn gpu_not_configured_response(state: &AppState, gpu: &str) -> Response {
+    let mut m = Map::new();
+    m.insert("gpu".to_string(), json!(gpu));
+    m.insert(
+        "configured_gpu_types".to_string(),
+        json!(&state.config.configured_gpus),
+    );
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json_detail_merge(
+            err_code::GPU_NOT_CONFIGURED,
+            format!("GPU type '{gpu}' is not configured in this cluster."),
+            m,
+        )),
+    )
+        .into_response()
+}
+
+/// The 400 `endpoint` answers for an `X-SIE-Engine` that is not valid UTF-8 or
+/// names no known engine.
+fn engine_pin_refusal(headers: &HeaderMap, endpoint: &str) -> Option<Response> {
+    let message = match parse_engine_pin(headers) {
+        EnginePinParse::None | EnginePinParse::Some(_) => return None,
+        EnginePinParse::Unknown(raw) => format!(
+            "X-SIE-Engine value {:?} is not in {:?}",
+            raw,
+            crate::types::bundle::KNOWN_ENGINES
+        ),
+        EnginePinParse::InvalidUtf8 => {
+            "X-SIE-Engine header must be valid UTF-8 (got non-printable bytes)".to_string()
+        }
+    };
+    // Through endpoint_error_response, so `generate` gets the OpenAI shape
+    // instead of the native `detail` one (#1567).
+    Some(endpoint_error_response(
+        endpoint,
+        StatusCode::BAD_REQUEST,
+        err_code::INVALID_REQUEST,
+        oai_type::INVALID_REQUEST,
+        oai_code::INVALID_REQUEST,
+        None,
+        message,
+    ))
+}
+
+/// The routing refusal a native `endpoint` request for `model` gets before it
+/// is dispatched: the same resolver (engine pin, profile and pool headers,
+/// model pool, bundle), then an unconfigured profile and an unknown pool, for
+/// a route that answers without dispatching.
+pub(crate) async fn routing_refusal(
+    state: &AppState,
+    headers: &HeaderMap,
+    ext: &Extensions,
+    model: &str,
+    endpoint: &str,
+) -> Option<Response> {
+    let uri = compatibility_model_uri(endpoint, model).ok()?;
+    let routing = match resolve_routing(state, headers, ext, uri.path(), endpoint, None).await {
+        Ok(routing) => routing,
+        Err(response) => return Some(*response),
+    };
+    if !routing.gpu_configured {
+        return Some(gpu_not_configured_response(state, &routing.gpu));
+    }
+    if queue_pool_for_request(Some(&state.pool_manager), &routing.pool_name)
+        .await
+        .is_none()
+    {
+        return Some(build_pool_not_found_response_for_surface(
+            &normalize_pool_name(&routing.pool_name),
+            provisioning_surface_for_endpoint(endpoint),
+        ));
+    }
+    None
+}
+
 /// Resolve the machine-profile + pool routing carried by the request headers.
 ///
 /// Parses `X-SIE-MACHINE-PROFILE` (optionally a combined
@@ -2314,31 +2398,11 @@ async fn resolve_routing(
     let engine_pin = match parse_engine_pin(headers) {
         EnginePinParse::None => None,
         EnginePinParse::Some(eng) => Some(eng),
-        EnginePinParse::Unknown(raw) => {
-            use crate::types::bundle::KNOWN_ENGINES;
-            // Route through endpoint_error_response so `generate` (an OpenAI-
-            // envelope endpoint that also flows through here) gets the OpenAI
-            // shape instead of the native `detail` one. See #1567.
-            return Err(Box::new(endpoint_error_response(
-                endpoint,
-                StatusCode::BAD_REQUEST,
-                err_code::INVALID_REQUEST,
-                oai_type::INVALID_REQUEST,
-                oai_code::INVALID_REQUEST,
-                None,
-                format!("X-SIE-Engine value {:?} is not in {:?}", raw, KNOWN_ENGINES),
-            )));
-        }
-        EnginePinParse::InvalidUtf8 => {
-            return Err(Box::new(endpoint_error_response(
-                endpoint,
-                StatusCode::BAD_REQUEST,
-                err_code::INVALID_REQUEST,
-                oai_type::INVALID_REQUEST,
-                oai_code::INVALID_REQUEST,
-                None,
-                "X-SIE-Engine header must be valid UTF-8 (got non-printable bytes)",
-            )));
+        EnginePinParse::Unknown(_) | EnginePinParse::InvalidUtf8 => {
+            if let Some(refusal) = engine_pin_refusal(headers, endpoint) {
+                return Err(Box::new(refusal));
+            }
+            None
         }
     };
 
@@ -3426,21 +3490,7 @@ async fn proxy_request_inner(
     // configured set (see how `gpu_configured` is computed), so no outer
     // guard is needed.
     if !gpu_configured {
-        let mut m = Map::new();
-        m.insert("gpu".to_string(), json!(&gpu));
-        m.insert(
-            "configured_gpu_types".to_string(),
-            json!(&state.config.configured_gpus),
-        );
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json_detail_merge(
-                err_code::GPU_NOT_CONFIGURED,
-                format!("GPU type '{}' is not configured in this cluster.", gpu),
-                m,
-            )),
-        )
-            .into_response();
+        return gpu_not_configured_response(&state, &gpu);
     }
 
     let Some(work_publisher) = state.work_publisher.as_ref() else {
@@ -4212,7 +4262,7 @@ fn generation_token_cap_response(
 /// Measure decoded worker metadata, not the original MessagePack encoding.
 /// Python unpacking widens F32 to float/F64. Extensions have no stable encoded
 /// size under the worker's repr hook, so they retain local-only behavior.
-fn worker_metadata_encoded_size(metadata: &rmpv::Value) -> Option<usize> {
+pub(crate) fn worker_metadata_encoded_size(metadata: &rmpv::Value) -> Option<usize> {
     let mut stack = vec![metadata];
     let mut size = 0usize;
     let container_header = |len: usize| {
@@ -4620,20 +4670,14 @@ async fn queue_mode_proxy(
     }
 
     if matches!(endpoint, "encode" | "extract" | "score") {
-        if let Some((key, value)) = undeclared_lora_option(params.options.as_ref(), || {
-            state.model_registry.get_model_info(model)
-        }) {
-            return endpoint_error_response(
-                endpoint,
-                StatusCode::BAD_REQUEST,
-                err_code::INVALID_REQUEST,
-                oai_type::INVALID_REQUEST,
-                oai_code::UNKNOWN_LORA_ADAPTER,
-                Some(key),
-                format!(
-                    "'{key}' must name a LoRA adapter that model '{display_model}' declares; {value} is not one of them."
-                ),
-            );
+        if let Some(refusal) = undeclared_lora_refusal(
+            state,
+            endpoint,
+            model,
+            display_model,
+            params.options.as_ref(),
+        ) {
+            return refusal;
         }
     }
 
@@ -4932,30 +4976,41 @@ async fn queue_mode_proxy(
     let elapsed = start.elapsed();
     let use_msgpack = use_msgpack_out;
 
+    let errors: Vec<&publisher::WorkResult> = results.iter().filter(|r| !r.success).collect();
+    // A whole batch answers every item in its slot, a failed one as its error,
+    // and its caller decides the request from all of them at once.
+    let whole_batch =
+        request_extensions.get::<WholeBatch>().is_some() && !use_msgpack && !errors.is_empty();
+
     // A result that cannot fit the negotiated NATS payload ceiling means the
     // response is incomplete. Reject the whole request even when sibling items
     // succeeded; returning a shortened 200 would silently break positional and
     // id correspondence for multi-item encode calls.
-    if let Some(oversized) = result_payload_too_large_error(&results) {
+    if let Some(oversized) = (!whole_batch)
+        .then(|| result_payload_too_large_error(&results))
+        .flatten()
+    {
         let message = oversized
             .error
             .as_deref()
             .unwrap_or("Encoded worker result exceeds the transport limit");
         return build_result_payload_too_large_response(endpoint, message);
     }
-    if result_transport_failure_error(&results).is_some() {
+    if !whole_batch && result_transport_failure_error(&results).is_some() {
         return build_result_transport_failure_response(endpoint);
     }
 
     // Assemble response matching Python's envelope: {"model": "...", "items": [...]}
     let successful: Vec<&publisher::WorkResult> = results.iter().filter(|r| r.success).collect();
-    let errors: Vec<&publisher::WorkResult> = results.iter().filter(|r| !r.success).collect();
 
     // Input validation is request-wide: returning a partial 200 after one
     // malformed item would hide the caller-fixable error and make native and
     // local execution disagree. Only a homogeneous INVALID_INPUT failure set
     // is translated; mixed worker failures retain the existing error handling.
-    if let Some(message) = unanimous_worker_error_message(&errors, INVALID_INPUT_ERROR_CODE) {
+    if let Some(message) = (!whole_batch)
+        .then(|| unanimous_worker_error_message(&errors, INVALID_INPUT_ERROR_CODE))
+        .flatten()
+    {
         telemetry::record_rejected_request(
             state.demand_tracker.as_ref(),
             physical_lane,
@@ -4964,7 +5019,7 @@ async fn queue_mode_proxy(
         return build_invalid_input_response(&message);
     }
 
-    if successful.is_empty() && !errors.is_empty() {
+    if successful.is_empty() && !errors.is_empty() && !whole_batch {
         if let Some(code) = unanimous_client_error_code(&errors) {
             let first_msg = errors
                 .first()
@@ -5084,7 +5139,11 @@ async fn queue_mode_proxy(
 
     let status: u16 = 200;
 
-    let resp_body = build_queue_success_body(endpoint, display_model, &successful, use_msgpack);
+    let resp_body = if whole_batch {
+        whole_batch_body(display_model, &results, &successful)
+    } else {
+        build_queue_success_body(endpoint, display_model, &successful, use_msgpack)
+    };
 
     // §10 spine: emit at INFO so there is ONE greppable per-request success line
     // (carrying request_id) at the prod default RUST_LOG=info — the log anchor
@@ -6186,7 +6245,7 @@ pub(crate) fn worker_error_openai_type(code: &str) -> &'static str {
 /// (SIE-native [`build_retryable_error_response`]) paths — the two surfaces
 /// render the error body differently but agree on the retry semantics. Pairs
 /// with [`worker_error_http_status`] / [`worker_error_openai_type`].
-fn worker_error_retry_after(
+pub(crate) fn worker_error_retry_after(
     code: &str,
     worker_retry_after_s: Option<u16>,
 ) -> Option<(String, &'static str)> {
@@ -11120,15 +11179,19 @@ fn build_result_transport_failure_response(endpoint: &str) -> Response {
 /// the dedicated 503 + ``Retry-After`` contract that the SDK already
 /// understands. The set of codes that count as retryable here mirrors
 /// the SDK's auto-retry table — see ``sie_sdk.client._shared``.
+fn retryable_error_code(code: &str) -> Option<&'static str> {
+    match code {
+        RESOURCE_EXHAUSTED_ERROR_CODE => Some(RESOURCE_EXHAUSTED_ERROR_CODE),
+        MODEL_LOADING_ERROR_CODE => Some(MODEL_LOADING_ERROR_CODE),
+        LORA_LOADING_ERROR_CODE => Some(LORA_LOADING_ERROR_CODE),
+        QUEUE_FULL_ERROR_CODE => Some(QUEUE_FULL_ERROR_CODE),
+        _ => None,
+    }
+}
+
 fn unanimous_retryable_error_code(errors: &[&publisher::WorkResult]) -> Option<&'static str> {
     let first = errors.first()?.error_code.as_deref()?;
-    let canonical = match first {
-        RESOURCE_EXHAUSTED_ERROR_CODE => RESOURCE_EXHAUSTED_ERROR_CODE,
-        MODEL_LOADING_ERROR_CODE => MODEL_LOADING_ERROR_CODE,
-        LORA_LOADING_ERROR_CODE => LORA_LOADING_ERROR_CODE,
-        QUEUE_FULL_ERROR_CODE => QUEUE_FULL_ERROR_CODE,
-        _ => return None,
-    };
+    let canonical = retryable_error_code(first)?;
     if errors
         .iter()
         .all(|r| r.error_code.as_deref() == Some(canonical))
@@ -11418,6 +11481,30 @@ pub(crate) fn validate_lora_for_profile(
 /// selects a loaded LoRA, so a ``lora_paths`` served name and a
 /// ``runtime.lora`` also qualify. ``entry`` is called only when the options
 /// select a LoRA; a model it does not return is not checked.
+/// The 400 `endpoint` answers when `options` select a LoRA adapter that
+/// `model` does not declare.
+pub(crate) fn undeclared_lora_refusal(
+    state: &AppState,
+    endpoint: &str,
+    model: &str,
+    display_model: &str,
+    options: Option<&Value>,
+) -> Option<Response> {
+    let (key, value) =
+        undeclared_lora_option(options, || state.model_registry.get_model_info(model))?;
+    Some(endpoint_error_response(
+        endpoint,
+        StatusCode::BAD_REQUEST,
+        err_code::INVALID_REQUEST,
+        oai_type::INVALID_REQUEST,
+        oai_code::UNKNOWN_LORA_ADAPTER,
+        Some(key),
+        format!(
+            "'{key}' must name a LoRA adapter that model '{display_model}' declares; {value} is not one of them."
+        ),
+    ))
+}
+
 pub(crate) fn undeclared_lora_option(
     options: Option<&Value>,
     entry: impl FnOnce() -> Option<crate::types::model::ModelEntry>,
@@ -12096,6 +12183,43 @@ fn aggregate_result_usage(successful: &[&publisher::WorkResult]) -> Option<Value
         );
     }
     Some(Value::Object(usage))
+}
+
+/// A [`WholeBatch`] extract reply: every item in input order, a failed one as
+/// `{"error": {"code", "message"}}` in its slot.
+fn whole_batch_body(
+    model: &str,
+    results: &[publisher::WorkResult],
+    successful: &[&publisher::WorkResult],
+) -> Vec<u8> {
+    let mut ordered: Vec<&publisher::WorkResult> = results.iter().collect();
+    ordered.sort_by_key(|result| result.item_index);
+    let items: Vec<Value> = ordered
+        .into_iter()
+        .map(|result| {
+            if !result.success {
+                return json!({"error": {
+                    "code": result.error_code,
+                    "message": result.error,
+                    "retry_after_s": result.retry_after_s,
+                }});
+            }
+            match rmp_serde::from_slice::<rmpv::Value>(&result.result_msgpack) {
+                Ok(value) => rmpv_to_response_json(value),
+                Err(err) => result_decode_error_value(
+                    result,
+                    format!("failed to decode result_msgpack: {err}"),
+                ),
+            }
+        })
+        .collect();
+    let mut response = Map::new();
+    response.insert("model".to_string(), json!(model));
+    response.insert("items".to_string(), Value::Array(items));
+    if let Some(usage) = aggregate_result_usage(successful) {
+        response.insert("usage".to_string(), usage);
+    }
+    serde_json::to_vec(&response).unwrap_or_default()
 }
 
 fn build_queue_success_body(
