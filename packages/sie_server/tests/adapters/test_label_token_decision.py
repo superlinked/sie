@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import math
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -333,15 +334,48 @@ def test_one_engine_call_per_extract_batch_bounded_by_tokens(checkpoint, monkeyp
 
 
 def test_warmup_scores_every_batch_size_up_to_the_largest_forward(checkpoint, monkeypatch):
-    adapter, engine = loaded(checkpoint, monkeypatch)
+    adapter, engine = loaded(checkpoint, monkeypatch, max_concurrent_dispatch=1)
     row = len(checkpoint.tokenizer.encode(TEMPLATE.replace("{text}", "x"), add_special_tokens=False))
     adapter._max_forward_tokens = 5 * row
     adapter.warmup()
     assert [len(payload["input_ids"]) for payload in engine.payloads] == [1, 2, 3, 4, 5]
 
 
+def test_warmup_ends_with_overlapping_calls_at_the_dispatch_width(checkpoint, monkeypatch):
+    adapter, engine = loaded(checkpoint, monkeypatch, max_concurrent_dispatch=3)
+    row = len(checkpoint.tokenizer.encode(TEMPLATE.replace("{text}", "x"), add_special_tokens=False))
+    adapter._max_forward_tokens = 2 * row
+    post = engine.post
+    together = threading.Barrier(3, timeout=10)
+    overlapping = []
+
+    def record(url, *, json, timeout):
+        if len(engine.payloads) >= 2:
+            # Each overlap round's calls are all in flight before any is answered.
+            overlapping.append(together.wait())
+        return post(url, json=json, timeout=timeout)
+
+    monkeypatch.setattr(engine, "post", record)
+    adapter.warmup()
+    assert [len(payload["input_ids"]) for payload in engine.payloads[:2]] == [1, 2]
+    rounds = engine.payloads[2:]
+    assert len(rounds) == 3 * label_token.WARMUP_OVERLAP_ROUNDS
+    assert len(overlapping) == len(rounds)
+    assert all(sum(map(len, payload["input_ids"])) <= adapter._max_forward_tokens for payload in rounds)
+    # The overlapping rows vary in length, as traffic's do.
+    assert len({len(ids) for payload in rounds for ids in payload["input_ids"]}) > 1
+
+
+def test_warmup_sends_one_call_at_a_time_without_concurrent_dispatch(checkpoint, monkeypatch):
+    adapter, engine = loaded(checkpoint, monkeypatch, max_concurrent_dispatch=1)
+    row = len(checkpoint.tokenizer.encode(TEMPLATE.replace("{text}", "x"), add_special_tokens=False))
+    adapter._max_forward_tokens = 3 * row
+    adapter.warmup()
+    assert [len(payload["input_ids"]) for payload in engine.payloads] == [1, 2, 3]
+
+
 def test_warmup_uses_the_shortest_sample_that_fits(checkpoint, monkeypatch):
-    adapter, engine = loaded(checkpoint, monkeypatch)
+    adapter, engine = loaded(checkpoint, monkeypatch, max_concurrent_dispatch=1)
     short = len(checkpoint.tokenizer.encode(TEMPLATE.replace("{text}", "x"), add_special_tokens=False))
     adapter._max_forward_tokens = 2 * short
     adapter.warmup()
@@ -349,7 +383,7 @@ def test_warmup_uses_the_shortest_sample_that_fits(checkpoint, monkeypatch):
 
 
 def test_warmup_skips_a_sample_that_renders_no_row(checkpoint, monkeypatch):
-    adapter, engine = loaded(checkpoint, monkeypatch)
+    adapter, engine = loaded(checkpoint, monkeypatch, max_concurrent_dispatch=1)
     row = adapter._row
 
     def refuse_warm_up(index, text, questions, segment):
@@ -367,7 +401,7 @@ def test_warmup_skips_a_sample_that_renders_no_row(checkpoint, monkeypatch):
 
 
 def test_warmup_sends_only_rows_the_profile_accepts(checkpoint, monkeypatch):
-    adapter, engine = loaded(checkpoint, monkeypatch)
+    adapter, engine = loaded(checkpoint, monkeypatch, max_concurrent_dispatch=1)
     short = len(checkpoint.tokenizer.encode(TEMPLATE.replace("{text}", "x"), add_special_tokens=False))
     adapter._max_seq_length = adapter._max_forward_tokens = short
     adapter.warmup()
