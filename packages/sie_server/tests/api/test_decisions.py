@@ -138,7 +138,8 @@ def test_shared_fixed_question_contract(case):
         with pytest.raises(decisions.ItemFailedError) as failed:
             decisions.response_from_extract(case["native_results"], request, case["input_tokens"])
         status = decisions.failure_status(failed.value.code)
-        assert {"status": status, "code": failed.value.code, "message": failed.value.message} == case["failed"]
+        expected = {key: case["failed"][key] for key in ("status", "code", "message")}
+        assert {"status": status, "code": failed.value.code, "message": failed.value.message} == expected
         return
     response = decisions.response_from_extract(case["native_results"], request, case["input_tokens"])
     assert_contract(response, case["response"])
@@ -150,7 +151,9 @@ def test_shared_fixed_question_invalid_contract(case):
     with pytest.raises(HTTPException) as caught:
         decisions.normalize_fixed_request(case["request"], tuple(case["labels"]))
     assert caught.value.status_code == 400
-    assert caught.value.detail["param"] == case["param"]
+    detail = caught.value.detail
+    expected = {key: case[key] for key in ("param", "code", "message")}
+    assert {key: detail[key] for key in ("param", "code", "message")} == expected
 
 
 def fixed_model(dispatch, labels=("spam", "harassment", "violence")):
@@ -177,7 +180,11 @@ def test_fixed_question_route_runs_one_extract_of_every_input(dispatch, case):
         assert response.json()["error"] == {"param": "input"} | case["refused"] | {"type": "invalid_request_error"}
     elif "failed" in case:
         assert response.status_code == case["failed"]["status"]
-        assert ("retry-after" in response.headers) == (case["failed"]["status"] == 503)
+        retry_after = case["failed"].get("retry_after")
+        assert response.headers.get("retry-after") == retry_after
+        if retry_after is not None:
+            assert response.headers["retry-after-ms"] == str(int(retry_after) * 1000)
+            assert response.headers["x-sie-error-code"] == case["failed"]["code"]
         assert response.json()["error"] == {
             "message": case["failed"]["message"],
             "type": "server_error",
@@ -713,6 +720,24 @@ def test_a_system_one_refusal_answer_without_an_input_code_is_a_server_fault():
     error = systemone._item_error({"data": {"q": {"type": "input_error"}}})
     assert error is not None
     assert (error[0].status_code, error[1]) == (500, "INTERNAL_ERROR")
+    beside = systemone._item_error({"error": {"code": "INVALID_INPUT"}, "data": {"q": {"type": "input_error"}}})
+    assert beside is not None
+    assert (beside[0].status_code, beside[1]) == (500, "INTERNAL_ERROR")
     refused = systemone._item_error({"data": {"q": {"type": "input_error", "code": "INPUT_TOO_LONG"}}})
     assert refused is not None
     assert (refused[0].status_code, refused[1]) == (422, "INPUT_TOO_LONG")
+
+
+@pytest.mark.parametrize("case", FIXTURE["fixed_route_refusals"], ids=lambda case: case["name"])
+def test_shared_fixed_question_refusals_keep_the_gateway_order(dispatch, monkeypatch, case):
+    fixed_model(dispatch, case["labels"])
+    monkeypatch.setattr("sie_server.types.inputs.MAX_ITEM_TEXT_BYTES", case["item_text_bytes"])
+    request = case["request"] | {"model": "acme/decide"}
+    response = dispatch.client.post("/v1/decisions", json=request, headers=case["headers"])
+    assert response.status_code == case["status"], response.text
+    if "results" in case:
+        assert response.json()["results"] == case["results"]
+    else:
+        error = response.json()["error"]
+        assert {key: error[key] for key in case["error"]} == case["error"]
+    dispatch.worker.assert_not_awaited()

@@ -176,8 +176,10 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         # A reload starts from the model YAML, not from the previous checkpoint's scoring config.
         self._version, self._calibration, self._segments = None, self._yaml_calibration_values, None
         path = directory / SCORING_CONFIG
-        if not path.is_file():
+        if not path.exists():
             return
+        if not path.is_file():
+            raise ValueError(f"{SCORING_CONFIG} must be a file")
         config = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(config, dict) or config.get("format_id") != SCORING_FORMAT:
             raise ValueError(f"{SCORING_CONFIG} must declare format_id {SCORING_FORMAT}")

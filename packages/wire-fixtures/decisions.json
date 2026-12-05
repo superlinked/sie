@@ -1284,7 +1284,8 @@
       "failed": {
         "status": 503,
         "code": "QUEUE_FULL",
-        "message": "Queue full"
+        "message": "Queue full",
+        "retry_after": "5"
       }
     },
     {
@@ -1427,7 +1428,8 @@
       "failed": {
         "status": 503,
         "code": "QUEUE_FULL",
-        "message": "Queue full"
+        "message": "Queue full",
+        "retry_after": "5"
       }
     },
     {
@@ -1494,7 +1496,8 @@
       "failed": {
         "status": 503,
         "code": "MODEL_VERSION_CONFLICT",
-        "message": "decision answers disagree on the model version"
+        "message": "decision answers disagree on the model version",
+        "retry_after": "1"
       }
     },
     {
@@ -1665,7 +1668,8 @@
       "failed": {
         "status": 503,
         "code": "RESOURCE_EXHAUSTED",
-        "message": "Out of memory"
+        "message": "Out of memory",
+        "retry_after": "5"
       }
     },
     {
@@ -1711,7 +1715,8 @@
       "failed": {
         "status": 503,
         "code": "MODEL_LOADING",
-        "message": "Model is loading"
+        "message": "Model is loading",
+        "retry_after": "5"
       }
     },
     {
@@ -1847,7 +1852,8 @@
       "failed": {
         "status": 503,
         "code": "MODEL_VERSION_CONFLICT",
-        "message": "decision answers mix versioned and unversioned results"
+        "message": "decision answers mix versioned and unversioned results",
+        "retry_after": "1"
       }
     },
     {
@@ -1917,7 +1923,8 @@
       "failed": {
         "status": 503,
         "code": "MODEL_VERSION_CONFLICT",
-        "message": "decision answers disagree on the model version"
+        "message": "decision answers disagree on the model version",
+        "retry_after": "1"
       }
     },
     {
@@ -2335,6 +2342,235 @@
         "message": "Unknown segment 'email'; the model's segments are ['chat', 'comment']",
         "param": "segment"
       }
+    },
+    {
+      "name": "two_versions_and_an_unversioned_answer_disagree",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "t0"
+          },
+          {
+            "input": "t1"
+          },
+          {
+            "input": "t2"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "t0"
+          },
+          {
+            "text": "t1"
+          },
+          {
+            "text": "t2"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {
+            "question_0": {
+              "type": "noul",
+              "noul": 0.25,
+              "answer": false,
+              "confidence": 0.75,
+              "version": "v7"
+            }
+          }
+        },
+        {
+          "data": {
+            "question_0": {
+              "type": "noul",
+              "noul": 0.5,
+              "answer": true,
+              "confidence": 0.5,
+              "version": "v8"
+            }
+          }
+        },
+        {
+          "data": {
+            "question_0": {
+              "type": "noul",
+              "noul": 0.75,
+              "answer": true,
+              "confidence": 0.75
+            }
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "failed": {
+        "status": 503,
+        "code": "MODEL_VERSION_CONFLICT",
+        "message": "decision answers disagree on the model version",
+        "retry_after": "1"
+      }
+    },
+    {
+      "name": "a_version_conflict_wins_over_an_invalid_answer_after_it",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "t0"
+          },
+          {
+            "input": "t1"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "t0"
+          },
+          {
+            "text": "t1"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {
+            "question_0": {
+              "type": "noul",
+              "noul": 0.25,
+              "answer": false,
+              "confidence": 0.75,
+              "version": "v7"
+            }
+          }
+        },
+        {
+          "data": {
+            "question_0": {
+              "type": "noul",
+              "noul": 1.5,
+              "answer": true,
+              "confidence": 1.5,
+              "version": "v8"
+            }
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "failed": {
+        "status": 503,
+        "code": "MODEL_VERSION_CONFLICT",
+        "message": "decision answers disagree on the model version",
+        "retry_after": "1"
+      }
+    },
+    {
+      "name": "a_malformed_refusal_answer_beside_an_input_error_is_a_server_fault",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "a"
+          },
+          {
+            "input": "b"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "a"
+          },
+          {
+            "text": "b"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {},
+          "error": {
+            "code": "QUEUE_FULL",
+            "message": "Queue full"
+          }
+        },
+        {
+          "data": {
+            "question_0": {
+              "type": "input_error",
+              "code": "QUEUE_FULL",
+              "message": "not a refusal"
+            }
+          },
+          "error": {
+            "code": "INVALID_INPUT",
+            "message": "unreadable"
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "failed": {
+        "status": 500,
+        "code": "inference_error",
+        "message": "not a refusal"
+      }
     }
   ],
   "fixed_invalid_requests": [
@@ -2355,7 +2591,9 @@
           }
         ]
       },
-      "param": "questions[0].name"
+      "param": "questions[0].name",
+      "code": "invalid_request",
+      "message": "must be a string"
     },
     {
       "name": "name_missing",
@@ -2373,7 +2611,9 @@
           }
         ]
       },
-      "param": "questions[0].name"
+      "param": "questions[0].name",
+      "code": "invalid_request",
+      "message": "must be a string"
     },
     {
       "name": "unknown_name",
@@ -2392,7 +2632,9 @@
           }
         ]
       },
-      "param": "questions[0].name"
+      "param": "questions[0].name",
+      "code": "invalid_request",
+      "message": "unknown question name; this model answers [\"spam\", \"harassment\", \"violence\"]"
     },
     {
       "name": "instructions_not_text",
@@ -2412,7 +2654,9 @@
           }
         ]
       },
-      "param": "questions[0].instructions"
+      "param": "questions[0].instructions",
+      "code": "invalid_request",
+      "message": "must be a string"
     },
     {
       "name": "choice_question",
@@ -2439,7 +2683,9 @@
           }
         ]
       },
-      "param": "questions[0].type"
+      "param": "questions[0].type",
+      "code": "invalid_request",
+      "message": "this model answers predicate questions only"
     },
     {
       "name": "input_and_inputs",
@@ -2463,7 +2709,9 @@
           }
         ]
       },
-      "param": "input"
+      "param": "input",
+      "code": "invalid_request",
+      "message": "supply either input or inputs"
     },
     {
       "name": "no_input",
@@ -2481,7 +2729,9 @@
           }
         ]
       },
-      "param": "input"
+      "param": "input",
+      "code": "invalid_request",
+      "message": "supply either input or inputs"
     },
     {
       "name": "segment_beside_inputs",
@@ -2505,7 +2755,9 @@
           }
         ]
       },
-      "param": "segment"
+      "param": "segment",
+      "code": "invalid_request",
+      "message": "set segment on each entry of inputs"
     },
     {
       "name": "empty_inputs",
@@ -2524,7 +2776,9 @@
           }
         ]
       },
-      "param": "inputs"
+      "param": "inputs",
+      "code": "invalid_request",
+      "message": "must contain 1 to 512 inputs"
     },
     {
       "name": "inputs_entry_field",
@@ -2548,7 +2802,9 @@
           }
         ]
       },
-      "param": "inputs[0].priority"
+      "param": "inputs[0].priority",
+      "code": "unsupported_field",
+      "message": "unsupported field"
     },
     {
       "name": "inputs_entry_messages",
@@ -2581,7 +2837,9 @@
           }
         ]
       },
-      "param": "inputs[0].input"
+      "param": "inputs[0].input",
+      "code": "invalid_request",
+      "message": "must be a string"
     },
     {
       "name": "segment_not_text",
@@ -2601,7 +2859,9 @@
           }
         ]
       },
-      "param": "segment"
+      "param": "segment",
+      "code": "invalid_request",
+      "message": "must be a string of 1 to 128 characters"
     },
     {
       "name": "entry_segment_empty",
@@ -2625,7 +2885,9 @@
           }
         ]
       },
-      "param": "inputs[0].segment"
+      "param": "inputs[0].segment",
+      "code": "invalid_request",
+      "message": "must be a string of 1 to 128 characters"
     },
     {
       "name": "backend_field",
@@ -2645,7 +2907,9 @@
         ],
         "temperature": 0
       },
-      "param": "temperature"
+      "param": "temperature",
+      "code": "unsupported_field",
+      "message": "unsupported field"
     },
     {
       "name": "messages_input",
@@ -2669,7 +2933,9 @@
           }
         ]
       },
-      "param": "input"
+      "param": "input",
+      "code": "invalid_request",
+      "message": "must be a string"
     },
     {
       "name": "answers_repeating_long_label_names_are_bounded_by_bytes",
@@ -4224,7 +4490,3386 @@
           }
         ]
       },
-      "param": "inputs"
+      "param": "inputs",
+      "code": "invalid_request",
+      "message": "inputs times question name bytes must be at most 4194304"
+    },
+    {
+      "name": "too_many_inputs",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "param": "inputs",
+      "code": "invalid_request",
+      "message": "must contain 1 to 512 inputs"
+    },
+    {
+      "name": "inputs_entry_not_object",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          42
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "param": "inputs[0]",
+      "code": "invalid_request",
+      "message": "must be an object with input and an optional segment"
+    },
+    {
+      "name": "input_not_text",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "input": 42,
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "param": "input",
+      "code": "invalid_request",
+      "message": "must be a string"
+    },
+    {
+      "name": "segment_too_long",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "input": "x",
+        "segment": "sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss",
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "param": "segment",
+      "code": "invalid_request",
+      "message": "must be a string of 1 to 128 characters"
+    },
+    {
+      "name": "answers_over_the_bound",
+      "labels": [
+        "label_0",
+        "label_1",
+        "label_2",
+        "label_3",
+        "label_4",
+        "label_5",
+        "label_6",
+        "label_7",
+        "label_8",
+        "label_9",
+        "label_10",
+        "label_11",
+        "label_12",
+        "label_13",
+        "label_14",
+        "label_15",
+        "label_16",
+        "label_17",
+        "label_18",
+        "label_19",
+        "label_20",
+        "label_21",
+        "label_22",
+        "label_23",
+        "label_24",
+        "label_25",
+        "label_26",
+        "label_27",
+        "label_28",
+        "label_29",
+        "label_30",
+        "label_31",
+        "label_32"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          },
+          {
+            "input": "x"
+          }
+        ]
+      },
+      "param": "inputs",
+      "code": "invalid_request",
+      "message": "inputs times questions must be at most 16384"
+    },
+    {
+      "name": "omitted_questions_without_labels",
+      "labels": [],
+      "request": {
+        "model": "acme/policy-classifier",
+        "input": "x"
+      },
+      "param": "questions",
+      "code": "invalid_request",
+      "message": "must contain 1 to 200 questions"
+    },
+    {
+      "name": "lora_selector_not_text",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "input": "x",
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ],
+        "lora_adapter": false
+      },
+      "param": "lora_adapter",
+      "code": "invalid_request",
+      "message": "'lora_adapter' must be a non-empty string or null"
+    },
+    {
+      "name": "safety_identifier_not_text",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "input": "x",
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ],
+        "safety_identifier": 5
+      },
+      "param": "safety_identifier",
+      "code": "invalid_request",
+      "message": "must be a string"
+    }
+  ],
+  "fixed_route_refusals": [
+    {
+      "name": "a_single_input_over_the_limit",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "item_text_bytes": 8,
+      "headers": {},
+      "request": {
+        "model": "acme/policy-classifier",
+        "input": "123456789",
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "status": 400,
+      "error": {
+        "code": "INPUT_TOO_LONG",
+        "param": "input",
+        "message": "Field 'input' must hold at most 8 bytes of UTF-8 text"
+      }
+    },
+    {
+      "name": "a_batch_whose_inputs_are_all_over_the_limit",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "item_text_bytes": 8,
+      "headers": {},
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "123456789"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "status": 200,
+      "results": [
+        {
+          "error": {
+            "message": "Field 'input' must hold at most 8 bytes of UTF-8 text",
+            "code": "INPUT_TOO_LONG"
+          }
+        }
+      ]
+    },
+    {
+      "name": "an_undeclared_lora_outranks_the_size",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "item_text_bytes": 8,
+      "headers": {},
+      "request": {
+        "model": "acme/policy-classifier",
+        "input": "123456789",
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ],
+        "lora_adapter": "org/undeclared"
+      },
+      "status": 400,
+      "error": {
+        "param": null
+      }
+    },
+    {
+      "name": "a_bad_remote_header_outranks_the_size",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "item_text_bytes": 8,
+      "headers": {
+        "X-SIE-Remote": "bogus"
+      },
+      "request": {
+        "model": "acme/policy-classifier",
+        "input": "123456789",
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "status": 400,
+      "error": {
+        "code": "INVALID_INPUT",
+        "param": null
+      }
     }
   ]
 }

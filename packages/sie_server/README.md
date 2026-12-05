@@ -185,9 +185,11 @@ input names its kind of content, and a label outside it is answered
 On `/v1/decisions` a question's `name` selects its label and `instructions` are
 optional. `questions` may be omitted, meaning every question that applies;
 `segment` goes with `input`, and `inputs` scores up to 512 texts in one request (fewer when the server's
-`max_concurrent_requests` queue is set smaller; a larger batch is refused naming the limit, and inputs
-answered `INPUT_TOO_LONG` before dispatch do not count),
-each with its own `segment`; inputs times questions may be at most 16,384, and an
+`max_concurrent_requests` queue is set smaller on a standalone server; a larger batch is refused naming the
+limit, and inputs answered `INPUT_TOO_LONG` before dispatch do not count; through the gateway each input is
+queued as its own work item),
+each with its own `segment`; inputs times questions may be at most 16,384 (and inputs times the UTF-8
+bytes of the selected question names at most 4 MiB), and an
 omitted `questions` counts every configured label, so split a batch or select fewer
 questions above that. When the checkpoint carries a scoring config with a
 `version`, the response carries it whenever a worker answered (a checkpoint without

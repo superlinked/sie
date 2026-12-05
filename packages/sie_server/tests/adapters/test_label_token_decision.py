@@ -397,6 +397,13 @@ def test_invalid_scoring_config_fails_the_load(scored, monkeypatch, changes, mat
         loaded(scored, monkeypatch, none_label=" NONE")
 
 
+def test_a_scoring_config_that_is_not_a_file_fails_the_load(scored, monkeypatch):
+    (scored.path / "decision_config.json").unlink()
+    (scored.path / "decision_config.json").mkdir()
+    with pytest.raises(ValueError, match="must be a file"):
+        loaded(scored, monkeypatch, none_label=" NONE")
+
+
 def test_calibration_lives_in_one_place(scored, monkeypatch):
     with pytest.raises(ValueError, match="not both"):
         loaded(scored, monkeypatch, none_label=" NONE", calibration={"spam": {"scale": 2.0}})

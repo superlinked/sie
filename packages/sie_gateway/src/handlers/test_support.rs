@@ -178,6 +178,7 @@ pub(crate) struct RecordingDispatcher {
     extract_failure: Mutex<Option<(&'static str, &'static str)>>,
     extract_item_failures: Mutex<Vec<(u32, &'static str, &'static str)>>,
     extract_undecodable: Mutex<Option<u32>>,
+    extract_results: Mutex<Option<Vec<serde_json::Value>>>,
     stream_error: AtomicBool,
     stream_mid_error: AtomicBool,
     stream_terminal_failure: Mutex<Option<&'static str>>,
@@ -349,6 +350,11 @@ impl RecordingDispatcher {
     /// an input or option the model refuses.
     pub(crate) fn fail_extract_items(&self, code: &'static str, message: &'static str) {
         *self.extract_failure.lock().unwrap() = Some((code, message));
+    }
+
+    /// Answer extract item `i` with `results[i]` (its `data` and any `error`).
+    pub(crate) fn return_extract_results(&self, results: Vec<serde_json::Value>) {
+        *self.extract_results.lock().unwrap() = Some(results);
     }
 
     /// Answer the extract item at `index` successfully with bytes that do not decode.
@@ -634,6 +640,7 @@ impl WorkDispatcher for RecordingDispatcher {
                 .unwrap_or_else(|| json!({"text":"hello world", "duration_ms":1234}));
             let item_failures = self.extract_item_failures.lock().unwrap().clone();
             let undecodable = *self.extract_undecodable.lock().unwrap();
+            let per_item = self.extract_results.lock().unwrap().clone();
             (0..items.len() as u32)
                 .map(
                     |index| match item_failures.iter().find(|(failed, _, _)| *failed == index) {
@@ -641,11 +648,15 @@ impl WorkDispatcher for RecordingDispatcher {
                             failed_result(&request_id, index, code, message)
                         }
                         None => {
-                            let mut result = successful_result(
-                                &request_id,
-                                index,
-                                json!({"id":index.to_string(), "data":data}),
-                            );
+                            let payload = match &per_item {
+                                Some(results) => {
+                                    let mut payload = results[index as usize].clone();
+                                    payload["id"] = json!(index.to_string());
+                                    payload
+                                }
+                                None => json!({"id":index.to_string(), "data":data}),
+                            };
+                            let mut result = successful_result(&request_id, index, payload);
                             if undecodable == Some(index) {
                                 result.result_msgpack = vec![0xc1];
                             }

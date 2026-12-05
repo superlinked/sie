@@ -347,17 +347,19 @@ def _item_error(result: Mapping[str, Any]) -> tuple[HTTPException, str] | None:
     answer is a 500 ``INTERNAL_ERROR``.
     """
     error = result.get("error")
+    answer = input_error(result)
+    # A refusal answer names the input fault it reports; anything else is a malformed reply, whatever
+    # error the item carries.
+    if answer is not None and _error_code(answer) not in (
+        ErrorCode.INPUT_TOO_LONG.value,
+        ErrorCode.INVALID_INPUT.value,
+    ):
+        return HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"message": "model returned an invalid refusal answer", "code": ErrorCode.INTERNAL_ERROR.value},
+        ), ErrorCode.INTERNAL_ERROR.value
     if not isinstance(error, Mapping):
-        error = input_error(result)
-        # A refusal answer names the input fault it reports; anything else is a malformed reply.
-        if error is not None and _error_code(error) not in (
-            ErrorCode.INPUT_TOO_LONG.value,
-            ErrorCode.INVALID_INPUT.value,
-        ):
-            return HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail={"message": "model returned an invalid refusal answer", "code": ErrorCode.INTERNAL_ERROR.value},
-            ), ErrorCode.INTERNAL_ERROR.value
+        error = answer
     if error is None:
         return None
     code = _error_code(error) or ErrorCode.INVALID_INPUT.value
@@ -564,12 +566,12 @@ async def decision_extract(
         registry = http_request.app.state.registry
         config = _decision_config(http_request, model, span)
 
-        for item, loc in items:
-            if size_error := item_size_error(item, "state"):
-                raise _invalid(size_error, loc, ErrorCode.INPUT_TOO_LONG.value)
-
+        # The request's own refusals come before an input's size, as on the gateway.
         request_options = {"overflow_policy": "error", **lora_fields}
         options = resolve_runtime_options(config, request_options, span)
+        for item, loc in items:
+            if size_error := item_size_error(item, "input"):
+                raise _invalid(size_error, loc, ErrorCode.INPUT_TOO_LONG.value)
         route = await route_request(http_request, model, span, queued_items=len(items), request_options=request_options)
         error_handler = InferenceErrorHandler(
             model,

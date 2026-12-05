@@ -3149,13 +3149,14 @@ pub struct DecisionRequest {
     pub questions: Option<Vec<Value>>,
     /// Fixed-question models only: 1 to 512 inputs scored in one request,
     /// each `{"input": <text>, "segment"?: <kind of content>}`; not with
-    /// `segment`. The inputs sent to the model count toward the server's
-    /// queue: a server whose queue holds fewer refuses the batch with 400
-    /// naming its limit, and inputs answered `INPUT_TOO_LONG` before dispatch
-    /// do not count.
+    /// `segment`. Through the gateway each input is queued as its own work
+    /// item; on a standalone sie-server the inputs sent to the model count
+    /// toward its queue, and a queue that holds fewer refuses the batch with
+    /// 400 naming its limit.
     /// The response then has one entry per input in `results`. Inputs times
     /// questions is at most 16384; omitted `questions` count every label of
-    /// the model, before any segment applies.
+    /// the model, before any segment applies; and inputs times the UTF-8 bytes
+    /// of those question names is at most 4 MiB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false, min_items = 1, max_items = 512)]
     pub inputs: Option<Vec<DecisionInput>>,
@@ -3169,6 +3170,20 @@ pub struct DecisionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(max_length = 128)]
     pub safety_identifier: Option<String>,
+    /// SIE extension: declared LoRA name or source; null selects base,
+    /// omission keeps the profile default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = true)]
+    pub lora_adapter: Option<String>,
+    /// Compatibility alias for lora_adapter; supplied aliases must agree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = true)]
+    pub lora: Option<String>,
+    /// Compatibility alias restricted to a declared source id; supplied
+    /// aliases must agree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = true)]
+    pub lora_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -3213,7 +3228,7 @@ pub struct DecisionBatchResponse {
     pub version: Option<String>,
     /// One entry per input in request order: `{"answers": [...]}`, or
     /// `{"error": {"message", "code"}}` for an input the model could not read.
-    #[schema(min_items = 1)]
+    #[schema(min_items = 1, max_items = 512)]
     pub results: Vec<DecisionInputResult>,
     pub usage: DecisionUsage,
 }
@@ -4184,6 +4199,19 @@ mod tests {
             ["application/json"]["schema"];
         assert!(server_request["allOf"].is_array());
         assert_eq!(schemas["DecisionRequest"]["allOf"], server_request["allOf"]);
+        let mut fields: Vec<&String> = schemas["DecisionRequest"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect();
+        let mut server_fields: Vec<&String> = server_request["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect();
+        fields.sort();
+        server_fields.sort();
+        assert_eq!(fields, server_fields);
         assert_eq!(
             schemas["DecisionBatchResponse"]["properties"]["results"]["minItems"],
             json!(1)

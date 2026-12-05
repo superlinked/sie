@@ -1607,7 +1607,7 @@
                     "title": "Input"
                   },
                   "inputs": {
-                    "description": "Fixed-question models only: inputs scored in one request, each {\"input\": <text>, \"segment\"?: <kind of content>}, not with segment; the response has one entry per input in results. Inputs times questions is at most 16384; omitted questions count every label of the model, before any segment applies. The inputs sent to the model count toward the server's queue: a server whose queue holds fewer refuses the batch with 400 naming its limit, and inputs answered INPUT_TOO_LONG before dispatch do not count.",
+                    "description": "Fixed-question models only: inputs scored in one request, each {\"input\": <text>, \"segment\"?: <kind of content>}, not with segment; the response has one entry per input in results. Inputs times questions is at most 16384; omitted questions count every label of the model, before any segment applies, and inputs times the UTF-8 bytes of those question names is at most 4 MiB. On a standalone sie-server the inputs sent to the model count toward its queue: a queue that holds fewer refuses the batch with 400 naming its limit, and inputs answered INPUT_TOO_LONG before dispatch do not count. Through the gateway each input is queued as its own work item.",
                     "items": {
                       "additionalProperties": false,
                       "description": "One entry of a fixed-question request's ``inputs``.",
@@ -1761,6 +1761,7 @@
               ]
             },
             "type": "array",
+            "maxItems": 512,
             "minItems": 1,
             "title": "Results",
             "description": "One entry per input in request order: {\"answers\": [...]} or {\"error\": {\"message\", \"code\"}}."

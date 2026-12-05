@@ -483,7 +483,14 @@ fn normalize_fixed_request(parsed: &Value, labels: &[String]) -> Result<FixedReq
                 let name = text(question.get("name"), &format!("{param}.name"))?;
                 if !labels.iter().any(|label| label == name) {
                     return Err(invalid(
-                        format!("unknown question name; this model answers {labels:?}"),
+                        format!(
+                            "unknown question name; this model answers [{}]",
+                            labels
+                                .iter()
+                                .map(|label| serde_json::to_string(label).unwrap_or_default())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
                         &format!("{param}.name"),
                     ));
                 }
@@ -602,73 +609,85 @@ fn response_from_fixed_extract(
     let mut retryable: Option<(String, String)> = None;
     for result in results {
         let item_error = result.get("error").filter(|error| !error.is_null());
-        if let Some(error) = item_error.or_else(|| systemone::refusal_answer(result)) {
-            let code = error
-                .get("code")
-                .and_then(Value::as_str)
-                .filter(|code| !code.is_empty())
-                .unwrap_or(MALFORMED_ERROR_CODE);
-            if !INPUT_ERROR_CODES.contains(&code) {
-                // A refusal answer without an input code is malformed model output,
-                // whatever code it names.
-                let code = if item_error.is_none() {
-                    MALFORMED_ERROR_CODE
-                } else {
-                    code
-                };
-                let message = error
-                    .get("message")
+        let answer = systemone::refusal_answer(result);
+        let input_code = |error: &Value| {
+            error["code"]
+                .as_str()
+                .is_some_and(|code| INPUT_ERROR_CODES.contains(&code))
+        };
+        // A refusal answer without an input code is malformed model output,
+        // whatever code it names and whatever error the item carries; otherwise
+        // an item error with another code is a worker failure.
+        let failure = match (answer, item_error) {
+            (Some(answer), _) if !input_code(answer) => Some((answer, MALFORMED_ERROR_CODE)),
+            (_, Some(error)) if !input_code(error) => Some((
+                error,
+                error
+                    .get("code")
                     .and_then(Value::as_str)
-                    .filter(|message| !message.is_empty())
-                    .unwrap_or(ITEM_FAILED_MESSAGE);
-                // A worker's own load-failure text can name internal paths.
-                let message = if code == "MODEL_LOAD_FAILED" {
-                    crate::queue::streaming::MODEL_LOAD_FAILED_PUBLIC_MESSAGE
-                } else {
-                    message
-                };
-                if fixed_failure_status(code) != StatusCode::SERVICE_UNAVAILABLE {
-                    return Ok(FixedRendering::Failed(code.into(), message.into()));
-                }
-                retryable.get_or_insert((code.into(), message.into()));
+                    .filter(|code| !code.is_empty())
+                    .unwrap_or(MALFORMED_ERROR_CODE),
+            )),
+            _ => None,
+        };
+        if let Some((error, code)) = failure {
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|message| !message.is_empty())
+                .unwrap_or(ITEM_FAILED_MESSAGE);
+            // A worker's own load-failure text can name internal paths.
+            let message = if code == "MODEL_LOAD_FAILED" {
+                crate::queue::streaming::MODEL_LOAD_FAILED_PUBLIC_MESSAGE
+            } else {
+                message
+            };
+            if fixed_failure_status(code) != StatusCode::SERVICE_UNAVAILABLE {
+                return Ok(FixedRendering::Failed(code.into(), message.into()));
             }
+            retryable.get_or_insert((code.into(), message.into()));
         }
     }
     if let Some((code, message)) = retryable {
         return Ok(FixedRendering::Failed(code, message));
     }
-    let mut version: Option<&str> = None;
+    // During a checkpoint rollout the items of one request can be answered by
+    // different workers; one response version must cover every answer. Checked
+    // over all answers before any renders.
+    let mut versions: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     let mut unversioned = false;
-    let mut rendered = Vec::with_capacity(results.len());
-    for result in results {
-        for answer in result["data"]
+    for answer in results.iter().flat_map(|result| {
+        result["data"]
             .as_object()
             .into_iter()
             .flat_map(|answers| answers.values())
-        {
-            if let Some(answered) = answer.get("version") {
-                let answered = answered
-                    .as_str()
-                    .ok_or("decision version must be a string")?;
-                if version.is_some_and(|version| version != answered) {
-                    return Ok(FixedRendering::Failed(
-                        VERSION_CONFLICT.into(),
-                        "decision answers disagree on the model version".into(),
-                    ));
-                }
-                version = Some(answered);
-            } else {
-                unversioned = true;
+    }) {
+        match answer.get("version") {
+            Some(answered) => {
+                versions.insert(
+                    answered
+                        .as_str()
+                        .ok_or("decision version must be a string")?,
+                );
             }
+            None => unversioned = true,
         }
-        // During a checkpoint rollout the items of one request can be answered by
-        // different workers; one response version must cover every answer.
-        if version.is_some() && unversioned {
-            return Ok(FixedRendering::Failed(
-                VERSION_CONFLICT.into(),
-                "decision answers mix versioned and unversioned results".into(),
-            ));
-        }
+    }
+    if versions.len() > 1 {
+        return Ok(FixedRendering::Failed(
+            VERSION_CONFLICT.into(),
+            "decision answers disagree on the model version".into(),
+        ));
+    }
+    if !versions.is_empty() && unversioned {
+        return Ok(FixedRendering::Failed(
+            VERSION_CONFLICT.into(),
+            "decision answers mix versioned and unversioned results".into(),
+        ));
+    }
+    let version = versions.into_iter().next();
+    let mut rendered = Vec::with_capacity(results.len());
+    for result in results {
         let refusal = systemone::refusal_answer(result);
         let item_error = result.get("error").filter(|error| !error.is_null());
         // The adapter's refusal answer, when it sent one beside the item error,
@@ -1642,12 +1661,13 @@ profiles:
                     continue;
                 }
                 FixedRendering::Failed(code, message) => {
+                    let failed = &case["failed"];
                     assert_eq!(
                         json!({
                             "status": fixed_failure_status(&code).as_u16(),
                             "code": code, "message": message,
                         }),
-                        case["failed"],
+                        json!({"status": failed["status"], "code": failed["code"], "message": failed["message"]}),
                         "{}",
                         case["name"]
                     );
@@ -1663,11 +1683,127 @@ profiles:
             let labels: Vec<String> = serde_json::from_value(case["labels"].clone()).unwrap();
             let error = normalize_fixed_request(&case["request"], &labels).unwrap_err();
             assert_eq!(
-                error.param.as_deref(),
-                case["param"].as_str(),
+                json!({"param": error.param, "code": error.code, "message": error.message}),
+                json!({"param": case["param"], "code": case["code"], "message": case["message"]}),
                 "{}",
                 case["name"]
             );
+        }
+    }
+
+    /// A fixed-question model named as the shared fixtures name it, with `labels` in order.
+    fn fixture_model(labels: &[String]) -> String {
+        let tokens: Vec<String> = labels
+            .iter()
+            .enumerate()
+            .map(|(index, label)| format!("{label}: \" T{index}\""))
+            .collect();
+        [
+            "sie_id: acme/policy-classifier",
+            "hf_id: acme/policy-classifier",
+            "tasks:",
+            "  extract: {}",
+            "profiles:",
+            "  default:",
+            "    adapter_path: sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter",
+            "    max_batch_tokens: 8192",
+            "    adapter_options:",
+            "      loadtime:",
+            "        prompt_template: \"{text}\"",
+            &format!("        labels: {{{}}}", tokens.join(", ")),
+            "",
+        ]
+        .join("\n")
+    }
+
+    #[tokio::test]
+    async fn shared_fixtures_pin_the_fixed_question_route() {
+        for case in fixture()["fixed_requests"].as_array().unwrap() {
+            let labels: Vec<String> = serde_json::from_value(case["labels"].clone()).unwrap();
+            let model = fixture_model(&labels);
+            let gateway = TestGateway::new(&[&model]).await;
+            gateway
+                .add_verified_worker("local-1", LOCAL_LANE, &["acme/policy-classifier"])
+                .await;
+            gateway
+                .dispatcher
+                .return_extract_results(case["native_results"].as_array().unwrap().clone());
+            let response = proxy_decisions(
+                State(Arc::clone(&gateway.state)),
+                request(case["request"].clone()),
+            )
+            .await;
+            let name = case["name"].as_str().unwrap();
+            let status = response.status().as_u16();
+            let headers = response.headers().clone();
+            let body = body_json(response).await;
+            if let Some(failed) = case.get("failed") {
+                assert_eq!(json!(status), failed["status"], "{name}");
+                assert_eq!(body["error"]["code"], failed["code"], "{name}");
+                assert_eq!(body["error"]["message"], failed["message"], "{name}");
+                let retry_after = headers
+                    .get("retry-after")
+                    .map(|value| value.to_str().unwrap());
+                assert_eq!(retry_after, failed["retry_after"].as_str(), "{name}");
+                if let Some(seconds) = failed["retry_after"].as_str() {
+                    let millis = seconds.parse::<u64>().unwrap() * 1000;
+                    assert_eq!(
+                        headers["retry-after-ms"],
+                        millis.to_string().as_str(),
+                        "{name}"
+                    );
+                    assert_eq!(
+                        headers["x-sie-error-code"],
+                        failed["code"].as_str().unwrap(),
+                        "{name}"
+                    );
+                }
+            } else if let Some(refused) = case.get("refused") {
+                assert_eq!(status, 400, "{name}");
+                for key in ["code", "message", "param"] {
+                    assert_eq!(body["error"][key], refused[key], "{name} {key}");
+                }
+            } else {
+                assert_eq!(status, 200, "{name}: {body}");
+                let mut expected = case["response"].clone();
+                expected["usage"] = body["usage"].clone();
+                assert_close(&body, &expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_fixtures_pin_the_fixed_question_refusal_order() {
+        for case in fixture()["fixed_route_refusals"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let labels: Vec<String> = serde_json::from_value(case["labels"].clone()).unwrap();
+            let mut gateway = TestGateway::new(&[&fixture_model(&labels)]).await;
+            {
+                let state = Arc::get_mut(&mut gateway.state).unwrap();
+                Arc::get_mut(&mut state.config).unwrap().max_item_text_bytes =
+                    case["item_text_bytes"].as_u64().unwrap() as usize;
+            }
+            gateway
+                .add_verified_worker("local-1", LOCAL_LANE, &["acme/policy-classifier"])
+                .await;
+            let mut call = request(case["request"].clone());
+            for (header, value) in case["headers"].as_object().unwrap() {
+                call.headers_mut().insert(
+                    HeaderName::from_bytes(header.as_bytes()).unwrap(),
+                    HeaderValue::from_str(value.as_str().unwrap()).unwrap(),
+                );
+            }
+            let response = proxy_decisions(State(Arc::clone(&gateway.state)), call).await;
+            assert_eq!(json!(response.status().as_u16()), case["status"], "{name}");
+            let body = body_json(response).await;
+            if let Some(results) = case.get("results") {
+                assert_eq!(&body["results"], results, "{name}");
+            } else {
+                for (key, value) in case["error"].as_object().unwrap() {
+                    assert_eq!(&body["error"][key], value, "{name} {key}");
+                }
+            }
+            assert!(gateway.dispatcher.dispatched().is_empty(), "{name}");
         }
     }
 

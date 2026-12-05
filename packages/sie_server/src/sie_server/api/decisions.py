@@ -61,6 +61,18 @@ TERMINAL_ITEM_STATUS = {
 }
 
 
+# Retry-After seconds for a retryable worker failure, as the gateway's worker error table sets them.
+RETRY_AFTER_SECONDS = {"RESOURCE_EXHAUSTED": 5, "MODEL_LOADING": 5, "LORA_LOADING": 5, "QUEUE_FULL": 5}
+
+
+def failure_headers(code: str) -> dict[str, str] | None:
+    """The retry headers of a request failed by a worker failure with ``code``, or ``None`` for a final one."""
+    if code not in RETRYABLE_ITEM_CODES and code != "rate_limit_exceeded":
+        return None
+    seconds = RETRY_AFTER_SECONDS.get(code, 1)
+    return {"Retry-After": str(seconds), "retry-after-ms": str(seconds * 1000), "X-SIE-Error-Code": code}
+
+
 def failure_status(code: str) -> int:
     """The HTTP status of a request failed by a worker failure with ``code``."""
     return 503 if code in RETRYABLE_ITEM_CODES else TERMINAL_ITEM_STATUS.get(code, 500)
@@ -188,9 +200,11 @@ class DecisionRequest(BaseModel):
             "Fixed-question models only: inputs scored in one request, each "
             '{"input": <text>, "segment"?: <kind of content>}, not with segment; the response has one '
             "entry per input in results. Inputs times questions is at most 16384; omitted questions count "
-            "every label of the model, before any segment applies. The inputs sent to the model count toward "
-            "the server's queue: a server whose queue holds fewer refuses the batch with 400 naming its limit, "
-            "and inputs answered INPUT_TOO_LONG before dispatch do not count."
+            "every label of the model, before any segment applies, and inputs times the UTF-8 bytes of those "
+            "question names is at most 4 MiB. On a standalone sie-server the inputs sent to the model count "
+            "toward its queue: a queue that holds fewer refuses the batch with 400 naming its limit, and inputs "
+            "answered INPUT_TOO_LONG before dispatch do not count. Through the gateway each input is queued as "
+            "its own work item."
         ),
     )
     segment: str | None = Field(
@@ -307,6 +321,7 @@ class DecisionBatchResponse(BaseModel):
     version: str | None = Field(default=None, description=_VERSION_DESCRIPTION)
     results: list[DecisionInputAnswers | DecisionInputRefusal] = Field(
         min_length=1,
+        max_length=MAX_INPUTS,
         description='One entry per input in request order: {"answers": [...]} or {"error": {"message", "code"}}.',
     )
     usage: DecisionUsage
@@ -623,7 +638,8 @@ def normalize_fixed_request(body: Any, labels: tuple[str, ...]) -> FixedRequest:
                 _text(question["instructions"], f"{param}.instructions")
             name = _text(question.get("name"), f"{param}.name")
             if name not in labels:
-                raise invalid(f"unknown question name; this model answers {list(labels)}", f"{param}.name")
+                listed = json.dumps(list(labels), ensure_ascii=False)
+                raise invalid(f"unknown question name; this model answers {listed}", f"{param}.name")
             names.append(name)
     if len(items) * len(names) > MAX_ANSWERS:
         raise invalid(
@@ -681,22 +697,27 @@ def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, 
     # any answers are compared; a terminal failure outranks a retryable one.
     worker_failures: list[ItemFailedError] = []
     for result in results:
-        failure = result.get("error")
-        refusal = failure is None
-        if refusal:
-            failure = systemone.input_error(result)
-        if failure is not None and str(failure.get("code") or MALFORMED_ERROR_CODE) not in INPUT_ERROR_CODES:
-            # A refusal answer without an input code is malformed model output, whatever code it names.
-            code = MALFORMED_ERROR_CODE if refusal else str(failure.get("code") or MALFORMED_ERROR_CODE)
+        item_error = result.get("error")
+        answer = systemone.input_error(result)
+        # A refusal answer without an input code is malformed model output, whatever code it names and
+        # whatever error the item carries; otherwise an item error with another code is a worker failure.
+        if answer is not None and answer.get("code") not in INPUT_ERROR_CODES:
+            failure, code = answer, MALFORMED_ERROR_CODE
+        elif item_error is not None and str(item_error.get("code") or MALFORMED_ERROR_CODE) not in INPUT_ERROR_CODES:
+            failure, code = item_error, str(item_error.get("code") or MALFORMED_ERROR_CODE)
+        else:
+            failure = None
+        if failure is not None:
             message = str(failure.get("message") or ITEM_FAILED_MESSAGE)
             if code == "MODEL_LOAD_FAILED":
                 message = MODEL_LOAD_FAILED_MESSAGE
             worker_failures.append(ItemFailedError(code, message))
     if worker_failures:
         raise next((f for f in worker_failures if f.code not in RETRYABLE_ITEM_CODES), worker_failures[0])
+    # During a checkpoint rollout the items of one request can be answered by different workers;
+    # one response version must cover every answer. Checked over all answers before any renders.
     versions: set[str] = set()
     unversioned = False
-    rendered: list[dict[str, Any]] = []
     for result in results:
         for answer in (result.get("data") or {}).values():
             if isinstance(answer, dict) and "version" in answer:
@@ -705,10 +726,12 @@ def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, 
                 versions.add(answer["version"])
             else:
                 unversioned = True
-        # During a checkpoint rollout the items of one request can be answered by different
-        # workers; one response version must cover every answer.
-        if versions and unversioned:
-            raise ItemFailedError(VERSION_CONFLICT, "decision answers mix versioned and unversioned results")
+    if len(versions) > 1:
+        raise ItemFailedError(VERSION_CONFLICT, "decision answers disagree on the model version")
+    if versions and unversioned:
+        raise ItemFailedError(VERSION_CONFLICT, "decision answers mix versioned and unversioned results")
+    rendered: list[dict[str, Any]] = []
+    for result in results:
         failure = result.get("error")
         answer_refusal = systemone.input_error(result)
         # The adapter's refusal answer, when it sent one beside the item error, names the segment.
@@ -737,8 +760,6 @@ def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, 
             else:
                 raise ValueError("unexpected decision answer type")
         rendered.append({"answers": answers})
-    if len(versions) > 1:
-        raise ItemFailedError(VERSION_CONFLICT, "decision answers disagree on the model version")
     if type(input_tokens) is not int or input_tokens < 0:
         raise ValueError("invalid input token count")
     body: dict[str, Any] = {"model": request.model}
@@ -759,6 +780,8 @@ def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, 
 
 
 async def _fixed_decisions(request: FixedRequest, http_request: Request, x_machine_profile: str | None) -> JSONResponse:
+    # The gateway's order: X-SIE-Remote, routing headers, the LoRA selector, then an input's size.
+    check_remote_header(http_request)
     items: list[tuple[Item, list[str | int]]] = [
         (
             Item(text=item.get("text"), metadata=item.get("metadata")),
@@ -782,7 +805,6 @@ async def _fixed_decisions(request: FixedRequest, http_request: Request, x_machi
     headers: dict[str, str] = {}
     if not dispatched:
         systemone.check_decision_request(http_request, x_machine_profile, request.model, request.lora)
-        check_remote_header(http_request)
     else:
         results, tokens, headers = await systemone.decision_extract(
             http_request, x_machine_profile, request.model, dispatched, request.output_schema, request.lora
@@ -798,11 +820,10 @@ async def _fixed_decisions(request: FixedRequest, http_request: Request, x_machi
             400, {"message": exc.message, "type": "invalid_request_error", "param": exc.param, "code": exc.code}
         ) from exc
     except ItemFailedError as exc:
-        status_code = failure_status(exc.code)
         raise HTTPException(
-            status_code,
+            failure_status(exc.code),
             {"message": exc.message, "type": "server_error", "param": None, "code": exc.code},
-            headers={"Retry-After": "1"} if exc.code in RETRYABLE_ITEM_CODES else None,
+            headers=failure_headers(exc.code),
         ) from exc
     except (ArithmeticError, AttributeError, LookupError, TypeError, ValueError) as exc:
         raise HTTPException(
