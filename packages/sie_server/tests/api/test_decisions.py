@@ -764,3 +764,22 @@ def test_shared_fixed_question_refusals_keep_the_gateway_order(dispatch, monkeyp
         error = response.json()["error"]
         assert {key: error[key] for key in case["error"]} == case["error"]
     dispatch.worker.assert_not_awaited()
+
+
+def test_an_unsupported_key_that_is_not_valid_unicode_is_reported_escaped(dispatch):
+    fixed_model(dispatch)
+    raw = '{"model": "acme/decide", "inputs": [{"input": "x", "\\ud800": 1}]}'
+    response = dispatch.client.post("/v1/decisions", content=raw, headers={"content-type": "application/json"})
+    assert response.status_code == 400
+    assert response.json()["error"]["param"] == "inputs[0].\\ud800"
+
+
+def test_a_worker_result_that_cannot_be_formatted_is_a_server_fault(dispatch):
+    fixed_model(dispatch)
+    dispatch.output.data = []
+    dispatch.output.entities = [[]]
+    dispatch.output.errors = None
+    request = {"model": "acme/decide", "input": "x", "questions": [{"type": "predicate", "name": "spam"}]}
+    response = dispatch.client.post("/v1/decisions", json=request)
+    assert response.status_code == 500, response.text
+    assert response.json()["error"]["type"] == "server_error"

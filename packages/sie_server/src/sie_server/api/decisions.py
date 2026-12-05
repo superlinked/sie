@@ -374,7 +374,9 @@ def _text(value: Any, param: str) -> str:
 def _fields(value: dict[str, Any], allowed: set[str], param: str) -> None:
     for key in value:
         if key not in allowed:
-            raise invalid("unsupported field", f"{param}.{key}" if param else key, code="unsupported_field")
+            # A key that is not valid Unicode is reported escaped, so the error itself encodes.
+            name = key.encode("utf-8", "backslashreplace").decode("utf-8") if isinstance(key, str) else str(key)
+            raise invalid("unsupported field", f"{param}.{name}" if param else name, code="unsupported_field")
 
 
 def _common(body: dict[str, Any]) -> str:

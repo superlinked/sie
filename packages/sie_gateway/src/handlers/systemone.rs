@@ -36,8 +36,8 @@ use crate::server::AppState;
 use super::proxy::{
     check_sdk_version, compatibility_model_uri, is_openai_compat_forwarded_header,
     is_openai_compat_inner_request_header, is_valid_compat_model_id, proxy_request,
-    request_body_error, resolve_model_and_bundle, resolve_model_spec_with_aliases,
-    CompatibilityRoute,
+    request_body_error, resolve_model_and_bundle, resolve_model_and_bundle_with_aliases,
+    resolve_model_spec_with_aliases, CompatibilityRoute,
 };
 
 /// Request body cap. A System One request is one text state and its
@@ -68,7 +68,8 @@ const DECISION_ADAPTER_MODULES: [&str; 9] = [
 /// Decision adapter modules whose questions are fixed by the weights: the
 /// modules of the single server's `FIXED_QUESTION_ADAPTERS`. A question's
 /// `name` selects what is asked, and its `instructions` are not read.
-const FIXED_QUESTION_ADAPTER_MODULES: [&str; 1] = ["sie_server.adapters.sglang.label_token"];
+const FIXED_QUESTION_ADAPTERS: [&str; 1] =
+    ["sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter"];
 /// Request fields for media the decision models cannot read.
 const MEDIA_FIELDS: [&str; 3] = ["images", "audio", "videos"];
 
@@ -552,13 +553,19 @@ pub(crate) fn fixed_question_labels(
     model: &str,
     ext: &axum::http::Extensions,
 ) -> Result<Option<(String, Vec<String>)>, Response> {
-    let (resolved, bundle) = match resolve_model_and_bundle(state, model, ext) {
-        Ok(resolved) => resolved,
-        // A fixed-question model the caller can see but may not be served gets
-        // that refusal; any other lookup failure is the open-question route's.
-        Err(refusal) if refused_fixed_question_model(state, model, ext) => return Err(refusal),
-        Err(_) => return Ok(None),
-    };
+    // One alias snapshot for both lookups, so an alias update between them
+    // cannot reclassify the model.
+    let aliases = state.model_aliases();
+    let (resolved, bundle) =
+        match resolve_model_and_bundle_with_aliases(state, &aliases, model, ext) {
+            Ok(resolved) => resolved,
+            // A fixed-question model the caller can see but may not be served
+            // gets that refusal; any other lookup failure is the open-question route's.
+            Err(refusal) if refused_fixed_question_model(state, &aliases, model, ext) => {
+                return Err(refusal)
+            }
+            Err(_) => return Ok(None),
+        };
     let Some(labels) = fixed_labels(state, &resolved) else {
         return Ok(None);
     };
@@ -580,8 +587,8 @@ fn fixed_labels(state: &AppState, resolved: &str) -> Option<Vec<String>> {
         .profile_configs
         .get("default")
         .or_else(|| entry.profile_configs.get(&entry.canonical_profile))?;
-    let module = profile.adapter_path.as_deref()?.split(':').next()?;
-    if !FIXED_QUESTION_ADAPTER_MODULES.contains(&module) {
+    // The class decides: an open-question adapter can share the module.
+    if !FIXED_QUESTION_ADAPTERS.contains(&profile.adapter_path.as_deref()?) {
         return None;
     }
     let labels = profile
@@ -599,10 +606,11 @@ fn fixed_labels(state: &AppState, resolved: &str) -> Option<Vec<String>> {
 /// serving policy refuses. A hidden model is not one: it stays absent.
 fn refused_fixed_question_model(
     state: &AppState,
+    aliases: &std::collections::HashMap<String, String>,
     model: &str,
     ext: &axum::http::Extensions,
 ) -> bool {
-    let (_, name) = resolve_model_spec_with_aliases(&state.model_aliases(), model, |m| {
+    let (_, name) = resolve_model_spec_with_aliases(aliases, model, |m| {
         state.model_registry.resolve_canonical_model_name(m)
     });
     state.model_access_policy.as_ref().is_some_and(|policy| {
@@ -837,15 +845,15 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .map(|adapter| adapter.as_str().unwrap().split(':').next().unwrap())
+            .map(|adapter| adapter.as_str().unwrap())
             .collect();
-        let mut actual = FIXED_QUESTION_ADAPTER_MODULES.to_vec();
+        let mut actual = FIXED_QUESTION_ADAPTERS.to_vec();
         expected.sort_unstable();
         actual.sort_unstable();
         assert_eq!(actual, expected);
-        assert!(actual
-            .iter()
-            .all(|module| DECISION_ADAPTER_MODULES.contains(module)));
+        assert!(actual.iter().all(|adapter| {
+            DECISION_ADAPTER_MODULES.contains(&adapter.split(':').next().unwrap())
+        }));
     }
 
     #[test]
@@ -1000,13 +1008,31 @@ mod tests {
             )
         );
         // A malformed refusal answer on any question is a server fault, in either order.
+        let two: Map<String, Value> = [
+            ("q1".to_string(), json!({"type": "noul"})),
+            ("q2".to_string(), json!({"type": "noul"})),
+        ]
+        .into_iter()
+        .collect();
         for answers in [
             json!({"q1": {"type": "input_error", "code": "INPUT_TOO_LONG", "message": "x"}, "q2": {"type": "input_error"}}),
             json!({"q1": {"type": "input_error"}, "q2": {"type": "input_error", "code": "INPUT_TOO_LONG", "message": "x"}}),
         ] {
             let native = json!({"items": [{"id": "item-0", "data": answers}]});
-            assert!(response_from_extract(&native, "m", &questions).is_err());
+            assert_eq!(
+                response_from_extract(&native, "m", &two).unwrap_err(),
+                "model returned an invalid refusal answer"
+            );
         }
+        // The control: valid refusal answers on both questions are a refusal.
+        let valid = json!({"items": [{"id": "item-0", "data": {
+            "q1": {"type": "input_error", "code": "INPUT_TOO_LONG", "message": "x"},
+            "q2": {"type": "input_error", "code": "INPUT_TOO_LONG", "message": "x"},
+        }}]});
+        assert!(matches!(
+            response_from_extract(&valid, "m", &two),
+            Ok(Translated::Refused(_, _))
+        ));
         let unreadable = json!({
             "items": [{"id": "item-0", "data": {}, "error": {"code": "INVALID_INPUT", "message": "not JSON"}}],
         });

@@ -1730,6 +1730,31 @@ profiles:
     }
 
     #[tokio::test]
+    async fn an_open_question_adapter_in_the_label_token_module_is_not_fixed_question() {
+        let model = fixture_model(&["spam".to_string(), "ham".to_string()]).replace(
+            "label_token:SGLangLabelTokenAdapter",
+            "label_token:SGLangDecisionAdapter",
+        );
+        let gateway = TestGateway::new(&[&model]).await;
+        let none = axum::http::Extensions::new();
+        assert_eq!(
+            systemone::fixed_question_labels(&gateway.state, "acme/policy-classifier", &none)
+                .ok()
+                .flatten(),
+            None
+        );
+        // A nameless instructions-only predicate is not refused for its name.
+        let body = json!({
+            "model": "acme/policy-classifier",
+            "input": "x",
+            "questions": [{"type": "predicate", "instructions": "Is it spam?"}],
+        });
+        let response = proxy_decisions(State(Arc::clone(&gateway.state)), request(body)).await;
+        let error = body_json(response).await["error"].clone();
+        assert_ne!(error["param"], "questions[0].name");
+    }
+
+    #[tokio::test]
     async fn shared_fixtures_pin_the_fixed_question_route() {
         for case in fixture()["fixed_requests"].as_array().unwrap() {
             let labels: Vec<String> = serde_json::from_value(case["labels"].clone()).unwrap();

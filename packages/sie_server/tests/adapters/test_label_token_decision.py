@@ -589,15 +589,7 @@ def test_an_unsegmented_model_scores_a_state_and_ignores_other_metadata(checkpoi
 
 def test_text_the_tokenizer_cannot_encode_is_that_inputs_own_refusal(checkpoint, monkeypatch):
     adapter, _ = loaded(checkpoint, monkeypatch, none_label=" NONE")
-    encode = adapter._tokenizer.encode
-
-    def strict(text, **kwargs):
-        text.encode("utf-8")
-        return encode(text, **kwargs)
-
-    monkeypatch.setattr(adapter._tokenizer, "encode", strict)
-    output = adapter.extract(
-        [Item(text="hello"), Item(text="bad \ud800")], output_schema={"q": {"type": "noul", "name": "spam"}}
-    )
+    schema = {"q": {"type": "noul", "name": "spam"}}
+    output = adapter.extract([Item(text="hello"), Item(text="bad \ud800")], output_schema=schema)
     assert output.data[0]["q"]["type"] == "noul"
     assert (output.data[1]["q"]["type"], output.data[1]["q"]["code"]) == ("input_error", "INVALID_INPUT")

@@ -595,7 +595,10 @@ async def decision_extract(
             raise error_handler.handle_inference_error(e, "Decision") from e
 
         output = cast("ExtractOutput", worker_result.output)
-        results = ExtractHandler.format_output(output)
+        try:
+            results = ExtractHandler.format_output(output)
+        except (IndexError, KeyError, TypeError, ValueError) as e:
+            raise error_handler.handle_inference_error(e, "Decision") from e
         if len(results) != len(items):
             raise error_handler.handle_inference_error(
                 RuntimeError("model returned the wrong number of results"), "Decision"
