@@ -11,8 +11,8 @@
 //! That's what this module is: the single production choice.
 //!
 //! * [`SchedulerItem`] is a tagged union over the three op-specific
-//!   batch items the Python adapter already consumes. Score items also
-//!   retain a scheduler-local cost estimate; converting to
+//!   batch items the Python adapter already consumes. Score and extract
+//!   items also retain a scheduler-local cost estimate; converting to
 //!   [`crate::ipc_types::RunBatchRequest`] moves only the on-wire item,
 //!   so the estimate never crosses IPC.
 //! * [`SchedulerMeta`] carries everything the dispatcher's
@@ -40,8 +40,12 @@
 //!   `(query, document)` pair (so query cost repeats for each document).
 //!   This is batching cost only, never a billable token count.
 //! * **Extract**: duration in milliseconds when the sidecar prepared the
-//!   item's audio (as Python's audio preprocessor sets it), otherwise unit
-//!   cost. Prepared audio longer than
+//!   item's audio (as Python's audio preprocessor sets it). Otherwise
+//!   Python's default extract batching proxy (a document's byte size, else
+//!   the text's Unicode character count) in approximate tokens, four
+//!   characters to a token, at least 1. An item with neither, such as an
+//!   image-only item, costs 1. This too is batching cost only, never a
+//!   billable token count. Prepared audio longer than
 //!   [`crate::audio_prep::RUNS_ALONE_ABOVE_SAMPLES`] also runs alone: it
 //!   never shares a batch (see [`HasCost::runs_alone`]).
 //!
@@ -81,6 +85,9 @@ fn cost_from_prepared(pt: Option<&PreparedTokens>) -> u64 {
 /// a token count or billing unit.
 const SCORE_MEDIA_COST: u64 = 1024;
 
+/// Keep this in lockstep with `sie_server.core.text_tokens.DEFAULT_CHARS_PER_TOKEN`.
+const CHARS_PER_TOKEN: u64 = 4;
+
 fn wire_value_key_eq(key: &WireValue, expected: &str) -> bool {
     match key {
         WireValue::String(s) => s.as_str() == Some(expected),
@@ -108,16 +115,22 @@ fn wire_text_char_count(value: &WireValue) -> u64 {
         .unwrap_or(0)
 }
 
-/// Match `sie_server.core.score_cost.score_item_cost` after Python's
-/// `decode_item` alias handling: `content` is used only when `text` is absent,
-/// images count individually, and each other non-null media field counts once.
-fn score_item_estimated_cost(item: &WireValue) -> u64 {
-    let text_cost = match wire_map_get(item, "text") {
+/// Unicode character count of an item's text after Python's `decode_item`
+/// alias handling: `content` is used only when `text` is absent.
+fn item_text_char_count(item: &WireValue) -> u64 {
+    match wire_map_get(item, "text") {
         Some(text) => wire_text_char_count(text),
         None => wire_map_get(item, "content")
             .map(wire_text_char_count)
             .unwrap_or(0),
-    };
+    }
+}
+
+/// Match `sie_server.core.score_cost.score_item_cost` after Python's
+/// `decode_item` alias handling: images count individually, and each other
+/// non-null media field counts once.
+fn score_item_estimated_cost(item: &WireValue) -> u64 {
+    let text_cost = item_text_char_count(item);
 
     let image_count = match wire_map_get(item, "images") {
         Some(WireValue::Array(images)) => u64::try_from(images.len()).unwrap_or(u64::MAX),
@@ -145,8 +158,24 @@ fn score_estimated_cost(query: &WireValue, documents: &[WireValue]) -> u64 {
         .max(1)
 }
 
-/// Concrete per-item payload the production scheduler carries. Encode and
-/// extract directly own their on-wire items; score owns its on-wire item plus
+/// `sie_server.core.extract_cost.extract_item_cost` without a decoder output
+/// allowance (a document's data byte size, otherwise the text's character
+/// count), converted as `sie_server.core.text_tokens.estimate_tokens_from_chars`
+/// does, so that it is in the token unit of the model's `max_batch_tokens`.
+/// An item with neither, such as an image-only item, costs 1.
+fn extract_estimated_cost(item: &WireValue) -> u64 {
+    let document_bytes = wire_map_get(item, "document")
+        .and_then(|document| wire_map_get(document, "data"))
+        .and_then(|data| match data {
+            WireValue::Binary(bytes) => Some(u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
+            _ => None,
+        });
+    let chars = document_bytes.unwrap_or_else(|| item_text_char_count(item));
+    (chars / CHARS_PER_TOKEN).max(1)
+}
+
+/// Concrete per-item payload the production scheduler carries. Encode owns
+/// its on-wire item directly; score and extract own their on-wire items plus
 /// a scheduler-only estimate. Packing a [`crate::ipc_types::RunBatchRequest`]
 /// moves the on-wire values and discards scheduler-only state without an
 /// encode/decode round trip.
@@ -163,7 +192,12 @@ pub enum SchedulerItem {
         /// every IPC protocol type and is discarded by `into_run_batch_item`.
         estimated_cost: u64,
     },
-    Extract(ExtractBatchItem),
+    Extract {
+        item: ExtractBatchItem,
+        /// Cached at scheduler ingress, as for score. Prepared audio costs its
+        /// duration instead (see [`HasCost::cost`]).
+        estimated_cost: u64,
+    },
 }
 
 impl SchedulerItem {
@@ -178,6 +212,17 @@ impl SchedulerItem {
         }
     }
 
+    /// Wrap an extract item and cache its batching estimate, as
+    /// [`Self::score`] does.
+    #[must_use]
+    pub fn extract(item: ExtractBatchItem) -> Self {
+        let estimated_cost = extract_estimated_cost(&item.item);
+        Self::Extract {
+            item,
+            estimated_cost,
+        }
+    }
+
     /// Operation class — used by the dispatcher to pick the right
     /// batcher key when submitting into the scheduler, and by the
     /// drain loop to tag metrics + logs.
@@ -186,7 +231,7 @@ impl SchedulerItem {
         match self {
             Self::Encode(_) => Op::Encode,
             Self::Score { .. } => Op::Score,
-            Self::Extract(_) => Op::Extract,
+            Self::Extract { .. } => Op::Extract,
         }
     }
 
@@ -199,7 +244,7 @@ impl SchedulerItem {
         match self {
             Self::Encode(e) => RunBatchItem::encode(e),
             Self::Score { item, .. } => RunBatchItem::score(item),
-            Self::Extract(x) => RunBatchItem::extract(x),
+            Self::Extract { item, .. } => RunBatchItem::extract(item),
         }
     }
 
@@ -232,16 +277,19 @@ impl HasCost for SchedulerItem {
                 .as_ref()
                 .map(|prepared| cost_from_prepared(Some(prepared)))
                 .unwrap_or(*estimated_cost),
-            Self::Extract(e) => e
-                .prepared_audio
-                .as_ref()
-                .map_or(1, crate::ipc_types::PreparedAudioPcm16::duration_cost_ms),
+            Self::Extract {
+                item,
+                estimated_cost,
+            } => item.prepared_audio.as_ref().map_or(
+                *estimated_cost,
+                crate::ipc_types::PreparedAudioPcm16::duration_cost_ms,
+            ),
         }
     }
 
     fn hard_batch_cost_cap(&self) -> Option<u64> {
         match self {
-            Self::Extract(e) if e.prepared_audio.is_some() => {
+            Self::Extract { item, .. } if item.prepared_audio.is_some() => {
                 Some(crate::audio_prep::MAX_AUDIO_BATCH_DURATION_MS)
             }
             _ => None,
@@ -250,7 +298,7 @@ impl HasCost for SchedulerItem {
 
     fn runs_alone(&self) -> bool {
         match self {
-            Self::Extract(e) => e.prepared_audio.as_ref().is_some_and(|audio| {
+            Self::Extract { item, .. } => item.prepared_audio.as_ref().is_some_and(|audio| {
                 audio.sample_count > crate::audio_prep::RUNS_ALONE_ABOVE_SAMPLES
             }),
             _ => false,
@@ -260,7 +308,7 @@ impl HasCost for SchedulerItem {
     fn lora_selection(&self) -> LoraSelection<'_> {
         match self {
             Self::Encode(e) => lora_selection_from_options(e.options.as_ref()),
-            Self::Extract(x) => lora_selection_from_options(x.options.as_ref()),
+            Self::Extract { item, .. } => lora_selection_from_options(item.options.as_ref()),
             Self::Score { .. } => LoraSelection::default(),
         }
     }
@@ -269,7 +317,7 @@ impl HasCost for SchedulerItem {
         let request_id = match self {
             Self::Encode(e) => e.request_id.as_str(),
             Self::Score { item, .. } => item.request_id.as_str(),
-            Self::Extract(x) => x.request_id.as_str(),
+            Self::Extract { item, .. } => item.request_id.as_str(),
         };
         (!request_id.is_empty()).then_some(request_id)
     }
@@ -282,7 +330,7 @@ impl HasCost for SchedulerItem {
         let idx = match self {
             Self::Encode(e) => e.item_index,
             Self::Score { item, .. } => item.item_index,
-            Self::Extract(x) => x.item_index,
+            Self::Extract { item, .. } => item.item_index,
         };
         idx as usize
     }
@@ -595,15 +643,17 @@ mod tests {
         assert_eq!(it.cost(), 1);
     }
 
-    #[test]
-    fn extract_cost_is_unit_by_policy() {
-        let it = SchedulerItem::Extract(ExtractBatchItem {
+    fn extract_batch_item(
+        item: WireValue,
+        prepared_audio: Option<crate::ipc_types::PreparedAudioPcm16>,
+    ) -> ExtractBatchItem {
+        ExtractBatchItem {
             work_item_id: "r.0".into(),
             request_id: "r".into(),
             item_index: 0,
             total_items: 1,
             timestamp: 0.0,
-            item: text_item("x"),
+            item,
             labels: None,
             output_schema: None,
             instruction: None,
@@ -611,28 +661,81 @@ mod tests {
             profile_id: None,
             bundle_config_hash: None,
             payload_fetch_ms: 0.0,
-            prepared_audio: None,
-        });
-        assert_eq!(it.cost(), 1);
+            prepared_audio,
+        }
+    }
+
+    fn extract_item(item: WireValue) -> SchedulerItem {
+        SchedulerItem::extract(extract_batch_item(item, None))
+    }
+
+    fn media(data: &[u8]) -> WireValue {
+        multimodal_item(vec![
+            ("data", WireValue::Binary(data.to_vec())),
+            ("format", WireValue::from("pdf")),
+        ])
+    }
+
+    #[test]
+    fn extract_text_cost_is_four_unicode_characters_to_a_token() {
+        assert_eq!(extract_item(text_item("label me")).cost(), 2);
+        assert_eq!(extract_item(text_item("é🙂東京é🙂東京")).cost(), 2);
+        assert_eq!(extract_item(text_item("abc")).cost(), 1);
+        assert_eq!(extract_item(text_item(&"x".repeat(16_387))).cost(), 4_096);
+    }
+
+    #[test]
+    fn extract_text_cost_reads_content_only_when_text_is_absent() {
+        let content = multimodal_item(vec![("content", WireValue::from("alias".repeat(4)))]);
+        assert_eq!(extract_item(content).cost(), 5);
+        let both = multimodal_item(vec![
+            ("text", WireValue::from("ab".repeat(4))),
+            ("content", WireValue::from("ignored".repeat(4))),
+        ]);
+        assert_eq!(extract_item(both).cost(), 2);
+    }
+
+    #[test]
+    fn extract_document_cost_is_its_byte_size_even_beside_text() {
+        let document = multimodal_item(vec![("document", media(&[0; 3_000]))]);
+        assert_eq!(extract_item(document).cost(), 750);
+        let with_text = multimodal_item(vec![
+            ("text", WireValue::from("x".repeat(40_000))),
+            ("document", media(&[0; 3_000])),
+        ]);
+        assert_eq!(extract_item(with_text).cost(), 750);
+    }
+
+    #[test]
+    fn extract_without_text_or_document_costs_one() {
+        let image_only = multimodal_item(vec![(
+            "images",
+            WireValue::Array(vec![media(&[0; 50_000])]),
+        )]);
+        assert_eq!(extract_item(image_only).cost(), 1);
+        assert_eq!(extract_item(text_item("")).cost(), 1);
+        assert_eq!(
+            extract_item(multimodal_item(vec![("text", WireValue::Nil)])).cost(),
+            1
+        );
+        assert_eq!(extract_item(WireValue::Nil).cost(), 1);
+    }
+
+    #[test]
+    fn extract_estimate_is_not_serialized_into_run_batch_item() {
+        let rbi = extract_item(text_item("message")).into_run_batch_item();
+        let bytes = rmp_serde::to_vec_named(&rbi).expect("serialize RunBatchItem");
+        let decoded: WireValue = rmp_serde::from_slice(&bytes).expect("decode RunBatchItem");
+        assert!(!wire_contains_key(&decoded, "estimated_cost"));
+        assert_eq!(rbi.op, "extract");
+        assert!(rbi.extract.is_some());
     }
 
     #[test]
     fn audio_extract_cost_uses_exact_milliseconds_and_hard_duration_cap() {
-        let it = SchedulerItem::Extract(ExtractBatchItem {
-            work_item_id: "r.0".into(),
-            request_id: "r".into(),
-            item_index: 0,
-            total_items: 1,
-            timestamp: 0.0,
-            item: text_item("x"),
-            labels: None,
-            output_schema: None,
-            instruction: None,
-            options: None,
-            profile_id: None,
-            bundle_config_hash: None,
-            payload_fetch_ms: 0.0,
-            prepared_audio: Some(crate::ipc_types::PreparedAudioPcm16 {
+        let it = SchedulerItem::extract(extract_batch_item(
+            text_item(&"x".repeat(5_000)),
+            Some(crate::ipc_types::PreparedAudioPcm16 {
                 pcm_s16le: vec![0; 32_032],
                 sample_rate: 16_000,
                 sample_count: 16_016,
@@ -642,7 +745,7 @@ mod tests {
                 source_channels: 1,
                 container: "wav".into(),
             }),
-        });
+        ));
         assert_eq!(it.cost(), 1_001);
         assert_eq!(it.hard_batch_cost_cap(), Some(720_000));
     }
@@ -650,21 +753,9 @@ mod tests {
     /// Extract item carrying sidecar-prepared 16 kHz audio of `sample_count`
     /// samples (the PCM bytes themselves are irrelevant to scheduling).
     fn audio_extract_item(sample_count: u64) -> SchedulerItem {
-        SchedulerItem::Extract(ExtractBatchItem {
-            work_item_id: "r.0".into(),
-            request_id: "r".into(),
-            item_index: 0,
-            total_items: 1,
-            timestamp: 0.0,
-            item: text_item("x"),
-            labels: None,
-            output_schema: None,
-            instruction: None,
-            options: None,
-            profile_id: None,
-            bundle_config_hash: None,
-            payload_fetch_ms: 0.0,
-            prepared_audio: Some(crate::ipc_types::PreparedAudioPcm16 {
+        SchedulerItem::extract(extract_batch_item(
+            text_item("x"),
+            Some(crate::ipc_types::PreparedAudioPcm16 {
                 pcm_s16le: vec![],
                 sample_rate: 16_000,
                 sample_count,
@@ -674,7 +765,7 @@ mod tests {
                 source_channels: 1,
                 container: "wav".into(),
             }),
-        })
+        ))
     }
 
     #[test]
@@ -693,22 +784,7 @@ mod tests {
 
     #[test]
     fn only_prepared_audio_runs_alone() {
-        let text_extract = SchedulerItem::Extract(ExtractBatchItem {
-            work_item_id: "r.0".into(),
-            request_id: "r".into(),
-            item_index: 0,
-            total_items: 1,
-            timestamp: 0.0,
-            item: text_item("x"),
-            labels: None,
-            output_schema: None,
-            instruction: None,
-            options: None,
-            profile_id: None,
-            bundle_config_hash: None,
-            payload_fetch_ms: 0.0,
-            prepared_audio: None,
-        });
+        let text_extract = extract_item(text_item(&"x".repeat(480_001)));
         let encode = SchedulerItem::Encode(encode_item(0, Some(pt_with_lens(&[480_001]))));
         let score = SchedulerItem::score(score_batch_item(
             text_item(&"q".repeat(480_001)),
@@ -733,22 +809,7 @@ mod tests {
         assert_eq!(e.op(), Op::Encode);
         let s = SchedulerItem::score(score_batch_item(WireValue::Nil, vec![], None));
         assert_eq!(s.op(), Op::Score);
-        let x = SchedulerItem::Extract(ExtractBatchItem {
-            work_item_id: "".into(),
-            request_id: "".into(),
-            item_index: 0,
-            total_items: 1,
-            timestamp: 0.0,
-            item: WireValue::Nil,
-            labels: None,
-            output_schema: None,
-            instruction: None,
-            options: None,
-            profile_id: None,
-            bundle_config_hash: None,
-            payload_fetch_ms: 0.0,
-            prepared_audio: None,
-        });
+        let x = extract_item(WireValue::Nil);
         assert_eq!(x.op(), Op::Extract);
     }
 
@@ -775,17 +836,17 @@ mod tests {
         let bytes = rmp_serde::to_vec_named(&rbi).expect("serialize RunBatchItem");
         let decoded: WireValue = rmp_serde::from_slice(&bytes).expect("decode RunBatchItem");
 
-        fn contains_key(value: &WireValue, needle: &str) -> bool {
-            match value {
-                WireValue::Map(entries) => entries.iter().any(|(key, value)| {
-                    wire_value_key_eq(key, needle) || contains_key(value, needle)
-                }),
-                WireValue::Array(values) => values.iter().any(|value| contains_key(value, needle)),
-                _ => false,
-            }
-        }
+        assert!(!wire_contains_key(&decoded, "estimated_cost"));
+    }
 
-        assert!(!contains_key(&decoded, "estimated_cost"));
+    fn wire_contains_key(value: &WireValue, needle: &str) -> bool {
+        match value {
+            WireValue::Map(entries) => entries.iter().any(|(key, value)| {
+                wire_value_key_eq(key, needle) || wire_contains_key(value, needle)
+            }),
+            WireValue::Array(values) => values.iter().any(|value| wire_contains_key(value, needle)),
+            _ => false,
+        }
     }
 
     #[test]

@@ -489,11 +489,70 @@ mod tests {
         assert_eq!((batch.size(), batch.total_cost), (2, 50_000));
     }
 
+    fn text_extract(request: &str, index: u32, chars: usize) -> SchedulerItem {
+        SchedulerItem::extract(ExtractBatchItem {
+            work_item_id: format!("{request}.{index}"),
+            request_id: request.into(),
+            item_index: index,
+            total_items: 4,
+            timestamp: 0.0,
+            item: WireValue::Map(vec![(
+                WireValue::from("text"),
+                WireValue::from("x".repeat(chars)),
+            )]),
+            labels: None,
+            output_schema: None,
+            instruction: None,
+            options: None,
+            profile_id: None,
+            bundle_config_hash: None,
+            payload_fetch_ms: 0.0,
+            prepared_audio: None,
+        })
+    }
+
+    /// Text extract items cost their length, so a long request no longer
+    /// fills one batch under the request count cap: the model's budget
+    /// spreads it over batches, and a short request queued behind it leaves
+    /// in the first one, cheapest first.
+    #[tokio::test]
+    async fn model_budget_spreads_long_text_extract_items_over_batches() {
+        let reg: SchedulerRegistry<SchedulerItem, String> =
+            SchedulerRegistry::new(BatchConfig::default());
+        let (sched, _) = reg.get_or_create("text-extract-model", Some(4_096)).await;
+        let base = LoraKey::base;
+        let request = |name: &'static str, chars: usize| {
+            (0..4)
+                .map(|i| (text_extract(name, i, chars), format!("{name}-{i}")))
+                .collect::<Vec<_>>()
+        };
+        sched
+            .submit_many(Op::Extract, base(), request("long", 12_000))
+            .await;
+        sched
+            .submit_many(Op::Extract, base(), request("short", 120))
+            .await;
+
+        let mut served = Vec::new();
+        while let Some(batch) = sched.try_drain_same(Op::Extract, base()).await {
+            assert!(batch.total_cost <= 4_096, "{:?}", batch.metadata);
+            served.push(batch.metadata);
+        }
+        assert_eq!(served.len(), 4, "{served:?}");
+        assert!(
+            ["short-0", "short-1", "short-2", "short-3"]
+                .iter()
+                .all(|name| served[0].iter().any(|served| served == name)),
+            "{served:?}"
+        );
+        assert_eq!(served[0].len(), 5, "{served:?}");
+    }
+
     // ---- The clip-starvation case behind per-model budgets ----
 
     /// A sidecar-prepared 16 kHz audio extract item lasting `ms`.
     fn audio(ms: u64) -> SchedulerItem {
-        SchedulerItem::Extract(ExtractBatchItem {
+        SchedulerItem::extract(ExtractBatchItem {
             work_item_id: "r.0".into(),
             request_id: "r".into(),
             item_index: 0,

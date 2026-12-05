@@ -1755,7 +1755,7 @@ class QueueExecutor:
                     else:
                         # Batching proxy only; authoritative text/page billing
                         # comes from the adapter's ExtractOutput unit counts.
-                        # The sidecar sizes queue batches (cost 1 per extract item); this cost does not.
+                        # The sidecar sizes queue batches with its own estimate; this cost does not.
                         item_costs = await adapter_extract_item_costs_off_loop(
                             extract_adapter,
                             [server_item],

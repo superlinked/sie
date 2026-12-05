@@ -603,7 +603,13 @@ as Python: Unicode character count plus 1024 per media input, summed once per
 query/document pair. The cached score estimate never enters the IPC schema,
 never mutates or truncates inputs, and is not an authoritative token or billing
 count. Extract uses the prepared audio duration in milliseconds when the
-sidecar decoded the item's audio, and unit cost otherwise.
+sidecar decoded the item's audio. Otherwise its scheduler wrapper caches
+Python's default extract proxy, a document's byte size or else the text's
+Unicode character count, in approximate tokens: four characters to a token, as
+Python estimates tokens from characters, at least 1. An item with neither, such
+as an image-only item, costs 1. The estimate is in the unit of the model's
+`max_batch_tokens`, which caps it. Like the score estimate, it never enters
+the IPC schema and is not an authoritative token or billing count.
 
 Prepared audio longer than 30 s (Whisper's feature window) never shares a
 batch, whatever the model. Such recordings are served one per batch in arrival

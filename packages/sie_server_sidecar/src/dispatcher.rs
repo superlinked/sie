@@ -4296,7 +4296,7 @@ impl Dispatcher {
                 payload_fetch_ms: fetch_ms,
                 prepared_audio,
             };
-            let item = SchedulerItem::Extract(xbi);
+            let item = SchedulerItem::extract(xbi);
             let child_index = self.record_scheduler_enqueue(model_id, &wi.profile_id, &item);
             let worker_direct = delivery.worker_direct();
             let meta = SchedulerMeta::new_with_worker_direct(wi, delivery, fetch_ms, worker_direct)
