@@ -950,7 +950,15 @@ async def decisions(
             else None
         )
         if labels is not None:
-            return await _fixed_decisions(normalize_fixed_request(parsed, labels), http_request, x_machine_profile)
+            try:
+                return await _fixed_decisions(normalize_fixed_request(parsed, labels), http_request, x_machine_profile)
+            except HTTPException as exc:
+                # Every fixed-question 503 carries a retry hint, as the gateway's does.
+                if exc.status_code == status.HTTP_503_SERVICE_UNAVAILABLE and not any(
+                    key.lower() == "retry-after" for key in (exc.headers or {})
+                ):
+                    exc.headers = {**(exc.headers or {}), "Retry-After": "1"}
+                raise
         request, questions = normalize_request(parsed)
         try:
             response = await systemone._system_one(request, http_request, x_machine_profile)

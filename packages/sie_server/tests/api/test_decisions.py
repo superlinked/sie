@@ -786,3 +786,16 @@ def test_a_worker_result_that_cannot_be_formatted_is_a_server_fault(dispatch):
     response = dispatch.client.post("/v1/decisions", json=request)
     assert response.status_code == 500, response.text
     assert response.json()["error"]["type"] == "server_error"
+
+
+def test_a_fixed_question_503_without_a_retry_hint_gets_one(dispatch, monkeypatch):
+    fixed_model(dispatch)
+
+    async def unloading(*args, **kwargs):
+        raise HTTPException(503, {"message": "model is unloading", "code": "MODEL_NOT_LOADED"})
+
+    monkeypatch.setattr(systemone, "decision_extract", unloading)
+    request = {"model": "acme/decide", "input": "x", "questions": [{"type": "predicate", "name": "spam"}]}
+    response = dispatch.client.post("/v1/decisions", json=request)
+    assert response.status_code == 503
+    assert (response.headers["retry-after"], response.headers["retry-after-ms"]) == ("1", "1000")
