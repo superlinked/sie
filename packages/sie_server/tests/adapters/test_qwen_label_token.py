@@ -679,3 +679,24 @@ def test_a_label_given_as_a_token_id_must_name_a_tokenizer_token(cuda_free, chec
 
     with pytest.raises(ValueError, match="token"):
         config.token_ids(adapter._tokenizer)
+
+
+def test_the_token_cache_keeps_accepted_rows_within_its_byte_budget(cuda_free, checkpoint, tmp_path, monkeypatch):
+    adapter, _, _ = loaded(checkpoint, tmp_path, loras=(), max_seq_length=16, reuse_prefix=False)
+    adapter._ids.clear()
+    adapter._ids_bytes = 0
+    long, short = adapter._render("hello " * 20), adapter._render("hello")
+
+    adapter._encode([long, short])
+
+    assert list(adapter._ids) == [short]
+    monkeypatch.setattr(
+        qwen_label_token, "_ID_CACHE_BYTES", 3 * qwen_label_token._cached_bytes(short, adapter._ids[short])
+    )
+    prompts = [adapter._render(word) for word in ("buy", "cheap", "watches", "now", "fine")]
+    for prompt in prompts:
+        adapter._encode([prompt])
+
+    assert adapter._ids_bytes == sum(qwen_label_token._cached_bytes(p, ids) for p, ids in adapter._ids.items())
+    assert adapter._ids_bytes <= qwen_label_token._ID_CACHE_BYTES
+    assert list(adapter._ids)[-1] == prompts[-1]

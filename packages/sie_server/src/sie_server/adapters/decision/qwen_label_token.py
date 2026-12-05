@@ -35,6 +35,7 @@ import itertools
 import json
 import math
 import re
+import sys
 import threading
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
@@ -71,7 +72,8 @@ _FILES = (
     "merges.txt",
     "chat_template*",
 )
-_ID_CACHE = 65536
+# Bytes of rendered prompts and their token ids that the tokenization cache keeps.
+_ID_CACHE_BYTES = 64 * 2**20
 _CHARS_PER_TOKEN_BOUND = 64
 # An adapter's own label rows, fetched with its weights at the same revision.
 _HEAD_FILES = ("head.pt", "label_tokens.json")
@@ -79,6 +81,10 @@ _HEAD_FILES = ("head.pt", "label_tokens.json")
 _MAX_PRIMED = 256
 # Seconds an eviction waits for the calls that hold the adapter.
 _DRAIN_S = 30.0
+
+
+def _cached_bytes(prompt: str, ids: list[int]) -> int:
+    return sys.getsizeof(prompt) + sys.getsizeof(ids) + sum(map(sys.getsizeof, ids))
 
 
 def _logsumexp_of_others(logits: torch.Tensor) -> torch.Tensor:
@@ -267,6 +273,8 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         self._tokenizer: Any = None
         self._device: str | None = None
         self._ids: dict[str, list[int]] = {}
+        self._ids_bytes = 0
+        self._ids_lock = threading.Lock()
         self._suffix_ids: list[int] = []
         self._escapes: list[str] = []
         self._escape_starts: frozenset[str] = frozenset()
@@ -330,7 +338,9 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             self._lora_lock.notify_all()
         with self._primed_lock:
             self._primed.clear()
-        self._ids, self._load_stream, self._footprint = {}, None, 0
+        with self._ids_lock:
+            self._ids, self._ids_bytes = {}, 0
+        self._load_stream, self._footprint = None, 0
         super().unload()
 
     def _shared_prefix(self, tokenizer: Any) -> list[int]:
@@ -567,7 +577,8 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         """Token ids of rendered prompts, cut to ``max_prompt_tokens``; cached so the cost hook's work is reused.
 
         Only tokenizing takes the tokenizer lock: the inference thread finds its prompts cached by the cost hook and
-        must not queue behind request threads that are tokenizing new ones.
+        must not queue behind request threads that are tokenizing new ones. Rows that ``extract`` refuses are not
+        cached, and the cache keeps at most ``_ID_CACHE_BYTES`` of prompts and ids, oldest dropped first.
         """
         cache = self._ids
         found = [cache.get(p) for p in prompts]
@@ -577,10 +588,17 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             with self._tokenizer_guard():
                 encoded = self._tokenizer(missing, add_special_tokens=False)["input_ids"]
             fresh = {prompt: self._cut(ids) for prompt, ids in zip(missing, encoded, strict=True)}
-        cache.update(fresh)
-        if len(cache) > _ID_CACHE:
-            for key in list(itertools.islice(cache, len(cache) - _ID_CACHE // 2)):
-                cache.pop(key, None)
+            with self._ids_lock:
+                cache = self._ids
+                for prompt, ids in fresh.items():
+                    if 0 < len(ids) <= self._max_seq_length and prompt not in cache:
+                        cache[prompt] = ids
+                        self._ids_bytes += _cached_bytes(prompt, ids)
+                if self._ids_bytes > _ID_CACHE_BYTES:
+                    for prompt in list(cache):
+                        if self._ids_bytes <= _ID_CACHE_BYTES // 2:
+                            break
+                        self._ids_bytes -= _cached_bytes(prompt, cache.pop(prompt))
         return [fresh[p] if ids is None else ids for p, ids in zip(prompts, found, strict=True)]
 
     def _cut(self, ids: list[int]) -> list[int]:
