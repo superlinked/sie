@@ -703,8 +703,9 @@ On `/v1/extract`, `labels` name the model's own labels and return
 unless `options.multi_label` is `false`: with softmax scoring, two or more
 labels are then an exclusive choice, each scored against the other requested
 labels and `none_label` only, so that before calibration their scores and
-`none_label`'s sum to one. Sigmoid scoring has no exclusive choice and refuses
-it.
+`none_label`'s sum to one. The choice names each label once and, without
+`none_label`, at least one label the selected adapter scores. Sigmoid scoring
+has no exclusive choice and refuses it.
 
 Unlike the SGLang adapter, this one reads no `decision_config.json`:
 calibration comes from the YAML alone, answers carry no `version`, and there

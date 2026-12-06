@@ -270,7 +270,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         self._lora_slots: dict[str, int] = {}
         # Per slot, the label tokens its adapter leaves out; the last row is the base model's and stays clear.
         self._inactive: torch.Tensor | None = None
-        self._restricted: set[int] = set()
+        self._restricted: dict[int, torch.Tensor] = {}
         self._leases: dict[str, int] = {}
         self._draining: set[str] = set()
         self._lora_lock = threading.Condition()
@@ -460,7 +460,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             if sorted(order) != sorted(self._label_ids) or tuple(weight.shape) != (len(order), engine.m.head.shape[1]):
                 raise ValueError("The adapter's head.pt and label_tokens.json do not match this model's labels")
             head = weight[[order.index(token) for token in self._label_ids]]
-            if tokens.get("active_label_token_ids") is not None:
+            if "active_label_token_ids" in tokens:
                 inactive = self._inactive_labels(tokens["active_label_token_ids"])
         restricted = bool(inactive.any())
         blocks = engine.m.read_lora(directory)
@@ -488,7 +488,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
                 with self._lora_lock:
                     self._lora_slots[canonical] = free[0]
                     if restricted:
-                        self._restricted.add(free[0])
+                        self._restricted[free[0]] = inactive
         return self._slot_bytes
 
     def _inactive_labels(self, active: Any) -> torch.Tensor:
@@ -517,7 +517,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             try:
                 if not self._lora_lock.wait_for(lambda: not self._leases.get(canonical), timeout=_DRAIN_S):
                     raise TimeoutError("Active LoRA requests did not drain before eviction")
-                self._restricted.discard(self._lora_slots.pop(canonical))
+                self._restricted.pop(self._lora_slots.pop(canonical), None)
             finally:
                 self._draining.discard(canonical)
                 self._lora_lock.notify_all()
@@ -581,6 +581,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
                         group.get("output_schema"),
                         group.get("instruction"),
                         options,
+                        slot,
                     )
                 except (InvalidInputError, LoraUnavailableError):
                     continue
@@ -633,20 +634,30 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             if "hypothesis_template" in rest:
                 raise InvalidInputError("This model scores its own labels and reads no hypothesis_template")
         named = {str(index): {"type": "noul", "name": label} for index, label in enumerate(labels)}
-        return super()._extract_questions(None, named, instruction, rest)
+        questions = super()._extract_questions(None, named, instruction, rest)
+        if isinstance(options, dict) and options.get("multi_label") is False and len(set(labels)) != len(labels):
+            raise InvalidInputError("An exclusive choice names each label once")
+        return questions
 
-    def _unrequested(self, labels: list[str] | None, options: dict[str, Any] | None) -> torch.Tensor | None:
+    def _unrequested(
+        self, labels: list[str] | None, options: dict[str, Any] | None, slot: int | None = None
+    ) -> torch.Tensor | None:
         """Label tokens an exclusive classification leaves out of its softmax, or None.
 
-        Classification with ``multi_label`` false and more than one label scores the requested labels against each
-        other and ``none_label`` only, so their probabilities and ``none_label``'s sum to one.
+        Classification with ``multi_label`` false and more than one label scores the requested labels that ``slot``'s
+        adapter scores against each other and ``none_label`` only, so their probabilities and ``none_label``'s sum to
+        one. Without ``none_label``, at least one requested label must be one the adapter scores.
         """
         if labels is None or len(labels) < 2 or not isinstance(options, dict) or options.get("multi_label", True):
             return None
         requested = set(labels)
-        return torch.tensor(
+        inactive = torch.tensor(
             [name not in requested for name in self._config.names] + [False] * self._config.has_none, dtype=torch.bool
         )
+        left_out = None if slot is None else self._restricted.get(slot)
+        if not self._config.has_none and bool((inactive if left_out is None else inactive | left_out).all()):
+            raise InvalidInputError("This adapter scores none of the requested labels")
+        return inactive
 
     def _render(self, state: Any) -> str:
         if not isinstance(state, str):
@@ -779,11 +790,12 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         output_schema: dict[str, Any] | None,
         instruction: str | None,
         options: dict[str, Any] | None,
+        slot: int | None = None,
     ) -> _Call:
-        """Questions, token rows and per-item errors of one ``extract`` call, before any forward."""
+        """Questions, token rows and per-item errors of one ``extract`` call with ``slot``, before any forward."""
         self._check_decision_loaded()
         questions = self._extract_questions(labels, output_schema, instruction, options)
-        call = _Call(questions, len(items), labels, self._unrequested(labels, options))
+        call = _Call(questions, len(items), labels, self._unrequested(labels, options, slot))
         valid, prompts = [], []
         for index, item in enumerate(items):
             try:
@@ -849,7 +861,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             return primed[1]
         name, options = self._split_lora(options)
         with self._lease(name) as slot:
-            call = self._plan(items, labels, output_schema, instruction, options)
+            call = self._plan(items, labels, output_schema, instruction, options, slot)
             logits = None
             if call.rows:
                 logits = self.label_logits(call.rows, None if slot is None else [slot] * len(call.rows))

@@ -747,13 +747,14 @@ def test_the_token_cache_keeps_accepted_rows_within_its_byte_budget(cuda_free, c
 
 THREE_LABELS = {**LABELS, "violence": " VIOLENT"}
 TEXTS = ["buy cheap watches now", "hello", "you are awful"]
+ABSENT = object()
 
 
-def with_head(adapter, source, active=None):
-    """Give ``source`` label rows in the model's order and, unless None, ``active`` as its active label tokens."""
+def with_head(adapter, source, active=ABSENT):
+    """Give ``source`` label rows in the model's order and, unless absent, ``active`` as its active label tokens."""
     ids = list(adapter._label_ids)
     torch.save({"weight": torch.zeros(len(ids), HIDDEN)}, source / "head.pt")
-    tokens = {"label_token_ids": ids} if active is None else {"label_token_ids": ids, "active_label_token_ids": active}
+    tokens = {"label_token_ids": ids, **({} if active is ABSENT else {"active_label_token_ids": active})}
     (source / "label_tokens.json").write_text(json.dumps(tokens))
 
 
@@ -801,7 +802,7 @@ def test_an_adapter_trained_on_some_labels_scores_only_those(cuda_free, checkpoi
 
     raw = raw_logits(adapter, engine, TEXTS, slot)
     want = expected(raw, [0, 2])
-    assert adapter._restricted == {slot}
+    assert set(adapter._restricted) == {slot}
     for answer, probabilities in zip(answers, want, strict=True):
         assert answer["q1"]["noul"] == 0.0
         assert answer["q0"]["noul"] == pytest.approx(probabilities[0].item(), abs=1e-6)
@@ -849,7 +850,7 @@ def test_an_adapter_without_active_labels_scores_every_label_even_in_a_reused_sl
     answers = score(adapter, TEXTS, lora="b")
 
     assert adapter._lora_slots == {str(sources["b"]): 0}
-    assert adapter._restricted == set()
+    assert adapter._restricted == {}
     raw = raw_logits(adapter, engine, TEXTS, 0)
     assert torch.equal(adapter.label_logits(engine.calls[-1][0], [0] * len(TEXTS)), raw)
     today = adapter._config.probabilities(raw).tolist()
@@ -863,6 +864,7 @@ def test_active_labels_must_be_distinct_label_tokens_with_none_labels(cuda_free,
     adapter, engine, sources = loaded(checkpoint, tmp_path)
     spam, harassment, none = adapter._label_ids
     for active in [
+        None,
         "spam",
         {"spam": spam},
         [none],
@@ -925,3 +927,33 @@ def test_an_exclusive_classification_scores_the_requested_labels_against_each_ot
             )
         if lora == "a":
             assert all(c["score"] == 0.0 for row in exclusive for c in row if c["label"] == "harassment")
+
+
+def test_an_exclusive_choice_names_each_label_once_and_one_the_adapter_scores(cuda_free, checkpoint, tmp_path):
+    labels = {**THREE_LABELS, "other": " NONE"}
+    adapter, engine, sources = loaded(checkpoint, tmp_path, labels=labels, none_label=None)
+    spam, harassment, _, _ = adapter._label_ids
+    with_head(adapter, sources["a"], [spam, harassment])
+    attach(adapter, sources, "a")
+    items = [Item(text=text) for text in TEXTS]
+    exclusive = {"multi_label": False, "lora": "a"}
+
+    with pytest.raises(InvalidInputError, match="each label once"):
+        adapter.extract(items, labels=["spam", "spam", "harassment"], options=exclusive)
+    with pytest.raises(InvalidInputError, match="none of the requested labels"):
+        adapter.extract(items, labels=["violence", "other"], options=exclusive)
+    output = adapter.extract(items, labels=["spam", "violence"], options=exclusive)
+    base = adapter.extract(items, labels=["violence", "other"], options={"multi_label": False})
+
+    for row in output.classifications:
+        assert row == [{"label": "spam", "score": 1.0}, {"label": "violence", "score": 0.0}]
+    raw = raw_logits(adapter, engine, TEXTS, -1)
+    for row, probabilities in zip(base.classifications, expected(raw, [2, 3]), strict=True):
+        scores = {c["label"]: c["score"] for c in row}
+        assert scores == pytest.approx({"violence": probabilities[2].item(), "other": probabilities[3].item()})
+        assert sum(scores.values()) == pytest.approx(1.0, abs=1e-6)
+    groups = _groups([("a", TEXTS)])
+    groups[0].update(labels=["violence", "other"], output_schema=None, options=exclusive)
+    adapter.prime_extract_groups([*groups, *_groups([(None, TEXTS)])])
+    with pytest.raises(InvalidInputError, match="none of the requested labels"):
+        adapter.extract(**groups[0])
