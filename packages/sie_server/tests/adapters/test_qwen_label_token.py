@@ -31,7 +31,7 @@ def checkpoint(tmp_path_factory):
     path = tmp_path_factory.mktemp("label-token-fast") / "checkpoint"
     path.mkdir()
     vocab = {"[UNK]": 0, **{word: index + 1 for index, word in enumerate(WORDS)}}
-    for token in ("SPAM", "HARASS", "NONE"):
+    for token in ("SPAM", "HARASS", "NONE", "VIOLENT"):
         vocab[token] = len(vocab)
     tokenizer = Tokenizer(models.WordLevel(vocab, "[UNK]"))
     tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
@@ -127,11 +127,9 @@ def loaded(checkpoint, tmp_path, loras=("a", "b", "c"), **options):
     adapter = QwenLabelTokenAdapter(
         str(checkpoint),
         prompt_template=TEMPLATE,
-        labels=LABELS,
-        none_label=" NONE",
         linear="fp8_triton",
         lora_paths={name: str(path) for name, path in sources.items()},
-        **options,
+        **{"labels": LABELS, "none_label": " NONE", **options},
     )
     adapter.load("cuda:0")
     adapter._engine.calls.clear()
@@ -180,9 +178,14 @@ def _groups(texts_by_lora):
         ({"linear": "fp8_triton", "lora_paths": {"a b": "acme/a"}}, "served names"),
         ({"linear": "fp8_triton", "lora_paths": {"a": "b", "b": "acme/b"}}, "shadow"),
         ({"max_seq_length": 512, "max_forward_tokens": 256}, "max_forward_tokens"),
-        ({"calibration": {"spam": {"scale": 0}}}, "positive finite scale"),
-        ({"calibration": {"spam": {"scale": 1.0, "bias": float("nan")}}}, "finite bias"),
-        ({"calibration": {"spam": {"shift": 1.0}}}, "positive finite scale"),
+        ({"calibration": {"spam": {"scale": 0}}}, "needs a scale in"),
+        ({"calibration": {"spam": {"scale": 1.0, "bias": float("nan")}}}, "needs a scale in"),
+        ({"calibration": {"spam": {"shift": 1.0}}}, "needs a scale in"),
+        ({"calibration": {"spam": {"scale": 1e-50}}}, "needs a scale in"),
+        ({"calibration": {"spam": {"scale": 1e39}}}, "needs a scale in"),
+        ({"calibration": {"spam": {"scale": 3e38, "bias": -3e38}}}, "needs a scale in"),
+        ({"calibration": {"spam": {"bias": -1e39}}}, "needs a scale in"),
+        ({"calibration": {"spam": {"bias": 1e-50}}}, "float32"),
         ({"max_forward_tokens": 2048, "graph_tokens": [128, 4096]}, "graph_tokens"),
         ({"graph_tokens": [0, 128]}, "graph_tokens"),
         ({"graph_tokens": [128.0]}, "graph_tokens"),
@@ -707,7 +710,6 @@ def test_classification_labels_name_the_models_own_labels(cuda_free, checkpoint,
         assert [c["score"] for c in row] == sorted((c["score"] for c in row), reverse=True)
     for labels, options, match in [
         (["violence"], None, "Unknown question name"),
-        (["spam", "harassment"], {"multi_label": False}, "no exclusive choice"),
         (["spam"], {"hypothesis_template": "About {}."}, "hypothesis_template"),
     ]:
         with pytest.raises(InvalidInputError, match=match):
@@ -746,3 +748,249 @@ def test_the_token_cache_keeps_accepted_rows_within_its_byte_budget(cuda_free, c
     assert adapter._ids_bytes == sum(qwen_label_token._cached_bytes(p, ids) for p, ids in adapter._ids.items())
     assert adapter._ids_bytes <= qwen_label_token._ID_CACHE_BYTES
     assert list(adapter._ids)[-1] == prompts[-1]
+
+
+THREE_LABELS = {**LABELS, "violence": " VIOLENT"}
+TEXTS = ["buy cheap watches now", "hello", "you are awful"]
+ABSENT = object()
+
+
+def with_head(adapter, source, active=ABSENT):
+    """Give ``source`` label rows in the model's order and, unless absent, ``active`` as its active label tokens."""
+    ids = list(adapter._label_ids)
+    torch.save({"weight": torch.zeros(len(ids), HIDDEN)}, source / "head.pt")
+    tokens = {"label_token_ids": ids, **({} if active is ABSENT else {"active_label_token_ids": active})}
+    (source / "label_tokens.json").write_text(json.dumps(tokens))
+
+
+def raw_logits(adapter, engine, texts, slot):
+    """The recording engine's label logits for ``texts`` read with ``slot``, before any label is left out."""
+    rows = [adapter._encode([adapter._render(text)])[0] for text in texts]
+    return engine.run_exact(rows, [slot] * len(rows))
+
+
+def expected(raw, active):
+    """Each label token's probability in the softmax of ``raw`` over the ``active`` token positions, 0 outside it."""
+    probabilities = torch.zeros(raw.shape, dtype=torch.float64)
+    probabilities[:, active] = torch.softmax(raw[:, active].double(), -1)
+    return probabilities
+
+
+def test_left_out_label_tokens_score_zero_and_the_rest_share_the_softmax():
+    with_none = qwen_label_token.LabelConfig(TEMPLATE, THREE_LABELS, " NONE", "softmax", None)
+    without_none = qwen_label_token.LabelConfig(TEMPLATE, THREE_LABELS, None, "softmax", None)
+    logits = torch.tensor([[2.0, -1.0, 0.5, 0.3], [-3.0, 4.0, 1.0, 0.0], [30.0, 29.0, -40.0, 5.0]])
+    out = torch.tensor([False, True, False, False])
+
+    got = with_none.probabilities(logits, out)
+    alone = without_none.probabilities(logits[:, :3], out[:3])
+
+    want = expected(logits, [0, 2, 3])
+    assert got[:, 1].tolist() == [0.0, 0.0, 0.0]
+    torch.testing.assert_close(got.double(), want[:, :3], rtol=0, atol=1e-6)
+    torch.testing.assert_close(got.double().sum(-1) + want[:, 3], torch.ones(3, dtype=torch.float64))
+    assert alone[:, 1].tolist() == [0.0, 0.0, 0.0]
+    torch.testing.assert_close(alone.double().sum(-1), torch.ones(3, dtype=torch.float64))
+    assert torch.equal(with_none.probabilities(logits.masked_fill(out, float("-inf"))), got)
+    assert torch.equal(without_none.probabilities(logits[:, :3], torch.ones(3, dtype=torch.bool)), torch.zeros(3, 3))
+
+
+def test_an_adapter_trained_on_some_labels_scores_only_those(cuda_free, checkpoint, tmp_path):
+    adapter, engine, sources = loaded(checkpoint, tmp_path)
+    spam, _, none = adapter._label_ids
+    with_head(adapter, sources["a"], [spam, none])
+    attach(adapter, sources, "a")
+    slot = adapter._lora_slots[str(sources["a"])]
+
+    answers = score(adapter, TEXTS, lora="a")
+    base = score(adapter, TEXTS)
+
+    raw = raw_logits(adapter, engine, TEXTS, slot)
+    want = expected(raw, [0, 2])
+    assert set(adapter._restricted) == {slot}
+    for answer, probabilities in zip(answers, want, strict=True):
+        assert answer["q1"]["noul"] == 0.0
+        assert answer["q0"]["noul"] == pytest.approx(probabilities[0].item(), abs=1e-6)
+        assert answer["q0"]["noul"] + probabilities[2].item() == pytest.approx(1.0, abs=1e-6)
+    for answer, probabilities in zip(base, expected(raw_logits(adapter, engine, TEXTS, -1), [0, 1, 2]), strict=True):
+        assert [answer["q0"]["noul"], answer["q1"]["noul"]] == pytest.approx(probabilities[:2].tolist(), abs=1e-6)
+
+
+def test_a_mixed_batch_leaves_out_each_rows_untrained_labels_in_one_forward(cuda_free, checkpoint, tmp_path):
+    adapter, engine, sources = loaded(checkpoint, tmp_path)
+    spam, harassment, none = adapter._label_ids
+    with_head(adapter, sources["a"], [spam, none])
+    with_head(adapter, sources["b"], [harassment, none])
+    with_head(adapter, sources["c"])
+    attach(adapter, sources, "a", "b", "c")
+    texts_by_lora = [("a", TEXTS[:2]), ("b", TEXTS[1:]), ("c", TEXTS), (None, TEXTS[:1])]
+    solo = [adapter.extract(**group).data for group in _groups(texts_by_lora)]
+    engine.calls.clear()
+
+    groups = _groups(texts_by_lora)
+    adapter.prime_extract_groups(groups)
+    primed = [adapter.extract(**group).data for group in groups]
+
+    assert len(engine.calls) == 1
+    assert primed == solo
+    active = {"a": [0, 2], "b": [1, 2]}
+    for (lora, texts), answers in zip(texts_by_lora, primed, strict=True):
+        slot = -1 if lora is None else adapter._lora_slots[str(sources[lora])]
+        want = expected(raw_logits(adapter, engine, texts, slot), active.get(lora, [0, 1, 2]))
+        for answer, probabilities in zip(answers, want, strict=True):
+            assert [answer["q0"]["noul"], answer["q1"]["noul"]] == pytest.approx(probabilities[:2].tolist(), abs=1e-6)
+    assert [answer["q1"]["noul"] for answer in primed[0]] == [0.0, 0.0]
+    assert [answer["q0"]["noul"] for answer in primed[1]] == [0.0, 0.0]
+
+
+def test_an_adapter_without_active_labels_scores_every_label_even_in_a_reused_slot(cuda_free, checkpoint, tmp_path):
+    adapter, engine, sources = loaded(checkpoint, tmp_path, max_loaded_loras=1)
+    spam, _, none = adapter._label_ids
+    with_head(adapter, sources["a"], [spam, none])
+    with_head(adapter, sources["b"])
+    attach(adapter, sources, "a")
+    adapter.unload_lora("a")
+    attach(adapter, sources, "b")
+
+    answers = score(adapter, TEXTS, lora="b")
+
+    assert adapter._lora_slots == {str(sources["b"]): 0}
+    assert adapter._restricted == {}
+    raw = raw_logits(adapter, engine, TEXTS, 0)
+    assert torch.equal(adapter.label_logits(engine.calls[-1][0], [0] * len(TEXTS)), raw)
+    today = adapter._config.probabilities(raw).tolist()
+    assert [[answer["q0"]["noul"], answer["q1"]["noul"]] for answer in answers] == today
+    adapter.unload_lora("b")
+    attach(adapter, sources, "c")
+    assert score(adapter, TEXTS, lora="c") == answers
+
+
+def test_active_labels_must_be_distinct_label_tokens_with_none_labels(cuda_free, checkpoint, tmp_path):
+    adapter, engine, sources = loaded(checkpoint, tmp_path)
+    spam, harassment, none = adapter._label_ids
+    for active in [
+        None,
+        "spam",
+        {"spam": spam},
+        [none],
+        [spam, harassment],
+        [spam, spam, none],
+        [spam, 10_000],
+        [True, none],
+        [float(spam), none],
+    ]:
+        with_head(adapter, sources["a"], active)
+        with pytest.raises(ValueError, match="active_label_token_ids must list distinct token ids"):
+            attach(adapter, sources, "a")
+
+    assert adapter._lora_slots == {}
+    assert engine.m.placed == {}
+
+
+def test_sigmoid_scoring_scores_an_adapters_untrained_labels_zero(cuda_free, checkpoint, tmp_path):
+    adapter, engine, sources = loaded(checkpoint, tmp_path, scoring="sigmoid")
+    spam, _, none = adapter._label_ids
+    with_head(adapter, sources["a"], [spam, none])
+    with_head(adapter, sources["b"])
+    attach(adapter, sources, "a", "b")
+
+    for lora in ("a", "b"):
+        raw = raw_logits(adapter, engine, TEXTS, adapter._lora_slots[str(sources[lora])])
+        for answer, logits in zip(score(adapter, TEXTS, lora=lora), raw, strict=True):
+            margins = torch.sigmoid(logits[:2] - logits[2]).tolist()
+            assert answer["q0"]["noul"] == pytest.approx(margins[0], abs=1e-6)
+            assert answer["q1"]["noul"] == (0.0 if lora == "a" else pytest.approx(margins[1], abs=1e-6))
+    with pytest.raises(InvalidInputError, match="no exclusive choice"):
+        adapter.extract([Item(text="hello")], labels=["spam", "harassment"], options={"multi_label": False})
+
+
+def test_an_exclusive_classification_scores_the_requested_labels_against_each_other(cuda_free, checkpoint, tmp_path):
+    adapter, engine, sources = loaded(checkpoint, tmp_path, labels=THREE_LABELS)
+    spam, _, violence, none = adapter._label_ids
+    with_head(adapter, sources["a"], [spam, violence, none])
+    attach(adapter, sources, "a")
+    items = [Item(text=text) for text in TEXTS]
+    requested = ["spam", "harassment"]
+
+    for lora, slot, active in [(None, -1, [0, 1, 3]), ("a", adapter._lora_slots[str(sources["a"])], [0, 3])]:
+        options = {"multi_label": False, **({} if lora is None else {"lora": lora})}
+        exclusive = adapter.extract(items, labels=requested, options=options).classifications
+        independent = adapter.extract(items, labels=requested, options={"lora": lora} if lora else None)
+        single = adapter.extract(items, labels=["spam"], options=options).classifications
+
+        raw = raw_logits(adapter, engine, TEXTS, slot)
+        want = expected(raw, active)
+        whole = expected(raw, [0, 1, 2, 3] if lora is None else [0, 2, 3])
+        for row, alone, probabilities, every in zip(exclusive, single, want, whole, strict=True):
+            scores = {c["label"]: c["score"] for c in row}
+            assert scores == pytest.approx({"spam": probabilities[0].item(), "harassment": probabilities[1].item()})
+            assert sum(scores.values()) + probabilities[3].item() == pytest.approx(1.0, abs=1e-6)
+            assert alone == [{"label": "spam", "score": pytest.approx(every[0].item(), abs=1e-6)}]
+        for row, every in zip(independent.classifications, whole, strict=True):
+            assert {c["label"]: c["score"] for c in row} == pytest.approx(
+                {"spam": every[0].item(), "harassment": every[1].item()}, abs=1e-6
+            )
+        if lora == "a":
+            assert all(c["score"] == 0.0 for row in exclusive for c in row if c["label"] == "harassment")
+
+
+def test_an_exclusive_choice_names_each_label_once_and_one_the_adapter_scores(cuda_free, checkpoint, tmp_path):
+    labels = {**THREE_LABELS, "other": " NONE"}
+    adapter, engine, sources = loaded(checkpoint, tmp_path, labels=labels, none_label=None)
+    spam, harassment, _, _ = adapter._label_ids
+    with_head(adapter, sources["a"], [spam, harassment])
+    attach(adapter, sources, "a")
+    items = [Item(text=text) for text in TEXTS]
+    exclusive = {"multi_label": False, "lora": "a"}
+
+    with pytest.raises(InvalidInputError, match="each label once"):
+        adapter.extract(items, labels=["spam", "spam", "harassment"], options=exclusive)
+    with pytest.raises(InvalidInputError, match="none of the requested labels"):
+        adapter.extract(items, labels=["violence", "other"], options=exclusive)
+    output = adapter.extract(items, labels=["spam", "violence"], options=exclusive)
+    base = adapter.extract(items, labels=["violence", "other"], options={"multi_label": False})
+
+    for row in output.classifications:
+        assert row == [{"label": "spam", "score": 1.0}, {"label": "violence", "score": 0.0}]
+    raw = raw_logits(adapter, engine, TEXTS, -1)
+    for row, probabilities in zip(base.classifications, expected(raw, [2, 3]), strict=True):
+        scores = {c["label"]: c["score"] for c in row}
+        assert scores == pytest.approx({"violence": probabilities[2].item(), "other": probabilities[3].item()})
+        assert sum(scores.values()) == pytest.approx(1.0, abs=1e-6)
+    groups = _groups([("a", TEXTS)])
+    groups[0].update(labels=["violence", "other"], output_schema=None, options=exclusive)
+    adapter.prime_extract_groups([*groups, *_groups([(None, TEXTS)])])
+    with pytest.raises(InvalidInputError, match="none of the requested labels"):
+        adapter.extract(**groups[0])
+
+
+def test_a_calibrated_exclusive_choice_is_rescaled_to_sum_to_one():
+    two = qwen_label_token.LabelConfig(
+        TEMPLATE, LABELS, None, "softmax", {"spam": {"bias": 1.0}, "harassment": {"bias": 1.0}}
+    )
+    three = qwen_label_token.LabelConfig(
+        TEMPLATE, THREE_LABELS, " NONE", "softmax", {"spam": {"scale": 0.5}, "violence": {"scale": 2.0, "bias": -0.3}}
+    )
+    plain = qwen_label_token.LabelConfig(TEMPLATE, THREE_LABELS, " NONE", "softmax", None)
+    logits = torch.tensor([[2.0, -1.0, 0.5, 0.3], [-3.0, 4.0, 1.0, 0.0], [30.0, 29.0, -40.0, 5.0]])
+    every, out = torch.zeros(4, dtype=torch.bool), torch.tensor([False, True, False, False])
+
+    tie = two.probabilities(torch.zeros(1, 2), every[:2])
+    rescaled = three.probabilities(logits, every)
+    left_out = three.probabilities(logits, out)
+
+    assert tie.tolist() == [[0.5, 0.5]]
+    far = qwen_label_token.LabelConfig(
+        TEMPLATE, LABELS, None, "softmax", {"spam": {"bias": -1000.0}, "harassment": {"bias": -1000.0}}
+    )
+    assert far.probabilities(torch.zeros(1, 2), every[:2]).tolist() == [[0.5, 0.5]]
+    assert two.probabilities(torch.zeros(1, 2))[0].tolist() == pytest.approx([0.7310586, 0.7310586])
+    none = torch.softmax(logits.double(), -1)[:, 3]
+    calibrated = three.probabilities(logits).double()
+    total = calibrated.sum(-1) + none
+    torch.testing.assert_close(rescaled.double(), calibrated / total[:, None])
+    torch.testing.assert_close(rescaled.double().sum(-1) + none / total, torch.ones(3, dtype=torch.float64))
+    assert left_out[:, 1].tolist() == [0.0, 0.0, 0.0]
+    assert [sum(row) for row in (rescaled.double() > 0.5).tolist()] == [1, 1, 1]
+    assert torch.equal(plain.probabilities(logits, out), plain.probabilities(logits.masked_fill(out, float("-inf"))))
+    assert torch.equal(three.probabilities(logits), three.probabilities(logits.masked_fill(every, float("-inf"))))
