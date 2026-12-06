@@ -552,6 +552,33 @@ def test_the_engine_launches_at_the_commit_the_scoring_config_came_from(scored, 
     assert launched == [snapshot.name], "the engine starts at the snapshot's commit"
 
 
+def test_a_local_checkpoint_symlink_launches_the_engine_at_the_directory_the_scoring_config_came_from(
+    scored, tmp_path, monkeypatch
+):
+    link = tmp_path / "current"
+    link.symlink_to(scored.path, target_is_directory=True)
+    launched: list[str] = []
+    original = SGLangLabelTokenAdapter.__init__
+
+    def init(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        self._engine = SimpleNamespace(
+            server_url="http://localhost:30000",
+            _model_name_or_path=self._engine._model_name_or_path,
+            _check_loaded=Mock(),
+            load=Mock(side_effect=lambda device: launched.append(self._engine._model_name_or_path)),
+            unload=Mock(),
+        )
+
+    monkeypatch.setattr(SGLangLabelTokenAdapter, "__init__", init)
+    adapter = SGLangLabelTokenAdapter(str(link), prompt_template=TEMPLATE, labels=LABELS, none_label=" NONE")
+    engine = Engine(scored.model)
+    monkeypatch.setattr(decision.requests, "Session", lambda: engine)
+    adapter.load("cuda:0")
+    assert adapter.version == "policy-2026-12-01"
+    assert launched == [str(scored.path.resolve())], "the engine loads the directory the scoring config was read from"
+
+
 def test_an_engine_response_that_breaks_the_contract_is_a_server_fault(checkpoint, monkeypatch):
     adapter, engine = loaded(checkpoint, monkeypatch)
     monkeypatch.setattr(
