@@ -177,9 +177,9 @@ every retrain, so one directory is one version:
 }
 ```
 
-`calibration` maps a label's log-odds `z` to `sigmoid(scale * z + bias)`, with
-`scale` in [0.001, 1000] and `bias` in [-1000, 1000]; it may live in the YAML
-instead when the checkpoint has none. With `segments`, every
+`calibration` maps a label's log-odds `z` to `sigmoid(scale * z + bias)` (the
+in-process Qwen3.5 adapter accepts `scale` in [0.001, 1000] and `bias` in
+[-1000, 1000]); it may live in the YAML instead when the checkpoint has none. With `segments`, every
 input names its kind of content, and a label outside it is answered
 `not_applicable` and left out of the softmax.
 
