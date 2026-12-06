@@ -148,9 +148,9 @@ class _IpcGenerateSink:
             version=IPC_VERSION,
             request_id=self._request_id,
             ok=True,
-            body=_to_builtins(event),
+            body=cast("dict[str, Any]", event),  # encoded as a map, see _encode_response_envelope
         )
-        payload = msgpack.packb(_envelope_to_dict(envelope), use_bin_type=True)
+        payload = _encode_response_envelope(envelope)
         async with self._lock:
             await self._server._write_frame(self._writer, payload)
 
@@ -626,7 +626,7 @@ class IpcServer:
             version=IPC_VERSION,
             request_id=request_id,
             ok=True,
-            body=_to_builtins(resp_body),
+            body=cast("dict[str, Any]", resp_body),  # encoded as a map, see _encode_response_envelope
         )
         await self._write_response_envelope(
             writer,
@@ -647,7 +647,7 @@ class IpcServer:
         response, the chunk payloads are slices of the exact bytes that would
         otherwise have formed that single legacy frame.
         """
-        payload = msgpack.packb(_envelope_to_dict(envelope), use_bin_type=True)
+        payload = _encode_response_envelope(envelope)
         if len(payload) <= _MAX_FRAME_BYTES:
             await self._write_frame(writer, payload)
             return
@@ -1173,16 +1173,19 @@ class IpcServer:
             body=None,
             error=message,
         )
-        await self._write_frame(writer, msgpack.packb(_envelope_to_dict(envelope), use_bin_type=True))
+        await self._write_frame(writer, _encode_response_envelope(envelope))
 
 
 # ---------------------------------------------------------------------------
 # msgspec → plain dict helpers for msgpack wire format
 # ---------------------------------------------------------------------------
 #
-# We don't use ``msgspec.msgpack.encode`` directly because the Rust side
-# expects unadorned msgpack (no ``msgspec`` tag field on nested structs), so
-# we convert via ``msgspec.to_builtins`` first.
+# Response envelopes are encoded as a plain five-key dict, so the
+# ``ResponseEnvelope`` tag never reaches the wire. Response body structs carry
+# no tag, so one shared Encoder writes them as the same msgpack maps that
+# ``to_builtins`` + ``msgpack.packb`` produced, without building the
+# intermediate dict tree. Chunk frames still go through ``_to_builtins``.
+_RESPONSE_ENCODER = msgspec.msgpack.Encoder()
 
 
 def _to_builtins(obj: Any) -> Any:
@@ -1207,3 +1210,7 @@ def _envelope_to_dict(envelope: ResponseEnvelope) -> dict[str, Any]:
         "body": envelope.body,
         "error": envelope.error,
     }
+
+
+def _encode_response_envelope(envelope: ResponseEnvelope) -> bytes:
+    return _RESPONSE_ENCODER.encode(_envelope_to_dict(envelope))

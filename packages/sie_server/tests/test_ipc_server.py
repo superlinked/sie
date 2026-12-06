@@ -44,19 +44,40 @@ from sie_server.ipc_types import (
     METHOD_PROCESS_GENERATE_WITH_EXECUTION_AUTHORITY_V1,
     METHOD_RUN_BATCH_WITH_EXECUTION_AUTHORITY_V1,
     ApplyModelConfigRequest,
+    ApplyModelConfigResponse,
+    BatchedF16MultivectorItem,
+    BatchedF16MultivectorOutput,
     BatchOutcome,
+    DenseOutput,
+    DrainResponse,
+    EnsureModelReadyResponse,
+    GenerateEvent,
     IpcResponseChunkV1,
+    ItemOutcome,
+    ModelDescriptor,
+    MultivectorOutput,
+    NumericalAdmissionObservation,
+    NumericalProfileObservation,
     NumericalProfileSnapshotRequest,
+    NumericalProfileSnapshotResponse,
+    PingResponse,
     ProcessEncodeBatchRequest,
     ProcessExtractBatchRequest,
     ProcessGenerateRequest,
     ProcessScoreBatchRequest,
+    RawOutput,
     ReplaceModelConfigEntry,
     ReplaceModelConfigsRequest,
+    ReplaceModelConfigsResponse,
     ResponseEnvelope,
     RunBatchRequest,
+    ScoreOutputRaw,
     SetPinnedModelsRequest,
+    SetPinnedModelsResponse,
     SignalGenerateCancelRequest,
+    SignalGenerateCancelResponse,
+    SparseOutput,
+    UnitCounts,
     WorkerCapabilitiesResponse,
 )
 from sie_server.observability import worker_telemetry
@@ -827,6 +848,185 @@ class TestSocketDirectoryAccessControlList:
 # -----------------------------------------------------------------------------
 # Transport / framing
 # -----------------------------------------------------------------------------
+
+
+def _batch_outcome(n: int) -> BatchOutcome:
+    return BatchOutcome(
+        outcomes=[
+            ItemOutcome(
+                work_item_id=f"w{i}",
+                request_id=f"req{i}",
+                item_index=i,
+                disposition="publish_and_ack",
+                result_msgpack=msgpack.packb({"embedding": [0.25, -1.5, i]}, use_bin_type=True),
+                inference_ms=1.0 / (i + 3),
+                tokenization_ms=0.125,
+                raw_output=RawOutput(dense=DenseOutput(values=[0.1 * i, -0.3, 1e-7, 3.5], dim=4)),
+                units=UnitCounts(input_tokens=17 + i, output_tokens=0),
+            )
+            for i in range(n)
+        ]
+    )
+
+
+_RESPONSE_BODY_CASES = [
+    pytest.param(
+        PingResponse(timestamp_ms=1712.5, worker_id="w", ready=True, loaded_models=["m"], loading_models=["n"]),
+        id="ping",
+    ),
+    pytest.param(
+        EnsureModelReadyResponse(
+            state="ready",
+            batch_budget=32,
+            descriptor=ModelDescriptor(
+                tokenizer_path="/hf/tokenizer.json", max_seq_len=512, output_types=["dense"], supports_run_batch=True
+            ),
+            max_batch_tokens=8192,
+        ),
+        id="ensure_model_ready",
+    ),
+    pytest.param(
+        WorkerCapabilitiesResponse(
+            supports_execution_authority_v1=True, generation_models=["g"], supported_models=["a", "b"]
+        ),
+        id="worker_capabilities",
+    ),
+    pytest.param(
+        NumericalProfileSnapshotResponse(
+            runtime_instance_id="rt-1",
+            profiles=[
+                NumericalProfileObservation(model_id="defaults-only"),
+                NumericalProfileObservation(
+                    model_id="m",
+                    local_identity="m:default",
+                    model_contract_sha256="a" * 64,
+                    admission=NumericalAdmissionObservation(
+                        sha256="b" * 64,
+                        kind="k",
+                        local_identities=["m:default"],
+                        model_contract_sha256="a" * 64,
+                        outputs=["dense"],
+                        expires_at_unix_ms=1_900_000_000_000,
+                    ),
+                ),
+            ],
+            complete=True,
+        ),
+        id="numerical_profile_snapshot",
+    ),
+    pytest.param(
+        ApplyModelConfigResponse(applied=True, bundle_config_hash="h", config_version=7, unsupported_models=["x"]),
+        id="apply_model_config",
+    ),
+    pytest.param(
+        ReplaceModelConfigsResponse(
+            applied=True, bundle_config_hash="h", config_version=3, applied_models=["m"], applied_profiles=["m:p"]
+        ),
+        id="replace_model_configs",
+    ),
+    pytest.param(SetPinnedModelsResponse(applied=True, pinned_count=2), id="set_pinned_models"),
+    pytest.param(SignalGenerateCancelResponse(matched=True), id="signal_generate_cancel"),
+    pytest.param(DrainResponse(), id="drain"),
+    pytest.param(
+        GenerateEvent(kind="publish", reply_subject="_INBOX.1", payload=b"\x00\xfftok", delay_ms=5),
+        id="generate_event",
+    ),
+    pytest.param(_batch_outcome(64), id="batch_outcome_64"),
+    pytest.param(_batch_outcome(128), id="batch_outcome_128"),
+    pytest.param(
+        BatchOutcome(
+            outcomes=_batch_outcome(2).outcomes,
+            batched_f16_multivectors=[
+                BatchedF16MultivectorOutput(
+                    values_f16=bytes(range(256)) * 4,
+                    items=[
+                        BatchedF16MultivectorItem(
+                            work_item_id="w0", byte_offset=0, byte_len=512, num_tokens=2, token_dims=128
+                        ),
+                        BatchedF16MultivectorItem(
+                            work_item_id="w1", byte_offset=512, byte_len=512, num_tokens=2, token_dims=128
+                        ),
+                    ],
+                )
+            ],
+        ),
+        id="batch_outcome_f16_multivectors",
+    ),
+    pytest.param(
+        BatchOutcome(
+            outcomes=[
+                ItemOutcome(
+                    work_item_id="w-score",
+                    request_id="req-2",
+                    item_index=0,
+                    disposition="publish_and_ack",
+                    raw_output=RawOutput(score=ScoreOutputRaw(scores=[0.9, -0.0, 1e-310], item_ids=["a", "b", "c"])),
+                    units=UnitCounts(input_tokens=7, pairs=3, content_input_tokens=5),
+                ),
+                ItemOutcome(
+                    work_item_id="w-sparse",
+                    request_id="req-2",
+                    item_index=1,
+                    disposition="publish_and_ack",
+                    raw_output=RawOutput(sparse=SparseOutput(indices=[0, 2**31 - 1], values=[0.5, -1.25], dims=None)),
+                    units=UnitCounts(pages=2, images=1, audio_ms=1500, output_tokens=40),
+                ),
+                ItemOutcome(
+                    work_item_id="w-multi",
+                    request_id="req-2",
+                    item_index=2,
+                    disposition="publish_and_ack",
+                    raw_output=RawOutput(
+                        multivector=MultivectorOutput(
+                            values=[0.1] * 20, num_tokens=10, token_dims=2, dtype="float16", values_f16=b"\x00\x3c"
+                        )
+                    ),
+                ),
+                ItemOutcome(
+                    work_item_id="w-err",
+                    request_id="req-2",
+                    item_index=3,
+                    disposition="nak_retry",
+                    nak_delay_ms=250,
+                    error="overloaded",
+                    error_code="resource_exhausted",
+                    retry_after_s=2,
+                ),
+            ]
+        ),
+        id="batch_outcome_raw_variants_and_errors",
+    ),
+    pytest.param(
+        GenerateEvent(kind="nak", delay_ms=-1, error="cancelled"),
+        id="generate_event_error",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("ok", "body", "error"),
+    [pytest.param(True, case.values[0], None, id=case.id) for case in _RESPONSE_BODY_CASES]
+    + [pytest.param(False, None, "boom", id="error_envelope")],
+)
+def test_response_frame_bytes_match_the_legacy_wire(ok: bool, body: msgspec.Struct | None, error: str | None) -> None:
+    # The legacy packb(to_builtins(...)) expression is the wire contract the Rust sidecar decodes.
+    legacy = msgpack.packb(
+        {
+            "version": IPC_VERSION,
+            "request_id": "r1",
+            "ok": ok,
+            "body": None if body is None else msgspec.to_builtins(body, builtin_types=(bytes, memoryview)),
+            "error": error,
+        },
+        use_bin_type=True,
+    )
+
+    actual = ipc_server_module._encode_response_envelope(
+        ResponseEnvelope(version=IPC_VERSION, request_id="r1", ok=ok, body=body, error=error)  # type: ignore[arg-type]
+    )
+
+    assert msgpack.unpackb(actual, raw=False) == msgpack.unpackb(legacy, raw=False)
+    assert actual == legacy
 
 
 class TestFraming:
