@@ -61,6 +61,8 @@ from sie_server.types.lora import InvalidLoraSelectionError, split_lora_selectio
 from sie_server.types.responses import ErrorCode
 
 MAX_LABELS = 255
+CALIBRATION_MIN_SCALE = 1e-3
+CALIBRATION_LIMIT = 1e3
 # The LoRA kernels address a slot's weights with 32-bit offsets; 256 slots keep every Qwen3.5 dense projection's pool
 # in range up to lora_rank 64.
 MAX_LORA_SLOTS = 256
@@ -133,9 +135,13 @@ class LabelConfig:
                 not isinstance(entry, Mapping)
                 or set(entry) - {"scale", "bias"}
                 or any(type(value) not in (int, float) or not math.isfinite(value) for value in entry.values())
-                or entry.get("scale", 1.0) <= 0
+                or not CALIBRATION_MIN_SCALE <= entry.get("scale", 1.0) <= CALIBRATION_LIMIT
+                or not abs(entry.get("bias", 0.0)) <= CALIBRATION_LIMIT
             ):
-                raise ValueError(f"calibration for {name!r} needs a positive finite scale and a finite bias")
+                raise ValueError(
+                    f"calibration for {name!r} needs a scale in [{CALIBRATION_MIN_SCALE}, {CALIBRATION_LIMIT}] and a "
+                    f"bias in [-{CALIBRATION_LIMIT}, {CALIBRATION_LIMIT}]"
+                )
         self.prompt_template, self.scoring = prompt_template, scoring
         self.names = tuple(labels)
         self.tokens = (*labels.values(), *(() if none_label is None else (none_label,)))
