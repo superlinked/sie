@@ -184,6 +184,7 @@ def _groups(texts_by_lora):
         ({"calibration": {"spam": {"scale": 1e-50}}}, "float32"),
         ({"calibration": {"spam": {"scale": 1e39}}}, "float32"),
         ({"calibration": {"spam": {"bias": -1e39}}}, "float32"),
+        ({"calibration": {"spam": {"bias": 1e-50}}}, "float32"),
         ({"max_forward_tokens": 2048, "graph_tokens": [128, 4096]}, "graph_tokens"),
         ({"graph_tokens": [0, 128]}, "graph_tokens"),
         ({"graph_tokens": [128.0]}, "graph_tokens"),
@@ -960,3 +961,31 @@ def test_an_exclusive_choice_names_each_label_once_and_one_the_adapter_scores(cu
     adapter.prime_extract_groups([*groups, *_groups([(None, TEXTS)])])
     with pytest.raises(InvalidInputError, match="none of the requested labels"):
         adapter.extract(**groups[0])
+
+
+def test_a_calibrated_exclusive_choice_is_rescaled_to_sum_to_one():
+    two = qwen_label_token.LabelConfig(
+        TEMPLATE, LABELS, None, "softmax", {"spam": {"bias": 1.0}, "harassment": {"bias": 1.0}}
+    )
+    three = qwen_label_token.LabelConfig(
+        TEMPLATE, THREE_LABELS, " NONE", "softmax", {"spam": {"scale": 0.5}, "violence": {"scale": 2.0, "bias": -0.3}}
+    )
+    plain = qwen_label_token.LabelConfig(TEMPLATE, THREE_LABELS, " NONE", "softmax", None)
+    logits = torch.tensor([[2.0, -1.0, 0.5, 0.3], [-3.0, 4.0, 1.0, 0.0], [30.0, 29.0, -40.0, 5.0]])
+    every, out = torch.zeros(4, dtype=torch.bool), torch.tensor([False, True, False, False])
+
+    tie = two.probabilities(torch.zeros(1, 2), every[:2])
+    rescaled = three.probabilities(logits, every)
+    left_out = three.probabilities(logits, out)
+
+    assert tie.tolist() == [[0.5, 0.5]]
+    assert two.probabilities(torch.zeros(1, 2))[0].tolist() == pytest.approx([0.7310586, 0.7310586])
+    none = torch.softmax(logits.double(), -1)[:, 3]
+    calibrated = three.probabilities(logits).double()
+    total = calibrated.sum(-1) + none
+    torch.testing.assert_close(rescaled.double(), calibrated / total[:, None])
+    torch.testing.assert_close(rescaled.double().sum(-1) + none / total, torch.ones(3, dtype=torch.float64))
+    assert left_out[:, 1].tolist() == [0.0, 0.0, 0.0]
+    assert [sum(row) for row in (rescaled.double() > 0.5).tolist()] == [1, 1, 1]
+    assert torch.equal(plain.probabilities(logits, out), plain.probabilities(logits.masked_fill(out, float("-inf"))))
+    assert torch.equal(three.probabilities(logits), three.probabilities(logits.masked_fill(every, float("-inf"))))

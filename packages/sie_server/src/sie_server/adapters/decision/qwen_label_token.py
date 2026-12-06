@@ -144,8 +144,17 @@ class LabelConfig:
         biases = [float(calibration.get(n, {}).get("bias", 0.0)) for n in self.names]
         self.scale = torch.tensor(scales, dtype=torch.float32)
         self.bias = torch.tensor(biases, dtype=torch.float32)
-        if not bool(torch.isfinite(self.scale).all() and (self.scale > 0).all() and torch.isfinite(self.bias).all()):
-            raise ValueError("calibration scales must stay positive and finite, and biases finite, in float32")
+        lost = (self.bias == 0) & (torch.tensor(biases, dtype=torch.float64) != 0)
+        if not bool(
+            torch.isfinite(self.scale).all()
+            and (self.scale > 0).all()
+            and torch.isfinite(self.bias).all()
+            and not lost.any()
+        ):
+            raise ValueError(
+                "calibration scales must stay positive and finite, and biases finite and, unless 0, nonzero, in float32"
+            )
+        self.calibrated = bool((self.scale != 1).any() or (self.bias != 0).any())
 
     def token_ids(self, tokenizer: Any) -> tuple[int, ...]:
         """Each label is one token right after the rendered prompt (or given as its token id)."""
@@ -173,7 +182,8 @@ class LabelConfig:
 
         A label token whose logit is -inf, or that ``inactive`` (``[len(tokens)]``) marks, is left out of the softmax
         and its label has probability 0. Unless ``inactive`` is given, each row needs a finite logit: ``none_label``'s
-        with sigmoid scoring.
+        with sigmoid scoring. With ``inactive``, each row is an exclusive choice among the other tokens: once each
+        label is calibrated, the scores and ``none_label``'s probability are rescaled to sum to one.
         """
         logits = logits.float()
         if inactive is not None:
@@ -184,7 +194,15 @@ class LabelConfig:
         else:
             margin = logits[:, :count] - _logsumexp_of_others(logits)[:, :count]
         scored = torch.sigmoid(self.scale.to(logits.device) * margin + self.bias.to(logits.device))
-        return scored if inactive is None else scored.masked_fill(torch.isneginf(logits[:, :count]), 0.0)
+        if inactive is None:
+            return scored
+        scored = scored.masked_fill(torch.isneginf(logits[:, :count]), 0.0)
+        if not self.calibrated:
+            return scored
+        total = scored.sum(-1, keepdim=True)
+        if self.has_none:
+            total = total + torch.exp(logits[:, -1:] - torch.logsumexp(logits, -1, keepdim=True))
+        return scored / total.clamp_min(torch.finfo(scored.dtype).tiny)
 
     def parse_questions(self, schema: Mapping[str, Any] | None) -> tuple[Question, ...]:
         if not isinstance(schema, Mapping) or not 1 <= len(schema) <= MAX_LABELS:

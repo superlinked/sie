@@ -702,8 +702,10 @@ On `/v1/extract`, `labels` name the model's own labels and return
 `classifications`, as on the SGLang adapter. Each label is scored on its own
 unless `options.multi_label` is `false`: with softmax scoring, two or more
 labels are then an exclusive choice, each scored against the other requested
-labels and `none_label` only, so that before calibration their scores and
-`none_label`'s sum to one. The choice names each label once and, without
+labels and `none_label` only, so that their scores and `none_label`'s sum to
+one. With calibration, each label is calibrated on its own and the choice's
+scores, `none_label`'s included, are then rescaled to sum to one, so at most
+one label scores above 0.5. The choice names each label once and, without
 `none_label`, at least one label the selected adapter scores. Sigmoid scoring
 has no exclusive choice and refuses it.
 
