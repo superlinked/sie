@@ -193,16 +193,17 @@ class LabelConfig:
             margin = logits[:, :count] - logits[:, -1:]
         else:
             margin = logits[:, :count] - _logsumexp_of_others(logits)[:, :count]
-        scored = torch.sigmoid(self.scale.to(logits.device) * margin + self.bias.to(logits.device))
+        calibrated = self.scale.to(logits.device) * margin + self.bias.to(logits.device)
         if inactive is None:
-            return scored
-        scored = scored.masked_fill(torch.isneginf(logits[:, :count]), 0.0)
+            return torch.sigmoid(calibrated)
+        excluded = torch.isneginf(logits[:, :count])
         if not self.calibrated:
-            return scored
-        total = scored.sum(-1, keepdim=True)
+            return torch.sigmoid(calibrated).masked_fill(excluded, 0.0)
+        log_scores = torch.nn.functional.logsigmoid(calibrated).masked_fill(excluded, float("-inf"))
         if self.has_none:
-            total = total + torch.exp(logits[:, -1:] - torch.logsumexp(logits, -1, keepdim=True))
-        return scored / total.clamp_min(torch.finfo(scored.dtype).tiny)
+            none = logits[:, -1:] - torch.logsumexp(logits, -1, keepdim=True)
+            return torch.softmax(torch.cat((log_scores, none), -1), -1)[:, :count]
+        return torch.softmax(log_scores, -1)
 
     def parse_questions(self, schema: Mapping[str, Any] | None) -> tuple[Question, ...]:
         if not isinstance(schema, Mapping) or not 1 <= len(schema) <= MAX_LABELS:

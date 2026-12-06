@@ -979,6 +979,10 @@ def test_a_calibrated_exclusive_choice_is_rescaled_to_sum_to_one():
     left_out = three.probabilities(logits, out)
 
     assert tie.tolist() == [[0.5, 0.5]]
+    far = qwen_label_token.LabelConfig(
+        TEMPLATE, LABELS, None, "softmax", {"spam": {"bias": -1000.0}, "harassment": {"bias": -1000.0}}
+    )
+    assert far.probabilities(torch.zeros(1, 2), every[:2]).tolist() == [[0.5, 0.5]]
     assert two.probabilities(torch.zeros(1, 2))[0].tolist() == pytest.approx([0.7310586, 0.7310586])
     none = torch.softmax(logits.double(), -1)[:, 3]
     calibrated = three.probabilities(logits).double()
