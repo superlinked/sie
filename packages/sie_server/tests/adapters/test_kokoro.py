@@ -18,6 +18,7 @@ import pytest
 import torch
 from sie_sdk.bundle_utils import match_bundle_models
 from sie_server.adapters.kokoro import adapter as kokoro_adapter
+from sie_server.adapters.kokoro import pipeline as kokoro_pipeline
 from sie_server.adapters.kokoro.adapter import SAMPLE_RATE, KokoroAdapter, wav_bytes
 from sie_server.adapters.kokoro.g2p_fallback import arpabet_to_misaki
 from sie_server.core.loader import load_model_configs, reject_unknown_loadtime_options, resolve_adapter_class
@@ -76,8 +77,15 @@ class _FakeEnglishPipeline:
 
     def __call__(self, text: str, voice: str, speed: float = 1.0) -> Any:
         # One chunk per sentence; the "phonemes" are the sentence's characters,
-        # so spaces and punctuation are outside the vocabulary.
+        # so spaces and punctuation are outside the vocabulary. A digit run of
+        # more than 300 characters fails like misaki's number reader, through the
+        # real pipeline's error handling; "<device error>" fails like the device.
         self.calls.append((text, voice, speed))
+        if re.search(r"\d{301}", text):
+            with kokoro_pipeline._reading_text():
+                raise OverflowError("abs(...) must be less than 10**303")
+        if "<device error>" in text:
+            raise RuntimeError("CUDA error: device-side assert triggered")
         for sentence in (part.strip() for part in text.split(".")):
             if not sentence:
                 continue
@@ -428,6 +436,60 @@ def test_audio_longer_than_the_cap_fails_alone(kokoro_module: ModuleType, checkp
     assert output.input_token_counts == [0, 1 + 2]
 
 
+def test_a_number_too_long_to_read_fails_alone(kokoro_module: ModuleType, checkpoint: Path) -> None:
+    adapter = _loaded(checkpoint)
+
+    output = adapter.extract([Item(text="Call " + "9" * 1_000 + " now"), Item(text="Short")])
+
+    assert output.errors is not None
+    refused, ok = output.errors
+    assert refused is not None
+    assert refused.code == "INVALID_INPUT"
+    assert refused.message == "text has a number too long to read aloud; separate long runs of digits with spaces"
+    assert ok is None
+    assert output.data is not None
+    assert output.data[0] == {}
+    assert output.data[1]["format"] == "wav"
+    assert output.input_token_counts == [0, 5 + 2]
+
+
+@pytest.mark.parametrize("text", ["!?", "😀🎉", "...", "-- ! --"])
+def test_text_with_nothing_to_speak_fails_alone(kokoro_module: ModuleType, checkpoint: Path, text: str) -> None:
+    adapter = _loaded(checkpoint)
+
+    output = adapter.extract([Item(text=text), Item(text="Short")])
+
+    assert output.errors is not None
+    refused, ok = output.errors
+    assert refused is not None
+    assert refused.code == "INVALID_INPUT"
+    assert refused.message.startswith("text has nothing to speak")
+    assert ok is None
+    assert output.data is not None
+    assert output.data[0] == {}
+    assert output.data[1]["format"] == "wav"
+    assert output.input_token_counts == [0, 5 + 2]
+
+
+def test_text_partly_speakable_is_spoken(kokoro_module: ModuleType, checkpoint: Path) -> None:
+    adapter = _loaded(checkpoint)
+
+    output = adapter.extract([Item(text="Hi 😀!")])
+
+    assert output.errors is None
+    assert output.data is not None
+    # "hi 😀!" is five characters; only the two letters are in the vocabulary.
+    assert _decode_wav(output.data[0])[1].shape[0] == 5 * SAMPLES_PER_PHONEME
+    assert output.input_token_counts == [2 + 2]
+
+
+def test_a_failure_that_is_not_about_the_text_fails_the_call(kokoro_module: ModuleType, checkpoint: Path) -> None:
+    adapter = _loaded(checkpoint)
+
+    with pytest.raises(RuntimeError, match="device-side assert"):
+        adapter.extract([Item(text="Short"), Item(text="<device error>")])
+
+
 def test_load_warms_up_with_the_default_voice_and_language(kokoro_module: ModuleType, checkpoint: Path) -> None:
     adapter = KokoroAdapter(checkpoint, g2p_model=str(checkpoint.parent / "g2p"))
 
@@ -717,3 +779,54 @@ def test_paragraphs_are_prefetched_in_groups_the_parse_cache_can_hold() -> None:
     assert events[0] == ("prefetch", pipeline.PARSE_CACHE_SIZE)
     assert events[pipeline.PARSE_CACHE_SIZE + 1] == ("prefetch", 1)
     assert sum(1 for kind, _ in events if kind == "g2p") == count
+
+
+def _speaker_failing_with(error: BaseException, *, in_prefetch: bool = False) -> Any:
+    pipeline = importlib.import_module("sie_server.adapters.kokoro.pipeline")
+    speaker = pipeline.EnglishPipeline.__new__(pipeline.EnglishPipeline)
+    speaker.model = lambda ps, ref, speed: torch.zeros(1)
+    speaker.model.device = "cpu"  # ty: ignore[unresolved-attribute]
+
+    def fail(*_: Any) -> Any:
+        raise error
+
+    speaker.g2p = lambda text: ("", [_token("a")]) if in_prefetch else fail()
+    speaker.fallback = SimpleNamespace(prefetch=fail if in_prefetch else lambda texts: None)
+    speaker._voices = {"voice": torch.zeros(pipeline.MAX_PHONEMES, 1, 4)}
+    return speaker
+
+
+@pytest.mark.parametrize("in_prefetch", [False, True])
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (OverflowError("abs(1" + "0" * 400 + ") must be less than ..."), "a number too long to read aloud"),
+        (ValueError("Exceeds the limit (4300 digits) for integer string conversion"), "converted to phonemes"),
+        (ArithmeticError("decimal.InvalidOperation"), "converted to phonemes"),
+    ],
+)
+def test_the_g2p_failing_on_the_text_is_an_unreadable_text_error(
+    error: BaseException, message: str, in_prefetch: bool
+) -> None:
+    pipeline = importlib.import_module("sie_server.adapters.kokoro.pipeline")
+    speaker = _speaker_failing_with(error, in_prefetch=in_prefetch)
+
+    with pytest.raises(pipeline.UnreadableTextError, match=message) as raised:
+        list(speaker("text", "voice"))
+
+    assert raised.value.__cause__ is error
+    # The caller-facing message never repeats the text.
+    assert "0" * 10 not in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [RuntimeError("CUDA out of memory"), torch.OutOfMemoryError("out of memory"), MemoryError(), TypeError("bug")],
+)
+def test_other_g2p_failures_propagate_unchanged(error: BaseException) -> None:
+    speaker = _speaker_failing_with(error)
+
+    with pytest.raises(type(error)) as raised:
+        list(speaker("text", "voice"))
+
+    assert raised.value is error
