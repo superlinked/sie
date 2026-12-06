@@ -140,8 +140,10 @@ class LabelConfig:
         self.names = tuple(labels)
         self.tokens = (*labels.values(), *(() if none_label is None else (none_label,)))
         self.has_none = none_label is not None
-        self.scale = torch.tensor([float(calibration.get(n, {}).get("scale", 1.0)) for n in self.names])
-        self.bias = torch.tensor([float(calibration.get(n, {}).get("bias", 0.0)) for n in self.names])
+        scales = [float(calibration.get(n, {}).get("scale", 1.0)) for n in self.names]
+        biases = [float(calibration.get(n, {}).get("bias", 0.0)) for n in self.names]
+        self.scale = torch.tensor(scales, dtype=torch.float32)
+        self.bias = torch.tensor(biases, dtype=torch.float32)
         if not bool(torch.isfinite(self.scale).all() and (self.scale > 0).all() and torch.isfinite(self.bias).all()):
             raise ValueError("calibration scales must stay positive and finite, and biases finite, in float32")
 
