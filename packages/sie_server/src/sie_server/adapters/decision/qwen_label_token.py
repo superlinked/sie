@@ -23,7 +23,9 @@ Model YAML (``adapter_options.loadtime``): ``prompt_template``, ``labels``, ``no
   that loading writes in place while the model serves, so the recorded graphs serve it without being recorded again;
   rows of different adapters share one forward, each with the result it has alone in a forward of the same size. A
   ``head.pt`` with its ``label_tokens.json`` (the order of its rows), fetched with the adapter weights at their
-  revision, replaces the label rows for that adapter. The model allocates
+  revision, replaces the label rows for that adapter. ``label_tokens.json`` may also list
+  ``active_label_token_ids``, the label tokens the adapter scores (``none_label``'s included): the others are left
+  out of its rows' softmax and score 0. The model allocates
   every slot on the device when it loads, so its memory grows with ``max_loaded_loras``: each slot holds an adapter's
   projections, its label rows and its state for the shared prompt prefix (about 90 MB at rank 8 on Qwen3.5-9B).
 """
@@ -162,15 +164,23 @@ class LabelConfig:
             raise ValueError("Label tokens must have distinct token ids")
         return tuple(ids)
 
-    def probabilities(self, logits: torch.Tensor) -> torch.Tensor:
-        """``[rows, len(names)]`` label probabilities from ``[rows, len(tokens)]`` label logits."""
+    def probabilities(self, logits: torch.Tensor, inactive: torch.Tensor | None = None) -> torch.Tensor:
+        """``[rows, len(names)]`` label probabilities from ``[rows, len(tokens)]`` label logits.
+
+        A label token whose logit is -inf, or that ``inactive`` (``[len(tokens)]``) marks, is left out of the softmax
+        and its label has probability 0. Unless ``inactive`` is given, each row needs a finite logit: ``none_label``'s
+        with sigmoid scoring.
+        """
         logits = logits.float()
+        if inactive is not None:
+            logits = logits.masked_fill(inactive.to(logits.device), float("-inf"))
         count = len(self.names)
         if self.scoring == "sigmoid":
             margin = logits[:, :count] - logits[:, -1:]
         else:
             margin = logits[:, :count] - _logsumexp_of_others(logits)[:, :count]
-        return torch.sigmoid(self.scale.to(logits.device) * margin + self.bias.to(logits.device))
+        scored = torch.sigmoid(self.scale.to(logits.device) * margin + self.bias.to(logits.device))
+        return scored if inactive is None else scored.masked_fill(torch.isneginf(logits[:, :count]), 0.0)
 
     def parse_questions(self, schema: Mapping[str, Any] | None) -> tuple[Question, ...]:
         if not isinstance(schema, Mapping) or not 1 <= len(schema) <= MAX_LABELS:
@@ -194,7 +204,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
     """Score every named label of a fine-tuned Qwen3.5 classification head in one in-process forward."""
 
     spec: ClassVar[AdapterSpec] = AdapterSpec(
-        inputs=("text",), outputs=("json",), unload_fields=("_engine", "_graphs", "_tokenizer")
+        inputs=("text",), outputs=("json",), unload_fields=("_engine", "_graphs", "_tokenizer", "_inactive")
     )
 
     def __init__(
@@ -258,6 +268,9 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         self._lora_revisions = {source: (lora_revisions or {}).get(source) for source in self._lora_aliases.values()}
         self._max_loaded_loras, self._lora_rank = max_loaded_loras, lora_rank
         self._lora_slots: dict[str, int] = {}
+        # Per slot, the label tokens its adapter leaves out; the last row is the base model's and stays clear.
+        self._inactive: torch.Tensor | None = None
+        self._restricted: set[int] = set()
         self._leases: dict[str, int] = {}
         self._draining: set[str] = set()
         self._lora_lock = threading.Condition()
@@ -302,6 +315,9 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         engine = fast.Engine(fast.Model(directory, label_ids, device, self._linear))
         if self._lora_aliases:
             self._slot_bytes = engine.m.enable_lora(self._max_loaded_loras, self._lora_rank)
+            self._inactive = torch.zeros(
+                self._max_loaded_loras + 1, len(label_ids), dtype=torch.bool, device=engine.m.head.device
+            )
         escapes = [str(token) for token in tokenizer.all_special_tokens]
         escapes.sort(key=len, reverse=True)
         self._escapes, self._escape_starts = escapes, frozenset(token[0] for token in escapes if token)
@@ -335,6 +351,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
     def unload(self) -> None:
         with self._lora_lock:
             self._lora_slots.clear()
+            self._restricted.clear()
             self._leases.clear()
             self._draining.clear()
             self._lora_lock.notify_all()
@@ -432,15 +449,20 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         directory = Path(source if source is not None else self.fetch_lora(canonical, revision))
         engine = self._engine
         head = None
+        inactive = torch.zeros(len(self._label_ids), dtype=torch.bool)
         present = [(directory / name).is_file() for name in _HEAD_FILES]
         if any(present) and not all(present):
             raise ValueError("An adapter's head.pt needs its label_tokens.json, and the other way round")
         if all(present):
             weight = torch.load(directory / "head.pt", map_location="cpu", weights_only=True)["weight"]
-            order = json.loads((directory / "label_tokens.json").read_text())["label_token_ids"]
+            tokens = json.loads((directory / "label_tokens.json").read_text())
+            order = tokens["label_token_ids"]
             if sorted(order) != sorted(self._label_ids) or tuple(weight.shape) != (len(order), engine.m.head.shape[1]):
                 raise ValueError("The adapter's head.pt and label_tokens.json do not match this model's labels")
             head = weight[[order.index(token) for token in self._label_ids]]
+            if tokens.get("active_label_token_ids") is not None:
+                inactive = self._inactive_labels(tokens["active_label_token_ids"])
+        restricted = bool(inactive.any())
         blocks = engine.m.read_lora(directory)
         with self._load_lock:
             with self._lora_lock:
@@ -458,12 +480,30 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
                     stream.wait_stream(torch.cuda.current_stream(device))
                 with self._launch_lock, torch.inference_mode(), torch.cuda.stream(stream):
                     engine.m.place_lora(free[0], blocks, head)
+                    if self._inactive is not None:
+                        self._inactive[free[0]].copy_(inactive)
                     if self._reuse_prefix:
                         engine.refresh_prefix(free[0])
                 stream.synchronize()
                 with self._lora_lock:
                     self._lora_slots[canonical] = free[0]
+                    if restricted:
+                        self._restricted.add(free[0])
         return self._slot_bytes
+
+    def _inactive_labels(self, active: Any) -> torch.Tensor:
+        """The model's label tokens, in its order, that an adapter's ``active_label_token_ids`` leaves out."""
+        ids, none = self._label_ids, self._label_ids[-1] if self._config.has_none else None
+        needed = "none_label's and at least one other" if none is not None else "at least two"
+        if (
+            not isinstance(active, list)
+            or any(type(token) is not int or token not in ids for token in active)
+            or len(set(active)) != len(active)
+            or (none is not None and none not in active)
+            or len(active) < 2
+        ):
+            raise ValueError(f"active_label_token_ids must list distinct token ids of this model's labels: {needed}")
+        return torch.tensor([token not in active for token in ids], dtype=torch.bool)
 
     def unload_lora(self, lora_name: str) -> None:
         """Free an adapter's slot once the calls that leased it return; new calls are refused meanwhile."""
@@ -477,7 +517,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             try:
                 if not self._lora_lock.wait_for(lambda: not self._leases.get(canonical), timeout=_DRAIN_S):
                     raise TimeoutError("Active LoRA requests did not drain before eviction")
-                del self._lora_slots[canonical]
+                self._restricted.discard(self._lora_slots.pop(canonical))
             finally:
                 self._draining.discard(canonical)
                 self._lora_lock.notify_all()
@@ -573,7 +613,10 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         instruction: str | None,
         options: dict[str, Any] | None,
     ) -> tuple[Question, ...]:
-        """Classification labels name the model's own labels: one predicate each, at its position."""
+        """Classification labels name the model's own labels: one predicate each, at its position.
+
+        With ``multi_label`` false and softmax scoring, the labels are an exclusive choice: see ``_unrequested``.
+        """
         if labels is None:
             return super()._extract_questions(labels, output_schema, instruction, options)
         if output_schema is not None:
@@ -585,12 +628,25 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             multi_label = rest.pop("multi_label", True)
             if not isinstance(multi_label, bool):
                 raise InvalidInputError("multi_label must be a boolean")
-            if multi_label is False and len(labels) > 1:
-                raise InvalidInputError("This model scores each label on its own; it has no exclusive choice")
+            if multi_label is False and len(labels) > 1 and self._config.scoring == "sigmoid":
+                raise InvalidInputError("Sigmoid scoring scores each label on its own; it has no exclusive choice")
             if "hypothesis_template" in rest:
                 raise InvalidInputError("This model scores its own labels and reads no hypothesis_template")
         named = {str(index): {"type": "noul", "name": label} for index, label in enumerate(labels)}
         return super()._extract_questions(None, named, instruction, rest)
+
+    def _unrequested(self, labels: list[str] | None, options: dict[str, Any] | None) -> torch.Tensor | None:
+        """Label tokens an exclusive classification leaves out of its softmax, or None.
+
+        Classification with ``multi_label`` false and more than one label scores the requested labels against each
+        other and ``none_label`` only, so their probabilities and ``none_label``'s sum to one.
+        """
+        if labels is None or len(labels) < 2 or not isinstance(options, dict) or options.get("multi_label", True):
+            return None
+        requested = set(labels)
+        return torch.tensor(
+            [name not in requested for name in self._config.names] + [False] * self._config.has_none, dtype=torch.bool
+        )
 
     def _render(self, state: Any) -> str:
         if not isinstance(state, str):
@@ -660,7 +716,8 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         """Label logits ``[len(rows), labels]`` for token rows, in forwards of at most ``max_forward_tokens``.
 
         Rows run longest first, so the longest recurrences start first in every forward. With ``slots`` (a LoRA slot,
-        or -1 for the base model, per row) rows run by delta-rule length group, then slot, then longest first.
+        or -1 for the base model, per row) rows run by delta-rule length group, then slot, then longest first, and a
+        label token that a row's adapter leaves out has logit -inf.
         """
         from sie_server.adapters._qwen3_5_fast import group_of
 
@@ -698,7 +755,11 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             logits = torch.cat(out)
             inverse = torch.empty(len(order), dtype=torch.long)
             inverse[torch.tensor(order, dtype=torch.long)] = torch.arange(len(order))
-            return logits[inverse.to(logits.device)]
+            logits = logits[inverse.to(logits.device)]
+            inactive = self._inactive
+            if slots is not None and self._restricted and inactive is not None:
+                logits.masked_fill_(inactive[torch.tensor(slots, device=inactive.device)], float("-inf"))
+            return logits
 
     def _forward(self, rows: list[Row]) -> list[list[float]]:
         logits = self.label_logits([row.inputs["input_ids"].tolist() for row in rows])
@@ -721,7 +782,8 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
     ) -> _Call:
         """Questions, token rows and per-item errors of one ``extract`` call, before any forward."""
         self._check_decision_loaded()
-        call = _Call(self._extract_questions(labels, output_schema, instruction, options), len(items), labels)
+        questions = self._extract_questions(labels, output_schema, instruction, options)
+        call = _Call(questions, len(items), labels, self._unrequested(labels, options))
         valid, prompts = [], []
         for index, item in enumerate(items):
             try:
@@ -750,7 +812,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         data: list[dict[str, Any]] = [{} for _ in range(call.items)]
         counts = [0] * call.items
         if call.rows and logits is not None:
-            probabilities = self._config.probabilities(logits)
+            probabilities = self._config.probabilities(logits, call.inactive)
             if not bool(torch.isfinite(probabilities).all()):
                 raise ValueError("Decision model returned an invalid probability distribution")
             columns = [self._config.names.index(question.source["name"]) for question in call.questions]
@@ -795,10 +857,18 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
 
 
 class _Call:
-    """One ``extract`` call's questions, token rows (with the items they answer) and per-item errors."""
+    """One ``extract`` call's questions, token rows (with the items they answer), per-item errors and the label
+    tokens it leaves out of its softmax.
+    """
 
-    def __init__(self, questions: tuple[Question, ...], items: int, labels: list[str] | None = None) -> None:
-        self.questions, self.items, self.labels = questions, items, labels
+    def __init__(
+        self,
+        questions: tuple[Question, ...],
+        items: int,
+        labels: list[str] | None = None,
+        inactive: torch.Tensor | None = None,
+    ) -> None:
+        self.questions, self.items, self.labels, self.inactive = questions, items, labels, inactive
         self.rows: list[list[int]] = []
         self.owners: list[int] = []
         self.errors: list[ExtractItemError | None] = [None] * items

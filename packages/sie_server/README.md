@@ -699,7 +699,12 @@ prompt score its policies, usually with a `none` label. Every question about an
 item is answered from one forward of its row. A batch whose rows hold more than
 `max_forward_tokens` runs in several forwards; no item is cut or refused for it.
 On `/v1/extract`, `labels` name the model's own labels and return
-`classifications`, as on the SGLang adapter.
+`classifications`, as on the SGLang adapter. Each label is scored on its own
+unless `options.multi_label` is `false`: with softmax scoring, two or more
+labels are then an exclusive choice, each scored against the other requested
+labels and `none_label` only, so that before calibration their scores and
+`none_label`'s sum to one. Sigmoid scoring has no exclusive choice and refuses
+it.
 
 Unlike the SGLang adapter, this one reads no `decision_config.json`:
 calibration comes from the YAML alone, answers carry no `version`, and there
@@ -746,7 +751,12 @@ every resident adapter and the base model, each row with its own, selected
 per request with `options.lora`. A row's result does not depend on which
 adapters the other rows of its forward use. An adapter may carry `head.pt` and
 `label_tokens.json`, both or neither, to replace the model's label rows for
-that adapter; they are fetched with its weights, at the same revision. With
+that adapter; they are fetched with its weights, at the same revision. An
+adapter trained on some of the model's labels lists them in
+`label_tokens.json` as `active_label_token_ids`, `none_label`'s included (for
+example `{"label_token_ids": [101, 102, 103], "active_label_token_ids": [101,
+103]}`): its rows leave the other labels out of their softmax, and those score
+0. Without that list, the adapter scores every label. With
 Hub fallback, a cached adapter that lacks them asks the Hub for them once;
 without it, the cache is used as it stands. Slots
 require `linear: fp8_triton` and plain PEFT LoRA weights of
