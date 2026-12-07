@@ -283,6 +283,8 @@ exclude = [
     "packages/sie_server/src/sie_server/adapters/rope_flash/**",
     "packages/sie_server/src/sie_server/adapters/qwen2_flash/**",
     "packages/sie_server/src/sie_server/adapters/modernbert_flash_cross_encoder/**",
+    "packages/sie_server/src/sie_server/adapters/_lora_triton.py",
+    "packages/sie_server/src/sie_server/adapters/_qwen3_5_kernels.py",
 ]
 
 [tool.ty.rules]

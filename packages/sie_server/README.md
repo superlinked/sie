@@ -74,7 +74,7 @@ pip install sie-server
   ```
 
 - **Transformers 5 bundle** (LightOnOCR, GLM-OCR, GLiGuard, GLiNER2.5 entity and Decide models, Privacy Filter, and the TopK-Embed-V1
-  multi-vector models, Perplexity decisions, and EmbeddingGemma 2) — requires `transformers` 5.x, and is served with `-b transformers5`.
+  multi-vector models, Perplexity decisions, EmbeddingGemma 2, and hyper3-embed-deu) — requires `transformers` 5.x, and is served with `-b transformers5`.
   `google/embeddinggemma-2` needs `EmbeddingGemma2Model`, which first shipped in `transformers` 5.19.0. The GLiNER2.5-Decide
   and entity models also need `gliner2` 2.x. `sie-server` itself asks for `gliner2<2`, which the default bundle's GLiNER2
   models need, so pip reports that conflict when the second command below installs 2.x; the transformers5
@@ -177,8 +177,11 @@ every retrain, so one directory is one version:
 }
 ```
 
-`calibration` maps a label's log-odds `z` to `sigmoid(scale * z + bias)`; it may
-live in the YAML instead when the checkpoint has none. With `segments`, every
+`calibration` maps a label's log-odds `z` to `sigmoid(scale * z + bias)` (the
+in-process Qwen3.5 adapter accepts `scale` in [0.001, 1000] and `bias` in
+[-1000, 1000], where a nonzero bias must stay nonzero in float32); it may live
+in the YAML instead when the checkpoint has none, and a file without
+`calibration` uses the YAML's. With `segments`, every
 input names its kind of content, and a label outside it is answered
 `not_applicable` and left out of the softmax.
 
@@ -689,6 +692,114 @@ space is read only in its last 4,096 characters, and reading stops there. An ite
 not fit whole with `options={"overflow_policy": "error"}`, returns a per-item
 `INPUT_TOO_LONG` error while the other items succeed.
 
+### Qwen3.5 label-token decisions in process
+
+`sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter` serves
+label-token checkpoints, the contract of the SGLang label-token adapter, in the
+server process on CUDA (transformers5 bundle). A label-token checkpoint is a
+Qwen3.5 causal LM fine-tuned so that the logits of label tokens after a fixed
+prompt score its policies, usually with a `none` label. Every question about an
+item is answered from one forward of its row. A batch whose rows hold more than
+`max_forward_tokens` runs in several forwards; no item is cut or refused for it.
+On `/v1/extract`, `labels` name the model's own labels and return
+`classifications`, as on the SGLang adapter. Each label is scored on its own
+unless `options.multi_label` is `false`: with softmax scoring, two or more
+labels are then an exclusive choice, each scored against the other requested
+labels and `none_label` only, so that their scores and `none_label`'s sum to
+one. With calibration, each label is calibrated on its own and the choice's
+scores, `none_label`'s included, are then rescaled to sum to one, so at most
+one label scores above 0.5. The choice names each label once and, without
+`none_label`, at least one label the selected adapter scores. Sigmoid scoring
+has no exclusive choice and refuses it.
+
+The adapter reads the same optional `decision_config.json` as the SGLang
+adapter (see [Label-token decisions](#label-token-decisions-fixed-question-models)):
+`version`, `calibration` and `segments`, with the same answers, refusals and
+messages on `/v1/decisions`, `/v1/systemone` and `extract`. The file describes
+only the weights in its own directory:
+
+- the base checkpoint's file applies to requests that select no LoRA;
+- a LoRA adapter's file applies to requests that select that adapter. It is
+  fetched with the adapter's weights at the same revision, read when the adapter
+  loads and published with its slot. An invalid file refuses that adapter's load
+  and evicts nothing. When every slot is taken, the adapter that would have made
+  room answers `LORA_LOADING` while the files are fetched, then serves again;
+- an adapter without the file inherits nothing from the base checkpoint's: its
+  answers carry no `version`, it has no segments (an input that names one is
+  refused), and every label it scores applies.
+
+`calibration` may be in the profile instead: it then applies to the base model
+and to every adapter, and a file that also has `calibration` is refused. A file
+without `calibration` uses the profile's, as on the SGLang adapter. With
+`calibration` in neither place, the probabilities are the uncalibrated ones.
+
+On the SGLang adapter, the base checkpoint's file applies to every LoRA as
+well, and a LoRA has none of its own.
+
+With `segments`, the labels an input is scored on are those of its segment that
+the selected adapter scores (`active_label_token_ids`, below). A label outside
+the segment is answered `not_applicable`; a label inside it that the adapter
+does not score has probability 0. Each segment must keep at least one label the
+adapter scores, or two without `none_label`; otherwise the adapter's load is
+refused. An exclusive choice (`multi_label: false`) is made among the requested
+labels that are left, and returns no score for those outside the segment, so an
+input to which none of them applies gets an empty list. Without `none_label`, a
+choice that is left with a single scored label gives it 1, and an input to which
+only labels the adapter does not score apply is refused with `INVALID_INPUT`.
+
+```yaml
+adapter_path: sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter
+adapter_options:
+  loadtime:
+    prompt_template: "Message: {text}\nLabel:"
+    labels: {spam: " SPAM", harassment: " HARASS"}
+    none_label: " NONE"
+    linear: fp8_triton
+    max_prompt_tokens: 96
+    graph_tokens: [128, 256, 384, 512, 768, 1024, 1536, 2048]
+    max_forward_tokens: 2048
+    lora_paths:
+      support: acme/support-lora
+    lora_rank: 8
+```
+
+`linear: fp8_triton` runs the projections in FP8 with per-channel weight and
+per-token activation scales (`bf16` is the default). `graph_tokens` records one
+CUDA graph per token bucket, each at most `max_forward_tokens`; a forward
+replays the smallest bucket that fits its rows. A forward that no bucket fits
+runs eagerly, its kernel launches holding the GIL: a row longer than the
+largest bucket (with `reuse_prefix`, counting the tokens after the shared
+prefix), more rows than a bucket has slots, or, with `reuse_prefix`, rows that
+do not all start with the shared prefix. With `reuse_prefix: false`
+and `graph_tokens: [128]`, for example, a 200-token row runs eagerly.
+`reuse_prefix` (on by default) computes the prompt's leading tokens once at
+load and starts every row from their state.
+
+LoRA adapters of rank `lora_rank` load into one of `max_loaded_loras` fixed
+slots (at most 256) while the model serves. The server sets
+`max_loaded_loras` from its `max_loras_per_model` engine setting
+(`SIE_MAX_LORAS_PER_MODEL`, default 10), which replaces a value in the
+profile, so set that for the number of slots. Every slot is allocated on the
+device when the model loads. Recorded graphs read a slot in
+place, so loading or evicting an adapter records nothing again. A batch mixes
+every resident adapter and the base model, each row with its own, selected
+per request with `options.lora`. A row's result does not depend on which
+adapters the other rows of its forward use. An adapter may carry `head.pt` and
+`label_tokens.json`, both or neither, to replace the model's label rows for
+that adapter; they are fetched with its weights, at the same revision. An
+adapter trained on some of the model's labels lists them in
+`label_tokens.json` as `active_label_token_ids`, `none_label`'s included (for
+example `{"label_token_ids": [101, 102, 103], "active_label_token_ids": [101,
+103]}`): its rows leave the other labels out of their softmax, and those score
+0. Without that list, the adapter scores every label. With
+Hub fallback (`SIE_HF_FALLBACK`, on by default), a cached adapter that lacks
+these files or its `decision_config.json` asks the Hub for them once, and does
+not load while the Hub cannot be reached; without it, the cache is used as it
+stands. Slots
+require `linear: fp8_triton` and plain PEFT LoRA weights of
+rank `lora_rank`, without DoRA, rsLoRA, rank or alpha patterns, saved
+modules, bias, or activated-LoRA invocation tokens.
+
 ### GLiNER2.5 entity extraction
 
 `fastino/gliner2.5-base-v1`, `fastino/gliner2.5-small-v1`,
@@ -859,7 +970,10 @@ rejected.
 
 One item may hold up to 3,000 characters at speed 1.0, fewer below it, and its
 audio may last up to four minutes; a longer item fails alone with
-`INPUT_TOO_LONG` while the rest of the request is synthesized. Usage is the
+`INPUT_TOO_LONG` while the rest of the request is synthesized. An item with
+nothing to speak (only other scripts, emoji or punctuation) or with a number too
+long to read aloud (more than about 300 digits in a row) fails alone the same
+way with `INVALID_INPUT`. Usage is the
 number of phoneme ids the model read for the items that returned audio; a
 refused item counts nothing. Items are synthesized one at a time.
 
@@ -880,7 +994,8 @@ curl http://localhost:8080/v1/audio/speech \
 24 kHz. Other formats, `instructions` and `stream_format: "sse"` are refused
 with a `400` that names what is supported, as is a voice or text the model
 refuses; its `param` is `voice` or `speed` when the model's message names that
-option, and `input` for a text over the model's length limit. OpenAI voice
+option, and `input` otherwise, such as for a text over the model's length limit
+or with nothing to speak. OpenAI voice
 names such as `alloy` are not mapped; use the model's own ids. The route sets
 no `lang`, so the model picks the language (for Kokoro, from the voice id).
 
@@ -1479,7 +1594,8 @@ different adapters in one batch, at most `max_loras_per_batch` distinct
 selections with the base model counting as one, the worker sends each
 adapter's part to SGLang at the same time, and `max_concurrent_dispatch`
 applies as for a profile without LoRA. In-process (PEFT) adapters keep one
-LoRA per batch, selected before each forward. Deferred
+LoRA per batch, selected before each forward; the in-process Qwen3.5
+label-token adapter mixes its LoRA slots in one forward instead. Deferred
 LoRA profiles require one tokenizer worker and one data-parallel worker;
 LoRA generation on those profiles supports `n=1` and `best_of=1` because pinned
 upstream versions have unsafe multi-candidate unload accounting. SGLang

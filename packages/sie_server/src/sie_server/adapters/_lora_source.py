@@ -5,8 +5,11 @@ served alias and admit its source/revision before calling this load-time helper.
 It has no PEFT, GLiNER or model-runtime dependency.
 """
 
+import os
 from pathlib import Path
 
+import huggingface_hub
+from huggingface_hub.errors import EntryNotFoundError, LocalEntryNotFoundError
 from huggingface_hub.utils import validate_repo_id
 from sie_sdk.cache import ensure_model_cached, get_cache_config
 
@@ -16,9 +19,11 @@ from sie_server.config.serving_artifacts import _is_cache_owned_file
 _FILES = ("adapter_config.json", "adapter_model.safetensors")
 
 
-def _check_files(directory: Path, *, repo_root: Path | None = None) -> Path:
-    for filename in _FILES:
+def _check_files(directory: Path, *, repo_root: Path | None = None, optional: tuple[str, ...] = ()) -> Path:
+    for filename in (*_FILES, *optional):
         path = directory / filename
+        if filename in optional and not path.is_symlink() and not path.exists():
+            continue
         resolved = path.resolve()
         # Ownership (not location) is the policy: repository blobs and the
         # cache-level shared Xet blob store are both legitimate targets.
@@ -31,6 +36,23 @@ def _check_files(directory: Path, *, repo_root: Path | None = None) -> Path:
     return directory
 
 
+def _fetch_unsettled(source: str, revision: str, repository: Path, optional: tuple[str, ...], cache: Path) -> None:
+    for filename in optional:
+        if any(
+            path.is_symlink() or path.exists()
+            for path in (repository / "snapshots" / revision / filename, repository / ".no_exist" / revision / filename)
+        ):
+            continue
+        try:
+            huggingface_hub.hf_hub_download(
+                source, filename, revision=revision, cache_dir=str(cache), token=os.environ.get("HF_TOKEN")
+            )
+        except EntryNotFoundError as error:
+            # LocalEntryNotFoundError, a subclass, means the Hub was not reached: the file is not known to be absent.
+            if isinstance(error, LocalEntryNotFoundError):
+                raise
+
+
 def _check_repository(repository: Path) -> None:
     # The configured cache root may intentionally be a symlink; it is already
     # canonicalized. Derived repositories and layout directories may not alias
@@ -40,8 +62,12 @@ def _check_repository(repository: Path) -> None:
             raise ValueError("LoRA cache repository directories cannot be aliases")
 
 
-def resolve_lora_source(source: str, revision: str | None = None) -> Path:
+def resolve_lora_source(source: str, revision: str | None = None, *, optional: tuple[str, ...] = ()) -> Path:
     """Return the admitted two-file adapter from local, cluster or allowed Hub storage.
+
+    ``optional`` names further files of the adapter: with Hub fallback, those the cached revision neither
+    holds nor is recorded by the Hub cache to lack are fetched from that revision, and each one present
+    passes the same ownership checks as the adapter weights.
 
     Explicit local directories (including a selected root symlink) are supported
     without a Hub revision. Hub pins must be immutable commits. An unpinned Hub
@@ -61,8 +87,8 @@ def resolve_lora_source(source: str, revision: str | None = None) -> Path:
             and repository.name.startswith("models--")
         ):
             _check_repository(repository)
-            return _check_files(directory, repo_root=repository)
-        return _check_files(directory)
+            return _check_files(directory, repo_root=repository, optional=optional)
+        return _check_files(directory, optional=optional)
 
     validate_repo_id(source)
     if revision is not None and not is_immutable_revision(revision):
@@ -80,7 +106,7 @@ def resolve_lora_source(source: str, revision: str | None = None) -> Path:
         source,
         config,
         revision=revision or "main",
-        allow_patterns=list(_FILES),
+        allow_patterns=[*_FILES, *optional],
         required_files=list(_FILES),
     )
     if cached.resolve() != repository:
@@ -97,4 +123,6 @@ def resolve_lora_source(source: str, revision: str | None = None) -> Path:
     directory = repository / "snapshots" / revision
     if directory.resolve() != directory:
         raise ValueError("LoRA snapshot cannot alias another revision or repository")
-    return _check_files(directory, repo_root=repository)
+    if config.hf_fallback:
+        _fetch_unsettled(source, revision, repository, optional, config.local_cache)
+    return _check_files(directory, repo_root=repository, optional=optional)

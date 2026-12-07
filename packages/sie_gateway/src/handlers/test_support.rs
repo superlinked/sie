@@ -32,7 +32,7 @@ pub(crate) const LOCAL_LANE: (&str, &str, &str) = ("default", "l4", "default");
 /// The remote lane's `(pool, machine_profile, bundle)`.
 pub(crate) const REMOTE_LANE: (&str, &str, &str) = ("default", "cpu", "remote");
 
-const DEFAULT_BUNDLE: &str = "name: default\ndefault: true\nadapters:\n  - sie_server.adapters.bert_flash\n  - sie_server.adapters.sglang\n  - sie_server.adapters.whisper.adapter\n  - sie_server.adapters.gliner2.decide\n  - sie_server.adapters.sglang.label_token\n  - sie_server.adapters.kokoro.adapter\n  - sie_server.adapters.remote.sie\n";
+const DEFAULT_BUNDLE: &str = "name: default\ndefault: true\nadapters:\n  - sie_server.adapters.bert_flash\n  - sie_server.adapters.sglang\n  - sie_server.adapters.whisper.adapter\n  - sie_server.adapters.gliner2.decide\n  - sie_server.adapters.sglang.label_token\n  - sie_server.adapters.decision.qwen_label_token\n  - sie_server.adapters.kokoro.adapter\n  - sie_server.adapters.remote.sie\n";
 const REMOTE_BUNDLE: &str =
     "name: remote\npriority: 1\ndefault: false\nadapters:\n  - sie_server.adapters.remote.sie\n";
 
@@ -193,6 +193,7 @@ pub(crate) struct RecordingDispatcher {
     execution_authority: Mutex<Vec<bool>>,
     fallback_reasons: Mutex<Vec<Option<FallbackTrigger>>>,
     numerical_admissions: Mutex<Vec<Option<String>>>,
+    work: Mutex<Vec<(Vec<rmpv::Value>, Option<serde_json::Value>)>>,
     on_model_load: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     on_remote_work: Mutex<Option<RemoteWorkAction>>,
     provisioning_estimates: Mutex<HashMap<LaneKey, Duration>>,
@@ -299,6 +300,11 @@ impl RecordingDispatcher {
     /// The numerical admission each published work request named, in order.
     pub(crate) fn numerical_admissions(&self) -> Vec<Option<String>> {
         self.numerical_admissions.lock().unwrap().clone()
+    }
+
+    /// The items and options each published work request carried, in order.
+    pub(crate) fn work(&self) -> Vec<(Vec<rmpv::Value>, Option<serde_json::Value>)> {
+        self.work.lock().unwrap().clone()
     }
 
     /// Answer remote-lane work the way a remote worker whose backend asks for
@@ -584,6 +590,10 @@ impl WorkDispatcher for RecordingDispatcher {
             .lock()
             .unwrap()
             .push(params.numerical_admission_sha256.clone());
+        self.work
+            .lock()
+            .unwrap()
+            .push((items.clone(), params.options.clone()));
         if self.work_refused.load(Ordering::SeqCst) {
             return Err(DispatchError::Other("private upstream failure".into()));
         }

@@ -20,11 +20,16 @@ adapters:
 - sie_server.adapters.pplx_decider.adapter
 - sie_server.adapters.pplx_decider.runtime_lora
 - sie_server.adapters.decision.qwen
+- sie_server.adapters.decision.qwen_label_token
 # SAM 3 open-vocabulary detection (Sam3Model / Sam3Processor exist only in transformers 5.x).
 - sie_server.adapters.sam3.adapter
 # EmbeddingGemma 2 text embeddings (EmbeddingGemma2Model). The class first
 # shipped in transformers 5.19.0; see models/google__embeddinggemma-2.yaml.
 - sie_server.adapters.embedding_gemma2.adapter
+# Generic dense sentence-transformers models whose architecture needs
+# transformers 5 (e.g. a Gemma 4 backbone). Not the default bundle's
+# sentence_transformer module: listing that here would move its models too.
+- sie_server.adapters.sentence_transformer_tf5.adapter
 deps:
   # Transformers 5.x for models requiring newer architecture support
   # (e.g., LightOnOCR-2-1B needs LightOnOcrForConditionalGeneration,
