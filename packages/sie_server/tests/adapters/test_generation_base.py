@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from types import SimpleNamespace
 
 import pytest
 from sie_server.adapters._generation_base import (
+    REASONING_CONTROL_TOKENS,
     GenerationChunk,
     GenerationError,
     GenerationInputTooLongError,
@@ -18,6 +20,7 @@ from sie_server.adapters._generation_base import (
     collect_generation,
     reasoning_expected_after_prompt,
     reasoning_starts_in_prompt,
+    resolve_reasoning_format,
     suppress_thinking_blocks,
 )
 
@@ -423,6 +426,51 @@ def test_reasoning_is_not_expected_for_gemma_without_the_system_thinking_token()
 )
 def test_qwen3_reasoning_expectation_keeps_the_prompt_boundary_rule(prompt: str, expected: bool) -> None:
     assert reasoning_expected_after_prompt(prompt, "qwen3") is reasoning_starts_in_prompt(prompt, "qwen3") is expected
+
+
+# Qwen4's chat encoder ends a thinking prompt with ``<think>`` and a prompt
+# whose reasoning effort is off with an empty ``<think></think>``, with no
+# padding newline in either case.
+_QWEN4_PREFIX = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
+_QWEN4_THINKING_PROMPT = "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n" + _QWEN4_PREFIX + "<think>"
+_QWEN4_OFF_PROMPT = (
+    "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n" + _QWEN4_PREFIX + "<think></think>"
+)
+
+
+@pytest.mark.parametrize(("prompt", "expected"), [(_QWEN4_THINKING_PROMPT, True), (_QWEN4_OFF_PROMPT, False)])
+def test_qwen4_reasoning_expectation_follows_the_seeded_think_block(prompt: str, expected: bool) -> None:
+    assert reasoning_expected_after_prompt(prompt, "qwen4") is reasoning_starts_in_prompt(prompt, "qwen4") is expected
+
+
+def test_qwen4_reasoning_parser_resolves_to_its_own_think_boundaries() -> None:
+    assert resolve_reasoning_format(None, SimpleNamespace(reasoning_parser="qwen4")) == "qwen4"
+    assert REASONING_CONTROL_TOKENS["qwen4"] == ("<think>", "</think>")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keep_reasoning", [True, False])
+async def test_suppress_qwen4_thinking_keeps_reasoning_out_of_the_answer(keep_reasoning: bool) -> None:
+    source = _chunks(
+        GenerationChunk(text_delta="14:05 to 16:50 is 2h45m.</th", is_first=True),
+        GenerationChunk(text_delta="ink>**2 hours 45 minutes.**"),
+        GenerationChunk(text_delta="", done=True, finish_reason="stop", prompt_tokens=51, completion_tokens=20),
+    )
+
+    out = [
+        chunk
+        async for chunk in suppress_thinking_blocks(
+            source,
+            start_inside=reasoning_starts_in_prompt(_QWEN4_THINKING_PROMPT, "qwen4"),
+            reasoning_format="qwen4",
+            keep_reasoning=keep_reasoning,
+        )
+    ]
+
+    assert "".join(chunk.text_delta for chunk in out) == "**2 hours 45 minutes.**"
+    expected_reasoning = "14:05 to 16:50 is 2h45m." if keep_reasoning else ""
+    assert "".join(chunk.reasoning_delta for chunk in out) == expected_reasoning
+    assert out[-1].finish_reason == "stop"
 
 
 def test_reasoning_starts_in_prompt_uses_family_specific_unmatched_boundary() -> None:

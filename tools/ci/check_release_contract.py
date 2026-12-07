@@ -992,6 +992,7 @@ def docker_release_errors() -> list[str]:
         ("cuda12", "sglang-embedding"),
         ("cuda12", "sglang-vision-extract"),
         ("cuda13", "sglang-cu130"),
+        ("cuda13", "sglang-qwen4"),
         ("cuda13", "tensorrt-llm"),
     }
     if pairs != expected_pairs:
