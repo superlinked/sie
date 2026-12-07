@@ -274,13 +274,10 @@ async fn every_route_dispatches_the_alias_target_with_its_lora() {
                 "{}: {body}",
                 route.name
             );
+            let named = route.body["model"].as_str().unwrap_or(&route.path);
+            let model = named.rsplit(['/', '_']).next().unwrap();
             let work = &gateway.dispatcher.dispatched()[0];
-            assert!(
-                work.model.starts_with("acme/") && !work.model.contains('?'),
-                "{}: {}",
-                route.name,
-                work.model
-            );
+            assert_eq!(work.model, format!("acme/{model}"), "{}", route.name);
         }
     }
 }
@@ -680,6 +677,37 @@ async fn a_profile_option_without_the_pinned_lora_is_refused() {
         assert!(!answer.contains("v8"), "{answer}");
     }
     assert_eq!(selected(&gateway), [Some("v8".to_string())]);
+}
+
+/// A served name that is the source of the pinned LoRA would select other weights.
+#[tokio::test]
+async fn a_profile_that_serves_other_weights_under_the_pinned_source_is_refused() {
+    let shadowing = "{v8: acme/lora-v8, acme/lora-v8: acme/lora-v7}";
+    let plain = models().remove(0);
+    let own = plain.replace(
+        &format!(
+            "{{v7: acme/lora-v7, v8: {{id: acme/lora-v8, revision: {}}}}}",
+            "a".repeat(40)
+        ),
+        shadowing,
+    );
+    assert_ne!(own, plain);
+    let other = format!("{plain}  other:\n    adapter_path: sie_server.adapters.bert_flash:BertFlashAdapter\n    max_batch_tokens: 8192\n    adapter_options:\n      loadtime:\n        lora_paths: {shadowing}\n");
+    for (encoder, options) in [(own, json!({})), (other, json!({"profile": "other"}))] {
+        let mut gateway = TestGateway::new(&[&encoder]).await;
+        gateway.add_model_alias("public/encoder", "acme/encoder?lora=v8");
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &["acme/encoder"])
+            .await;
+        let routes = routes();
+        let encode = routes.iter().find(|route| route.name == "encode").unwrap();
+        let mut body = encode.body.clone();
+        body["params"] = json!({"options": options});
+        let (status, answer) = send(&gateway, encode, &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{options}: {answer}");
+        assert!(!answer.contains("lora-v"), "{answer}");
+        assert!(gateway.dispatcher.dispatched().is_empty());
+    }
 }
 
 /// `renamed` has the weights of `v8` as `eight`, and other weights as `v8`.

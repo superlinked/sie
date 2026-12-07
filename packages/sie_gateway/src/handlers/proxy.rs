@@ -11980,6 +11980,10 @@ pub(crate) fn select_alias_lora_option(
             return Err(AliasLoraRefusal::Profile);
         }
     }
+    // Workers read `lora` as a served name first, which can be another LoRA's.
+    if lora_source(named_in, pinned) != pinned {
+        return Err(AliasLoraRefusal::Profile);
+    }
     for field in super::lora::FIELDS {
         if options.get(field).is_some_and(|value| {
             value.as_str().map(|name| lora_source(named_in, name)) != Some(pinned)

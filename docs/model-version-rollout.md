@@ -313,6 +313,10 @@ target it finds there.
        )
    ```
 
+   `spam` stands for one of the model's own labels. Warm a model that generates
+   text with a generation instead:
+   `client.generate(MODEL, "warm-up", max_new_tokens=1, lora_adapter="policy-v8")`.
+
    Requests through the gateway go to whichever worker takes them, so repeat
    until every worker lists the adapter. The gateway does not know which
    adapters a worker holds. Ask each worker's own `GET /v1/models`, which
@@ -366,10 +370,10 @@ What a caller of such an alias sees:
 - `acme/classifier:fast` answers `404`: another profile is another loaded model,
   and the alias names an adapter of one.
 - On an SGLang generation profile with any adapter that is not preloaded, a
-  request with `n` or `best_of` above 1 is refused, because every request through the alias selects an
-  adapter. The base model serves such requests, and warming the adapter does not
-  change the refusal. Check for them before you move a public name from a plain
-  model to an adapter.
+  request with `n` or `best_of` above 1 is refused, because every request through
+  the alias selects an adapter. The base model serves such requests, and warming
+  the adapter does not change the refusal. Check for them before you move a public
+  name from a plain model to an adapter.
 - `system_fingerprint` is derived from the model id and the gateway version, so
   it does not change when the alias moves to another adapter of the same model.
 - A model with a remote fallback profile serves requests through the alias from
