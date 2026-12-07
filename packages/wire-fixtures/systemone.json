@@ -27,10 +27,12 @@
     "sie_server.adapters.pplx_decider.runtime_lora:PerplexityDecisionLoraAdapter",
     "sie_server.adapters.decision.qwen:QwenDecisionAdapter",
     "sie_server.adapters.sglang.decision:SGLangDecisionAdapter",
-    "sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter"
+    "sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter",
+    "sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter"
   ],
   "fixed_question_adapters": [
-    "sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter"
+    "sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter",
+    "sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter"
   ],
   "requests": [
     {

@@ -36,7 +36,8 @@ use crate::server::AppState;
 use super::proxy::{
     check_sdk_version, compatibility_model_uri, is_openai_compat_forwarded_header,
     is_openai_compat_inner_request_header, is_valid_compat_model_id, proxy_request,
-    request_body_error, resolve_model_and_bundle, CompatibilityRoute,
+    request_body_error, resolve_model_and_bundle, resolve_model_and_bundle_with_aliases,
+    resolve_model_spec_with_aliases, CompatibilityRoute,
 };
 
 /// Request body cap. A System One request is one text state and its
@@ -53,7 +54,7 @@ pub(crate) const MAX_RETRY_AFTER_S: u64 = 60;
 /// Adapter modules that answer typed questions: the modules of the single
 /// server's `DECISION_ADAPTERS` (`sie_server.api.systemone`), which names
 /// their classes.
-const DECISION_ADAPTER_MODULES: [&str; 9] = [
+const DECISION_ADAPTER_MODULES: [&str; 10] = [
     "sie_server.adapters.gliner2.decide",
     "sie_server.adapters.gliner2.decide_lora",
     "sie_server.adapters.laya.adapter",
@@ -63,11 +64,15 @@ const DECISION_ADAPTER_MODULES: [&str; 9] = [
     "sie_server.adapters.decision.qwen",
     "sie_server.adapters.sglang.decision",
     "sie_server.adapters.sglang.label_token",
+    "sie_server.adapters.decision.qwen_label_token",
 ];
 /// Decision adapter modules whose questions are fixed by the weights: the
 /// modules of the single server's `FIXED_QUESTION_ADAPTERS`. A question's
 /// `name` selects what is asked, and its `instructions` are not read.
-const FIXED_QUESTION_ADAPTER_MODULES: [&str; 1] = ["sie_server.adapters.sglang.label_token"];
+const FIXED_QUESTION_ADAPTERS: [&str; 2] = [
+    "sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter",
+    "sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter",
+];
 /// Request fields for media the decision models cannot read.
 const MEDIA_FIELDS: [&str; 3] = ["images", "audio", "videos"];
 
@@ -297,7 +302,25 @@ pub(crate) fn response_from_extract(
         .filter(|items| items.len() == 1)
         .map(|items| &items[0])
         .ok_or_else(|| "extract response is missing its one item".to_string())?;
-    if let Some(error) = item.get("error").filter(|error| !error.is_null()) {
+    // A fixed-question model answers an item it could not read with
+    // `input_error` answers, so the item keeps its place in a batch; one
+    // state is refused here as a failed item is.
+    let refusal = refusal_answer(item);
+    if let Some(answer) = refusal {
+        // A refusal answer names the input fault it reports; anything else is a malformed reply.
+        if !answer
+            .get("code")
+            .and_then(Value::as_str)
+            .is_some_and(|code| ["INPUT_TOO_LONG", "INVALID_INPUT"].contains(&code))
+        {
+            return Err("model returned an invalid refusal answer".to_string());
+        }
+    }
+    if let Some(error) = item
+        .get("error")
+        .filter(|error| !error.is_null())
+        .or(refusal)
+    {
         let message = error
             .get("message")
             .and_then(Value::as_str)
@@ -467,7 +490,7 @@ pub(crate) fn error_parts(parsed: &Value) -> (Option<&str>, Option<&str>) {
 /// Re-surface a native error in the System One shapes. A 400 (invalid input,
 /// input too long) becomes 422; other statuses keep their code. The extensions
 /// (a gateway-owned-fault marker) and the retry headers survive.
-async fn translate_error(response: Response) -> Response {
+pub(crate) async fn translate_error(response: Response) -> Response {
     // An error envelope: a code and a sanitized message.
     const MAX: usize = 1024 * 1024;
     let (parts, body) = response.into_parts();
@@ -520,22 +543,206 @@ fn is_decision_model(state: &AppState, model: &str) -> Option<bool> {
     )
 }
 
-/// Whether `model` resolves, for this caller, to a decision model whose
-/// questions are fixed by its weights. A hidden or absent model is not.
-pub(crate) fn is_fixed_question_model(
+/// The model `model` resolves to for this caller and its question names, when
+/// its questions are fixed by its weights: the `labels` of its profile, in
+/// their configured order. `None` for any other model, and for a hidden or
+/// absent one; the policy's refusal for a visible fixed-question model it does
+/// not serve to this caller. A request dispatches to the returned `bundle:/model`, so an
+/// alias that moves mid-request cannot pair these labels with another model or
+/// bundle.
+#[allow(clippy::result_large_err)]
+pub(crate) fn fixed_question_labels(
     state: &AppState,
     model: &str,
     ext: &axum::http::Extensions,
+) -> Result<Option<(String, Vec<String>)>, Response> {
+    // One alias snapshot for both lookups, so an alias update between them
+    // cannot reclassify the model.
+    let aliases = state.model_aliases();
+    let (resolved, bundle) =
+        match resolve_model_and_bundle_with_aliases(state, &aliases, model, ext) {
+            Ok(resolved) => resolved,
+            // A fixed-question model the caller can see but may not be served
+            // gets that refusal; any other lookup failure is the open-question route's.
+            Err(refusal) if refused_fixed_question_model(state, &aliases, model, ext) => {
+                return Err(refusal)
+            }
+            Err(_) => return Ok(None),
+        };
+    let Some(labels) = fixed_labels(state, &resolved) else {
+        return Ok(None);
+    };
+    // Pin the bundle the alias or caller selected along with the model.
+    let target = if bundle.is_empty() {
+        resolved
+    } else {
+        format!("{bundle}:/{resolved}")
+    };
+    Ok(Some((target, labels)))
+}
+
+/// The labels of `resolved` when its questions are fixed by its weights.
+fn fixed_labels(state: &AppState, resolved: &str) -> Option<Vec<String>> {
+    let entry = state.model_registry.get_model_info(resolved)?;
+    // The profile a request to this route runs on, `extends` applied. A profile
+    // variant (`model:profile`) keeps its effective profile under `default`.
+    let profile = entry
+        .profile_configs
+        .get("default")
+        .or_else(|| entry.profile_configs.get(&entry.canonical_profile))?;
+    // The class decides: an open-question adapter can share the module.
+    if !FIXED_QUESTION_ADAPTERS.contains(&profile.adapter_path.as_deref()?) {
+        return None;
+    }
+    let labels = profile
+        .adapter_options
+        .as_ref()
+        .and_then(|options| options.get("loadtime")?.get("labels")?.as_object().cloned());
+    Some(
+        labels
+            .map(|labels| labels.keys().cloned().collect())
+            .unwrap_or_default(),
+    )
+}
+
+/// Whether `model` names a fixed-question model the caller can see and the
+/// serving policy refuses. A hidden model is not one: it stays absent.
+fn refused_fixed_question_model(
+    state: &AppState,
+    aliases: &std::collections::HashMap<String, String>,
+    model: &str,
+    ext: &axum::http::Extensions,
 ) -> bool {
-    resolve_model_and_bundle(state, model, ext)
-        .ok()
-        .and_then(|(resolved, _)| state.model_registry.get_model_info(&resolved))
-        .is_some_and(|entry| {
-            entry
-                .adapter_modules
-                .iter()
-                .any(|module| FIXED_QUESTION_ADAPTER_MODULES.contains(&module.as_str()))
+    let (_, name) = resolve_model_spec_with_aliases(aliases, model, |m| {
+        state.model_registry.resolve_canonical_model_name(m)
+    });
+    state.model_access_policy.as_ref().is_some_and(|policy| {
+        policy.visible(&name, ext) && policy.serving_refusal(&name, ext).is_some()
+    }) && fixed_labels(state, &name).is_some()
+}
+
+/// An item's `input_error` answer. One without an input code comes first: it
+/// is a malformed reply whichever question carries it.
+pub(crate) fn refusal_answer(result: &Value) -> Option<&Value> {
+    let answers: Vec<&Value> = result["data"]
+        .as_object()?
+        .values()
+        .filter(|answer| answer["type"] == "input_error")
+        .collect();
+    answers
+        .iter()
+        .find(|answer| {
+            !answer["code"]
+                .as_str()
+                .is_some_and(|code| ["INPUT_TOO_LONG", "INVALID_INPUT"].contains(&code))
         })
+        .or(answers.first())
+        .copied()
+}
+
+/// Run one native `extract` with a decision model for a compatibility route.
+///
+/// The caller has validated `model` as a compatibility model id. Returns the
+/// worker's response headers and its decoded body, or the response to send,
+/// in the System One error shapes.
+#[allow(clippy::result_large_err)]
+pub(crate) async fn dispatch_extract(
+    state: Arc<AppState>,
+    headers: &HeaderMap,
+    version: axum::http::Version,
+    extensions: axum::http::Extensions,
+    model: &str,
+    extract_body: &Value,
+) -> Result<(HeaderMap, Value), Response> {
+    let (resolved_model, _) = match resolve_model_and_bundle(&state, model, &extensions) {
+        Ok(resolved) => resolved,
+        Err(response) => return Err(translate_error(response).await),
+    };
+    match is_decision_model(&state, &resolved_model) {
+        None => {
+            return Err(api_error(
+                StatusCode::NOT_FOUND,
+                Some("MODEL_NOT_FOUND"),
+                format!("Model '{model}' not found"),
+            ))
+        }
+        Some(false) => {
+            return Err(validation_error(
+                &invalid(
+                    &["model"],
+                    format!(
+                        "Model '{model}' does not answer typed questions. Use a decision model such as \
+                         fastino/GLiNER2.5-Decide or convaiinnovations/laya-typed-decisions."
+                    ),
+                ),
+                None,
+            ))
+        }
+        Some(true) => {}
+    }
+
+    let uri = match compatibility_model_uri("extract", model) {
+        Ok(uri) => uri,
+        Err(message) => return Err(validation_error(&invalid(&["model"], message), None)),
+    };
+    let extract_bytes = match serde_json::to_vec(extract_body) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return Err(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some("INTERNAL_ERROR"),
+                format!("extract body: {error}"),
+            ))
+        }
+    };
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .version(version);
+    for (name, value) in headers.iter() {
+        if is_openai_compat_inner_request_header(name.as_str()) {
+            builder = builder.header(name, value);
+        }
+    }
+    builder = builder
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .header(axum::http::header::ACCEPT, "application/json");
+    let mut inner = match builder.body(Body::from(extract_bytes)) {
+        Ok(request) => request,
+        Err(_) => {
+            return Err(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some("INTERNAL_ERROR"),
+                "failed to build internal extract request",
+            ))
+        }
+    };
+    *inner.extensions_mut() = extensions;
+    inner.extensions_mut().insert(CompatibilityRoute);
+    let response = proxy_request(State(state), inner, "extract").await;
+    if response.status() != StatusCode::OK {
+        return Err(translate_error(response).await);
+    }
+
+    // From here the worker has run and reported its units, so a failure to
+    // render its result is the gateway's: the caller receives no answers and
+    // must not be charged for them. Each arm is marked [`GatewayOwnedFault`].
+    let response_headers = response.headers().clone();
+    match to_bytes(response.into_body(), MAX_RESPONSE_BYTES).await {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(value) => Ok((response_headers, value)),
+            Err(error) => Err(translation_fault(
+                model,
+                "decode_extract_response",
+                format!("extract response is not valid JSON: {error}"),
+            )),
+        },
+        Err(_) => Err(translation_fault(
+            model,
+            "read_extract_response",
+            "failed to read extract response body",
+        )),
+    }
 }
 
 #[utoipa::path(
@@ -584,101 +791,18 @@ pub async fn proxy_systemone(State(state): State<Arc<AppState>>, req: Request) -
     if !is_valid_compat_model_id(&request.model) {
         return validation_error(&invalid(&["model"], "invalid model id"), None);
     }
-    let (resolved_model, _) =
-        match resolve_model_and_bundle(&state, &request.model, &parts.extensions) {
-            Ok(resolved) => resolved,
-            Err(response) => return translate_error(response).await,
-        };
-    match is_decision_model(&state, &resolved_model) {
-        None => {
-            return api_error(
-                StatusCode::NOT_FOUND,
-                Some("MODEL_NOT_FOUND"),
-                format!("Model '{}' not found", request.model),
-            )
-        }
-        Some(false) => {
-            return validation_error(
-                &invalid(
-                    &["model"],
-                    format!(
-                        "Model '{}' does not answer typed questions. Use a decision model such as \
-                         fastino/GLiNER2.5-Decide or convaiinnovations/laya-typed-decisions.",
-                        request.model
-                    ),
-                ),
-                None,
-            )
-        }
-        Some(true) => {}
-    }
-
-    let extract_body = extract_body(&request);
-    let uri = match compatibility_model_uri("extract", &request.model) {
-        Ok(uri) => uri,
-        Err(message) => return validation_error(&invalid(&["model"], message), None),
-    };
-    let extract_bytes = match serde_json::to_vec(&extract_body) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Some("INTERNAL_ERROR"),
-                format!("extract body: {error}"),
-            )
-        }
-    };
-    let mut builder = Request::builder()
-        .method(Method::POST)
-        .uri(uri)
-        .version(parts.version);
-    for (name, value) in headers.iter() {
-        if is_openai_compat_inner_request_header(name.as_str()) {
-            builder = builder.header(name, value);
-        }
-    }
-    builder = builder
-        .header(axum::http::header::CONTENT_TYPE, "application/json")
-        .header(axum::http::header::ACCEPT, "application/json");
-    let mut inner = match builder.body(Body::from(extract_bytes)) {
-        Ok(request) => request,
-        Err(_) => {
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Some("INTERNAL_ERROR"),
-                "failed to build internal extract request",
-            )
-        }
-    };
-    *inner.extensions_mut() = parts.extensions;
-    inner.extensions_mut().insert(CompatibilityRoute);
-    let response = proxy_request(State(state), inner, "extract").await;
-    if response.status() != StatusCode::OK {
-        return translate_error(response).await;
-    }
-
-    // From here the worker has run and reported its units, so a failure to
-    // render its result is the gateway's: the caller receives no answers and
-    // must not be charged for them. Each arm is marked [`GatewayOwnedFault`].
-    let response_headers = response.headers().clone();
-    let native: Value = match to_bytes(response.into_body(), MAX_RESPONSE_BYTES).await {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(value) => value,
-            Err(error) => {
-                return translation_fault(
-                    &request.model,
-                    "decode_extract_response",
-                    format!("extract response is not valid JSON: {error}"),
-                )
-            }
-        },
-        Err(_) => {
-            return translation_fault(
-                &request.model,
-                "read_extract_response",
-                "failed to read extract response body",
-            )
-        }
+    let (response_headers, native) = match dispatch_extract(
+        state,
+        &headers,
+        parts.version,
+        parts.extensions,
+        &request.model,
+        &extract_body(&request),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(response) => return response,
     };
     let mut output = match response_from_extract(&native, &request.model, &request.questions) {
         Ok(Translated::Answers(body)) => (StatusCode::OK, Json(body)).into_response(),
@@ -724,15 +848,15 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .map(|adapter| adapter.as_str().unwrap().split(':').next().unwrap())
+            .map(|adapter| adapter.as_str().unwrap())
             .collect();
-        let mut actual = FIXED_QUESTION_ADAPTER_MODULES.to_vec();
+        let mut actual = FIXED_QUESTION_ADAPTERS.to_vec();
         expected.sort_unstable();
         actual.sort_unstable();
         assert_eq!(actual, expected);
-        assert!(actual
-            .iter()
-            .all(|module| DECISION_ADAPTER_MODULES.contains(module)));
+        assert!(actual.iter().all(|adapter| {
+            DECISION_ADAPTER_MODULES.contains(&adapter.split(':').next().unwrap())
+        }));
     }
 
     #[test]
@@ -886,12 +1010,50 @@ mod tests {
                 "INPUT_TOO_LONG".to_string()
             )
         );
+        // A malformed refusal answer on any question is a server fault, in either order.
+        let two: Map<String, Value> = [
+            ("q1".to_string(), json!({"type": "noul"})),
+            ("q2".to_string(), json!({"type": "noul"})),
+        ]
+        .into_iter()
+        .collect();
+        for answers in [
+            json!({"q1": {"type": "input_error", "code": "INPUT_TOO_LONG", "message": "x"}, "q2": {"type": "input_error"}}),
+            json!({"q1": {"type": "input_error"}, "q2": {"type": "input_error", "code": "INPUT_TOO_LONG", "message": "x"}}),
+        ] {
+            let native = json!({"items": [{"id": "item-0", "data": answers}]});
+            assert_eq!(
+                response_from_extract(&native, "m", &two).unwrap_err(),
+                "model returned an invalid refusal answer"
+            );
+        }
+        // The control: valid refusal answers on both questions are a refusal.
+        let valid = json!({"items": [{"id": "item-0", "data": {
+            "q1": {"type": "input_error", "code": "INPUT_TOO_LONG", "message": "x"},
+            "q2": {"type": "input_error", "code": "INPUT_TOO_LONG", "message": "x"},
+        }}]});
+        assert!(matches!(
+            response_from_extract(&valid, "m", &two),
+            Ok(Translated::Refused(_, _))
+        ));
         let unreadable = json!({
             "items": [{"id": "item-0", "data": {}, "error": {"code": "INVALID_INPUT", "message": "not JSON"}}],
         });
         assert_eq!(
             response_from_extract(&unreadable, "m", &questions).unwrap(),
             Translated::Refused(invalid(&["state"], "not JSON"), "INVALID_INPUT".to_string())
+        );
+        let answered = json!({
+            "items": [{"id": "item-0", "data": {
+                "q": {"type": "input_error", "code": "INPUT_TOO_LONG", "message": "does not fit"},
+            }}],
+        });
+        assert_eq!(
+            response_from_extract(&answered, "m", &questions).unwrap(),
+            Translated::Refused(
+                invalid(&["state"], "does not fit"),
+                "INPUT_TOO_LONG".to_string()
+            )
         );
     }
 
@@ -1039,6 +1201,35 @@ mod tests {
         assert_eq!(dispatched.len(), 1);
         assert_eq!(dispatched[0].endpoint, "extract");
         assert_eq!(dispatched[0].model, "acme/decide");
+    }
+
+    #[tokio::test]
+    async fn a_worker_failure_keeps_its_status() {
+        for (code, status) in [
+            ("MODEL_LOADING", StatusCode::SERVICE_UNAVAILABLE),
+            ("MODEL_LOAD_FAILED", StatusCode::BAD_GATEWAY),
+        ] {
+            let gateway = TestGateway::new(&[LOCAL_DECISION_MODEL]).await;
+            gateway
+                .add_verified_worker("local-1", LOCAL_LANE, &["acme/decide"])
+                .await;
+            gateway
+                .dispatcher
+                .fail_extract_items(code, "the model is not ready");
+            let request = systemone_request(json!({
+                "model": "acme/decide",
+                "state": "I was charged twice.",
+                "questions": {"spam": {"type": "noul"}},
+            }));
+            let response = proxy_systemone(State(Arc::clone(&gateway.state)), request).await;
+            assert_eq!(response.status(), status, "{code}");
+            assert_eq!(
+                response
+                    .headers()
+                    .contains_key(axum::http::header::RETRY_AFTER),
+                status == StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
     }
 
     #[tokio::test]

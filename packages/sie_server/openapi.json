@@ -1253,7 +1253,7 @@
           "openai-compat"
         ],
         "summary": "Decisions",
-        "description": "Answer ordered predicate, choice, and score questions with a text decision model.",
+        "description": "Answer ordered predicate, choice, and score questions with a text decision model.\n\nA fixed-question model reads text only and takes named predicate questions; message lists,\nchoice and score questions are for the other decision models.",
         "operationId": "decisions_v1_decisions_post",
         "parameters": [
           {
@@ -1297,19 +1297,98 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DecisionResponse"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/DecisionResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DecisionBatchResponse"
+                    }
+                  ],
+                  "title": "Response Decisions V1 Decisions Post"
                 }
               }
             }
           },
           "400": {
-            "description": "Invalid or unsupported input"
+            "description": "Invalid or unsupported input",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionError"
+                }
+              }
+            }
           },
           "404": {
-            "description": "Model not found"
+            "description": "Model not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large, or a fixed-question input whose worker result exceeded the transport limit (PAYLOAD_TOO_LARGE)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionError"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "A fixed-question input's worker request was cancelled (cancelled)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "A fixed-question input's worker was rate limited (rate_limit_exceeded, COLD_START_RATE_LIMITED)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Invalid model result or a failed inference",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionError"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Model load failed (MODEL_LOAD_FAILED)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionError"
+                }
+              }
+            }
           },
           "503": {
-            "description": "Model loading or capacity exhausted"
+            "description": "Model loading, capacity exhausted, or a fixed-question request whose answers came from two checkpoint versions, or from versioned and unversioned weights, during a rollout (MODEL_VERSION_CONFLICT)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionError"
+                }
+              }
+            }
           },
           "422": {
             "description": "Validation Error",
@@ -1327,6 +1406,114 @@
           "content": {
             "application/json": {
               "schema": {
+                "additionalProperties": false,
+                "allOf": [
+                  {
+                    "if": {
+                      "required": [
+                        "segment"
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "input": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "if": {
+                      "properties": {
+                        "input": {
+                          "type": "array"
+                        }
+                      },
+                      "required": [
+                        "input"
+                      ]
+                    },
+                    "then": {
+                      "required": [
+                        "questions"
+                      ]
+                    }
+                  },
+                  {
+                    "if": {
+                      "anyOf": [
+                        {
+                          "required": [
+                            "inputs"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "segment"
+                          ]
+                        }
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "questions": {
+                          "items": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "type": {
+                                "const": "predicate"
+                              },
+                              "name": {
+                                "maxLength": 1048576,
+                                "type": "string"
+                              },
+                              "instructions": {
+                                "maxLength": 1048576,
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "type",
+                              "name"
+                            ],
+                            "type": "object"
+                          }
+                        }
+                      }
+                    }
+                  }
+                ],
+                "oneOf": [
+                  {
+                    "not": {
+                      "required": [
+                        "inputs"
+                      ]
+                    },
+                    "required": [
+                      "input"
+                    ]
+                  },
+                  {
+                    "not": {
+                      "anyOf": [
+                        {
+                          "required": [
+                            "input"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "segment"
+                          ]
+                        }
+                      ]
+                    },
+                    "required": [
+                      "inputs"
+                    ]
+                  }
+                ],
                 "properties": {
                   "model": {
                     "description": "SIE decision model id, for example fastino/GLiNER2.5-Decide.",
@@ -1340,17 +1527,182 @@
                       },
                       {
                         "items": {
-                          "additionalProperties": true,
-                          "type": "object"
+                          "oneOf": [
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "type": {
+                                  "const": "message"
+                                },
+                                "role": {
+                                  "enum": [
+                                    "user",
+                                    "developer",
+                                    "system"
+                                  ]
+                                },
+                                "phase": {
+                                  "enum": [
+                                    "commentary",
+                                    "final_answer",
+                                    null
+                                  ]
+                                },
+                                "content": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "items": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "type": {
+                                            "const": "input_text"
+                                          },
+                                          "text": {
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": [
+                                          "type",
+                                          "text"
+                                        ],
+                                        "type": "object"
+                                      },
+                                      "minItems": 1,
+                                      "type": "array"
+                                    }
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "role",
+                                "content"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "type": {
+                                  "const": "message"
+                                },
+                                "role": {
+                                  "enum": [
+                                    "assistant"
+                                  ]
+                                },
+                                "phase": {
+                                  "enum": [
+                                    "commentary",
+                                    "final_answer",
+                                    null
+                                  ]
+                                },
+                                "content": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "items": {
+                                        "oneOf": [
+                                          {
+                                            "additionalProperties": false,
+                                            "properties": {
+                                              "type": {
+                                                "const": "output_text"
+                                              },
+                                              "text": {
+                                                "type": "string"
+                                              }
+                                            },
+                                            "required": [
+                                              "type",
+                                              "text"
+                                            ],
+                                            "type": "object"
+                                          },
+                                          {
+                                            "additionalProperties": false,
+                                            "properties": {
+                                              "type": {
+                                                "const": "refusal"
+                                              },
+                                              "refusal": {
+                                                "type": "string"
+                                              }
+                                            },
+                                            "required": [
+                                              "type",
+                                              "refusal"
+                                            ],
+                                            "type": "object"
+                                          }
+                                        ]
+                                      },
+                                      "minItems": 1,
+                                      "type": "array"
+                                    }
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "role",
+                                "content"
+                              ],
+                              "type": "object"
+                            }
+                          ]
                         },
+                        "maxItems": 4096,
+                        "minItems": 1,
                         "type": "array"
                       }
                     ],
-                    "description": "Text or text-only messages, in conversation order.",
+                    "description": "Text or text-only messages, in conversation order; a fixed-question model reads text only. Exactly one of input and inputs.",
                     "title": "Input"
                   },
+                  "inputs": {
+                    "description": "Fixed-question models only: inputs scored in one request, each {\"input\": <text>, \"segment\"?: <kind of content>}, not with segment; the response has one entry per input in results. Inputs times questions is at most 16384; omitted questions count every label of the model, before any segment applies, and inputs times the JSON-encoded bytes of those question names is at most 4 MiB. On a standalone sie-server the inputs sent to the model count toward its queue: a queue that holds fewer refuses the batch with 400 naming its limit, and inputs answered INPUT_TOO_LONG before dispatch do not count. Through the gateway each input is queued as its own work item.",
+                    "items": {
+                      "additionalProperties": false,
+                      "description": "One entry of a fixed-question request's ``inputs``.",
+                      "properties": {
+                        "input": {
+                          "description": "The text to score.",
+                          "title": "Input",
+                          "type": "string"
+                        },
+                        "segment": {
+                          "description": "The kind of content of input, one of the model's segments.",
+                          "maxLength": 128,
+                          "minLength": 1,
+                          "title": "Segment",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "input"
+                      ],
+                      "title": "DecisionInput",
+                      "type": "object"
+                    },
+                    "maxItems": 512,
+                    "minItems": 1,
+                    "title": "Inputs",
+                    "type": "array"
+                  },
+                  "segment": {
+                    "description": "Fixed-question models only: the kind of content of input, one of the model's segments. Required by a model that defines segments; a question whose label does not apply is answered not_applicable.",
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "title": "Segment",
+                    "type": "string"
+                  },
                   "questions": {
-                    "description": "Predicate, choice, or score questions, in answer order. A model whose questions are fixed by its weights reads each question's name, which must be one of its labels, and does not read instructions, which are then optional.",
+                    "description": "Predicate, choice, or score questions, in answer order. A model whose questions are fixed by its weights reads each question's name, which must be one of its labels, and does not read instructions, which are then optional; for such a model questions may be omitted, meaning every question that applies (a label outside an input's segment is then left out of its answers rather than answered not_applicable), and inputs times questions is at most 16384.",
                     "items": {
                       "additionalProperties": true,
                       "type": "object"
@@ -1410,9 +1762,7 @@
                   }
                 },
                 "required": [
-                  "model",
-                  "input",
-                  "questions"
+                  "model"
                 ],
                 "title": "DecisionRequest",
                 "type": "object"
@@ -1446,12 +1796,106 @@
         "title": "ClassificationModel",
         "description": "Classification result."
       },
-      "DecisionResponse": {
+      "DecisionBatchResponse": {
         "properties": {
           "model": {
             "type": "string",
             "title": "Model"
           },
+          "version": {
+            "type": "string",
+            "title": "Version",
+            "description": "Fixed-question models with a versioned scoring config: the weights' version id."
+          },
+          "results": {
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/DecisionInputAnswers"
+                },
+                {
+                  "$ref": "#/components/schemas/DecisionInputRefusal"
+                }
+              ]
+            },
+            "type": "array",
+            "maxItems": 512,
+            "minItems": 1,
+            "title": "Results",
+            "description": "One entry per input in request order: {\"answers\": [...]} or {\"error\": {\"message\", \"code\"}}."
+          },
+          "usage": {
+            "$ref": "#/components/schemas/DecisionUsage"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "model",
+          "results",
+          "usage"
+        ],
+        "title": "DecisionBatchResponse"
+      },
+      "DecisionError": {
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/DecisionErrorDetail"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "title": "DecisionError",
+        "description": "The OpenAI error envelope of every refused or failed decision request."
+      },
+      "DecisionErrorDetail": {
+        "properties": {
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "type": {
+            "type": "string",
+            "title": "Type"
+          },
+          "param": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Param"
+          },
+          "code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Code"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "message",
+          "type",
+          "param",
+          "code"
+        ],
+        "title": "DecisionErrorDetail"
+      },
+      "DecisionInputAnswers": {
+        "properties": {
           "answers": {
             "items": {
               "additionalProperties": true,
@@ -1459,11 +1903,74 @@
             },
             "type": "array",
             "title": "Answers"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "answers"
+        ],
+        "title": "DecisionInputAnswers",
+        "description": "The answers to one of ``inputs``, in question order."
+      },
+      "DecisionInputError": {
+        "properties": {
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "code": {
+            "type": "string",
+            "title": "Code"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "message",
+          "code"
+        ],
+        "title": "DecisionInputError"
+      },
+      "DecisionInputRefusal": {
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/DecisionInputError"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "title": "DecisionInputRefusal",
+        "description": "One of ``inputs`` that the model could not read."
+      },
+      "DecisionResponse": {
+        "properties": {
+          "model": {
+            "type": "string",
+            "title": "Model"
+          },
+          "version": {
+            "type": "string",
+            "title": "Version",
+            "description": "Fixed-question models with a versioned scoring config: the weights' version id."
+          },
+          "answers": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Answers",
+            "description": "One answer per question, in question order. For a fixed-question model a requested label outside the input's segment is answered not_applicable; with questions omitted it is left out, so answers can be empty."
           },
           "usage": {
             "$ref": "#/components/schemas/DecisionUsage"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "model",

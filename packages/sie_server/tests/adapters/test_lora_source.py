@@ -6,12 +6,14 @@ from unittest.mock import Mock
 
 import huggingface_hub
 import pytest
+from huggingface_hub.errors import EntryNotFoundError, LocalEntryNotFoundError
 from huggingface_hub.utils import HFValidationError
 from sie_server.adapters._lora_source import resolve_lora_source
 
 SHA = "a" * 40
 OTHER_SHA = "b" * 40
 FILES = ("adapter_config.json", "adapter_model.safetensors")
+HEAD = ("head.pt", "label_tokens.json")
 
 
 def snapshot(root: Path, source: str = "tenant-a/adapter", revision: str = SHA) -> Path:
@@ -34,7 +36,23 @@ def cache_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path,
     monkeypatch.setattr(socket.socket, "connect", Mock(side_effect=AssertionError("network forbidden")))
     monkeypatch.setattr(huggingface_hub, "snapshot_download", Mock(side_effect=AssertionError("Hub forbidden")))
     monkeypatch.setattr(huggingface_hub, "file_exists", Mock(side_effect=AssertionError("Hub metadata forbidden")))
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", Mock(side_effect=AssertionError("Hub file forbidden")))
     return local, cluster
+
+
+def hub_files(local: Path, *present: str) -> Mock:
+    def download(source: str, filename: str, *, revision: str, **_kwargs: object) -> str:
+        repository = local / f"models--{source.replace('/', '--')}"
+        if filename not in present:
+            marker = repository / ".no_exist" / revision / filename
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.touch()
+            raise EntryNotFoundError(filename)
+        path = repository / "snapshots" / revision / filename
+        path.write_bytes(f"hub:{filename}".encode())
+        return str(path)
+
+    return Mock(side_effect=download)
 
 
 @pytest.mark.parametrize("revision", [None, SHA])
@@ -195,6 +213,84 @@ def test_hub_fallback_uses_the_configured_cache_and_exact_pin(
     assert download.call_args.kwargs["revision"] == SHA
     assert download.call_args.kwargs["cache_dir"] == str(local)
     assert download.call_args.kwargs["allow_patterns"] == list(FILES)
+
+
+def test_hub_fallback_fetches_the_optional_files_of_the_same_revision(
+    cache_policy: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local, _ = cache_policy
+    monkeypatch.setenv("SIE_HF_FALLBACK", "true")
+    download = Mock(side_effect=lambda *_args, **_kwargs: str(snapshot(local)))
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", download)
+    monkeypatch.setattr(huggingface_hub, "file_exists", Mock(return_value=False))
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", hub_files(local))
+
+    directory = resolve_lora_source("tenant-a/adapter", SHA, optional=("head.pt",))
+
+    assert directory == local / "models--tenant-a--adapter" / "snapshots" / SHA
+    assert download.call_args.kwargs["revision"] == SHA
+    assert download.call_args.kwargs["allow_patterns"] == [*FILES, "head.pt"]
+
+
+@pytest.mark.parametrize("revision", [None, SHA])
+def test_a_cached_adapter_without_its_optional_files_fetches_them_from_its_revision(
+    cache_policy: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, revision: str | None
+) -> None:
+    local, _ = cache_policy
+    monkeypatch.setenv("SIE_HF_FALLBACK", "true")
+    snapshot(local)
+    download = hub_files(local, *HEAD)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
+
+    directory = resolve_lora_source("tenant-a/adapter", revision, optional=HEAD)
+
+    assert [(directory / name).read_bytes() for name in HEAD] == [f"hub:{name}".encode() for name in HEAD]
+    assert [(call.args[1], call.kwargs["revision"]) for call in download.call_args_list] == [
+        (name, SHA) for name in HEAD
+    ]
+
+
+def test_an_optional_file_the_revision_lacks_is_asked_for_once(
+    cache_policy: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local, _ = cache_policy
+    monkeypatch.setenv("SIE_HF_FALLBACK", "true")
+    directory = snapshot(local)
+    download = hub_files(local)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
+
+    assert resolve_lora_source("tenant-a/adapter", SHA, optional=HEAD) == directory
+    assert resolve_lora_source("tenant-a/adapter", SHA, optional=HEAD) == directory
+    assert download.call_count == len(HEAD)
+    assert not any((directory / name).exists() for name in HEAD)
+
+
+def test_an_unreachable_hub_leaves_no_optional_file_assumed_absent(
+    cache_policy: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local, _ = cache_policy
+    monkeypatch.setenv("SIE_HF_FALLBACK", "true")
+    snapshot(local)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", Mock(side_effect=LocalEntryNotFoundError("offline")))
+
+    with pytest.raises(LocalEntryNotFoundError):
+        resolve_lora_source("tenant-a/adapter", SHA, optional=HEAD)
+
+
+def test_without_hub_fallback_a_cached_adapter_is_used_as_it_stands(cache_policy: tuple[Path, Path]) -> None:
+    local, _ = cache_policy
+    directory = snapshot(local)
+    assert resolve_lora_source("tenant-a/adapter", SHA, optional=HEAD) == directory
+
+
+def test_an_optional_file_passes_the_same_ownership_checks(cache_policy: tuple[Path, Path], tmp_path: Path) -> None:
+    directory = snapshot(tmp_path / "fixtures")
+    assert resolve_lora_source(str(directory), optional=("head.pt",)) == directory
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"not this adapter's head")
+    (directory / "head.pt").symlink_to(outside)
+    with pytest.raises(ValueError, match="escapes"):
+        resolve_lora_source(str(directory), optional=("head.pt",))
 
 
 @pytest.mark.parametrize("selected_alias", [False, True])

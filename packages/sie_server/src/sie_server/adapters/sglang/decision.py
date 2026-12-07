@@ -17,6 +17,7 @@ import contextlib
 import functools
 import logging
 import math
+import re
 import threading
 from collections import deque
 from contextvars import ContextVar
@@ -39,6 +40,16 @@ from sie_server.adapters.sglang._lora import SGLangLoraMixin
 from sie_server.adapters.sglang.cuda13 import SGLangCuda13Adapter
 from sie_server.core.inference_output import ExtractOutput
 from sie_server.types.inputs import InvalidInputError, Item
+
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+
+
+class EngineResponseError(RuntimeError):
+    """The engine answered a decision request with a response that breaks its contract.
+
+    A server-side fault, not an input the caller can fix.
+    """
+
 
 # The engine name of the LoRA the current ``extract`` call holds a lease on.
 logger = logging.getLogger(__name__)
@@ -120,6 +131,8 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
     spec: ClassVar[AdapterSpec] = AdapterSpec(inputs=("text",), outputs=("json",), unload_fields=("_tokenizer",))
     requires_main_thread = False
     manages_own_load_timeout = True
+    # Checkpoint files beyond the tokenizer that ``load`` reads.
+    _checkpoint_files: ClassVar[tuple[str, ...]] = ()
 
     def __init__(
         self,
@@ -168,6 +181,8 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
             raise ValueError("request_timeout_s must be positive and finite")
         if type(max_concurrent_dispatch) is not int or max_concurrent_dispatch < 1:
             raise ValueError("max_concurrent_dispatch must be a positive integer")
+        if any(str(arg).split("=", 1)[0] == "--revision" for arg in extra_launch_args or []):
+            raise ValueError("Decision scoring serves the checkpoint revision it loads; omit --revision")
         forbidden = {"trust_remote_code", "grammar_backend", "speculative"}
         if forbidden.intersection(kwargs):
             raise ValueError(f"Decision scoring does not accept {sorted(forbidden.intersection(kwargs))}")
@@ -222,10 +237,16 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
                 "vocab.json",
                 "merges.txt",
                 "chat_template*",
+                *self._checkpoint_files,
             ),
         )
         install_transformers_security_fixes()
         tokenizer = AutoTokenizer.from_pretrained(str(directory), local_files_only=True, trust_remote_code=False)
+        self._configure(directory)
+        if _COMMIT.fullmatch(directory.name):
+            # The engine downloads its own snapshot; launching it at the commit read here keeps
+            # the configuration and the weights from one revision.
+            self._engine._revision = directory.name
         codes, ids = self._label_tokens(tokenizer)
         try:
             self._engine.load(device)
@@ -237,6 +258,9 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
             self.unload()
             raise
         self._tokenizer, self._codes, self._code_ids, self._device = _EncodeOnce(tokenizer), codes, ids, device
+
+    def _configure(self, directory: Path) -> None:
+        """Read checkpoint-side configuration before the engine starts."""
 
     def _label_tokens(self, tokenizer: Any) -> tuple[tuple[str, ...], tuple[int, ...]]:
         return knowline.labels(tokenizer)
@@ -468,26 +492,34 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
             except requests.RequestException:
                 pass
             raise
-        results = response.json()
+        try:
+            results = response.json()
+        except ValueError as exc:
+            raise EngineResponseError("SGLang returned an unreadable decision response") from exc
         if not isinstance(results, list) or len(results) != len(rows):
-            raise ValueError("SGLang returned the wrong decision batch size")
+            raise EngineResponseError("SGLang returned the wrong decision batch size")
         logprobs: list[list[float]] = []
         for row, selected, result in zip(rows, ids, results, strict=True):
             if not isinstance(result, dict):
-                raise ValueError("SGLang returned an invalid decision result")
+                raise EngineResponseError("SGLang returned an invalid decision result")
             meta = cast("dict[str, Any]", result)["meta_info"]
             if meta.get("prompt_tokens") != row.length:
-                raise ValueError("SGLang changed a decision row's input token count")
+                raise EngineResponseError("SGLang changed a decision row's input token count")
             steps = meta.get("output_token_ids_logprobs")
             if not isinstance(steps, list) or len(steps) != 1:
-                raise ValueError("SGLang did not return exactly one decision readout")
+                raise EngineResponseError("SGLang did not return exactly one decision readout")
             entries = steps[0]
-            got = {int(entry[1]): entry[0] for entry in entries}
+            try:
+                if any(type(entry[1]) is not int for entry in entries):
+                    raise EngineResponseError("SGLang returned a non-integer decision label token id")
+                got = {int(entry[1]): entry[0] for entry in entries}
+            except (IndexError, KeyError, TypeError, ValueError) as exc:
+                raise EngineResponseError("SGLang returned a malformed decision label entry") from exc
             if set(got) != set(selected) or len(entries) != len(selected):
-                raise ValueError("SGLang did not return every selected label exactly once")
+                raise EngineResponseError("SGLang did not return every selected label exactly once")
             values = [got[token] for token in selected]
             if any(type(value) not in (int, float) or not math.isfinite(value) for value in values):
-                raise ValueError("SGLang returned nonfinite decision label probabilities")
+                raise EngineResponseError("SGLang returned nonfinite decision label probabilities")
             logprobs.append([float(value) for value in values])
         return logprobs
 

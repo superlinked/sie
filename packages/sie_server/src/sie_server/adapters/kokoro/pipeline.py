@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,40 @@ from sie_server.adapters.kokoro.model import KModel
 MAX_PHONEMES = 510
 _WATERFALL = ("!.?…", ":;", ",—")
 _BUMPS = (")", "”")
+_NUMBER_TOO_LONG = "text has a number too long to read aloud; separate long runs of digits with spaces"
+_NOT_READABLE = "text could not be converted to phonemes"
+# Part of the ValueError Python's int() raises for a string over its digit limit.
+_INT_DIGIT_LIMIT = "for integer string conversion"
+
+
+class UnreadableTextError(ValueError):
+    """A text the English G2P cannot turn into speakable phonemes; the message is safe to show to callers."""
+
+
+@contextmanager
+def _reading_text() -> Iterator[None]:
+    """Turn a failure of the G2P on the text itself into ``UnreadableTextError``.
+
+    misaki and the ``num2words`` package it reads numbers with raise ``ValueError``
+    or ``ArithmeticError`` on text they cannot read: ``num2words`` raises
+    ``OverflowError`` for a number of more than about 300 digits, and Python's
+    ``int()`` raises ``ValueError`` before it for one of more than 4300 digits.
+    Other errors, such as ``RuntimeError`` from torch (out of memory, a device
+    failure), ``MemoryError`` or a ``TypeError`` from a bug, are not about the
+    text and propagate unchanged.
+    """
+    try:
+        yield
+    except UnreadableTextError:
+        raise
+    except OverflowError as exc:
+        raise UnreadableTextError(_NUMBER_TOO_LONG) from exc
+    except ValueError as exc:
+        if _INT_DIGIT_LIMIT in str(exc):
+            raise UnreadableTextError(_NUMBER_TOO_LONG) from exc
+        raise UnreadableTextError(_NOT_READABLE) from exc
+    except ArithmeticError as exc:
+        raise UnreadableTextError(_NOT_READABLE) from exc
 
 
 @dataclass
@@ -66,9 +101,11 @@ class EnglishPipeline:
         # while collecting is still there when the same paragraph is phonemized.
         for start in range(0, len(paragraphs), PARSE_CACHE_SIZE):
             group = paragraphs[start : start + PARSE_CACHE_SIZE]
-            self.fallback.prefetch(group)
+            with _reading_text():
+                self.fallback.prefetch(group)
             for graphemes in group:
-                _, tokens = self.g2p(graphemes)
+                with _reading_text():
+                    _, tokens = self.g2p(graphemes)
                 for gs, chunk in _chunks(tokens):
                     # One token can be longer than a forward pass (a long pronunciation
                     # override): read it in consecutive pieces instead of dropping its tail.

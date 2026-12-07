@@ -16,28 +16,56 @@ Model YAML (``adapter_options.loadtime``):
   The engine returns log-probabilities, not raw logits, so a label's margin is taken
   against the other labels (softmax) or against ``none_label`` (sigmoid);
 - ``calibration``: optional ``{name: {scale, bias}}``; a label's probability becomes
-  ``sigmoid(scale * z + bias)``, where ``z`` is the log-odds of its uncalibrated probability.
+  ``sigmoid(scale * z + bias)``, where ``z`` is the log-odds of its uncalibrated probability;
+- ``max_concurrent_dispatch``: ``extract`` batches the worker may have in flight at once
+  (default 64; SGLang's ``--max-running-requests`` bounds what the engine runs together).
+
+Values refitted on every retrain live with the weights, in the checkpoint's
+``decision_config.json`` (``format_id: label-token-scoring-v1``):
+
+- ``version``: the id of these weights, returned with every answer;
+- ``calibration``: as above; it replaces the YAML's, which must then be absent;
+- ``segments``: optional ``{segment: [label names]}``. A model with segments needs one per
+  input (``item.metadata.segment``); a label outside the input's segment is answered
+  ``not_applicable`` and left out of the softmax.
 
 A question is a predicate whose ``name`` selects a label (on ``/v1/systemone`` the question
 id is the name when ``name`` is absent). Instructions are not read: the policy is in the
-weights.
+weights. Rows are 10 to a few hundred tokens, so a forward is bounded by
+``max_forward_tokens`` alone and an ``extract`` batch is usually one engine call.
 """
 
 from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
 from sie_server.adapters.decision.base import Row
+from sie_server.adapters.decision.label_scoring import (
+    SCORING_CONFIG,
+    input_error_answer,
+    item_segment,
+    parse_calibration,
+    read_scoring_config,
+    valid_unicode,
+)
 from sie_server.adapters.decision.questions import Question, content_text
-from sie_server.adapters.sglang.decision import SGLangDecisionAdapter
+from sie_server.adapters.sglang.decision import SGLangDecisionAdapter, _split_lora
+from sie_server.core.inference_output import ExtractOutput
 from sie_server.types.inputs import InvalidInputError, Item
 
 MAX_LABELS = 255
+MAX_WARMUP_ROWS = 128
+# Rounds of overlapping engine calls at the end of warm-up, the largest batch each sends,
+# and how many sample lengths (one to this many words) their rows mix.
+WARMUP_OVERLAP_ROUNDS = 3
+WARMUP_OVERLAP_ROWS = 4
+WARMUP_OVERLAP_LENGTHS = 16
 _SCORING = ("softmax", "sigmoid")
 _TEXT = "{text}"
 
@@ -59,6 +87,10 @@ def _logsumexp(values: list[float]) -> float:
 class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
     """Score every named label of a fine-tuned classification head in one engine forward."""
 
+    max_forward_rows = None
+    padded_forward = False
+    _checkpoint_files: ClassVar[tuple[str, ...]] = (SCORING_CONFIG,)
+
     def __init__(
         self,
         model_name_or_path: str | Path,
@@ -68,6 +100,7 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         none_label: str | None = None,
         scoring: str = "softmax",
         calibration: dict[str, dict[str, float]] | None = None,
+        max_concurrent_dispatch: int = 64,
         **kwargs: Any,
     ) -> None:
         if not isinstance(prompt_template, str) or prompt_template.count(_TEXT) != 1:
@@ -90,27 +123,37 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
             raise ValueError("sigmoid scoring compares each label with none_label, which is required")
         if scoring == "softmax" and len(tokens) < 2:
             raise ValueError("softmax scoring needs at least two label tokens, none_label included")
-        calibration = {} if calibration is None else calibration
-        if not isinstance(calibration, dict) or set(calibration) - set(labels):
-            raise ValueError("calibration must map configured label names to {scale, bias}")
-        for name, entry in calibration.items():
-            if (
-                not isinstance(entry, dict)
-                or set(entry) - {"scale", "bias"}
-                or any(type(value) not in (int, float) or not math.isfinite(value) for value in entry.values())
-                or entry.get("scale", 1.0) <= 0
-            ):
-                raise ValueError(f"calibration for {name!r} needs a positive finite scale and a finite bias")
+        configured = parse_calibration({} if calibration is None else calibration, tuple(labels))
         if "temperatures" in kwargs or "structured_noul" in kwargs:
             raise ValueError("Label-token decisions do not take KnowLine temperatures or structured_noul")
-        super().__init__(model_name_or_path, **kwargs)
+        super().__init__(model_name_or_path, max_concurrent_dispatch=max_concurrent_dispatch, **kwargs)
         self._prompt_template = prompt_template
         self._label_names = tuple(labels)
         self._label_tokens_text = tuple(tokens)
         self._scoring = scoring
-        self._calibration = {
-            name: (float(entry.get("scale", 1.0)), float(entry.get("bias", 0.0))) for name, entry in calibration.items()
-        }
+        self._has_none = none_label is not None
+        self._yaml_calibration = calibration is not None
+        self._yaml_calibration_values = configured
+        self._calibration = configured
+        self._version: str | None = None
+        self._segments: dict[str, frozenset[str]] | None = None
+
+    @property
+    def version(self) -> str | None:
+        """The version id of the loaded weights, from their scoring config."""
+        return self._version
+
+    def _configure(self, directory: Path) -> None:
+        # A reload starts from the model YAML, not from the previous checkpoint's scoring config.
+        self._version, self._calibration, self._segments = None, self._yaml_calibration_values, None
+        config = read_scoring_config(
+            directory, self._label_names, has_none=self._has_none, yaml_calibration=self._yaml_calibration
+        )
+        if config is None:
+            return
+        self._version, self._segments = config.version, config.segments
+        if config.calibration is not None:
+            self._calibration = config.calibration
 
     def extract_items_share_batches(self) -> bool:
         """An ``extract`` batch is one engine forward of short rows that answers every item at once."""
@@ -129,6 +172,32 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         if len(set(ids)) != len(ids):
             raise ValueError("Label tokens must have distinct token ids")
         return self._label_tokens_text, tuple(ids)
+
+    def _extract_questions(
+        self,
+        labels: list[str] | None,
+        output_schema: dict[str, Any] | None,
+        instruction: str | None,
+        options: dict[str, Any] | None,
+    ) -> tuple[Question, ...]:
+        """Classification labels name the model's own labels: one predicate each, at its position."""
+        if labels is None:
+            return super()._extract_questions(labels, output_schema, instruction, options)
+        if output_schema is not None:
+            raise InvalidInputError("Supply either classification labels or typed output_schema questions")
+        if not isinstance(labels, list) or not labels:
+            raise InvalidInputError(f"Classification requires 1 to {MAX_LABELS} of the model's labels")
+        rest = dict(options) if isinstance(options, dict) else options
+        if isinstance(rest, dict):
+            multi_label = rest.pop("multi_label", True)
+            if not isinstance(multi_label, bool):
+                raise InvalidInputError("multi_label must be a boolean")
+            if multi_label is False and len(labels) > 1:
+                raise InvalidInputError("This model scores each label on its own; it has no exclusive choice")
+            if "hypothesis_template" in rest:
+                raise InvalidInputError("This model scores its own labels and reads no hypothesis_template")
+        named = {str(index): {"type": "noul", "name": label} for index, label in enumerate(labels)}
+        return super()._extract_questions(None, named, instruction, rest)
 
     def _parse_questions(self, schema: dict[str, Any] | None) -> tuple[Question, ...]:
         if not isinstance(schema, Mapping) or not 1 <= len(schema) <= MAX_LABELS:
@@ -150,24 +219,42 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         return tuple(questions)
 
     def _item_rows(self, index: int, item: Item, questions: tuple[Question, ...]) -> list[Row]:
+        segment = item_segment(item, self._segments)
         state = self._raw_state(item)
         if not isinstance(state, str):
             raise InvalidInputError("This model reads one text, not messages or a JSON state")
+        return [self._row(index, state, questions, segment)]
+
+    def _row(self, index: int, state: str, questions: tuple[Question, ...], segment: str | None) -> Row:
         with self._tokenizer_guard():
             prompt = self._prompt_template.replace(_TEXT, content_text(self._tokenizer, state))
+            # A fast tokenizer reports text it cannot convert as an unrelated TypeError, so the
+            # input is checked first and only this fault becomes the input's refusal.
+            if not valid_unicode(prompt):
+                raise InvalidInputError("The input is not valid Unicode text")
             ids = self._tokenizer.encode(prompt, add_special_tokens=False)
         if not ids:
             raise InvalidInputError("The rendered decision prompt is empty")
-        return [Row(index, questions, {"input_ids": torch.tensor(ids, dtype=torch.long)})]
+        return Row(index, questions, {"input_ids": torch.tensor(ids, dtype=torch.long)}, segment=segment)
 
-    def label_probabilities(self, logprobs: list[float]) -> dict[str, float]:
-        """Each label's probability from the label tokens' log-probabilities, in configuration order."""
+    def label_probabilities(self, logprobs: list[float], segment: str | None = None) -> dict[str, float]:
+        """The probability of each label that applies in ``segment``, from the label tokens' log-probabilities.
+
+        A label outside the segment is left out, of the result and of the softmax.
+        """
+        applicable = [
+            index
+            for index, name in enumerate(self._label_names)
+            if self._segments is None or segment is None or name in self._segments[segment]
+        ]
+        scored = [*applicable, *([len(self._label_names)] if self._has_none else [])]
         probabilities: dict[str, float] = {}
-        for index, name in enumerate(self._label_names):
+        for index in applicable:
+            name = self._label_names[index]
             if self._scoring == "sigmoid":
                 reference = logprobs[-1]
             else:
-                reference = _logsumexp([value for other, value in enumerate(logprobs) if other != index])
+                reference = _logsumexp([logprobs[other] for other in scored if other != index])
             margin = logprobs[index] - reference
             scale, bias = self._calibration.get(name, (1.0, 0.0))
             probabilities[name] = _sigmoid(scale * margin + bias)
@@ -177,8 +264,89 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         ids = [list(self._code_ids) for _ in rows]
         distributions: list[list[float]] = []
         for row, logprobs in zip(rows, self._label_logprobs(rows, ids), strict=True):
-            probabilities = self.label_probabilities(logprobs)
+            probabilities = self.label_probabilities(logprobs, row.segment)
             for question in row.questions:
-                probability = probabilities[question.source["name"]]
-                distributions.append([1.0 - probability, probability])
+                probability = probabilities.get(question.source["name"])
+                distributions.append([] if probability is None else [1.0 - probability, probability])
         return distributions
+
+    def _answer(self, question: Question, probabilities: list[float]) -> dict[str, Any]:
+        result = {"type": "not_applicable"} if not probabilities else super()._answer(question, probabilities)
+        if self._version is not None:
+            result["version"] = self._version
+        return result
+
+    def extract(self, items: list[Item], **kwargs: Any) -> ExtractOutput:
+        """Answer every item; an item the model cannot read keeps its ``error`` and is answered ``input_error``.
+
+        The answers, one per question, carry what the item error cannot: the version of the weights
+        and ``param: segment`` for a refusal of the item's segment rather than its text.
+        """
+        output = super().extract(items, **kwargs)
+        if output.data is None or output.errors is None or all(error is None for error in output.errors):
+            return output
+        questions = self._extract_questions(
+            kwargs.get("labels"),
+            kwargs.get("output_schema"),
+            kwargs.get("instruction"),
+            _split_lora(kwargs.get("options"))[1],
+        )
+        for index, error in enumerate(output.errors):
+            if error is not None:
+                answer = input_error_answer(error, items[index], self._segments, self._version)
+                output.data[index] = {question.id: dict(answer) for question in questions}
+        return output
+
+    def warmup(self) -> None:
+        """Score batches of every size up to the largest one forward takes, before the worker is ready.
+
+        A new engine serves its first batches of each size slowly; this pays that cost here.
+        When the worker dispatches more than one batch at a time, the engine also compiles
+        kernels the first time a call arrives while another is running, and again for each
+        new way its rows line up in memory, so warm-up ends with rounds of
+        ``max_concurrent_dispatch()`` calls sent at once, of rows with varied lengths.
+        The sample is the shorter of two that fit ``max_seq_length`` and ``max_forward_tokens``;
+        when neither fits, nothing is sent.
+        """
+        self._check_decision_loaded()
+        question = self._parse_questions({self._label_names[0]: {"type": "noul"}})
+        segment = None if self._segments is None else next(iter(self._segments))
+        limit = min(self._max_seq_length, self._max_forward_tokens)
+        fitting = []
+        for text in ("warm up", "x"):
+            try:
+                row = self._row(0, text, question, segment)
+            except InvalidInputError:
+                continue
+            if row.length <= limit:
+                fitting.append(row)
+        row = min(fitting, key=lambda row: row.length, default=None)
+        if row is None:
+            return
+        largest = min(MAX_WARMUP_ROWS, self._max_forward_tokens // row.length)
+        for size in range(1, largest + 1):
+            self._forward([row] * size)
+        width = self.max_concurrent_dispatch()
+        if width > 1:
+            varied = {row.length: row}
+            for words in range(2, WARMUP_OVERLAP_LENGTHS + 1):
+                try:
+                    sample = self._row(0, " ".join(["x"] * words), question, segment)
+                except InvalidInputError:
+                    continue
+                if sample.length <= limit:
+                    varied.setdefault(sample.length, sample)
+            samples = list(varied.values())
+            batches = []
+            for index in range(width):
+                batch, tokens = [], 0
+                for offset in range(1 + index % WARMUP_OVERLAP_ROWS):
+                    sample = samples[(index + offset) % len(samples)]
+                    if batch and tokens + sample.length > self._max_forward_tokens:
+                        break
+                    batch.append(sample)
+                    tokens += sample.length
+                batches.append(batch)
+            with ThreadPoolExecutor(max_workers=width, thread_name_prefix="label-token-warmup") as pool:
+                for _ in range(WARMUP_OVERLAP_ROUNDS):
+                    list(pool.map(self._forward, batches))
