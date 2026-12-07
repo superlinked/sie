@@ -369,8 +369,14 @@ async fn the_pinned_lora_may_be_named_by_its_source() {
         );
         let (status, answer) = send(&gateway, encode, &body).await;
         assert_eq!(status, StatusCode::OK, "{field}: {answer}");
-        let (_, options) = gateway.dispatcher.work().pop().unwrap();
-        assert_eq!(options, Some(json!({field: "acme/lora-v8"})));
+    }
+    // Whichever name the caller used, the worker gets the source.
+    for field in ["lora_adapter", "lora"] {
+        let body = set(&encode.body, &["params", "options", field], json!("v8"));
+        assert_eq!(send(&gateway, encode, &body).await.0, StatusCode::OK);
+    }
+    for (_, options) in gateway.dispatcher.work() {
+        assert_eq!(options, Some(json!({"lora": "acme/lora-v8"})));
     }
     let body = set(
         &encode.body,
@@ -787,4 +793,75 @@ async fn the_listing_names_a_lora_by_its_served_name_only() {
         !body.contains("private-lora") && !body.contains("lora-v8"),
         "{body}"
     );
+}
+
+/// A profile the target does not have, on a model and on a profile variant.
+#[tokio::test]
+async fn an_unknown_profile_option_reveals_neither_the_lora_nor_its_source() {
+    let same = "  same:\n    extends: default\n    max_batch_tokens: 4096\n";
+    for variant in ["", ":same"] {
+        let models: Vec<String> = models()
+            .iter()
+            .map(|model| format!("{model}{same}"))
+            .collect();
+        let mut gateway =
+            TestGateway::new(&models.iter().map(String::as_str).collect::<Vec<_>>()).await;
+        let loaded = MODELS.map(|name| format!("acme/{name}{variant}"));
+        for (name, model) in MODELS.iter().zip(&loaded) {
+            gateway.add_model_alias(&format!("public/{name}"), &format!("{model}?lora=v8"));
+        }
+        gateway
+            .add_verified_worker(
+                "local-1",
+                LOCAL_LANE,
+                &loaded.each_ref().map(String::as_str),
+            )
+            .await;
+        for route in routes() {
+            let path: &[&str] = match route.name {
+                "encode" | "extract" => &["params", "options", "profile"],
+                "score" | "rerank v1" | "rerank v2" => &["options", "profile"],
+                _ => continue,
+            };
+            for profile in ["missing", "", "same"] {
+                if profile == "same" && variant.is_empty() {
+                    continue;
+                }
+                let body = set(&route.body, path, json!(profile));
+                let (status, answer) = send(&gateway, &route, &body).await;
+                let case = format!("{} {variant} {profile:?}: {answer}", route.name);
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{case}");
+                assert!(
+                    !answer.contains("v8") && !answer.contains("acme/"),
+                    "{case}"
+                );
+            }
+        }
+        assert!(gateway.dispatcher.dispatched().is_empty());
+    }
+}
+
+/// A worker whose config lacks the LoRA repeats the source it was sent.
+#[tokio::test]
+async fn a_worker_error_does_not_reveal_the_source_of_the_lora() {
+    let extracting = [
+        "extract",
+        "systemone",
+        "decisions",
+        "speech",
+        "transcription",
+    ];
+    for route in routes()
+        .iter()
+        .filter(|route| extracting.iter().any(|name| route.name.ends_with(name)))
+    {
+        let gateway = gateway(|model| format!("{model}?lora=v8")).await;
+        gateway.dispatcher.fail_extract_items(
+            "INVALID_INPUT",
+            "'options.lora' must name a declared LoRA; 'acme/lora-v8' is not one of them.",
+        );
+        let (_, answer) = send(&gateway, route, &route.body).await;
+        assert_eq!(gateway.dispatcher.dispatched().len(), 1, "{}", route.name);
+        assert!(!answer.contains("lora-v8"), "{}: {answer}", route.name);
+    }
 }

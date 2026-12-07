@@ -1089,6 +1089,13 @@ async fn fixed_decisions(
         // Every input answers in its slot, so this renderer decides the request.
         let mut extensions = parts.extensions;
         extensions.insert(super::proxy::WholeBatch);
+        if alias.lora.is_some() {
+            if let Some(source) =
+                super::proxy::selected_lora_source(Some(&extract["params"]["options"]))
+            {
+                extensions.insert(source);
+            }
+        }
         let dispatched = systemone::dispatch_extract(
             state,
             &parts.headers,

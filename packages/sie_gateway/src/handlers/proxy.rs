@@ -590,6 +590,11 @@ pub(crate) enum RouteKind {
 #[derive(Clone, Copy)]
 pub(crate) struct CompatibilityRoute;
 
+/// The source of the LoRA that the request's alias selected, which its caller
+/// need not know and `/v1/models` does not list. No answer repeats it.
+#[derive(Clone)]
+pub(crate) struct AliasLoraSource(pub(crate) String);
+
 /// Marks an inner extract whose items answer one request together: a failed
 /// item answers in its slot as its error, instead of being dropped from a 200
 /// or deciding the request here, so the caller weighs every item's outcome.
@@ -3501,6 +3506,9 @@ async fn proxy_request_inner(
         if let Err(refusal) = select_alias_lora(&state, resolved, &dispatch_model, params) {
             return refusal.response(endpoint, &requested_model, in_options);
         }
+        if let Some(source) = selected_lora_source(params.options.as_ref()) {
+            req.extensions_mut().insert(source);
+        }
     }
 
     if let Some((items, params)) = prepared_native_parsed
@@ -4736,7 +4744,9 @@ async fn queue_mode_proxy(
         return response;
     }
 
-    if matches!(endpoint, "encode" | "extract" | "score") {
+    // The LoRA an alias selects was checked when it was selected.
+    let alias_lora_source = request_extensions.get::<AliasLoraSource>();
+    if alias_lora_source.is_none() && matches!(endpoint, "encode" | "extract" | "score") {
         if let Some(refusal) = undeclared_lora_refusal(
             state,
             endpoint,
@@ -4938,7 +4948,7 @@ async fn queue_mode_proxy(
     let mut result_rx = rx;
     let mut buffered_results = None;
     let mut durability_confirmed = false;
-    let results = loop {
+    let mut results = loop {
         tokio::select! {
             biased;
             completion = &mut durability_completion, if !durability_confirmed => {
@@ -5043,6 +5053,14 @@ async fn queue_mode_proxy(
     let elapsed = start.elapsed();
     let use_msgpack = use_msgpack_out;
 
+    if let Some(AliasLoraSource(source)) = alias_lora_source {
+        for error in results
+            .iter_mut()
+            .filter_map(|result| result.error.as_mut())
+        {
+            *error = error.replace(source.as_str(), "the alias's LoRA adapter");
+        }
+    }
     let errors: Vec<&publisher::WorkResult> = results.iter().filter(|r| !r.success).collect();
     // A whole batch answers every item in its slot, a failed one as its error,
     // and its caller decides the request from all of them at once.
@@ -11928,10 +11946,11 @@ impl AliasLoraRefusal {
 }
 
 /// Select the LoRA `resolved` pins in the `options` of an encode, score or
-/// extract request. The same LoRA named by the caller stays as sent.
+/// extract request.
 ///
-/// The LoRA goes out by its source, which every worker resolves and which
-/// means the same weights whatever profile `options` names.
+/// The LoRA goes out by its source, also when the caller named it: every
+/// worker resolves the source, and it means the same weights whatever profile
+/// `options` names.
 ///
 /// # Errors
 ///
@@ -11947,36 +11966,40 @@ pub(crate) fn select_alias_lora_option(
     let entry = state.model_registry.get_model_info(&resolved.model);
     let adapter_options = entry.as_ref().and_then(profile_adapter_options);
     let pinned = lora_source(adapter_options, lora);
-    let mut named = false;
     for field in super::lora::FIELDS {
-        let Some(value) = options.get(field) else {
-            continue;
-        };
-        if value
-            .as_str()
-            .map(|name| lora_source(adapter_options, name))
-            != Some(pinned)
-        {
+        if options.get(field).is_some_and(|value| {
+            value
+                .as_str()
+                .map(|name| lora_source(adapter_options, name))
+                != Some(pinned)
+        }) {
             return Err(AliasLoraRefusal::Caller(field));
         }
-        named = true;
     }
-    let profile = options
-        .get("profile")
-        .and_then(Value::as_str)
-        .and_then(|profile| entry.as_ref()?.profile_configs.get(profile));
-    if profile.is_some_and(|profile| {
-        !profile
-            .adapter_options
-            .as_ref()
-            .is_some_and(|options| profile_declares_lora(options, pinned, true))
-    }) {
-        return Err(AliasLoraRefusal::Profile);
+    if let (Some(profile), Some(entry)) = (
+        options.get("profile").and_then(Value::as_str),
+        entry.as_ref(),
+    ) {
+        let declares = entry
+            .profile_configs
+            .get(profile)
+            .and_then(|profile| profile.adapter_options.as_ref())
+            .is_some_and(|options| profile_declares_lora(options, pinned, true));
+        if !declares {
+            return Err(AliasLoraRefusal::Profile);
+        }
     }
-    if !named {
-        options.insert("lora".to_string(), json!(pinned));
+    for field in super::lora::FIELDS {
+        options.remove(field);
     }
+    options.insert("lora".to_string(), json!(pinned));
     Ok(())
+}
+
+/// The LoRA [`select_alias_lora_option`] put in `options`.
+pub(crate) fn selected_lora_source(options: Option<&Value>) -> Option<AliasLoraSource> {
+    let source = options?.get("lora")?.as_str()?;
+    Some(AliasLoraSource(source.to_string()))
 }
 
 /// Select the LoRA `resolved` pins as a generation's `lora_adapter`, where

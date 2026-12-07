@@ -415,6 +415,11 @@ All routes are on `sie-config`. Writes need `SIE_ADMIN_TOKEN`; reads accept
   later config change from moving the model out of that bundle; requests
   through the alias then fail with a bundle error until you move the alias,
   so re-point such an alias before you change the model's adapter.
+- For encoding, scoring and extraction the gateway names the adapter to workers
+  by its id or path in `lora_paths`. Workers must therefore run with the same
+  `lora_paths` that `sie-config` holds. A deployment that rewrites those ids
+  before its workers read the config, for example to local directories, cannot
+  serve such an alias: the workers refuse the requests.
 - `sie-config` stores at most 1024 aliases.
 - A request for `acme/classifier:fast` reaches the `fast` profile of the
   alias's target unless the target names a profile itself. If the target
