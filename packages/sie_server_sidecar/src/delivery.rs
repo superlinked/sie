@@ -77,8 +77,9 @@ impl LocalDelivery {
         self
     }
 
+    /// `None` once the caller is gone, so it no longer extends a batch.
     pub fn caller_deadline(&self) -> Option<Instant> {
-        self.caller_deadline
+        self.caller_deadline.filter(|_| !self.tx.is_closed())
     }
 
     pub fn slot(&self) -> usize {
@@ -316,6 +317,17 @@ mod tests {
         drop(rx);
         let d = Delivery::Local(LocalDelivery::new(0, 0, tx));
         assert!(d.nak(100).await.is_err());
+    }
+
+    #[test]
+    fn a_caller_that_is_gone_has_no_deadline() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let delivery = LocalDelivery::new(0, 0, tx).with_caller_deadline(deadline);
+
+        assert_eq!(delivery.caller_deadline(), Some(deadline));
+        drop(rx);
+        assert_eq!(delivery.caller_deadline(), None);
     }
 
     #[tokio::test]
