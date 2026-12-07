@@ -3208,6 +3208,19 @@
       "ModelInfoWire": {
         "description": "Wire shape aligned with ``sie_server`` ``ModelInfo`` for ``GET /v1/models``.",
         "properties": {
+          "alias_loras": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "The LoRA adapter that each alias in ``aliases`` selects, by alias.\nOmitted when none of them selects one.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "aliases": {
             "description": "Short task-tier names that resolve to this model, for example\n``[\"rerank-fast\"]``. Send one anywhere a model id is accepted and it\nresolves to this entry, billed at this model's rate.\n\nAlways present, and empty when the model has none. Only names declared\nby the released catalog or by operator configuration appear here.",
             "items": {
@@ -4701,6 +4714,13 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "lora": {
+            "description": "The LoRA adapter the requested alias selects. Omitted otherwise.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "model": {
             "type": "string"

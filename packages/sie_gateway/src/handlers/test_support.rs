@@ -194,6 +194,8 @@ pub(crate) struct RecordingDispatcher {
     fallback_reasons: Mutex<Vec<Option<FallbackTrigger>>>,
     numerical_admissions: Mutex<Vec<Option<String>>>,
     work: Mutex<Vec<(Vec<rmpv::Value>, Option<serde_json::Value>)>>,
+    generate_loras: Mutex<Vec<Option<String>>>,
+    lora_is_version: AtomicBool,
     on_model_load: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     on_remote_work: Mutex<Option<RemoteWorkAction>>,
     provisioning_estimates: Mutex<HashMap<LaneKey, Duration>>,
@@ -305,6 +307,25 @@ impl RecordingDispatcher {
     /// The items and options each published work request carried, in order.
     pub(crate) fn work(&self) -> Vec<(Vec<rmpv::Value>, Option<serde_json::Value>)> {
         self.work.lock().unwrap().clone()
+    }
+
+    /// Answer `question_0` of every extract item with the LoRA its options
+    /// select as the `version`, as a label-token worker does for a LoRA slot.
+    pub(crate) fn answer_lora_versions(&self) {
+        self.lora_is_version.store(true, Ordering::SeqCst);
+    }
+
+    /// The LoRA each published generation selected, in order.
+    pub(crate) fn generate_loras(&self) -> Vec<Option<String>> {
+        self.generate_loras.lock().unwrap().clone()
+    }
+
+    fn record_generate_lora(&self, params: &WorkParams) {
+        let lora = params
+            .generate
+            .as_ref()
+            .and_then(|generate| generate.lora_adapter.clone());
+        self.generate_loras.lock().unwrap().push(lora);
     }
 
     /// Answer remote-lane work the way a remote worker whose backend asks for
@@ -642,12 +663,20 @@ impl WorkDispatcher for RecordingDispatcher {
                 .map(|index| failed_result(&request_id, index, code, message))
                 .collect()
         } else if endpoint == "extract" {
-            let data = self
+            let mut data = self
                 .extract_data
                 .lock()
                 .unwrap()
                 .clone()
                 .unwrap_or_else(|| json!({"text":"hello world", "duration_ms":1234}));
+            if self.lora_is_version.load(Ordering::SeqCst) {
+                let lora = params
+                    .options
+                    .as_ref()
+                    .and_then(|options| options["lora_adapter"].as_str())
+                    .unwrap_or("base");
+                data = json!({"question_0": {"type": "noul", "noul": 0.5, "version": lora}});
+            }
             let item_failures = self.extract_item_failures.lock().unwrap().clone();
             let undecodable = *self.extract_undecodable.lock().unwrap();
             let per_item = self.extract_results.lock().unwrap().clone();
@@ -710,6 +739,7 @@ impl WorkDispatcher for RecordingDispatcher {
         }
         self.record_authority(&target, params);
         self.record(Dispatched::new("generate", &target));
+        self.record_generate_lora(params);
         self.fallback_reasons
             .lock()
             .unwrap()
@@ -756,6 +786,7 @@ impl WorkDispatcher for RecordingDispatcher {
     > {
         self.record_authority(&target, params);
         self.record(Dispatched::new("generate", &target));
+        self.record_generate_lora(params);
         self.fallback_reasons
             .lock()
             .unwrap()

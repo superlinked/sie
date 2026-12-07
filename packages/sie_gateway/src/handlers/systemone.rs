@@ -37,7 +37,7 @@ use super::proxy::{
     check_sdk_version, compatibility_model_uri, is_openai_compat_forwarded_header,
     is_openai_compat_inner_request_header, is_valid_compat_model_id, proxy_request,
     request_body_error, resolve_model_and_bundle, resolve_model_and_bundle_with_aliases,
-    resolve_model_spec_with_aliases, CompatibilityRoute,
+    resolve_model_spec_with_aliases, CompatibilityRoute, ResolvedModelSpec,
 };
 
 /// Request body cap. A System One request is one text state and its
@@ -549,13 +549,14 @@ fn is_decision_model(state: &AppState, model: &str) -> Option<bool> {
 /// absent one; the policy's refusal for a visible fixed-question model it does
 /// not serve to this caller. A request dispatches to the returned `bundle:/model`, so an
 /// alias that moves mid-request cannot pair these labels with another model or
-/// bundle.
+/// bundle. That spec no longer names the alias: the caller selects the LoRA of
+/// the returned resolution itself.
 #[allow(clippy::result_large_err)]
 pub(crate) fn fixed_question_labels(
     state: &AppState,
     model: &str,
     ext: &axum::http::Extensions,
-) -> Result<Option<(String, Vec<String>)>, Response> {
+) -> Result<Option<(String, Vec<String>, ResolvedModelSpec)>, Response> {
     // One alias snapshot for both lookups, so an alias update between them
     // cannot reclassify the model.
     let aliases = state.model_aliases();
@@ -569,16 +570,16 @@ pub(crate) fn fixed_question_labels(
             }
             Err(_) => return Ok(None),
         };
-    let Some(labels) = fixed_labels(state, &resolved) else {
+    let Some(labels) = fixed_labels(state, &resolved.model) else {
         return Ok(None);
     };
     // Pin the bundle the alias or caller selected along with the model.
     let target = if bundle.is_empty() {
-        resolved
+        resolved.model.clone()
     } else {
-        format!("{bundle}:/{resolved}")
+        format!("{bundle}:/{}", resolved.model)
     };
-    Ok(Some((target, labels)))
+    Ok(Some((target, labels, resolved)))
 }
 
 /// The labels of `resolved` when its questions are fixed by its weights.
@@ -613,9 +614,10 @@ fn refused_fixed_question_model(
     model: &str,
     ext: &axum::http::Extensions,
 ) -> bool {
-    let (_, name) = resolve_model_spec_with_aliases(aliases, model, |m| {
+    let name = resolve_model_spec_with_aliases(aliases, model, |m| {
         state.model_registry.resolve_canonical_model_name(m)
-    });
+    })
+    .model;
     state.model_access_policy.as_ref().is_some_and(|policy| {
         policy.visible(&name, ext) && policy.serving_refusal(&name, ext).is_some()
     }) && fixed_labels(state, &name).is_some()
@@ -654,11 +656,11 @@ pub(crate) async fn dispatch_extract(
     model: &str,
     extract_body: &Value,
 ) -> Result<(HeaderMap, Value), Response> {
-    let (resolved_model, _) = match resolve_model_and_bundle(&state, model, &extensions) {
+    let (resolved, _) = match resolve_model_and_bundle(&state, model, &extensions) {
         Ok(resolved) => resolved,
         Err(response) => return Err(translate_error(response).await),
     };
-    match is_decision_model(&state, &resolved_model) {
+    match is_decision_model(&state, &resolved.model) {
         None => {
             return Err(api_error(
                 StatusCode::NOT_FOUND,

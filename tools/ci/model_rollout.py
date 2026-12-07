@@ -3,7 +3,8 @@
 Drives the sequence in ``docs/model-version-rollout.md`` against a running
 gateway and sie-config: both versions are already in the catalog, the alias
 points at ``v1``, ``v2`` is warmed by its own id, the alias moves to ``v2`` and
-then back to ``v1``. Concurrent clients send encode requests through the alias
+then back to ``v1``. A version is a model id, or ``model?lora=name`` for a LoRA of
+one loaded model. Concurrent clients send encode requests through the alias
 the whole time without the SDK's capacity retries, so every refusal counts as
 a failed request. The report holds per-phase and per-second latency
 percentiles and which version served each request.
@@ -30,6 +31,11 @@ PROBE = {"text": "a steady request during a model version rollout"}
 APPLY_TIMEOUT_S = 120.0
 WARM_TIMEOUT_S = 900.0
 MATCH_COSINE = 0.999
+
+
+def split_version(version: str) -> tuple[str, str | None]:
+    model, _, lora = version.partition("?lora=")
+    return model, lora or None
 
 
 @dataclass
@@ -67,17 +73,25 @@ class Rollout:
 
     def wait_applied(self, client: SIEClient, target: str) -> float:
         """Seconds until the gateway lists ``alias`` on ``target``."""
+        model, lora = split_version(target)
         started = time.monotonic()
         while time.monotonic() - started < APPLY_TIMEOUT_S:
-            if self.alias in client.get_model(target).get("aliases", []):
+            info: dict = dict(client.get_model(model))
+            if self.alias in info.get("aliases", []) and info.get("alias_loras", {}).get(self.alias) == lora:
                 return time.monotonic() - started
             time.sleep(0.25)
         raise RuntimeError(f"gateway did not apply alias {self.alias} -> {target} within {APPLY_TIMEOUT_S:.0f}s")
 
     def warm(self, client: SIEClient, version: str) -> float:
         started = time.monotonic()
+        model, lora = split_version(version)
         result = client.encode(
-            version, PROBE, output_types=["dense"], wait_for_capacity=True, provision_timeout_s=WARM_TIMEOUT_S
+            model,
+            PROBE,
+            output_types=["dense"],
+            options=None if lora is None else {"lora": lora},
+            wait_for_capacity=True,
+            provision_timeout_s=WARM_TIMEOUT_S,
         )
         # Replaced, not mutated: load threads classify against the mapping
         # they read, which must not change under them.
@@ -238,8 +252,8 @@ def main() -> None:
     parser.add_argument("--gateway", required=True, help="gateway base URL")
     parser.add_argument("--config", required=True, help="sie-config base URL")
     parser.add_argument("--alias", required=True)
-    parser.add_argument("--v1", required=True, help="model id of the serving version")
-    parser.add_argument("--v2", required=True, help="model id of the new version")
+    parser.add_argument("--v1", required=True, help="the serving version: a model id or model?lora=name")
+    parser.add_argument("--v2", required=True, help="the new version: a model id or model?lora=name")
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--phase-seconds", type=float, default=30.0)
     parser.add_argument("--report", type=Path, help="write the JSON report here")

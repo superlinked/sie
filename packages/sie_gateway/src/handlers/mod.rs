@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod alias_lora_tests;
 pub mod audio;
 pub mod config_api;
 pub mod decisions;

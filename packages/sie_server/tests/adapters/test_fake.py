@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 from sie_server.adapters._generation_base import collect_generation
 from sie_server.adapters.fake.adapter import FakeAdapter
+from sie_server.adapters.lora import LoraUnavailableError
 from sie_server.types.inputs import Item
 
 
@@ -143,3 +144,30 @@ def test_generate_requires_load() -> None:
 
     with pytest.raises(RuntimeError):
         asyncio.run(_drain())
+
+
+# -- LoRA ---------------------------------------------------------------------
+
+
+def test_each_lora_has_its_own_dense_outputs_once_loaded() -> None:
+    adapter = FakeAdapter(dense_dim=8, lora_paths={"v1": "acme/lora-v1", "v2": "acme/lora-v2"})
+    adapter.load("cpu")
+    items = [Item(text="hello")]
+
+    def dense(lora: str | None) -> np.ndarray:
+        adapter.set_active_lora(lora)
+        return adapter.encode(items, ["dense"]).dense
+
+    with pytest.raises(LoraUnavailableError):
+        adapter.set_active_lora("v1")
+    for source in ("acme/lora-v1", "acme/lora-v2"):
+        adapter.load_lora(source, source=adapter.fetch_lora(source))
+    base, first, second = dense(None), dense("v1"), dense("v2")
+
+    plain = FakeAdapter(dense_dim=8)
+    plain.load("cpu")
+    assert np.array_equal(base, plain.encode(items, ["dense"]).dense)
+    assert np.array_equal(first, dense("acme/lora-v1"))
+    assert not np.array_equal(base, first)
+    assert not np.array_equal(first, second)
+    assert plain.lora_capability() is None
