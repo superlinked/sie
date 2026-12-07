@@ -938,7 +938,10 @@ rejected.
 
 One item may hold up to 3,000 characters at speed 1.0, fewer below it, and its
 audio may last up to four minutes; a longer item fails alone with
-`INPUT_TOO_LONG` while the rest of the request is synthesized. Usage is the
+`INPUT_TOO_LONG` while the rest of the request is synthesized. An item with
+nothing to speak (only other scripts, emoji or punctuation) or with a number too
+long to read aloud (more than about 300 digits in a row) fails alone the same
+way with `INVALID_INPUT`. Usage is the
 number of phoneme ids the model read for the items that returned audio; a
 refused item counts nothing. Items are synthesized one at a time.
 
@@ -959,7 +962,8 @@ curl http://localhost:8080/v1/audio/speech \
 24 kHz. Other formats, `instructions` and `stream_format: "sse"` are refused
 with a `400` that names what is supported, as is a voice or text the model
 refuses; its `param` is `voice` or `speed` when the model's message names that
-option, and `input` for a text over the model's length limit. OpenAI voice
+option, and `input` otherwise, such as for a text over the model's length limit
+or with nothing to speak. OpenAI voice
 names such as `alloy` are not mapped; use the model's own ids. The route sets
 no `lang`, so the model picks the language (for Kokoro, from the voice id).
 
