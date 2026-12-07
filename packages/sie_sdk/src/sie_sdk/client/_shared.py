@@ -464,7 +464,7 @@ def attempt_timeout_cap(remaining: float) -> float:
 DEFAULT_LEASE_RENEWAL_INTERVAL_S = 60.0  # Renew lease every 60s (lease is 1200s)
 
 # LoRA loading retry settings
-LORA_LOADING_MAX_RETRIES = 10  # Max retries for LoRA loading (usually completes in 1-2s)
+LORA_LOADING_MAX_RETRIES = 60  # About a minute of 1 s Retry-After hints for a LoRA load
 LORA_LOADING_DEFAULT_DELAY_S = 1.0  # Default retry delay if no Retry-After header
 LORA_LOADING_ERROR_CODE = "LORA_LOADING"  # Error code from server
 
