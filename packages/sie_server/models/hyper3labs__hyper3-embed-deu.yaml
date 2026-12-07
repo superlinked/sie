@@ -1,0 +1,43 @@
+# hyper3labs/hyper3-embed-deu: German dense text embeddings, OpenMDW-1.1, ungated.
+# A bidirectional Gemma 4 E2B encoder with a latent cross-attention pooler.
+#
+# The backbone (model_type gemma4_text) does not exist in transformers 4.57.6,
+# so this profile is on the transformers5 bundle only. The pooler ships as code
+# in the repo, so the profile trusts remote code at the exact commit below.
+# Review the repo's Python files before moving the pin.
+#
+# The adapter applies the checkpoint's own retrieval prompts: an instruction for
+# queries, nothing for documents. Do not replace them with query_template or
+# doc_template: the model leaves prompt tokens out of the pool, and a template
+# would put them back in.
+#
+# Dense output only. The repo's 128-d token vectors and its fused dense + MaxSim
+# scoring are not served.
+sie_id: hyper3labs/hyper3-embed-deu
+hf_id: hyper3labs/hyper3-embed-deu
+hf_revision: 88b959f6b49424e5a3fd9fd5f776f52de5e0a037
+inputs:
+  text: true
+  image: false
+  audio: false
+  video: false
+tasks:
+  encode:
+    dense:
+      dim: 1536
+    sparse: null
+    multivector: null
+  score: null
+  extract: null
+max_sequence_length: 4096
+profiles:
+  default:
+    max_batch_tokens: 16384
+    # The checkpoint's loader picks bfloat16 on CUDA and keeps the pooler in float32.
+    compute_precision: null
+    adapter_path: sie_server.adapters.sentence_transformer_tf5.adapter:SentenceTransformerTF5DenseAdapter
+    adapter_options:
+      loadtime:
+        trust_remote_code: true
+      runtime:
+        normalize: true
