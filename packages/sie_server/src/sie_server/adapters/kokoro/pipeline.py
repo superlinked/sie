@@ -31,6 +31,8 @@ _WATERFALL = ("!.?…", ":;", ",—")
 _BUMPS = (")", "”")
 _NUMBER_TOO_LONG = "text has a number too long to read aloud; separate long runs of digits with spaces"
 _NOT_READABLE = "text could not be converted to phonemes"
+# Part of the ValueError Python's int() raises for a string over its digit limit.
+_INT_DIGIT_LIMIT = "for integer string conversion"
 
 
 class UnreadableTextError(ValueError):
@@ -43,10 +45,11 @@ def _reading_text() -> Iterator[None]:
 
     misaki and the ``num2words`` package it reads numbers with raise ``ValueError``
     or ``ArithmeticError`` on text they cannot read: ``num2words`` raises
-    ``OverflowError`` for a number of more than about 300 digits. Other errors,
-    such as ``RuntimeError`` from torch (out of memory, a device failure),
-    ``MemoryError`` or a ``TypeError`` from a bug, are not about the text and
-    propagate unchanged.
+    ``OverflowError`` for a number of more than about 300 digits, and Python's
+    ``int()`` raises ``ValueError`` before it for one of more than 4300 digits.
+    Other errors, such as ``RuntimeError`` from torch (out of memory, a device
+    failure), ``MemoryError`` or a ``TypeError`` from a bug, are not about the
+    text and propagate unchanged.
     """
     try:
         yield
@@ -54,7 +57,11 @@ def _reading_text() -> Iterator[None]:
         raise
     except OverflowError as exc:
         raise UnreadableTextError(_NUMBER_TOO_LONG) from exc
-    except (ArithmeticError, ValueError) as exc:
+    except ValueError as exc:
+        if _INT_DIGIT_LIMIT in str(exc):
+            raise UnreadableTextError(_NUMBER_TOO_LONG) from exc
+        raise UnreadableTextError(_NOT_READABLE) from exc
+    except ArithmeticError as exc:
         raise UnreadableTextError(_NOT_READABLE) from exc
 
 

@@ -801,7 +801,11 @@ def _speaker_failing_with(error: BaseException, *, in_prefetch: bool = False) ->
     ("error", "message"),
     [
         (OverflowError("abs(1" + "0" * 400 + ") must be less than ..."), "a number too long to read aloud"),
-        (ValueError("Exceeds the limit (4300 digits) for integer string conversion"), "converted to phonemes"),
+        (
+            ValueError("Exceeds the limit (4300 digits) for integer string conversion: value has 5000 digits"),
+            "a number too long to read aloud",
+        ),
+        (ValueError("could not convert string to float"), "converted to phonemes"),
         (ArithmeticError("decimal.InvalidOperation"), "converted to phonemes"),
     ],
 )
@@ -817,6 +821,16 @@ def test_the_g2p_failing_on_the_text_is_an_unreadable_text_error(
     assert raised.value.__cause__ is error
     # The caller-facing message never repeats the text.
     assert "0" * 10 not in str(raised.value)
+
+
+def test_a_number_past_the_int_digit_limit_reads_as_too_long() -> None:
+    pipeline = importlib.import_module("sie_server.adapters.kokoro.pipeline")
+    with pytest.raises(ValueError, match="integer string conversion") as parsed:
+        int("9" * (sys.get_int_max_str_digits() + 1))
+    speaker = _speaker_failing_with(parsed.value)
+
+    with pytest.raises(pipeline.UnreadableTextError, match="a number too long to read aloud"):
+        list(speaker("text", "voice"))
 
 
 @pytest.mark.parametrize(
