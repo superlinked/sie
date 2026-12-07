@@ -5890,7 +5890,7 @@ async fn process_scheduler_contract_batch(
         batch.metadata.iter().map(|meta| &meta.wi),
     );
 
-    let run_batch_budget = dispatcher.work_deadline.run_batch_budget(
+    let nats_budget = dispatcher.work_deadline.run_batch_budget(
         batch
             .metadata
             .iter()
@@ -5898,6 +5898,17 @@ async fn process_scheduler_contract_batch(
             .map(|meta| (meta.wi.deadline, meta.wi.timestamp)),
         unix_now_s(),
     );
+    let local_budget = dispatcher.work_deadline.local_run_batch_budget(
+        batch
+            .metadata
+            .iter()
+            .filter_map(|meta| match &meta.delivery {
+                Delivery::Local(local) => local.caller_deadline(),
+                Delivery::Nats(..) => None,
+            }),
+        tokio::time::Instant::now(),
+    );
+    let run_batch_budget = nats_budget.max(local_budget);
 
     // Capture this monotonic boundary immediately before the backend RPC. The
     // enqueue→dispatch histogram therefore includes time parked behind the
@@ -7964,6 +7975,8 @@ mod tests {
         /// Each `RunBatch`'s `lora_key` and the LoRAs its items' options name.
         loras: std::sync::Mutex<Vec<(String, Vec<Option<String>>)>>,
         sizes: std::sync::Mutex<Vec<usize>>,
+        budgets: std::sync::Mutex<Vec<Option<Duration>>>,
+        nak_delay_ms: std::sync::Mutex<Option<u64>>,
         active: std::sync::atomic::AtomicUsize,
         peak: std::sync::atomic::AtomicUsize,
         release: Semaphore,
@@ -7976,6 +7989,8 @@ mod tests {
                 lora_limit: std::sync::Mutex::new(None),
                 loras: std::sync::Mutex::new(Vec::new()),
                 sizes: std::sync::Mutex::new(Vec::new()),
+                budgets: std::sync::Mutex::new(Vec::new()),
+                nak_delay_ms: std::sync::Mutex::new(None),
                 active: std::sync::atomic::AtomicUsize::new(0),
                 peak: std::sync::atomic::AtomicUsize::new(0),
                 release: Semaphore::new(0),
@@ -7986,6 +8001,16 @@ mod tests {
         fn take_observations(&self) -> (Vec<usize>, usize) {
             let sizes = std::mem::take(&mut *self.sizes.lock().unwrap());
             (sizes, self.peak.swap(0, Ordering::SeqCst))
+        }
+
+        async fn wait_for_batches(&self, count: usize) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while self.budgets.lock().unwrap().len() < count {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("RunBatch {count} did not start"));
         }
     }
 
@@ -8037,6 +8062,15 @@ mod tests {
             Err(BackendError::UnsupportedModel("extract".into()))
         }
 
+        async fn run_batch_with_budget(
+            &self,
+            req: RunBatchRequest,
+            budget: Option<Duration>,
+        ) -> Result<BatchOutcome, BackendError> {
+            self.budgets.lock().unwrap().push(budget);
+            self.run_batch(req).await
+        }
+
         async fn run_batch(&self, req: RunBatchRequest) -> Result<BatchOutcome, BackendError> {
             self.sizes.lock().unwrap().push(req.items.len());
             let item_loras = req
@@ -8066,8 +8100,9 @@ mod tests {
             let outcomes = req
                 .items
                 .iter()
-                .map(|item| {
-                    outcome(
+                .map(|item| ItemOutcome {
+                    nak_delay_ms: *self.nak_delay_ms.lock().unwrap(),
+                    ..outcome(
                         &item.request_id,
                         item.item_index,
                         Disposition::NakRetry,
@@ -8152,6 +8187,121 @@ mod tests {
         assert_eq!(depth, 8, "the model's pipeline depth follows its width");
         assert_eq!(sizes, vec![1; 6], "each page is its own RunBatch");
         assert_eq!(peak, 6, "every page is in flight before any finishes");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_batch_may_take_as_long_as_the_local_caller_waits() {
+        let backend = EngineBatchedBackend::new(Some(8));
+        let (dispatcher, shutdown) = scheduled_dispatcher(backend.clone());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let wait = Duration::from_secs(120);
+        let delivery =
+            LocalDelivery::new(0, 0, tx).with_caller_deadline(tokio::time::Instant::now() + wait);
+        dispatcher
+            .dispatch_decoded(
+                vec![(wi("page", 0, "ocr", "extract"), Delivery::Local(delivery))],
+                1,
+                Instant::now(),
+            )
+            .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        stop_scheduled(&dispatcher, &shutdown).await;
+
+        let budgets = backend.budgets.lock().unwrap().clone();
+        let [Some(budget)] = budgets[..] else {
+            panic!("one RunBatch with a budget: {budgets:?}");
+        };
+        assert!(
+            budget <= wait && budget > wait - Duration::from_secs(1),
+            "{budget:?}"
+        );
+    }
+
+    /// Serve `dispatcher` on a real local-ingest socket until shutdown.
+    fn serve_local_ingest(
+        dispatcher: &Arc<Dispatcher>,
+        shutdown: &Arc<Shutdown>,
+    ) -> (PathBuf, JoinHandle<anyhow::Result<()>>) {
+        let socket = PathBuf::from(format!("/tmp/sie-w-{}.sock", uuid::Uuid::new_v4().simple()));
+        let (path, dispatcher) = (socket.clone(), Arc::clone(dispatcher));
+        let shutdown = Arc::clone(shutdown);
+        let listener = tokio::spawn(async move {
+            crate::local_ingest::run_local_ingest(&path, dispatcher, "l4", "worker", shutdown).await
+        });
+        (socket, listener)
+    }
+
+    /// Send one `publish_work` call of `pages` extract pages for model "ocr"
+    /// that waits 120 s. Dropping the stream disconnects its caller.
+    async fn publish_pages(
+        socket: &std::path::Path,
+        request: &str,
+        pages: u32,
+    ) -> tokio::net::UnixStream {
+        let items: Vec<WorkItem> = (0..pages)
+            .map(|page| WorkItem {
+                total_items: pages,
+                ..wi(request, page, "ocr", "extract")
+            })
+            .collect();
+        let mut stream = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match tokio::net::UnixStream::connect(socket).await {
+                    Ok(stream) => break stream,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .expect("local-ingest socket accepts connections");
+        let frame = crate::local_ingest::tests::publish_work_frame(&items, 120_000);
+        stream.write_all(&frame).await.unwrap();
+        stream
+    }
+
+    #[tokio::test]
+    async fn a_queued_batch_does_not_wait_longer_for_a_disconnected_caller() {
+        let backend = EngineBatchedBackend::new(Some(2));
+        let (dispatcher, shutdown) = scheduled_dispatcher(backend.clone());
+        let (socket, listener) = serve_local_ingest(&dispatcher, &shutdown);
+
+        let _waiting = publish_pages(&socket, "waiting", 2).await;
+        backend.wait_for_batches(2).await;
+        let gone = publish_pages(&socket, "gone", 1).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(gone);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        backend.release.add_permits(1);
+        backend.wait_for_batches(3).await;
+
+        let budgets = backend.budgets.lock().unwrap().clone();
+        assert!(budgets[0].is_some() && budgets[1].is_some(), "{budgets:?}");
+        assert_eq!(budgets[2], None, "its caller disconnected while it queued");
+        stop_scheduled(&dispatcher, &shutdown).await;
+        listener.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_retry_is_dropped_when_its_caller_disconnects() {
+        let backend = EngineBatchedBackend::new(Some(8));
+        *backend.nak_delay_ms.lock().unwrap() = Some(1_000);
+        let (dispatcher, shutdown) = scheduled_dispatcher(backend.clone());
+        let (socket, listener) = serve_local_ingest(&dispatcher, &shutdown);
+
+        let _waiting = publish_pages(&socket, "waiting", 1).await;
+        let gone = publish_pages(&socket, "gone", 1).await;
+        backend.wait_for_batches(2).await;
+        backend.release.add_permits(2);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(gone);
+        backend.wait_for_batches(3).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let budgets = backend.budgets.lock().unwrap().clone();
+        assert_eq!(budgets.len(), 3, "only the waiting caller is retried");
+        assert!(budgets[2].is_some(), "{budgets:?}");
+        stop_scheduled(&dispatcher, &shutdown).await;
+        listener.await.unwrap().unwrap();
     }
 
     /// Dispatch one extract request per entry of `loras` (`None` the base

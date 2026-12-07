@@ -14,6 +14,9 @@
 //! * giving a backend `RunBatch` call up to the batch's latest deadline, within
 //!   a configured ceiling, instead of only the fixed IPC request timeout.
 //!
+//! Only the last decision applies to local-ingest deliveries. Their deadline is
+//! when their own `publish_work` call times out, on this host's monotonic clock.
+//!
 //! Items without a plausible deadline keep the previous behaviour on every
 //! path.
 
@@ -201,6 +204,20 @@ impl WorkDeadlinePolicy {
                 }
             })
             .max()
+    }
+
+    /// [`Self::run_batch_budget`] for local-ingest callers: time until the
+    /// last of them stops waiting.
+    pub fn local_run_batch_budget(
+        &self,
+        caller_deadlines: impl IntoIterator<Item = tokio::time::Instant>,
+        now: tokio::time::Instant,
+    ) -> Option<Duration> {
+        caller_deadlines
+            .into_iter()
+            .filter_map(|deadline| deadline.checked_duration_since(now))
+            .max()
+            .map(|remaining| remaining.min(self.max_budget))
     }
 
     /// `deadline - timestamp` for a numeric deadline that is ignored because
@@ -718,6 +735,29 @@ mod tests {
             shadow.lease_horizon(Some(NOW - 400.0), NOW - 460.0, NOW),
             None,
             "a lease is never taken past one maximum budget beyond the deadline"
+        );
+    }
+
+    #[test]
+    fn local_run_batch_budget_follows_the_last_waiting_caller_within_the_ceiling() {
+        let policy = WorkDeadlinePolicy::from_values(None, Some("0"), Some("100"), HORIZON);
+        let start = tokio::time::Instant::now();
+        let now = start + Duration::from_secs(10);
+        let at = |seconds| start + Duration::from_secs(seconds);
+
+        assert_eq!(policy.local_run_batch_budget([], now), None);
+        assert_eq!(
+            policy.local_run_batch_budget([at(5)], now),
+            None,
+            "the caller has already stopped waiting"
+        );
+        assert_eq!(
+            policy.local_run_batch_budget([at(40), at(5), at(80)], now),
+            Some(Duration::from_secs(70))
+        );
+        assert_eq!(
+            policy.local_run_batch_budget([at(400)], now),
+            Some(Duration::from_secs(100))
         );
     }
 

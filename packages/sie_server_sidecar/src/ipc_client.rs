@@ -39,7 +39,7 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::time::timeout;
+use tokio::time::{timeout, Instant};
 use tracing::{debug, info, warn};
 
 use crate::ipc_mux::{mux_enabled, MuxClient, MuxError};
@@ -439,6 +439,32 @@ impl Drop for SlotGuard {
     }
 }
 
+/// How long one attempt of a call may take: `at_least`, or until `until` when
+/// that is later. `until` is an instant so that waiting for a connection and
+/// an earlier attempt both count against it.
+#[derive(Clone, Copy)]
+struct AttemptTimeout {
+    at_least: Duration,
+    until: Option<Instant>,
+}
+
+impl AttemptTimeout {
+    fn fixed(timeout: Duration) -> Self {
+        Self {
+            at_least: timeout,
+            until: None,
+        }
+    }
+
+    fn remaining(&self) -> Duration {
+        self.until.map_or(self.at_least, |until| {
+            until
+                .saturating_duration_since(Instant::now())
+                .max(self.at_least)
+        })
+    }
+}
+
 /// Shared IPC client — a pool of UDS connections to `ipc_server.py`.
 ///
 /// Created with either [`IpcClient::new`] (single connection, legacy)
@@ -623,7 +649,7 @@ impl IpcClient {
         Req: Serialize,
         Resp: DeserializeOwned,
     {
-        self.call_with_timeout(method, body, self.request_timeout)
+        self.call_with_timeout(method, body, AttemptTimeout::fixed(self.request_timeout))
             .await
     }
 
@@ -631,7 +657,7 @@ impl IpcClient {
         &self,
         method: &str,
         body: Req,
-        request_timeout: Duration,
+        attempt_timeout: AttemptTimeout,
     ) -> Result<Resp, IpcError>
     where
         Req: Serialize,
@@ -662,7 +688,13 @@ impl IpcClient {
         // confused with a stale response.
         if let Some(mux) = &self.mux {
             let first = self
-                .mux_call::<Resp>(mux, method, request_id.clone(), &payload, request_timeout)
+                .mux_call::<Resp>(
+                    mux,
+                    method,
+                    request_id.clone(),
+                    &payload,
+                    attempt_timeout.remaining(),
+                )
                 .await;
             return match first {
                 Ok(v) => {
@@ -676,7 +708,13 @@ impl IpcClient {
                         "mux IPC transport error — retrying once"
                     );
                     match self
-                        .mux_call::<Resp>(mux, method, request_id, &payload, request_timeout)
+                        .mux_call::<Resp>(
+                            mux,
+                            method,
+                            request_id,
+                            &payload,
+                            attempt_timeout.remaining(),
+                        )
                         .await
                     {
                         Ok(v) => {
@@ -702,7 +740,7 @@ impl IpcClient {
         let mut slot_guard = self.pool.acquire().await;
         slot_guard.arm();
         let first = timeout(
-            request_timeout,
+            attempt_timeout.remaining(),
             self.call_inner::<Resp>(method, &request_id, &payload, slot_guard.slot_mut()),
         )
         .await;
@@ -741,7 +779,7 @@ impl IpcClient {
                 let mut retry_guard = self.pool.acquire().await;
                 retry_guard.arm();
                 let second = timeout(
-                    request_timeout,
+                    attempt_timeout.remaining(),
                     self.call_inner::<Resp>(method, &request_id, &payload, retry_guard.slot_mut()),
                 )
                 .await;
@@ -1076,7 +1114,7 @@ impl IpcClient {
                 EnsureModelReadyRequest {
                     model_id: model_id.clone(),
                 },
-                self.model_ready_timeout,
+                AttemptTimeout::fixed(self.model_ready_timeout),
             )
             .await?;
         if response.state == ReadinessState::Ready {
@@ -1184,7 +1222,8 @@ impl IpcClient {
 
     /// [`Self::run_batch`] for work whose callers still wait for `budget`.
     /// The call is allowed the longer of the configured request timeout and
-    /// `budget`, so legitimate slow batches are not cut short and retried.
+    /// what is left of `budget` once it has a connection, so legitimate slow
+    /// batches are not cut short and retried.
     pub async fn run_batch_with_budget(
         &self,
         req: RunBatchRequest,
@@ -1220,10 +1259,11 @@ impl IpcClient {
         .await
     }
 
-    fn run_batch_timeout(&self, budget: Option<Duration>) -> Duration {
-        budget.map_or(self.request_timeout, |budget| {
-            budget.max(self.request_timeout)
-        })
+    fn run_batch_timeout(&self, budget: Option<Duration>) -> AttemptTimeout {
+        AttemptTimeout {
+            at_least: self.request_timeout,
+            until: budget.map(|budget| Instant::now() + budget),
+        }
     }
 
     pub async fn apply_model_config(
@@ -1437,19 +1477,22 @@ mod tests {
         })
     }
 
-    #[test]
-    fn run_batch_waits_for_the_longer_of_the_request_timeout_and_the_budget() {
+    #[tokio::test(start_paused = true)]
+    async fn run_batch_waits_for_the_longer_of_the_request_timeout_and_the_budget() {
         let client = IpcClient::new(short_sock_path()).with_timeout(Duration::from_secs(60));
+        let seconds = Duration::from_secs;
 
-        assert_eq!(client.run_batch_timeout(None), Duration::from_secs(60));
+        assert_eq!(client.run_batch_timeout(None).remaining(), seconds(60));
         assert_eq!(
-            client.run_batch_timeout(Some(Duration::from_secs(10))),
-            Duration::from_secs(60)
+            client.run_batch_timeout(Some(seconds(10))).remaining(),
+            seconds(60)
         );
-        assert_eq!(
-            client.run_batch_timeout(Some(Duration::from_secs(95))),
-            Duration::from_secs(95)
-        );
+        let timeout = client.run_batch_timeout(Some(seconds(95)));
+        assert_eq!(timeout.remaining(), seconds(95));
+        tokio::time::advance(seconds(20)).await;
+        assert_eq!(timeout.remaining(), seconds(75));
+        tokio::time::advance(seconds(100)).await;
+        assert_eq!(timeout.remaining(), seconds(60));
     }
 
     #[tokio::test]
@@ -1570,6 +1613,45 @@ mod tests {
             .await
             .expect("a batch inside its deadline budget must not time out");
         assert!(outcome.outcomes.is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_connection_uses_up_the_run_batch_budget() {
+        let path = short_sock_path();
+        let _server = spawn_echo_async(path.clone(), |req_bytes| async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let req: serde_json::Value = rmp_serde::from_slice(&req_bytes).unwrap();
+            rmp_serde::to_vec_named(&serde_json::json!({
+                "version": IPC_VERSION,
+                "request_id": req["request_id"],
+                "ok": true,
+                "body": {"outcomes": []},
+                "error": serde_json::Value::Null,
+            }))
+            .unwrap()
+        })
+        .await;
+        let client = IpcClient::new_pool(&path, 1).with_timeout(Duration::from_millis(50));
+        let run = || {
+            let request = RunBatchRequest {
+                model_id: "m".into(),
+                batch_id: 1,
+                lora_key: String::new(),
+                total_cost: 0,
+                items: Vec::new(),
+                accepts_batched_f16_multivectors: true,
+            };
+            client.run_batch_with_budget(request, Some(Duration::from_millis(1500)))
+        };
+
+        let (first, second) = tokio::join!(run(), run());
+
+        assert!(first.is_ok(), "{first:?}");
+        assert!(
+            matches!(second, Err(IpcError::Timeout)),
+            "half a second of budget is left for a one-second batch: {second:?}"
+        );
         let _ = std::fs::remove_file(&path);
     }
 
