@@ -7,7 +7,6 @@ use axum::http::{Request, StatusCode};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-use crate::handlers::lora::FIELDS as LORA_FIELDS;
 use crate::handlers::test_support::{TestGateway, LOCAL_LANE, REMOTE_LANE};
 use crate::server::{create_router, ModelAccessPolicy};
 
@@ -242,10 +241,13 @@ async fn send(gateway: &TestGateway, route: &Route, body: &Value) -> (StatusCode
 fn selected(gateway: &TestGateway) -> Vec<Option<String>> {
     let options = gateway.dispatcher.work().into_iter().map(|(_, options)| {
         let options = options.unwrap_or_default();
-        let field = LORA_FIELDS
-            .iter()
-            .find_map(|field| options[field].as_str())?;
-        Some(field.trim_start_matches("acme/lora-").to_string())
+        // Workers 0.10.1 and older read only `lora`, and some adapters know a LoRA only by its source.
+        assert!(
+            options.get("lora_adapter").is_none() && options.get("lora_id").is_none(),
+            "{options}"
+        );
+        let source = options.get("lora")?.as_str().unwrap();
+        Some(source.strip_prefix("acme/lora-").unwrap().to_string())
     });
     options.chain(gateway.dispatcher.generate_loras()).collect()
 }
@@ -799,6 +801,43 @@ async fn an_alias_to_a_profile_that_inherits_its_loras_is_served() {
     assert!(selected(&gateway)
         .iter()
         .all(|lora| lora.as_deref() == Some("v8")));
+}
+
+/// `nospec`, which serves the grammars, also has the weights of `v8` as `eight`,
+/// and other weights under the name `also`.
+#[tokio::test]
+async fn a_caller_names_the_pinned_lora_as_the_grammar_profile_does() {
+    let chat = "sie_id: acme/chat\nhf_id: acme/chat\ntasks:\n  generate:\n    grammar_profile: nospec\n    capabilities:\n      grammar: [json_schema]\nprofiles:\n  default:\n    adapter_path: sie_server.adapters.sglang:SGLangAdapter\n    max_batch_tokens: 8192\n    adapter_options:\n      loadtime:\n        lora_paths: {v8: acme/lora-v8, also: acme/lora-v8}\n  nospec:\n    adapter_path: sie_server.adapters.sglang:SGLangAdapter\n    max_batch_tokens: 8192\n    adapter_options:\n      loadtime:\n        lora_paths: {v8: acme/lora-v8, eight: acme/lora-v8, also: acme/lora-v7}\n";
+    let mut gateway = TestGateway::new(&[chat]).await;
+    gateway.add_model_alias("public/chat", "acme/chat?lora=v8");
+    gateway
+        .add_verified_worker("local-1", LOCAL_LANE, &["acme/chat", "acme/chat:nospec"])
+        .await;
+    let schema = json!({"type": "object", "properties": {"a": {"type": "string"}}});
+    let routes = routes();
+    for (name, field, value) in [
+        (
+            "chat",
+            "response_format",
+            json!({"type": "json_schema", "json_schema": {"name": "a", "schema": schema}}),
+        ),
+        ("generate", "grammar", json!({"json_schema": schema})),
+    ] {
+        let route = routes.iter().find(|route| route.name == name).unwrap();
+        for (lora, constrained, plain) in [
+            ("v8", StatusCode::OK, StatusCode::OK),
+            ("eight", StatusCode::OK, StatusCode::BAD_REQUEST),
+            ("also", StatusCode::BAD_REQUEST, StatusCode::OK),
+        ] {
+            let body = set(&route.body, &["lora_adapter"], json!(lora));
+            let (status, answer) = send(&gateway, route, &body).await;
+            assert_eq!(status, plain, "{name} {lora}: {answer}");
+            let body = set(&body, &[field], value.clone());
+            let (status, answer) = send(&gateway, route, &body).await;
+            assert_eq!(status, constrained, "{name} constrained {lora}: {answer}");
+        }
+    }
+    assert_eq!(selected(&gateway), vec![Some("v8".to_string()); 8]);
 }
 
 /// `/v1/models` never shows where a LoRA comes from.

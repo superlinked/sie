@@ -12020,26 +12020,25 @@ fn select_alias_generate_lora(
     let entry = state.model_registry.get_model_info(&resolved.model);
     let adapter_options = entry.as_ref().and_then(profile_adapter_options);
     let pinned = lora_source(adapter_options, lora);
-    if lora_adapter
-        .as_deref()
-        .is_some_and(|name| lora_source(adapter_options, name) != pinned)
-    {
-        return Err(AliasLoraRefusal::Caller("lora_adapter"));
-    }
-    let serves = state
-        .model_registry
-        .get_model_info(dispatch_model)
-        .is_none_or(|entry| {
-            profile_adapter_options(&entry).is_some_and(|options| {
-                options
-                    .get("loadtime")
-                    .and_then(|loadtime| loadtime.get("lora_paths")?.get(lora))
-                    .is_some()
-                    && lora_source(Some(options), lora) == pinned
-            })
+    let serving = state.model_registry.get_model_info(dispatch_model);
+    let serving_options = serving.as_ref().and_then(profile_adapter_options);
+    let serves = serving.is_none()
+        || serving_options.is_some_and(|options| {
+            options
+                .get("loadtime")
+                .and_then(|loadtime| loadtime.get("lora_paths")?.get(lora))
+                .is_some()
+                && lora_source(Some(options), lora) == pinned
         });
     if !serves {
         return Err(AliasLoraRefusal::Profile);
+    }
+    // The names a request uses are those of the profile that serves it.
+    if lora_adapter
+        .as_deref()
+        .is_some_and(|name| lora_source(serving_options, name) != pinned)
+    {
+        return Err(AliasLoraRefusal::Caller("lora_adapter"));
     }
     *lora_adapter = Some(lora.to_string());
     Ok(())

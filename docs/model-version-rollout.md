@@ -365,6 +365,11 @@ What a caller of such an alias sees:
   which is a default that any request can override.
 - `acme/classifier:fast` answers `404`: another profile is another loaded model,
   and the alias names an adapter of one.
+- On a generation model whose adapters load on demand, a request with `n` or
+  `best_of` above 1 is refused, because every request through the alias selects an
+  adapter. The base model serves such requests, and warming the adapter does not
+  change the refusal. Check for them before you move a public name from a plain
+  model to an adapter.
 - `system_fingerprint` is derived from the model id and the gateway version, so
   it does not change when the alias moves to another adapter of the same model.
 - A model with a remote fallback profile serves requests through the alias from
