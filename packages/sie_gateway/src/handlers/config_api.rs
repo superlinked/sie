@@ -28,9 +28,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map};
 use utoipa::ToSchema;
 
+use crate::handlers::proxy::{
+    alias_lora_is_declared, resolve_model_spec_with_aliases, ResolvedModelSpec,
+};
+
 use crate::http_error::{code as err_code, json_detail, json_detail_merge};
 use crate::server::AppState;
-use crate::state::model_registry::ResolveError;
+use crate::state::model_registry::{ModelNotFoundError, ResolveError};
 
 fn yaml_response<T: Serialize>(status: StatusCode, value: &T) -> Response {
     let body = match serde_saphyr::to_string(value) {
@@ -376,36 +380,44 @@ pub async fn resolve_config(
     // ``model="sql"`` / ``"code"`` / ``"guard"`` resolves to the alias
     // target — and its bundle — exactly like a real chat request, instead
     // of failing a literal model lookup.
-    let (parsed_bundle_override, model_name) =
-        crate::handlers::proxy::resolve_model_spec_with_aliases(
-            &state.model_aliases(),
-            &req.model,
-            |m| state.model_registry.resolve_canonical_model_name(m),
-        );
-    let bundle_override = if parsed_bundle_override.is_empty() {
-        req.bundle.as_deref()
+    let resolved = resolve_model_spec_with_aliases(&state.model_aliases(), &req.model, |m| {
+        state.model_registry.resolve_canonical_model_name(m)
+    });
+    let outcome = if alias_lora_is_declared(&state, &resolved) {
+        let bundle_override = if resolved.bundle.is_empty() {
+            req.bundle.as_deref()
+        } else {
+            Some(resolved.bundle.as_str())
+        };
+        state
+            .model_registry
+            .resolve_bundle(&resolved.model, bundle_override)
     } else {
-        Some(parsed_bundle_override.as_str())
+        Err(ResolveError::ModelNotFound(ModelNotFoundError {
+            model: req.model.clone(),
+        }))
     };
+    let ResolvedModelSpec {
+        model: model_name,
+        lora,
+        ..
+    } = resolved;
 
-    match state
-        .model_registry
-        .resolve_bundle(&model_name, bundle_override)
-    {
+    match outcome {
         Ok(resolved_bundle) => {
             let compatible_bundles = state.model_registry.get_model_bundles(&model_name);
             let profiles = state.model_registry.get_model_profile_names(&model_name);
 
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "model": model_name,
-                    "resolved_bundle": resolved_bundle,
-                    "compatible_bundles": compatible_bundles,
-                    "profiles": profiles,
-                })),
-            )
-                .into_response()
+            let mut body = json!({
+                "model": model_name,
+                "resolved_bundle": resolved_bundle,
+                "compatible_bundles": compatible_bundles,
+                "profiles": profiles,
+            });
+            if let Some(lora) = lora {
+                body["lora"] = json!(lora);
+            }
+            (StatusCode::OK, Json(body)).into_response()
         }
         Err(ResolveError::ModelNotFound(e)) => {
             let mut m = Map::new();

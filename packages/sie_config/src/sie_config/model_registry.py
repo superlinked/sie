@@ -420,6 +420,34 @@ def _validate_profile_lora_pins(profiles: dict) -> None:
                     raise ValueError(msg)
 
 
+def _mapping(value: object) -> dict[str, Any]:
+    return cast("dict[str, Any]", value) if isinstance(value, dict) else {}
+
+
+def selectable_loras(config: dict[str, Any], profile_name: str) -> set[str]:
+    """The names by which a request may select a LoRA of one profile, ``extends`` applied.
+
+    Generation selects a LoRA only by its served name, a key of ``loadtime.lora_paths``. The other
+    operations also take its id, from ``lora_paths`` or ``runtime.lora_id``. The gateway sends them
+    the id, so a LoRA whose id is the served name of another one cannot be selected.
+    """
+    resolved = _resolved_profile_hash_config(config.get("profiles") or {}, profile_name)
+    options = _mapping(_mapping(resolved).get("adapter_options"))
+    paths = _mapping(options.get("loadtime")).get("lora_paths")
+    names: list[object] = list(_mapping(paths))
+    if _mapping(config.get("tasks")).get("generate") is not None:
+        return {name for name in names if isinstance(name, str)}
+    ids = {served: ref.get("id") if isinstance(ref, dict) else ref for served, ref in _mapping(paths).items()}
+    names.extend(paths if isinstance(paths, list) else ids.values())
+    names.append(_mapping(options.get("runtime")).get("lora_id"))
+
+    def id_of(name: str) -> str:
+        lora_id = ids.get(name)
+        return lora_id if isinstance(lora_id, str) else name
+
+    return {name for name in names if isinstance(name, str) and id_of(id_of(name)) == id_of(name)}
+
+
 def _effective_adapter_path(profiles: dict, profile_name: str) -> str | None:
     """Return the adapter path for a profile, following ``extends`` if needed."""
     current: str | None = profile_name

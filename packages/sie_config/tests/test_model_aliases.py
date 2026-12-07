@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import logging
 import tempfile
@@ -21,6 +22,8 @@ ADAPTER = "sie_server.adapters.bert_flash:BertFlashAdapter"
 EMPTY_ALIASES_HASH = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
 PARITY_ALIASES = {"acme/classifier": "acme/classifier-v2", "sql": "bf16:/Qwen/Qwen3-4B"}
 PARITY_ALIASES_HASH = "8f148dd94bc17272f5e65f1e3cf576bba154eec674877c518d8170c554973711"
+PARITY_LORA_ALIASES = {"acme/classifier": "default:/acme/policy?lora=policy-v8"}
+PARITY_LORA_ALIASES_HASH = "fc50e0a6ef9a1140d01120f5267c9e04c260efbf51b17c5327f404da0e9997b7"
 
 
 def _model_yaml(sie_id: str) -> str:
@@ -182,6 +185,8 @@ def test_alias_hash_matches_the_gateway_vector(root: Path) -> None:
     assert registry.compute_model_aliases_hash() == EMPTY_ALIASES_HASH
     registry.replace_model_aliases(PARITY_ALIASES)
     assert registry.compute_model_aliases_hash() == PARITY_ALIASES_HASH
+    registry.replace_model_aliases(PARITY_LORA_ALIASES)
+    assert registry.compute_model_aliases_hash() == PARITY_LORA_ALIASES_HASH
 
 
 def test_store_round_trips_aliases(root: Path) -> None:
@@ -340,3 +345,136 @@ def test_a_refused_alias_write_is_audited(root: Path, caplog: pytest.LogCaptureF
 
     entries = [json.loads(record.getMessage()) for record in caplog.records if record.name == "sie.audit"]
     assert [(entry["event"], entry["status"]) for entry in entries] == [("config.put_alias", 422)]
+
+
+def _lora_model(**config: object) -> str:
+    """``acme/policy`` with the LoRAs v7 and v8 on its default profile and v9 alone on ``fast``."""
+    profiles = {
+        "default": {
+            "adapter_path": ADAPTER,
+            "adapter_options": {
+                "loadtime": {
+                    "lora_paths": {"v7": "acme/policy-v7", "v8": {"id": "acme/policy-v8", "revision": "a" * 40}}
+                }
+            },
+        },
+        "same": {"extends": "default", "max_batch_tokens": 4096},
+        "fast": {"extends": "default", "adapter_options": {"loadtime": {"lora_paths": {"v9": "acme/policy-v9"}}}},
+        "listed": {
+            "adapter_path": ADAPTER,
+            "adapter_options": {"loadtime": {"lora_paths": ["acme/listed", "/data/x"]}},
+        },
+        "shadowed": {
+            "adapter_path": ADAPTER,
+            "adapter_options": {
+                "loadtime": {"lora_paths": {"v8": "acme/a", "acme/a": "acme/b", "acme/c": "acme/c"}},
+            },
+        },
+        "none": {"adapter_path": ADAPTER, "adapter_options": {"runtime": {"lora_id": []}}},
+    }
+    return yaml.safe_dump({"sie_id": "acme/policy", "profiles": profiles, **config})
+
+
+@pytest.fixture
+def lora_client(root: Path) -> TestClient:
+    client = _client(root)
+    assert client.put("/v1/configs/models/acme/policy", content=_lora_model()).status_code == 200
+    return client
+
+
+def test_switch_and_roll_back_between_loras_of_one_model(lora_client: TestClient, root: Path) -> None:
+    hashes = []
+    for version, previous in (("v7", None), ("v8", "v7"), ("v7", "v8")):
+        target = f"acme/policy?lora={version}"
+        written = lora_client.put("/v1/configs/aliases/acme/classifier", json={"target": target})
+
+        assert written.status_code == 200
+        assert written.json()["target"] == target
+        assert written.json()["previous_target"] == (previous and f"acme/policy?lora={previous}")
+        # One string map everywhere, which gateways that predate the LoRA form also parse and hash.
+        aliases = {"acme/classifier": target}
+        assert lora_client.get("/v1/configs/aliases").json() == {"aliases": aliases}
+        assert lora_client.get("/v1/configs/export").json()["model_aliases"] == aliases
+        assert ConfigStore(str(root / "store")).read_aliases() == aliases
+        expected = hashlib.sha256(json.dumps(aliases, separators=(",", ":")).encode()).hexdigest()
+        assert _epoch(lora_client)["model_aliases_hash"] == expected
+        hashes.append(expected)
+    assert hashes[0] == hashes[2] != hashes[1]
+
+
+@pytest.mark.parametrize(
+    ("target", "status"),
+    [
+        ("acme/policy?lora=v8", 200),
+        ("ACME/Policy?lora=v8", 200),
+        ("default:/acme/policy?lora=v8", 200),
+        ("acme/policy?lora=acme/policy-v8", 200),
+        ("acme/policy:same?lora=v8", 200),
+        ("acme/policy:fast?lora=v9", 200),
+        ("acme/policy:listed?lora=acme/listed", 200),
+        ("acme/policy:shadowed?lora=acme/a", 200),
+        ("acme/policy:shadowed?lora=acme/c", 200),
+        ("acme/policy:shadowed?lora=v8", 422),
+        ("acme/policy?lora=v9", 422),
+        ("acme/policy:fast?lora=v8", 422),
+        ("acme/policy:none?lora=v8", 422),
+        ("acme/policy:listed?lora=/data/x", 422),
+        ("acme/policy?lora=", 422),
+        ("acme/policy?lora=V8", 422),
+        ("acme/policy?lora=v8?lora=v7", 422),
+        ("acme/classifier-v1?lora=v8", 422),
+    ],
+)
+def test_an_alias_selects_only_a_lora_its_target_declares(lora_client: TestClient, target: str, status: int) -> None:
+    response = lora_client.put("/v1/configs/aliases/acme/classifier", json={"target": target})
+
+    assert response.status_code == status, response.text
+    if status == 422:
+        assert response.json()["detail"]["error"] == "alias_lora_not_declared"
+        assert lora_client.get("/v1/configs/aliases").json() == {"aliases": {}}
+
+
+@pytest.mark.parametrize(
+    "target", ["acme/missing?lora=v8", "acme/policy?LORA=v8", "acme/policy?rev=1", "first?lora=v8"]
+)
+def test_a_target_that_is_not_a_model_is_refused(lora_client: TestClient, target: str) -> None:
+    assert lora_client.put("/v1/configs/aliases/first", json={"target": "acme/policy?lora=v8"}).status_code == 200
+
+    response = lora_client.put("/v1/configs/aliases/second", json={"target": target})
+
+    assert response.status_code == 422
+    assert response.json()["detail"]["error"] == "alias_target_not_found"
+
+
+def test_a_generation_model_is_selected_by_served_name_only(lora_client: TestClient) -> None:
+    generation = _lora_model(tasks={"generate": {"context_length": 1024, "max_output_tokens": 16}})
+    assert lora_client.put("/v1/configs/models/acme/policy", content=generation).status_code == 200
+
+    by_id = lora_client.put("/v1/configs/aliases/a", json={"target": "acme/policy?lora=acme/policy-v8"})
+    by_name = lora_client.put("/v1/configs/aliases/a", json={"target": "acme/policy?lora=v8"})
+
+    assert (by_id.status_code, by_name.status_code) == (422, 200)
+    assert by_id.json()["detail"]["lora_adapters"] == ["v7", "v8"]
+
+
+def test_a_model_keeps_the_lora_an_alias_selects(lora_client: TestClient) -> None:
+    def without(profile: str, lora: str) -> str:
+        config = yaml.safe_load(_lora_model())
+        del config["profiles"][profile]["adapter_options"]["loadtime"]["lora_paths"][lora]
+        return yaml.safe_dump(config)
+
+    path = "/v1/configs/models/acme/policy"
+    for alias, target in {"a": "acme/policy?lora=v8", "b": "default:/acme/policy:fast?lora=v9"}.items():
+        assert lora_client.put(f"/v1/configs/aliases/{alias}", json={"target": target}).status_code == 200
+
+    unused = lora_client.put(path, content=without("default", "v7"))
+    dropped = {lora: lora_client.put(path, content=without(p, lora)) for p, lora in (("default", "v8"), ("fast", "v9"))}
+    deleted = lora_client.delete(path)
+
+    assert unused.status_code == 200
+    for lora, alias in (("v8", ["a"]), ("v9", ["b"])):
+        assert dropped[lora].status_code == 409
+        assert dropped[lora].json()["detail"]["error"] == "model_aliased"
+        assert dropped[lora].json()["detail"]["aliases"] == alias
+    assert deleted.status_code == 409
+    assert deleted.json()["detail"]["aliases"] == ["a", "b"]

@@ -1002,6 +1002,7 @@ async fn fixed_decisions(
     parsed: &Value,
     resolved: &str,
     labels: &[String],
+    alias: &super::proxy::ResolvedModelSpec,
 ) -> Response {
     let request = match normalize_fixed_request(parsed, labels) {
         Ok(request) => request,
@@ -1016,6 +1017,15 @@ async fn fixed_decisions(
     };
     super::proxy::check_sdk_version(&parts.headers);
     let mut options = request.selectors.clone();
+    if let Err(refusal) = super::proxy::select_alias_lora_option(&state, alias, &mut options) {
+        let param = systemone::alias_lora_param(refusal);
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            &refusal.message(&request.model, param),
+            Some(param),
+            "invalid_request",
+        );
+    }
     options.insert("overflow_policy".into(), json!("error"));
     // An input of a batch over the per-item text limit is that input's own error;
     // its neighbors still run. A single input keeps the request-level refusal.
@@ -1047,6 +1057,10 @@ async fn fixed_decisions(
                     .await,
             )
             .or_else(|| {
+                // The LoRA an alias selects was checked when it was selected.
+                if alias.lora.is_some() {
+                    return None;
+                }
                 super::proxy::undeclared_lora_refusal(
                     &state,
                     "extract",
@@ -1079,6 +1093,13 @@ async fn fixed_decisions(
         // Every input answers in its slot, so this renderer decides the request.
         let mut extensions = parts.extensions;
         extensions.insert(super::proxy::WholeBatch);
+        if alias.lora.is_some() {
+            if let Some(source) =
+                super::proxy::selected_lora_source(Some(&extract["params"]["options"]))
+            {
+                extensions.insert(source);
+            }
+        }
         let dispatched = systemone::dispatch_extract(
             state,
             &parts.headers,
@@ -1260,8 +1281,8 @@ pub async fn proxy_decisions(State(state): State<Arc<AppState>>, req: Request) -
         },
         None => None,
     };
-    if let Some((resolved, labels)) = labels {
-        return fixed_decisions(state, parts, &parsed, &resolved, &labels).await;
+    if let Some((target, labels, resolved)) = labels {
+        return fixed_decisions(state, parts, &parsed, &target, &labels, &resolved).await;
     }
     let (native, questions) = match normalize_request(&parsed) {
         Ok(value) => value,
@@ -1998,13 +2019,14 @@ profiles:
             systemone::fixed_question_labels(&gateway.state, "pinned", &none)
                 .ok()
                 .flatten()
-                .map(|(target, _)| target),
+                .map(|(target, _, _)| target),
             Some("default:/acme/policy".to_string())
         );
         assert_eq!(
             systemone::fixed_question_labels(&gateway.state, "policy", &none)
                 .ok()
-                .flatten(),
+                .flatten()
+                .map(|(target, labels, _)| (target, labels)),
             Some((
                 "default:/acme/policy".to_string(),
                 vec![
@@ -2170,7 +2192,7 @@ profiles:
         );
         let gateway = TestGateway::new(&[&model]).await;
         let none = axum::http::Extensions::new();
-        let (_, labels) =
+        let (_, labels, _) =
             systemone::fixed_question_labels(&gateway.state, "acme/policy:alternate", &none)
                 .ok()
                 .flatten()

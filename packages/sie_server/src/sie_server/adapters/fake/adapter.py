@@ -26,7 +26,9 @@ template, is refused. ``/v1/generate`` (raw prompt) works on every path.
 
 A model config that declares sparse or multivector dimensions, or an extract
 task, also gets those outputs from the same adapter, and image items are
-accepted wherever text is. With ``synthetic_usage`` set, encode and extract
+accepted wherever text is. A profile that declares ``lora_paths`` serves those
+LoRAs without weights: each has its own dense outputs, and one is loaded the
+first time a request selects it. With ``synthetic_usage`` set, encode and extract
 report one synthetic token per Unicode code point of an item's text, as score
 always does, and encode reports the images it received.
 """
@@ -56,6 +58,7 @@ from sie_server.adapters._generation_base import (
 )
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._types import ERR_NOT_LOADED
+from sie_server.adapters.lora import LoraRuntimeConfig, LoraUnavailableError
 from sie_server.core.inference_output import (
     EncodeOutput,
     ExtractItemError,
@@ -86,6 +89,7 @@ _DEFAULT_FOOTPRINT_BYTES = 64 * 1024 * 1024
 SIE_FAKE_FAULTS_ENV = "SIE_FAKE_FAULTS"
 
 _LATCH_POLL_INTERVAL_S = 0.01
+_MAX_LOADED_LORAS = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -485,11 +489,15 @@ class FakeAdapter(BaseAdapter, GenerationAdapter):
         default_completion_tokens: int = 32,
         inter_token_latency_s: float = 0.0,
         synthetic_usage: bool = False,
+        lora_paths: dict[str, str] | None = None,
         faults: dict[str, Any] | None = None,
         fault_key: str | None = None,
         **kwargs: Any,
     ) -> None:
         _ = (model_name_or_path, compute_precision, kwargs)
+        self._lora_paths = dict(lora_paths or {})
+        self._loras: set[str] = set()
+        self._active_lora: str | None = None
         self._max_seq_length = max_seq_length
         self._dense_dim = dense_dim
         self._sparse_dim = sparse_dim
@@ -513,6 +521,8 @@ class FakeAdapter(BaseAdapter, GenerationAdapter):
     def unload(self) -> None:
         self._fault_runtime.on_unload()
         self._loaded = False
+        self._loras.clear()
+        self._active_lora = None
         super().unload()
 
     def memory_footprint(self) -> int:
@@ -521,6 +531,37 @@ class FakeAdapter(BaseAdapter, GenerationAdapter):
     def load_required_memory_bytes(self, *, device_type: str, device_total_bytes: int) -> int | None:
         _ = (device_type, device_total_bytes)
         return self._memory_footprint_bytes
+
+    # -- LoRA ------------------------------------------------------------------
+
+    def supports_lora(self) -> bool:
+        return bool(self._lora_paths)
+
+    def supports_hot_lora_reload(self) -> bool:
+        return bool(self._lora_paths)
+
+    def lora_runtime_config(self) -> LoraRuntimeConfig | None:
+        if not self._lora_paths:
+            return None
+        return LoraRuntimeConfig(dict(self._lora_paths), frozenset(), frozenset(), _MAX_LOADED_LORAS)
+
+    def fetch_lora(self, lora_path: str, revision: str | None = None) -> str:
+        _ = revision
+        return lora_path
+
+    def load_lora(self, lora_path: str, revision: str | None = None, *, source: str | None = None) -> int:
+        _ = (revision, source)
+        self._loras.add(lora_path)
+        return 0
+
+    def unload_lora(self, lora_name: str) -> None:
+        self._loras.discard(lora_name)
+
+    def set_active_lora(self, lora_name: str | None) -> None:
+        source = self._lora_paths.get(lora_name, lora_name) if lora_name is not None else None
+        if source is not None and source not in self._loras:
+            raise LoraUnavailableError("The declared LoRA is not loaded; retry the request")
+        self._active_lora = source
 
     # -- Surfaces --------------------------------------------------------------
 
@@ -540,7 +581,8 @@ class FakeAdapter(BaseAdapter, GenerationAdapter):
         self._fault_runtime.on_dispatch()
         if self._request_latency_s > 0:
             time.sleep(self._request_latency_s)
-        dense = np.stack([_hash_unit_floats(_item_key(item), self._dense_dim) for item in items])
+        lora = "" if self._active_lora is None else f"\x00lora\x00{self._active_lora}"
+        dense = np.stack([_hash_unit_floats(_item_key(item) + lora, self._dense_dim) for item in items])
         norms = np.linalg.norm(dense, axis=1, keepdims=True)
         dense = (dense / np.maximum(norms, 1e-12)).astype(np.float32)
         sparse_dim, multivector_dim = self._sparse_dim, self._multivector_dim

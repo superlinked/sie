@@ -123,19 +123,27 @@ def require_sidecar_export_reconcile(container: str, timeout: float = 150) -> No
     raise RuntimeError(f"Worker sidecar did not complete an export reconcile with the read token; latest: {latest}")
 
 
-# Two rollouts of a weightless model, each with two versions that differ in
-# dense width only, so a response shows which version served it. In the first
-# both versions load on the same worker; in the second the new version is
-# assigned to the `surge` pool, so it loads on another worker and the switch
-# moves traffic across workers.
+# Three rollouts of a weightless model. In the first two the versions are models
+# that differ in dense width only, so a response shows which version served it:
+# first both load on the same worker, then the new version is assigned to the
+# `surge` pool, so it loads on another worker and the switch moves traffic
+# across workers. In the third the versions are LoRAs of one loaded model.
 SURGE_POOL = "surge"
+ROLLOUT_MODELS: dict[str, tuple[int, str | None, dict[str, str]]] = {
+    "ci/same-worker-v1": (384, None, {}),
+    "ci/same-worker-v2": (256, None, {}),
+    "ci/new-worker-v1": (384, None, {}),
+    "ci/new-worker-v2": (256, SURGE_POOL, {}),
+    "ci/lora-base": (384, None, {"v1": "ci/lora-v1", "v2": "ci/lora-v2"}),
+}
 ROLLOUTS = {
-    "ci/same-worker": {"ci/same-worker-v1": (384, None), "ci/same-worker-v2": (256, None)},
-    "ci/new-worker": {"ci/new-worker-v1": (384, None), "ci/new-worker-v2": (256, SURGE_POOL)},
+    "ci/same-worker": ("ci/same-worker-v1", "ci/same-worker-v2"),
+    "ci/new-worker": ("ci/new-worker-v1", "ci/new-worker-v2"),
+    "ci/lora": ("ci/lora-base?lora=v1", "ci/lora-base?lora=v2"),
 }
 
 
-def rollout_model_yaml(sie_id: str, dim: int, pool: str | None) -> bytes:
+def rollout_model_yaml(sie_id: str, dim: int, pool: str | None, loras: dict[str, str]) -> bytes:
     config: dict = {
         "sie_id": sie_id,
         "package_backed": True,
@@ -152,6 +160,7 @@ def rollout_model_yaml(sie_id: str, dim: int, pool: str | None) -> bytes:
                         "memory_footprint_bytes": 67108864,
                         "fault_key": sie_id,
                         "faults": {"slow_load_s": 3.0},
+                        **({"lora_paths": loras} if loras else {}),
                     },
                     "runtime": {},
                 },
@@ -164,20 +173,19 @@ def rollout_model_yaml(sie_id: str, dim: int, pool: str | None) -> bytes:
 
 
 def require_model_rollouts(config_url: str, admin_token: str, gateway_url: str) -> None:
-    for versions in ROLLOUTS.values():
-        for sie_id, (dim, pool) in versions.items():
-            status = config_status(config_url, "/v1/configs/models", admin_token, rollout_model_yaml(sie_id, dim, pool))
-            if status not in (200, 201):
-                raise RuntimeError(f"sie-config refused {sie_id}: {status}")
-    wanted = {sie_id for versions in ROLLOUTS.values() for sie_id in versions}
+    for sie_id, (dim, pool, loras) in ROLLOUT_MODELS.items():
+        body = rollout_model_yaml(sie_id, dim, pool, loras)
+        status = config_status(config_url, "/v1/configs/models", admin_token, body)
+        if status not in (200, 201):
+            raise RuntimeError(f"sie-config refused {sie_id}: {status}")
+    wanted = set(ROLLOUT_MODELS)
     deadline = time.monotonic() + 120
     with SIEClient(gateway_url, timeout_s=10) as client:
         while not wanted <= {model["name"] for model in client.list_models()}:
             if time.monotonic() > deadline:
                 raise RuntimeError("Gateway did not list every rollout version")
             time.sleep(1)
-    for alias, versions in ROLLOUTS.items():
-        v1, v2 = versions
+    for alias, (v1, v2) in ROLLOUTS.items():
         rollout = Rollout(gateway_url, config_url, admin_token, alias, v1, v2, concurrency=4, phase_s=10.0)
         report = rollout.run()
         name = alias.replace("/", "-")
@@ -185,7 +193,8 @@ def require_model_rollouts(config_url: str, admin_token: str, gateway_url: str) 
         print_report(report)
         verify(report)
     print(
-        "Model version publish and rollback through a runtime alias served every request, on one worker and across two."
+        "Model version publish and rollback through a runtime alias served every request, "
+        "on one worker, across two and between two LoRAs of one model."
     )
 
 

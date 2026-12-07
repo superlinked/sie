@@ -8,7 +8,9 @@ without restarting a gateway or worker.
 Clients keep calling one public name. Each version is its own model id, and
 the public name is a model alias that `sie-config` distributes to every
 gateway. Publishing moves the alias to the new version; rolling back moves it
-to the old one.
+to the old one. When the versions are LoRA adapters of one base model, the
+alias moves between adapters of one loaded model instead: see
+[Versions that are LoRA adapters of one model](#versions-that-are-lora-adapters-of-one-model).
 
 ## How it works
 
@@ -229,9 +231,153 @@ curl -fsS -X DELETE "$CONFIG_URL/v1/configs/models/acme/classifier-v1" -H "$ADMI
 ```
 
 `sie-config` refuses to delete a model an alias points at, or to replace it
-with a config that drops a profile an alias targets (`409 model_aliased`), so
-neither can take the public name down. Delete its
+with a config that drops a profile or an adapter an alias targets
+(`409 model_aliased`), so neither can take the public name down. Delete its
 weights from the cache after the delete has reached the workers.
+
+## Versions that are LoRA adapters of one model
+
+A version can be a LoRA adapter of a base model that several versions share.
+The model's config declares the adapters, one worker holds them in slots beside
+one copy of the base, and an alias target names the adapter after the model:
+
+```text
+acme/policy?lora=policy-v8
+```
+
+A request through the alias runs on `acme/policy` with `policy-v8` selected, as
+if the caller had named the adapter. Moving the alias to
+`acme/policy?lora=policy-v7` moves the next requests to the other adapter, with
+no restart, no load and no second copy of the base.
+
+**Declare the adapters before the model loads.** Adding an adapter to
+`lora_paths` changes the model's config. Each worker then drains the model,
+unloads it and loads it again on its next request, so the model refuses requests
+while it loads. Two ways to publish a version that the loaded config does not
+declare:
+
+- declare names for coming versions in advance, with the ids or paths their
+  weights will have. The in-process label-token adapter fetches an adapter when a
+  request first selects it, so the weights need not exist before that. Check
+  that the serving adapter you use loads LoRAs on demand too;
+- or publish the changed config as a new model id on workers of its own, and
+  move the alias there as in the steps above.
+
+**Leave spare slots.** A worker keeps at most `SIE_MAX_LORAS_PER_MODEL` adapters
+of a model resident (default 10), and loading one more evicts the least recently
+used. Set it to at least the serving version, the version you would roll back
+to, the next version and any other adapters in use, or the warm-up can evict an
+adapter that serves traffic.
+
+**Upgrade every gateway and worker first.** A gateway that reads aliases from
+`sie-config` but predates this form treats such an alias as an unknown model. It
+does not serve the base model in its place. A gateway so old that it reads no
+aliases from `sie-config` (0.11.6 and earlier) knows only its own
+`SIE_GATEWAY_MODEL_ALIASES`: if that has the same alias, it keeps serving the
+target it finds there.
+
+1. Declare the adapters, pin their revisions and point the public name at the
+   serving one:
+
+   ```yaml
+   profiles:
+     default:
+       adapter_options:
+         loadtime:
+           lora_paths:
+             policy-v7: {id: acme/policy-v7, revision: <commit>}
+             policy-v8: {id: acme/policy-v8, revision: <commit>}
+   ```
+
+   ```bash
+   curl -fsS -X PUT "$CONFIG_URL/v1/configs/aliases/acme/classifier" -H "$ADMIN" \
+     -d '{"target": "acme/policy?lora=policy-v7"}'
+   ```
+
+2. Warm the new adapter on **every** worker that serves the model. Each worker
+   loads an adapter the first time it takes a request for it and answers
+   `LORA_LOADING` until it is resident, so an adapter that is warm on one worker
+   is still cold on the next:
+
+   ```python
+   from sie_sdk import SIEClient
+
+   MODEL = "acme/policy"
+
+   with SIEClient("http://sie-gateway:8080") as client:
+       client.extract(
+           MODEL,
+           {"text": "warm-up"},
+           output_schema={"spam": {"type": "noul"}},
+           options={"lora": "policy-v8"},
+       )
+   ```
+
+   `spam` stands for one of the model's own labels. Warm a model that generates
+   text with a generation instead:
+   `client.generate(MODEL, "warm-up", max_new_tokens=1, lora_adapter="policy-v8")`.
+
+   Requests through the gateway go to whichever worker takes them, so repeat
+   until every worker lists the adapter. The gateway does not know which
+   adapters a worker holds. Ask each worker's own `GET /v1/models`, which
+   returns the resident names in `lora_adapters`:
+
+   ```bash
+   curl -fsS "$WORKER_URL/v1/models/acme/policy" | jq '.lora_adapters'
+   ```
+
+   The in-process label-token and SGLang adapters fill that list. For the
+   embedding adapters that load LoRAs through PEFT it stays empty: they load
+   the declared adapters with the model, so warming the model is enough.
+
+3. Switch, and check the answers. A label-token model whose adapters carry a
+   scoring config returns the adapter's `version` with every decision:
+
+   ```bash
+   curl -fsS -X PUT "$CONFIG_URL/v1/configs/aliases/acme/classifier" -H "$ADMIN" \
+     -d '{"target": "acme/policy?lora=policy-v8"}'
+   ```
+
+   Both versions are the same model id, so `aliases` alone does not show the
+   switch. A gateway lists the served name of the adapter each alias selects in
+   `alias_loras`:
+
+   ```python
+   with SIEClient("http://sie-gateway:8080") as client:
+       assert client.get_model(MODEL)["alias_loras"]["acme/classifier"] == "policy-v8"
+   ```
+
+4. Roll back by moving the alias to `acme/policy?lora=policy-v7`. Nothing loads
+   while `policy-v7` is still resident. An adapter without traffic is the first
+   to be evicted when a worker needs a slot.
+
+Work admitted before a switch finishes on the adapter it was admitted for. The
+rest of the steps above apply unchanged, including the order across clusters and
+regions: declare and warm the adapter in every region, then switch one region at
+a time.
+
+What a caller of such an alias sees:
+
+- A request that also names an adapter (`lora_adapter`, `lora` or `lora_id`) is
+  accepted only if it names the one the alias selects. Another adapter is
+  refused with `400` (`422` on `/v1/systemone`), and so is an explicit `null`
+  where that selects the base model. The alias pins the version; a caller who
+  wants to choose names the model itself.
+- `acme/policy?lora=policy-v8` is an alias target, not a model id a request can
+  send.
+- The alias's adapter takes precedence over the `runtime.lora` of the profile,
+  which is a default that any request can override.
+- `acme/classifier:fast` answers `404`: another profile is another loaded model,
+  and the alias names an adapter of one.
+- On an SGLang generation profile with any adapter that is not preloaded, a
+  request with `n` or `best_of` above 1 is refused, because every request through
+  the alias selects an adapter. The base model serves such requests, and warming
+  the adapter does not change the refusal. Check for them before you move a public
+  name from a plain model to an adapter.
+- `system_fingerprint` is derived from the model id and the gateway version, so
+  it does not change when the alias moves to another adapter of the same model.
+- A model with a remote fallback profile serves requests through the alias from
+  its own workers only, because the remote profile does not serve the adapter.
 
 ## Rolling out across clusters and regions
 
@@ -266,14 +412,30 @@ All routes are on `sie-config`. Writes need `SIE_ADMIN_TOKEN`; reads accept
 - A target is a model id, a profile variant (`acme/classifier-v2:fast`) or a
   bundle-qualified spec (`default:/acme/classifier-v2`) that resolves in the
   catalog. Otherwise the write is refused with `422`.
+- Any of them may end in `?lora=<name>`, an adapter that the target's profile
+  declares, named as a request would name it: a served name in `lora_paths` or,
+  for a model that does not generate text, also the adapter's id. For such a
+  model, the id must not be the served name of another adapter. The name may
+  contain letters, digits, `.`, `_`, `/` and `-`. Otherwise the write is refused
+  with `422 alias_lora_not_declared`. If the model sends constrained generation
+  to another profile (`grammar_profile`), that profile must have the same adapter
+  under the same name, or those requests are refused with `400`. `sie-config`
+  checks the declaration, not the model's code: a worker whose serving adapter
+  has no LoRA support refuses the requests.
 - Writing the current target again changes nothing and keeps the epoch.
 - A bundle-qualified target pins the bundle. `sie-config` does not stop a
   later config change from moving the model out of that bundle; requests
   through the alias then fail with a bundle error until you move the alias,
   so re-point such an alias before you change the model's adapter.
+- For encoding, scoring and extraction the gateway names the adapter to workers
+  by its id or path in `lora_paths`. Workers must therefore run with the same
+  `lora_paths` that `sie-config` holds. A deployment that rewrites those ids
+  before its workers read the config, for example to local directories, cannot
+  serve such an alias: the workers refuse the requests.
 - `sie-config` stores at most 1024 aliases.
 - A request for `acme/classifier:fast` reaches the `fast` profile of the
-  alias's target unless the target names a profile itself.
+  alias's target unless the target names a profile itself. If the target
+  names an adapter, the request answers `404`.
 
 ## Single server without a gateway
 
@@ -285,9 +447,10 @@ ids and move clients from one id to the other.
 
 ## Verification
 
-The CPU stack check in CI (`mise run cpu-stack`) runs two rollouts of a
+The CPU stack check in CI (`mise run cpu-stack`) runs three rollouts of a
 weightless model through `sie-config`: one with both versions on the same
-worker, and one with the new version in a second pool on another worker. Each
+worker, one with the new version in a second pool on another worker, and one
+between two adapters of one loaded model. Each
 switches the alias to the new version and back while four clients send
 requests through the gateway. It fails on any failed request, on a response
 from neither version, when a switch has not reached every request a few

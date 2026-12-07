@@ -590,6 +590,11 @@ pub(crate) enum RouteKind {
 #[derive(Clone, Copy)]
 pub(crate) struct CompatibilityRoute;
 
+/// The source of the LoRA that the request's alias selected, which its caller
+/// need not know and `/v1/models` does not list. No answer repeats it.
+#[derive(Clone)]
+pub(crate) struct AliasLoraSource(pub(crate) String);
+
 /// Marks an inner extract whose items answer one request together: a failed
 /// item answers in its slot as its error, instead of being dropped from a 200
 /// or deciding the request here, so the caller weighs every item's outcome.
@@ -2250,6 +2255,8 @@ struct RoutingResult {
     gpu: String,
     pool_name: String,
     gpu_configured: bool,
+    /// The resolution `model_name` comes from, when its alias pins a LoRA.
+    alias_lora: Option<ResolvedModelSpec>,
 }
 
 /// Resolve a request into its routing decision (model → bundle → engine).
@@ -2300,11 +2307,18 @@ async fn resolve_routing(
     // Parse model spec: [bundle:/]org/model, expanding a job/friendly alias
     // whose target may carry a precision/profile bundle (see
     // resolve_model_spec_with_aliases).
-    let (bundle_override, model_name) =
-        resolve_model_spec_with_aliases(&state.model_aliases(), &model, |m| {
-            state.model_registry.resolve_canonical_model_name(m)
-        });
-    let caller_selected_route = !bundle_override.is_empty() || model_name.contains(':');
+    let resolved = resolve_model_spec_with_aliases(&state.model_aliases(), &model, |m| {
+        state.model_registry.resolve_canonical_model_name(m)
+    });
+    let alias_lora = resolved.lora.is_some().then(|| resolved.clone());
+    let ResolvedModelSpec {
+        bundle: bundle_override,
+        model: model_name,
+        ..
+    } = resolved;
+    // A remote profile does not serve the LoRA, so such an alias is never bridged.
+    let caller_selected_route =
+        !bundle_override.is_empty() || model_name.contains(':') || alias_lora.is_some();
     // #1841 org-scoped visibility: a custom model hidden from this caller is
     // treated as ABSENT — the identical MODEL_NOT_FOUND 404 the dispatcher emits
     // for an unknown model — so there is no cross-org existence oracle. Decided on
@@ -2370,6 +2384,7 @@ async fn resolve_routing(
             gpu: route.machine_profile,
             pool_name: route.pool,
             gpu_configured: true,
+            alias_lora,
         });
     }
     if let Some(RemoteFallbackOverride(plan)) = ext.get::<RemoteFallbackOverride>() {
@@ -2389,7 +2404,20 @@ async fn resolve_routing(
             gpu: governed.map_or_else(String::new, |route| route.machine_profile),
             pool_name: plan.pool.clone(),
             gpu_configured: true,
+            // The bridge was planned for an alias without a LoRA; one that
+            // gained a LoRA since does not apply to it.
+            alias_lora: None,
         });
+    }
+    if alias_lora
+        .as_ref()
+        .is_some_and(|resolved| !alias_lora_is_declared(state, resolved))
+    {
+        return Err(Box::new(unknown_model_response(
+            endpoint,
+            &model,
+            &not_found_hint(state, ext, &model),
+        )));
     }
     // Hidden operator/debug header: normal clients should select explicit
     // model profile variants (for example ``model:candle``) or compatible
@@ -2599,6 +2627,7 @@ async fn resolve_routing(
         gpu,
         pool_name,
         gpu_configured,
+        alias_lora,
     })
 }
 
@@ -3237,6 +3266,24 @@ pub(crate) async fn proxy_request(
     if let Some(response) = invalid_remote_header_response(endpoint, req.headers()) {
         return response;
     }
+    // `model?lora=name` is an alias target. Sent as a model id in a URL, its
+    // LoRA arrives as a query, and the base model would answer without it.
+    let names_lora = |pair: &str| pair.split('=').next() == Some("lora");
+    if req
+        .uri()
+        .query()
+        .is_some_and(|query| query.split('&').any(names_lora))
+    {
+        return endpoint_error_response(
+            endpoint,
+            StatusCode::BAD_REQUEST,
+            err_code::INVALID_REQUEST,
+            oai_type::INVALID_REQUEST,
+            oai_code::INVALID_REQUEST,
+            Some("model"),
+            "A model id cannot select a LoRA adapter; name the adapter in the request body",
+        );
+    }
     let disclosure = ServingDisclosure::install(&mut req);
     let fallback = FallbackAttempt::install(&mut req);
     let numerical_decision = NumericalDecision::install(&mut req);
@@ -3372,6 +3419,7 @@ async fn proxy_request_inner(
         gpu,
         pool_name,
         gpu_configured,
+        alias_lora,
     } = match resolve_routing(
         &state,
         req.headers(),
@@ -3398,11 +3446,12 @@ async fn proxy_request_inner(
     }
     // A numerical bridge needs the body to detect a caller's profile selector,
     // to check the request against the admission and to replay it remotely.
+    // An alias that pins a LoRA needs it to select the LoRA.
     // The request is validated before either side counts it. Other encode and
     // score requests keep streaming their body straight to the queue path.
     if prepared_native_body.is_none()
         && matches!(endpoint, "encode" | "score")
-        && state.model_registry.has_numerical_bridge(&model_name)
+        && (alias_lora.is_some() || state.model_registry.has_numerical_bridge(&model_name))
     {
         let body_limit = native_request_body_limit(endpoint);
         let is_msgpack = req
@@ -3434,13 +3483,33 @@ async fn proxy_request_inner(
         if let Some(response) = queue_items_error(endpoint, &parsed.0) {
             return response;
         }
-        if native_request_has_profile_selector(&body_bytes, is_msgpack) {
+        if !caller_selected_route && native_request_has_profile_selector(&body_bytes, is_msgpack) {
             req.extensions_mut().insert(ExplicitProfileSelector);
         }
         prepared_native_body = Some(body_bytes);
         prepared_native_parsed = Some(parsed);
     }
     let body_held = prepared_native_body.is_some();
+    if let Some(resolved) = alias_lora.as_ref() {
+        let Some((_, params)) = prepared_native_parsed.as_mut() else {
+            return endpoint_error_response(
+                endpoint,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                err_code::INTERNAL_ERROR,
+                oai_type::SERVER_ERROR,
+                oai_code::TRANSPORT_FAILURE,
+                None,
+                "The alias's LoRA could not be selected",
+            );
+        };
+        let in_options = params.generate.is_none();
+        if let Err(refusal) = select_alias_lora(&state, resolved, &dispatch_model, params) {
+            return refusal.response(endpoint, &requested_model, in_options);
+        }
+        if let Some(source) = selected_lora_source(params.options.as_ref()) {
+            req.extensions_mut().insert(source);
+        }
+    }
 
     if let Some((items, params)) = prepared_native_parsed
         .as_ref()
@@ -3453,6 +3522,7 @@ async fn proxy_request_inner(
                 &dispatch_model,
                 items,
                 params,
+                alias_lora.is_none(),
             )
         } else {
             validate_native_extract_pre_admission(&state, &dispatch_model, items)
@@ -4470,6 +4540,7 @@ fn validate_native_generate_pre_admission(
     model: &str,
     items: &[rmpv::Value],
     params: &publisher::WorkParams,
+    caller_named_lora: bool,
 ) -> Option<Response> {
     if let Err(message) = publisher::validate_queue_request_item_count(items.len()) {
         return Some(endpoint_error_response(
@@ -4531,7 +4602,11 @@ fn validate_native_generate_pre_admission(
         }
     }
 
-    if let Some(requested_lora) = generate.lora_adapter.as_deref() {
+    if let Some(requested_lora) = generate
+        .lora_adapter
+        .as_deref()
+        .filter(|_| caller_named_lora)
+    {
         if let Some(info) = state.model_registry.get_model_info(model) {
             let profile_name = params
                 .options
@@ -4669,7 +4744,9 @@ async fn queue_mode_proxy(
         return response;
     }
 
-    if matches!(endpoint, "encode" | "extract" | "score") {
+    // The LoRA an alias selects was checked when it was selected.
+    let alias_lora_source = request_extensions.get::<AliasLoraSource>();
+    if alias_lora_source.is_none() && matches!(endpoint, "encode" | "extract" | "score") {
         if let Some(refusal) = undeclared_lora_refusal(
             state,
             endpoint,
@@ -4871,7 +4948,7 @@ async fn queue_mode_proxy(
     let mut result_rx = rx;
     let mut buffered_results = None;
     let mut durability_confirmed = false;
-    let results = loop {
+    let mut results = loop {
         tokio::select! {
             biased;
             completion = &mut durability_completion, if !durability_confirmed => {
@@ -4976,6 +5053,14 @@ async fn queue_mode_proxy(
     let elapsed = start.elapsed();
     let use_msgpack = use_msgpack_out;
 
+    if let Some(AliasLoraSource(source)) = alias_lora_source {
+        for error in results
+            .iter_mut()
+            .filter_map(|result| result.error.as_mut())
+        {
+            *error = error.replace(source.as_str(), "the alias's LoRA adapter");
+        }
+    }
     let errors: Vec<&publisher::WorkResult> = results.iter().filter(|r| !r.success).collect();
     // A whole batch answers every item in its slot, a failed one as its error,
     // and its caller decides the request from all of them at once.
@@ -8807,7 +8892,7 @@ pub(crate) fn resolve_model_and_bundle(
     state: &AppState,
     model_spec: &str,
     ext: &axum::http::Extensions,
-) -> Result<(String, String), Response> {
+) -> Result<(ResolvedModelSpec, String), Response> {
     resolve_model_and_bundle_with_aliases(state, &state.model_aliases(), model_spec, ext)
 }
 
@@ -8820,10 +8905,15 @@ pub(crate) fn resolve_model_and_bundle_with_aliases(
     aliases: &std::collections::HashMap<String, String>,
     model_spec: &str,
     ext: &axum::http::Extensions,
-) -> Result<(String, String), Response> {
-    let (bundle_override, model_name) = resolve_model_spec_with_aliases(aliases, model_spec, |m| {
+) -> Result<(ResolvedModelSpec, String), Response> {
+    let resolved = resolve_model_spec_with_aliases(aliases, model_spec, |m| {
         state.model_registry.resolve_canonical_model_name(m)
     });
+    let ResolvedModelSpec {
+        bundle: bundle_override,
+        model: model_name,
+        ..
+    } = resolved.clone();
     let bundle_override_ref = if bundle_override.is_empty() {
         None
     } else {
@@ -8872,7 +8962,17 @@ pub(crate) fn resolve_model_and_bundle_with_aliases(
         .as_ref()
         .and_then(|p| p.sealed_route(&model_name, ext))
     {
-        return Ok((model_name, route.bundle));
+        return Ok((resolved, route.bundle));
+    }
+    if !alias_lora_is_declared(state, &resolved) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(unknown_model_openai_body(
+                model_spec,
+                &not_found_hint(state, ext, model_spec),
+            )),
+        )
+            .into_response());
     }
     let bundle = if state.model_registry.model_exists(&model_name) {
         match state
@@ -8919,9 +9019,9 @@ pub(crate) fn resolve_model_and_bundle_with_aliases(
     } else if bundle_override.is_empty() {
         "default".to_string()
     } else {
-        bundle_override.clone()
+        bundle_override
     };
-    Ok((model_name, bundle))
+    Ok((resolved, bundle))
 }
 
 /// The routing context resolved from request headers + the model's bundle:
@@ -9781,7 +9881,7 @@ async fn proxy_chat_inner(
         }
     };
 
-    let params = match chat_params_from_json(&body_json) {
+    let mut params = match chat_params_from_json(&body_json) {
         ChatParamsResult::Ok(p) => p,
         ChatParamsResult::Err(resp) => {
             return resp;
@@ -9791,20 +9891,12 @@ async fn proxy_chat_inner(
     // -- model registry resolution (mirrors proxy_request, but the
     //    model comes from the body rather than the path). Shared with
     //    /v1/completions via resolve_model_and_bundle.
-    let aliases = state.model_aliases();
-    let (model_name, bundle) = match resolve_model_and_bundle_with_aliases(
-        &state,
-        &aliases,
-        &params.model,
-        &parts.extensions,
-    ) {
-        Ok(mb) => mb,
-        Err(resp) => return resp,
-    };
-    let (explicit_bundle_override, _) =
-        resolve_model_spec_with_aliases(&aliases, &params.model, |model| {
-            state.model_registry.resolve_canonical_model_name(model)
-        });
+    let (resolved, bundle) =
+        match resolve_model_and_bundle(&state, &params.model, &parts.extensions) {
+            Ok(resolved) => resolved,
+            Err(resp) => return resp,
+        };
+    let model_name = resolved.model.clone();
 
     // Grammar routing (follow-up: chat-path gate ordering). Resolve the model's
     // declared ``grammar_profile`` variant and compute the DISPATCH id BEFORE the
@@ -9840,6 +9932,11 @@ async fn proxy_chat_inner(
                 .into_response();
         }
     }
+    if let Err(refusal) =
+        select_alias_generate_lora(&state, &resolved, &dispatch_model, &mut params.lora_adapter)
+    {
+        return refusal.response("chat", &params.model, false);
+    }
     ServingDisclosure::record(&state, &parts.extensions, &dispatch_model);
     if let Some(response) =
         unsupported_operation_response(&state, "chat", "generate", &dispatch_model, &model_name)
@@ -9871,7 +9968,12 @@ async fn proxy_chat_inner(
         // previously a chat request for model ``M`` (profile
         // ``default``) could pass an adapter that was only configured
         // for profile ``a100``, then fail opaquely on the worker.
-        if let Some(req_lora) = params.lora_adapter.as_deref() {
+        // The LoRA an alias pins was checked against this profile above.
+        if let Some(req_lora) = params
+            .lora_adapter
+            .as_deref()
+            .filter(|_| resolved.lora.is_none())
+        {
             match validate_lora_for_profile(&info, "default", req_lora) {
                 LoraValidation::Ok => {}
                 // ``"default"`` is always considered a known profile by
@@ -10082,9 +10184,10 @@ async fn proxy_chat_inner(
         } else {
             GenerationRequestIntent::Default
         },
-        &explicit_bundle_override,
+        &resolved.bundle,
         &parts.extensions,
-        !native_request_has_profile_selector(&body_bytes, false),
+        // A remote profile does not serve the LoRA an alias pins.
+        resolved.lora.is_none() && !native_request_has_profile_selector(&body_bytes, false),
         (params.max_new_tokens, "max_completion_tokens"),
         metric_labels_slot.as_ref(),
     )
@@ -10724,26 +10827,18 @@ async fn proxy_completions_inner(state: Arc<AppState>, req: Request) -> Response
         CompletionsParamsResult::Err(resp) => return resp,
     };
 
-    let aliases = state.model_aliases();
-    let (model_name, bundle) = match resolve_model_and_bundle_with_aliases(
-        &state,
-        &aliases,
-        &params.model,
-        &parts.extensions,
-    ) {
-        Ok(mb) => mb,
-        Err(resp) => return resp,
-    };
+    let (resolved, bundle) =
+        match resolve_model_and_bundle(&state, &params.model, &parts.extensions) {
+            Ok(resolved) => resolved,
+            Err(resp) => return resp,
+        };
+    let model_name = resolved.model.clone();
     ServingDisclosure::record(&state, &parts.extensions, &model_name);
     if let Some(response) =
         unsupported_operation_response(&state, "chat", "generate", &model_name, &model_name)
     {
         return response;
     }
-    let (explicit_bundle_override, _) =
-        resolve_model_spec_with_aliases(&aliases, &params.model, |model| {
-            state.model_registry.resolve_canonical_model_name(model)
-        });
 
     if let Some(response) = unsupported_streaming_response(
         &state.model_registry,
@@ -10778,9 +10873,10 @@ async fn proxy_completions_inner(state: Arc<AppState>, req: Request) -> Response
         &model_name,
         &model_name,
         GenerationRequestIntent::Default,
-        &explicit_bundle_override,
+        &resolved.bundle,
         &parts.extensions,
-        !native_request_has_profile_selector(&body_bytes, false),
+        // A remote profile does not serve the LoRA an alias pins.
+        resolved.lora.is_none() && !native_request_has_profile_selector(&body_bytes, false),
         (params.max_new_tokens, "max_tokens"),
         metric_labels_slot.as_ref(),
     )
@@ -10798,6 +10894,9 @@ async fn proxy_completions_inner(state: Arc<AppState>, req: Request) -> Response
     let mut work_params = params.into_work_params();
     work_params.require_execution_authority_v1 = require_execution_authority_v1;
     work_params.fallback_reason = fallback_reason;
+    if let Err(refusal) = select_alias_lora(&state, &resolved, &dispatch_model, &mut work_params) {
+        return refusal.response("chat", &requested_model, false);
+    }
 
     // SSE streaming → emit `text_completion` chunks. Single-candidate
     // (completions rejects n>1), so no per-candidate interleave.
@@ -11611,36 +11710,36 @@ fn resolve_path_model_id(path_id: &str, canonicalize: impl Fn(&str) -> Option<St
     path_id.to_string()
 }
 
-/// Canonicalise `id`, falling back to a configured job/friendly alias.
-///
-/// A real model id resolves through `canonicalize` directly. Otherwise, if
-/// `id` (case-insensitive) is a configured alias (e.g. `"code"`), its target
-/// is substituted and canonicalised; when the target itself is not in the
-/// registry the target string is returned verbatim (so the downstream
-/// model-not-found path references the resolved model, not the alias).
-/// Mirrors the GPU-alias mechanism (`SIE_GATEWAY_GPU_ALIASES`).
-fn canonicalize_with_aliases(
-    aliases: &std::collections::HashMap<String, String>,
-    id: &str,
-    canonicalize: impl Fn(&str) -> Option<String>,
-) -> Option<String> {
-    if let Some(canonical) = canonicalize(id) {
-        return Some(canonical);
+/// A model spec resolved through the aliases of one snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResolvedModelSpec {
+    /// The bundle the caller or the alias pins, or empty.
+    pub bundle: String,
+    /// The canonical model id, or the id as given when the registry has none.
+    pub model: String,
+    /// The LoRA the alias pins. A caller of the resolution must select it
+    /// (see [`select_alias_lora`]) or refuse the request: without it the
+    /// model answers with its base weights.
+    pub lora: Option<String>,
+}
+
+/// Separates the LoRA from the model in an alias target. `?` cannot occur in a
+/// model id, so a gateway that does not know this form finds no such model
+/// instead of serving the base model.
+const ALIAS_LORA_SEPARATOR: &str = "?lora=";
+
+/// The `[bundle:/]model[:profile]` of an alias target and the LoRA it names.
+pub(crate) fn split_alias_target(target: &str) -> (&str, Option<&str>) {
+    match target.split_once(ALIAS_LORA_SEPARATOR) {
+        Some((spec, lora)) => (spec, Some(lora)),
+        None => (target, None),
     }
-    lookup_alias(aliases, id).map(|alias| {
-        // The alias target may be `bundle:/model`; the bundle is routed
-        // separately (resolve_model_spec_with_aliases), so resolve only the
-        // model portion here. A bare target leaves the model unchanged.
-        // Resolve it like any path id: handles the SIE-safe "__"->"/" form and
-        // canonical case-folding, falling back to the target model verbatim (so
-        // model-not-found references the resolved model).
-        let model = alias_model_target(alias.target, alias.requested_profile);
-        resolve_path_model_id(&model, &canonicalize)
-    })
 }
 
 struct AliasLookup<'a, 'b> {
-    target: &'a String,
+    /// The target without its LoRA.
+    target: &'a str,
+    lora: Option<&'a str>,
     requested_profile: Option<&'b str>,
 }
 
@@ -11650,27 +11749,31 @@ struct AliasLookup<'a, 'b> {
 /// When the base alias matches, the suffix is returned so callers can apply it
 /// to the alias target unless that target already names a concrete profile.
 /// A real model id with a `:` resolves through `canonicalize` before this is
-/// reached, so alias suffix handling never shadows a registered variant.
+/// reached, so alias suffix handling never shadows a registered variant. An
+/// alias that pins a LoRA takes no suffix: another profile is another loaded
+/// model, where the LoRA's name may mean other weights.
 fn lookup_alias<'a, 'b>(
     aliases: &'a std::collections::HashMap<String, String>,
     id: &'b str,
 ) -> Option<AliasLookup<'a, 'b>> {
     let key = id.to_ascii_lowercase();
     if let Some(target) = aliases.get(&key) {
+        let (target, lora) = split_alias_target(target);
         return Some(AliasLookup {
             target,
+            lora,
             requested_profile: None,
         });
     }
-    id.split_once(':')
-        .filter(|(_, profile)| !profile.is_empty())
-        .and_then(|(base, profile)| {
-            let base_key = base.to_ascii_lowercase();
-            aliases.get(&base_key).map(|target| AliasLookup {
-                target,
-                requested_profile: Some(profile),
-            })
-        })
+    let (base, profile) = id
+        .split_once(':')
+        .filter(|(_, profile)| !profile.is_empty())?;
+    let (target, lora) = split_alias_target(aliases.get(&base.to_ascii_lowercase())?);
+    lora.is_none().then_some(AliasLookup {
+        target,
+        lora,
+        requested_profile: Some(profile),
+    })
 }
 
 fn alias_model_target(target: &str, requested_profile: Option<&str>) -> String {
@@ -11684,16 +11787,16 @@ fn alias_model_target(target: &str, requested_profile: Option<&str>) -> String {
         .unwrap_or(model)
 }
 
-/// Resolve a request's model spec to `(bundle_override, canonical_model_name)`,
-/// expanding a job/friendly alias whose target may itself carry a bundle.
+/// Resolve a request's model spec, expanding a job/friendly alias.
 ///
-/// Replaces the `parse_model_spec` + `canonicalize_with_aliases` pair at the
-/// routing sites. The model-name resolution is unchanged (real id, else alias
-/// target, else the `__`->`/` form, else verbatim). The addition: an alias
+/// The model is the real id, else the alias target (canonicalised, or verbatim
+/// when the registry has none, so the model-not-found path references it),
+/// else the same two for the `__`->`/` form, else the spec as given. An alias
 /// *target* may be a full `bundle:/org/model` spec, so an operator can pin a
 /// precision/profile bundle for a job alias — e.g. map `sql` to a BF16 bundle
 /// that avoids an FP8 accuracy regression on SQL. An explicit caller
-/// bundle (`somebundle:/sql`) always wins over the alias's bundle.
+/// bundle (`somebundle:/sql`) always wins over the alias's bundle. A target may
+/// also pin a LoRA, which comes from the same alias entry as the model.
 /// `pub` because it is THE definition of "which model does this string denote"
 /// for this gateway, and two surfaces outside the route need that definition:
 ///
@@ -11709,22 +11812,276 @@ pub fn resolve_model_spec_with_aliases(
     aliases: &std::collections::HashMap<String, String>,
     spec: &str,
     canonicalize: impl Fn(&str) -> Option<String>,
-) -> (String, String) {
+) -> ResolvedModelSpec {
     let (req_bundle, req_model) = parse_model_spec(spec);
-    let model_name = resolve_path_model_id(&req_model, |id| {
-        canonicalize_with_aliases(aliases, id, &canonicalize)
-    });
-    // Adopt the alias target's bundle only when the caller pinned none AND the
-    // bare model resolved through an alias (not a real model id). Uses the same
-    // `:profile`-tolerant lookup as the model-name resolution above, so a
-    // `sql:profile` request adopts the `sql` alias bundle too.
-    if req_bundle.is_empty() && canonicalize(&req_model).is_none() {
-        if let Some(alias) = lookup_alias(aliases, &req_model) {
-            let (alias_bundle, _) = parse_model_spec(alias.target);
-            return (alias_bundle, model_name);
+    let slash_form = req_model
+        .contains("__")
+        .then(|| req_model.replace("__", "/"));
+    for id in std::iter::once(&req_model).chain(&slash_form) {
+        if let Some(model) = canonicalize(id) {
+            return ResolvedModelSpec {
+                bundle: req_bundle,
+                model,
+                lora: None,
+            };
+        }
+        let Some(alias) = lookup_alias(aliases, id) else {
+            continue;
+        };
+        let model = alias_model_target(alias.target, alias.requested_profile);
+        // A plain alias spelled with `__` has never adopted its target's bundle.
+        let adopts_bundle = req_bundle.is_empty() && (id == &req_model || alias.lora.is_some());
+        return ResolvedModelSpec {
+            bundle: if adopts_bundle {
+                parse_model_spec(alias.target).0
+            } else {
+                req_bundle
+            },
+            model: resolve_path_model_id(&model, &canonicalize),
+            lora: alias.lora.map(str::to_string),
+        };
+    }
+    ResolvedModelSpec {
+        bundle: req_bundle,
+        model: req_model,
+        lora: None,
+    }
+}
+
+/// Whether the model an alias resolved to declares the LoRA the alias pins. A
+/// model the registry does not know is left to the checks that follow.
+pub(crate) fn alias_lora_is_declared(state: &AppState, resolved: &ResolvedModelSpec) -> bool {
+    let Some(lora) = resolved.lora.as_deref() else {
+        return true;
+    };
+    state
+        .model_registry
+        .get_model_info(&resolved.model)
+        .is_none_or(|entry| {
+            profile_adapter_options(&entry)
+                .is_some_and(|options| profile_declares_lora(options, lora, true))
+        })
+}
+
+/// The adapter options of the profile a request to `entry` runs on. A profile
+/// variant keeps its effective profile under `default`.
+fn profile_adapter_options(entry: &crate::types::model::ModelEntry) -> Option<&Value> {
+    entry
+        .profile_configs
+        .get("default")
+        .or_else(|| entry.profile_configs.get(&entry.canonical_profile))?
+        .adapter_options
+        .as_ref()
+}
+
+/// The source a LoRA name stands for in `adapter_options`: a served name's
+/// `lora_paths` entry, else the name itself.
+fn lora_source<'a>(adapter_options: Option<&'a Value>, name: &'a str) -> &'a str {
+    adapter_options
+        .and_then(|options| options.get("loadtime")?.get("lora_paths")?.get(name))
+        .and_then(|entry| entry.as_str().or_else(|| entry.get("id")?.as_str()))
+        .unwrap_or(name)
+}
+
+/// The name `/v1/models` lists for the LoRA `resolved` pins: its served name.
+/// A LoRA without one is known by its source only, which is not published.
+pub(crate) fn served_alias_lora(state: &AppState, resolved: &ResolvedModelSpec) -> Option<String> {
+    let lora = resolved.lora.as_deref()?;
+    let entry = state.model_registry.get_model_info(&resolved.model)?;
+    let options = profile_adapter_options(&entry);
+    let served = options?.get("loadtime")?.get("lora_paths")?.as_object()?;
+    let source = lora_source(options, lora);
+    served
+        .contains_key(lora)
+        .then_some(lora)
+        .or_else(|| {
+            served
+                .keys()
+                .map(String::as_str)
+                .find(|name| lora_source(options, name) == source)
+        })
+        .map(str::to_string)
+}
+
+/// Why a request through an alias that pins a LoRA is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AliasLoraRefusal {
+    /// The caller's field selects another LoRA, or with `null` the base model.
+    Caller(&'static str),
+    /// The profile that would serve the request does not have the LoRA.
+    Profile,
+}
+
+impl AliasLoraRefusal {
+    /// The message for a caller whose field is called `param` on its route. It
+    /// names neither the alias's target nor its LoRA.
+    pub(crate) fn message(self, requested_model: &str, param: &str) -> String {
+        match self {
+            Self::Caller(_) => format!(
+                "'{requested_model}' is an alias that selects its own LoRA adapter; omit '{param}', or name the model itself to choose another"
+            ),
+            Self::Profile => format!(
+                "'{requested_model}' is an alias that selects a LoRA adapter, which the profile that would serve this request does not have"
+            ),
         }
     }
-    (req_bundle, model_name)
+
+    fn response(self, endpoint: &str, requested_model: &str, in_options: bool) -> Response {
+        let param = match self {
+            Self::Caller(field) if in_options => format!("options.{field}"),
+            Self::Caller(field) => field.to_string(),
+            Self::Profile if in_options => "options.profile".to_string(),
+            Self::Profile => "model".to_string(),
+        };
+        endpoint_error_response(
+            endpoint,
+            StatusCode::BAD_REQUEST,
+            err_code::INVALID_REQUEST,
+            oai_type::INVALID_REQUEST,
+            oai_code::INVALID_REQUEST,
+            Some(&param),
+            self.message(requested_model, &param),
+        )
+    }
+}
+
+/// Select the LoRA `resolved` pins in the `options` of an encode, score or
+/// extract request.
+///
+/// The LoRA goes out by its source, also when the caller named it: every
+/// worker resolves the source, and it means the same weights whatever profile
+/// `options` names.
+///
+/// # Errors
+///
+/// The caller selects another LoRA or a profile without this one.
+pub(crate) fn select_alias_lora_option(
+    state: &AppState,
+    resolved: &ResolvedModelSpec,
+    options: &mut serde_json::Map<String, Value>,
+) -> Result<(), AliasLoraRefusal> {
+    let Some(lora) = resolved.lora.as_deref() else {
+        return Ok(());
+    };
+    let entry = state.model_registry.get_model_info(&resolved.model);
+    let adapter_options = entry.as_ref().and_then(profile_adapter_options);
+    let pinned = lora_source(adapter_options, lora);
+    // `options.profile` decides which names a worker allows, not which weights
+    // they mean: the loaded model, the alias's target, maps names to weights.
+    let mut named_in = adapter_options;
+    if let (Some(profile), Some(entry)) = (
+        options.get("profile").and_then(Value::as_str),
+        entry.as_ref(),
+    ) {
+        named_in = entry
+            .profile_configs
+            .get(profile)
+            .and_then(|profile| profile.adapter_options.as_ref());
+        if !named_in.is_some_and(|options| profile_declares_lora(options, pinned, true)) {
+            return Err(AliasLoraRefusal::Profile);
+        }
+    }
+    // Workers read `lora` as a served name first, which can be another LoRA's.
+    if [adapter_options, named_in]
+        .iter()
+        .any(|profile| lora_source(*profile, pinned) != pinned)
+    {
+        return Err(AliasLoraRefusal::Profile);
+    }
+    for field in super::lora::FIELDS {
+        if options.get(field).is_some_and(|value| {
+            value.as_str().map(|name| lora_source(named_in, name)) != Some(pinned)
+        }) {
+            return Err(AliasLoraRefusal::Caller(field));
+        }
+    }
+    for field in super::lora::FIELDS {
+        options.remove(field);
+    }
+    options.insert("lora".to_string(), json!(pinned));
+    Ok(())
+}
+
+/// The LoRA [`select_alias_lora_option`] put in `options`.
+pub(crate) fn selected_lora_source(options: Option<&Value>) -> Option<AliasLoraSource> {
+    let source = options?.get("lora")?.as_str()?;
+    Some(AliasLoraSource(source.to_string()))
+}
+
+/// Select the LoRA `resolved` pins as a generation's `lora_adapter`, where
+/// `null` and an absent field are the same. Generation knows a LoRA by its
+/// served name, so `dispatch_model`, which can be another profile that serves
+/// grammars, must give that name the same weights.
+///
+/// # Errors
+///
+/// The caller selects another LoRA, or `dispatch_model` does not have this one.
+fn select_alias_generate_lora(
+    state: &AppState,
+    resolved: &ResolvedModelSpec,
+    dispatch_model: &str,
+    lora_adapter: &mut Option<String>,
+) -> Result<(), AliasLoraRefusal> {
+    let Some(lora) = resolved.lora.as_deref() else {
+        return Ok(());
+    };
+    let entry = state.model_registry.get_model_info(&resolved.model);
+    let adapter_options = entry.as_ref().and_then(profile_adapter_options);
+    let pinned = lora_source(adapter_options, lora);
+    let serving = state.model_registry.get_model_info(dispatch_model);
+    let serving_options = serving.as_ref().and_then(profile_adapter_options);
+    let serves = serving.is_none()
+        || serving_options.is_some_and(|options| {
+            options
+                .get("loadtime")
+                .and_then(|loadtime| loadtime.get("lora_paths")?.get(lora))
+                .is_some()
+                && lora_source(Some(options), lora) == pinned
+        });
+    if !serves {
+        return Err(AliasLoraRefusal::Profile);
+    }
+    // The names a request uses are those of the profile that serves it.
+    if lora_adapter
+        .as_deref()
+        .is_some_and(|name| lora_source(serving_options, name) != pinned)
+    {
+        return Err(AliasLoraRefusal::Caller("lora_adapter"));
+    }
+    *lora_adapter = Some(lora.to_string());
+    Ok(())
+}
+
+/// Select the LoRA `resolved` pins in a request's work, as if the caller had
+/// named it. `dispatch_model` is the model the work is published for.
+///
+/// # Errors
+///
+/// The caller selects another LoRA, or the serving profile does not have it.
+pub fn select_alias_lora(
+    state: &AppState,
+    resolved: &ResolvedModelSpec,
+    dispatch_model: &str,
+    params: &mut publisher::WorkParams,
+) -> Result<(), AliasLoraRefusal> {
+    if resolved.lora.is_none() {
+        return Ok(());
+    }
+    if let Some(generate) = params.generate.as_mut() {
+        return select_alias_generate_lora(
+            state,
+            resolved,
+            dispatch_model,
+            &mut generate.lora_adapter,
+        );
+    }
+    let mut options = match params.options.take() {
+        Some(Value::Object(options)) => options,
+        _ => serde_json::Map::new(),
+    };
+    let selected = select_alias_lora_option(state, resolved, &mut options);
+    params.options = Some(Value::Object(options));
+    selected
 }
 
 /// Whether `spec` names a configured job/friendly alias, matched exactly as
@@ -15230,10 +15587,10 @@ fn openai_embeddings_dimensions_error(
                 .into_response(),
         );
     };
-    let (model_name, _) = resolve_model_and_bundle(state, model_spec, ext).ok()?;
+    let (resolved, _) = resolve_model_and_bundle(state, model_spec, ext).ok()?;
     let native = state
         .model_registry
-        .get_model_info(&model_name)?
+        .get_model_info(&resolved.model)?
         .info_extras
         .dims
         .get("dense")
@@ -16528,67 +16885,63 @@ mod tests {
     }
 
     #[test]
-    fn test_canonicalize_with_aliases_passes_through_real_model() {
+    fn test_resolve_model_spec_passes_through_real_model() {
         // A real model id resolves directly; aliases are not consulted.
         let aliases = std::collections::HashMap::new();
-        let out =
-            canonicalize_with_aliases(&aliases, "Qwen/Qwen3.5-4B", canon_of("Qwen/Qwen3.5-4B"));
-        assert_eq!(out.as_deref(), Some("Qwen/Qwen3.5-4B"));
+        let out = resolve_model_spec_with_aliases(
+            &aliases,
+            "Qwen/Qwen3.5-4B",
+            canon_of("Qwen/Qwen3.5-4B"),
+        );
+        assert_eq!(out.model, "Qwen/Qwen3.5-4B");
     }
 
     #[test]
-    fn test_canonicalize_with_aliases_resolves_alias_to_target() {
+    fn test_resolve_model_spec_resolves_alias_to_target() {
         // "code" → target, case-insensitive on the alias key; the target is
         // then canonicalised through the registry.
         let mut aliases = std::collections::HashMap::new();
         aliases.insert("code".to_string(), "Qwen/Qwen3.5-4B".to_string());
         let canon = canon_of("Qwen/Qwen3.5-4B");
         assert_eq!(
-            canonicalize_with_aliases(&aliases, "code", &canon).as_deref(),
-            Some("Qwen/Qwen3.5-4B")
+            resolve_model_spec_with_aliases(&aliases, "code", &canon).model,
+            "Qwen/Qwen3.5-4B"
         );
         assert_eq!(
-            canonicalize_with_aliases(&aliases, "CODE", &canon).as_deref(),
-            Some("Qwen/Qwen3.5-4B")
+            resolve_model_spec_with_aliases(&aliases, "CODE", &canon).model,
+            "Qwen/Qwen3.5-4B"
         );
     }
 
     #[test]
-    fn test_canonicalize_with_aliases_target_verbatim_when_registry_empty() {
+    fn test_resolve_model_spec_target_verbatim_when_registry_empty() {
         // Alias target not in the registry → return the target verbatim so the
         // 404 references the resolved model, not the alias.
         let mut aliases = std::collections::HashMap::new();
         aliases.insert("code".to_string(), "Qwen/Qwen3.5-4B".to_string());
         assert_eq!(
-            canonicalize_with_aliases(&aliases, "code", |_| None).as_deref(),
-            Some("Qwen/Qwen3.5-4B")
+            resolve_model_spec_with_aliases(&aliases, "code", |_| None).model,
+            "Qwen/Qwen3.5-4B"
         );
     }
 
     #[test]
-    fn test_canonicalize_with_aliases_resolves_sie_safe_target() {
+    fn test_resolve_model_spec_resolves_sie_safe_target() {
         // An alias target stored in the SIE-safe "__" form resolves to the
         // slash form via resolve_path_model_id, not just bare canonicalize.
         let mut aliases = std::collections::HashMap::new();
         aliases.insert("code".to_string(), "Qwen__Qwen3.5-4B".to_string());
         assert_eq!(
-            canonicalize_with_aliases(&aliases, "code", canon_of("Qwen/Qwen3.5-4B")).as_deref(),
-            Some("Qwen/Qwen3.5-4B")
+            resolve_model_spec_with_aliases(&aliases, "code", canon_of("Qwen/Qwen3.5-4B")).model,
+            "Qwen/Qwen3.5-4B"
         );
-    }
-
-    #[test]
-    fn test_canonicalize_with_aliases_unknown_falls_through() {
-        // Neither a real model nor a configured alias → None (normal 404 path).
-        let aliases = std::collections::HashMap::new();
-        assert_eq!(canonicalize_with_aliases(&aliases, "nope", |_| None), None);
     }
 
     #[test]
     fn test_resolve_model_spec_real_model_no_bundle() {
         // A real model id resolves directly; aliases not consulted, no bundle.
         let aliases = std::collections::HashMap::new();
-        let (bundle, model) = resolve_model_spec_with_aliases(
+        let ResolvedModelSpec { bundle, model, .. } = resolve_model_spec_with_aliases(
             &aliases,
             "Qwen/Qwen3.5-4B",
             canon_of("Qwen/Qwen3.5-4B"),
@@ -16601,7 +16954,7 @@ mod tests {
     fn test_resolve_model_spec_caller_bundle_preserved() {
         // An explicit `bundle:/model` request keeps its bundle.
         let aliases = std::collections::HashMap::new();
-        let (bundle, model) = resolve_model_spec_with_aliases(
+        let ResolvedModelSpec { bundle, model, .. } = resolve_model_spec_with_aliases(
             &aliases,
             "bf16:/Qwen/Qwen3.5-4B",
             canon_of("Qwen/Qwen3.5-4B"),
@@ -16616,7 +16969,7 @@ mod tests {
         // routes to that (BF16) bundle while resolving the base model.
         let mut aliases = std::collections::HashMap::new();
         aliases.insert("sql".to_string(), "bf16:/Qwen/Qwen3.6-27B".to_string());
-        let (bundle, model) =
+        let ResolvedModelSpec { bundle, model, .. } =
             resolve_model_spec_with_aliases(&aliases, "sql", canon_of("Qwen/Qwen3.6-27B"));
         assert_eq!(bundle, "bf16");
         assert_eq!(model, "Qwen/Qwen3.6-27B");
@@ -16629,7 +16982,7 @@ mod tests {
         // the alias target unless the target already names a concrete profile.
         let mut aliases = std::collections::HashMap::new();
         aliases.insert("sql".to_string(), "bf16:/Qwen/Qwen3.6-27B".to_string());
-        let (bundle, model) = resolve_model_spec_with_aliases(
+        let ResolvedModelSpec { bundle, model, .. } = resolve_model_spec_with_aliases(
             &aliases,
             "sql:rtx-pro-6000",
             canon_of("Qwen/Qwen3.6-27B:rtx-pro-6000"),
@@ -16642,7 +16995,7 @@ mod tests {
     fn test_resolve_model_spec_empty_alias_profile_suffix_does_not_fallback() {
         let mut aliases = std::collections::HashMap::new();
         aliases.insert("sql".to_string(), "bf16:/Qwen/Qwen3.6-27B".to_string());
-        let (bundle, model) =
+        let ResolvedModelSpec { bundle, model, .. } =
             resolve_model_spec_with_aliases(&aliases, "sql:", canon_of("Qwen/Qwen3.6-27B"));
         assert_eq!(bundle, "");
         assert_eq!(model, "sql:");
@@ -16655,7 +17008,7 @@ mod tests {
             "sql".to_string(),
             "bf16:/Qwen/Qwen3.6-27B:bf16-sql".to_string(),
         );
-        let (bundle, model) = resolve_model_spec_with_aliases(
+        let ResolvedModelSpec { bundle, model, .. } = resolve_model_spec_with_aliases(
             &aliases,
             "sql:rtx-pro-6000",
             canon_of("Qwen/Qwen3.6-27B:bf16-sql"),
@@ -16673,7 +17026,7 @@ mod tests {
             "code".to_string(),
             "Qwen/Qwen3-4B-Instruct-2507".to_string(),
         );
-        let (bundle, model) = resolve_model_spec_with_aliases(
+        let ResolvedModelSpec { bundle, model, .. } = resolve_model_spec_with_aliases(
             &aliases,
             "CODE",
             canon_of("Qwen/Qwen3-4B-Instruct-2507"),
@@ -16688,7 +17041,7 @@ mod tests {
         // bundle (the model still resolves through the alias).
         let mut aliases = std::collections::HashMap::new();
         aliases.insert("sql".to_string(), "bf16:/Qwen/Qwen3.6-27B".to_string());
-        let (bundle, model) =
+        let ResolvedModelSpec { bundle, model, .. } =
             resolve_model_spec_with_aliases(&aliases, "fp8:/sql", canon_of("Qwen/Qwen3.6-27B"));
         assert_eq!(bundle, "fp8");
         assert_eq!(model, "Qwen/Qwen3.6-27B");
@@ -16699,7 +17052,7 @@ mod tests {
         // The alias target's model portion may use the SIE-safe `__` form.
         let mut aliases = std::collections::HashMap::new();
         aliases.insert("sql".to_string(), "bf16:/Qwen__Qwen3.6-27B".to_string());
-        let (bundle, model) =
+        let ResolvedModelSpec { bundle, model, .. } =
             resolve_model_spec_with_aliases(&aliases, "sql", canon_of("Qwen/Qwen3.6-27B"));
         assert_eq!(bundle, "bf16");
         assert_eq!(model, "Qwen/Qwen3.6-27B");
@@ -16709,7 +17062,8 @@ mod tests {
     fn test_resolve_model_spec_unknown_passthrough_no_bundle() {
         // Neither a real model nor an alias → verbatim model, no bundle (404 path).
         let aliases = std::collections::HashMap::new();
-        let (bundle, model) = resolve_model_spec_with_aliases(&aliases, "nope", |_| None);
+        let ResolvedModelSpec { bundle, model, .. } =
+            resolve_model_spec_with_aliases(&aliases, "nope", |_| None);
         assert_eq!(bundle, "");
         assert_eq!(model, "nope");
     }
@@ -20585,7 +20939,7 @@ mod tests {
         let (model, _bundle) =
             resolve_model_and_bundle(&state, "vendor/served", &axum::http::Extensions::new())
                 .expect("an allowed model still resolves");
-        assert_eq!(model, "vendor/served");
+        assert_eq!(model.model, "vendor/served");
     }
 
     #[tokio::test]

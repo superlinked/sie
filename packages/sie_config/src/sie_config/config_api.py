@@ -23,6 +23,7 @@ from sie_config.model_registry import (
     ModelRegistry,
     ProfileConflictError,
     parse_model_spec,
+    selectable_loras,
     undeclared_upstreams,
     validate_routing_config,
 )
@@ -50,6 +51,11 @@ _MODEL_ID_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._/:@-]*$")
 # ':profile' and a '__' path spelling on the requested name, so neither may
 # appear in the alias itself.
 _ALIAS_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._/-]*$")
+# Separates the LoRA from the model spec in an alias target. '?' cannot occur in
+# a model id, so a gateway that predates it finds no such model and answers 404
+# instead of serving the model without the LoRA.
+_ALIAS_LORA_SEPARATOR = "?lora="
+_ALIAS_LORA_PATTERN = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9._/-]*$")
 _MAX_ALIAS_LENGTH = 256
 _MAX_ALIAS_BODY_BYTES = 65_536
 _MAX_ALIASES = 1024
@@ -1179,7 +1185,7 @@ async def replace_model(request: Request, model_id: str) -> Response:
                 ) from e
             written_profiles = config.get("profiles") or {}
             _reject_undeclared_upstreams(config["sie_id"], written_profiles, written_profiles)
-            broken_aliases = _aliases_broken_by_profiles(model_registry, aliases, model_id, config)
+            broken_aliases = _aliases_broken_by_replacement(model_registry, aliases, model_id, config)
             if broken_aliases:
                 raise HTTPException(
                     status_code=409,
@@ -1187,7 +1193,7 @@ async def replace_model(request: Request, model_id: str) -> Response:
                         "error": "model_aliased",
                         "model_id": model_id,
                         "aliases": broken_aliases,
-                        "message": "The replacement drops profiles these aliases target; move them first.",
+                        "message": "The replacement drops profiles or LoRAs these aliases target; move them first.",
                     },
                 )
 
@@ -1582,6 +1588,12 @@ def _reject_alias_shadowing(aliases: dict[str, str], model_id: str) -> None:
         )
 
 
+def _split_alias_target(target: str) -> tuple[str, str | None]:
+    """The model spec of an alias target and the LoRA it selects, if any."""
+    spec, separator, lora = target.partition(_ALIAS_LORA_SEPARATOR)
+    return spec, lora if separator else None
+
+
 def _alias_profile(model_registry: ModelRegistry, model_id: str, name: str) -> str | None:
     """The profile of ``model_id`` that the target model name ``name`` selects, if it selects one.
 
@@ -1601,7 +1613,7 @@ def _aliases_targeting(model_registry: ModelRegistry, aliases: dict[str, str], m
     found = {}
     for alias, target in aliases.items():
         try:
-            _bundle, model_name = parse_model_spec(target)
+            _bundle, model_name = parse_model_spec(_split_alias_target(target)[0])
         except ValueError:
             continue
         if model_name.lower() == model_id.lower() or _alias_profile(model_registry, model_id, model_name):
@@ -1609,25 +1621,25 @@ def _aliases_targeting(model_registry: ModelRegistry, aliases: dict[str, str], m
     return found
 
 
-def _aliases_broken_by_profiles(
+def _aliases_broken_by_replacement(
     model_registry: ModelRegistry, aliases: dict[str, str], model_id: str, config: dict[str, Any]
 ) -> list[str]:
-    """Aliases that target a profile of ``model_id`` that ``config`` no longer declares.
+    """Aliases that target a profile of ``model_id``, or a LoRA of it, that ``config`` no longer declares.
 
     A bare ``model_id`` target routes through the ``default`` profile.
     """
     profile_names = [str(name) for name in (config.get("profiles") or {})]
-    declared = {name.lower() for name in profile_names}
+    declared = {name.lower(): name for name in profile_names}
     broken = []
     for alias, target in _aliases_targeting(model_registry, aliases, model_id).items():
-        name = parse_model_spec(target)[1]
+        spec, lora = _split_alias_target(target)
+        name = parse_model_spec(spec)[1]
         if name.lower() == model_id.lower():
             # The bare id routes only through the profile named exactly `default`.
-            if "default" not in profile_names:
-                broken.append(alias)
-            continue
-        profile = _alias_profile(model_registry, model_id, name)
-        if profile is not None and profile not in declared:
+            profile = "default" if "default" in profile_names else None
+        else:
+            profile = declared.get(_alias_profile(model_registry, model_id, name) or "")
+        if profile is None or (lora is not None and lora not in selectable_loras(config, profile)):
             broken.append(alias)
     return sorted(broken)
 
@@ -1643,8 +1655,9 @@ def _validate_alias_target(model_registry: ModelRegistry, alias: str, target: st
                 "message": f"'{alias}' is a model id; a model id always resolves before an alias.",
             },
         )
+    spec, lora = _split_alias_target(target)
     try:
-        bundle_override, model_name = parse_model_spec(target)
+        bundle_override, model_name = parse_model_spec(spec)
     except ValueError as e:
         raise HTTPException(
             status_code=400,
@@ -1671,6 +1684,28 @@ def _validate_alias_target(model_registry: ModelRegistry, alias: str, target: st
                 "message": str(e),
             },
         ) from e
+    if lora is not None:
+        _validate_alias_lora(model_registry, target, model_name, lora)
+
+
+def _validate_alias_lora(model_registry: ModelRegistry, target: str, model_name: str, lora: str) -> None:
+    """Refuse a LoRA that requests to the alias's target could not select."""
+    model_id = model_registry.get_catalog_model_name(model_name)
+    if model_name.lower() == model_id.lower():
+        profile = "default"
+    else:
+        (profile,) = model_registry.get_route_profile_names(model_name)
+    selectable = selectable_loras(model_registry.get_full_config(model_id) or {}, profile)
+    if lora not in selectable or not _ALIAS_LORA_PATTERN.fullmatch(lora):
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "alias_lora_not_declared",
+                "target": target,
+                "lora_adapters": sorted(name for name in selectable if _ALIAS_LORA_PATTERN.fullmatch(name)),
+                "message": f"Profile '{profile}' of model '{model_id}' declares no LoRA '{lora}' an alias can select.",
+            },
+        )
 
 
 @router.get("/aliases")
@@ -1753,7 +1788,8 @@ async def put_alias(request: Request, alias: str) -> Response:
 
     The body is a YAML or JSON mapping with one key, ``target``: a model id, a
     ``model:profile`` variant or a ``bundle:/model`` spec that resolves in the
-    catalog. Writing the current target again is a no-op that keeps the epoch.
+    catalog, optionally followed by ``?lora=<name>`` for a LoRA that its profile
+    declares. Writing the current target again is a no-op that keeps the epoch.
     """
     _check_write_auth(request)
     return await _audited_alias_write(request, alias, "config.put_alias", _put_alias(request, alias))

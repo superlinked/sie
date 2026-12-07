@@ -2746,6 +2746,10 @@ pub struct ModelInfoWire {
     // documentation type — nothing deserializes it — so requiring the field
     // cannot break parsing of an older payload.
     pub aliases: Vec<String>,
+    /// The LoRA adapter that each alias in ``aliases`` selects, by alias.
+    /// Omitted when none of them selects one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias_loras: Option<std::collections::HashMap<String, String>>,
 }
 
 /// Routing summary on a ``GET /v1/models`` entry.
@@ -2946,6 +2950,9 @@ pub struct ResolveConfigResponse {
     pub resolved_bundle: String,
     pub compatible_bundles: Vec<String>,
     pub profiles: Vec<String>,
+    /// The LoRA adapter the requested alias selects. Omitted otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lora: Option<String>,
 }
 
 // Native media bytes (`ImageInput` / `AudioInput` / `VideoInput` /

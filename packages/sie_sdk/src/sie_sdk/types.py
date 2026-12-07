@@ -498,6 +498,9 @@ class ModelInfo(TypedDict, total=False):
     routing: ModelRouting
     """Routing policy and upstream kind, e.g. ``policy="remote_only"`` for a model served by an upstream."""
 
+    alias_loras: dict[str, str]
+    """The LoRA adapter each of ``aliases`` selects, by alias; absent when none of them selects one."""
+
     aliases: list[str]
     """Short task-tier names resolving to this model, e.g. ``["rerank-fast"]``.
 
