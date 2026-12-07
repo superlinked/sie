@@ -1,5 +1,52 @@
 # Changelog
 
+## [0.11.7](https://github.com/superlinked/sie/compare/v0.11.6...v0.11.7) (2026-12-07)
+
+
+### Features
+
+* **config:** let a model alias select one of its target's LoRA adapters ([#1165](https://github.com/superlinked/sie/issues/1165)) ([a57c927](https://github.com/superlinked/sie/commit/a57c927ec347fbd1f258ec510c702e62be0c07b2))
+* **config:** publish a model version and roll it back through runtime aliases ([#1120](https://github.com/superlinked/sie/issues/1120)) ([ab0975c](https://github.com/superlinked/sie/commit/ab0975c0a226f1c41830e45ce585d4bda96cf163))
+* **decisions:** active labels per label-token LoRA slot and exclusive classification ([#1154](https://github.com/superlinked/sie/issues/1154)) ([8f15433](https://github.com/superlinked/sie/commit/8f1543301bfdb8f3cdae7a25fe0f4b81fd52c1d8))
+* **decisions:** in-process Qwen3.5 label-token adapter with mixed LoRA slots ([#1142](https://github.com/superlinked/sie/issues/1142)) ([f5a41e8](https://github.com/superlinked/sie/commit/f5a41e8cc6733a295b9b4fa6cafa4886fa350190))
+* **decisions:** one-pass label-token decision adapter on the SGLang lane ([#1122](https://github.com/superlinked/sie/issues/1122)) ([49bb710](https://github.com/superlinked/sie/commit/49bb71021e12bcd666aa2a607531dee1de7d5229))
+* **decisions:** segments, batched inputs and a version id for fixed-question models ([#1123](https://github.com/superlinked/sie/issues/1123)) ([755ae4f](https://github.com/superlinked/sie/commit/755ae4f18b8157f97fbbd5eb855a2c168613d5cd))
+* **decisions:** select a LoRA per request on the SGLang decision lane ([#1124](https://github.com/superlinked/sie/issues/1124)) ([f3a2f52](https://github.com/superlinked/sie/commit/f3a2f521f079c11bfca4f6483b0cb156dd8d9f42))
+* **decisions:** version, calibration and segments per LoRA slot in the in-process label-token adapter ([#1159](https://github.com/superlinked/sie/issues/1159)) ([70f3f73](https://github.com/superlinked/sie/commit/70f3f73db7623db53e17a5f563e951120fdc27cd))
+* **gateway,server:** add OpenAI-compatible POST /v1/audio/speech ([#1102](https://github.com/superlinked/sie/issues/1102)) ([3fe6a67](https://github.com/superlinked/sie/commit/3fe6a672b8478f72526c6638a32e325ab974b6a9))
+* **helm:** add AWS l40s and rtx-pro-6000 machine profiles ([#1118](https://github.com/superlinked/sie/issues/1118)) ([8fd37b3](https://github.com/superlinked/sie/commit/8fd37b3494a2acefcb2ecf051aa834371a3559cf))
+* **models:** add hyper3labs/hyper3-embed-deu on a transformers 5 dense adapter ([#1158](https://github.com/superlinked/sie/issues/1158)) ([2952ed7](https://github.com/superlinked/sie/commit/2952ed708312b218413bfe50701d90311234ccf8))
+* **server,sidecar:** mix LoRAs in one batch for adapters that select LoRA per request ([#1121](https://github.com/superlinked/sie/issues/1121)) ([aa1153b](https://github.com/superlinked/sie/commit/aa1153b3e51e454d18ce9b34be5f2be4cdd3ecf5))
+* **server:** add Qwen4-35B-A3B-FP8 generation config and qwen4 reasoning format ([#1157](https://github.com/superlinked/sie/issues/1157)) ([cb52a2e](https://github.com/superlinked/sie/commit/cb52a2ea91f72fb03a7104a32fe831f4d3a41084))
+* **server:** move the sglang-cu130 bundle to SGLang 1.0.0 ([#1125](https://github.com/superlinked/sie/issues/1125)) ([2742710](https://github.com/superlinked/sie/commit/2742710e723a12b48813643fdee0616dda5eb560))
+
+
+### Bug Fixes
+
+* **decisions:** keep a shared mixed-LoRA call within one forward's limits ([#1140](https://github.com/superlinked/sie/issues/1140)) ([c281a4d](https://github.com/superlinked/sie/commit/c281a4d5b75f3c51d29e24cc91b8f9b207e149ca))
+* **deps:** bump serde_json to 1.0.157 ([#1160](https://github.com/superlinked/sie/issues/1160)) ([20c0022](https://github.com/superlinked/sie/commit/20c002200407d063fff313398f1a3ca153099e21))
+* **deps:** bump yanked pin-project-lite to 0.2.19 ([#1106](https://github.com/superlinked/sie/issues/1106)) ([f253220](https://github.com/superlinked/sie/commit/f25322056ef1f9959c61f0a40c00352af87dd938))
+* **gateway:** pass the worker's Retry-After hint through for LORA_LOADING ([#1146](https://github.com/superlinked/sie/issues/1146)) ([57d72d7](https://github.com/superlinked/sie/commit/57d72d7ce6093c8e13d932898ccc7dab325807be))
+* **images:** pin sie-config and sie-mcp dependencies to uv.lock ([#1129](https://github.com/superlinked/sie/issues/1129)) ([ca8bfc5](https://github.com/superlinked/sie/commit/ca8bfc51d57bd13fc61f46533e02f6c6e19f187a))
+* **images:** pin the sie-server venv OpenTelemetry packages to uv.lock ([#1130](https://github.com/superlinked/sie/issues/1130)) ([fe12de7](https://github.com/superlinked/sie/commit/fe12de7b48fea676abb0873fc1cadac5ceb92e87))
+* **kokoro:** refuse unreadable and unspeakable text per item ([#1156](https://github.com/superlinked/sie/issues/1156)) ([fb5ef8e](https://github.com/superlinked/sie/commit/fb5ef8e1642b7067f80acc4b629a16b0539ba049))
+* **server:** fail a load at once when SGLang refuses a startup LoRA ([#1128](https://github.com/superlinked/sie/issues/1128)) ([ba97549](https://github.com/superlinked/sie/commit/ba97549d3648eb0cb71d717a025a2da3ef8e47e3))
+* **sidecar:** let local-ingest batches run as long as their caller waits ([#1166](https://github.com/superlinked/sie/issues/1166)) ([2cae32b](https://github.com/superlinked/sie/commit/2cae32b8a113288205f96772c37ee35c38c6cca4))
+
+
+### Performance Improvements
+
+* **decisions:** answer a mixed-LoRA batch in one engine call ([#1138](https://github.com/superlinked/sie/issues/1138)) ([ac076a8](https://github.com/superlinked/sie/commit/ac076a836801f9b8101a9f7abd691fd6e50bb3a6))
+* **decisions:** label-token warm-up ends with overlapping engine calls of varied row lengths ([#1147](https://github.com/superlinked/sie/issues/1147)) ([200225d](https://github.com/superlinked/sie/commit/200225da974dec7254fa27733823d2f7f628e946))
+* **decisions:** tokenize decision items once, through the fast tokenizer backend ([#1141](https://github.com/superlinked/sie/issues/1141)) ([7967686](https://github.com/superlinked/sie/commit/7967686e530f48aa2710c299ce4c843364d376ff))
+* **kokoro:** skip cuDNN autotuning in Kokoro's convolutions ([#1105](https://github.com/superlinked/sie/issues/1105)) ([6f27353](https://github.com/superlinked/sie/commit/6f273530817fb15355f60703a2929d55a1ee8d3f))
+* **kokoro:** warm up the adapter at load time ([#1107](https://github.com/superlinked/sie/issues/1107)) ([f276b49](https://github.com/superlinked/sie/commit/f276b495243b05f22f2b95a21719400fd47cdfd3))
+* **server,sidecar:** keep the serving heap out of full GC and let label-token items share engine calls ([#1127](https://github.com/superlinked/sie/issues/1127)) ([8035316](https://github.com/superlinked/sie/commit/8035316e4951a700fe48f5c3f8d0d60245bc8ec2))
+* **sidecar:** admit the batches in flight and the next one by default ([#1132](https://github.com/superlinked/sie/issues/1132)) ([b954a02](https://github.com/superlinked/sie/commit/b954a021f623c7d075340b64ba5c7dce963de395))
+* **sidecar:** do not hold batches open for an engine-batched backend ([#1133](https://github.com/superlinked/sie/issues/1133)) ([b456056](https://github.com/superlinked/sie/commit/b4560561b2963a636221b9cf44fa8056c879225a))
+* **sidecar:** raise the default batch item cap from 12 to 32 ([#1144](https://github.com/superlinked/sie/issues/1144)) ([db85a20](https://github.com/superlinked/sie/commit/db85a208c5c66081a2972c07faaaae45d27eef79))
+* **sidecar:** widen pull-loop admission for engine-batched backends ([#1131](https://github.com/superlinked/sie/issues/1131)) ([1e6e77d](https://github.com/superlinked/sie/commit/1e6e77d005c14c3a5d7cd7f70feaf36517969975))
+
 ## [0.11.6](https://github.com/superlinked/sie/compare/v0.11.5...v0.11.6) (2026-12-02)
 
 
