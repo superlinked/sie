@@ -16,6 +16,7 @@ from pydantic import ValidationError
 from sie_server.adapters._base_adapter import BaseAdapter
 from sie_server.adapters._generation_base import GenerationAdapter, GenerationChunk
 from sie_server.adapters._spec import AdapterSpec
+from sie_server.api.systemone import FIXED_QUESTION_ADAPTERS
 from sie_server.config.model import ModelConfig
 from sie_server.config.routing import (
     fixed_question_fallback_refusal,
@@ -472,10 +473,11 @@ def test_queue_worker_accepts_hybrid_numerical_routing_without_evidence(
     assert numerical_evidence_refusal(config, device=None) == "hybrid execution device is ambiguous"
 
 
-def test_a_fixed_question_model_cannot_fall_back() -> None:
+@pytest.mark.parametrize("adapter_path", sorted(FIXED_QUESTION_ADAPTERS))
+def test_a_fixed_question_model_cannot_fall_back(adapter_path: str) -> None:
     labels = {"spam": " A", "harassment": " B"}
     fixed = {
-        "adapter_path": "sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter",
+        "adapter_path": adapter_path,
         "max_batch_tokens": 8192,
         "adapter_options": {"loadtime": {"prompt_template": "Message: {text}\nLabel:", "labels": labels}},
     }

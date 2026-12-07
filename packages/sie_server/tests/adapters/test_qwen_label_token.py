@@ -1,20 +1,33 @@
 """The in-process label-token adapter's LoRA slots, leases and shared forwards, against a recording engine."""
 
+import asyncio
 import contextlib
 import json
+import shutil
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
+import httpx
+import msgpack
 import pytest
 import torch
+from fastapi import FastAPI
 from safetensors.torch import save_file
 from sie_server.adapters import _qwen3_5_fast as fast
 from sie_server.adapters.decision import qwen_label_token
 from sie_server.adapters.decision.qwen_label_token import QwenLabelTokenAdapter
 from sie_server.adapters.lora import LoraUnavailableError
+from sie_server.api import decisions, systemone
+from sie_server.config.model import ModelConfig
 from sie_server.core.loader import reject_unknown_loadtime_options
+from sie_server.core.model_loader import LoadedLora, LoadedModel
+from sie_server.core.registry import ModelRegistry
+from sie_server.core.worker import ModelWorker, WorkerConfig
 from sie_server.core.worker.model_worker import _per_request_lora_limit
+from sie_server.ipc_types import ExtractBatchItem, ProcessExtractBatchRequest
+from sie_server.queue_executor import QueueExecutor
 from sie_server.types.inputs import InvalidInputError, Item
 from sie_server.types.responses import ErrorCode
 from tokenizers import Tokenizer, models, pre_tokenizers
@@ -399,7 +412,9 @@ def test_an_adapter_head_needs_both_of_its_files(cuda_free, checkpoint, tmp_path
     assert engine.m.placed == {}
 
 
-def test_a_lora_is_fetched_with_its_head_at_its_revision(cuda_free, checkpoint, tmp_path, monkeypatch):
+def test_a_lora_is_fetched_with_its_head_and_scoring_config_at_its_revision(
+    cuda_free, checkpoint, tmp_path, monkeypatch
+):
     adapter, _, sources = loaded(checkpoint, tmp_path)
     fetched = []
 
@@ -409,8 +424,9 @@ def test_a_lora_is_fetched_with_its_head_at_its_revision(cuda_free, checkpoint, 
 
     monkeypatch.setattr(qwen_label_token, "resolve_lora_source", resolve)
 
+    adapter._lora_revisions[str(sources["a"])] = "a" * 40
     assert adapter.fetch_lora("a") == str(sources["a"])
-    assert fetched == [(str(sources["a"]), None, ("head.pt", "label_tokens.json"))]
+    assert fetched == [(str(sources["a"]), "a" * 40, ("head.pt", "label_tokens.json", "decision_config.json"))]
 
 
 def test_eviction_waits_for_calls_that_hold_the_lora_and_refuses_new_ones(cuda_free, checkpoint, tmp_path):
@@ -994,3 +1010,553 @@ def test_a_calibrated_exclusive_choice_is_rescaled_to_sum_to_one():
     assert [sum(row) for row in (rescaled.double() > 0.5).tolist()] == [1, 1, 1]
     assert torch.equal(plain.probabilities(logits, out), plain.probabilities(logits.masked_fill(out, float("-inf"))))
     assert torch.equal(three.probabilities(logits), three.probabilities(logits.masked_fill(every, float("-inf"))))
+
+
+def scoring_config(directory, version, **fields):
+    config = {"format_id": "label-token-scoring-v1", "version": version, **fields}
+    (directory / "decision_config.json").write_text(json.dumps(config))
+
+
+def with_weights(directory):
+    """The two files a LoRA source must ship; the recording engine reads neither."""
+    for name in ("adapter_config.json", "adapter_model.safetensors"):
+        (directory / name).touch()
+
+
+@pytest.fixture
+def versioned(checkpoint, tmp_path, cuda_free, monkeypatch):
+    """A copy of the checkpoint for a scoring config of its own."""
+    directory = tmp_path / "base"
+    shutil.copytree(checkpoint, directory)
+    monkeypatch.setattr(qwen_label_token, "resolve_checkpoint", lambda *args, **kwargs: directory)
+    return directory
+
+
+def in_segment(texts, *segments):
+    return [
+        Item(text=text, metadata=None if segment is None else {"segment": segment})
+        for text, segment in zip(texts, segments, strict=True)
+    ]
+
+
+def ask(adapter, items, lora=None, names=tuple(THREE_LABELS)):
+    schema = {name: {"type": "noul"} for name in names}
+    return adapter.extract(items, output_schema=schema, options=None if lora is None else {"lora": lora})
+
+
+def calibrated(p, scale, bias):
+    return torch.sigmoid(scale * torch.logit(torch.tensor(p, dtype=torch.float64)) + bias).item()
+
+
+def test_the_base_checkpoints_scoring_config_applies_to_rows_without_a_lora(versioned, tmp_path):
+    scoring_config(
+        versioned,
+        "base-v1",
+        calibration={"spam": {"scale": 0.5, "bias": -0.25}},
+        segments={"chat": ["harassment", "spam"], "comment": list(THREE_LABELS)},
+    )
+    adapter, engine, _ = loaded(versioned, tmp_path, labels=THREE_LABELS)
+
+    chat, comment = ask(adapter, in_segment(TEXTS[:2], "chat", "comment")).data
+
+    raw = raw_logits(adapter, engine, TEXTS[:2], -1)
+    assert chat["violence"] == {"type": "not_applicable", "version": "base-v1"}
+    for answers, row, active in [(chat, raw[:1], [0, 1, 3]), (comment, raw[1:], [0, 1, 2, 3])]:
+        want = expected(row, active)[0].tolist()
+        assert answers["spam"]["noul"] == pytest.approx(calibrated(want[0], 0.5, -0.25), abs=1e-6)
+        assert answers["harassment"]["noul"] == pytest.approx(want[1], abs=1e-6)
+        assert {answer["version"] for answer in answers.values()} == {"base-v1"}
+
+
+def test_a_lora_without_a_scoring_config_inherits_nothing_from_the_base_checkpoints(versioned, checkpoint, tmp_path):
+    plain, _, sources = loaded(checkpoint, tmp_path, labels=THREE_LABELS)
+    attach(plain, sources, "a")
+    items = [Item(text=text) for text in TEXTS]
+    today = plain.extract(items, output_schema=SCHEMA, options={"lora": "a"})
+    scoring_config(versioned, "base-v1", calibration={"spam": {"scale": 0.5}}, segments={"chat": ["spam"]})
+    adapter, _, _ = loaded(versioned, tmp_path, labels=THREE_LABELS)
+    attach(adapter, sources, "a")
+
+    output = adapter.extract(items, output_schema=SCHEMA, options={"lora": "a"})
+
+    assert output == today
+    assert all(
+        set(answer) == {"type", "noul", "answer", "confidence"} for row in output.data for answer in row.values()
+    )
+    refused = ask(adapter, in_segment(TEXTS[:1], "chat"), lora="a")
+    assert refused.errors[0].message == "This model has no segments; omit segment"
+    assert refused.data[0]["spam"]["param"] == "segment"
+    assert "version" not in refused.data[0]["spam"]
+
+
+def test_one_forward_scores_each_slot_with_its_own_version_calibration_and_segments(versioned, tmp_path):
+    scoring_config(versioned, "base-v1", segments={"chat": ["spam", "violence"]})
+    adapter, engine, sources = loaded(versioned, tmp_path, labels=THREE_LABELS)
+    spam, harassment, _, none = adapter._label_ids
+    scoring_config(sources["a"], "a-v1", calibration={"spam": {"scale": 2.0}}, segments={"chat": ["spam", "violence"]})
+    with_head(adapter, sources["a"], [spam, harassment, none])
+    scoring_config(
+        sources["b"],
+        "b-v7",
+        calibration={"spam": {"scale": 0.5, "bias": 1.0}},
+        segments={"mail": ["spam"], "chat": ["harassment", "spam"]},
+    )
+    attach(adapter, sources, "a", "b", "c")
+    asked = [
+        ("a", in_segment(TEXTS[:2], "chat", "chat")),
+        ("b", in_segment(TEXTS, "chat", "mail", "chat")),
+        ("c", in_segment(TEXTS[:1], None)),
+        (None, in_segment(TEXTS[1:], "chat", "chat")),
+    ]
+
+    def groups():
+        schema = {name: {"type": "noul"} for name in THREE_LABELS}
+        return [
+            {"items": list(items), "output_schema": schema, "options": None if lora is None else {"lora": lora}}
+            for lora, items in asked
+        ]
+
+    solo = [adapter.extract(**group) for group in groups()]
+    engine.calls.clear()
+    batch = groups()
+    adapter.prime_extract_groups(batch)
+    primed = [adapter.extract(**group) for group in batch]
+
+    assert len(engine.calls) == 1
+    assert primed == solo
+    versions = [{answer.get("version") for row in output.data for answer in row.values()} for output in primed]
+    assert versions == [{"a-v1"}, {"b-v7"}, {None}, {"base-v1"}]
+    from_a, from_b, from_c, from_base = (output.data for output in primed)
+    slots = {name: adapter._lora_slots[str(sources[name])] for name in "abc"}
+    for answers, raw in zip(from_a, raw_logits(adapter, engine, TEXTS[:2], slots["a"]), strict=True):
+        # In the segment and not scored by the adapter: 0. Outside the segment: not applicable.
+        assert answers["spam"]["noul"] == pytest.approx(calibrated(expected(raw[None], [0, 3])[0, 0].item(), 2.0, 0.0))
+        assert (answers["violence"]["noul"], answers["harassment"]["type"]) == (0.0, "not_applicable")
+    for answers, raw, active in zip(
+        from_b, raw_logits(adapter, engine, TEXTS, slots["b"]), ([0, 1, 3], [0, 3], [0, 1, 3]), strict=True
+    ):
+        want = expected(raw[None], active)[0].tolist()
+        assert answers["spam"]["noul"] == pytest.approx(calibrated(want[0], 0.5, 1.0), abs=1e-6)
+        assert answers["violence"]["type"] == "not_applicable"
+        assert (answers["harassment"].get("noul") is None) is (active == [0, 3])
+    want = expected(raw_logits(adapter, engine, TEXTS[:1], slots["c"]), [0, 1, 2, 3])[0].tolist()
+    assert [from_c[0][name]["noul"] for name in THREE_LABELS] == pytest.approx(want[:3], abs=1e-6)
+    for answers, raw in zip(from_base, raw_logits(adapter, engine, TEXTS[1:], -1), strict=True):
+        want = expected(raw[None], [0, 2, 3])[0].tolist()
+        assert [answers["spam"]["noul"], answers["violence"]["noul"]] == pytest.approx([want[0], want[2]], abs=1e-6)
+        assert answers["harassment"] == {"type": "not_applicable", "version": "base-v1"}
+
+
+def test_a_config_without_calibration_keeps_the_profiles_or_raw_probabilities(cuda_free, checkpoint, tmp_path):
+    raw, _, sources = loaded(checkpoint, tmp_path)
+    scoring_config(sources["a"], "a-v1")
+    attach(raw, sources, "a")
+    profile, _, _ = loaded(checkpoint, tmp_path, calibration={"spam": {"scale": 2.0, "bias": 0.5}})
+    attach(profile, sources, "a")
+
+    for adapter in (raw, profile):
+        with_file = score(adapter, TEXTS[:1], lora="a")[0]
+        slot = adapter._lora_slots[str(sources["a"])]
+        p = expected(raw_logits(adapter, adapter._engine, TEXTS[:1], slot), [0, 1, 2])[0, 0].item()
+        assert with_file["q0"]["noul"] == pytest.approx(p if adapter is raw else calibrated(p, 2.0, 0.5), abs=1e-6)
+        assert with_file["q0"]["version"] == "a-v1"
+
+
+def test_labels_given_as_token_ids_need_no_scoring_config(cuda_free, checkpoint, tmp_path):
+    by_text, _, sources = loaded(checkpoint, tmp_path)
+    ids = by_text._label_ids
+    by_id, _, _ = loaded(checkpoint, tmp_path, labels={"c0": ids[0], "c1": ids[1]}, none_label=ids[2])
+    for adapter in (by_text, by_id):
+        with_head(adapter, sources["a"])
+        attach(adapter, sources, "a")
+    schema = {"q0": {"type": "noul", "name": "c0"}, "q1": {"type": "noul", "name": "c1"}}
+    items = [Item(text=text) for text in TEXTS]
+
+    for options in (None, {"lora": "a"}):
+        named = by_text.extract(items, output_schema=SCHEMA, options=options)
+        assert by_id.extract(items, output_schema=schema, options=options) == named
+        assert "version" not in named.data[0]["q0"]
+
+
+def test_a_refused_input_keeps_its_place_and_answers_with_the_version_of_its_slot(cuda_free, checkpoint, tmp_path):
+    adapter, engine, sources = loaded(checkpoint, tmp_path, max_seq_length=64, reuse_prefix=False)
+    scoring_config(sources["a"], "a-v1", segments={"chat": ["spam"], "mail": ["spam", "harassment"]})
+    attach(adapter, sources, "a")
+    items = [
+        Item(text="hello", metadata={"segment": "chat"}),
+        Item(text="hello"),
+        Item(text="hello", metadata={"segment": "sms"}),
+        Item(text="hello " * 80, metadata={"segment": "chat"}),
+        Item(text="bad \ud800", metadata={"segment": "chat"}),
+        Item(text="fine", metadata={"segment": "mail"}),
+    ]
+
+    output = ask(adapter, items, lora="a", names=("spam", "harassment"))
+
+    assert [error and error.code for error in output.errors] == [
+        None,
+        "INVALID_INPUT",
+        "INVALID_INPUT",
+        "INPUT_TOO_LONG",
+        "INVALID_INPUT",
+        None,
+    ]
+    answers = [row["harassment"] for row in output.data]
+    assert [answer["type"] for answer in answers] == ["not_applicable", *["input_error"] * 4, "noul"]
+    assert {answer["version"] for answer in answers} == {"a-v1"}
+    assert [answer.get("param") for answer in answers[1:5]] == ["segment", "segment", None, None]
+    assert answers[1]["message"] == "This model needs a segment, one of ['chat', 'mail']"
+    assert len(engine.calls[-1][0]) == 2
+    assert adapter.extract(items, labels=["spam"], options={"lora": "a"}).classifications[1:5] == [[]] * 4
+
+
+def test_text_the_tokenizer_cannot_encode_fails_alone_without_a_scoring_config(cuda_free, checkpoint, tmp_path):
+    adapter, _, _ = loaded(checkpoint, tmp_path, loras=())
+    items = [Item(text="bad \ud800"), Item(text="hello")]
+
+    costs = adapter.extract_item_costs(items)
+    output = adapter.extract(items, output_schema=SCHEMA)
+
+    assert costs[0] == qwen_label_token.MAX_ITEM_TOKENS * 4
+    assert [error and error.code for error in output.errors] == ["INVALID_INPUT", None]
+    assert output.data == [{}, score(adapter, ["hello"])[0]]
+    cut, _, _ = loaded(checkpoint, tmp_path, loras=(), max_prompt_tokens=6)
+    beyond = "x" * (6 * qwen_label_token._CHARS_PER_TOKEN_BOUND) + "\ud800"
+    errors = cut.extract([Item(text=beyond), Item(text=beyond[:-1])], output_schema=SCHEMA).errors
+    assert [error and error.code for error in errors] == ["INVALID_INPUT", None]
+
+
+@pytest.mark.parametrize(
+    ("fields", "match"),
+    [
+        ({"format_id": "d3-code-readout-v1"}, "format_id"),
+        ({"version": ""}, "version id"),
+        ({"threshold": 0.5}, "accepts only"),
+        ({"segments": {"chat": ["fraud"]}}, "segment 'chat'"),
+        ({"segments": {"chat": [["spam"]]}}, "segment 'chat'"),
+        ({"calibration": {"fraud": {"scale": 1.0}}}, "calibration"),
+        ({"calibration": {"spam": {"scale": 1e6}}}, "needs a scale in"),
+        ({"segments": {"chat": ["harassment"]}}, "must keep at least 1"),
+    ],
+)
+def test_a_broken_scoring_config_refuses_its_slot_and_leaves_the_others(cuda_free, checkpoint, tmp_path, fields, match):
+    adapter, engine, sources = loaded(checkpoint, tmp_path)
+    spam, _, none = adapter._label_ids
+    scoring_config(sources["a"], "a-v1")
+    attach(adapter, sources, "a")
+    before = score(adapter, TEXTS, lora="a"), score(adapter, TEXTS)
+    with_head(adapter, sources["b"], [spam, none])
+    scoring_config(sources["b"], **{"version": "b-v1", **fields})
+
+    with pytest.raises(ValueError, match=match):
+        attach(adapter, sources, "b")
+    with_weights(sources["b"])
+    with pytest.raises(ValueError, match=match):
+        adapter.fetch_lora("b")
+
+    assert engine.m.placed == {0: "a"}
+    assert set(adapter._slot_scoring) == {0}
+    assert (score(adapter, TEXTS, lora="a"), score(adapter, TEXTS)) == before
+
+
+def test_a_broken_base_scoring_config_fails_the_load(versioned, tmp_path):
+    scoring_config(versioned, "v1", segments={"chat": ["fraud"]})
+    with pytest.raises(ValueError, match="segment 'chat'"):
+        loaded(versioned, tmp_path)
+
+
+def test_the_base_scoring_config_is_fetched_with_the_checkpoint_and_read_at_every_load(
+    versioned, tmp_path, monkeypatch
+):
+    patterns = []
+
+    def resolve(*args, allow_patterns, **kwargs):
+        patterns.append(allow_patterns)
+        return versioned
+
+    monkeypatch.setattr(qwen_label_token, "resolve_checkpoint", resolve)
+    scoring_config(versioned, "v1", segments={"chat": ["spam"]})
+    adapter, _, _ = loaded(versioned, tmp_path, loras=())
+    assert "decision_config.json" in patterns[0]
+    assert ask(adapter, in_segment(["hello"], "chat"), names=("spam",)).data[0]["spam"]["version"] == "v1"
+
+    adapter.unload()
+    (versioned / "decision_config.json").unlink()
+    adapter.load("cuda:0")
+
+    assert set(score(adapter, ["hello"])[0]["q0"]) == {"type", "noul", "answer", "confidence"}
+
+
+def test_calibration_lives_in_the_profile_or_with_the_weights(versioned, tmp_path):
+    adapter, _, sources = loaded(versioned, tmp_path, calibration={"spam": {"scale": 2.0}})
+    scoring_config(sources["a"], "a-v1", calibration={"spam": {"scale": 0.5}})
+    with pytest.raises(ValueError, match="not both"):
+        attach(adapter, sources, "a")
+    scoring_config(versioned, "v1", calibration={"spam": {"scale": 0.5}})
+    with pytest.raises(ValueError, match="not both"):
+        loaded(versioned, tmp_path, calibration={"spam": {"scale": 2.0}})
+
+
+def test_a_reused_slot_scores_with_the_config_of_the_adapter_it_holds(cuda_free, checkpoint, tmp_path):
+    adapter, _, sources = loaded(checkpoint, tmp_path, max_loaded_loras=1)
+    attach(adapter, sources, "c")
+    plain = score(adapter, TEXTS, lora="c")
+    adapter.unload_lora("c")
+    scoring_config(sources["a"], "a-v1", calibration={"spam": {"scale": 0.5}}, segments={"chat": ["spam"]})
+    scoring_config(sources["b"], "b-v1")
+    attach(adapter, sources, "a")
+    assert ask(adapter, in_segment(["hello"], "chat"), lora="a", names=("spam",)).data[0]["spam"]["version"] == "a-v1"
+
+    adapter.unload_lora("a")
+    attach(adapter, sources, "b")
+    second = score(adapter, TEXTS, lora="b")
+    adapter.unload_lora("b")
+    attach(adapter, sources, "c")
+
+    assert [{**answer, "version": "b-v1"} for row in plain for answer in row.values()] == [
+        answer for row in second for answer in row.values()
+    ]
+    assert score(adapter, TEXTS, lora="c") == plain
+
+
+def test_a_call_in_flight_keeps_the_scoring_of_the_slot_it_leased(cuda_free, checkpoint, tmp_path):
+    adapter, engine, sources = loaded(checkpoint, tmp_path, max_loaded_loras=1)
+    scoring_config(sources["a"], "a-v1")
+    scoring_config(sources["b"], "b-v1")
+    attach(adapter, sources, "a")
+    engine.hold = threading.Event()
+    answered = []
+    serving = threading.Thread(target=lambda: answered.append(score(adapter, ["hello"], lora="a")))
+    serving.start()
+    assert engine.entered.wait(5)
+
+    def swap():
+        adapter.unload_lora("a")
+        attach(adapter, sources, "b")
+
+    swapping = threading.Thread(target=swap)
+    swapping.start()
+    try:
+        assert wait_until(lambda: str(sources["a"]) in adapter._draining)
+    finally:
+        engine.hold.set()
+    serving.join(5)
+    swapping.join(5)
+
+    assert answered[0][0]["q0"]["version"] == "a-v1"
+    assert score(adapter, ["hello"], lora="b")[0]["q0"]["version"] == "b-v1"
+
+
+@pytest.mark.parametrize("calibration", [{}, {"spam": {"scale": 0.5, "bias": 0.3}}])
+def test_an_exclusive_choice_is_made_among_the_labels_of_the_segment_the_adapter_scores(
+    cuda_free, checkpoint, tmp_path, calibration
+):
+    labels = {**THREE_LABELS, "other": " NONE", "fine": " fine"}
+    adapter, engine, sources = loaded(checkpoint, tmp_path, labels=labels, none_label=None)
+    spam, harassment, violence, _, _ = adapter._label_ids
+    with_head(adapter, sources["a"], [spam, harassment, violence])
+    segments = {
+        "chat": ["spam", "harassment", "other"],
+        "mail": ["spam", "violence"],
+        "ads": ["other", "violence", "harassment"],
+    }
+    scoring_config(sources["a"], "a-v1", calibration=calibration, segments=segments)
+    attach(adapter, sources, "a")
+    options = {"multi_label": False, "lora": "a"}
+
+    def choose(requested, *names):
+        output = adapter.extract(in_segment(TEXTS[: len(names)], *names), labels=requested, options=options)
+        rows = [{entry["label"]: entry["score"] for entry in row} for row in output.classifications]
+        return rows, [error and error.message for error in output.errors]
+
+    (chat, mail, ads), errors = choose(["spam", "harassment"], "chat", "mail", "ads")
+    assert errors == [None] * 3
+    assert sum(chat.values()) == pytest.approx(1.0, abs=1e-6)
+    assert set(chat) == {"spam", "harassment"}
+    if not calibration:
+        want = expected(raw_logits(adapter, engine, TEXTS[:1], 0), [0, 1])[0].tolist()
+        assert [chat["spam"], chat["harassment"]] == pytest.approx(want[:2], abs=1e-6)
+    assert (mail, ads) == ({"spam": 1.0}, {"harassment": 1.0})
+    # "other" applies in chat but the adapter does not score it; in mail neither label applies.
+    (chat, mail, ads), errors = choose(["other", "harassment"], "chat", "mail", "ads")
+    assert (chat, mail, ads) == ({"harassment": 1.0, "other": 0.0}, {}, {"harassment": 1.0, "other": 0.0})
+    assert errors == [None] * 3
+    (chat, mail, ads), errors = choose(["other", "violence"], "chat", "mail", "ads")
+    assert (chat, mail, ads) == ({}, {"violence": 1.0}, {"violence": 1.0, "other": 0.0})
+    assert errors == ["This adapter scores none of the requested labels", None, None]
+    # The adapter scores neither label: still each input's own answer, by what applies to it.
+    rows, errors = choose(["other", "fine"], "chat", "mail", "ads")
+    assert rows == [{}, {}, {}]
+    unscored = "This adapter scores none of the requested labels"
+    assert errors == [unscored, None, unscored]
+
+
+def test_an_exclusive_choice_with_none_label_scores_zero_where_the_segment_leaves_nothing(
+    cuda_free, checkpoint, tmp_path
+):
+    adapter, _, sources = loaded(checkpoint, tmp_path, labels=THREE_LABELS)
+    spam, harassment, _, none = adapter._label_ids
+    with_head(adapter, sources["a"], [spam, harassment, none])
+    for version, calibration in [("a-v1", {}), ("a-v2", {"spam": {"scale": 0.5}})]:
+        scoring_config(
+            sources["a"], version, calibration=calibration, segments={"chat": ["spam", "violence"], "mail": ["spam"]}
+        )
+        attach(adapter, sources, "a")
+        output = adapter.extract(
+            in_segment(TEXTS[:2], "chat", "mail"),
+            labels=["harassment", "violence"],
+            options={"multi_label": False, "lora": "a"},
+        )
+        assert output.classifications == [[{"label": "violence", "score": 0.0}], []]
+        assert output.errors == [None, None]
+        adapter.unload_lora("a")
+
+
+@pytest.mark.asyncio
+async def test_a_refused_load_does_not_evict_the_adapter_it_would_replace(cuda_free, checkpoint, tmp_path):
+    adapter, _, sources = loaded(checkpoint, tmp_path, max_loaded_loras=1)
+    scoring_config(sources["a"], "a-v1")
+    scoring_config(sources["b"], "b-v1", segments={"chat": ["fraud"]})
+    with_weights(sources["b"])
+    attach(adapter, sources, "a")
+    config = MagicMock()
+    config.lora_revisions.return_value = {str(path): None for path in sources.values()}
+    model = LoadedModel(config, adapter, "cpu", max_loras=1, lora_runtime=adapter.lora_runtime_config())
+    model.loras[str(sources["a"])] = LoadedLora(str(sources["a"]))
+    registry = ModelRegistry()
+    registry._configs["policy"], registry._loaded["policy"] = config, model
+
+    assert await registry.ensure_lora_loaded_async("policy", "b") == (False, True)
+    await asyncio.wait_for(asyncio.gather(*registry._background_tasks), 5)
+
+    assert registry.lora_load_failed("policy", "b")
+    assert score(adapter, ["hello"], lora="a")[0]["q0"]["version"] == "a-v1"
+
+
+@contextlib.asynccontextmanager
+async def served(adapter, sources, monkeypatch):
+    """The adapter behind its worker, as ``/v1/decisions`` and the queue executor reach it."""
+    config = ModelConfig.model_validate(
+        {
+            "sie_id": "acme/policy",
+            "hf_id": "acme/policy",
+            "tasks": {"extract": {}},
+            "profiles": {
+                "default": {
+                    "max_batch_tokens": 8192,
+                    "adapter_path": "sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter",
+                    "adapter_options": {
+                        "loadtime": {
+                            "labels": THREE_LABELS,
+                            "lora_paths": {name: str(path) for name, path in sources.items()},
+                        }
+                    },
+                }
+            },
+        }
+    )
+    worker = ModelWorker(adapter, WorkerConfig(), model_name="acme/policy")
+    registry = MagicMock(spec=ModelRegistry)
+    registry.has_model.return_value = True
+    registry.get_config.return_value = config
+    registry.get.return_value = adapter
+    registry.start_worker = AsyncMock(return_value=worker)
+    route = SimpleNamespace(key="acme/policy", headers=dict)
+    monkeypatch.setattr(systemone, "route_request", AsyncMock(return_value=route))
+    app = FastAPI()
+    app.include_router(decisions.router)
+    app.state.registry = registry
+    await worker.start()
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
+            yield SimpleNamespace(client=client, executor=QueueExecutor(registry))
+    finally:
+        await worker.stop()
+
+
+@pytest.mark.asyncio
+async def test_decisions_answer_with_the_version_and_segments_of_the_selected_lora(versioned, tmp_path, monkeypatch):
+    scoring_config(versioned, "base-v1", segments={"chat": ["spam"]})
+    adapter, _, sources = loaded(versioned, tmp_path, labels=THREE_LABELS)
+    scoring_config(sources["a"], "a-v1", segments={"chat": ["spam", "violence"], "mail": ["harassment"]})
+    attach(adapter, sources, "a", "b")
+
+    async with served(adapter, sources, monkeypatch) as server:
+
+        async def post(**body):
+            return await server.client.post("/v1/decisions", json={"model": "acme/policy", **body})
+
+        base = (await post(input="hello", segment="chat")).json()
+        selected = (await post(input="hello", segment="chat", lora_adapter="a")).json()
+        plain = (await post(input="hello", lora_adapter="b")).json()
+        batch = await post(
+            inputs=[{"input": "hello", "segment": "mail"}, {"input": "fine"}, {"input": "x", "segment": "chat"}],
+            questions=[{"type": "predicate", "name": "harassment"}],
+            lora_adapter="a",
+        )
+        unsegmented = await post(input="hello", segment="chat", lora_adapter="b")
+        missing = await post(input="hello", lora_adapter="a")
+
+    assert (base["version"], [answer["name"] for answer in base["answers"]]) == ("base-v1", ["spam"])
+    assert (selected["version"], [answer["name"] for answer in selected["answers"]]) == ("a-v1", ["spam", "violence"])
+    assert "version" not in plain
+    assert [answer["name"] for answer in plain["answers"]] == list(THREE_LABELS)
+    assert batch.status_code == 200
+    assert batch.json()["version"] == "a-v1"
+    first, second, third = batch.json()["results"]
+    assert first["answers"][0]["type"] == "predicate"
+    assert second == {
+        "error": {"code": "INVALID_INPUT", "message": "This model needs a segment, one of ['chat', 'mail']"}
+    }
+    assert third["answers"] == [{"type": "not_applicable", "name": "harassment"}]
+    for response, message in [
+        (unsegmented, "This model has no segments; omit segment"),
+        (missing, "This model needs a segment, one of ['chat', 'mail']"),
+    ]:
+        assert response.status_code == 400
+        error = response.json()["error"]
+        assert (error["param"], error["code"], error["message"]) == ("segment", "INVALID_INPUT", message)
+
+
+@pytest.mark.asyncio
+async def test_queued_items_carry_the_version_of_their_slot_into_the_conflict_check(versioned, tmp_path, monkeypatch):
+    """What the gateway receives: one work item per input, whichever worker and slot answered it."""
+    adapter, engine, sources = loaded(versioned, tmp_path, labels=THREE_LABELS)
+    scoring_config(sources["a"], "a-v1")
+    scoring_config(sources["b"], "b-v1")
+    attach(adapter, sources, "a", "b")
+    request = decisions.normalize_fixed_request(
+        {"model": "acme/policy", "inputs": [{"input": "hello"}, {"input": "fine"}]}, tuple(THREE_LABELS)
+    )
+
+    async def results(server, *loras):
+        items = [
+            ExtractBatchItem(
+                work_item_id=str(index),
+                request_id="r",
+                item_index=index,
+                total_items=len(loras),
+                timestamp=time.time(),
+                item=item,
+                output_schema=request.output_schema,
+                options={"overflow_policy": "error", "lora": lora},
+            )
+            for index, (item, lora) in enumerate(zip(request.items, loras, strict=True))
+        ]
+        batch = await server.executor.process_extract_batch(
+            ProcessExtractBatchRequest(model_id="acme/policy", items=items)
+        )
+        return [msgpack.unpackb(outcome.result_msgpack, raw=False) for outcome in batch.outcomes]
+
+    async with served(adapter, sources, monkeypatch) as server:
+        one = await results(server, "a", "a")
+        engine.calls.clear()
+        two = await results(server, "a", "b")
+        mixed = await results(server, "a", None)
+
+    assert decisions.response_from_extract(one, request, 0)["version"] == "a-v1"
+    assert len(engine.calls) == 2
+    for answered in (two, mixed):
+        with pytest.raises(decisions.ItemFailedError) as conflict:
+            decisions.response_from_extract(answered, request, 0)
+        assert conflict.value.code == decisions.VERSION_CONFLICT
