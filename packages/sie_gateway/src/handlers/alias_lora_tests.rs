@@ -766,6 +766,34 @@ async fn an_alias_to_a_profile_that_inherits_its_loras_is_served() {
         .all(|lora| lora.as_deref() == Some("v8")));
 }
 
+/// Inputs that are all too long are answered without a dispatch, as those of a plain alias are.
+#[tokio::test]
+async fn oversized_decisions_through_an_inherited_lora_are_not_refused_for_the_lora() {
+    let policy = models().remove(2) + "  same:\n    extends: default\n    max_batch_tokens: 4096\n";
+    let mut gateway = TestGateway::new(&[&policy]).await;
+    let state = Arc::get_mut(&mut gateway.state).unwrap();
+    Arc::get_mut(&mut state.config).unwrap().max_item_text_bytes = 1;
+    gateway
+        .add_verified_worker("local-1", LOCAL_LANE, &["acme/policy:same"])
+        .await;
+    let routes = routes();
+    let route = routes
+        .iter()
+        .find(|route| route.name == "fixed-question decisions")
+        .unwrap();
+    let mut answers = Vec::new();
+    for target in ["acme/policy:same", "acme/policy:same?lora=v8"] {
+        gateway.add_model_alias("public/policy", target);
+        let (status, answer) = send(&gateway, route, &route.body).await;
+        assert_eq!(status, StatusCode::OK, "{target}: {answer}");
+        assert!(answer.contains("INPUT_TOO_LONG"), "{target}: {answer}");
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        answers.push(answer["results"].clone());
+    }
+    assert_eq!(answers[0], answers[1]);
+    assert!(gateway.dispatcher.dispatched().is_empty());
+}
+
 /// `/v1/models` never shows where a LoRA comes from.
 #[tokio::test]
 async fn the_listing_names_a_lora_by_its_served_name_only() {

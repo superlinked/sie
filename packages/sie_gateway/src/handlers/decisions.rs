@@ -1057,6 +1057,10 @@ async fn fixed_decisions(
                     .await,
             )
             .or_else(|| {
+                // The LoRA an alias selects was checked when it was selected.
+                if alias.lora.is_some() {
+                    return None;
+                }
                 super::proxy::undeclared_lora_refusal(
                     &state,
                     "extract",
