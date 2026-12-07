@@ -417,7 +417,8 @@ All routes are on `sie-config`. Writes need `SIE_ADMIN_TOKEN`; reads accept
   so re-point such an alias before you change the model's adapter.
 - `sie-config` stores at most 1024 aliases.
 - A request for `acme/classifier:fast` reaches the `fast` profile of the
-  alias's target unless the target names a profile itself.
+  alias's target unless the target names a profile itself. If the target
+  names an adapter, the request answers `404`.
 
 ## Single server without a gateway
 
