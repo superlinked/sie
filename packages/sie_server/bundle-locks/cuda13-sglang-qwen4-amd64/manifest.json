@@ -1,0 +1,45 @@
+{
+  "completed_artifact_hashes": [
+    {
+      "bytes": 134899,
+      "sha256": "85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67",
+      "url": "https://download.pytorch.org/whl/jinja2-3.1.6-py3-none-any.whl"
+    },
+    {
+      "bytes": 22947,
+      "sha256": "d6dd0be5b5b189d31db7cda48b91d7e0a9795f31430b7f271219ab30f1d3ac9d",
+      "url": "https://download.pytorch.org/whl/markupsafe-3.0.3-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl"
+    }
+  ],
+  "exceptions_sha256": "6fa21e97900840a382f751bbb0d203eae339d63be3a859969385ec482d30cac2",
+  "exclude_newer": "2026-12-02T00:00:00Z",
+  "indexes": [
+    "--default-index",
+    "https://pypi.org/simple",
+    "--index",
+    "https://download.pytorch.org/whl/cu130",
+    "--index",
+    "https://docs.sglang.ai/whl/cu130/",
+    "--index-strategy",
+    "unsafe-best-match",
+    "--prerelease",
+    "allow"
+  ],
+  "inputs": {
+    "requirements_sha256": "89fd860790f1011285fe573b8cc6286de504a0ced794894e5d659ef5a364b8a1",
+    "root_versions_sha256": "0c75653ad255191b3135e7beceae78a7e22d3bcba566b5dd98100aedc1dcabf7"
+  },
+  "lock_sha256": "9925455b8efcacc72fd24ffb6a47ed5ea47b26c5c14dfc5dc95910478f2628d8",
+  "policy_sha256": "2544be4f77141752d366996b5de4acaca0d32b0b48a400740d6628ea8869d505",
+  "root_exclude_newer": "2026-11-06T20:00:00Z",
+  "schema_version": 1,
+  "source_pins_sha256": "a1fc59c30d5993b728c136dd15220b4f47170430313b196afeebb45afe52b9a0",
+  "target": {
+    "architecture": "amd64",
+    "bundle": "sglang-qwen4",
+    "platform": "cuda13",
+    "python_platform": "x86_64-manylinux_2_35",
+    "python_version": "3.12"
+  },
+  "uv_version": "0.9.28"
+}

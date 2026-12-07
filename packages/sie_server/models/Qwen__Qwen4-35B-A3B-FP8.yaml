@@ -9,9 +9,8 @@ hf_revision: 4d35041fcd017a5608bd83bb65388757919d029c
 #
 # Qwen4 needs an SGLang build with the qwen4_moe model, the qwen4 reasoning
 # parser and the qwen4 tool-call parser. No SGLang release carries them yet, so
-# the CUDA 13 bundle's pinned engine cannot load this checkpoint until it
-# advances to one that does. The profiles below were smoke-tested on one
-# H100 80GB against the upstream Qwen4 SGLang image build 0.5.24.dev1+gcd1dc28.
+# these profiles route to the temporary ``sglang-qwen4`` bundle, which pins the
+# SGLang commit that adds them (see bundles/sglang-qwen4.yaml).
 #
 # The tokenizer is custom code (``Qwen4Tokenizer``, which needs ``tiktoken``):
 # it renders the chat protocol in Python instead of a Jinja template. SIE loads
@@ -51,7 +50,7 @@ profiles:
   default:
     max_batch_tokens: 16384
     compute_precision: bfloat16
-    adapter_path: sie_server.adapters.sglang.cuda13:SGLangCuda13Adapter
+    adapter_path: sie_server.adapters.sglang.qwen4:SGLangQwen4Adapter
     kv_budget_tokens: 8192
     adapter_options:
       loadtime:

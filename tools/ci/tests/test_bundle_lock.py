@@ -73,8 +73,8 @@ def test_inactive_root_constraints_do_not_reject_a_bundle_package(tmp_path):
 
 def test_target_matrix_preserves_cpu_arm64_in_addition_to_every_release():
     selected = bundle_lock.targets(bundle_lock.ROOT)
-    assert len(selected) == 16
-    assert len({target.name for target in selected}) == 16
+    assert len(selected) == 17
+    assert len({target.name for target in selected}) == 17
     assert {target.bundle for target in selected if target.architecture == "arm64"} == {
         "default",
         "ctranslate2",

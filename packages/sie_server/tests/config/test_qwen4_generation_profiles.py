@@ -11,7 +11,7 @@ from sie_server.processors.tool_call_parser import tool_call_format_for_parser
 _MODEL_ID = "Qwen/Qwen4-35B-A3B-FP8"
 _MODEL_PATH = Path(__file__).resolve().parents[2] / "models" / "Qwen__Qwen4-35B-A3B-FP8.yaml"
 _REVISION = "4d35041fcd017a5608bd83bb65388757919d029c"
-_ADAPTER = "sie_server.adapters.sglang.cuda13:SGLangCuda13Adapter"
+_ADAPTER = "sie_server.adapters.sglang.qwen4:SGLangQwen4Adapter"
 # The upstream SGLang Qwen4 recipe's linear-attention, indexer and Mamba-state settings.
 _RECIPE_ARGS = (
     ("--qsa-indexer-dtype", "fp8_e4m3"),

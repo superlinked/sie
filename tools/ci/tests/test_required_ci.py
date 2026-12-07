@@ -448,6 +448,17 @@ CUDA_CALLERS = {
             "packages/sie_server/src/sie_server/adapters/sglang/**",
         },
     },
+    "cuda13-sglang-qwen4.yml": {
+        "bundle": "sglang-qwen4",
+        "image-tag": "sie-cuda13-sglang-qwen4:pr",
+        "paths": CUDA13_SHARED_PATHS
+        | {
+            ".github/workflows/cuda13-sglang-qwen4.yml",
+            "packages/sie_server/bundles/sglang-qwen4.yaml",
+            "packages/sie_server/models/Qwen__Qwen4-*.yaml",
+            "packages/sie_server/src/sie_server/adapters/sglang/**",
+        },
+    },
     "cuda13-tensorrt-llm.yml": {
         "bundle": "tensorrt-llm",
         "image-tag": "sie-cuda13-tensorrt-llm:pr",
@@ -516,13 +527,19 @@ def test_root_lock_only_change_runs_bundle_resolution_and_the_binding_test():
         assert any(fnmatch.fnmatchcase("uv.lock", pattern) for pattern in patterns), filename
 
 
-def test_sglang_cuda13_model_configs_are_covered_by_caller_paths():
-    workflow = yaml.safe_load((ROOT / ".github/workflows/cuda13-sglang-cu130.yml").read_text())
+@pytest.mark.parametrize(
+    ("filename", "adapter_modules"),
+    [
+        ("cuda13-sglang-cu130.yml", ("sie_server.adapters.sglang.cuda13", "sie_server.adapters.sglang.gemma")),
+        ("cuda13-sglang-qwen4.yml", ("sie_server.adapters.sglang.qwen4",)),
+    ],
+)
+def test_sglang_cuda13_model_configs_are_covered_by_caller_paths(filename, adapter_modules):
+    workflow = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())
     triggers = workflow.get("on", workflow.get(True))
     model_patterns = [
         path for path in triggers["pull_request"]["paths"] if path.startswith("packages/sie_server/models/")
     ]
-    adapter_modules = ("sie_server.adapters.sglang.cuda13", "sie_server.adapters.sglang.gemma")
     referenced_models = {
         str(path.relative_to(ROOT))
         for path in (ROOT / "packages/sie_server/models").glob("*.yaml")
@@ -538,6 +555,10 @@ def test_sglang_cuda13_model_configs_are_covered_by_caller_paths():
         (
             "cuda13-sglang-cu130.yml",
             "cuda13-sglang-cu130-${{ github.event.pull_request.number || github.ref }}",
+        ),
+        (
+            "cuda13-sglang-qwen4.yml",
+            "cuda13-sglang-qwen4-${{ github.event.pull_request.number || github.ref }}",
         ),
         (
             "cuda13-tensorrt-llm.yml",
