@@ -8204,6 +8204,68 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_queued_batch_does_not_wait_longer_for_a_disconnected_caller() {
+        let backend = EngineBatchedBackend::new(Some(2));
+        let (dispatcher, shutdown) = scheduled_dispatcher(backend.clone());
+        let socket = PathBuf::from(format!("/tmp/sie-w-{}.sock", uuid::Uuid::new_v4().simple()));
+        let listener = tokio::spawn({
+            let (socket, dispatcher) = (socket.clone(), Arc::clone(&dispatcher));
+            let shutdown = Arc::clone(&shutdown);
+            async move {
+                crate::local_ingest::run_local_ingest(&socket, dispatcher, "l4", "worker", shutdown)
+                    .await
+            }
+        });
+        let publish = |request: &'static str, pages: u32| {
+            let items: Vec<WorkItem> = (0..pages)
+                .map(|page| WorkItem {
+                    total_items: pages,
+                    ..wi(request, page, "ocr", "extract")
+                })
+                .collect();
+            let frame = crate::local_ingest::tests::publish_work_frame(&items, 120_000);
+            let socket = &socket;
+            async move {
+                let mut stream = loop {
+                    match tokio::net::UnixStream::connect(socket).await {
+                        Ok(stream) => break stream,
+                        Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                    }
+                };
+                stream.write_all(&frame).await.unwrap();
+                stream
+            }
+        };
+        let started = |batches: usize| {
+            let backend = &backend;
+            async move {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while backend.budgets.lock().unwrap().len() < batches {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("RunBatch {batches} did not start"));
+            }
+        };
+
+        let _waiting = publish("waiting", 2).await;
+        started(2).await;
+        let gone = publish("gone", 1).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(gone);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        backend.release.add_permits(1);
+        started(3).await;
+
+        let budgets = backend.budgets.lock().unwrap().clone();
+        assert!(budgets[0].is_some() && budgets[1].is_some(), "{budgets:?}");
+        assert_eq!(budgets[2], None, "its caller disconnected while it queued");
+        stop_scheduled(&dispatcher, &shutdown).await;
+        listener.await.unwrap().unwrap();
+    }
+
     /// Dispatch one extract request per entry of `loras` (`None` the base
     /// model) for model "ocr" and return each `RunBatch`'s `lora_key` and its
     /// items' LoRAs.

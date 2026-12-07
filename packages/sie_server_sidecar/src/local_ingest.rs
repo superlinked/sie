@@ -34,6 +34,9 @@
 //!   decode slot so it cannot prevent the reader from accepting a reserved
 //!   `cancel` control call. A terminal tombstones its stream. Client EOF signals
 //!   cancellation for every active stream on that connection.
+//! * Client EOF also ends every `publish_work` call on that connection. Work
+//!   already dispatched still runs, but it is not retried and no longer extends
+//!   the wait of a `RunBatch` that has not started.
 //! * `publish_work.body` carries opaque `params`, `items`, and
 //!   `dispatch_context` bytes plus a domain-separated SHA-256
 //!   `payload_digest`. This unkeyed checksum detects field-assembly drift
@@ -1062,13 +1065,20 @@ async fn handle_connection(stream: UnixStream, shared: Arc<IngestShared>) {
         // correlated by `id` (same shape as the Python dispatcher server).
         let shared_op = Arc::clone(&shared);
         let writer_op = writer.clone();
+        let lifecycle_op = Arc::clone(&lifecycle);
         tokio::spawn(async move {
             let _operation_permit = operation_permit;
             let _retained_data_permit = retained_data_permit;
             let _inbound_permit = inbound_permit;
             let _operation_id_guard = operation_id_guard;
             let mut span = tracing::Span::none();
-            let frame = run_op(request, &shared_op, &mut span).await;
+            // A closed connection takes no response. Dropping the op tells its
+            // deliveries that the caller is gone.
+            let frame = tokio::select! {
+                biased;
+                frame = run_op(request, &shared_op, &mut span) => frame,
+                _ = lifecycle_op.wait_closed() => return,
+            };
             write_response(&writer_op, frame).instrument(span).await;
         });
     }
@@ -1841,7 +1851,7 @@ async fn publish_validated_work(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn sample_work_item() -> WorkItem {
@@ -1906,6 +1916,25 @@ mod tests {
         };
         body.payload_digest = serde_bytes::ByteBuf::from(compute_payload_digest(&body).to_vec());
         body
+    }
+
+    /// The wire frame of a `publish_work` call for `items`, all of one request.
+    pub(crate) fn publish_work_frame(items: &[WorkItem], timeout_ms: i64) -> Vec<u8> {
+        let mut body = RequestBody {
+            endpoint: items[0].operation.clone(),
+            model: items[0].model_id.clone(),
+            admission_pool: items[0].admission_pool.clone(),
+            request_id: items[0].request_id.clone(),
+            timeout_ms,
+            ..bound_body(items)
+        };
+        body.payload_digest = serde_bytes::ByteBuf::from(compute_payload_digest(&body).to_vec());
+        let request = RequestEnvelope {
+            id: 1,
+            op: OP_PUBLISH_WORK.into(),
+            body,
+        };
+        frame_payload(rmp_serde::to_vec_named(&request).unwrap())
     }
 
     #[tokio::test]
