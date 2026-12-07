@@ -7976,6 +7976,7 @@ mod tests {
         loras: std::sync::Mutex<Vec<(String, Vec<Option<String>>)>>,
         sizes: std::sync::Mutex<Vec<usize>>,
         budgets: std::sync::Mutex<Vec<Option<Duration>>>,
+        nak_delay_ms: std::sync::Mutex<Option<u64>>,
         active: std::sync::atomic::AtomicUsize,
         peak: std::sync::atomic::AtomicUsize,
         release: Semaphore,
@@ -7989,6 +7990,7 @@ mod tests {
                 loras: std::sync::Mutex::new(Vec::new()),
                 sizes: std::sync::Mutex::new(Vec::new()),
                 budgets: std::sync::Mutex::new(Vec::new()),
+                nak_delay_ms: std::sync::Mutex::new(None),
                 active: std::sync::atomic::AtomicUsize::new(0),
                 peak: std::sync::atomic::AtomicUsize::new(0),
                 release: Semaphore::new(0),
@@ -7999,6 +8001,16 @@ mod tests {
         fn take_observations(&self) -> (Vec<usize>, usize) {
             let sizes = std::mem::take(&mut *self.sizes.lock().unwrap());
             (sizes, self.peak.swap(0, Ordering::SeqCst))
+        }
+
+        async fn wait_for_batches(&self, count: usize) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while self.budgets.lock().unwrap().len() < count {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("RunBatch {count} did not start"));
         }
     }
 
@@ -8088,8 +8100,9 @@ mod tests {
             let outcomes = req
                 .items
                 .iter()
-                .map(|item| {
-                    outcome(
+                .map(|item| ItemOutcome {
+                    nak_delay_ms: *self.nak_delay_ms.lock().unwrap(),
+                    ..outcome(
                         &item.request_id,
                         item.item_index,
                         Disposition::NakRetry,
@@ -8204,64 +8217,89 @@ mod tests {
         );
     }
 
+    /// Serve `dispatcher` on a real local-ingest socket until shutdown.
+    fn serve_local_ingest(
+        dispatcher: &Arc<Dispatcher>,
+        shutdown: &Arc<Shutdown>,
+    ) -> (PathBuf, JoinHandle<anyhow::Result<()>>) {
+        let socket = PathBuf::from(format!("/tmp/sie-w-{}.sock", uuid::Uuid::new_v4().simple()));
+        let (path, dispatcher) = (socket.clone(), Arc::clone(dispatcher));
+        let shutdown = Arc::clone(shutdown);
+        let listener = tokio::spawn(async move {
+            crate::local_ingest::run_local_ingest(&path, dispatcher, "l4", "worker", shutdown).await
+        });
+        (socket, listener)
+    }
+
+    /// Send one `publish_work` call of `pages` extract pages for model "ocr"
+    /// that waits 120 s. Dropping the stream disconnects its caller.
+    async fn publish_pages(
+        socket: &std::path::Path,
+        request: &str,
+        pages: u32,
+    ) -> tokio::net::UnixStream {
+        let items: Vec<WorkItem> = (0..pages)
+            .map(|page| WorkItem {
+                total_items: pages,
+                ..wi(request, page, "ocr", "extract")
+            })
+            .collect();
+        let mut stream = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match tokio::net::UnixStream::connect(socket).await {
+                    Ok(stream) => break stream,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .expect("local-ingest socket accepts connections");
+        let frame = crate::local_ingest::tests::publish_work_frame(&items, 120_000);
+        stream.write_all(&frame).await.unwrap();
+        stream
+    }
+
     #[tokio::test]
     async fn a_queued_batch_does_not_wait_longer_for_a_disconnected_caller() {
         let backend = EngineBatchedBackend::new(Some(2));
         let (dispatcher, shutdown) = scheduled_dispatcher(backend.clone());
-        let socket = PathBuf::from(format!("/tmp/sie-w-{}.sock", uuid::Uuid::new_v4().simple()));
-        let listener = tokio::spawn({
-            let (socket, dispatcher) = (socket.clone(), Arc::clone(&dispatcher));
-            let shutdown = Arc::clone(&shutdown);
-            async move {
-                crate::local_ingest::run_local_ingest(&socket, dispatcher, "l4", "worker", shutdown)
-                    .await
-            }
-        });
-        let publish = |request: &'static str, pages: u32| {
-            let items: Vec<WorkItem> = (0..pages)
-                .map(|page| WorkItem {
-                    total_items: pages,
-                    ..wi(request, page, "ocr", "extract")
-                })
-                .collect();
-            let frame = crate::local_ingest::tests::publish_work_frame(&items, 120_000);
-            let socket = &socket;
-            async move {
-                let mut stream = loop {
-                    match tokio::net::UnixStream::connect(socket).await {
-                        Ok(stream) => break stream,
-                        Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
-                    }
-                };
-                stream.write_all(&frame).await.unwrap();
-                stream
-            }
-        };
-        let started = |batches: usize| {
-            let backend = &backend;
-            async move {
-                tokio::time::timeout(Duration::from_secs(10), async {
-                    while backend.budgets.lock().unwrap().len() < batches {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                })
-                .await
-                .unwrap_or_else(|_| panic!("RunBatch {batches} did not start"));
-            }
-        };
+        let (socket, listener) = serve_local_ingest(&dispatcher, &shutdown);
 
-        let _waiting = publish("waiting", 2).await;
-        started(2).await;
-        let gone = publish("gone", 1).await;
+        let _waiting = publish_pages(&socket, "waiting", 2).await;
+        backend.wait_for_batches(2).await;
+        let gone = publish_pages(&socket, "gone", 1).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         drop(gone);
         tokio::time::sleep(Duration::from_millis(500)).await;
         backend.release.add_permits(1);
-        started(3).await;
+        backend.wait_for_batches(3).await;
 
         let budgets = backend.budgets.lock().unwrap().clone();
         assert!(budgets[0].is_some() && budgets[1].is_some(), "{budgets:?}");
         assert_eq!(budgets[2], None, "its caller disconnected while it queued");
+        stop_scheduled(&dispatcher, &shutdown).await;
+        listener.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_retry_is_dropped_when_its_caller_disconnects() {
+        let backend = EngineBatchedBackend::new(Some(8));
+        *backend.nak_delay_ms.lock().unwrap() = Some(1_000);
+        let (dispatcher, shutdown) = scheduled_dispatcher(backend.clone());
+        let (socket, listener) = serve_local_ingest(&dispatcher, &shutdown);
+
+        let _waiting = publish_pages(&socket, "waiting", 1).await;
+        let gone = publish_pages(&socket, "gone", 1).await;
+        backend.wait_for_batches(2).await;
+        backend.release.add_permits(2);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(gone);
+        backend.wait_for_batches(3).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let budgets = backend.budgets.lock().unwrap().clone();
+        assert_eq!(budgets.len(), 3, "only the waiting caller is retried");
+        assert!(budgets[2].is_some(), "{budgets:?}");
         stop_scheduled(&dispatcher, &shutdown).await;
         listener.await.unwrap().unwrap();
     }

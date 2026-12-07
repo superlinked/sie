@@ -1818,8 +1818,13 @@ async fn publish_validated_work(
                     delay_ms = delay.as_millis() as u64,
                     "local-ingest: re-dispatching NAKed item"
                 );
+                let caller = tx.clone();
                 tokio::spawn(async move {
-                    tokio::time::sleep(delay).await;
+                    tokio::select! {
+                        biased;
+                        _ = caller.closed() => return,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
                     dispatcher
                         .dispatch_decoded(vec![(wi, delivery)], 1, Instant::now())
                         .await;
