@@ -152,6 +152,7 @@ def test_both_adapters_answer_alike(both, scoring, none_label, file, calibration
         ({"calibration": {"fraud": {}}}, None),
         ({"calibration": {"spam": {"scale": -1.0}}}, None),
         ({"calibration": CALIBRATION}, CALIBRATION),
+        ({"calibration": CALIBRATION}, {}),
     ],
 )
 def test_both_adapters_refuse_a_broken_scoring_config_with_the_same_message(both, file, calibration, monkeypatch):

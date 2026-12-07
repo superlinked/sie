@@ -722,7 +722,8 @@ only the weights in its own directory:
 - a LoRA adapter's file applies to requests that select that adapter. It is
   fetched with the adapter's weights at the same revision, read when the adapter
   loads and published with its slot. An invalid file refuses that adapter's load
-  and evicts nothing; the other adapters and the base model keep serving;
+  and evicts nothing. When every slot is taken, the adapter that would have made
+  room answers `LORA_LOADING` while the files are fetched, then serves again;
 - an adapter without the file inherits nothing from the base checkpoint's: its
   answers carry no `version`, it has no segments (an input that names one is
   refused), and every label it scores applies.
@@ -791,8 +792,10 @@ adapter trained on some of the model's labels lists them in
 example `{"label_token_ids": [101, 102, 103], "active_label_token_ids": [101,
 103]}`): its rows leave the other labels out of their softmax, and those score
 0. Without that list, the adapter scores every label. With
-Hub fallback, a cached adapter that lacks them asks the Hub for them once;
-without it, the cache is used as it stands. Slots
+Hub fallback (`SIE_HF_FALLBACK`, on by default), a cached adapter that lacks
+these files or its `decision_config.json` asks the Hub for them once, and does
+not load while the Hub cannot be reached; without it, the cache is used as it
+stands. Slots
 require `linear: fp8_triton` and plain PEFT LoRA weights of
 rank `lora_rank`, without DoRA, rsLoRA, rank or alpha patterns, saved
 modules, bias, or activated-LoRA invocation tokens.

@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -27,8 +27,6 @@ SCORING_CONFIG = "decision_config.json"
 SCORING_FORMAT = "label-token-scoring-v1"
 _VERSION = re.compile(r"[ -!#-\[\]-~]{1,128}")
 _LISTED_SEGMENTS = 8
-
-Segments = Mapping[str, frozenset[str]]
 
 
 @dataclass(frozen=True)
@@ -113,7 +111,7 @@ def read_scoring_config(
     return ScoringConfig(version, calibration, segments)
 
 
-def item_segment(item: Item, segments: Segments | None) -> str | None:
+def item_segment(item: Item, segments: Collection[str] | None) -> str | None:
     """The segment ``item`` names in its metadata, None for weights without segments.
 
     Raises:
@@ -131,13 +129,13 @@ def item_segment(item: Item, segments: Segments | None) -> str | None:
     return segment
 
 
-def _segment_names(segments: Segments) -> str:
+def _segment_names(segments: Collection[str]) -> str:
     names = sorted(segments)
     listed = ", ".join(repr(name) for name in names[:_LISTED_SEGMENTS])
     return f"[{listed}, ... {len(names)} in all]" if len(names) > _LISTED_SEGMENTS else f"[{listed}]"
 
 
-def refuses_segment(item: Item, segments: Segments | None) -> bool:
+def refuses_segment(item: Item, segments: Collection[str] | None) -> bool:
     try:
         item_segment(item, segments)
     except InvalidInputError:
@@ -146,7 +144,7 @@ def refuses_segment(item: Item, segments: Segments | None) -> bool:
 
 
 def input_error_answer(
-    error: ExtractItemError, item: Item, segments: Segments | None, version: str | None
+    error: ExtractItemError, item: Item, segments: Collection[str] | None, version: str | None
 ) -> dict[str, Any]:
     """The answer to every question about an ``item`` the model could not read.
 

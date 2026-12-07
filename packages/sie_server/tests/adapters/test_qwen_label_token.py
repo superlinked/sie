@@ -1260,6 +1260,28 @@ def test_a_broken_base_scoring_config_fails_the_load(versioned, tmp_path):
         loaded(versioned, tmp_path)
 
 
+def test_the_base_scoring_config_is_fetched_with_the_checkpoint_and_read_at_every_load(
+    versioned, tmp_path, monkeypatch
+):
+    patterns = []
+
+    def resolve(*args, allow_patterns, **kwargs):
+        patterns.append(allow_patterns)
+        return versioned
+
+    monkeypatch.setattr(qwen_label_token, "resolve_checkpoint", resolve)
+    scoring_config(versioned, "v1", segments={"chat": ["spam"]})
+    adapter, _, _ = loaded(versioned, tmp_path, loras=())
+    assert "decision_config.json" in patterns[0]
+    assert ask(adapter, in_segment(["hello"], "chat"), names=("spam",)).data[0]["spam"]["version"] == "v1"
+
+    adapter.unload()
+    (versioned / "decision_config.json").unlink()
+    adapter.load("cuda:0")
+
+    assert set(score(adapter, ["hello"])[0]["q0"]) == {"type", "noul", "answer", "confidence"}
+
+
 def test_calibration_lives_in_the_profile_or_with_the_weights(versioned, tmp_path):
     adapter, _, sources = loaded(versioned, tmp_path, calibration={"spam": {"scale": 2.0}})
     scoring_config(sources["a"], "a-v1", calibration={"spam": {"scale": 0.5}})

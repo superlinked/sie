@@ -65,7 +65,6 @@ from sie_server.adapters.decision.label_scoring import (
     item_segment,
     minimum_segment_labels,
     read_scoring_config,
-    refuses_segment,
     valid_unicode,
 )
 from sie_server.adapters.decision.questions import Question, neutralize
@@ -262,25 +261,24 @@ class LabelConfig:
 class _Scoring:
     """How one set of weights, the base checkpoint's or one adapter's, scores its rows.
 
-    ``outside`` marks, per segment (in the order of ``segment_rows``), the label tokens left out of the segment.
+    ``segments`` maps each segment to its row of ``outside``, which marks the label tokens the segment leaves out.
     """
 
     def __init__(self, labels: LabelConfig, config: ScoringConfig | None = None) -> None:
         self.calibration = labels.calibration
         self.version: str | None = None
-        self.segments: dict[str, frozenset[str]] | None = None
-        self.segment_rows: dict[str, int] = {}
+        self.segments: dict[str, int] | None = None
         self.outside: torch.Tensor | None = None
         if config is None:
             return
-        self.version, self.segments = config.version, config.segments
+        self.version = config.version
         if config.calibration is not None:
             self.calibration = Calibration(
                 labels.names,
                 {name: {"scale": scale, "bias": bias} for name, (scale, bias) in config.calibration.items()},
             )
         if config.segments is not None:
-            self.segment_rows = {name: row for row, name in enumerate(config.segments)}
+            self.segments = {name: row for row, name in enumerate(config.segments)}
             self.outside = torch.tensor(
                 [
                     [name not in applicable for name in labels.names] + [False] * labels.has_none
@@ -606,10 +604,10 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             if "active_label_token_ids" in tokens:
                 inactive = self._inactive_labels(tokens["active_label_token_ids"])
         scoring = self._read_scoring(directory)
-        if scoring.outside is not None:
+        if scoring.segments is not None and scoring.outside is not None:
             minimum = minimum_segment_labels(has_none=self._config.has_none)
             scored = (~(scoring.outside | inactive))[:, : len(self._config.names)].sum(-1).tolist()
-            for name, count in zip(scoring.segment_rows, scored, strict=True):
+            for name, count in zip(scoring.segments, scored, strict=True):
                 if count < minimum:
                     raise ValueError(
                         f"segment {name!r} must keep at least {minimum} of the labels in this adapter's"
@@ -797,14 +795,14 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
 
         ``none_label`` always leaves something to score, and a choice with no label that applies is answered by none.
         """
-        if inactive is None or scoring.outside is None or self._config.has_none:
+        if inactive is None or scoring.segments is None or scoring.outside is None or self._config.has_none:
             return frozenset()
         left_out = None if slot is None else self._restricted.get(slot)
         if left_out is None:
             return frozenset()
         requested = scoring.outside | inactive
         unscored = (~requested.all(-1) & (requested | left_out).all(-1)).tolist()
-        return frozenset(name for name, row in scoring.segment_rows.items() if unscored[row])
+        return frozenset(name for name, row in scoring.segments.items() if unscored[row])
 
     def _render(self, state: Any) -> str:
         if not isinstance(state, str):
@@ -932,6 +930,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         questions = self._extract_questions(labels, output_schema, instruction, options)
         call = _Call(questions, len(items), labels, self._unrequested(labels, options, slot), scoring)
         unscored = self._unscored_segments(call.inactive, slot, scoring)
+        segment_rows = scoring.segments or {}
         valid, prompts, segments = [], [], []
         for index, item in enumerate(items):
             try:
@@ -940,7 +939,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
                     raise InvalidInputError(_NONE_SCORED)
                 prompts.append(self._render(self._raw_state(item)))
                 valid.append(index)
-                segments.append(0 if segment is None else scoring.segment_rows[segment])
+                segments.append(0 if segment is None else segment_rows[segment])
             except InputTooLongError as exc:
                 call.errors[index] = ExtractItemError(code=ErrorCode.INPUT_TOO_LONG.value, message=str(exc))
             except InvalidInputError as exc:
@@ -959,13 +958,14 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
                 call.rows.append(ids)
                 call.owners.append(index)
                 call.segments.append(segment)
-        if labels is None:
+        if labels is None and len(call.rows) < len(items):
             for index, error in enumerate(call.errors):
                 if error is None:
                     continue
+                answer = input_error_answer(error, items[index], scoring.segments, scoring.version)
                 # Without a scoring config, only a refused segment needs more than the item error says.
-                if scoring.version is not None or refuses_segment(items[index], scoring.segments):
-                    call.refusals[index] = input_error_answer(error, items[index], scoring.segments, scoring.version)
+                if scoring.version is not None or "param" in answer:
+                    call.refusals[index] = answer
         return call
 
     def _answer_call(self, call: _Call, logits: torch.Tensor | None) -> ExtractOutput:
@@ -982,17 +982,17 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
                 raise ValueError("Decision model returned an invalid probability distribution")
             columns = [self._config.names.index(question.source["name"]) for question in call.questions]
             values = probabilities[:, columns].cpu().tolist()
-            for index, ids in zip(call.owners, call.rows, strict=True):
-                counts[index] = len(ids)
             if version is None:
-                for index, row in zip(call.owners, values, strict=True):
+                for index, ids, row in zip(call.owners, call.rows, values, strict=True):
+                    counts[index] = len(ids)
                     data[index] = {
                         question.id: {"type": "noul", "noul": p, "answer": p > 0.5, "confidence": max(p, 1.0 - p)}
                         for question, p in zip(call.questions, row, strict=True)
                     }
             else:
                 omitted = [[False] * len(columns)] * len(values) if outside is None else outside[:, columns].tolist()
-                for index, row, left_out in zip(call.owners, values, omitted, strict=True):
+                for index, ids, row, left_out in zip(call.owners, call.rows, values, omitted, strict=True):
+                    counts[index] = len(ids)
                     data[index] = {
                         question.id: {"type": "not_applicable", "version": version}
                         if out
