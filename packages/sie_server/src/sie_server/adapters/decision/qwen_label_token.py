@@ -771,13 +771,14 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         return questions
 
     def _unrequested(
-        self, labels: list[str] | None, options: dict[str, Any] | None, slot: int | None = None
+        self, labels: list[str] | None, options: dict[str, Any] | None, slot: int | None, scoring: _Scoring
     ) -> torch.Tensor | None:
         """Label tokens an exclusive classification leaves out of its softmax, or None.
 
         Classification with ``multi_label`` false and more than one label scores the requested labels that ``slot``'s
         adapter scores against each other and ``none_label`` only, so their probabilities and ``none_label``'s sum to
-        one. Without ``none_label``, at least one requested label must be one the adapter scores.
+        one. Without ``none_label``, at least one requested label must be one the adapter scores; with segments, that
+        depends on the item: see ``_unscored_segments``.
         """
         if labels is None or len(labels) < 2 or not isinstance(options, dict) or options.get("multi_label", True):
             return None
@@ -785,6 +786,8 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         inactive = torch.tensor(
             [name not in requested for name in self._config.names] + [False] * self._config.has_none, dtype=torch.bool
         )
+        if scoring.segments is not None:
+            return inactive
         left_out = None if slot is None else self._restricted.get(slot)
         if not self._config.has_none and bool((inactive if left_out is None else inactive | left_out).all()):
             raise InvalidInputError(_NONE_SCORED)
@@ -928,7 +931,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         """Questions, token rows and per-item errors of one ``extract`` call with ``slot``, before any forward."""
         self._check_decision_loaded()
         questions = self._extract_questions(labels, output_schema, instruction, options)
-        call = _Call(questions, len(items), labels, self._unrequested(labels, options, slot), scoring)
+        call = _Call(questions, len(items), labels, self._unrequested(labels, options, slot, scoring), scoring)
         unscored = self._unscored_segments(call.inactive, slot, scoring)
         segment_rows = scoring.segments or {}
         valid, prompts, segments = [], [], []

@@ -424,8 +424,9 @@ def test_a_lora_is_fetched_with_its_head_and_scoring_config_at_its_revision(
 
     monkeypatch.setattr(qwen_label_token, "resolve_lora_source", resolve)
 
+    adapter._lora_revisions[str(sources["a"])] = "a" * 40
     assert adapter.fetch_lora("a") == str(sources["a"])
-    assert fetched == [(str(sources["a"]), None, ("head.pt", "label_tokens.json", "decision_config.json"))]
+    assert fetched == [(str(sources["a"]), "a" * 40, ("head.pt", "label_tokens.json", "decision_config.json"))]
 
 
 def test_eviction_waits_for_calls_that_hold_the_lora_and_refuses_new_ones(cuda_free, checkpoint, tmp_path):
@@ -1346,9 +1347,9 @@ def test_a_call_in_flight_keeps_the_scoring_of_the_slot_it_leased(cuda_free, che
 def test_an_exclusive_choice_is_made_among_the_labels_of_the_segment_the_adapter_scores(
     cuda_free, checkpoint, tmp_path, calibration
 ):
-    labels = {**THREE_LABELS, "other": " NONE"}
+    labels = {**THREE_LABELS, "other": " NONE", "fine": " fine"}
     adapter, engine, sources = loaded(checkpoint, tmp_path, labels=labels, none_label=None)
-    spam, harassment, violence, _ = adapter._label_ids
+    spam, harassment, violence, _, _ = adapter._label_ids
     with_head(adapter, sources["a"], [spam, harassment, violence])
     segments = {
         "chat": ["spam", "harassment", "other"],
@@ -1379,6 +1380,11 @@ def test_an_exclusive_choice_is_made_among_the_labels_of_the_segment_the_adapter
     (chat, mail, ads), errors = choose(["other", "violence"], "chat", "mail", "ads")
     assert (chat, mail, ads) == ({}, {"violence": 1.0}, {"violence": 1.0, "other": 0.0})
     assert errors == ["This adapter scores none of the requested labels", None, None]
+    # The adapter scores neither label: still each input's own answer, by what applies to it.
+    rows, errors = choose(["other", "fine"], "chat", "mail", "ads")
+    assert rows == [{}, {}, {}]
+    unscored = "This adapter scores none of the requested labels"
+    assert errors == [unscored, None, unscored]
 
 
 def test_an_exclusive_choice_with_none_label_scores_zero_where_the_segment_leaves_nothing(
