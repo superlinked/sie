@@ -24,6 +24,7 @@ use std::time::Duration;
 use async_nats::jetstream::Message;
 use tokio::sync::mpsc;
 use tokio::sync::OwnedSemaphorePermit;
+use tokio::time::Instant;
 
 use crate::observability::metrics::SidecarTelemetry;
 use crate::work_deadline::{nats_progress_leases, NatsProgressLease};
@@ -57,11 +58,27 @@ pub struct LocalDelivery {
     slot: usize,
     attempt: u32,
     tx: mpsc::UnboundedSender<LocalDeliveryEvent>,
+    caller_deadline: Option<Instant>,
 }
 
 impl LocalDelivery {
     pub fn new(slot: usize, attempt: u32, tx: mpsc::UnboundedSender<LocalDeliveryEvent>) -> Self {
-        Self { slot, attempt, tx }
+        Self {
+            slot,
+            attempt,
+            tx,
+            caller_deadline: None,
+        }
+    }
+
+    /// Record when the `publish_work` call stops waiting for this item.
+    pub fn with_caller_deadline(mut self, deadline: Instant) -> Self {
+        self.caller_deadline = Some(deadline);
+        self
+    }
+
+    pub fn caller_deadline(&self) -> Option<Instant> {
+        self.caller_deadline
     }
 
     pub fn slot(&self) -> usize {

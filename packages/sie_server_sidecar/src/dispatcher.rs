@@ -5890,7 +5890,7 @@ async fn process_scheduler_contract_batch(
         batch.metadata.iter().map(|meta| &meta.wi),
     );
 
-    let run_batch_budget = dispatcher.work_deadline.run_batch_budget(
+    let nats_budget = dispatcher.work_deadline.run_batch_budget(
         batch
             .metadata
             .iter()
@@ -5898,6 +5898,17 @@ async fn process_scheduler_contract_batch(
             .map(|meta| (meta.wi.deadline, meta.wi.timestamp)),
         unix_now_s(),
     );
+    let local_budget = dispatcher.work_deadline.local_run_batch_budget(
+        batch
+            .metadata
+            .iter()
+            .filter_map(|meta| match &meta.delivery {
+                Delivery::Local(local) => local.caller_deadline(),
+                Delivery::Nats(..) => None,
+            }),
+        tokio::time::Instant::now(),
+    );
+    let run_batch_budget = nats_budget.max(local_budget);
 
     // Capture this monotonic boundary immediately before the backend RPC. The
     // enqueue→dispatch histogram therefore includes time parked behind the
@@ -7964,6 +7975,7 @@ mod tests {
         /// Each `RunBatch`'s `lora_key` and the LoRAs its items' options name.
         loras: std::sync::Mutex<Vec<(String, Vec<Option<String>>)>>,
         sizes: std::sync::Mutex<Vec<usize>>,
+        budgets: std::sync::Mutex<Vec<Option<Duration>>>,
         active: std::sync::atomic::AtomicUsize,
         peak: std::sync::atomic::AtomicUsize,
         release: Semaphore,
@@ -7976,6 +7988,7 @@ mod tests {
                 lora_limit: std::sync::Mutex::new(None),
                 loras: std::sync::Mutex::new(Vec::new()),
                 sizes: std::sync::Mutex::new(Vec::new()),
+                budgets: std::sync::Mutex::new(Vec::new()),
                 active: std::sync::atomic::AtomicUsize::new(0),
                 peak: std::sync::atomic::AtomicUsize::new(0),
                 release: Semaphore::new(0),
@@ -8035,6 +8048,15 @@ mod tests {
             _req: ProcessExtractBatchRequest,
         ) -> Result<BatchOutcome, BackendError> {
             Err(BackendError::UnsupportedModel("extract".into()))
+        }
+
+        async fn run_batch_with_budget(
+            &self,
+            req: RunBatchRequest,
+            budget: Option<Duration>,
+        ) -> Result<BatchOutcome, BackendError> {
+            self.budgets.lock().unwrap().push(budget);
+            self.run_batch(req).await
         }
 
         async fn run_batch(&self, req: RunBatchRequest) -> Result<BatchOutcome, BackendError> {
@@ -8152,6 +8174,34 @@ mod tests {
         assert_eq!(depth, 8, "the model's pipeline depth follows its width");
         assert_eq!(sizes, vec![1; 6], "each page is its own RunBatch");
         assert_eq!(peak, 6, "every page is in flight before any finishes");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_batch_may_take_as_long_as_the_local_caller_waits() {
+        let backend = EngineBatchedBackend::new(Some(8));
+        let (dispatcher, shutdown) = scheduled_dispatcher(backend.clone());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let wait = Duration::from_secs(120);
+        let delivery =
+            LocalDelivery::new(0, 0, tx).with_caller_deadline(tokio::time::Instant::now() + wait);
+        dispatcher
+            .dispatch_decoded(
+                vec![(wi("page", 0, "ocr", "extract"), Delivery::Local(delivery))],
+                1,
+                Instant::now(),
+            )
+            .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        stop_scheduled(&dispatcher, &shutdown).await;
+
+        let budgets = backend.budgets.lock().unwrap().clone();
+        let [Some(budget)] = budgets[..] else {
+            panic!("one RunBatch with a budget: {budgets:?}");
+        };
+        assert!(
+            budget <= wait && budget > wait - Duration::from_secs(1),
+            "{budget:?}"
+        );
     }
 
     /// Dispatch one extract request per entry of `loras` (`None` the base

@@ -165,7 +165,8 @@ Work-item deadlines:
 - A `RunBatch` call waits for the longer of `SIE_IPC_REQUEST_TIMEOUT_S` and
   the time until the batch's latest deadline, at most
   `SIE_WORK_DEADLINE_MAX_BUDGET_S`, so a legitimate slow batch is not cut short
-  and retried.
+  and retried. For local ingest the deadline is when the `publish_work` call
+  itself times out.
 
 Source: [`dispatcher.rs`](../src/dispatcher.rs),
 [`publisher.rs`](../src/publisher.rs), and [`work_types.rs`](../src/work_types.rs).

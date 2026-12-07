@@ -1687,7 +1687,23 @@ async fn publish_validated_work(
     let mut results: Vec<Option<WorkResult>> = Vec::with_capacity(n);
     results.resize_with(n, || None);
 
+    // A missing or non-positive `timeout_ms` must NOT disable the deadline:
+    // that turns the timeout arm into `pending()` forever, pinning the
+    // connection and leaking the detached dispatch if a slot never settles.
+    // Fall back to a bounded default so every op is guaranteed to settle.
+    let timeout_ms = if body.timeout_ms > 0 {
+        body.timeout_ms as u64
+    } else {
+        DEFAULT_PUBLISH_WORK_TIMEOUT_MS
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+
     let (tx, mut rx) = mpsc::unbounded_channel::<LocalDeliveryEvent>();
+    let delivery = |slot, attempt| {
+        Delivery::Local(
+            LocalDelivery::new(slot, attempt, tx.clone()).with_caller_deadline(deadline),
+        )
+    };
     let meta_pool = normalize_pool(&body.admission_pool);
     let mut dispatchable: Vec<(WorkItem, Delivery)> = Vec::with_capacity(n);
     for (slot, wi) in items.iter().enumerate() {
@@ -1701,10 +1717,7 @@ async fn publish_validated_work(
             ));
             continue;
         }
-        dispatchable.push((
-            wi.clone(),
-            Delivery::Local(LocalDelivery::new(slot, 0, tx.clone())),
-        ));
+        dispatchable.push((wi.clone(), delivery(slot, 0)));
     }
     // `tx` stays alive for the whole collect loop so NAK-triggered
     // re-dispatches can mint fresh senders. Loop termination is driven by
@@ -1723,16 +1736,6 @@ async fn publish_validated_work(
         });
     }
 
-    // A missing or non-positive `timeout_ms` must NOT disable the deadline:
-    // that turns the timeout arm into `pending()` forever, pinning the
-    // connection and leaking the detached dispatch if a slot never settles.
-    // Fall back to a bounded default so every op is guaranteed to settle.
-    let timeout_ms = if body.timeout_ms > 0 {
-        body.timeout_ms as u64
-    } else {
-        DEFAULT_PUBLISH_WORK_TIMEOUT_MS
-    };
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
     while pending > 0 {
         let event = tokio::select! {
             biased;
@@ -1797,7 +1800,7 @@ async fn publish_validated_work(
                 // synchronously waiting).
                 let delay = Duration::from_millis(delay_ms.min(LOCAL_RETRY_MAX_DELAY_MS));
                 let wi = items[slot].clone();
-                let delivery = Delivery::Local(LocalDelivery::new(slot, attempt + 1, tx.clone()));
+                let delivery = delivery(slot, attempt + 1);
                 let dispatcher = Arc::clone(&shared.dispatcher);
                 debug!(
                     work_item_id = %wi.work_item_id,

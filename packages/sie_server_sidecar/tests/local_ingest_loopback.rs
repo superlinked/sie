@@ -12,6 +12,8 @@
 //!     msgpack `WorkResult` array over the socket.
 //!   * The admission re-check and the generate-op rejection answer
 //!     typed error results instead of NAK-looping.
+//!   * A backend call slower than the fixed IPC request timeout still
+//!     answers while its caller waits.
 //!
 //! Not proven here: real inference (the harness returns canned payloads)
 //! — that is covered by the E2E verify step.
@@ -128,7 +130,7 @@ struct PythonHarness {
 }
 
 impl PythonHarness {
-    async fn start(socket_path: PathBuf) -> Self {
+    async fn start(socket_path: PathBuf, extra_args: &[&str]) -> Self {
         let (program, base_args) = harness_launcher();
         let mut cmd = Command::new(program);
         cmd.current_dir(workspace_root())
@@ -146,6 +148,7 @@ impl PythonHarness {
                 "--log-level",
                 "INFO",
             ])
+            .args(extra_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -207,7 +210,11 @@ struct LocalWorkerHarness {
 }
 
 impl LocalWorkerHarness {
-    fn spawn(ipc_socket: &std::path::Path, local_socket: &std::path::Path) -> Self {
+    fn spawn(
+        ipc_socket: &std::path::Path,
+        local_socket: &std::path::Path,
+        extra_env: &[(&str, &str)],
+    ) -> Self {
         let exe = env!("CARGO_BIN_EXE_sie-server-sidecar");
         let mut cmd = Command::new(exe);
         cmd.env("SIE_SIDECAR_INGEST", "local")
@@ -222,6 +229,7 @@ impl LocalWorkerHarness {
             .env("RUST_LOG", "info,sie_server_sidecar=debug")
             // Explicitly NO SIE_NATS_URL: local mode must not need it.
             .env_remove("SIE_NATS_URL")
+            .envs(extra_env.iter().copied())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
@@ -433,8 +441,8 @@ async fn local_ingest_round_trips_publish_work_without_nats() {
 
     let ipc_sock = ShortSocket::new("ipc.sock");
     let ingest_sock = ShortSocket::new("ingest.sock");
-    let _python = PythonHarness::start(ipc_sock.path.clone()).await;
-    let _worker = LocalWorkerHarness::spawn(&ipc_sock.path, &ingest_sock.path);
+    let _python = PythonHarness::start(ipc_sock.path.clone(), &[]).await;
+    let _worker = LocalWorkerHarness::spawn(&ipc_sock.path, &ingest_sock.path, &[]);
 
     let mut stream = connect_with_retry(&ingest_sock.path, Duration::from_secs(30)).await;
 
@@ -886,4 +894,41 @@ async fn local_ingest_round_trips_publish_work_without_nats() {
     assert_eq!(rb.len(), 4);
     assert!(ra.iter().all(|r| r.success && r.request_id == "li-conc-a"));
     assert!(rb.iter().all(|r| r.success && r.request_id == "li-conc-b"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_slower_than_the_ipc_timeout_answers_while_its_caller_waits() {
+    if skip_unless_tools_available() {
+        return;
+    }
+
+    let ipc_sock = ShortSocket::new("ipc.sock");
+    let ingest_sock = ShortSocket::new("ingest.sock");
+    let _python =
+        PythonHarness::start(ipc_sock.path.clone(), &["--per-request-delay-ms", "3000"]).await;
+    let _worker = LocalWorkerHarness::spawn(
+        &ipc_sock.path,
+        &ingest_sock.path,
+        &[("SIE_IPC_REQUEST_TIMEOUT_S", "1")],
+    );
+
+    let mut stream = connect_with_retry(&ingest_sock.path, Duration::from_secs(30)).await;
+    let items = [work_item("li-slow", 0, 1, "encode", "default")];
+    send_request(
+        &mut stream,
+        1,
+        "publish_work",
+        publish_work_body(&items, "default", 45_000),
+    )
+    .await;
+    let response = timeout(Duration::from_secs(50), read_response(&mut stream))
+        .await
+        .expect("publish_work answered within its caller's timeout");
+    let results = decode_results(&response);
+    assert_eq!(results.len(), 1);
+    assert!(
+        results[0].success,
+        "slow batch failed: {:?} {:?}",
+        results[0].error_code, results[0].error
+    );
 }
