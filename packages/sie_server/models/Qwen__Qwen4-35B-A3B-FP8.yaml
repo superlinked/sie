@@ -18,6 +18,14 @@ hf_revision: 4d35041fcd017a5608bd83bb65388757919d029c
 # as for the other generation models. The rendered prompt always ends inside a
 # ``<think>`` block; with thinking off it ends with an empty
 # ``<think></think>``, so the same ``<think>`` boundaries as Qwen3 apply.
+# It has no Jinja chat template, so at startup SGLang looks for one in the
+# Hub snapshot; a cache populated by huggingface_hub serves that offline.
+#
+# For image requests SGLang logs that the checkpoint's ``Qwen4VLProcessor``
+# has no ``_get_num_multimodal_tokens`` and re-tokenizes the decoded prompt
+# instead of expanding the given token ids. Images are still processed by the
+# model's own processor and usage counts the tokens the engine ran; only an
+# exact round trip of the original prompt token ids is not guaranteed.
 inputs:
   text: true
   image: true
