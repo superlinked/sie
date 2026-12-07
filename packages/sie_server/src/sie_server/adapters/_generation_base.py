@@ -41,14 +41,19 @@ _GEMMA_TURN = "<" + "|turn" + ">"
 _GEMMA_SYSTEM_TURN = _GEMMA_TURN + "system\n"
 _GEMMA_MODEL_TURN = _GEMMA_TURN + "model\n"
 
-ReasoningFormat = Literal["qwen3", "gemma4"]
+# Named after SGLang's ``--reasoning-parser`` values. Qwen4 keeps Qwen3's
+# ``<think>`` block; its template seeds ``<think>`` (thinking) or an empty
+# ``<think></think>`` (reasoning effort off) at the end of the prompt.
+ReasoningFormat = Literal["qwen3", "qwen4", "gemma4"]
 _REASONING_BOUNDARIES: dict[ReasoningFormat, tuple[str, str]] = {
     "qwen3": (_THINK_OPEN, _THINK_CLOSE),
+    "qwen4": (_THINK_OPEN, _THINK_CLOSE),
     "gemma4": (_GEMMA_CHANNEL_OPEN + "thought\n", _GEMMA_CHANNEL_CLOSE),
 }
 # The single control tokens that open and close each family's reasoning block.
 REASONING_CONTROL_TOKENS: dict[ReasoningFormat, tuple[str, str]] = {
     "qwen3": (_THINK_OPEN, _THINK_CLOSE),
+    "qwen4": (_THINK_OPEN, _THINK_CLOSE),
     "gemma4": (_GEMMA_CHANNEL_OPEN, _GEMMA_CHANNEL_CLOSE),
 }
 
@@ -1078,6 +1083,8 @@ def _reasoning_format(value: object) -> ReasoningFormat | None:
         return "gemma4"
     if value == "qwen3":
         return "qwen3"
+    if value == "qwen4":
+        return "qwen4"
     return None
 
 

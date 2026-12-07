@@ -30,9 +30,10 @@ def complete_source(tmp_path: Path, monkeypatch):
         "transformers5",
         "sglang-vision-extract",
         "sglang-cu130",
+        "sglang-qwen4",
         "tensorrt-llm",
     ):
-        platform = "cuda13" if name in {"sglang-cu130", "tensorrt-llm"} else "cuda12"
+        platform = "cuda13" if name in {"sglang-cu130", "sglang-qwen4", "tensorrt-llm"} else "cuda12"
         (bundles / f"{name}.yaml").write_text(f"name: {name}\nplatform: {platform}\n")
     monkeypatch.setattr(docker_task, "ROOT", tmp_path)
     return docker_task.load_release_matrix(MATRIX)
@@ -55,7 +56,7 @@ def archive(tmp_path: Path, image: str = IMAGE):
     )
 
 
-def test_release_matrix_resolves_exact_twelve_pairs(complete_source):
+def test_release_matrix_resolves_exact_thirteen_pairs(complete_source):
     assert {(target.platform, target.bundle) for target in complete_source} == {
         (platform, bundle)
         for platform in ("cuda12", "cpu")
@@ -64,9 +65,10 @@ def test_release_matrix_resolves_exact_twelve_pairs(complete_source):
         ("cuda12", "sglang-embedding"),
         ("cuda12", "sglang-vision-extract"),
         ("cuda13", "sglang-cu130"),
+        ("cuda13", "sglang-qwen4"),
         ("cuda13", "tensorrt-llm"),
     }
-    assert len(complete_source) == 12
+    assert len(complete_source) == 13
 
 
 def test_release_matrix_fails_closed_for_absent_bundle(complete_source, tmp_path):
@@ -382,9 +384,9 @@ def test_bundle_image_installs_are_constrained_to_the_lock(dockerfile: str) -> N
     assert "-r /tmp/bundle-requirements.txt" not in text
 
 
-def test_expected_release_set_has_seventeen_tags_and_six_names(complete_source):
+def test_expected_release_set_has_eighteen_tags_and_six_names(complete_source):
     images = docker_task.expected_versioned_images("ghcr.io/superlinked", VERSION, complete_source)
-    assert len(images) == len(set(images)) == 17
+    assert len(images) == len(set(images)) == 18
     assert len({image.split(":")[0] for image in images}) == 6
     assert f"ghcr.io/superlinked/sie-server-rust:v{VERSION}-cuda12-sm89" in images
 
@@ -530,7 +532,7 @@ def test_failed_old_alias_retry_never_rolls_back_newer_success(complete_source, 
         run_id="1235",
     )
     newer_writes = writes[1:].copy()
-    assert len(newer_writes) == 17
+    assert len(newer_writes) == 18
     assert all(":v0.7.5" in command[-1] for command in newer_writes)
     docker_task.move_aliases("ghcr.io/superlinked", VERSION, complete_source, **kwargs)
     assert writes[1:] == newer_writes
@@ -543,7 +545,7 @@ def test_same_release_alias_retry_is_idempotent(complete_source, public_releases
     docker_task.move_aliases("ghcr.io/superlinked", VERSION, complete_source, **kwargs)
     first = writes.copy()
     docker_task.move_aliases("ghcr.io/superlinked", VERSION, complete_source, **kwargs)
-    assert len(first) == 17
+    assert len(first) == 18
     assert writes == first + first
 
 

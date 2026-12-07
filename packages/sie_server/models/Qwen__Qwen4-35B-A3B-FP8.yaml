@@ -1,0 +1,130 @@
+sie_id: Qwen/Qwen4-35B-A3B-FP8
+hf_id: Qwen/Qwen4-35B-A3B-FP8
+hf_revision: 4d35041fcd017a5608bd83bb65388757919d029c
+# Official first-party blockwise FP8 checkpoint (Apache-2.0) of the Qwen4
+# multimodal MoE (35B total / 3B active, ``model_type: qwen4_moe``). Its
+# quantization_config is dynamic FP8 with 128x128 weight blocks, so SGLang
+# detects the checkpoint quantization directly; no online --quantization flag
+# belongs in these profiles.
+#
+# Qwen4 needs an SGLang build with the qwen4_moe model, the qwen4 reasoning
+# parser and the qwen4 tool-call parser. No SGLang release carries them yet, so
+# these profiles route to the temporary ``sglang-qwen4`` bundle, which pins the
+# SGLang commit that adds them (see bundles/sglang-qwen4.yaml).
+#
+# The tokenizer is custom code (``Qwen4Tokenizer``, which needs ``tiktoken``):
+# it renders the chat protocol in Python instead of a Jinja template. SIE loads
+# generation tokenizers and launches the SGLang engine with trust_remote_code,
+# as for the other generation models. The rendered prompt always ends inside a
+# ``<think>`` block; with thinking off it ends with an empty
+# ``<think></think>``, so the same ``<think>`` boundaries as Qwen3 apply.
+# It has no Jinja chat template, so at startup SGLang looks for one in the
+# Hub snapshot; a cache populated by huggingface_hub serves that offline.
+#
+# For image requests SGLang logs that the checkpoint's ``Qwen4VLProcessor``
+# has no ``_get_num_multimodal_tokens`` and re-tokenizes the decoded prompt
+# instead of expanding the given token ids. Images are still processed by the
+# model's own processor and usage counts the tokens the engine ran; only an
+# exact round trip of the original prompt token ids is not guaranteed.
+inputs:
+  text: true
+  image: true
+  audio: false
+  # Qwen documents native video understanding, but video is not yet wired
+  # through the SIE generation request surface.
+  video: false
+tasks:
+  generate:
+    # Native context is 1,048,576 tokens. Keep the routes on the established
+    # 8K contract until longer windows are measured on this engine.
+    context_length: 8192
+    max_output_tokens: 4096
+    capabilities:
+      grammar: ["json_schema", "regex"]
+      streaming: true
+      tools: true
+    # Qwen4 thinks by default (reasoning effort high). The bare model is
+    # answer-only (reasoning effort off); reasoning is exposed through the
+    # explicit thinking profile below.
+    chat_template_kwargs:
+      enable_thinking: false
+max_sequence_length: 8192
+profiles:
+  # Correctness-first bare route: official FP8 weights, no speculation, so
+  # grammar-constrained requests run here too. The linear-attention, indexer
+  # and Mamba-state settings follow the upstream SGLang Qwen4 recipe. Every
+  # profile compiles JSON-schema grammars without free whitespace and bounds
+  # one image to 1,003,520 pixels (980 visual tokens) so it fits the 8K window.
+  default:
+    max_batch_tokens: 16384
+    compute_precision: bfloat16
+    adapter_path: sie_server.adapters.sglang.qwen4:SGLangQwen4Adapter
+    kv_budget_tokens: 8192
+    adapter_options:
+      loadtime:
+        mem_fraction_static: 0.85
+        served_model_name: Qwen/Qwen4-35B-A3B-FP8
+        grammar_backend: xgrammar
+        reasoning_parser: qwen4
+        tool_call_parser: qwen4
+        speculative:
+          enabled: false
+        extra_launch_args:
+          - "--mm-process-config"
+          - '{"image":{"min_pixels":65536,"max_pixels":1003520}}'
+          - "--constrained-json-disable-any-whitespace"
+          - "--qsa-indexer-dtype"
+          - "fp8_e4m3"
+          - "--linear-attn-prefill-backend"
+          - "flashinfer"
+          - "--linear-attn-decode-backend"
+          - "flashinfer"
+          - "--mamba-ssm-dtype"
+          - "bfloat16"
+      runtime:
+        first_chunk_timeout_s: 90
+        inter_chunk_timeout_s: 15
+        overall_timeout_s: 600
+        # Official Qwen4 non-thinking sampling recipe. Grammar-constrained
+        # requests default to temperature 0 and no presence penalty instead
+        # (see GRAMMAR_SAMPLING_DEFAULTS in core/runtime_options.py).
+        default_sampling:
+          temperature: 0.7
+          top_p: 0.8
+          top_k: 20
+          presence_penalty: 1.5
+        stop_tokens:
+          - "<|im_end|>"
+
+  # Thinking on the bare launch shape. Reasoning is returned separately from
+  # the answer, never inside it. ``reasoning_effort`` selects the template's
+  # own effort levels; Qwen4 has no medium level, and turning reasoning off is
+  # the bare route. Sampling is the model card's thinking recipe.
+  thinking:
+    extends: default
+    chat_template_kwargs:
+      enable_thinking: true
+    reasoning_effort:
+      default: high
+      values:
+        low:
+          chat_template_kwargs:
+            reasoning_effort: low
+        high:
+          chat_template_kwargs:
+            reasoning_effort: high
+        xhigh:
+          chat_template_kwargs:
+            reasoning_effort: xhigh
+    adapter_options:
+      runtime:
+        first_chunk_timeout_s: 300
+        inter_chunk_timeout_s: 30
+        overall_timeout_s: 1200
+        default_sampling:
+          temperature: 1.0
+          top_p: 0.95
+          top_k: 20
+          presence_penalty: 0.0
+        stop_tokens:
+          - "<|im_end|>"

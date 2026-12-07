@@ -377,9 +377,21 @@ def _check_requirement_source(requirement: Requirement, package: Mapping[str, An
     if requirement.url is None:
         return
     if requirement.url.startswith("git+"):
-        url, separator, commit = requirement.url.removeprefix("git+").rpartition("@")
+        # A package inside a repository subdirectory is spelled
+        # ``git+<url>@<commit>#subdirectory=<path>``; the lock records the path
+        # separately. No other fragment is accepted.
+        reference, _, fragment = requirement.url.removeprefix("git+").partition("#")
+        subdirectory = fragment.removeprefix("subdirectory=") if fragment.startswith("subdirectory=") else None
+        url, separator, commit = reference.rpartition("@")
         vcs = package.get("vcs", {})
-        if not separator or not _GIT_SHA.fullmatch(commit) or vcs.get("url") != url or vcs.get("commit-id") != commit:
+        if (
+            not separator
+            or not _GIT_SHA.fullmatch(commit)
+            or vcs.get("url") != url
+            or vcs.get("commit-id") != commit
+            or (fragment and subdirectory is None)
+            or vcs.get("subdirectory") != subdirectory
+        ):
             msg = f"bundle declared VCS source differs: {requirement.name}"
             raise ValueError(msg)
     elif requirement.url != package.get("archive", {}).get("url"):

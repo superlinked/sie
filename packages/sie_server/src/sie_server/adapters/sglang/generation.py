@@ -1651,9 +1651,10 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
             "temperature": temperature,
             "top_p": top_p,
         }
-        if self._reasoning_parser in ("gemma4", "muse"):
+        if self._reasoning_parser in ("gemma4", "muse", "qwen4"):
             # Gemma 4's and Muse Glimmer's private reasoning boundaries use
-            # special channel tokens. SGLang's default detokenization drops
+            # special channel tokens, and Qwen4 marks ``<think>``/``</think>``
+            # and ``<tool_call>`` as special. SGLang's default detokenization drops
             # those tokens from the native /generate text while leaving the
             # ordinary labels and reasoning body visible, so SIE's family-aware
             # privacy filter can no longer identify the block. Preserve the

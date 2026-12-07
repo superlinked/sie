@@ -362,6 +362,31 @@ async def test_explicit_qwen_xml_format() -> None:
 
 
 @pytest.mark.asyncio
+async def test_qwen4_xml_tool_calls_parse_with_the_qwen4_parser_name() -> None:
+    # Qwen4's encoder writes each call as one newline-separated XML block and
+    # keeps every value as text; the declared schema types convert them.
+    text = (
+        "<tool_call>\n<function=get_weather>\n<parameter=city>\nTel Aviv\n</parameter>\n"
+        "<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>"
+        "<tool_call>\n<function=get_time>\n<parameter=zip>\n75001\n</parameter>\n</function>\n</tool_call>"
+    )
+    out = await _collect(
+        text,
+        tool_call_format=tool_call_parser.tool_call_format_for_parser("qwen4"),
+        tools=[
+            _tool("get_weather", city={"type": "string"}, days={"type": "integer"}),
+            _tool("get_time", zip={"type": "string"}),
+        ],
+    )
+
+    assert [delta.function_name for delta in _deltas(out) if delta.function_name] == ["get_weather", "get_time"]
+    assert json.loads(_args_for(out, 0)) == {"city": "Tel Aviv", "days": 3}
+    assert json.loads(_args_for(out, 1)) == {"zip": "75001"}
+    assert "".join(chunk.text_delta for chunk in out) == ""
+    assert out[-1].finish_reason == "tool_calls"
+
+
+@pytest.mark.asyncio
 async def test_explicit_hermes_json_format() -> None:
     out = await _collect(
         '<tool_call>{"name":"g","arguments":{"k":"v"}}</tool_call>',

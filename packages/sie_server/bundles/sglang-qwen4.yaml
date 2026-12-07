@@ -1,0 +1,40 @@
+name: sglang-qwen4
+priority: 23
+default: false
+# Same CUDA 13 / cu130 image family as ``sglang-cu130``: Dockerfile.cuda13,
+# images tagged ``cuda13-sglang-qwen4``.
+platform: cuda13
+# TEMPORARY Qwen4 worker image. No SGLang release can serve Qwen4 yet: the
+# qwen4/qwen4_moe checkpoint config, the ``qwen4`` reasoning parser and the
+# ``qwen4`` tool-call parser exist only on SGLang's ``qwen4`` branch, in the
+# commit "[Feat] Qwen4 day-0 support" (b69214f35e86050e9e7663fefb0836c2b630b323).
+# They are being upstreamed to main through sgl-project/sglang#55674,
+# sgl-project/sglang#55675, sgl-project/sglang#55676, sgl-project/sglang#55683
+# and sgl-project/sglang#55684. Move Qwen4 back to a released engine, and
+# delete this bundle, once an SGLang release carries them.
+#
+# The pinned commit is not a descendant of the 1.0.0 tag. It is SGLang main as
+# of 2026-11-26 plus the Qwen4 commit, while 1.0.0 is main as of 2026-11-18
+# plus release-branch cherry-picks. Its exact pins match 1.0.0 (torch 2.14.1,
+# transformers 5.19.0, flashinfer-python 0.7.4, sglang-kernel 0.4.11,
+# xgrammar 0.2.7) except sgl-deep-ep 0.1.2.post1 -> 0.1.3 and tml-renderers
+# 0.4.1 -> 0.4.2. It stays in its own bundle so the Gemma 4, GLM, Qwen3.x and
+# decision routes on ``sglang-cu130`` keep the released 1.0.0 engine.
+#
+# The pin is a source build. The image builds SGLang without its optional Rust
+# extensions (SGLANG_BUILD_RUST_EXTS=none in Dockerfile.cuda13), so the radix
+# cache uses SGLang's Python tree core and the gRPC and Rust HTTP server modes
+# are unavailable; SIE uses neither mode. setuptools-scm derives the version
+# from the tags reachable from the commit, so the engine reports
+# 0.5.6.post3.dev15657+gb69214f35 rather than a 1.x version.
+adapters:
+- sie_server.adapters.sglang.qwen4
+deps:
+  sglang:
+    url: git+https://github.com/sgl-project/sglang@b69214f35e86050e9e7663fefb0836c2b630b323#subdirectory=python
+  # Pinned to the version this SGLang commit pins, as on ``sglang-cu130``.
+  xgrammar: '==0.2.7'
+  # XGrammar imports ``tvm_ffi``; the SGLang commit pins apache-tvm-ffi 0.1.11.
+  apache-tvm-ffi: '==0.1.11'
+  # Prebuilt FlashInfer JIT modules; moves with SGLang's flashinfer-python pin.
+  flashinfer-jit-cache: '==0.7.4'

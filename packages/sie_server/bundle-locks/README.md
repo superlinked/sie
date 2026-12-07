@@ -6,7 +6,7 @@ exact Git commit. It includes dependencies absent from the root `uv.lock`.
 Image builds consume `pylock.toml` with the pinned uv 0.9.28 installer; they do
 not resolve the overlay again from ranged bundle declarations.
 
-The target set is the 12 Linux amd64 release-matrix combinations plus separate
+The target set is the 13 Linux amd64 release-matrix combinations plus separate
 CPU arm64 locks for `default`, `ctranslate2`, `sglang`, and `transformers5`.
 Python 3.12 and the target architecture are part of each manifest. An image
 combination without a saved lock fails before installation.
@@ -43,6 +43,13 @@ check: uv 0.9.28 records a direct archive URL with an empty `archive_info` hash
 table. The verifier checks the URL and any recorded hash; it does not claim
 that installed metadata independently proves the downloaded bytes. VCS URLs
 and resolved commits must match exactly.
+
+A bundle may declare a Git source inside a repository subdirectory as
+`git+<url>@<commit>#subdirectory=<path>`; the lock must record the same commit
+and subdirectory. `sglang-qwen4` uses this for a temporary SGLang commit pin.
+That package is built from source during the image build, and its version comes
+from the Git tags reachable from the pinned commit. Compile the target with
+`SGLANG_BUILD_RUST_EXTS=none`, matching the image build.
 
 ## Root pins and deliberate differences
 
@@ -84,7 +91,7 @@ export SIE_BUNDLE_LOCK_UV
 SIE_RUN_IMAGE_RESOLUTION=1 mise exec -- uv run --frozen --no-sync pytest -q packages/sie_server/tests/core/test_bundle_image_resolution.py
 ```
 
-The required Bundle resolution CI job runs these checks for all 16 targets.
+The required Bundle resolution CI job runs these checks for all 17 targets.
 Its dry runs check the actual saved-lock reader without installing model
 packages. Image builds perform the additional installed-inventory check.
 The explicit installer path prevents `uv run` from selecting the separate uv
