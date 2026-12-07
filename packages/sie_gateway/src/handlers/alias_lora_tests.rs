@@ -7,6 +7,7 @@ use axum::http::{Request, StatusCode};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+use crate::handlers::lora::FIELDS as LORA_FIELDS;
 use crate::handlers::test_support::{TestGateway, LOCAL_LANE, REMOTE_LANE};
 use crate::server::{create_router, ModelAccessPolicy};
 
@@ -240,7 +241,11 @@ async fn send(gateway: &TestGateway, route: &Route, body: &Value) -> (StatusCode
 /// The LoRA each dispatched request selected, whichever queue path it took.
 fn selected(gateway: &TestGateway) -> Vec<Option<String>> {
     let options = gateway.dispatcher.work().into_iter().map(|(_, options)| {
-        options.and_then(|options| options["lora_adapter"].as_str().map(str::to_string))
+        let options = options.unwrap_or_default();
+        let field = LORA_FIELDS
+            .iter()
+            .find_map(|field| options[field].as_str())?;
+        Some(field.trim_start_matches("acme/lora-").to_string())
     });
     options.chain(gateway.dispatcher.generate_loras()).collect()
 }
@@ -313,6 +318,11 @@ async fn a_caller_may_name_only_the_lora_the_alias_pins() {
                 "{}: {answer}",
                 route.name
             );
+            if route.name.contains("decisions") {
+                let answer: Value = serde_json::from_str(&answer).unwrap();
+                assert_eq!(answer["error"]["param"], "lora_adapter", "{answer}");
+                assert_eq!(answer["error"]["code"], "invalid_request", "{answer}");
+            }
             assert!(gateway.dispatcher.dispatched().is_empty(), "{}", route.name);
         }
         let gateway = gateway(|model| format!("{model}?lora=v8")).await;
@@ -378,7 +388,13 @@ async fn an_alias_whose_target_lacks_the_lora_is_not_found_on_any_route() {
         let gateway = gateway(|model| format!("{model}?lora={lora}")).await;
         for route in routes() {
             let (status, answer) = send(&gateway, &route, &route.body).await;
-            assert!(status.is_client_error(), "{}: {answer}", route.name);
+            // As for any unknown model, `inputs` is then an unknown field.
+            let expected = if route.name == "fixed-question decisions" {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            assert_eq!(status, expected, "{}: {answer}", route.name);
             assert!(!answer.contains("lora="), "{}: {answer}", route.name);
         }
         assert!(gateway.dispatcher.dispatched().is_empty(), "{lora}");
@@ -395,6 +411,8 @@ async fn a_request_cannot_spell_the_lora_or_change_the_profile() {
         "/v1/encode/public/encoder%3Flora=v7",
         "/v1/encode/public/encoder:default",
         "/v1/encode/public__encoder:default",
+        "/v1/encode/acme/encoder?lora=v8",
+        "/v1/encode/acme/encoder?x=1&lora",
     ] {
         let route = Route {
             name: "encode",
@@ -403,7 +421,12 @@ async fn a_request_cannot_spell_the_lora_or_change_the_profile() {
             selector: None,
         };
         let (status, answer) = send(&gateway, &route, &route.body).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {answer}");
+        let expected = if path.contains('?') {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        assert_eq!(status, expected, "{path}: {answer}");
     }
     assert!(gateway.dispatcher.dispatched().is_empty());
 }
@@ -644,7 +667,124 @@ async fn a_profile_option_without_the_pinned_lora_is_refused() {
             &["params", "options", "profile"],
             json!(profile),
         );
-        assert_eq!(send(&gateway, encode, &body).await.0, status, "{profile}");
+        let (got, answer) = send(&gateway, encode, &body).await;
+        assert_eq!(got, status, "{profile}");
+        assert!(!answer.contains("v8"), "{answer}");
     }
     assert_eq!(selected(&gateway), [Some("v8".to_string())]);
+}
+
+/// A LoRA alias on a generation model whose grammars another profile serves.
+#[tokio::test]
+async fn a_constrained_generation_keeps_the_pinned_weights_or_is_refused() {
+    let profile = |body: &str| format!("  nospec:\n{body}");
+    let own = |paths: &str| {
+        profile(&format!("    adapter_path: sie_server.adapters.sglang:SGLangAdapter\n    max_batch_tokens: 8192\n    adapter_options:\n      loadtime:\n        lora_paths: {paths}\n"))
+    };
+    for (nospec, served) in [
+        (
+            profile("    extends: default\n    max_batch_tokens: 4096\n"),
+            true,
+        ),
+        (own("{v8: acme/lora-v8}"), true),
+        (own("{v8: acme/other}"), false),
+        (own("{v7: acme/lora-v7}"), false),
+    ] {
+        let chat = model(
+            "acme/chat",
+            "tasks:\n  generate:\n    grammar_profile: nospec\n    capabilities:\n      grammar: [json_schema]",
+            "sglang:SGLangAdapter",
+            "",
+        ) + &nospec;
+        let mut gateway = TestGateway::new(&[&chat]).await;
+        gateway.add_model_alias("public/chat", "acme/chat?lora=v8");
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &["acme/chat", "acme/chat:nospec"])
+            .await;
+        let schema = json!({"type": "object", "properties": {"a": {"type": "string"}}});
+        let routes = routes();
+        for (name, field, value) in [
+            (
+                "chat",
+                "response_format",
+                json!({"type": "json_schema", "json_schema": {"name": "a", "schema": schema}}),
+            ),
+            ("generate", "grammar", json!({"json_schema": schema})),
+        ] {
+            let route = routes.iter().find(|route| route.name == name).unwrap();
+            let (status, answer) = send(&gateway, route, &set(&route.body, &[field], value)).await;
+            if served {
+                assert_eq!(status, StatusCode::OK, "{name} {nospec}: {answer}");
+            } else {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{name} {nospec}: {answer}");
+                assert!(
+                    answer
+                        .contains("which the profile that would serve this request does not have")
+                        && !answer.contains("v8"),
+                    "{answer}"
+                );
+            }
+        }
+        let expected = if served { 2 } else { 0 };
+        assert_eq!(selected(&gateway), vec![Some("v8".to_string()); expected]);
+        assert!(gateway
+            .dispatcher
+            .dispatched()
+            .iter()
+            .all(|work| work.model == "acme/chat:nospec"));
+    }
+}
+
+#[tokio::test]
+async fn an_alias_to_a_profile_that_inherits_its_loras_is_served() {
+    let chat = model(
+        "acme/chat",
+        "tasks:\n  generate: {}",
+        "sglang:SGLangAdapter",
+        "",
+    ) + "  same:\n    extends: default\n    max_batch_tokens: 4096\n";
+    let mut gateway = TestGateway::new(&[&chat]).await;
+    gateway.add_model_alias("public/chat", "acme/chat:same?lora=v8");
+    gateway
+        .add_verified_worker("local-1", LOCAL_LANE, &["acme/chat:same"])
+        .await;
+    for route in routes()
+        .iter()
+        .filter(|route| route.body.get("stream").is_some())
+    {
+        let (status, answer) = send(&gateway, route, &route.body).await;
+        assert_eq!(status, StatusCode::OK, "{}: {answer}", route.name);
+    }
+    assert!(selected(&gateway)
+        .iter()
+        .all(|lora| lora.as_deref() == Some("v8")));
+}
+
+/// `/v1/models` never shows where a LoRA comes from.
+#[tokio::test]
+async fn the_listing_names_a_lora_by_its_served_name_only() {
+    let listed = "sie_id: acme/listed\nhf_id: acme/listed\ntasks:\n  encode:\n    dense:\n      dim: 2\nprofiles:\n  default:\n    adapter_path: sie_server.adapters.bert_flash:BertFlashAdapter\n    max_batch_tokens: 8192\n    adapter_options:\n      loadtime:\n        lora_paths: [acme/private-lora]\n";
+    let encoder = models().remove(0);
+    let mut gateway = TestGateway::new(&[&encoder, listed]).await;
+    let state = Arc::get_mut(&mut gateway.state).unwrap();
+    Arc::get_mut(&mut state.config)
+        .unwrap()
+        .published_model_aliases = ["by-id", "unnamed"].map(String::from).into();
+    gateway.add_model_alias("by-id", "acme/encoder?lora=acme/lora-v8");
+    gateway.add_model_alias("unnamed", "acme/listed?lora=acme/private-lora");
+    let router = create_router(
+        Arc::clone(&gateway.state),
+        Arc::clone(&gateway.state.config),
+    );
+    let request = Request::get("/v1/models").body(Body::empty()).unwrap();
+    let response = router.oneshot(request).await.unwrap();
+    let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+
+    assert!(body.contains(r#""alias_loras":{"by-id":"v8"}"#), "{body}");
+    assert!(body.contains(r#""aliases":["unnamed"]"#), "{body}");
+    assert!(
+        !body.contains("private-lora") && !body.contains("lora-v8"),
+        "{body}"
+    );
 }

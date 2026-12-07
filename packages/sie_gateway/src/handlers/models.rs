@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::handlers::proxy::{
-    alias_lora_is_declared, parse_model_spec, split_alias_target, ResolvedModelSpec,
+    alias_lora_is_declared, parse_model_spec, served_alias_lora, split_alias_target,
+    ResolvedModelSpec,
 };
 use crate::server::AppState;
 use crate::state::model_registry::ModelRegistry;
@@ -295,10 +296,11 @@ fn published_aliases_by_target(state: &AppState) -> PublishedAliases {
         };
         // A request through an alias whose LoRA the model lacks is not found.
         if alias_lora_is_declared(state, &resolved) {
+            let lora = served_alias_lora(state, &resolved);
             by_target
                 .entry(resolved.model)
                 .or_default()
-                .insert(alias.clone(), resolved.lora);
+                .insert(alias.clone(), lora);
         }
     }
     by_target

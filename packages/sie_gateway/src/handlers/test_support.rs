@@ -310,7 +310,8 @@ impl RecordingDispatcher {
     }
 
     /// Answer `question_0` of every extract item with the LoRA its options
-    /// select as the `version`, as a label-token worker does for a LoRA slot.
+    /// select as the `version` (`v8` for `acme/policy-v8`), as a label-token
+    /// worker does for a LoRA slot.
     pub(crate) fn answer_lora_versions(&self) {
         self.lora_is_version.store(true, Ordering::SeqCst);
     }
@@ -673,7 +674,8 @@ impl WorkDispatcher for RecordingDispatcher {
                 let lora = params
                     .options
                     .as_ref()
-                    .and_then(|options| options["lora_adapter"].as_str())
+                    .and_then(|options| options["lora"].as_str())
+                    .and_then(|source| source.rsplit('-').next())
                     .unwrap_or("base");
                 data = json!({"question_0": {"type": "noul", "noul": 0.5, "version": lora}});
             }

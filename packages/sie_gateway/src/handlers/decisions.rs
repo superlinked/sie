@@ -1017,11 +1017,12 @@ async fn fixed_decisions(
     };
     super::proxy::check_sdk_version(&parts.headers);
     let mut options = request.selectors.clone();
-    if let Err(field) = super::proxy::select_alias_lora_option(&state, alias, &mut options) {
+    if let Err(refusal) = super::proxy::select_alias_lora_option(&state, alias, &mut options) {
+        let param = systemone::alias_lora_param(refusal);
         return api_error(
             StatusCode::BAD_REQUEST,
-            &super::proxy::alias_lora_conflict_message(&request.model, field),
-            Some(field),
+            &refusal.message(&request.model, param),
+            Some(param),
             "invalid_request",
         );
     }

@@ -37,7 +37,8 @@ use super::proxy::{
     check_sdk_version, compatibility_model_uri, is_openai_compat_forwarded_header,
     is_openai_compat_inner_request_header, is_valid_compat_model_id, proxy_request,
     request_body_error, resolve_model_and_bundle, resolve_model_and_bundle_with_aliases,
-    resolve_model_spec_with_aliases, CompatibilityRoute, ResolvedModelSpec,
+    resolve_model_spec_with_aliases, select_alias_lora_option, AliasLoraRefusal,
+    CompatibilityRoute, ResolvedModelSpec,
 };
 
 /// Request body cap. A System One request is one text state and its
@@ -642,6 +643,14 @@ pub(crate) fn refusal_answer(result: &Value) -> Option<&Value> {
         .copied()
 }
 
+/// The request field a decision route names for an alias's LoRA refusal.
+pub(crate) fn alias_lora_param(refusal: AliasLoraRefusal) -> &'static str {
+    match refusal {
+        AliasLoraRefusal::Caller(field) => field,
+        AliasLoraRefusal::Profile => "model",
+    }
+}
+
 /// Run one native `extract` with a decision model for a compatibility route.
 ///
 /// The caller has validated `model` as a compatibility model id. Returns the
@@ -681,6 +690,19 @@ pub(crate) async fn dispatch_extract(
             ))
         }
         Some(true) => {}
+    }
+    // The native route selects the LoRA an alias pins. Refusing a caller's
+    // other choice here names the field as this route spells it.
+    let mut options = extract_body["params"]["options"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    if let Err(refusal) = select_alias_lora_option(&state, &resolved, &mut options) {
+        let param = alias_lora_param(refusal);
+        return Err(validation_error(
+            &invalid(&[param], refusal.message(model, param)),
+            None,
+        ));
     }
 
     let uri = match compatibility_model_uri("extract", model) {

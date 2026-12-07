@@ -420,11 +420,13 @@ export interface ModelInfo {
    * of the gateway always sending an explicit empty list.
    */
   aliases: string[];
+  /** The LoRA adapter each of `aliases` selects, by alias; absent when none of them selects one. */
+  aliasLoras?: Record<string, string>;
 }
 
 /**
  * A `/v1/models` entry exactly as the gateway emits it, before the client
- * camelCases the six renamed top-level keys.
+ * camelCases the seven renamed top-level keys.
  *
  * Declared once here (rather than inline per call site) so `listModels` and
  * `getModel` cannot drift apart, and so the emitted key set has a single
@@ -450,6 +452,7 @@ export interface WireModelInfo {
   pending_generation?: PendingGeneration;
   routing?: ModelRouting;
   aliases?: string[];
+  alias_loras?: Record<string, string>;
 }
 
 /**
@@ -460,6 +463,7 @@ export interface WireModelInfo {
  * runtime value to compare against the golden fixture.
  */
 const MODEL_INFO_WIRE_FIELD_SET: Record<keyof WireModelInfo, true> = {
+  alias_loras: true,
   aliases: true,
   capabilities: true,
   context_length: true,

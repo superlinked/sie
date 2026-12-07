@@ -3261,6 +3261,24 @@ pub(crate) async fn proxy_request(
     if let Some(response) = invalid_remote_header_response(endpoint, req.headers()) {
         return response;
     }
+    // `model?lora=name` is an alias target. Sent as a model id in a URL, its
+    // LoRA arrives as a query, and the base model would answer without it.
+    let names_lora = |pair: &str| pair.split('=').next() == Some("lora");
+    if req
+        .uri()
+        .query()
+        .is_some_and(|query| query.split('&').any(names_lora))
+    {
+        return endpoint_error_response(
+            endpoint,
+            StatusCode::BAD_REQUEST,
+            err_code::INVALID_REQUEST,
+            oai_type::INVALID_REQUEST,
+            oai_code::INVALID_REQUEST,
+            Some("model"),
+            "A model id cannot select a LoRA adapter; name the adapter in the request body",
+        );
+    }
     let disclosure = ServingDisclosure::install(&mut req);
     let fallback = FallbackAttempt::install(&mut req);
     let numerical_decision = NumericalDecision::install(&mut req);
@@ -3480,13 +3498,8 @@ async fn proxy_request_inner(
             );
         };
         let in_options = params.generate.is_none();
-        if let Err(field) = select_alias_lora(&state, resolved, params) {
-            let param = if in_options {
-                format!("options.{field}")
-            } else {
-                field.to_string()
-            };
-            return alias_lora_conflict_response(endpoint, &requested_model, &param);
+        if let Err(refusal) = select_alias_lora(&state, resolved, &dispatch_model, params) {
+            return refusal.response(endpoint, &requested_model, in_options);
         }
     }
 
@@ -3501,6 +3514,7 @@ async fn proxy_request_inner(
                 &dispatch_model,
                 items,
                 params,
+                alias_lora.is_none(),
             )
         } else {
             validate_native_extract_pre_admission(&state, &dispatch_model, items)
@@ -4518,6 +4532,7 @@ fn validate_native_generate_pre_admission(
     model: &str,
     items: &[rmpv::Value],
     params: &publisher::WorkParams,
+    caller_named_lora: bool,
 ) -> Option<Response> {
     if let Err(message) = publisher::validate_queue_request_item_count(items.len()) {
         return Some(endpoint_error_response(
@@ -4579,7 +4594,11 @@ fn validate_native_generate_pre_admission(
         }
     }
 
-    if let Some(requested_lora) = generate.lora_adapter.as_deref() {
+    if let Some(requested_lora) = generate
+        .lora_adapter
+        .as_deref()
+        .filter(|_| caller_named_lora)
+    {
         if let Some(info) = state.model_registry.get_model_info(model) {
             let profile_name = params
                 .options
@@ -9860,9 +9879,6 @@ async fn proxy_chat_inner(
             Err(resp) => return resp,
         };
     let model_name = resolved.model.clone();
-    if let Err(field) = select_alias_generate_lora(&state, &resolved, &mut params.lora_adapter) {
-        return alias_lora_conflict_response("chat", &params.model, field);
-    }
 
     // Grammar routing (follow-up: chat-path gate ordering). Resolve the model's
     // declared ``grammar_profile`` variant and compute the DISPATCH id BEFORE the
@@ -9898,6 +9914,11 @@ async fn proxy_chat_inner(
                 .into_response();
         }
     }
+    if let Err(refusal) =
+        select_alias_generate_lora(&state, &resolved, &dispatch_model, &mut params.lora_adapter)
+    {
+        return refusal.response("chat", &params.model, false);
+    }
     ServingDisclosure::record(&state, &parts.extensions, &dispatch_model);
     if let Some(response) =
         unsupported_operation_response(&state, "chat", "generate", &dispatch_model, &model_name)
@@ -9929,7 +9950,12 @@ async fn proxy_chat_inner(
         // previously a chat request for model ``M`` (profile
         // ``default``) could pass an adapter that was only configured
         // for profile ``a100``, then fail opaquely on the worker.
-        if let Some(req_lora) = params.lora_adapter.as_deref() {
+        // The LoRA an alias pins was checked against this profile above.
+        if let Some(req_lora) = params
+            .lora_adapter
+            .as_deref()
+            .filter(|_| resolved.lora.is_none())
+        {
             match validate_lora_for_profile(&info, "default", req_lora) {
                 LoraValidation::Ok => {}
                 // ``"default"`` is always considered a known profile by
@@ -10850,8 +10876,8 @@ async fn proxy_completions_inner(state: Arc<AppState>, req: Request) -> Response
     let mut work_params = params.into_work_params();
     work_params.require_execution_authority_v1 = require_execution_authority_v1;
     work_params.fallback_reason = fallback_reason;
-    if let Err(field) = select_alias_lora(&state, &resolved, &mut work_params) {
-        return alias_lora_conflict_response("chat", &requested_model, field);
+    if let Err(refusal) = select_alias_lora(&state, &resolved, &dispatch_model, &mut work_params) {
+        return refusal.response("chat", &requested_model, false);
     }
 
     // SSE streaming → emit `text_completion` chunks. Single-candidate
@@ -11839,17 +11865,82 @@ fn lora_source<'a>(adapter_options: Option<&'a Value>, name: &'a str) -> &'a str
         .unwrap_or(name)
 }
 
-/// Select the LoRA `resolved` pins in `options`, the selector fields of a
-/// request. The same LoRA named by the caller stays as sent.
+/// The name `/v1/models` lists for the LoRA `resolved` pins: its served name.
+/// A LoRA without one is known by its source only, which is not published.
+pub(crate) fn served_alias_lora(state: &AppState, resolved: &ResolvedModelSpec) -> Option<String> {
+    let lora = resolved.lora.as_deref()?;
+    let entry = state.model_registry.get_model_info(&resolved.model)?;
+    let options = profile_adapter_options(&entry);
+    let served = options?.get("loadtime")?.get("lora_paths")?.as_object()?;
+    let source = lora_source(options, lora);
+    served
+        .contains_key(lora)
+        .then_some(lora)
+        .or_else(|| {
+            served
+                .keys()
+                .map(String::as_str)
+                .find(|name| lora_source(options, name) == source)
+        })
+        .map(str::to_string)
+}
+
+/// Why a request through an alias that pins a LoRA is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AliasLoraRefusal {
+    /// The caller's field selects another LoRA, or with `null` the base model.
+    Caller(&'static str),
+    /// The profile that would serve the request does not have the LoRA.
+    Profile,
+}
+
+impl AliasLoraRefusal {
+    /// The message for a caller whose field is called `param` on its route. It
+    /// names neither the alias's target nor its LoRA.
+    pub(crate) fn message(self, requested_model: &str, param: &str) -> String {
+        match self {
+            Self::Caller(_) => format!(
+                "'{requested_model}' is an alias that selects its own LoRA adapter; omit '{param}', or name the model itself to choose another"
+            ),
+            Self::Profile => format!(
+                "'{requested_model}' is an alias that selects a LoRA adapter, which the profile that would serve this request does not have"
+            ),
+        }
+    }
+
+    fn response(self, endpoint: &str, requested_model: &str, in_options: bool) -> Response {
+        let param = match self {
+            Self::Caller(field) if in_options => format!("options.{field}"),
+            Self::Caller(field) => field.to_string(),
+            Self::Profile if in_options => "options.profile".to_string(),
+            Self::Profile => "model".to_string(),
+        };
+        endpoint_error_response(
+            endpoint,
+            StatusCode::BAD_REQUEST,
+            err_code::INVALID_REQUEST,
+            oai_type::INVALID_REQUEST,
+            oai_code::INVALID_REQUEST,
+            Some(&param),
+            self.message(requested_model, &param),
+        )
+    }
+}
+
+/// Select the LoRA `resolved` pins in the `options` of an encode, score or
+/// extract request. The same LoRA named by the caller stays as sent.
+///
+/// The LoRA goes out by its source, which every worker resolves and which
+/// means the same weights whatever profile `options` names.
 ///
 /// # Errors
 ///
-/// The caller's field that selects another LoRA, or with `null` the base model.
+/// The caller selects another LoRA or a profile without this one.
 pub(crate) fn select_alias_lora_option(
     state: &AppState,
     resolved: &ResolvedModelSpec,
     options: &mut serde_json::Map<String, Value>,
-) -> Result<(), &'static str> {
+) -> Result<(), AliasLoraRefusal> {
     let Some(lora) = resolved.lora.as_deref() else {
         return Ok(());
     };
@@ -11866,32 +11957,95 @@ pub(crate) fn select_alias_lora_option(
             .map(|name| lora_source(adapter_options, name))
             != Some(pinned)
         {
-            return Err(field);
+            return Err(AliasLoraRefusal::Caller(field));
         }
         named = true;
     }
+    let profile = options
+        .get("profile")
+        .and_then(Value::as_str)
+        .and_then(|profile| entry.as_ref()?.profile_configs.get(profile));
+    if profile.is_some_and(|profile| {
+        !profile
+            .adapter_options
+            .as_ref()
+            .is_some_and(|options| profile_declares_lora(options, pinned, true))
+    }) {
+        return Err(AliasLoraRefusal::Profile);
+    }
     if !named {
-        options.insert("lora_adapter".to_string(), json!(lora));
+        options.insert("lora".to_string(), json!(pinned));
     }
     Ok(())
 }
 
-/// Select the LoRA `resolved` pins in a request's work, as if the caller had
-/// named it.
+/// Select the LoRA `resolved` pins as a generation's `lora_adapter`, where
+/// `null` and an absent field are the same. Generation knows a LoRA by its
+/// served name, so `dispatch_model`, which can be another profile that serves
+/// grammars, must give that name the same weights.
 ///
 /// # Errors
 ///
-/// The caller's field that selects another LoRA, or with `null` the base model.
+/// The caller selects another LoRA, or `dispatch_model` does not have this one.
+fn select_alias_generate_lora(
+    state: &AppState,
+    resolved: &ResolvedModelSpec,
+    dispatch_model: &str,
+    lora_adapter: &mut Option<String>,
+) -> Result<(), AliasLoraRefusal> {
+    let Some(lora) = resolved.lora.as_deref() else {
+        return Ok(());
+    };
+    let entry = state.model_registry.get_model_info(&resolved.model);
+    let adapter_options = entry.as_ref().and_then(profile_adapter_options);
+    let pinned = lora_source(adapter_options, lora);
+    if lora_adapter
+        .as_deref()
+        .is_some_and(|name| lora_source(adapter_options, name) != pinned)
+    {
+        return Err(AliasLoraRefusal::Caller("lora_adapter"));
+    }
+    let serves = state
+        .model_registry
+        .get_model_info(dispatch_model)
+        .is_none_or(|entry| {
+            profile_adapter_options(&entry).is_some_and(|options| {
+                options
+                    .get("loadtime")
+                    .and_then(|loadtime| loadtime.get("lora_paths")?.get(lora))
+                    .is_some()
+                    && lora_source(Some(options), lora) == pinned
+            })
+        });
+    if !serves {
+        return Err(AliasLoraRefusal::Profile);
+    }
+    *lora_adapter = Some(lora.to_string());
+    Ok(())
+}
+
+/// Select the LoRA `resolved` pins in a request's work, as if the caller had
+/// named it. `dispatch_model` is the model the work is published for.
+///
+/// # Errors
+///
+/// The caller selects another LoRA, or the serving profile does not have it.
 pub fn select_alias_lora(
     state: &AppState,
     resolved: &ResolvedModelSpec,
+    dispatch_model: &str,
     params: &mut publisher::WorkParams,
-) -> Result<(), &'static str> {
+) -> Result<(), AliasLoraRefusal> {
     if resolved.lora.is_none() {
         return Ok(());
     }
     if let Some(generate) = params.generate.as_mut() {
-        return select_alias_generate_lora(state, resolved, &mut generate.lora_adapter);
+        return select_alias_generate_lora(
+            state,
+            resolved,
+            dispatch_model,
+            &mut generate.lora_adapter,
+        );
     }
     let mut options = match params.options.take() {
         Some(Value::Object(options)) => options,
@@ -11900,45 +12054,6 @@ pub fn select_alias_lora(
     let selected = select_alias_lora_option(state, resolved, &mut options);
     params.options = Some(Value::Object(options));
     selected
-}
-
-/// [`select_alias_lora`] for a generation's `lora_adapter`, where `null` and
-/// an absent field are the same.
-fn select_alias_generate_lora(
-    state: &AppState,
-    resolved: &ResolvedModelSpec,
-    lora_adapter: &mut Option<String>,
-) -> Result<(), &'static str> {
-    let mut options = serde_json::Map::new();
-    if let Some(name) = lora_adapter.as_deref() {
-        options.insert("lora_adapter".to_string(), json!(name));
-    }
-    select_alias_lora_option(state, resolved, &mut options)?;
-    *lora_adapter = options
-        .get("lora_adapter")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    Ok(())
-}
-
-/// The message for a caller whose `field` disagrees with its alias. It names
-/// neither the alias's target nor its LoRA.
-pub(crate) fn alias_lora_conflict_message(requested_model: &str, field: &str) -> String {
-    format!(
-        "'{requested_model}' is an alias that selects its own LoRA adapter; omit '{field}', or name the model itself to choose another"
-    )
-}
-
-fn alias_lora_conflict_response(endpoint: &str, requested_model: &str, param: &str) -> Response {
-    endpoint_error_response(
-        endpoint,
-        StatusCode::BAD_REQUEST,
-        err_code::INVALID_REQUEST,
-        oai_type::INVALID_REQUEST,
-        oai_code::INVALID_REQUEST,
-        Some(param),
-        alias_lora_conflict_message(requested_model, param),
-    )
 }
 
 /// Whether `spec` names a configured job/friendly alias, matched exactly as

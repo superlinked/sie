@@ -269,9 +269,12 @@ used. Set it to at least the serving version, the version you would roll back
 to, the next version and any other adapters in use, or the warm-up can evict an
 adapter that serves traffic.
 
-**Upgrade every gateway first.** A gateway that predates this form answers `404`
-for an alias whose target names an adapter. It never serves the base model in
-its place.
+**Upgrade every gateway and worker first.** A gateway that reads aliases from
+`sie-config` but predates this form treats such an alias as an unknown model. It
+does not serve the base model in its place. A gateway so old that it reads no
+aliases from `sie-config` (0.11.6 and earlier) knows only its own
+`SIE_GATEWAY_MODEL_ALIASES`: if that has the same alias, it keeps serving the
+target it finds there.
 
 1. Declare the adapters, pin their revisions and point the public name at the
    serving one:
@@ -299,9 +302,11 @@ its place.
    ```python
    from sie_sdk import SIEClient
 
+   MODEL = "acme/policy"
+
    with SIEClient("http://sie-gateway:8080") as client:
        client.extract(
-           "acme/policy",
+           MODEL,
            {"text": "warm-up"},
            output_schema={"spam": {"type": "noul"}},
            options={"lora": "policy-v8"},
@@ -317,6 +322,10 @@ its place.
    curl -fsS "$WORKER_URL/v1/models/acme/policy" | jq '.lora_adapters'
    ```
 
+   The in-process label-token and SGLang adapters fill that list. For the
+   embedding adapters that load LoRAs through PEFT it stays empty: they load
+   the declared adapters with the model, so warming the model is enough.
+
 3. Switch, and check the answers. A label-token model whose adapters carry a
    scoring config returns the adapter's `version` with every decision:
 
@@ -326,11 +335,12 @@ its place.
    ```
 
    Both versions are the same model id, so `aliases` alone does not show the
-   switch. A gateway lists the adapter each alias selects in `alias_loras`:
+   switch. A gateway lists the served name of the adapter each alias selects in
+   `alias_loras`:
 
    ```python
    with SIEClient("http://sie-gateway:8080") as client:
-       assert client.get_model("acme/policy")["alias_loras"]["acme/classifier"] == "policy-v8"
+       assert client.get_model(MODEL)["alias_loras"]["acme/classifier"] == "policy-v8"
    ```
 
 4. Roll back by moving the alias to `acme/policy?lora=policy-v7`. Nothing loads
@@ -349,6 +359,8 @@ What a caller of such an alias sees:
   refused with `400` (`422` on `/v1/systemone`), and so is an explicit `null`
   where that selects the base model. The alias pins the version; a caller who
   wants to choose names the model itself.
+- `acme/policy?lora=policy-v8` is an alias target, not a model id a request can
+  send.
 - The alias's adapter takes precedence over the `runtime.lora` of the profile,
   which is a default that any request can override.
 - `acme/classifier:fast` answers `404`: another profile is another loaded model,
@@ -394,8 +406,10 @@ All routes are on `sie-config`. Writes need `SIE_ADMIN_TOKEN`; reads accept
   for a model that does not generate text, also the adapter's id. The name may
   contain letters, digits, `.`, `_`, `/` and `-`. Otherwise the write is refused
   with `422 alias_lora_not_declared`. If the model sends constrained generation
-  to another profile (`grammar_profile`), declare the adapter there too, or
-  those requests are refused with `400`.
+  to another profile (`grammar_profile`), that profile must have the same adapter
+  under the same name, or those requests are refused with `400`. `sie-config`
+  checks the declaration, not the model's code: a worker whose serving adapter
+  has no LoRA support refuses the requests.
 - Writing the current target again changes nothing and keeps the epoch.
 - A bundle-qualified target pins the bundle. `sie-config` does not stop a
   later config change from moving the model out of that bundle; requests

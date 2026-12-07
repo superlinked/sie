@@ -205,6 +205,7 @@ function toModelInfo(wire: WireModelInfo): ModelInfo {
     pending_generation,
     release_date,
     aliases,
+    alias_loras,
     id: _id,
     object: _object,
     created: _created,
@@ -218,6 +219,7 @@ function toModelInfo(wire: WireModelInfo): ModelInfo {
     // SIE server omits it entirely, and the rest spread would then hand the
     // caller `undefined` for a field `ModelInfo` declares as always present.
     aliases: aliases ?? [],
+    ...(alias_loras !== undefined ? { aliasLoras: alias_loras } : {}),
     ...(max_sequence_length !== undefined ? { maxSequenceLength: max_sequence_length } : {}),
     ...(context_length !== undefined ? { contextLength: context_length } : {}),
     ...(max_output_tokens !== undefined ? { maxOutputTokens: max_output_tokens } : {}),
