@@ -71,6 +71,7 @@ def test_known_unmapped_entries_are_still_needed() -> None:
         ("Hermes", "hermes_json"),
         ("qwen3_coder", "qwen_xml"),
         ("qwen3", "qwen_xml"),
+        ("qwen4", "qwen_xml"),
         ("glm47", "glm_xml"),
         ("glm45", "glm_xml"),
         ("muse", "muse_atem"),
