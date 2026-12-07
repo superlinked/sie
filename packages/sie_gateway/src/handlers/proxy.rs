@@ -11966,7 +11966,8 @@ pub(crate) fn select_alias_lora_option(
     let entry = state.model_registry.get_model_info(&resolved.model);
     let adapter_options = entry.as_ref().and_then(profile_adapter_options);
     let pinned = lora_source(adapter_options, lora);
-    // The names a request uses are those of the profile it selects.
+    // `options.profile` decides which names a worker allows, not which weights
+    // they mean: the loaded model, the alias's target, maps names to weights.
     let mut named_in = adapter_options;
     if let (Some(profile), Some(entry)) = (
         options.get("profile").and_then(Value::as_str),
@@ -11981,7 +11982,10 @@ pub(crate) fn select_alias_lora_option(
         }
     }
     // Workers read `lora` as a served name first, which can be another LoRA's.
-    if lora_source(named_in, pinned) != pinned {
+    if [adapter_options, named_in]
+        .iter()
+        .any(|profile| lora_source(*profile, pinned) != pinned)
+    {
         return Err(AliasLoraRefusal::Profile);
     }
     for field in super::lora::FIELDS {

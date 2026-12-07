@@ -364,6 +364,12 @@ def _lora_model(**config: object) -> str:
             "adapter_path": ADAPTER,
             "adapter_options": {"loadtime": {"lora_paths": ["acme/listed", "/data/x"]}},
         },
+        "shadowed": {
+            "adapter_path": ADAPTER,
+            "adapter_options": {
+                "loadtime": {"lora_paths": {"v8": "acme/a", "acme/a": "acme/b", "acme/c": "acme/c"}},
+            },
+        },
         "none": {"adapter_path": ADAPTER, "adapter_options": {"runtime": {"lora_id": []}}},
     }
     return yaml.safe_dump({"sie_id": "acme/policy", "profiles": profiles, **config})
@@ -406,6 +412,9 @@ def test_switch_and_roll_back_between_loras_of_one_model(lora_client: TestClient
         ("acme/policy:same?lora=v8", 200),
         ("acme/policy:fast?lora=v9", 200),
         ("acme/policy:listed?lora=acme/listed", 200),
+        ("acme/policy:shadowed?lora=acme/a", 200),
+        ("acme/policy:shadowed?lora=acme/c", 200),
+        ("acme/policy:shadowed?lora=v8", 422),
         ("acme/policy?lora=v9", 422),
         ("acme/policy:fast?lora=v8", 422),
         ("acme/policy:none?lora=v8", 422),

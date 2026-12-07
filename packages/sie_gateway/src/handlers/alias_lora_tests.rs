@@ -693,7 +693,12 @@ async fn a_profile_that_serves_other_weights_under_the_pinned_source_is_refused(
     );
     assert_ne!(own, plain);
     let other = format!("{plain}  other:\n    adapter_path: sie_server.adapters.bert_flash:BertFlashAdapter\n    max_batch_tokens: 8192\n    adapter_options:\n      loadtime:\n        lora_paths: {shadowing}\n");
-    for (encoder, options) in [(own, json!({})), (other, json!({"profile": "other"}))] {
+    let own_and_clean = format!("{own}  clean:\n    adapter_path: sie_server.adapters.bert_flash:BertFlashAdapter\n    max_batch_tokens: 8192\n    adapter_options:\n      loadtime:\n        lora_paths: {{v8: acme/lora-v8}}\n");
+    for (encoder, options) in [
+        (own, json!({})),
+        (own_and_clean, json!({"profile": "clean"})),
+        (other, json!({"profile": "other"})),
+    ] {
         let mut gateway = TestGateway::new(&[&encoder]).await;
         gateway.add_model_alias("public/encoder", "acme/encoder?lora=v8");
         gateway
