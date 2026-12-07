@@ -389,7 +389,7 @@ def test_archive_recovery_uses_the_original_releases_matrix(monkeypatch, include
 
     monkeypatch.setattr(recovery, "command", command)
     images = recovery.artifact_names("docker", "0.7.4", source_sha=source_sha)
-    assert len(images) == (17 if include_embedding else 16)
+    assert len(images) == (18 if include_embedding else 17)
     assert ("docker-server-cuda12-sglang-embedding-0.7.4" in images) is include_embedding
     assert calls == [("git", "show", f"{source_sha}:.github/release-matrix.json")]
     archives = [
