@@ -5148,7 +5148,7 @@ def sidecar_batcher_env(docs: list[dict], lane: str) -> tuple[str | None, ...]:
 
 def test_worker_sidecar_batcher_defaults_reach_every_lane(tmp_path: Path) -> None:
     docs = rendered_documents(tmp_path, L4_POOL)
-    assert sidecar_batcher_env(docs, "l4-default") == ("5", "12", "true")
+    assert sidecar_batcher_env(docs, "l4-default") == ("5", "32", "true")
     assert not set(LANE_SIDECAR_BATCHER) & set(container_env(docs, "sie-sie-cluster-worker-l4-default", "worker"))
 
 
@@ -5160,7 +5160,7 @@ def test_lane_worker_sidecar_batcher_overrides_only_that_lane(tmp_path: Path) ->
     }
     docs = rendered_documents(tmp_path, values)
     assert sidecar_batcher_env(docs, "l4-default") == ("5", "256", "false")
-    assert sidecar_batcher_env(docs, "l4-sglang") == ("5", "12", "true")
+    assert sidecar_batcher_env(docs, "l4-sglang") == ("5", "32", "true")
 
 
 def lane_batcher_values(batcher: dict) -> dict:
@@ -5171,7 +5171,7 @@ def lane_batcher_values(batcher: dict) -> dict:
 
 def test_lane_worker_sidecar_batcher_renders_a_zero_coalesce_window(tmp_path: Path) -> None:
     docs = rendered_documents(tmp_path, lane_batcher_values({"coalesceMs": 0}))
-    assert sidecar_batcher_env(docs, "l4-default") == ("0", "12", "true")
+    assert sidecar_batcher_env(docs, "l4-default") == ("0", "32", "true")
 
 
 def test_unset_worker_sidecar_batcher_keys_render_nothing(tmp_path: Path) -> None:

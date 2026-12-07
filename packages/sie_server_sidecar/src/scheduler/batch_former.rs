@@ -1375,13 +1375,17 @@ mod tests {
     fn whole_requests() -> BatchConfig {
         BatchConfig {
             max_request_items: 64,
+            max_batch_requests: 12,
             ..BatchConfig::default()
         }
     }
 
     #[tokio::test]
     async fn by_default_the_item_cap_cuts_a_request_and_the_last_batch_completes_it() {
-        let former = BatchFormer::<RequestItem, usize>::new(BatchConfig::default());
+        let former = BatchFormer::<RequestItem, usize>::new(BatchConfig {
+            max_batch_requests: 12,
+            ..BatchConfig::default()
+        });
         former.submit_many(request_items("a", 32, 1)).await;
 
         let (first, completes) = former.take(FlushReason::IdleBypass).await.unwrap();
@@ -2218,6 +2222,7 @@ mod tests {
                         // aging reads the real clock: keep it out of reach
                         // unless a test opts in (see `Lanes::aged`).
                         max_batch_wait_ms: f64::INFINITY,
+                        max_batch_requests: 12,
                         ..BatchConfig::default()
                     },
                 },
