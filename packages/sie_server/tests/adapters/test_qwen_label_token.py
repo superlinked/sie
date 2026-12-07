@@ -1220,6 +1220,10 @@ def test_text_the_tokenizer_cannot_encode_fails_alone_without_a_scoring_config(c
     assert costs[0] == qwen_label_token.MAX_ITEM_TOKENS * 4
     assert [error and error.code for error in output.errors] == ["INVALID_INPUT", None]
     assert output.data == [{}, score(adapter, ["hello"])[0]]
+    cut, _, _ = loaded(checkpoint, tmp_path, loras=(), max_prompt_tokens=6)
+    beyond = "x" * (6 * qwen_label_token._CHARS_PER_TOKEN_BOUND) + "\ud800"
+    errors = cut.extract([Item(text=beyond), Item(text=beyond[:-1])], output_schema=SCHEMA).errors
+    assert [error and error.code for error in errors] == ["INVALID_INPUT", None]
 
 
 @pytest.mark.parametrize(

@@ -810,15 +810,14 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
     def _render(self, state: Any) -> str:
         if not isinstance(state, str):
             raise InvalidInputError("This model reads one text, not messages or a JSON state")
+        # The tokenizer fails the whole batch on text it cannot convert; only this input is at fault.
+        if not valid_unicode(state):
+            raise InvalidInputError("The input is not valid Unicode text")
         if self._max_prompt_tokens is not None:
             state = state[: _CHARS_PER_TOKEN_BOUND * self._max_prompt_tokens]
         if any(char in state for char in self._escape_starts):
             state = neutralize(state, self._escapes)
-        prompt = self._config.prompt_template.replace(_TEXT, state)
-        # The tokenizer fails the whole batch on text it cannot convert; only this input is at fault.
-        if not valid_unicode(prompt):
-            raise InvalidInputError("The input is not valid Unicode text")
-        return prompt
+        return self._config.prompt_template.replace(_TEXT, state)
 
     def _encode(self, prompts: Sequence[str]) -> list[list[int]]:
         """Token ids of rendered prompts, cut to ``max_prompt_tokens``; cached so the cost hook's work is reused.
