@@ -30,7 +30,7 @@ export const DEFAULT_JOB_WAIT_TIMEOUT = 600_000; // 10 minutes
 export const DEFAULT_JOB_WAIT_POLL = 2_000; // 2 seconds
 
 // LoRA loading retry settings
-export const LORA_LOADING_MAX_RETRIES = 10; // Max retries for LoRA loading
+export const LORA_LOADING_MAX_RETRIES = 60; // About a minute of 1 s Retry-After hints for a LoRA load
 export const LORA_LOADING_DEFAULT_DELAY = 1_000; // 1 second default retry delay
 export const LORA_LOADING_ERROR_CODE = "LORA_LOADING"; // Error code from server
 

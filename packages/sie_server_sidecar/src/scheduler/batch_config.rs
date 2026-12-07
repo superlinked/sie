@@ -108,7 +108,7 @@ impl BatchConfig {
     /// |-------------------------------------|----------------------|---------|-------|
     /// | `SIE_BATCHER_MAX_BATCH_WAIT_MS`     | `max_batch_wait_ms`  | 15.0    | Static flush-trigger ceiling — `AdaptiveBatchController` overwrites this on every step but the initial value matters during cold-start (see Python `core/batcher.py:BatchConfig`). |
     /// | `SIE_BATCHER_MAX_BATCH_COST`        | `max_batch_cost`     | 16384   | Static cost cap initial value. When set, it pins every model's cap and adaptive cost range; unset, each model uses its profile's `max_batch_tokens` (see [`crate::scheduler::SchedulerRegistry`]), else 16384. |
-    /// | `SIE_BATCHER_MAX_BATCH_REQUESTS`    | `max_batch_requests` | **12**  | Hard count cap (controller does not move). **Diverges from Python's 64** — see [`BatchConfig::default`] for the runtime rationale. |
+    /// | `SIE_BATCHER_MAX_BATCH_REQUESTS`    | `max_batch_requests` | **32**  | Hard count cap (controller does not move). **Diverges from Python's 64** — see [`BatchConfig::default`] for the runtime rationale. |
     /// | `SIE_BATCHER_COALESCE_MS`           | `coalesce_ms`        | **5.0** | Coalesce window ceiling. **Diverges from Python's 15.0** — see [`BatchConfig::default`] for the runtime rationale. |
     /// | `SIE_BATCHER_COALESCE_RATIO`        | `coalesce_ratio`     | 0.5     | Coalesce as fraction of `max_batch_wait_ms`. |
     /// | `SIE_BATCHER_MAX_REQUEST_ITEMS`     | `max_request_items`  | 0 (off) | Largest request kept in one batch past the item cap. Not in Python. |
@@ -218,7 +218,7 @@ impl Default for BatchConfig {
     /// | Field                | Python default | Rust default | Why diverge |
     /// |----------------------|----------------|--------------|-------------|
     /// | `coalesce_ms`        | 15.0           | **5.0**      | The tight `FetchExpiryController` already flushes the upstream pull-loop on a 2-15 ms quantum, so another 15 ms downstream wait is latency padding. 5 ms keeps a small coalesce window without crossing into under-batching. |
-    /// | `max_batch_requests` | 64             | **12**       | The tight pull quantum naturally produces small fetch batches. 12 is comfortable headroom for arrival bursts without allowing pathological single-batch growth. |
+    /// | `max_batch_requests` | 64             | **32**       | Under sustained load of short items the count, not the cost budget, closes the batch, so the cap bounds throughput at `max_batch_requests` items per forward. 32 leaves the cost budget to bound batches of long items; on small text encoders it doubled the sustained rate over 12, and 64 was no better. |
     ///
     /// The divergences are locked by
     /// `tests::defaults_diverge_from_python_intentionally` so Python parity
@@ -230,7 +230,7 @@ impl Default for BatchConfig {
     fn default() -> Self {
         Self {
             max_batch_cost: 16_384,
-            max_batch_requests: 12,
+            max_batch_requests: 32,
             max_batch_wait_ms: 15.0,
             coalesce_ms: 5.0,
             coalesce_ratio: 0.5,
@@ -265,10 +265,10 @@ mod tests {
             "expected coalesce_ms=5.0 (Rust-side worker default), got {}",
             c.coalesce_ms,
         );
-        // Python's `BatchConfig.max_batch_requests = 64`; we ship 12.
+        // Python's `BatchConfig.max_batch_requests = 64`; we ship 32.
         assert_eq!(
-            c.max_batch_requests, 12,
-            "expected max_batch_requests=12 (Rust-side worker default)"
+            c.max_batch_requests, 32,
+            "expected max_batch_requests=32 (Rust-side worker default)"
         );
         // Keeping a request whole past the item cap is opt-in.
         assert_eq!(c.max_request_items, 0);

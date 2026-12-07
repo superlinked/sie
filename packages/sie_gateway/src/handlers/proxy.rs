@@ -6353,7 +6353,7 @@ pub(crate) fn worker_error_retry_after(
             MODEL_LOADING_ERROR_CODE,
         )),
         LORA_LOADING_ERROR_CODE => Some((
-            LORA_LOADING_RETRY_AFTER.to_string(),
+            worker_hint().unwrap_or_else(|| LORA_LOADING_RETRY_AFTER.to_string()),
             LORA_LOADING_ERROR_CODE,
         )),
         oai_code::RATE_LIMIT_EXCEEDED => Some((
@@ -30779,12 +30779,15 @@ mod tests {
             Some(("12".to_string(), MODEL_LOADING_ERROR_CODE))
         );
         assert_eq!(
-            worker_error_retry_after(LORA_LOADING_ERROR_CODE, Some(12)),
+            worker_error_retry_after(LORA_LOADING_ERROR_CODE, Some(1)),
+            Some(("1".to_string(), LORA_LOADING_ERROR_CODE))
+        );
+        assert_eq!(
+            worker_error_retry_after(LORA_LOADING_ERROR_CODE, Some(61)),
             Some((
                 LORA_LOADING_RETRY_AFTER.to_string(),
                 LORA_LOADING_ERROR_CODE
-            )),
-            "only the codes that take a worker hint use it"
+            ))
         );
         assert_eq!(
             worker_error_retry_after(oai_code::RATE_LIMIT_EXCEEDED, Some(12)),

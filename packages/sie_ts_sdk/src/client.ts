@@ -2923,7 +2923,7 @@ export class SIEClient {
   ): Promise<Response> {
     const startTime = Date.now();
 
-    // Local retry counter for LoRA loading (uses retry count, not time-based)
+    // LoRA loading is bounded by a retry count and by provisionTimeout.
     // Model loading uses cumulative time check, not retry counter
     let loraRetries = 0;
     // Retry counter for server-side OOM (RESOURCE_EXHAUSTED). Bounded so a
@@ -3006,6 +3006,17 @@ export class SIEClient {
         }
 
         if (errorCode === LORA_LOADING_ERROR_CODE) {
+          const elapsed = Date.now() - startTime;
+          if (elapsed >= this.provisionTimeout) {
+            throw new ProvisioningError(
+              `Provision timeout (${this.provisionTimeout}ms) exceeded while a LoRA for '${model}' was loading`,
+              gpu,
+              getRetryAfter(response),
+              await getErrorParam(response.clone()),
+              parseRequestMetadata(response.headers),
+            );
+          }
+
           loraRetries += 1;
 
           if (loraRetries > LORA_LOADING_MAX_RETRIES) {
@@ -3021,7 +3032,7 @@ export class SIEClient {
           // Wait and retry
           const retryAfter = getRetryAfter(response);
           const delay = retryAfter ?? LORA_LOADING_DEFAULT_DELAY;
-          await sleep(delay);
+          await sleep(Math.min(delay, this.provisionTimeout - elapsed));
           continue;
         }
 
