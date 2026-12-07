@@ -4,10 +4,11 @@ Drives the sequence in ``docs/model-version-rollout.md`` against a running
 gateway and sie-config: both versions are already in the catalog, the alias
 points at ``v1``, ``v2`` is warmed by its own id, the alias moves to ``v2`` and
 then back to ``v1``. A version is a model id, or ``model?lora=name`` for a LoRA of
-one loaded model. Concurrent clients send encode requests through the alias
-the whole time without the SDK's capacity retries, so every refusal counts as
-a failed request, a LoRA that is not resident included. The report holds per-phase and per-second latency
-percentiles and which version served each request.
+one loaded model, by the served name that the gateway lists. Concurrent clients
+send encode requests through the alias the whole time without the SDK's capacity
+retries, so every refusal counts as a failed request, a LoRA that is not resident
+included. The report holds per-phase and per-second latency percentiles and which
+version served each request.
 """
 
 from __future__ import annotations
@@ -262,8 +263,8 @@ def main() -> None:
     parser.add_argument("--gateway", required=True, help="gateway base URL")
     parser.add_argument("--config", required=True, help="sie-config base URL")
     parser.add_argument("--alias", required=True)
-    parser.add_argument("--v1", required=True, help="the serving version: a model id or model?lora=name")
-    parser.add_argument("--v2", required=True, help="the new version: a model id or model?lora=name")
+    parser.add_argument("--v1", required=True, help="the serving version: a model id or model?lora=<served name>")
+    parser.add_argument("--v2", required=True, help="the new version: a model id or model?lora=<served name>")
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--phase-seconds", type=float, default=30.0)
     parser.add_argument("--report", type=Path, help="write the JSON report here")

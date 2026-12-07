@@ -364,7 +364,7 @@ def _lora_model(**config: object) -> str:
             "adapter_path": ADAPTER,
             "adapter_options": {"loadtime": {"lora_paths": ["acme/listed", "/data/x"]}},
         },
-        "none": {"adapter_path": ADAPTER},
+        "none": {"adapter_path": ADAPTER, "adapter_options": {"runtime": {"lora_id": []}}},
     }
     return yaml.safe_dump({"sie_id": "acme/policy", "profiles": profiles, **config})
 

@@ -680,6 +680,41 @@ async fn a_profile_option_without_the_pinned_lora_is_refused() {
     assert_eq!(selected(&gateway), [Some("v8".to_string())]);
 }
 
+/// `renamed` has the weights of `v8` as `eight`, and other weights as `v8`.
+#[tokio::test]
+async fn a_caller_names_the_pinned_lora_as_the_profile_it_selects_does() {
+    let encoder = models().remove(0)
+        + "  renamed:\n    adapter_path: sie_server.adapters.bert_flash:BertFlashAdapter\n    max_batch_tokens: 8192\n    adapter_options:\n      loadtime:\n        lora_paths: {eight: acme/lora-v8, v8: acme/lora-v7}\n";
+    let mut gateway = TestGateway::new(&[&encoder]).await;
+    gateway.add_model_alias("public/encoder", "acme/encoder?lora=v8");
+    gateway
+        .add_verified_worker("local-1", LOCAL_LANE, &["acme/encoder"])
+        .await;
+    let routes = routes();
+    let encode = routes.iter().find(|route| route.name == "encode").unwrap();
+    for (options, status) in [
+        (
+            json!({"profile": "renamed", "lora": "eight"}),
+            StatusCode::OK,
+        ),
+        (
+            json!({"profile": "renamed", "lora": "acme/lora-v8"}),
+            StatusCode::OK,
+        ),
+        (
+            json!({"profile": "renamed", "lora": "v8"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (json!({"lora": "eight"}), StatusCode::BAD_REQUEST),
+    ] {
+        let mut body = encode.body.clone();
+        body["params"] = json!({"options": options});
+        let (got, answer) = send(&gateway, encode, &body).await;
+        assert_eq!(got, status, "{options}: {answer}");
+    }
+    assert_eq!(selected(&gateway), vec![Some("v8".to_string()); 2]);
+}
+
 /// A LoRA alias on a generation model whose grammars another profile serves.
 #[tokio::test]
 async fn a_constrained_generation_keeps_the_pinned_weights_or_is_refused() {

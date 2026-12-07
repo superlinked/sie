@@ -365,6 +365,8 @@ What a caller of such an alias sees:
   which is a default that any request can override.
 - `acme/classifier:fast` answers `404`: another profile is another loaded model,
   and the alias names an adapter of one.
+- `system_fingerprint` is derived from the model id and the gateway version, so
+  it does not change when the alias moves to another adapter of the same model.
 - A model with a remote fallback profile serves requests through the alias from
   its own workers only, because the remote profile does not serve the adapter.
 

@@ -433,11 +433,11 @@ def selectable_loras(config: dict[str, Any], profile_name: str) -> set[str]:
     resolved = _resolved_profile_hash_config(config.get("profiles") or {}, profile_name)
     options = _mapping(_mapping(resolved).get("adapter_options"))
     paths = _mapping(options.get("loadtime")).get("lora_paths")
-    names: set[object] = set(_mapping(paths))
+    names: list[object] = list(_mapping(paths))
     if _mapping(config.get("tasks")).get("generate") is None:
         refs = paths if isinstance(paths, list) else _mapping(paths).values()
-        names.update(ref.get("id") if isinstance(ref, dict) else ref for ref in refs)
-        names.add(_mapping(options.get("runtime")).get("lora_id"))
+        names.extend(ref.get("id") if isinstance(ref, dict) else ref for ref in refs)
+        names.append(_mapping(options.get("runtime")).get("lora_id"))
     return {name for name in names if isinstance(name, str)}
 
 

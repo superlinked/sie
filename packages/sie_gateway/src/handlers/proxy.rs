@@ -3483,7 +3483,7 @@ async fn proxy_request_inner(
         if let Some(response) = queue_items_error(endpoint, &parsed.0) {
             return response;
         }
-        if native_request_has_profile_selector(&body_bytes, is_msgpack) {
+        if !caller_selected_route && native_request_has_profile_selector(&body_bytes, is_msgpack) {
             req.extensions_mut().insert(ExplicitProfileSelector);
         }
         prepared_native_body = Some(body_bytes);
@@ -11966,27 +11966,25 @@ pub(crate) fn select_alias_lora_option(
     let entry = state.model_registry.get_model_info(&resolved.model);
     let adapter_options = entry.as_ref().and_then(profile_adapter_options);
     let pinned = lora_source(adapter_options, lora);
-    for field in super::lora::FIELDS {
-        if options.get(field).is_some_and(|value| {
-            value
-                .as_str()
-                .map(|name| lora_source(adapter_options, name))
-                != Some(pinned)
-        }) {
-            return Err(AliasLoraRefusal::Caller(field));
-        }
-    }
+    // The names a request uses are those of the profile it selects.
+    let mut named_in = adapter_options;
     if let (Some(profile), Some(entry)) = (
         options.get("profile").and_then(Value::as_str),
         entry.as_ref(),
     ) {
-        let declares = entry
+        named_in = entry
             .profile_configs
             .get(profile)
-            .and_then(|profile| profile.adapter_options.as_ref())
-            .is_some_and(|options| profile_declares_lora(options, pinned, true));
-        if !declares {
+            .and_then(|profile| profile.adapter_options.as_ref());
+        if !named_in.is_some_and(|options| profile_declares_lora(options, pinned, true)) {
             return Err(AliasLoraRefusal::Profile);
+        }
+    }
+    for field in super::lora::FIELDS {
+        if options.get(field).is_some_and(|value| {
+            value.as_str().map(|name| lora_source(named_in, name)) != Some(pinned)
+        }) {
+            return Err(AliasLoraRefusal::Caller(field));
         }
     }
     for field in super::lora::FIELDS {
