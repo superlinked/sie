@@ -37,9 +37,7 @@ weights. Rows are 10 to a few hundred tokens, so a forward is bounded by
 
 from __future__ import annotations
 
-import json
 import math
-import re
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -48,6 +46,14 @@ from typing import Any, ClassVar
 import torch
 
 from sie_server.adapters.decision.base import Row
+from sie_server.adapters.decision.label_scoring import (
+    SCORING_CONFIG,
+    input_error_answer,
+    item_segment,
+    parse_calibration,
+    read_scoring_config,
+    valid_unicode,
+)
 from sie_server.adapters.decision.questions import Question, content_text
 from sie_server.adapters.sglang.decision import SGLangDecisionAdapter, _split_lora
 from sie_server.core.inference_output import ExtractOutput
@@ -60,16 +66,6 @@ MAX_WARMUP_ROWS = 128
 WARMUP_OVERLAP_ROUNDS = 3
 WARMUP_OVERLAP_ROWS = 4
 WARMUP_OVERLAP_LENGTHS = 16
-# A request names its segment in at most this many characters.
-MAX_SEGMENT_CHARS = 128
-# A refused input repeats its message and the version in one answer per question, up to
-# the request's answer bound, inside one bounded native reply: both are bounded in
-# JSON-encoded bytes, the message here and the version by its printable-ASCII form.
-MAX_REFUSAL_BYTES = 160
-_VERSION = re.compile(r"[ -!#-\[\]-~]{1,128}")
-_LISTED_SEGMENTS = 8
-SCORING_CONFIG = "decision_config.json"
-SCORING_FORMAT = "label-token-scoring-v1"
 _SCORING = ("softmax", "sigmoid")
 _TEXT = "{text}"
 
@@ -86,45 +82,6 @@ def _logsumexp(values: list[float]) -> float:
         return -math.inf
     peak = max(values)
     return peak + math.log(math.fsum(math.exp(value - peak) for value in values))
-
-
-def _json_bytes(text: str) -> int:
-    return len(json.dumps(text))
-
-
-def _valid_unicode(text: str) -> bool:
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        return False
-    return True
-
-
-def _bounded(message: str) -> str:
-    """``message`` cut to at most ``MAX_REFUSAL_BYTES`` once JSON-encoded, escapes and all."""
-    if _json_bytes(message) <= MAX_REFUSAL_BYTES:
-        return message
-    kept, size = [], _json_bytes("...")
-    for char in message:
-        size += _json_bytes(char) - 2
-        if size > MAX_REFUSAL_BYTES:
-            break
-        kept.append(char)
-    return "".join(kept) + "..."
-
-
-def _calibration(value: Any, labels: tuple[str, ...]) -> dict[str, tuple[float, float]]:
-    if not isinstance(value, dict) or set(value) - set(labels):
-        raise ValueError("calibration must map configured label names to {scale, bias}")
-    for name, entry in value.items():
-        if (
-            not isinstance(entry, dict)
-            or set(entry) - {"scale", "bias"}
-            or any(type(number) not in (int, float) or not math.isfinite(number) for number in entry.values())
-            or entry.get("scale", 1.0) <= 0
-        ):
-            raise ValueError(f"calibration for {name!r} needs a positive finite scale and a finite bias")
-    return {name: (float(entry.get("scale", 1.0)), float(entry.get("bias", 0.0))) for name, entry in value.items()}
 
 
 class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
@@ -166,7 +123,7 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
             raise ValueError("sigmoid scoring compares each label with none_label, which is required")
         if scoring == "softmax" and len(tokens) < 2:
             raise ValueError("softmax scoring needs at least two label tokens, none_label included")
-        configured = _calibration({} if calibration is None else calibration, tuple(labels))
+        configured = parse_calibration({} if calibration is None else calibration, tuple(labels))
         if "temperatures" in kwargs or "structured_noul" in kwargs:
             raise ValueError("Label-token decisions do not take KnowLine temperatures or structured_noul")
         super().__init__(model_name_or_path, max_concurrent_dispatch=max_concurrent_dispatch, **kwargs)
@@ -189,49 +146,14 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
     def _configure(self, directory: Path) -> None:
         # A reload starts from the model YAML, not from the previous checkpoint's scoring config.
         self._version, self._calibration, self._segments = None, self._yaml_calibration_values, None
-        path = directory / SCORING_CONFIG
-        # Only an absent entry means no scoring config; a broken link is a broken checkpoint.
-        if not path.exists() and not path.is_symlink():
+        config = read_scoring_config(
+            directory, self._label_names, has_none=self._has_none, yaml_calibration=self._yaml_calibration
+        )
+        if config is None:
             return
-        if not path.is_file():
-            raise ValueError(f"{SCORING_CONFIG} must be a file")
-        config = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(config, dict) or config.get("format_id") != SCORING_FORMAT:
-            raise ValueError(f"{SCORING_CONFIG} must declare format_id {SCORING_FORMAT}")
-        if set(config) - {"format_id", "version", "calibration", "segments"}:
-            raise ValueError(f"{SCORING_CONFIG} accepts only format_id, version, calibration and segments")
-        version = config.get("version")
-        if not isinstance(version, str) or not _VERSION.fullmatch(version):
-            raise ValueError(
-                f"{SCORING_CONFIG} needs a version id of 1 to 128 printable ASCII characters, without quotes or backslashes"
-            )
-        calibration = self._calibration
-        if "calibration" in config:
-            if self._yaml_calibration:
-                raise ValueError("Calibration belongs either to the model YAML or to the checkpoint, not both")
-            calibration = _calibration(config["calibration"], self._label_names)
-        segments = None
-        if "segments" in config:
-            segments = config["segments"]
-            if not isinstance(segments, dict) or not segments:
-                raise ValueError("segments must map segment names to the labels that apply")
-            minimum = 1 if self._has_none or self._scoring == "sigmoid" else 2
-            for name, applicable in segments.items():
-                if (
-                    not isinstance(name, str)
-                    or not 1 <= len(name) <= MAX_SEGMENT_CHARS
-                    or not _valid_unicode(name)
-                    or not isinstance(applicable, list)
-                    or len(applicable) < minimum
-                    or len(set(applicable)) != len(applicable)
-                    or set(applicable) - set(self._label_names)
-                ):
-                    raise ValueError(
-                        f"segment {name!r} must be named in 1 to {MAX_SEGMENT_CHARS} characters"
-                        f" and list at least {minimum} distinct configured labels"
-                    )
-            segments = {name: frozenset(applicable) for name, applicable in segments.items()}
-        self._version, self._calibration, self._segments = version, calibration, segments
+        self._version, self._segments = config.version, config.segments
+        if config.calibration is not None:
+            self._calibration = config.calibration
 
     def extract_items_share_batches(self) -> bool:
         """An ``extract`` batch is one engine forward of short rows that answers every item at once."""
@@ -296,34 +218,8 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
             questions.append(Question(qid, "noul", "", ("false", "true"), ("", ""), (), {**definition, "name": name}))
         return tuple(questions)
 
-    def _segment(self, item: Item) -> str | None:
-        segment = (item.metadata or {}).get("segment")
-        if self._segments is None:
-            if segment is not None:
-                raise InvalidInputError("This model has no segments; omit segment")
-            return None
-        if segment is None:
-            raise InvalidInputError(f"This model needs a segment, one of {self._segment_names()}")
-        if not isinstance(segment, str) or segment not in self._segments:
-            raise InvalidInputError(
-                f"Unknown segment {segment!r:.40}; the model's segments are {self._segment_names()}"
-            )
-        return segment
-
-    def _refuses_segment(self, item: Item) -> bool:
-        try:
-            self._segment(item)
-        except InvalidInputError:
-            return True
-        return False
-
-    def _segment_names(self) -> str:
-        names = sorted(self._segments or ())
-        listed = ", ".join(repr(name) for name in names[:_LISTED_SEGMENTS])
-        return f"[{listed}, ... {len(names)} in all]" if len(names) > _LISTED_SEGMENTS else f"[{listed}]"
-
     def _item_rows(self, index: int, item: Item, questions: tuple[Question, ...]) -> list[Row]:
-        segment = self._segment(item)
+        segment = item_segment(item, self._segments)
         state = self._raw_state(item)
         if not isinstance(state, str):
             raise InvalidInputError("This model reads one text, not messages or a JSON state")
@@ -334,7 +230,7 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
             prompt = self._prompt_template.replace(_TEXT, content_text(self._tokenizer, state))
             # A fast tokenizer reports text it cannot convert as an unrelated TypeError, so the
             # input is checked first and only this fault becomes the input's refusal.
-            if not _valid_unicode(prompt):
+            if not valid_unicode(prompt):
                 raise InvalidInputError("The input is not valid Unicode text")
             ids = self._tokenizer.encode(prompt, add_special_tokens=False)
         if not ids:
@@ -397,11 +293,7 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         )
         for index, error in enumerate(output.errors):
             if error is not None:
-                answer = {"type": "input_error", "code": error.code, "message": _bounded(error.message)}
-                if self._refuses_segment(items[index]):
-                    answer["param"] = "segment"
-                if self._version is not None:
-                    answer["version"] = self._version
+                answer = input_error_answer(error, items[index], self._segments, self._version)
                 output.data[index] = {question.id: dict(answer) for question in questions}
         return output
 

@@ -2294,6 +2294,70 @@ profiles:
         assert!(gateway.dispatcher.dispatched().is_empty());
     }
 
+    const IN_PROCESS_LABEL_TOKEN_MODEL: &str = "\
+sie_id: acme/policy
+hf_id: acme/policy
+tasks:
+  extract: {}
+profiles:
+  default:
+    adapter_path: sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter
+    max_batch_tokens: 8192
+    adapter_options:
+      loadtime:
+        prompt_template: \"Message: {text}\\nLabel:\"
+        labels: {c0: 101, c1: 102}
+        linear: fp8_triton
+        lora_paths: {policy-v7: acme/policy-v7, policy-v8: acme/policy-v8}
+";
+
+    #[tokio::test]
+    async fn a_label_token_model_with_lora_versions_answers_with_the_version_of_the_selected_one() {
+        let gateway = TestGateway::new(&[IN_PROCESS_LABEL_TOKEN_MODEL]).await;
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &["acme/policy"])
+            .await;
+        let answers = |version: &str| {
+            json!({"data": {
+                "question_0": {"type": "noul", "noul": 0.25, "version": version},
+                "question_1": {"type": "not_applicable", "version": version},
+            }})
+        };
+        let body = json!({
+            "model": "acme/policy",
+            "inputs": [{"input": "a", "segment": "chat"}, {"input": "b", "segment": "chat"}],
+            "lora_adapter": "policy-v7",
+        });
+        gateway
+            .dispatcher
+            .return_extract_results(vec![answers("v7"), answers("v7")]);
+        let response =
+            proxy_decisions(State(Arc::clone(&gateway.state)), request(body.clone())).await;
+        let status = response.status();
+        let answered = body_json(response).await;
+        assert_eq!(status, StatusCode::OK, "{answered}");
+        assert_eq!(answered["version"], "v7");
+        let only = json!({"answers": [{"type": "predicate", "name": "c0", "probability": 0.25}]});
+        assert_eq!(answered["results"], json!([only, only]));
+        let (items, options) = gateway.dispatcher.work().remove(0);
+        let segments: Vec<_> = items
+            .iter()
+            .map(|item| item["metadata"]["segment"].as_str())
+            .collect();
+        assert_eq!(segments, [Some("chat"), Some("chat")]);
+        assert_eq!(
+            options,
+            Some(json!({"lora_adapter": "policy-v7", "overflow_policy": "error"}))
+        );
+        // A worker whose slot holds another version answers one of the inputs.
+        gateway
+            .dispatcher
+            .return_extract_results(vec![answers("v7"), answers("v8")]);
+        let response = proxy_decisions(State(Arc::clone(&gateway.state)), request(body)).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body_json(response).await["error"]["code"], VERSION_CONFLICT);
+    }
+
     #[tokio::test]
     async fn an_input_the_worker_refuses_as_a_failed_item_answers_in_its_slot() {
         let gateway = TestGateway::new(&[FIXED_QUESTION_MODEL]).await;

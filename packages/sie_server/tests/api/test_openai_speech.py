@@ -347,6 +347,29 @@ class TestSpeechValidation:
         assert error["param"] == "input"
         assert "3000" in error["message"]
 
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "text has a number too long to read aloud; separate long runs of digits with spaces",
+            "text has nothing to speak: it has no English words, numbers or symbols, "
+            "only other scripts, emoji or punctuation",
+        ],
+    )
+    def test_unspeakable_text_is_a_400_on_input(
+        self, client: TestClient, extract_mock: AsyncMock, message: str
+    ) -> None:
+        extract_mock.return_value = WorkerResult(
+            output=_output({}, ExtractItemError(code="INVALID_INPUT", message=message)),
+            timing=RequestTiming(),
+        )
+
+        response = _post(client, voice="af_heart", speed=1.0)
+
+        assert response.status_code == 400
+        error = response.json()["error"]
+        assert error["param"] == "input"
+        assert error["message"] == message
+
     def test_model_without_audio_output_is_a_400(self, client: TestClient, extract_mock: AsyncMock) -> None:
         extract_mock.return_value = WorkerResult(output=_output({"text": "not audio"}), timing=RequestTiming())
 

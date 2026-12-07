@@ -11,6 +11,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 import transformers
+from sie_server.adapters.decision import label_scoring
 from sie_server.adapters.decision.classification import classifications
 from sie_server.adapters.sglang import decision, label_token
 from sie_server.adapters.sglang.label_token import SGLangLabelTokenAdapter
@@ -304,7 +305,7 @@ def test_segment_diagnostics_stay_bounded(scored, monkeypatch):
     for data in output.data:
         messages = {answer["message"] for answer in data.values()}
         assert len(messages) == 1
-        assert len(json.dumps(messages.pop())) <= label_token.MAX_REFUSAL_BYTES
+        assert len(json.dumps(messages.pop())) <= label_scoring.MAX_REFUSAL_BYTES
         # Every answer of a fully refused batch at the request's answer bound fits the gateway's 16 MiB read.
         largest = max(len(json.dumps({f"question_{MAX_ANSWERS}": answer})) for answer in data.values())
         assert largest * MAX_ANSWERS < 8 * 1024 * 1024
