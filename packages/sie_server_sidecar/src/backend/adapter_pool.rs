@@ -14,6 +14,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures_util::future::join_all;
 use serde::Serialize;
+use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use crate::backend::python_ipc::map_ipc_error;
@@ -28,6 +29,10 @@ use crate::ipc_types::{
     SetPinnedModelsResponse, SignalGenerateCancelResponse, WorkerCapabilitiesResponse,
 };
 use crate::runtime_state::RuntimeState;
+
+/// As long as the default NAK delay, so that a refusal would not bring the work
+/// back sooner, and well below the JetStream ack wait.
+const CONFIG_FANOUT_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -160,6 +165,7 @@ pub struct AdapterWorkerPool {
     pinned_assignment_revision: AtomicU64,
     config_quarantined: AtomicBool,
     config_fanout_generation: AtomicU64,
+    config_fanout_running: watch::Sender<bool>,
     runtime_state: Arc<RuntimeState>,
 }
 
@@ -206,6 +212,7 @@ impl AdapterWorkerPool {
             pinned_assignment_revision: AtomicU64::new(0),
             config_quarantined: AtomicBool::new(false),
             config_fanout_generation: AtomicU64::new(0),
+            config_fanout_running: watch::Sender::new(false),
             runtime_state,
         });
         pool.runtime_state
@@ -769,6 +776,7 @@ impl AdapterWorkerPool {
 
     fn begin_config_fanout(&self, operation: &'static str) -> u64 {
         let generation = self.config_fanout_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.config_fanout_running.send_replace(true);
         self.config_quarantined.store(true, Ordering::Release);
         for child in &self.children {
             child.ready.store(false, Ordering::Release);
@@ -806,6 +814,15 @@ impl AdapterWorkerPool {
             child.ready.store(false, Ordering::Release);
         }
         self.runtime_state.worker_gpu_slots_ready.set(0);
+        self.config_fanout_running.send_replace(false);
+    }
+
+    /// Wait for a config fanout that is running now. One that failed leaves the
+    /// pool quarantined, and the caller is then refused as before.
+    async fn wait_for_config_fanout(&self) {
+        let mut running = self.config_fanout_running.subscribe();
+        let _ =
+            tokio::time::timeout(CONFIG_FANOUT_WAIT, running.wait_for(|running| !running)).await;
     }
 
     fn clear_config_quarantine_after_success(&self, operation: &'static str, generation: u64) {
@@ -829,6 +846,7 @@ impl AdapterWorkerPool {
         self.runtime_state
             .worker_gpu_slots_ready
             .set(self.ready_child_count() as i64);
+        self.config_fanout_running.send_replace(false);
     }
 
     async fn run_child_batch<F, Fut>(
@@ -994,6 +1012,9 @@ impl InferenceBackend for AdapterWorkerPool {
         &self,
         model_id: &str,
     ) -> Result<EnsureModelReadyResponse, BackendError> {
+        // Readiness is checked outside the config execution barrier, so it can
+        // meet a fanout that inference would wait for.
+        self.wait_for_config_fanout().await;
         self.ensure_model_ready_on_placed_child(model_id)
             .await
             .map_err(map_ipc_error)

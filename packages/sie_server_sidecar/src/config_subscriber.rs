@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use async_nats::Client;
 use futures_util::StreamExt;
@@ -50,6 +50,8 @@ pub struct ConfigApplyState {
     unsupported_models: SharedUnsupportedModels,
     loaded_models: SharedLoadedModels,
     loading_models: SharedLoadedModels,
+    /// Signature of the export the backend holds unmodified.
+    applied_export: Mutex<Option<blake3::Hash>>,
     /// Config mutation is exclusive while inference takes a shared guard.
     /// This binds each execution to one stable backend registry revision.
     execution_barrier: AsyncRwLock<()>,
@@ -63,6 +65,7 @@ impl ConfigApplyState {
             unsupported_models: Arc::new(RwLock::new(Vec::new())),
             loaded_models: Arc::new(RwLock::new(Vec::new())),
             loading_models: Arc::new(RwLock::new(Vec::new())),
+            applied_export: Mutex::new(None),
             execution_barrier: AsyncRwLock::new(()),
         }
     }
@@ -122,6 +125,23 @@ impl ConfigApplyState {
 
     pub async fn lock_execution(&self) -> RwLockReadGuard<'_, ()> {
         self.execution_barrier.read().await
+    }
+
+    /// Must be called with `None` before the backend receives any config, and
+    /// with the signature only once it holds exactly that export.
+    pub(crate) fn set_applied_export(&self, signature: Option<blake3::Hash>) {
+        *self
+            .applied_export
+            .lock()
+            .expect("applied export lock poisoned") = signature;
+    }
+
+    pub(crate) fn holds_export(&self, signature: blake3::Hash) -> bool {
+        *self
+            .applied_export
+            .lock()
+            .expect("applied export lock poisoned")
+            == Some(signature)
     }
 
     pub fn set_epoch_max(&self, epoch: u64) -> bool {
@@ -840,6 +860,7 @@ async fn apply_notification(runtime: &SubscriberRuntime, notification: ConfigNot
             .cloned(),
     };
 
+    state.set_applied_export(None);
     let resp = match apply_via_ipc_with_retry(
         Arc::clone(&runtime.ipc),
         Arc::clone(&runtime.shutdown),
@@ -1037,6 +1058,8 @@ mod tests {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let server = spawn_recording_apply_server(listener, Arc::clone(&requests), reply);
         let state = Arc::new(ConfigApplyState::new(String::new()));
+        let export = blake3::hash(b"export");
+        state.set_applied_export(Some(export));
         let runtime = SubscriberRuntime {
             bundle: "default".to_string(),
             pool: "default".to_string(),
@@ -1047,6 +1070,10 @@ mod tests {
             shutdown: Arc::new(Shutdown::new()),
         };
         apply_notification(&runtime, notification).await;
+        assert!(
+            !state.holds_export(export),
+            "a delta changes what the backend holds"
+        );
         server.abort();
         let request = requests.lock().await.first().cloned().expect("one apply");
         (state, request)

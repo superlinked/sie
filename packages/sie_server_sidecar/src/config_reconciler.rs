@@ -162,14 +162,12 @@ struct ExportOutcome {
     skipped: usize,
     shutdown: bool,
     state_updated: bool,
-    export_signature: Option<blake3::Hash>,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct ExportReconcileOptions<'a> {
     force_epoch: bool,
     reason: &'a str,
-    previous_export_signature: Option<blake3::Hash>,
 }
 
 struct ReconcileClient {
@@ -371,7 +369,6 @@ pub fn spawn(
             shutdown: Arc::clone(&shutdown),
         };
         let mut last_successful_export: Option<Instant> = None;
-        let mut last_export_signature: Option<blake3::Hash> = None;
         let mut last_bundle_config_hashes_hash = match client.fetch_epoch().await {
             Ok(snapshot) => snapshot.bundle_config_hashes_hash,
             Err(e) => {
@@ -382,13 +379,10 @@ pub fn spawn(
                 String::new()
             }
         };
-        match reconcile_export(&runtime, false, "startup", None).await {
+        match reconcile_export(&runtime, false, "startup").await {
             Ok(outcome) if outcome.shutdown => return,
             Ok(outcome) if outcome.failed == 0 => {
                 last_successful_export = Some(Instant::now());
-                if let Some(signature) = outcome.export_signature {
-                    last_export_signature = Some(signature);
-                }
                 info!(
                     epoch = outcome.epoch,
                     applied = outcome.applied,
@@ -472,15 +466,10 @@ pub fn spawn(
                         );
                     }
 
-                    match reconcile_export(&runtime, force_epoch, reason, last_export_signature)
-                    .await
-                    {
+                    match reconcile_export(&runtime, force_epoch, reason).await {
                         Ok(outcome) if outcome.shutdown => return,
                         Ok(outcome) if outcome.failed == 0 => {
                             last_successful_export = Some(Instant::now());
-                            if let Some(signature) = outcome.export_signature {
-                                last_export_signature = Some(signature);
-                            }
                             if !remote_bundle_config_hashes_hash.is_empty() {
                                 last_bundle_config_hashes_hash =
                                     remote_bundle_config_hashes_hash.clone();
@@ -519,7 +508,6 @@ async fn reconcile_export(
     runtime: &ReconcileRuntime<'_>,
     force_epoch: bool,
     reason: &str,
-    previous_export_signature: Option<blake3::Hash>,
 ) -> Result<ExportOutcome, ReconcileError> {
     let snapshot = runtime.client.fetch_export().await?;
     let ipc = Arc::clone(&runtime.ipc);
@@ -535,7 +523,6 @@ async fn reconcile_export(
         ExportReconcileOptions {
             force_epoch,
             reason,
-            previous_export_signature,
         },
         move |req, epoch| {
             let ipc = Arc::clone(&ipc);
@@ -558,21 +545,7 @@ where
     F: FnMut(ReplaceModelConfigsRequest, u64) -> Fut,
     Fut: Future<Output = Result<Option<ReplaceModelConfigsResponse>, IpcError>>,
 {
-    let _apply_guard = state.lock_apply().await;
-
-    if !options.force_epoch && snapshot.epoch < state.epoch() {
-        record_reconcile(telemetry, "full_export", "stale_export", None);
-        return ExportOutcome {
-            epoch: snapshot.epoch,
-            applied: 0,
-            failed: 0,
-            skipped: snapshot.models.len(),
-            shutdown: false,
-            state_updated: false,
-            export_signature: None,
-        };
-    }
-
+    let model_count = snapshot.models.len();
     let mut applied = 0usize;
     let mut failed = 0usize;
     let mut skipped = 0usize;
@@ -639,23 +612,42 @@ where
         None
     };
 
-    if options.reason == "periodic_export"
-        && export_signature.is_some()
-        && export_signature == options.previous_export_signature
-    {
-        record_reconcile(telemetry, "full_export", "no_change", Some(snapshot.epoch));
-        debug!(
-            epoch = snapshot.epoch,
-            skipped, "worker-config: periodic export unchanged; skipping replace"
-        );
+    if let Some(signature) = export_signature {
+        // The shared side excludes applies but lets inference go on.
+        let _execution_guard = state.lock_execution().await;
+        let local_epoch = state.epoch();
+        if state.holds_export(signature) && (options.force_epoch || snapshot.epoch >= local_epoch) {
+            state.mark_export_reconciled(snapshot.epoch, None, Vec::new(), options.force_epoch);
+            record_reconcile(telemetry, "full_export", "no_change", Some(snapshot.epoch));
+            debug!(
+                epoch = snapshot.epoch,
+                local_epoch,
+                skipped,
+                reason = options.reason,
+                "worker-config: export unchanged; skipping replace"
+            );
+            return ExportOutcome {
+                epoch: snapshot.epoch,
+                applied: 0,
+                failed: 0,
+                skipped,
+                shutdown: false,
+                state_updated: snapshot.epoch != local_epoch,
+            };
+        }
+    }
+
+    let _apply_guard = state.lock_apply().await;
+
+    if !options.force_epoch && snapshot.epoch < state.epoch() {
+        record_reconcile(telemetry, "full_export", "stale_export", None);
         return ExportOutcome {
             epoch: snapshot.epoch,
             applied: 0,
             failed: 0,
-            skipped,
+            skipped: model_count,
             shutdown: false,
             state_updated: false,
-            export_signature,
         };
     }
 
@@ -667,6 +659,7 @@ where
             models: exported_models,
             bundle_adapters,
         };
+        state.set_applied_export(None);
         let resp = match apply(req, snapshot.epoch).await {
             Ok(Some(resp)) => resp,
             Ok(None) => {
@@ -678,7 +671,6 @@ where
                     skipped,
                     shutdown: true,
                     state_updated: false,
-                    export_signature,
                 };
             }
             Err(e) => {
@@ -695,7 +687,6 @@ where
                     skipped,
                     shutdown: false,
                     state_updated: false,
-                    export_signature,
                 };
             }
         };
@@ -713,7 +704,6 @@ where
                 skipped,
                 shutdown: false,
                 state_updated: false,
-                export_signature,
             };
         }
 
@@ -735,9 +725,9 @@ where
                 skipped,
                 shutdown: false,
                 state_updated: false,
-                export_signature: None,
             };
         };
+        state.set_applied_export(export_signature);
         let state_updated = state.mark_export_reconciled(
             snapshot.epoch,
             Some(applied_hash),
@@ -786,7 +776,6 @@ where
         skipped,
         shutdown: false,
         state_updated,
-        export_signature,
     }
 }
 
@@ -851,7 +840,6 @@ mod tests {
         ExportReconcileOptions {
             force_epoch: false,
             reason,
-            previous_export_signature: None,
         }
     }
 
@@ -1308,21 +1296,30 @@ mod tests {
         let state = ConfigApplyState::new("old".into());
         let telemetry = SidecarTelemetry::for_tests(&[]);
 
+        let mut sent = None;
         let outcome = reconcile_export_snapshot(
             snapshot,
             scope("default", "default"),
             &state,
             &telemetry,
             reconcile_options("test"),
-            |_req, _epoch| async move {
-                Ok(Some(ReplaceModelConfigsResponse {
-                    unsupported_models: Vec::new(),
-                    applied: true,
-                    bundle_config_hash: "python-hash".into(),
-                    config_version: 11,
-                    applied_models: vec!["target-model".into()],
-                    applied_profiles: vec!["default".into()],
-                }))
+            |req, _epoch| {
+                sent = Some(compute_export_signature(
+                    &req.bundle_id,
+                    Some(&req.bundle_config_hash),
+                    req.bundle_adapters.as_deref(),
+                    &req.models,
+                ));
+                async move {
+                    Ok(Some(ReplaceModelConfigsResponse {
+                        unsupported_models: Vec::new(),
+                        applied: true,
+                        bundle_config_hash: "python-hash".into(),
+                        config_version: 11,
+                        applied_models: vec!["target-model".into()],
+                        applied_profiles: vec!["default".into()],
+                    }))
+                }
             },
         )
         .await;
@@ -1330,7 +1327,7 @@ mod tests {
         assert_eq!(outcome.applied, 1);
         assert_eq!(outcome.failed, 1);
         assert!(!outcome.state_updated);
-        assert!(outcome.export_signature.is_none());
+        assert!(!state.holds_export(sent.expect("one replace")));
         assert_eq!(state.epoch(), 0);
         assert_eq!(state.bundle_config_hash().read().unwrap().as_str(), "old");
     }
@@ -1427,7 +1424,7 @@ mod tests {
             },
         )
         .await;
-        let signature = initial.export_signature.expect("initial signature");
+        assert_eq!(initial.applied, 1);
 
         let unchanged = reconcile_export_snapshot(
             ExportSnapshot {
@@ -1443,10 +1440,7 @@ mod tests {
             scope("default", "default"),
             &state,
             &telemetry,
-            ExportReconcileOptions {
-                previous_export_signature: Some(signature),
-                ..reconcile_options("periodic_export")
-            },
+            reconcile_options("periodic_export"),
             {
                 let replace_calls = Arc::clone(&replace_calls);
                 move |req, _epoch| {
@@ -1471,6 +1465,65 @@ mod tests {
         assert_eq!(unchanged.failed, 0);
         assert!(!unchanged.state_updated);
         assert_eq!(replace_calls.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn export_reconcile_takes_over_the_epoch_of_an_unchanged_export_during_inference() {
+        let state = ConfigApplyState::new("old".into());
+        let telemetry = SidecarTelemetry::for_tests(&[]);
+        let replace_calls = Arc::new(Mutex::new(0));
+        let reconcile = |epoch| {
+            let replace_calls = Arc::clone(&replace_calls);
+            reconcile_export_snapshot(
+                ExportSnapshot {
+                    bundle_adapters: HashMap::new(),
+                    epoch,
+                    bundle_config_hashes: HashMap::from([(
+                        "default".to_string(),
+                        "control-hash".to_string(),
+                    )]),
+                    bundle_pool_config_hashes: HashMap::new(),
+                    models: vec![exported_model("target-model", &["default"])],
+                },
+                scope("default", "default"),
+                &state,
+                &telemetry,
+                reconcile_options("epoch_ahead"),
+                move |_req, _epoch| {
+                    let replace_calls = Arc::clone(&replace_calls);
+                    async move {
+                        *replace_calls.lock().await += 1;
+                        Ok(Some(ReplaceModelConfigsResponse {
+                            unsupported_models: vec!["other-model".into()],
+                            applied: true,
+                            bundle_config_hash: "control-hash".into(),
+                            config_version: 1,
+                            applied_models: vec!["target-model".into()],
+                            applied_profiles: vec!["default".into()],
+                        }))
+                    }
+                },
+            )
+        };
+        assert!(reconcile(1).await.state_updated);
+
+        let inference = state.lock_execution().await;
+        let unchanged = reconcile(2).await;
+        drop(inference);
+        assert!(unchanged.state_updated);
+        assert_eq!(*replace_calls.lock().await, 1);
+        assert_eq!(state.epoch(), 2);
+        assert_eq!(state.current_bundle_config_hash(), "control-hash");
+        assert!(state.model_is_unsupported("other-model"));
+
+        // A late answer for an older epoch changes nothing.
+        assert!(!reconcile(1).await.state_updated);
+        assert_eq!(state.epoch(), 2);
+
+        // A delta changed the backend, so the same export has to be sent again.
+        state.set_applied_export(None);
+        assert_eq!(reconcile(3).await.applied, 1);
+        assert_eq!(*replace_calls.lock().await, 2);
     }
 
     #[tokio::test]
@@ -1517,7 +1570,7 @@ mod tests {
             },
         )
         .await;
-        let signature = initial.export_signature.expect("initial signature");
+        assert_eq!(initial.applied, 1);
 
         let changed = reconcile_export_snapshot(
             ExportSnapshot {
@@ -1537,10 +1590,7 @@ mod tests {
             scope("default", "default"),
             &state,
             &telemetry,
-            ExportReconcileOptions {
-                previous_export_signature: Some(signature),
-                ..reconcile_options("periodic_export")
-            },
+            reconcile_options("periodic_export"),
             {
                 let replace_calls = Arc::clone(&replace_calls);
                 move |req, _epoch| {
