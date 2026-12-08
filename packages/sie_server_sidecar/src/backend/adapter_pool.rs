@@ -114,6 +114,8 @@ fn valid_numerical_snapshot(snapshot: &NumericalProfileSnapshotResponse) -> bool
 }
 
 const IDENTIFY_TIMEOUT: Duration = Duration::from_secs(2);
+/// A restore that is not confirmed is repeated, so it waits longer.
+const RESTORE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Which worker process is behind a child's socket, and which one was given
 /// the pool's configs. They differ after the process was replaced.
@@ -438,13 +440,17 @@ impl AdapterWorkerPool {
     async fn identify_child(&self, child: &AdapterWorkerChild) -> String {
         // A worker that is slow to answer keeps its identity. Failing the apply
         // instead would hold up its siblings for as long as it is slow.
-        self.answering_instance(child).await;
+        self.answering_instance(child, IDENTIFY_TIMEOUT).await;
         child.instance().seen.clone().unwrap_or_default()
     }
 
     /// Identity of the process that answers now, or `None` if none does.
-    async fn answering_instance(&self, child: &AdapterWorkerChild) -> Option<String> {
-        let result = tokio::time::timeout(IDENTIFY_TIMEOUT, child.ipc.ping(0.0))
+    async fn answering_instance(
+        &self,
+        child: &AdapterWorkerChild,
+        limit: Duration,
+    ) -> Option<String> {
+        let result = tokio::time::timeout(limit, child.ipc.identify())
             .await
             .ok()?;
         self.observe_ping(child, &result).await;
@@ -490,9 +496,11 @@ impl AdapterWorkerPool {
                 ),
             }
         }
-        for child in self.children.iter().filter(|child| !child.lost_configs()) {
+        for child in &self.children {
             // A quarantined pool is still due a config.
-            if !self.config_quarantined.load(Ordering::Acquire) {
+            if !self.config_quarantined.load(Ordering::Acquire)
+                && self.ensure_child_configured(child).is_ok()
+            {
                 self.restore_pins(child).await;
             }
         }
@@ -543,7 +551,10 @@ impl AdapterWorkerPool {
         }
         // The hash does not prove that one process received everything: a
         // worker may echo the requested one.
-        if self.answering_instance(child).await.as_ref() != Some(&instance) {
+        let confirmed = self
+            .answering_instance(child, RESTORE_CONFIRM_TIMEOUT)
+            .await;
+        if confirmed.as_ref() != Some(&instance) {
             return Err(process_replaced("restore"));
         }
         {

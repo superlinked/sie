@@ -880,8 +880,9 @@ From the first heartbeat that fails on the socket or finds a new process until
 the configs are restored, the child gets no inference or pins and does not count
 as ready. A process that no heartbeat has seen yet gets none either: before the
 first model work on a connection, the sidecar asks for the process's instance id
-on that connection and refuses the work if it is not the configured one. This
-check needs a worker that reports the id, and the default connection pool
+on that connection and refuses the work if it is not the configured one. It asks
+with `Ping` and `identity_only`, which skips the worker's GPU check. This check
+needs a worker that reports the id, and the default connection pool
 (`SIE_IPC_MUX` unset). Pins that fail after a restore are sent again at the next
 heartbeat. If no other child is ready, heartbeats stop refreshing readiness; `/readyz` still returns 200 until the last successful heartbeat is
 older than its freshness window. For a worker that does not report an instance

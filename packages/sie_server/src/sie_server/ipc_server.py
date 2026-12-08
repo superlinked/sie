@@ -698,6 +698,13 @@ class IpcServer:
     # -- Handlers ----------------------------------------------------------
 
     async def _handle_ping(self, req: PingRequest) -> PingResponse:
+        if req.identity_only:
+            return PingResponse(
+                timestamp_ms=req.timestamp_ms,
+                worker_id=self._worker_id,
+                ready=False,
+                runtime_instance_id=runtime_instance_id(),
+            )
         self._last_ping_monotonic = time.monotonic()
         ready = False
         try:

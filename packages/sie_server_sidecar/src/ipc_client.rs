@@ -146,6 +146,11 @@ fn is_model_work(method: &str) -> bool {
     )
 }
 
+const IDENTITY_PING: PingRequest = PingRequest {
+    timestamp_ms: 0.0,
+    identity_only: true,
+};
+
 /// Whether the process with this `runtime_instance_id` may run models.
 type ProcessCheck = Box<dyn Fn(&str) -> bool + Send + Sync>;
 
@@ -621,7 +626,7 @@ impl IpcClient {
             method: METHOD_PING,
             request_id: request_id.clone(),
             accepts_ipc_response_chunks_v1: false,
-            body: PingRequest { timestamp_ms: 0.0 },
+            body: IDENTITY_PING,
         })?;
         write_frame(stream, &payload).await?;
         let frame = read_frame(stream).await?;
@@ -1198,7 +1203,16 @@ impl IpcClient {
     // -- Typed method wrappers -------------------------------------------
 
     pub async fn ping(&self, timestamp_ms: f64) -> Result<PingResponse, IpcError> {
-        self.call(METHOD_PING, PingRequest { timestamp_ms }).await
+        let heartbeat = PingRequest {
+            timestamp_ms,
+            identity_only: false,
+        };
+        self.call(METHOD_PING, heartbeat).await
+    }
+
+    /// Ask which process answers. Only `runtime_instance_id` is meaningful.
+    pub async fn identify(&self) -> Result<PingResponse, IpcError> {
+        self.call(METHOD_PING, IDENTITY_PING).await
     }
 
     /// Ask the backend to make `model_id` ready.

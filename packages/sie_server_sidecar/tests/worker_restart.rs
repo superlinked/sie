@@ -75,7 +75,7 @@ struct Faults {
     drop_applies: Mutex<usize>,
     /// Answer config calls with the hash of the request.
     echo_hash: AtomicBool,
-    /// Never answer a ping.
+    /// Do not answer pings while this is set.
     hang_pings: AtomicBool,
     /// Set `hang_pings` at the next `ReplaceModelConfigs`.
     hang_pings_after_replace: AtomicBool,
@@ -188,8 +188,10 @@ async fn serve(
             _ => rmp_serde::from_slice(&frame).expect("decode IPC request"),
         };
         let body = &request["body"];
+        while head.method == "Ping" && faults.hang_pings.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let response = match head.method.as_str() {
-            "Ping" if faults.hang_pings.load(Ordering::Acquire) => std::future::pending().await,
             "Ping" => json!({
                 "timestamp_ms": 0.0,
                 "worker_id": "fake",
@@ -618,6 +620,29 @@ async fn restore_is_not_complete_until_the_worker_answers_after_it() {
     pool.ping_all(0.0).await;
     pool.restore_replaced_children().await;
     assert_eq!(pool.ready_child_count(), 1);
+}
+
+#[tokio::test]
+async fn slow_answer_after_a_restore_does_not_repeat_it() {
+    let dir = socket_dir();
+    let socket = dir.path().join("ipc.sock");
+    let mut worker = FakeWorker::start(socket.clone(), true);
+    let pool = pool(&[socket]);
+    pool.replace_model_configs(export(&["a"])).await.unwrap();
+
+    worker.kill().await;
+    worker.boot();
+    pool.ping_all(0.0).await;
+    let faults = Arc::clone(&worker.faults);
+    faults
+        .hang_pings_after_replace
+        .store(true, Ordering::Release);
+    tokio::join!(pool.restore_replaced_children(), async {
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        faults.hang_pings.store(false, Ordering::Release);
+    });
+    assert_eq!(pool.ready_child_count(), 1);
+    assert_eq!(worker.replaces(), 1);
 }
 
 #[tokio::test]

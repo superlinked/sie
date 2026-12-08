@@ -1035,6 +1035,25 @@ class TestFraming:
             await client.close()
 
     @pytest.mark.asyncio
+    async def test_identity_ping_skips_the_gpu_check_and_is_no_heartbeat(
+        self, server_and_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def gpu_check() -> bool:
+            pytest.fail("identity ping ran the GPU check")
+
+        monkeypatch.setattr(ipc_server_module, "gpu_is_healthy_async", gpu_check)
+        monkeypatch.setattr(ipc_server_module, "is_ready", lambda: True)
+        srv, sock = server_and_path
+        client = await _Client.connect(sock)
+        try:
+            resp = await client.rpc("Ping", {"timestamp_ms": 0.0, "identity_only": True})
+            assert resp["ok"] is True
+            assert resp["body"]["runtime_instance_id"] == runtime_instance_id()
+            assert not srv.is_heartbeat_fresh()
+        finally:
+            await client.close()
+
+    @pytest.mark.asyncio
     async def test_ping_reports_ready_after_worker_ready(self, server_and_path) -> None:
         _srv, sock = server_and_path
         mark_ready()

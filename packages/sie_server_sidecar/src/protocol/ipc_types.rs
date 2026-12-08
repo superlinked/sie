@@ -173,6 +173,11 @@ where
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PingRequest {
     pub timestamp_ms: f64,
+    /// Answer with the process identity only. Not a heartbeat: the worker does
+    /// not compute readiness, which can wait for the GPU. A worker that does
+    /// not know this field sends its full answer.
+    #[serde(default)]
+    pub identity_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

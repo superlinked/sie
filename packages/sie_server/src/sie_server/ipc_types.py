@@ -82,6 +82,9 @@ METHOD_DRAIN = "Drain"
 
 class PingRequest(msgspec.Struct):
     timestamp_ms: float
+    # Answer with the process identity only. Not a heartbeat: readiness, which
+    # can wait for the GPU, is not computed.
+    identity_only: bool = False
 
 
 class PingResponse(msgspec.Struct):
