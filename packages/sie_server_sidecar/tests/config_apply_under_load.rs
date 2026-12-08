@@ -354,7 +354,7 @@ async fn epoch_increase_without_a_config_change_does_not_touch_the_worker() {
     })
     .await;
     assert_eq!(setup.worker.replaces.load(Ordering::Acquire), 1);
-    assert!(slowest < REPLACE_TIME, "slowest request took {slowest:?}");
+    assert!(slowest < MAX_LATENCY, "slowest request took {slowest:?}");
     assert_eq!(
         setup.config.exports().await,
         exports + 1,

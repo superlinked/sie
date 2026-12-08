@@ -277,14 +277,13 @@ impl AdapterWorkerPool {
             (child.index, result, supports_authority, supports_admission)
         }))
         .await;
-        let quarantined = self.config_quarantined.load(Ordering::Acquire);
-        self.execution_authority_v1.store(
-            !quarantined && results.iter().all(|(_, _, supports, _)| *supports),
-            Ordering::Release,
+        self.update_capability(
+            &self.execution_authority_v1,
+            results.iter().all(|(_, _, supports, _)| *supports),
         );
-        self.numerical_admission_v1.store(
-            !quarantined && results.iter().all(|(_, _, _, supports)| *supports),
-            Ordering::Release,
+        self.update_capability(
+            &self.numerical_admission_v1,
+            results.iter().all(|(_, _, _, supports)| *supports),
         );
         let out = results
             .into_iter()
@@ -822,6 +821,17 @@ impl AdapterWorkerPool {
         let mut running = self.config_fanout_running.subscribe();
         let _ =
             tokio::time::timeout(CONFIG_FANOUT_WAIT, running.wait_for(|running| !running)).await;
+    }
+
+    /// Work that needs a capability is refused while its flag is off. A config
+    /// fanout that is running now does not switch a flag off, because its
+    /// quarantine usually ends long before the next heartbeat.
+    fn update_capability(&self, flag: &AtomicBool, supported: bool) {
+        // The guard keeps the fanout from ending between the two reads.
+        let fanout_running = self.config_fanout_running.borrow();
+        let allowed = !self.config_quarantined.load(Ordering::Acquire)
+            || (*fanout_running && flag.load(Ordering::Acquire));
+        flag.store(supported && allowed, Ordering::Release);
     }
 
     fn clear_config_quarantine_after_success(&self, operation: &'static str, generation: u64) {
@@ -1872,6 +1882,51 @@ mod tests {
         assert!(!pool.children[1].ready.load(Ordering::Acquire));
         assert_eq!(pool.runtime_state.worker_gpu_slots_ready.get(), 1);
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn heartbeat_during_a_config_fanout_keeps_the_capabilities() {
+        let dir = tempfile::Builder::new()
+            .prefix("sie-a-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let path = dir.path().join("ipc.sock");
+        let supports = Arc::new(AtomicBool::new(true));
+        let admits = Arc::new(AtomicBool::new(true));
+        let server =
+            spawn_admission_worker(path.clone(), Arc::clone(&supports), admits, None).await;
+        let pool = pool_with_paths(&[path]);
+        let capabilities = || {
+            (
+                pool.execution_authority_v1.load(Ordering::Acquire),
+                pool.numerical_admission_v1.load(Ordering::Acquire),
+            )
+        };
+        pool.ping_all(0.0).await;
+        assert_eq!(capabilities(), (true, true));
+
+        let generation = pool.begin_config_fanout("test apply");
+        pool.ping_all(0.0).await;
+        assert_eq!(capabilities(), (true, true));
+
+        // A failed fanout switches them off, and a retry does not switch them
+        // on before it has succeeded.
+        pool.quarantine_config_fanout("test failure", generation);
+        pool.ping_all(0.0).await;
+        assert_eq!(capabilities(), (false, false));
+        let generation = pool.begin_config_fanout("test retry");
+        pool.ping_all(0.0).await;
+        assert_eq!(capabilities(), (false, false));
+        pool.clear_config_quarantine_after_success("test success", generation);
+        pool.ping_all(0.0).await;
+        assert_eq!(capabilities(), (true, true));
+
+        // A worker without the capability is noticed during a fanout too.
+        pool.begin_config_fanout("test apply");
+        supports.store(false, Ordering::Release);
+        pool.ping_all(0.0).await;
+        assert_eq!(capabilities(), (false, false));
         server.abort();
     }
 
