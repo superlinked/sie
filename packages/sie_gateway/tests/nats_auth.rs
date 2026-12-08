@@ -213,7 +213,10 @@ impl ServiceProxy {
                         .expect("connect to nats-server");
                     tokio::select! {
                         _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream) => {}
-                        _ = stranded.changed() => std::future::pending().await,
+                        _ = stranded.changed() => {
+                            drop(stranded);
+                            std::future::pending().await
+                        }
                     }
                 });
             }
@@ -221,8 +224,11 @@ impl ServiceProxy {
         Self { url, stranded }
     }
 
-    fn strand(&self) {
+    /// Returns once no open connection forwards any more: each one drops its
+    /// receiver when it stops.
+    async fn strand(&self) {
         self.stranded.send_replace(());
+        self.stranded.closed().await;
     }
 }
 
@@ -265,11 +271,10 @@ async fn gateway_replaces_a_connection_whose_server_vanished() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    proxy.strand();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let before = epoch.get();
+    proxy.strand().await;
+    let before = published;
     let stranded_at = std::time::Instant::now();
-    while epoch.get() == before {
+    while epoch.get() <= before {
         assert!(
             stranded_at.elapsed() < RECONNECT_BOUND,
             "the gateway still waits on the vanished server after {RECONNECT_BOUND:?}"

@@ -202,7 +202,10 @@ impl ServiceProxy {
                         .expect("connect to nats-server");
                     tokio::select! {
                         _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream) => {}
-                        _ = stranded.changed() => std::future::pending().await,
+                        _ = stranded.changed() => {
+                            drop(stranded);
+                            std::future::pending().await
+                        }
                     }
                 });
             }
@@ -210,8 +213,11 @@ impl ServiceProxy {
         Self { url, stranded }
     }
 
-    fn strand(&self) {
+    /// Returns once no open connection forwards any more: each one drops its
+    /// receiver when it stops.
+    async fn strand(&self) {
         self.stranded.send_replace(());
+        self.stranded.closed().await;
     }
 }
 
@@ -239,7 +245,7 @@ async fn sidecar_replaces_a_connection_whose_server_vanished() {
         .expect("the sidecar receives cancels at first")
         .expect("subscription open");
 
-    proxy.strand();
+    proxy.strand().await;
     let stranded_at = std::time::Instant::now();
     // Core NATS has no replay, so publish until the sidecar receives one.
     loop {
