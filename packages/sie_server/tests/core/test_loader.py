@@ -1,4 +1,5 @@
 import hashlib
+import importlib
 import json
 import sys
 from pathlib import Path
@@ -439,6 +440,42 @@ class TestBuildAdapterKwargs:
         assert kwargs["normalize"] is True
         assert kwargs["max_seq_length"] == 512
         assert kwargs["compute_precision"] == "float16"
+
+    @pytest.mark.parametrize(
+        ("adapter_path", "loadtime", "default"),
+        [
+            (
+                "sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter",
+                {"prompt_template": "Message: {text}\nLabel:", "labels": {"spam": " SPAM", "ham": " HAM"}},
+                512,
+            ),
+            ("sie_server.adapters.decision.qwen:QwenDecisionAdapter", {"decision_format": "d3"}, 8192),
+            ("sie_server.adapters.sglang.decision:SGLangDecisionAdapter", {}, 8192),
+            (
+                "sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter",
+                {"prompt_template": "Message: {text}\nLabel:", "labels": {"spam": " SPAM", "ham": " HAM"}},
+                8192,
+            ),
+        ],
+    )
+    def test_decision_adapters_default_an_unset_max_sequence_length(
+        self, adapter_path: str, loadtime: dict[str, object], default: int
+    ) -> None:
+        """The loader passes None for an unset max_sequence_length; the adapter's own default applies."""
+        module, class_name = adapter_path.split(":")
+        adapter_class = getattr(importlib.import_module(module), class_name)
+        for max_sequence_length, expected in ((None, default), (1024, 1024)):
+            config = _make_config(
+                adapter_path=adapter_path,
+                dense_dim=None,
+                extract=True,
+                max_sequence_length=max_sequence_length,
+                adapter_options=AdapterOptions(loadtime=loadtime),
+            )
+
+            adapter = adapter_class(**_build_adapter_kwargs(config, "bfloat16"))
+
+            assert adapter._max_seq_length == expected
 
     def test_weights_path_precedence(self) -> None:
         """weights_path takes precedence over hf_id."""

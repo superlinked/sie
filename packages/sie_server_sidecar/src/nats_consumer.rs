@@ -177,6 +177,11 @@ pub enum NatsSetupError {
 /// NATS user can be allowed to publish results without reading gateway inboxes.
 pub const WORKER_INBOX_PREFIX: &str = "_INBOX_WORKER";
 
+/// How often an idle connection sends a PING. `async-nats` drops the
+/// connection at the third interval in a row without any server traffic, so a
+/// server that vanished without closing the connection is noticed after 6 s.
+const PING_INTERVAL: Duration = Duration::from_secs(2);
+
 /// Connect to NATS and return a JetStream context.
 pub async fn connect(
     nats_url: &str,
@@ -184,6 +189,7 @@ pub async fn connect(
 ) -> Result<(async_nats::Client, JsContext), NatsSetupError> {
     let mut options = async_nats::ConnectOptions::new()
         .custom_inbox_prefix(WORKER_INBOX_PREFIX)
+        .ping_interval(PING_INTERVAL)
         .event_callback(|event| async move {
             match event {
                 async_nats::Event::ServerError(error) => {

@@ -18,6 +18,10 @@ logger = logging.getLogger(__name__)
 _BUNDLE_SUBJECT = "sie.config.models.{bundle_id}"
 _ALL_SUBJECT = "sie.config.models._all"
 
+# nats-py drops the connection at the third interval in a row without a PONG, so
+# a server that vanished without closing the connection is noticed after 6 s.
+_PING_INTERVAL_S = 2
+
 
 class PartialPublishError(RuntimeError):
     """Raised when `publish_config_notification` failed for a subset of
@@ -139,6 +143,7 @@ class NatsPublisher:
             error_cb=self._handle_error,
             max_reconnect_attempts=-1,
             reconnect_time_wait=2,
+            ping_interval=_PING_INTERVAL_S,
             user=user,
             password=password,
         )
