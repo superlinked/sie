@@ -212,14 +212,20 @@ If a warm-up request fails with `MODEL_LOAD_FAILED`, ask the worker itself for t
 reason. The gateway reports every load failure as permanent:
 
 ```bash
-curl -fsS "$WORKER_URL/v1/models/acme/classifier-v2" | jq '.last_error'
+curl -fsS "$WORKER_URL/v1/models/acme/classifier-v2" | jq '{state, last_error}'
 ```
 
-- `permanent: false`: the worker refuses the model during a cooldown, and the
-  first request after it loads the model again. The worker's log gives the length.
-  Wait, then repeat the warm-up request.
-- `permanent: true`, for example a missing repository or no access to it: fix the
-  cause and restart the worker.
+With `workers.auth.enabled`, add `-H "Authorization: Bearer $WORKER_TOKEN"` to
+requests to a worker, with the
+[worker token](../deploy/helm/sie-cluster/README.md#worker-token).
+
+- `state` is `failed` and `last_error.permanent` is `false`: the worker refuses the
+  model during a cooldown, whose length is in its log. Wait until `state` is
+  `available`, then repeat the warm-up request.
+- `state` is `available`: the cooldown is over, and `last_error` describes the last
+  attempt. Repeat the warm-up request now.
+- `last_error.permanent` is `true`, for example for a missing repository or no
+  access to it: fix the cause and restart the worker.
 
 Then check `loaded_models` again.
 
@@ -361,7 +367,8 @@ target it finds there.
    Requests through the gateway go to whichever worker takes them, so repeat
    until every worker lists the adapter. The gateway does not know which
    adapters a worker holds. Ask each worker's own `GET /v1/models`, which
-   returns the resident names in `lora_adapters`:
+   returns the resident names in `lora_adapters`. It needs the worker token when
+   `workers.auth.enabled` is set, as in [step 3](#3-warm-up-the-new-version):
 
    ```bash
    curl -fsS "$WORKER_URL/v1/models/acme/policy" | jq '.lora_adapters'
