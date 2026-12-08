@@ -13,11 +13,11 @@
 //!
 //! In every other case the item fails as it would without a retry.
 //!
-//! This covers the loss of one server. A server that restarts reloads the ids
-//! of the items still in the stream, not of those already consumed, and the
-//! stream's configuration does not show that. An item could therefore run twice
-//! if it was consumed while its acknowledgement was lost, and a second server
-//! then restarts and leads the stream before the item is sent again.
+//! A server that restarts reloads the ids of the items still in the stream, not
+//! of those already consumed, and the stream's configuration does not show that.
+//! An item could therefore run twice if it was consumed while its
+//! acknowledgement was lost, and any replica then restarts and leads the stream
+//! before the item is sent again.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};

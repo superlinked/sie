@@ -4476,10 +4476,6 @@ impl WorkPublisher {
         }
     }
 
-    /// Republish variant that distinguishes "already republished" from
-    /// "nothing to republish" (see [`RepublishOutcome`]). `handle_nak`
-    /// uses it to surface a 429 when a NAK lands on a request that has
-    /// already fallen back to the pool.
     /// False when the stream may already hold a resent copy of the generation.
     pub(super) fn claim_first_chunk_pool_republish(&self, request_id: &str) -> bool {
         self.pending_streams
@@ -4487,6 +4483,10 @@ impl WorkPublisher {
             .is_none_or(|entry| entry.delivery.try_supersede())
     }
 
+    /// Republish variant that distinguishes "already republished" from
+    /// "nothing to republish" (see [`RepublishOutcome`]). `handle_nak`
+    /// uses it to surface a 429 when a NAK lands on a request that has
+    /// already fallen back to the pool.
     async fn republish_to_pool_outcome(
         &self,
         request_id: &str,

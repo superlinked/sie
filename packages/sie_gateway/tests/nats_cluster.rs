@@ -16,13 +16,16 @@ use async_nats::jetstream::stream::StorageType;
 use sie_gateway::nats::manager::NatsManager;
 use sie_gateway::queue::dispatch::{WorkDispatcher, WorkDispatcherExt};
 use sie_gateway::queue::payload_store::DisabledPayloadStore;
-use sie_gateway::queue::publisher::{PublishTarget, WorkParams, WorkPublisher, WorkStreamConfig};
+use sie_gateway::queue::publisher::{
+    GenerateInput, GenerateParams, PublishTarget, WorkParams, WorkPublisher, WorkStreamConfig,
+};
 use sie_gateway::state::config_epoch::ConfigEpoch;
 use sie_gateway::state::model_registry::ModelRegistry;
 use tokio::io::AsyncWriteExt;
 
 const POOL: &str = "default";
 const POOL_STREAM: &str = "WORK_POOL_default";
+const WORKER_STREAM: &str = "WORK_WORKER_w1";
 /// 50 requests per second, from before the loss until after the reconnect.
 const REQUESTS: usize = 500;
 const REQUEST_INTERVAL: Duration = Duration::from_millis(20);
@@ -30,6 +33,8 @@ const REQUESTS_BEFORE_LOSS: usize = 50;
 /// Sent well after the loss and well before the gateway can notice it.
 const LOST_REQUEST: usize = REQUESTS_BEFORE_LOSS + 10;
 
+/// Work is resent only to a stream that is clearly older than the work.
+const STREAM_AGE: Duration = Duration::from_secs(6);
 /// After the first acknowledgement times out (5 s) and before the gateway has
 /// replaced its connection (8 s).
 const FALLBACK_DELAY: Duration = Duration::from_millis(6500);
@@ -297,6 +302,16 @@ fn pool_target() -> PublishTarget {
     }
 }
 
+fn worker_target() -> PublishTarget {
+    PublishTarget::Worker {
+        pool: POOL.to_string(),
+        machine_profile: "cpu".to_string(),
+        bundle: "default".to_string(),
+        model: "model".to_string(),
+        worker_id: "w1".to_string(),
+    }
+}
+
 /// Publish one request of one item and wait until it is confirmed or fails.
 /// Keeps the result receiver, as a caller that still waits does.
 async fn publish(
@@ -369,8 +384,7 @@ async fn publish_through_a_loss(
     target: PublishTarget,
     lose: impl FnOnce(),
 ) -> Vec<String> {
-    // Work is resent only to a stream that is clearly older than the work.
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    tokio::time::sleep(STREAM_AGE).await;
     let mut lose = Some(lose);
     let mut ticks = tokio::time::interval(REQUEST_INTERVAL);
     let mut requests = tokio::task::JoinSet::new();
@@ -436,7 +450,6 @@ async fn work_survives_the_loss_of_the_server_that_leads_its_stream() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn work_whose_acknowledgement_was_lost_is_not_stored_twice() {
-    const WORKER_STREAM: &str = "WORK_WORKER_w1";
     let Some(cluster) = Cluster::start().await else {
         return;
     };
@@ -445,15 +458,7 @@ async fn work_whose_acknowledgement_was_lost_is_not_stored_twice() {
     create_stream(&observer, WORKER_STREAM, "sie.work.*.*.*.*.w1", 3).await;
     let proxy = ServiceProxy::start(&cluster).await;
     let (_manager, publisher) = start_publisher(&proxy.url, 3).await;
-    let target = PublishTarget::Worker {
-        pool: POOL.to_string(),
-        machine_profile: "cpu".to_string(),
-        bundle: "default".to_string(),
-        model: "model".to_string(),
-        worker_id: "w1".to_string(),
-    };
-
-    let request_ids = publish_through_a_loss(&publisher, target, || proxy.mute()).await;
+    let request_ids = publish_through_a_loss(&publisher, worker_target(), || proxy.mute()).await;
 
     assert_stored_once(&observer, WORKER_STREAM, &request_ids).await;
     // The pool stream cannot recognise an item of the worker's stream, so the
@@ -463,6 +468,47 @@ async fn work_whose_acknowledgement_was_lost_is_not_stored_twice() {
     for request_id in &request_ids[LOST_REQUEST..LOST_REQUEST + 100] {
         assert!(!fallbacks.contains(request_id), "{request_id} went to both");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resent_generation_is_not_republished_to_the_pool() {
+    let Some(cluster) = Cluster::start().await else {
+        return;
+    };
+    let observer = cluster.connect(1).await;
+    create_stream(&observer, POOL_STREAM, "sie.work.default.*.*.*", 3).await;
+    create_stream(&observer, WORKER_STREAM, "sie.work.*.*.*.*.w1", 3).await;
+    tokio::time::sleep(STREAM_AGE).await;
+    let proxy = ServiceProxy::start(&cluster).await;
+    let (_manager, publisher) = start_publisher(&proxy.url, 3).await;
+    let params = WorkParams {
+        generate: Some(GenerateParams {
+            input: GenerateInput::Prompt {
+                prompt: "hello".to_string(),
+            },
+            max_new_tokens: 4,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let dispatcher: Arc<dyn WorkDispatcher> = publisher.clone();
+
+    for (muted, may_republish) in [(false, true), (true, false)] {
+        if muted {
+            proxy.mute();
+        }
+        let (request_id, _outcome, _activity, durability) = publisher
+            .publish_generate_streaming(worker_target(), "model", "engine", "", &params, POOL)
+            .await
+            .expect("publish");
+        durability.wait().await.expect("confirmed");
+        assert_eq!(
+            dispatcher.claim_first_chunk_pool_republish(&request_id),
+            may_republish,
+            "muted: {muted}"
+        );
+    }
+    assert_eq!(stored_ids(&observer, WORKER_STREAM).await.len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
