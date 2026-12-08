@@ -400,8 +400,10 @@ ThreadingHTTPServer(("", 8081), Health).serve_forever()
   `error` instead of raising; count that as a failure too.
 - Set `SIE_GPU` to the `gpu` value your callers send, including the pool, for
   example `surge/l4`. Without it another machine profile can answer the check
-  while callers of that profile get `PROVISIONING`. If your callers select a pool
-  with `pool=` instead, pass the same `pool` to this client.
+  while callers of that profile get `PROVISIONING`. For callers that use a pool
+  without a machine profile, set it to the pool's name and a slash, for example
+  `surge/`. Do not pass `pool=` to this client: the SDK then creates the pool
+  first, which needs the admin token.
 - If callers depend on several profiles, run one check for each, and combine them
   in a Route 53 health check of type `CALCULATED` that requires all of them.
   Attach that one to the region's record.

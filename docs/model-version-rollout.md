@@ -208,6 +208,21 @@ restart must not interrupt the version. A pinned load that fails is not retried
 until a request asks for the model, so after a restart check that the version is
 in `loaded_models`, and send a warm-up request if it is not.
 
+If a warm-up request fails with `MODEL_LOAD_FAILED`, ask the worker itself for the
+reason. The gateway reports every load failure as permanent:
+
+```bash
+curl -fsS "$WORKER_URL/v1/models/acme/classifier-v2" | jq '.last_error'
+```
+
+- `permanent: false`: the worker refuses the model during a cooldown, and the
+  first request after it loads the model again. The worker's log gives the length.
+  Wait, then repeat the warm-up request.
+- `permanent: true`, for example a missing repository or no access to it: fix the
+  cause and restart the worker.
+
+Then check `loaded_models` again.
+
 ## 4. Switch the public name
 
 ```bash
@@ -353,8 +368,9 @@ target it finds there.
    ```
 
    Repeat this step after a worker restarts, also for the version you would roll
-   back to, unless the model config lists the adapter in `preload_loras`: those
-   load with the model. When the option is not set, SGLang preloads all of
+   back to. Adapters that the model config lists in `preload_loras` load with the
+   model, so one request that loads the model on that worker warms all of them.
+   When the option is not set, SGLang preloads all of
    `lora_paths`, and the in-process label-token adapter preloads none.
 
    The in-process label-token and SGLang adapters fill that list. For the
