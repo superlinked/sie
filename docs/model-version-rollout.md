@@ -370,8 +370,14 @@ target it finds there.
    Repeat this step after a worker restarts, also for the version you would roll
    back to. Adapters that the model config lists in `preload_loras` load with the
    model, so one request that loads the model on that worker warms all of them.
-   When the option is not set, SGLang preloads all of
-   `lora_paths`, and the in-process label-token adapter preloads none.
+   When the option is not set, SGLang preloads all of `lora_paths`, and the
+   in-process label-token adapter preloads none.
+
+   On the label-token adapter, list the serving version and the one you would roll
+   back to. List only adapters whose weights exist: the model does not load if one
+   of them cannot be loaded. Upgrade every worker before you set the option on this
+   adapter, because older workers refuse a model config that has it. Changing the
+   option reloads the model.
 
    The in-process label-token and SGLang adapters fill that list. For the
    embedding adapters that load LoRAs through PEFT it stays empty: they load
