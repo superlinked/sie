@@ -135,13 +135,15 @@ To migrate a dense `encode` job:
 
 1. Read the rows in your own code and pass them to `client.jobs.submit` as
    inline items: `source=[...]` (Python) or `{ source: [...] }` (TypeScript).
-   Give each item an `id`, so that you can match the results to your rows.
 2. Wait for the job to finish with `client.jobs.wait`.
 3. Read the results with `client.jobs.results`.
 4. Before you write them to your store, check that the job's `state` is
    `succeeded`, that `retrieved` equals `total_items`, and that every item has
    `success` set to true and a `dense` vector. `client.jobs.wait` also returns
    for a job that failed, was suspended or was cancelled.
+5. Match results to rows by position: a complete result set is in the order in
+   which you submitted the items. Do not match on a result's `id`, which can be
+   one the server generated.
 
 Inline jobs send the same request as before.
 
