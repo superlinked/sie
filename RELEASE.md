@@ -126,12 +126,16 @@ bound of 100 pending runs. The current actionlint schema does not recognize
 setting. See [workflow
 concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency).
 
-Push runs stay out of that queue, because each one needs `release-automation`
-approval and would hold the queue while it waits. A push run has a group of its
+Merging the release PR is what starts a release. No later step needs a person:
+the push run creates the tag and GitHub Release, and the release run builds,
+verifies and publishes. See [What replaces deployment approvals](#what-replaces-deployment-approvals).
+
+Push runs stay out of that queue, so authoring never delays publication, even if
+`release-automation` has required reviewers. A push run has a group of its
 own, and its `release-please` job joins the separate `public-release-authoring`
 group, where a newer push cancels the older job. GitHub does not allow `queue: max`
 with in-progress cancellation, so that group uses the default single queue. No
-release is lost when a job is replaced: the next approved job reads the repository
+release is lost when a job is replaced: the next job reads the repository
 state, finds any merged release PR still awaiting its release, and rebuilds the open
 release PR.
 
@@ -311,8 +315,8 @@ The App does not need a bypass of main-branch review or CI requirements.
 Preparation and every publisher verify the protected tag, exact source,
 and ancestry in protected `main`.
 
-The App and manual recovery use the main-only `release-automation` environment.
-The `pypi`, `npm`, `ghcr`, `helm`, and `github-release` environments allow only
+The App uses the main-only `release-automation` environment. Manual recovery uses
+no environment and cannot read the App credentials. The `pypi`, `npm`, `ghcr`, `helm`, and `github-release` environments allow only
 the protected release tags, not pull-request branches. `release-automation` supplies
 `PUBLIC_RELEASE_APP_ID` and `PUBLIC_RELEASE_APP_PRIVATE_KEY`. Install that App
 only on this repository with Contents and Pull requests read/write permission.
@@ -326,12 +330,42 @@ to exactly `true` to enable release-PR authoring. This authoring gate is separat
 from artifact publication and must not be enabled as a substitute for publisher
 configuration.
 
-Actual publication additionally requires
-`PUBLIC_RELEASE_PUBLISHING_ENABLED=true`. Keep it absent until the release
+Actual publication additionally requires `PUBLIC_RELEASE_PUBLISHING_ENABLED` to be
+`true` or `automatic`. Keep it absent until the release
 baseline, required checks, publisher identities, package access and build
 capacity have been checked. Build-only paths need neither this setting nor
 registry credentials. Do not enable two competing publishers for the same
 artifact destination.
+
+### What replaces deployment approvals
+
+The release environments do not need required reviewers. An environment that has
+them still works; its jobs also wait for approval. Without them, these controls
+decide what is published:
+
+- **The ruleset on `main`** decides what can be released. The release PR needs the
+  same review and `CI / Required` result as any other change.
+- **The `v*` tag rulesets** let only the release App create a stable tag, and let
+  nobody move or delete one.
+- **The environment branch and tag policies** decide which refs can use a publisher
+  identity. A check inside `release.yml` cannot do this, because another workflow
+  could name the same environment. Keep `pypi`, `npm`, `ghcr`, `helm` and
+  `github-release` limited to `v*` tags and `release-automation` limited to `main`,
+  and keep administrator bypass off.
+- **The PyPI and npm trusted publishers** accept only `release.yml` with the `pypi` or
+  `npm` environment. Every project must name the environment; without it, a changed
+  `release.yml` on any branch could publish.
+- **`release.yml`** refuses a tag whose commit is not on `main` before it runs any code
+  from that commit, and starts no publisher until `artifacts-ready` succeeds.
+
+GHCR images, the Helm chart and release assets use the repository token, which is not
+tied to an environment. For them, write access to the repository is the boundary.
+
+A tag runs the workflow in its own commit, so commits from before the `main` check
+do not have it. They publish only when `PUBLIC_RELEASE_PUBLISHING_ENABLED` is `true`.
+Set it to `automatic` before removing the reviewers: current workflows accept that
+value and older ones do not. Recovery of a release made before the check then needs
+the reviewers and `true` back.
 
 ## New npm package bootstrap
 
@@ -339,15 +373,14 @@ npm requires a package to exist before its trusted publisher can be configured
 (see [npm trust prerequisites](https://docs.npmjs.com/cli/v11/commands/npm-trust/#prerequisites)).
 A new name such as `@superlinked/sie-cognee` therefore needs a separately
 approved first upload. Merging its source or passing package checks does not
-approve that upload. Before enabling publication, verify that the GitHub `npm`
-environment has a required-reviewer protection rule; an environment name alone
-does not pause its jobs. Keep that approval pending until the registry owner
-has completed this bootstrap.
+approve that upload. The `npm-publish` job does not wait for it: the job fails at
+the new name, and the packages after it stay unpublished. Complete this bootstrap
+from the same run, then [recover](#artifact-publication) the `npm` family.
 
 1. Obtain the release owner's explicit approval for the one-time authenticated
    upload, including its authentication and provenance implications. This is
    an exception for creating a new package name, not a token fallback in
-   `release.yml`. Require `PUBLIC_RELEASE_PUBLISHING_ENABLED=true` and the
+   `release.yml`. Require publication to be enabled and the
    same protected-tag and exact-source conditions as `npm-publish`. Without
    that approval and those conditions, first publication remains blocked.
 2. Use the `npm-distributions` artifact from the original stable release run
@@ -366,8 +399,8 @@ has completed this bootstrap.
 4. Configure the package's trusted publisher for GitHub organization
    `superlinked`, repository `sie`, workflow `release.yml`, environment `npm`,
    allowing direct publication. Compare the registry's `dist.integrity` with
-   the retained archive's SHA-512 integrity, then approve the original run's
-   `npm` job. Its publisher verifies and skips the identical existing version
+   the retained archive's SHA-512 integrity, then recover the original run's
+   `npm` family. Its publisher verifies and skips the identical existing version
    while publishing the remaining packages normally. A mismatch is a stop.
 5. After the full release completes, coordinate promotion with the release
    owner so no later publisher can change `latest` concurrently. Read the new
@@ -385,22 +418,25 @@ has completed this bootstrap.
    connection as proven. Later versions use the ordinary publisher.
 
 The bootstrap is an account-side prerequisite, not something a source change
-or a successful candidate build can establish. Do not approve the npm publisher
+or a successful candidate build can establish. Do not retry the npm publisher
 while the new package's first upload or trusted-publisher setup is incomplete.
 
 ## Recovery
 
 ### Release-PR authoring
 
-To refresh an open release PR, use the push-to-`main` authoring workflow. Merge
-any automation repair through normal review and CI, then approve that commit's
-`release-automation` job. The manual entrypoint below only recovers failed
-publication; it does not refresh release PRs.
+Each push to `main` refreshes the open release PR, which restarts its checks. Approving
+the release PR stops that: while it is approved, pushes leave it unchanged, so its
+checks can finish and it can be merged. To refresh it again, dismiss the approval; the
+next push, or a rerun of the newest push run, updates it. Commits that land after the last refresh are part of the release but not
+of its changelog.
 
-Each push replaces the previous authoring job, so earlier push runs show as
-cancelled and normally only the newest push is waiting for approval. Approve that
-one. If another push lands while the approved job is running, that job is cancelled
-too; approve the newer run. A job cancelled between creating a release and updating
+Merge any automation repair through normal review and CI. The manual entrypoint below
+only recovers failed publication; it does not refresh release PRs.
+
+Each push replaces the previous authoring job, so earlier push runs can show as
+cancelled. If `release-automation` has required reviewers, approve only the newest
+run. A job cancelled between creating a release and updating
 the release PR's label can leave the next run failing once on the duplicate release.
 That run corrects the label, and the run after it proceeds normally.
 
@@ -416,14 +452,13 @@ If an older job is waiting, cancel it rather than approving it. If the newest pu
 run was cancelled, rerun that exact push run while GitHub still permits the rerun;
 do not replay older runs. If `main` moved without starting a run, the next push
 starts a current one. Do not cancel publication or recovery runs as part of this
-cleanup. Keep the environment protections and approve the retained run normally.
-Verify the generated PR's source ancestry after refresh, too: the approved run's
+cleanup. Keep the environment branch and tag policies.
+Verify the generated PR's source ancestry after refresh, too: the run's
 revision does not freeze release-please's reads of `main`.
 
-An unapproved push run does not delay publication. A publication or recovery run
-waiting on an environment approval does hold `public-release-main`, including a
-dispatched recovery run nobody has approved, so resolve those first if publication
-appears stuck. If 100 runs were ever pending there, the queue would be full and
+A push run does not delay publication. A publication run waiting on an environment
+that has required reviewers does hold `public-release-main`, so resolve it first if
+publication appears stuck. If 100 runs were ever pending there, the queue would be full and
 GitHub would not admit further publication or recovery runs. Each one appears as a
 failed run with zero jobs, and GitHub reports that it likely failed because of a
 workflow file issue. Before debugging the workflow file, look for a `Release` run
@@ -433,7 +468,8 @@ in the `waiting` state.
 
 Retain release build artifacts for at least 30 days. Normal recovery reruns
 failed publication jobs from the original release workflow run. This preserves
-the original commit/ref and reuses the original outputs.
+the original commit/ref and reuses the original outputs. A retry needs no approval
+unless the publisher's environment has required reviewers.
 
 The manual recovery entrypoint validates an existing version and its original
 run before requesting those reruns. It is not an alternate uploader from newer
@@ -464,6 +500,20 @@ When filling a missing older npm version after a newer version is already
 `latest`, recovery uses the version-scoped `release-vX.Y.Z` dist-tag. It does not
 move `latest` backwards. Normal new releases use `latest`; identical existing
 versions are verified and left untouched.
+
+### Stopping or withdrawing a release
+
+To stop a release, cancel its run and set `PUBLIC_RELEASE_PUBLISHING_ENABLED` to
+`false`. Anything already uploaded stays public. No registry version can be replaced,
+so the fix is always a new version; until it is out, withdraw the bad one:
+
+| Output | Withdraw |
+| --- | --- |
+| PyPI | [Yank](https://docs.pypi.org/project-management/yanking/) the version in every project. Installers then skip it unless it is pinned exactly. |
+| npm | Move `latest` back with `npm dist-tag add` and `npm deprecate` the version, for every package. [Unpublishing](https://docs.npmjs.com/policies/unpublish/) is possible only in limited cases. |
+| Images | Point the floating aliases back to the previous version's digests, then [delete](https://docs.github.com/en/packages/learn-github-packages/deleting-and-restoring-a-package) the bad versions. GitHub Support must delete a public version with more than 5,000 downloads. |
+| Helm chart | Delete the chart version from GHCR, with the same limit. An install without `--version` takes the highest version that remains. |
+| GitHub Release | Delete the attached assets and state the problem in the release notes. Keep the tag. |
 
 ## Candidate compatibility checks
 

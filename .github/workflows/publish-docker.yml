@@ -51,7 +51,7 @@ jobs:
     needs: matrix
     if: >-
       inputs.publish == true &&
-      vars.PUBLIC_RELEASE_PUBLISHING_ENABLED == 'true' &&
+      contains(fromJSON('["true", "automatic"]'), vars.PUBLIC_RELEASE_PUBLISHING_ENABLED) &&
       github.event_name == 'release' &&
       github.event.action == 'published' &&
       github.event.release.draft == false &&
@@ -109,7 +109,7 @@ jobs:
     needs: matrix
     if: >-
       inputs.publish == true &&
-      vars.PUBLIC_RELEASE_PUBLISHING_ENABLED == 'true' &&
+      contains(fromJSON('["true", "automatic"]'), vars.PUBLIC_RELEASE_PUBLISHING_ENABLED) &&
       github.event_name == 'release' &&
       github.event.action == 'published' &&
       github.event.release.draft == false &&
@@ -168,7 +168,7 @@ jobs:
     needs: [matrix, push-server, push-service]
     if: >-
       inputs.publish == true &&
-      vars.PUBLIC_RELEASE_PUBLISHING_ENABLED == 'true' &&
+      contains(fromJSON('["true", "automatic"]'), vars.PUBLIC_RELEASE_PUBLISHING_ENABLED) &&
       github.event_name == 'release' &&
       github.event.action == 'published' &&
       github.event.release.draft == false &&
@@ -211,7 +211,7 @@ jobs:
     needs: [matrix, verify]
     if: >-
       inputs.publish == true &&
-      vars.PUBLIC_RELEASE_PUBLISHING_ENABLED == 'true' &&
+      contains(fromJSON('["true", "automatic"]'), vars.PUBLIC_RELEASE_PUBLISHING_ENABLED) &&
       github.event_name == 'release' &&
       github.event.action == 'published' &&
       github.event.release.draft == false &&

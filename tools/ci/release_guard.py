@@ -13,6 +13,8 @@ from pathlib import Path
 REPOSITORY = "superlinked/sie"
 SEED_VERSION = "0.7.3"
 SHA = re.compile(r"[0-9a-f]{40}")
+# Workflows older than the main-ancestry check in release.yml accept only "true".
+PUBLISHING_ENABLED = ("true", "automatic")
 
 
 def stable_version(version: str, *, new: bool = True) -> tuple[int, ...]:
@@ -101,12 +103,13 @@ def event_payload(environment: dict[str, str]) -> dict:
 def trusted_context(
     environment: dict[str, str], source_sha: str, *, recovery: bool = False, event: dict | None = None
 ) -> None:
-    expected = {"GITHUB_REPOSITORY": REPOSITORY, "PUBLIC_RELEASE_PUBLISHING_ENABLED": "true"}
+    expected = {"GITHUB_REPOSITORY": REPOSITORY}
     if recovery:
         expected.update(
             GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/main", GITHUB_REF_PROTECTED="true"
         )
-    if any(environment.get(key) != value for key, value in expected.items()):
+    enabled = environment.get("PUBLIC_RELEASE_PUBLISHING_ENABLED") in PUBLISHING_ENABLED
+    if not enabled or any(environment.get(key) != value for key, value in expected.items()):
         raise ValueError("publication requires activated protected public main and the correct event")
     if not SHA.fullmatch(source_sha) or environment.get("GITHUB_SHA") != source_sha:
         raise ValueError("publication SHA must be the original workflow SHA")

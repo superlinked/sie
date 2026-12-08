@@ -164,9 +164,10 @@ AUDIO_MANYLINUX_IMAGE = (
     "quay.io/pypa/manylinux_2_28_x86_64@sha256:4dc41da7df20400310c80d162a2fe2d2c2f3d9734d8dec20f6b9843711618deb"
 )
 AUDIO_SOURCE_ASSERTION = 'test "$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)" = "$RELEASE_SHA"'
+PUBLISHING_LATCH = 'contains(fromJSON(\'["true", "automatic"]\'), vars.PUBLIC_RELEASE_PUBLISHING_ENABLED)'
 TRUSTED_WRITE_CONDITION_TERMS = (
     "inputs.publish == true",
-    "vars.PUBLIC_RELEASE_PUBLISHING_ENABLED == 'true'",
+    PUBLISHING_LATCH,
     "github.event_name == 'release'",
     "github.event.action == 'published'",
     "github.event.release.draft == false",
@@ -550,6 +551,33 @@ RELEASE_AUTHORING_FRESHNESS_STEP = """\
             exit 1
           fi
 """
+RELEASE_MAIN_ANCESTRY_STEP = """\
+      - name: Refuse a release whose commit is not on main before running its code
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          main_sha="$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" refs/heads/main | cut -f1)"
+          [[ "$main_sha" =~ ^[0-9a-f]{40}$ ]]
+          status="$(gh api "repos/$GITHUB_REPOSITORY/compare/$main_sha...$GITHUB_SHA" --jq .status)"
+          if [ "$status" != identical ] && [ "$status" != behind ]; then
+            echo "::error::$GITHUB_SHA is not on main ($main_sha): $status"
+            exit 1
+          fi
+"""
+RELEASE_PR_HOLD_STEP = """\
+      - id: release-pr
+        name: Leave an approved release pull request unchanged
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          approved="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --head release-please--branches--main \\
+            --json isCrossRepository,reviewDecision \\
+            --jq 'any(.[]; (.isCrossRepository | not) and .reviewDecision == "APPROVED")')"
+          [[ "$approved" == true || "$approved" == false ]]
+          echo "approved=$approved" >> "$GITHUB_OUTPUT"
+"""
 
 
 def release_queue_errors(top: str, ci: str) -> list[str]:
@@ -621,6 +649,8 @@ def release_workflow_errors() -> list[str]:
     prepare = blocks.get("prepare", "")
     if "release_guard.py prepare" not in prepare or "ref: ${{ github.sha }}" not in prepare:
         errors.append("publication must prepare the exact published tag event")
+    if not prepare.partition("    steps:\n")[2].startswith(RELEASE_MAIN_ANCESTRY_STEP):
+        errors.append("prepare must refuse a commit outside main before it checks out or runs any of its code")
     for family in (
         "python",
         "npm",
@@ -668,6 +698,8 @@ def release_workflow_errors() -> list[str]:
     recover = blocks.get("recover", "")
     if "release_recovery" not in recover or "id-token:" in recover or "publish-" in recover:
         errors.append("manual recovery must only rerun the original jobs")
+    if "environment:" in recover or "secrets." in recover:
+        errors.append("manual recovery must not hold the release App credentials")
     complete = blocks.get("complete", "")
     if "always()" not in complete or 'job["result"] != "success"' not in complete:
         errors.append("release completion must reject every non-success result")
@@ -740,6 +772,11 @@ def release_app_errors() -> list[str]:
         or "skip-github-release: ${{ steps.seed.outputs.at_seed }}" not in block
     ):
         errors.append("stock release-please must preflight the genuine 0.7.3 seed")
+    if (
+        RELEASE_PR_HOLD_STEP not in block.partition("        uses: googleapis/release-please-action@")[0]
+        or "skip-github-pull-request: ${{ steps.release-pr.outputs.approved }}" not in block
+    ):
+        errors.append("release-please must leave an approved release pull request unchanged")
     return errors
 
 
@@ -1004,7 +1041,7 @@ def docker_release_errors() -> list[str]:
         errors.append(f"chart-advertised SIE repositories differ from release set: {sorted(chart_images)}")
 
     workflow = (ROOT / ".github/workflows/publish-docker.yml").read_text()
-    if "inputs.publish == true" not in workflow or "PUBLIC_RELEASE_PUBLISHING_ENABLED == 'true'" not in workflow:
+    if "inputs.publish == true" not in workflow or PUBLISHING_LATCH not in workflow:
         errors.append("Docker release is missing its dual publication latch")
     if "needs: [matrix, verify]" not in workflow:
         errors.append("Docker latest aliases are not ordered after full-set verification")
@@ -1035,7 +1072,7 @@ def helm_release_errors() -> list[str]:
         "mise run helm -- template --set payloadStore.enabled=false",
         "mise run helm -- package --destination artifact",
         "inputs.publish == true",
-        "PUBLIC_RELEASE_PUBLISHING_ENABLED == 'true'",
+        PUBLISHING_LATCH,
         "packages: write",
         "tools.ci.publish_helm_archive",
     )

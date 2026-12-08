@@ -98,6 +98,18 @@ def test_actual_writer_guard_rejects_untrusted_context(key, value, message):
         guard.trusted_context({**context(), key: value}, SHA, event=published())
 
 
+@pytest.mark.parametrize(
+    ("value", "accepted"), [("true", True), ("automatic", True), ("false", False), ("", False), (None, False)]
+)
+def test_publication_latch_accepts_only_its_two_enabled_values(value, accepted):
+    environment = {**context(), "PUBLIC_RELEASE_PUBLISHING_ENABLED": value}
+    if accepted:
+        guard.trusted_context(environment, SHA, event=published())
+    else:
+        with pytest.raises(ValueError, match="requires activated"):
+            guard.trusted_context(environment, SHA, event=published())
+
+
 @pytest.mark.parametrize(("key", "value"), [("draft", True), ("prerelease", True), ("tag_name", "v0.7.5")])
 def test_publisher_rejects_unstable_or_wrong_release_event(key, value):
     event = published()

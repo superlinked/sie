@@ -546,6 +546,97 @@ def test_authoring_freshness_step_refuses_a_push_behind_main(tmp_path):
     assert run_step(newer).returncode != 0
 
 
+def run_workflow_step(tmp_path, step, *, gh_reply, gh_status=0):
+    """Run a workflow step with a fake git remote and a gh that returns one reply."""
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    main_sha = "b" * 40
+    (fake_bin / "git").write_text(f"#!/usr/bin/env bash\nprintf '{main_sha}\\trefs/heads/main\\n'\n")
+    (fake_bin / "gh").write_text(
+        "#!/usr/bin/env bash\n"
+        'printf "%s\\n" "$*" > "$GH_CALL"\n'
+        '[ "$GH_STATUS" = 0 ] && printf "%s\\n" "$GH_REPLY"\n'
+        'exit "$GH_STATUS"\n'
+    )
+    for tool in fake_bin.iterdir():
+        tool.chmod(0o755)
+    output = tmp_path / "output"
+    output.touch()
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+        "GH_CALL": str(tmp_path / "call"),
+        "GH_REPLY": gh_reply,
+        "GH_STATUS": str(gh_status),
+        "GITHUB_OUTPUT": str(output),
+        "GITHUB_REPOSITORY": "owner/repo",
+        "GITHUB_SERVER_URL": "https://example.invalid",
+        "GITHUB_SHA": "a" * 40,
+    }
+    script = textwrap.dedent(step.partition("run: |\n")[2])
+    command = ["bash", "-c", script]
+    result = subprocess.run(command, env=env, check=False, capture_output=True, text=True)  # noqa: S603
+    return result, (tmp_path / "call").read_text(), output.read_text()
+
+
+@pytest.mark.parametrize(
+    ("status", "gh_status", "accepted"),
+    [
+        ("identical", 0, True),
+        ("behind", 0, True),
+        ("ahead", 0, False),
+        ("diverged", 0, False),
+        ("", 0, False),
+        ("behind", 1, False),
+    ],
+)
+def test_prepare_accepts_only_a_commit_on_main(tmp_path, status, gh_status, accepted):
+    step = contract.RELEASE_MAIN_ANCESTRY_STEP
+    result, call, _ = run_workflow_step(tmp_path, step, gh_reply=status, gh_status=gh_status)
+    assert (result.returncode == 0) is accepted
+    assert f"repos/owner/repo/compare/{'b' * 40}...{'a' * 40}" in call
+
+
+def test_prepare_checks_main_before_running_code_from_the_tag(monkeypatch):
+    original = contract.workflow_job_blocks
+    step = contract.RELEASE_MAIN_ANCESTRY_STEP
+
+    def errors_with(change):
+        def blocks(path):
+            jobs = original(path)
+            return {**jobs, "prepare": change(jobs["prepare"])} if path.endswith("/release.yml") else jobs
+
+        monkeypatch.setattr(contract, "workflow_job_blocks", blocks)
+        return contract.release_workflow_errors()
+
+    assert errors_with(lambda block: block) == []
+    assert errors_with(lambda block: block.replace(step, ""))
+    assert errors_with(lambda block: block.replace(step, "") + "\n" + step)
+
+
+def test_recovery_cannot_read_the_release_app_credentials(monkeypatch):
+    original = contract.workflow_job_blocks
+
+    def blocks(path):
+        jobs = original(path)
+        return {**jobs, "recover": jobs.get("recover", "") + "\n    environment: release-automation\n"}
+
+    monkeypatch.setattr(contract, "workflow_job_blocks", blocks)
+    assert "manual recovery must not hold the release App credentials" in contract.release_workflow_errors()
+
+
+@pytest.mark.parametrize(
+    ("reply", "gh_status", "expected"),
+    [("true", 0, "approved=true\n"), ("false", 0, "approved=false\n"), ("", 0, None), ("true", 1, None)],
+)
+def test_release_pr_hold_reads_the_review_decision_or_fails(tmp_path, reply, gh_status, expected):
+    step = contract.RELEASE_PR_HOLD_STEP
+    result, call, output = run_workflow_step(tmp_path, step, gh_reply=reply, gh_status=gh_status)
+    assert "--state open --head release-please--branches--main" in call
+    assert (result.returncode == 0) is (expected is not None)
+    assert output == (expected or "")
+
+
 def test_authoring_no_longer_assumes_release_sha_is_push_sha():
     jobs = contract.workflow_job_blocks(".github/workflows/release.yml")
     assert 'test "$RELEASE_SHA" = "$EXPECTED_SHA"' not in jobs["release-please"]
