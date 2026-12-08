@@ -175,6 +175,95 @@ async fn nothing_arrives(subscriber: &mut async_nats::Subscriber) -> bool {
         .is_err()
 }
 
+/// Stands in for the Service in front of the NATS servers. After `strand`, its
+/// open connections stay open but carry nothing, as when the machine behind
+/// them is lost, and new connections reach a live server.
+struct ServiceProxy {
+    url: String,
+    stranded: tokio::sync::watch::Sender<()>,
+}
+
+impl ServiceProxy {
+    async fn start(server_url: &str) -> Self {
+        let server = server_url.trim_start_matches("nats://").to_string();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind proxy");
+        let url = format!("nats://{}", listener.local_addr().expect("proxy address"));
+        let (stranded, _) = tokio::sync::watch::channel(());
+        let connections = stranded.clone();
+        tokio::spawn(async move {
+            while let Ok((mut downstream, _)) = listener.accept().await {
+                let mut stranded = connections.subscribe();
+                let server = server.clone();
+                tokio::spawn(async move {
+                    let mut upstream = tokio::net::TcpStream::connect(server)
+                        .await
+                        .expect("connect to nats-server");
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream) => {}
+                        _ = stranded.changed() => std::future::pending().await,
+                    }
+                });
+            }
+        });
+        Self { url, stranded }
+    }
+
+    fn strand(&self) {
+        self.stranded.send_replace(());
+    }
+}
+
+/// Upper bound for replacing a connection whose server vanished.
+const RECONNECT_BOUND: Duration = Duration::from_secs(15);
+
+#[tokio::test]
+async fn sidecar_replaces_a_connection_whose_server_vanished() {
+    let Some(nats) = start_nats().await else {
+        return;
+    };
+    let proxy = ServiceProxy::start(&nats.url).await;
+    let (worker, _) = nats_consumer::connect(&proxy.url, Some(&worker_credentials(&nats)))
+        .await
+        .expect("connect as sie-worker");
+    let mut cancels = worker.subscribe("cancel.>").await.expect("subscribe");
+    worker.flush().await.expect("worker flush");
+    let gateway = connect_as(&nats.url, "sie-gateway", &nats.passwords.gateway).await;
+    gateway
+        .publish("cancel.gateway-auth-test.before", "".into())
+        .await
+        .expect("publish");
+    tokio::time::timeout(Duration::from_secs(5), cancels.next())
+        .await
+        .expect("the sidecar receives cancels at first")
+        .expect("subscription open");
+
+    proxy.strand();
+    let stranded_at = std::time::Instant::now();
+    // Core NATS has no replay, so publish until the sidecar receives one.
+    loop {
+        assert!(
+            stranded_at.elapsed() < RECONNECT_BOUND,
+            "the sidecar still waits on the vanished server after {RECONNECT_BOUND:?}"
+        );
+        gateway
+            .publish("cancel.gateway-auth-test.after", "".into())
+            .await
+            .expect("publish");
+        if tokio::time::timeout(Duration::from_millis(50), cancels.next())
+            .await
+            .is_ok_and(|message| {
+                message.expect("subscription open").subject.as_str()
+                    == "cancel.gateway-auth-test.after"
+            })
+        {
+            break;
+        }
+    }
+    eprintln!("sidecar receives again after {:?}", stranded_at.elapsed());
+}
+
 #[tokio::test]
 async fn worker_user_consumes_work_and_returns_results() {
     let Some(nats) = start_nats().await else {

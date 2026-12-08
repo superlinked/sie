@@ -186,6 +186,104 @@ async fn wait_for_epoch(epoch: &ConfigEpoch, want: u64) -> bool {
     false
 }
 
+/// Stands in for the Service in front of the NATS servers. After `strand`, its
+/// open connections stay open but carry nothing, as when the machine behind
+/// them is lost, and new connections reach a live server.
+struct ServiceProxy {
+    url: String,
+    stranded: tokio::sync::watch::Sender<()>,
+}
+
+impl ServiceProxy {
+    async fn start(server_url: &str) -> Self {
+        let server = server_url.trim_start_matches("nats://").to_string();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind proxy");
+        let url = format!("nats://{}", listener.local_addr().expect("proxy address"));
+        let (stranded, _) = tokio::sync::watch::channel(());
+        let connections = stranded.clone();
+        tokio::spawn(async move {
+            while let Ok((mut downstream, _)) = listener.accept().await {
+                let mut stranded = connections.subscribe();
+                let server = server.clone();
+                tokio::spawn(async move {
+                    let mut upstream = tokio::net::TcpStream::connect(server)
+                        .await
+                        .expect("connect to nats-server");
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream) => {}
+                        _ = stranded.changed() => std::future::pending().await,
+                    }
+                });
+            }
+        });
+        Self { url, stranded }
+    }
+
+    fn strand(&self) {
+        self.stranded.send_replace(());
+    }
+}
+
+/// Upper bound for replacing a connection whose server vanished.
+const RECONNECT_BOUND: Duration = Duration::from_secs(15);
+
+#[tokio::test]
+async fn gateway_replaces_a_connection_whose_server_vanished() {
+    let Some(nats) = start_nats().await else {
+        return;
+    };
+    let proxy = ServiceProxy::start(&nats.url).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let epoch = ConfigEpoch::new();
+    let manager = Arc::new(
+        NatsManager::new_with_trusted_producers(
+            "gateway-auth-test".to_string(),
+            proxy.url.clone(),
+            Arc::new(ModelRegistry::new(dir.path(), dir.path(), false)),
+            epoch.clone(),
+            vec!["sie-config".to_string()],
+        )
+        .with_credentials(Some(NatsCredentials {
+            user: "sie-gateway".to_string(),
+            password: nats.passwords.gateway.clone(),
+        })),
+    );
+    manager.connect().await.expect("gateway connect");
+    manager.start_subscription().await;
+    let config = connect_as(&nats.url, "sie-config", &nats.passwords.config).await;
+    let mut published = 0;
+    // Core NATS has no replay, so publish until the gateway receives one.
+    while epoch.get() == 0 {
+        published += 1;
+        assert!(published < 100, "the gateway receives deltas at first");
+        config
+            .publish("sie.config.models._all", epoch_bump(published))
+            .await
+            .expect("publish");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    proxy.strand();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let before = epoch.get();
+    let stranded_at = std::time::Instant::now();
+    while epoch.get() == before {
+        assert!(
+            stranded_at.elapsed() < RECONNECT_BOUND,
+            "the gateway still waits on the vanished server after {RECONNECT_BOUND:?}"
+        );
+        published += 1;
+        config
+            .publish("sie.config.models._all", epoch_bump(published))
+            .await
+            .expect("publish");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    eprintln!("gateway receives again after {:?}", stranded_at.elapsed());
+}
+
 #[tokio::test]
 async fn anonymous_and_wrong_password_connections_are_refused() {
     let Some(nats) = start_nats().await else {
