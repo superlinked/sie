@@ -2075,8 +2075,9 @@ and waiting for the rollout after each change:
   key that holds only the current token.
 - `SIE_AUTH_TOKEN` or `SIE_AUTH_TOKENS` in `gateway.extraEnv` replaces the Secret
   on the gateway. Set the Secret key to exactly the tokens the gateway accepts
-  now, and remove both entries. A non-empty `SIE_AUTH_TOKENS` is the whole list:
-  the gateway then ignores `SIE_AUTH_TOKEN`.
+  now, then [move the gateway to it](#moving-gateway-auth-out-of-extraenv). A
+  non-empty `SIE_AUTH_TOKENS` is the whole list: the gateway then ignores
+  `SIE_AUTH_TOKEN`.
 
 Then rotate:
 
@@ -2104,6 +2105,43 @@ To leave a generated token, first copy it into your own Secret as the only
 token, set `gateway.auth.tokenSecretName`, run `helm upgrade` and wait for the
 rollouts. An MCP edge or placement applier key that names the generated Secret
 needs a key of its own too, as above. Then start at step 1.
+
+#### Moving gateway auth out of extraEnv
+
+When `gateway.extraEnv` repeats a variable that the chart also sets, removing the
+entry can make Helm delete both from the live Deployment. Without
+`SIE_AUTH_TOKEN` the gateway refuses every API request. Without `SIE_AUTH_MODE`
+as well, it runs without authentication. Keep new pods from starting until the
+Deployment is right:
+
+1. Pause the gateway's rollout:
+
+   ```bash
+   kubectl rollout pause deployment/<FULLNAME>-gateway -n <NAMESPACE>
+   ```
+
+2. In one values change, set `gateway.auth.mode: token` and
+   `gateway.auth.tokenSecretName`, and remove `SIE_AUTH_MODE`, `SIE_AUTH_TOKEN`
+   and `SIE_AUTH_TOKENS` from `gateway.extraEnv`. Also remove
+   `SIE_GATEWAY_API_KEY` from `workers.common.workerSidecar.extraEnv`, or the
+   render fails.
+3. Run the same `helm upgrade` twice. The second run restores what the first one
+   deleted.
+4. Check the live Deployment. This must print `SIE_AUTH_MODE` and
+   `SIE_AUTH_TOKEN`, once each, and no `SIE_AUTH_TOKENS`:
+
+   ```bash
+   kubectl get deployment <FULLNAME>-gateway -n <NAMESPACE> \
+     -o jsonpath='{range .spec.template.spec.containers[0].env[*]}{.name}{"\n"}{end}' |
+     grep '^SIE_AUTH_'
+   ```
+
+5. Only then resume, and wait for the rollout:
+
+   ```bash
+   kubectl rollout resume deployment/<FULLNAME>-gateway -n <NAMESPACE>
+   kubectl rollout status deployment/<FULLNAME>-gateway -n <NAMESPACE>
+   ```
 
 #### Separate worker sidecar token
 
