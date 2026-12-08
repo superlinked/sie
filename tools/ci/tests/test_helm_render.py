@@ -409,6 +409,40 @@ def rendered_documents(tmp_path: Path, values: dict, overlays: tuple[str, ...] =
     return [doc for doc in yaml.safe_load_all(result.stdout) if doc]
 
 
+def without_descriptions(node: object) -> object:
+    """Drop description texts; a field that is itself named description holds a schema and stays."""
+    if isinstance(node, dict):
+        return {
+            key: without_descriptions(value)
+            for key, value in node.items()
+            if not (key == "description" and isinstance(value, str))
+        }
+    return [without_descriptions(item) for item in node] if isinstance(node, list) else node
+
+
+def test_vendored_cert_manager_crds_match_the_locked_subchart() -> None:
+    (archive,) = (ROOT / helm.CHART_DIR / "charts").glob("cert-manager-*.tgz")
+    result = subprocess.run(
+        ["mise", "exec", "--", "helm", "template", "cert-manager", str(archive), "--set", "crds.enabled=true"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    vendored = (ROOT / helm.CHART_DIR / "crds/cert-manager.crds.yaml").read_text(encoding="utf-8")
+    packaged, locked = (
+        {
+            doc["metadata"]["name"]: without_descriptions(doc["spec"])
+            for doc in yaml.safe_load_all(text)
+            if doc and doc["kind"] == "CustomResourceDefinition"
+        }
+        for text in (vendored, result.stdout)
+    )
+    assert packaged
+    assert packaged == locked
+
+
 def container_env(docs: list[dict], workload: str, container: str) -> dict[str, dict]:
     (doc,) = [
         doc for doc in docs if doc["kind"] in {"Deployment", "StatefulSet"} and doc["metadata"]["name"] == workload
