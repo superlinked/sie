@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -216,55 +218,92 @@ def test_list_returns_data_array() -> None:
         client.close()
 
 
-def test_results_reads_local_refs_and_decodes(tmp_path: Any) -> None:
-    ref = tmp_path / "chunk0.msgpack"
-    ref.write_bytes(
-        msgpack.packb(
-            [
-                {
-                    "success": True,
-                    "id": str(i),
-                    "units": {"input_tokens": 5},
-                    "result_msgpack": msgpack.packb(
-                        {"dense": {"dims": 4, "values": [0.1, 0.2, 0.3, 0.4]}}, use_bin_type=True
-                    ),
-                }
-                for i in range(3)
-            ],
-            use_bin_type=True,
-        )
+def test_results_fetches_refs_and_decodes() -> None:
+    chunk = msgpack.packb(
+        [
+            {
+                "success": True,
+                "id": str(i),
+                "units": {"input_tokens": 5},
+                "result_msgpack": msgpack.packb(
+                    {"dense": {"dims": 4, "values": [0.1, 0.2, 0.3, 0.4]}}, use_bin_type=True
+                ),
+            }
+            for i in range(3)
+        ],
+        use_bin_type=True,
     )
+    ref = "https://gw.test/chunk-0"
     job = {
         "id": "job-1",
         "state": "succeeded",
         "total_items": 3,
         "settled_credits": 15,
-        "output": {"kind": "refs", "chunks": [{"seq": 0, "items": 3, "state": "succeeded", "ref": str(ref)}]},
+        "output": {"kind": "refs", "chunks": [{"seq": 0, "items": 3, "state": "succeeded", "ref": ref}]},
     }
-    with patch("sie_sdk.client.sync.httpx.Client") as mock_client:
+    with (
+        patch("sie_sdk.client.sync.httpx.Client") as mock_client,
+        patch("sie_sdk.client.sync.httpx.get", return_value=MagicMock(status_code=200, content=chunk)) as fetch,
+    ):
         mock_client.return_value.request = MagicMock(return_value=_resp(200, job))
         client = SIEClient(GW, api_key=KEY)
         results = client.jobs.results("job-1")
         assert results["retrieved"] == 3
         assert results["dims"] == 4
         assert results["items"][0]["dense"].shape == (4,)
+        assert fetch.call_args.args == (ref,)
         client.close()
 
 
+def _local_refs(path: Path) -> list[str]:
+    return [str(path), path.as_uri(), os.path.relpath(path)]
+
+
+def test_results_refuse_a_local_file_ref(tmp_path: Path) -> None:
+    path = tmp_path / "chunk0.msgpack"
+    path.write_bytes(_result_chunk("0"))
+    for ref in _local_refs(path):
+        with patch("sie_sdk.client.sync.httpx.Client") as mock_client:
+            mock_client.return_value.request = MagicMock(return_value=_resp(200, _result_job(ref)))
+            client = SIEClient(GW, api_key=KEY)
+            with pytest.raises(RequestError) as exc_info:
+                client.jobs.results("job-1")
+            assert exc_info.value.code == "bad_ref"
+            client.close()
+
+
+@pytest.mark.asyncio
+async def test_async_results_refuse_a_local_file_ref(tmp_path: Path) -> None:
+    path = tmp_path / "chunk0.msgpack"
+    path.write_bytes(_result_chunk("0"))
+    client = SIEAsyncClient(GW, api_key=KEY)
+    for ref in _local_refs(path):
+        with patch.object(client.jobs, "get", new=AsyncMock(return_value=_result_job(ref))):
+            with pytest.raises(RequestError) as exc_info:
+                await client.jobs.results("job-1")
+            assert exc_info.value.code == "bad_ref"
+    await client.close()
+
+
 @pytest.mark.parametrize("settled", ["15.140000", None])
-def test_results_carry_settled_credits_decimal_when_reported(tmp_path: Any, settled: str | None) -> None:
-    ref = tmp_path / "chunk0.msgpack"
-    ref.write_bytes(_result_chunk("0"))
+def test_results_carry_settled_credits_decimal_when_reported(settled: str | None) -> None:
     job: dict[str, Any] = {
         "id": "job-1",
         "state": "succeeded",
         "total_items": 1,
         "settled_credits": 15,
-        "output": {"kind": "refs", "chunks": [{"seq": 0, "items": 1, "state": "succeeded", "ref": str(ref)}]},
+        "output": {
+            "kind": "refs",
+            "chunks": [{"seq": 0, "items": 1, "state": "succeeded", "ref": "https://gw.test/0"}],
+        },
     }
     if settled is not None:
         job["settled_credits_decimal"] = settled
-    with patch("sie_sdk.client.sync.httpx.Client") as mock_client:
+    response = MagicMock(status_code=200, content=_result_chunk("0"))
+    with (
+        patch("sie_sdk.client.sync.httpx.Client") as mock_client,
+        patch("sie_sdk.client.sync.httpx.get", return_value=response),
+    ):
         mock_client.return_value.request = MagicMock(return_value=_resp(200, job))
         client = SIEClient(GW, api_key=KEY)
         results = client.jobs.results("job-1")
