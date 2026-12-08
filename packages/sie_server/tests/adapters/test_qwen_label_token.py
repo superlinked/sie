@@ -7,6 +7,7 @@ import json
 import shutil
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -21,6 +22,7 @@ from sie_server.adapters.decision import qwen_label_token
 from sie_server.adapters.decision.qwen_label_token import QwenLabelTokenAdapter
 from sie_server.adapters.lora import LoraUnavailableError
 from sie_server.api import decisions, systemone
+from sie_server.config.engine import EngineConfig
 from sie_server.config.model import ModelConfig
 from sie_server.core.loader import reject_unknown_loadtime_options
 from sie_server.core.model_loader import LoadedLora, LoadedModel
@@ -38,6 +40,7 @@ LABELS = {"spam": " SPAM", "harassment": " HARASS"}
 WORDS = ["Message", ":", "Label", "x", "buy", "cheap", "watches", "now", "you", "are", "awful", "hello", "fine"]
 SCHEMA = {"q0": {"type": "noul", "name": "spam"}, "q1": {"type": "noul", "name": "harassment"}}
 HIDDEN = 4
+TWO_LORAS = {"linear": "fp8_triton", "lora_paths": {"a": "acme/a", "b": "acme/b"}}
 
 
 @pytest.fixture(scope="module")
@@ -191,6 +194,12 @@ def _groups(texts_by_lora):
         ({"linear": "fp8_triton", "lora_paths": {"a": "acme/a"}, "max_loaded_loras": 257}, "max_loaded_loras"),
         ({"linear": "fp8_triton", "lora_paths": {"a b": "acme/a"}}, "served names"),
         ({"linear": "fp8_triton", "lora_paths": {"a": "b", "b": "acme/b"}}, "shadow"),
+        ({"preload_loras": []}, "nonempty lora_paths"),
+        ({**TWO_LORAS, "preload_loras": "a"}, "list of declared served names"),
+        ({**TWO_LORAS, "preload_loras": ["a", "a"]}, "unique names"),
+        ({**TWO_LORAS, "preload_loras": ["c"]}, "declared in lora_paths"),
+        ({**TWO_LORAS, "preload_loras": ["a", "b"], "max_loaded_loras": 1}, "SIE_MAX_LORAS_PER_MODEL"),
+        ({**TWO_LORAS, "preload_loras": ["a"], "max_loaded_loras": 1}, "at least one slot"),
         ({"max_seq_length": 512, "max_forward_tokens": 256}, "max_forward_tokens"),
         ({"calibration": {"spam": {"scale": 0}}}, "needs a scale in"),
         ({"calibration": {"spam": {"scale": 1.0, "bias": float("nan")}}}, "needs a scale in"),
@@ -232,6 +241,7 @@ def test_a_profile_may_declare_every_option():
             "graph_tokens": [128, 256],
             "lora_paths": {"a": "acme/policy-a"},
             "lora_revisions": {"acme/policy-a": "a" * 40},
+            "preload_loras": ["a"],
             "max_loaded_loras": 16,
             "lora_rank": 8,
         },
@@ -1454,6 +1464,105 @@ async def test_a_refused_load_does_not_evict_the_adapter_it_would_replace(cuda_f
 
     assert registry.lora_load_failed("policy", "b")
     assert score(adapter, ["hello"], lora="a")[0]["q0"]["version"] == "a-v1"
+
+
+def load_through_the_loader(sources, *, max_loras=10, **loadtime):
+    """The model as a worker loads it from its config: the adapter's options, its load, then its LoRA residency."""
+    config = ModelConfig.model_validate(
+        {
+            "sie_id": "acme/policy",
+            "hf_id": "acme/policy",
+            "tasks": {"extract": {}},
+            "profiles": {
+                "default": {
+                    "max_batch_tokens": 8192,
+                    "adapter_path": "sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter",
+                    "adapter_options": {
+                        "loadtime": {
+                            "prompt_template": TEMPLATE,
+                            "labels": LABELS,
+                            "none_label": " NONE",
+                            "linear": "fp8_triton",
+                            "lora_paths": {name: str(path) for name, path in sources.items()},
+                            **loadtime,
+                        }
+                    },
+                }
+            },
+        }
+    )
+    registry = ModelRegistry(engine_config=EngineConfig(max_loras_per_model=max_loras))
+    loader = registry._loader
+    adapter = loader.instantiate_adapter("acme/policy", config, Path(), "cuda:0")
+    loaded_model = loader.load_and_register("acme/policy", "cuda:0", adapter, config)
+    registry._configs["acme/policy"], registry._loaded["acme/policy"] = config, loaded_model
+    return registry, adapter
+
+
+@pytest.fixture
+def lora_sources(tmp_path):
+    sources = {name: tmp_path / name for name in ("a", "b", "c")}
+    for path in sources.values():
+        path.mkdir()
+        with_weights(path)
+    return sources
+
+
+@pytest.mark.asyncio
+async def test_preloaded_adapters_serve_from_the_moment_the_model_is_loaded(cuda_free, lora_sources):
+    registry, adapter = load_through_the_loader(lora_sources, preload_loras=["a", "b"])
+
+    assert registry.loaded_lora_names("acme/policy") == ["a", "b"]
+    for name in ("a", "b"):
+        assert await registry.ensure_lora_loaded_async("acme/policy", name) == (True, False)
+        assert score(adapter, ["hello"], lora=name)[0]["q0"]["type"] == "noul"
+    with pytest.raises(LoraUnavailableError):
+        score(adapter, ["hello"], lora="c")
+
+
+@pytest.mark.asyncio
+async def test_a_preloaded_adapter_is_not_evicted_for_another(cuda_free, lora_sources):
+    registry, _ = load_through_the_loader(lora_sources, preload_loras=["a"], max_loras=2)
+
+    for name in ("b", "c"):
+        assert await registry.ensure_lora_loaded_async("acme/policy", name) == (False, True)
+        await asyncio.wait_for(asyncio.gather(*registry._background_tasks), 5)
+
+    assert registry.loaded_lora_names("acme/policy") == ["a", "c"]
+
+
+def test_without_preload_loras_an_adapter_may_be_declared_before_its_weights_exist(cuda_free, lora_sources):
+    shutil.rmtree(lora_sources["c"])
+
+    registry, adapter = load_through_the_loader(lora_sources)
+
+    assert registry.loaded_lora_names("acme/policy") == []
+    assert adapter._engine.m.placed == {}
+
+
+def test_a_preload_that_cannot_be_fetched_fails_the_load_before_the_base_weights_are_read(
+    cuda_free, lora_sources, monkeypatch
+):
+    (lora_sources["b"] / "adapter_model.safetensors").unlink()
+    read = MagicMock(side_effect=Model)
+    monkeypatch.setattr(fast, "Model", read)
+
+    with pytest.raises(ValueError, match="ships no adapter_model"):
+        load_through_the_loader(lora_sources, preload_loras=["a", "b"])
+
+    read.assert_not_called()
+
+
+def test_a_preload_that_cannot_be_attached_fails_the_load(cuda_free, lora_sources, monkeypatch):
+    monkeypatch.setattr(Model, "read_lora", MagicMock(side_effect=ValueError("LoRA slots take rank 8 adapters")))
+
+    with pytest.raises(ValueError, match="rank 8"):
+        load_through_the_loader(lora_sources, preload_loras=["a"])
+
+
+def test_the_engines_lora_limit_bounds_the_preloads(cuda_free, lora_sources):
+    with pytest.raises(ValueError, match="SIE_MAX_LORAS_PER_MODEL"):
+        load_through_the_loader(lora_sources, preload_loras=["a", "b", "c"], max_loras=2)
 
 
 @contextlib.asynccontextmanager
