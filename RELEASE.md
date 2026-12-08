@@ -440,8 +440,8 @@ dismiss its approval:
 
 To refresh an approved PR yourself, dismiss the approval; the next push, or a rerun of
 the newest push run, updates it. Other commits that land after the last refresh are part
-of the release but not of its changelog. Before merging, check that no push run is still
-in progress: a breaking change that lands just before the merge may not be in the PR yet.
+of the release but not of its changelog. Before merging, check that the newest push run
+succeeded: until it has, a breaking change that just landed may not be in the PR yet.
 
 Merge any automation repair through normal review and CI. The manual entrypoint below
 only recovers failed publication; it does not refresh release PRs.

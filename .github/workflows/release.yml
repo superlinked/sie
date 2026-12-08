@@ -104,9 +104,13 @@ jobs:
           if [ "$approved" = true ]; then
             git fetch --quiet origin refs/heads/release-please--branches--main
             base="$(git merge-base HEAD FETCH_HEAD)"
-            breaking="$(git log --format=%h -E --grep='^[A-Za-z]+(\([^)]*\))?!:' \
-              --grep='^BREAKING[ -]CHANGE:' "$base..HEAD")"
-            if [ -n "$breaking" ]; then
+            landed="$(git rev-list "$base..HEAD")"
+            # release-please also reads commit overrides from the body of a merged PR.
+            for sha in $landed; do
+              git log -1 --format=%B "$sha"
+              gh api "repos/$GITHUB_REPOSITORY/commits/$sha/pulls" --jq '.[].body // empty'
+            done > "$RUNNER_TEMP/landed"
+            if grep -Eq '^[[:space:]]*[[:alnum:]_]*(\([^)]*\))?!:|BREAKING[ -]CHANGE' "$RUNNER_TEMP/landed"; then
               echo "::notice::Refreshing the approved release PR, because a breaking change can raise its version."
               approved=false
             fi

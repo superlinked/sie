@@ -545,20 +545,27 @@ def test_release_pr_hold_reads_the_review_decision_or_fails(tmp_path, reply, gh_
 
 
 @pytest.mark.parametrize(
-    ("landed", "hold"),
+    ("landed", "body", "hold"),
     [
-        ([], "true"),
-        (["fix(sdk): correct a value", "docs: say what BREAKING CHANGE: means"], "true"),
-        (["feat(sdk)!: remove a call", "fix: later"], "false"),
-        (["refactor!: rename"], "false"),
-        (["feat: change\n\nBREAKING CHANGE: the default differs"], "false"),
-        (["feat: change\n\nBREAKING-CHANGE: the default differs"], "false"),
+        ([], "feat!: in a PR that did not land", "true"),
+        (["fix(sdk): correct a value", "docs: explain"], "An ordinary description!", "true"),
+        (["feat(sdk)!: remove a call", "fix: later"], "", "false"),
+        (["ci2!: rename"], "", "false"),
+        (["feat: change\n\nBREAKING CHANGE: the default differs"], "", "false"),
+        (["feat: change\n\nMigration: BREAKING-CHANGE: the default differs"], "", "false"),
+        (["feat: change"], "BEGIN_COMMIT_OVERRIDE\nfeat!: change\nEND_COMMIT_OVERRIDE", "false"),
+        (["feat: change"], None, None),
     ],
 )
-def test_approved_release_pr_is_refreshed_only_for_a_later_breaking_change(tmp_path, landed, hold):
+def test_approved_release_pr_is_refreshed_only_for_a_later_breaking_change(tmp_path, landed, body, hold):
     work, remote, fake_bin, output = (tmp_path / name for name in ("work", "remote.git", "bin", "output"))
     fake_bin.mkdir()
-    (fake_bin / "gh").write_text("#!/usr/bin/env bash\necho true\n")
+    (fake_bin / "gh").write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = pr ]; then echo true; exit 0; fi\n'
+        '[[ "$2" == repos/owner/repo/commits/*/pulls && -n "${PR_BODY+set}" ]] || exit 1\n'
+        'printf "%s\\n" "$PR_BODY"\n'
+    )
     (fake_bin / "gh").chmod(0o755)
     env = {
         **os.environ,
@@ -567,6 +574,8 @@ def test_approved_release_pr_is_refreshed_only_for_a_later_breaking_change(tmp_p
         "GITHUB_OUTPUT": str(output),
         "GITHUB_REPOSITORY": "owner/repo",
         "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+        "RUNNER_TEMP": str(tmp_path),
+        **({} if body is None else {"PR_BODY": body}),
     }
 
     def git(*args):
@@ -584,8 +593,9 @@ def test_approved_release_pr_is_refreshed_only_for_a_later_breaking_change(tmp_p
     for message in landed:
         git("commit", "-q", "--allow-empty", "-m", message)
     command = ["bash", "-c", textwrap.dedent(contract.RELEASE_PR_HOLD_STEP.partition("run: |\n")[2])]
-    subprocess.run(command, cwd=work, env=env, check=True, capture_output=True)  # noqa: S603
-    assert output.read_text() == f"hold={hold}\n"
+    result = subprocess.run(command, cwd=work, env=env, check=False, capture_output=True)  # noqa: S603
+    assert (result.returncode == 0) is (hold is not None)
+    assert not output.exists() if hold is None else output.read_text() == f"hold={hold}\n"
 
 
 def test_authoring_no_longer_assumes_release_sha_is_push_sha():
