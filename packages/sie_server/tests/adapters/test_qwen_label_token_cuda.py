@@ -283,8 +283,9 @@ def test_a_row_scores_the_same_whatever_adapters_share_its_forward(adapter, chec
         together = adapter.label_logits(rows, mixed)
         alone = {s: adapter.label_logits(rows, [s] * len(rows)) for s in (a, b, -1)}
 
-    for index, s in enumerate(mixed):
-        assert torch.equal(together[index], alone[s][index])
+    # Rows sit elsewhere in the two batches, which can change the last digits of the float32 cuBLAS label readout.
+    expected = torch.stack([alone[s][index] for index, s in enumerate(mixed)])
+    torch.testing.assert_close(together, expected, rtol=0, atol=1e-5)
 
 
 def test_a_graph_replay_is_the_same_forward_run_eagerly(adapter, checkpoint):

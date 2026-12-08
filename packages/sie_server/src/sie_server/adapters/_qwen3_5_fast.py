@@ -545,13 +545,16 @@ class Engine:
                 full_k.index_copy_(0, b.pre_index, shared_k.repeat(b.slots, 1, 1))
                 full_v.index_copy_(0, b.pre_index, shared_v.repeat(b.slots, 1, 1))
             key, v, max_k = full_k, full_v, b.max_len + b.prefix
+        # Told that no row has more than one query, FlashAttention may split the keys of a call with few rows, which
+        # rounds differently from the same rows in a larger call. It never splits when the limit is two.
+        max_q = 2 if last_only else max(2, b.max_len)
         out = self.attention(
             q,
             key,
             v,
             b.cu_q if last_only else b.cu32,
             b.cu_k32 if getattr(b, "prefix", 0) else b.cu32,
-            1 if last_only else b.max_len,
+            max_q,
             max_k,
             softmax_scale=m.hd**-0.5,
             causal=True,
