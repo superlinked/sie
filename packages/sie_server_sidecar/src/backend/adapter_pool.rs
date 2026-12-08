@@ -14,7 +14,6 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures_util::future::join_all;
 use serde::Serialize;
-use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use crate::backend::python_ipc::map_ipc_error;
@@ -162,10 +161,10 @@ pub struct AdapterWorkerPool {
     children: Vec<Arc<AdapterWorkerChild>>,
     placements: Mutex<HashMap<String, usize>>,
     pinned_models: Mutex<HashSet<String>>,
+    config_fanout_running: tokio::sync::watch::Sender<bool>,
     pinned_assignment_revision: AtomicU64,
     config_quarantined: AtomicBool,
     config_fanout_generation: AtomicU64,
-    config_fanout_running: watch::Sender<bool>,
     runtime_state: Arc<RuntimeState>,
 }
 
@@ -209,10 +208,10 @@ impl AdapterWorkerPool {
             children,
             placements: Mutex::new(HashMap::new()),
             pinned_models: Mutex::new(HashSet::new()),
+            config_fanout_running: tokio::sync::watch::Sender::new(false),
             pinned_assignment_revision: AtomicU64::new(0),
             config_quarantined: AtomicBool::new(false),
             config_fanout_generation: AtomicU64::new(0),
-            config_fanout_running: watch::Sender::new(false),
             runtime_state,
         });
         pool.runtime_state
