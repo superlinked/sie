@@ -288,6 +288,8 @@ it stays on the old region both when that region fails without closing them and
 after it has recovered. `SIEClient` keeps connections open. In a long-running
 caller, replace the client regularly, for example every 30 seconds: create a new
 one for new requests and close the old one when its requests have finished.
+Closing a client also ends the lease renewal of the pools it created with
+`create_pool`, so keep a separate long-lived client for those.
 
 ### AWS Global Accelerator
 
@@ -340,12 +342,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from sie_sdk import SIEClient
 
 MODEL = os.environ["SIE_MODEL"]  # the model id or alias that callers use
+GPU = os.environ.get("SIE_GPU")  # the gpu value that callers send, if any
+TIMEOUT_S = 2
 healthy = False
 
 
 def watch() -> None:
     global healthy
-    client = SIEClient(os.environ["SIE_BASE_URL"], api_key=os.environ["SIE_API_KEY"], timeout_s=2)
+    client = SIEClient(
+        os.environ["SIE_BASE_URL"],
+        api_key=os.environ["SIE_API_KEY"],
+        gpu=GPU,
+        timeout_s=TIMEOUT_S,
+        remote="forbid",
+    )
     good = bad = 0
     while True:
         try:
@@ -353,7 +363,7 @@ def watch() -> None:
                 MODEL,
                 {"text": "health check"},
                 wait_for_capacity=False,
-                provision_timeout_s=2,
+                provision_timeout_s=TIMEOUT_S,
                 max_oom_retries=0,
             )
             good, bad = good + 1, 0
@@ -380,10 +390,17 @@ ThreadingHTTPServer(("", 8081), Health).serve_forever()
 ```
 
 - Send the kind of request your callers send: `score`, `extract` or `generate`
-  in place of `encode`, with a timeout above the model's normal latency under
+  in place of `encode`. Set `TIMEOUT_S` above the model's normal latency under
   load. A timeout that is too short takes a busy region out of service and moves
   its load to the other one. `extract` can return a result that carries an
   `error` instead of raising; count that as a failure too.
+- Set `SIE_GPU` to the `gpu` value your callers send, including the pool, for
+  example `surge/l4`. Without it another machine profile can answer the check
+  while callers of that profile get `PROVISIONING`. Run one check for each
+  profile that callers depend on.
+- `remote="forbid"` keeps a [remote upstream](../packages/sie_server/REMOTE_BACKENDS.md)
+  from answering for a region that has lost its GPU. Leave it out if your callers
+  accept remote answers.
 - Expose the service through its own internal NLB. Use `/livez` for that NLB's
   target health check and `/healthz` for the Route 53 health check, so that
   Route 53 alone decides whether the region is healthy.

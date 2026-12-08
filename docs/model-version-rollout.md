@@ -192,11 +192,15 @@ have a worker load its versions by itself, pin them in their queue pool:
 queueRouting:
   staticQueuePools:
     surge:
+      gpus:
+        l4: 0              # the workers' machine profile
       pinnedModels:
         - acme/classifier-v2
 ```
 
-Workers of the pool load a pinned model as soon as they have its config, also
+List every machine profile of the pool under `gpus`; `0` requires no minimum
+number of workers. Workers whose profile is not listed get no pins. Workers of
+the pool load a pinned model as soon as they have its config, also
 when you added it through `sie-config`, and never evict it. The `default` queue
 pool takes no pins, so give pinned versions a pool of their own. Pinning does not
 keep a worker out of service while it loads, so run more than one worker if a
