@@ -203,6 +203,10 @@ subject tokens by the gateway and sidecar helpers.
 
 The sidecar creates one long-lived async-nats pull stream for pool work. A slow
 reconciler re-ensures stream and durable metadata outside the fetch loop.
+Its pull requests expire after 0.5 s (`SIE_NATS_PULL_EXPIRES_S` sets whole
+seconds), and the consumer leader sends a heartbeat every 250 ms while it has no
+work. After 2 s without either, or when no leader is subscribed, the sidecar
+builds a new stream, because the requests were lost with the old leader.
 
 The sidecar also creates and polls the worker-specific direct-dispatch stream.
 Generation uses that stream for HRW placement; capped logical batch pools use it
@@ -258,6 +262,18 @@ worker's behalf past its publish permissions, the sidecar drops cancel
 signals that carry a reply subject or a `Nats-` header, and drops (ACKs) work
 that carries a `Nats-` header other than the gateway's `Nats-Msg-Id`. A
 subject transform on the pool stream still adds work without such a header.
+
+A NATS server that vanishes without closing the connection is noticed after 3 s
+(a PING every second, dropped at the third without an answer). Results and ACKs
+written in that time are lost. The sidecar therefore keeps the encode, score, and
+extract results of the last 4 s and their ACKs, at most 64 MiB, and sends them
+again after the reconnect. Copies are harmless: the gateway keeps the first
+result of an item, and JetStream ignores an ACK for a settled one. Not covered:
+
+- Work that the consumer leader delivered to the lost connection before the pull
+  requests expired. JetStream redelivers it after `ack_wait` (30 s).
+- Generation chunks. The gateway ends a stream with a gap as a transport failure.
+- Results published while the gateway, not the sidecar, is disconnected.
 
 On the generation path the sidecar publishes a backend `publish` event only
 when its reply subject equals the work item's `reply_subject`. The backend
