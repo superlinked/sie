@@ -224,9 +224,10 @@ def prepare_pypi(directory: Path, destination: Path, version: str) -> None:
         output.write(f"pending={'true' if any(destination.iterdir()) else 'false'}\n")
 
 
-def npm_view(spec: str, field: str) -> str | None:
+def npm_view(spec: str, field: str, cwd: Path) -> str | None:
     result = subprocess.run(  # noqa: S603
         ["npm", "view", spec, field, "--json", "--registry=https://registry.npmjs.org"],  # noqa: S607
+        cwd=cwd,
         capture_output=True,
         text=True,
         check=False,
@@ -250,32 +251,36 @@ def publish_npm(directory: Path, version: str) -> None:
         raise ValueError("npm publication requires a stable version")
     archives = verify("npm", directory, version)
     pending = []
-    for archive in archives:
-        name, _ = archive_metadata(archive)
-        published = npm_view(f"{name}@{version}", "dist.integrity")
-        if published is None:
-            latest = npm_view(name, "dist-tags.latest")
-            if latest is not None and not re.fullmatch(stable, latest):
-                raise ValueError(f"malformed npm latest version for {name}: {latest}")
-            older = latest is not None and tuple(map(int, latest.split("."))) > tuple(map(int, version.split(".")))
-            pending.append((archive, f"release-v{version}" if older else "latest"))
-        else:
-            integrity = "sha512-" + base64.b64encode(hashlib.sha512(archive.read_bytes()).digest()).decode()
-            if published != integrity:
-                raise ValueError(f"npm already has different bytes for {name}@{version}")
-    for archive, tag in pending:
-        run(
-            "npm",
-            "publish",
-            str(archive),
-            "--tag",
-            tag,
-            "--access",
-            "public",
-            "--provenance",
-            "--ignore-scripts",
-            "--registry=https://registry.npmjs.org",
-        )
+    # npm reads .npmrc and package.json from its working directory, so it runs in an empty one.
+    with tempfile.TemporaryDirectory(prefix="sie-npm-publish-") as temporary:
+        empty = Path(temporary)
+        for archive in archives:
+            name, _ = archive_metadata(archive)
+            published = npm_view(f"{name}@{version}", "dist.integrity", empty)
+            if published is None:
+                latest = npm_view(name, "dist-tags.latest", empty)
+                if latest is not None and not re.fullmatch(stable, latest):
+                    raise ValueError(f"malformed npm latest version for {name}: {latest}")
+                older = latest is not None and tuple(map(int, latest.split("."))) > tuple(map(int, version.split(".")))
+                pending.append((archive, f"release-v{version}" if older else "latest"))
+            else:
+                integrity = "sha512-" + base64.b64encode(hashlib.sha512(archive.read_bytes()).digest()).decode()
+                if published != integrity:
+                    raise ValueError(f"npm already has different bytes for {name}@{version}")
+        for archive, tag in pending:
+            run(
+                "npm",
+                "publish",
+                str(archive.resolve()),
+                "--tag",
+                tag,
+                "--access",
+                "public",
+                "--provenance",
+                "--ignore-scripts",
+                "--registry=https://registry.npmjs.org",
+                cwd=empty,
+            )
 
 
 def main() -> None:

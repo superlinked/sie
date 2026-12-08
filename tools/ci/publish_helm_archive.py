@@ -8,8 +8,13 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from tools.ci.release_artifact import file_digest, validate_manifest
-from tools.ci.release_guard import stable_version
+if __package__:
+    from tools.ci.release_artifact import file_digest, validate_manifest
+    from tools.ci.release_guard import stable_version
+else:
+    # As a script, import from this directory only, never from the repository root.
+    from release_artifact import file_digest, validate_manifest
+    from release_guard import stable_version
 
 REGISTRY = "oci://ghcr.io/superlinked/charts"
 

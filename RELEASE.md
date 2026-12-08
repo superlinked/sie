@@ -366,9 +366,18 @@ decide what is published:
   `.release-please-manifest.json` in that commit, so every release needs a reviewed change
   to that file. No publisher starts until `artifacts-ready` succeeds. Release builders,
   publishers and the lock refresh install their tools without the shared tool cache.
-- **The release contract check** in CI allows environments, secrets and write permissions
-  only in the jobs listed in `tools/ci/check_release_contract.py`, and refuses edits that
-  skip these release checks or ignore their result.
+- **The publishers** run repository code only from `.github`, `tools/ci` and
+  `tools/mise_tasks`. They start Python files as scripts, so Python does not import from
+  the repository root. They do not use the uv project or the repository's mise
+  configuration, and npm runs outside the checkout.
+- **The required Core team review** of those directories decides who can change the
+  release process.
+- **Two CI checks** support that review; they do not replace it.
+  `tools/ci/check_public_tree.py` refuses files that Python, mise or npm would load by name
+  from the repository root, and hidden files in those directories.
+  `tools/ci/check_release_contract.py` allows environments, secrets and write permissions
+  only in the jobs it lists, and refuses common mistakes in the release steps. It does not
+  recognize every edit that weakens them, so review release changes in full.
 
 GHCR images, the Helm chart and release assets use the repository token, which is not
 tied to an environment. For them, write access to the repository is the boundary.
@@ -378,19 +387,29 @@ Before removing the required reviewers, a repository administrator sets:
 1. In the ruleset on `main`, a required review from `@superlinked/core-team` for these
    files only:
    - `.release-please-manifest.json` and `release-please-config.json`;
-   - `.github/**` and `.github/**/*`;
-   - `tools/ci/**` and `tools/ci/**/*`;
-   - `tools/mise_tasks/**`, `tools/mise_tasks/**/*` and `mise.toml`, which the publishers run.
+   - `mise.toml`, which selects the tools of the release builders and of CI;
+   - everything in `.github`, `tools/ci` and `tools/mise_tasks`. For each directory, list
+     `DIR/**`, `DIR/**/*`, `DIR/**/.*`, `DIR/**/.*/**/*`, `DIR/**/.*/**/.*` and
+     `DIR/**/.*/**/.*/**/*`, because GitHub documents two pattern syntaxes that treat hidden
+     files differently.
 
    Other PRs keep the ordinary review rule. The release PR always changes the manifest,
-   so it always needs this review.
+   so it always needs this review. After saving the rule, check it with a throwaway PR
+   that changes one file at a time: first only a hidden file such as
+   `.github/workflows/.x.yml`, then only a file in a new subdirectory. GitHub must require
+   the Core team's review each time. Close the PR without merging it.
 2. In the same ruleset, approval of the most recent push by someone other than the person
    who pushed it (`require_last_push_approval`).
 3. A branch ruleset that lets only the release App create or update
    `release-please--branches--main`. Leave deletion unrestricted, because GitHub deletes
    the branch after the merge.
 
-Never give the release App the Workflows permission.
+Never give the release App the Workflows permission. Before removing the reviewers, also
+check in a scratch repository what GitHub lets an App without it do. Use an App with the
+same permissions as the release App. Let it create a tag on a commit that leaves the
+workflows alone but whose parent, also outside `main`, changed one. GitHub should refuse.
+If it creates the tag, or if this test has not been done, keep the required reviewers on
+`pypi` and `npm`.
 
 A tag runs the workflow in its own commit, so commits from before the `main` check
 do not have it. They publish only when `PUBLIC_RELEASE_PUBLISHING_ENABLED` is `true`.
@@ -416,7 +435,7 @@ from the same run, then [recover](#artifact-publication) the `npm` family.
    that approval and those conditions, first publication remains blocked.
 2. Use the `npm-distributions` artifact from the original stable release run
    after `artifacts-ready` succeeds. From that release's exact source revision,
-   run the same `tools.ci.release_artifact check` and
+   run the same `tools/ci/release_artifact.py check` and
    `tools/ci/distributions.py verify npm` commands as `npm-publish`, with its
    version, protected tag, source revision and original run ID. Retain the
    complete tested archive set. Never upload a PR archive, placeholder version,
@@ -461,8 +480,8 @@ the release PR stops that: while it is approved, pushes leave it unchanged, so i
 checks can finish and it can be merged. Two cases still change an approved PR and
 dismiss its approval:
 
-- A breaking change or a `Release-As` footer lands on `main`. Either can set the version,
-  so the PR is refreshed.
+- A breaking change, a `Release-As` footer or a commit override in a merged PR's
+  description lands on `main`. Each can set the version, so the PR is refreshed.
 - A refresh had already started. It still pushes its lock commit, because the PR cannot
   pass CI without it. Approve only after the newest push run ends.
 

@@ -16,11 +16,18 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import yaml
-
-from tools.ci import cuda13_image_smoke, engine_launch_contract, rust_cuda_image_smoke
-from tools.ci.release_artifact import create_manifest, validate_manifest
-from tools.ci.release_guard import api, stable_version
+if __package__:
+    from tools.ci import cuda13_image_smoke, engine_launch_contract, rust_cuda_image_smoke
+    from tools.ci.release_artifact import create_manifest, validate_manifest
+    from tools.ci.release_guard import api, stable_version
+else:
+    # As a script, import from this directory and tools/ci only, never from the repository root.
+    sys.path.insert(1, str(Path(__file__).resolve().parents[1] / "ci"))
+    import cuda13_image_smoke
+    import engine_launch_contract
+    import rust_cuda_image_smoke
+    from release_artifact import create_manifest, validate_manifest
+    from release_guard import api, stable_version
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MATRIX = ROOT / ".github/release-matrix.json"
@@ -95,6 +102,9 @@ def validate_release_versions(version: str) -> None:
 
 
 def bundle_platform(bundle: str) -> str:
+    # The publishers run without the project environment and do not read bundles.
+    import yaml  # noqa: PLC0415
+
     if re.fullmatch(r"[a-z0-9][a-z0-9-]*", bundle) is None:
         raise ValueError("invalid release bundle name")
     path = ROOT / "packages/sie_server/bundles" / f"{bundle}.yaml"
@@ -124,7 +134,7 @@ def validate_target(target: ServerTarget) -> None:
         )
 
 
-def load_release_matrix(path: Path = DEFAULT_MATRIX) -> tuple[ServerTarget, ...]:
+def load_release_matrix(path: Path = DEFAULT_MATRIX, *, check_bundles: bool = True) -> tuple[ServerTarget, ...]:
     data: dict[str, Any] = json.loads(path.read_text())
     platforms = data.get("platforms")
     bundles = data.get("bundles")
@@ -146,8 +156,9 @@ def load_release_matrix(path: Path = DEFAULT_MATRIX) -> tuple[ServerTarget, ...]
     identities = [(target.platform, target.bundle) for target in targets]
     if len(identities) != len(set(identities)):
         raise ValueError("release matrix contains duplicate platform/bundle targets")
-    for target in targets:
-        validate_target(target)
+    if check_bundles:
+        for target in targets:
+            validate_target(target)
     return tuple(targets)
 
 
@@ -617,7 +628,7 @@ def main() -> int:
             operation(
                 args.registry,
                 args.version,
-                load_release_matrix(args.matrix_file),
+                load_release_matrix(args.matrix_file, check_bundles=False),
                 evidence_dir=args.evidence_dir,
                 source_revision=args.source_revision,
                 run_id=args.run_id,
@@ -626,7 +637,7 @@ def main() -> int:
             move_aliases(
                 args.registry,
                 args.version,
-                load_release_matrix(args.matrix_file),
+                load_release_matrix(args.matrix_file, check_bundles=False),
                 evidence_dir=args.evidence_dir,
                 source_revision=args.source_revision,
                 run_id=args.run_id,

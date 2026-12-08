@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import re
-import runpy
 import shlex
 import subprocess
 import tomllib
@@ -14,8 +13,14 @@ from typing import Any
 
 import yaml
 
-from tools.ci import distributions, release_openapi
-from tools.ci.release_guard import SEED_VERSION, stable_version
+if __package__:
+    from tools.ci import distributions, release_openapi
+    from tools.ci.release_guard import SEED_VERSION, stable_version
+else:
+    # As a script, import from this directory only, never from the repository root.
+    import distributions
+    import release_openapi
+    from release_guard import SEED_VERSION, stable_version
 
 ROOT = Path(__file__).resolve().parents[2]
 PYTHON_DISTRIBUTIONS = (
@@ -193,6 +198,11 @@ PUBLISH_GUARD = (
     'run: python3 tools/ci/release_guard.py publish --source-ref "$RELEASE_SHA"'
     ' --version "$RELEASE_VERSION" --tag-name "$RELEASE_TAG"'
 )
+PUBLIC_TREE_CHECK = "run: python3 tools/ci/check_public_tree.py"
+CONTRACT_CHECK = (
+    "run: mise exec --no-deps python uv github:rhysd/actionlint -- uv run --frozen --project ."
+    " python tools/ci/check_release_contract.py"
+)
 
 CANDLE_PATHS = (
     "packages/sie_server_rust/Cargo.lock",
@@ -326,6 +336,12 @@ def job_permissions(block: str) -> dict[str, str]:
     return {}
 
 
+def workflow_texts() -> dict[str, str]:
+    """Read every workflow, including hidden files."""
+    paths = sorted((ROOT / ".github/workflows").glob("*.y*ml"))
+    return {path.relative_to(ROOT).as_posix(): path.read_text() for path in paths}
+
+
 def workflow_entries(node: yaml.Node, key: str = "") -> list[tuple[str, str]]:
     """List every key and value as GitHub reads them; a nested value is listed as empty, then its content."""
     if isinstance(node, yaml.ScalarNode):
@@ -360,6 +376,13 @@ def workflow_authority_errors(workflows: dict[str, str]) -> list[str]:
         except (yaml.YAMLError, AttributeError, StopIteration, RecursionError) as error:
             errors.append(f"{path} is a workflow this check cannot read: {error}")
             continue
+        keys = {name.value for name, _ in head}
+        if Path(path).name.startswith("."):
+            errors.append(f"{path} must not be a hidden file")
+        if "permissions" not in keys:
+            errors.append(f"{path} must set its default permissions")
+        if path == RELEASE_WORKFLOW and "env" in keys:
+            errors.append(f"{path} must not set variables for every job")
         lines = re.findall(r"^  ([^\s#].*)$", text.partition("\njobs:\n")[2], re.MULTILINE)
         if not blocks or lines != [f"{name}:" for name in blocks] or {*blocks, ""} != set(scopes):
             errors.append(f"{path} has a job this check cannot read")
@@ -378,8 +401,21 @@ def workflow_authority_errors(workflows: dict[str, str]) -> list[str]:
     return errors
 
 
+def publisher_code_errors(name: str, text: str) -> list[str]:
+    """Keep code and tool configuration outside the team-reviewed directories out of a publisher."""
+    errors = []
+    other = r"python[\d.]* (?!tools/(ci|mise_tasks)/)|mise (?!--no-config )|uvx? "
+    if re.search(rf"(^\s*|run: | -- |[;&|(]\s*)({other})", text, re.MULTILINE):
+        errors.append(f"{name} must run Python only as a script from tools/ci or tools/mise_tasks, without uv")
+    if "uses: jdx/mise-action@" in text and ("MISE_NO_CONFIG: '1'" not in text or "install: false" not in text):
+        errors.append(f"{name} must not read mise configuration from the checkout")
+    return errors
+
+
 def publisher_job_errors() -> list[str]:
-    errors: list[str] = []
+    action = ".github/actions/download-release-artifact/action.yml"
+    errors = publisher_code_errors(action, (ROOT / action).read_text())
+    errors += publisher_code_errors("recover", workflow_job_blocks(RELEASE_WORKFLOW).get("recover", ""))
     for path, job_name, environment, expected_permissions in PUBLISHER_JOBS:
         if not (ROOT / path).exists():
             errors.append(f"publisher workflow is missing: {path}")
@@ -400,6 +436,7 @@ def publisher_job_errors() -> list[str]:
             errors.append(f"{path}:{job_name} lacks write guards: {missing}")
         if job_scalar(block, "environment") != environment or job_permissions(block) != expected_permissions:
             errors.append(f"{path}:{job_name} environment/permissions mismatch")
+        errors += publisher_code_errors(f"{path}:{job_name}", block)
         steps = re.split(r"^      - ", block.partition("    steps:\n")[2], flags=re.MULTILINE)[1:]
         checkout, guard = [*steps, "", ""][:2]
         if not checkout.startswith("uses: actions/checkout@") or not runs_unconditionally(
@@ -695,9 +732,9 @@ RELEASE_PR_UPDATE_STEP = """\
               git cat-file blob "HEAD:$file" > "$RUNNER_TEMP/before"
               git cat-file blob ":$file" > "$RUNNER_TEMP/after"
               if [ "$file" = packages/sie_ts_sdk/package.json ]; then
-                # Only the layout may change.
+                # Only the layout may change. Some jq versions stop at a NUL byte, so make it invalid JSON.
                 jq -c --stream . "$RUNNER_TEMP/before" > "$RUNNER_TEMP/expected"
-                jq -c --stream . "$RUNNER_TEMP/after" > "$RUNNER_TEMP/actual"
+                tr '\\0' '!' < "$RUNNER_TEMP/after" | jq -c --stream . > "$RUNNER_TEMP/actual"
               else
                 # Exactly the version of the API documents and of SIE's packages must change.
                 # sie-placement and sie-telemetry have versions of their own.
@@ -791,7 +828,7 @@ RELEASE_PR_HOLD_STEP = """\
               gh api "repos/$GITHUB_REPOSITORY/commits/$sha/pulls" --jq '.[].body // empty'
             done > "$RUNNER_TEMP/landed"
             if grep -Eq '^[[:space:]]*[^[:space:]():!]+(\\([^)]*\\))?!:|BREAKING[ -]CHANGE' "$RUNNER_TEMP/landed" ||
-              grep -Eiq '^[[:space:]]*release-as' "$RUNNER_TEMP/landed"; then
+              grep -Eiq '^[[:space:]]*release-as|BEGIN_(COMMIT_OVERRIDE|NESTED_COMMIT)' "$RUNNER_TEMP/landed"; then
               echo "::notice::Refreshing the approved release PR, because a landed change can set its version."
               approved=false
             fi
@@ -959,6 +996,21 @@ def release_workflow_errors() -> list[str]:
     return errors
 
 
+def policy_job_errors(ci: str) -> list[str]:
+    """Keep the tree and release contract checks in required CI, where nothing can skip or ignore them."""
+    policy = job_blocks(ci).get("policy", "")
+    steps = re.split(r"^      - ", policy.partition("    steps:\n")[2], flags=re.MULTILINE)[1:]
+    first = "".join(f"      - {step}" for step in steps[1:2])
+    if (
+        not runs_unconditionally(first, PUBLIC_TREE_CHECK)
+        or not runs_unconditionally(policy, CONTRACT_CHECK)
+        or re.search(r"^    [\"']?(if|needs|continue-on-error|defaults|env)\b", policy, re.MULTILINE)
+        or re.search(r"^[\"']?defaults\b", ci, re.MULTILINE)
+    ):
+        return ["required CI must run the tree check right after checkout, and then the release contract check"]
+    return []
+
+
 def release_automation_gate_errors(condition: str) -> list[str]:
     gate = "vars.PUBLIC_RELEASE_AUTOMATION_ENABLED == 'true'"
     if condition.count(gate) != 1 or condition.count("PUBLIC_RELEASE_AUTOMATION_ENABLED") != 1 or "||" in condition:
@@ -1025,9 +1077,10 @@ def release_app_errors() -> list[str]:
 
 
 def audio_release_contract() -> tuple[str, str, str]:
-    values = runpy.run_path(str(ROOT / "packages/sie_audio_prep/build_wheel.py"))
-    version = values["AUDIO_PREP_VERSION"]
-    filename = values["AUDIO_WHEEL_FILENAME"]
+    source = (ROOT / "packages/sie_audio_prep/build_wheel.py").read_text()
+    constants = dict(re.findall(r'^([A-Z_]+) = f?"([^"]*)"', source, re.MULTILINE))
+    version = constants["AUDIO_PREP_VERSION"]
+    filename = re.sub(r"\{(\w+)\}", lambda name: constants[name[1]], constants["AUDIO_WHEEL_FILENAME"])
     url = f"https://github.com/superlinked/sie/releases/download/v{version}/{filename}"
     return version, filename, url
 
@@ -1307,6 +1360,7 @@ def helm_release_errors() -> list[str]:
     if not version_match or not app_match or app_match.group(1) != f"v{version_match.group(1)}":
         errors.append("Helm Chart version and appVersion must share the vX.Y.Z release identity")
 
+    helm = tomllib.loads((ROOT / "mise.toml").read_text())["tools"]["helm"]
     workflow = (ROOT / ".github/workflows/release-helm.yml").read_text()
     workflow += (ROOT / ".github/workflows/publish-helm.yml").read_text()
     required = (
@@ -1318,7 +1372,7 @@ def helm_release_errors() -> list[str]:
         "inputs.publish == true",
         PUBLISHING_LATCH,
         "packages: write",
-        "tools.ci.publish_helm_archive",
+        f"mise --no-config exec helm@{helm} -- python3 tools/ci/publish_helm_archive.py",
     )
     missing = [item for item in required if item not in workflow]
     if missing:
@@ -1337,14 +1391,10 @@ def validate() -> list[str]:
         *release_config_errors(),
         *license_policy_errors(),
         *release_workflow_errors(),
+        *policy_job_errors((ROOT / ".github/workflows/ci.yml").read_text()),
         *release_app_errors(),
         *publisher_job_errors(),
-        *workflow_authority_errors(
-            {
-                str(path.relative_to(ROOT)): path.read_text()
-                for path in sorted((ROOT / ".github/workflows").glob("*.y*ml"))
-            }
-        ),
+        *workflow_authority_errors(workflow_texts()),
         *audio_release_errors(),
         *docker_release_errors(),
         *helm_release_errors(),

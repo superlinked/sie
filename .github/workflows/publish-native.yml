@@ -66,7 +66,7 @@ jobs:
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          python3 -m tools.ci.release_artifact check --directory artifact --kind native-sidecar --version '${{ inputs.version }}' --tag-name '${{ inputs.tag_name }}' --source-revision '${{ inputs.sha }}' --run-id '${{ github.run_id }}'
+          python3 tools/ci/release_artifact.py check --directory artifact --kind native-sidecar --version '${{ inputs.version }}' --tag-name '${{ inputs.tag_name }}' --source-revision '${{ inputs.sha }}' --run-id '${{ github.run_id }}'
           binary="sie-server-sidecar-v$RELEASE_VERSION-linux-amd64"
           for filename in "$binary" "$binary.sha256" "$binary.json"; do
             RELEASE_ASSET_FILENAME="$filename" bash tools/ci/upload_native_release_asset.bash "artifact/$filename"

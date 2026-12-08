@@ -111,7 +111,7 @@ jobs:
               gh api "repos/$GITHUB_REPOSITORY/commits/$sha/pulls" --jq '.[].body // empty'
             done > "$RUNNER_TEMP/landed"
             if grep -Eq '^[[:space:]]*[^[:space:]():!]+(\([^)]*\))?!:|BREAKING[ -]CHANGE' "$RUNNER_TEMP/landed" ||
-              grep -Eiq '^[[:space:]]*release-as' "$RUNNER_TEMP/landed"; then
+              grep -Eiq '^[[:space:]]*release-as|BEGIN_(COMMIT_OVERRIDE|NESTED_COMMIT)' "$RUNNER_TEMP/landed"; then
               echo "::notice::Refreshing the approved release PR, because a landed change can set its version."
               approved=false
             fi
@@ -231,9 +231,9 @@ jobs:
               git cat-file blob "HEAD:$file" > "$RUNNER_TEMP/before"
               git cat-file blob ":$file" > "$RUNNER_TEMP/after"
               if [ "$file" = packages/sie_ts_sdk/package.json ]; then
-                # Only the layout may change.
+                # Only the layout may change. Some jq versions stop at a NUL byte, so make it invalid JSON.
                 jq -c --stream . "$RUNNER_TEMP/before" > "$RUNNER_TEMP/expected"
-                jq -c --stream . "$RUNNER_TEMP/after" > "$RUNNER_TEMP/actual"
+                tr '\0' '!' < "$RUNNER_TEMP/after" | jq -c --stream . > "$RUNNER_TEMP/actual"
               else
                 # Exactly the version of the API documents and of SIE's packages must change.
                 # sie-placement and sie-telemetry have versions of their own.
@@ -375,7 +375,7 @@ jobs:
           sha: ${{ needs.prepare.outputs.sha }}
       - name: Verify the complete original tested archive set
         run: |
-          python3 -m tools.ci.release_artifact check --directory artifacts --kind python --version "$RELEASE_VERSION" --tag-name "$RELEASE_TAG" --source-revision "$RELEASE_SHA" --run-id "$GITHUB_RUN_ID"
+          python3 tools/ci/release_artifact.py check --directory artifacts --kind python --version "$RELEASE_VERSION" --tag-name "$RELEASE_TAG" --source-revision "$RELEASE_SHA" --run-id "$GITHUB_RUN_ID"
           python3 tools/ci/distributions.py verify python --directory artifacts --version "$RELEASE_VERSION"
       - id: pending
         name: Reject conflicting published bytes and select absent archives
@@ -428,13 +428,15 @@ jobs:
           sha: ${{ needs.prepare.outputs.sha }}
       - name: Verify the complete original tested archive set
         run: |
-          python3 -m tools.ci.release_artifact check --directory artifacts --kind npm --version "$RELEASE_VERSION" --tag-name "$RELEASE_TAG" --source-revision "$RELEASE_SHA" --run-id "$GITHUB_RUN_ID"
+          python3 tools/ci/release_artifact.py check --directory artifacts --kind npm --version "$RELEASE_VERSION" --tag-name "$RELEASE_TAG" --source-revision "$RELEASE_SHA" --run-id "$GITHUB_RUN_ID"
           python3 tools/ci/distributions.py verify npm --directory artifacts --version "$RELEASE_VERSION"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24.12.0'
       - name: Install the pinned OIDC-capable npm client
-        run: npm install --global npm@11.6.2 --ignore-scripts
+        # npm reads .npmrc from its working directory, so this is not the checkout.
+        working-directory: ${{ runner.temp }}
+        run: npm install --global npm@11.6.2 --ignore-scripts --registry=https://registry.npmjs.org
       - name: Publish absent versions or verify identical existing bytes
         run: python3 tools/ci/distributions.py publish-npm npm --directory artifacts --version "$RELEASE_VERSION"
 
@@ -607,4 +609,4 @@ jobs:
           RELEASE_VERSION: ${{ inputs.version }}
           ORIGINAL_RUN: ${{ inputs.original_run }}
           FAMILY: ${{ inputs.family }}
-        run: python3 -m tools.ci.release_recovery --version "$RELEASE_VERSION" --original-run "$ORIGINAL_RUN" --family "$FAMILY"
+        run: python3 tools/ci/release_recovery.py --version "$RELEASE_VERSION" --original-run "$ORIGINAL_RUN" --family "$FAMILY"

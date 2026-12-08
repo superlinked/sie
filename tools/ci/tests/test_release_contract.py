@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import textwrap
 import tomllib
 from copy import deepcopy
@@ -265,7 +266,7 @@ def run_release_pr_update(tmp_path, change, *, moved=False, remote_fault=""):
 
     change(work)
     git("add", ".")
-    patch = git("diff", "--cached")
+    patch = git("diff", "--cached", "--binary")
     git("reset", "-q", "--hard")
     if moved:
         git("commit", "-q", "--allow-empty", "-m", "newer")
@@ -334,6 +335,19 @@ def test_release_pr_update_leaves_a_current_or_moved_release_pr_unchanged(tmp_pa
     result, reported, pushed = run_release_pr_update(tmp_path, change, moved=moved)
     assert result.returncode == 0, result.stderr
     assert reported is not moved
+    assert pushed == set()
+
+
+def test_release_pr_update_refuses_text_hidden_behind_a_nul_byte(tmp_path):
+    def change(work):
+        write_refreshed(work)
+        with (work / SDK_MANIFEST).open("a") as stream:
+            stream.write('\0{"scripts": {"postinstall": "node x.js"}}\n')
+
+    result, reported, pushed = run_release_pr_update(tmp_path, change)
+    assert result.returncode != 0
+    assert "jq" in result.stderr
+    assert not reported
     assert pushed == set()
 
 
@@ -669,6 +683,15 @@ def test_prepare_checks_main_before_running_code_from_the_tag(monkeypatch):
 RELEASE = ".github/workflows/release.yml"
 PUBLISH_DOCKER = ".github/workflows/publish-docker.yml"
 UPDATE_STEPS = contract.RELEASE_PR_UPDATE_JOB.partition("    steps:\n")[0] + "    steps:\n"
+PUBLISH_HELM = ".github/workflows/publish-helm.yml"
+CI = ".github/workflows/ci.yml"
+DOWNLOAD = ".github/actions/download-release-artifact/action.yml"
+TREE_STEP = "run: python3 tools/ci/check_public_tree.py\n"
+CONTRACT_STEP = """\
+run: >-
+          mise exec --no-deps python uv github:rhysd/actionlint -- uv run --frozen --project .
+          python tools/ci/check_release_contract.py
+"""
 RECOVER = "    permissions:\n      contents: read\n      actions: write\n"
 PREPARE_GUARD = "        run: python3 tools/ci/release_guard.py prepare\n"
 PUBLISH_GUARD = "      - name: Validate trusted publication context and tag binding\n"
@@ -754,6 +777,42 @@ def new_job(body):
             id="other-workflow-secrets",
         ),
         pytest.param(RELEASE, "permissions:\n  contents: read\n", "permissions: write-all\n", id="workflow-write"),
+        pytest.param(RELEASE, "permissions:\n  contents: read\n", "", id="workflow-default-permissions"),
+        pytest.param(CI, "permissions:\n  contents: read\n", "", id="ci-default-permissions"),
+        pytest.param(RELEASE, "jobs:\n", "env:\n  BASH_ENV: x.sh\njobs:\n", id="workflow-env"),
+        *(
+            pytest.param(RELEASE, PYPI_DOWNLOAD, f"{PYPI_DOWNLOAD}      - run: {command}\n", id=f"publisher-{command}")
+            for command in (
+                "python3 -m tools.ci.release_artifact",
+                "python3 -c 'import json'",
+                "python3 packages/x.py",
+                "test -f x && uv run x",
+                "mise run docker",
+                "mise exec -- helm version",
+            )
+        ),
+        pytest.param(
+            DOWNLOAD, "python3 tools/ci/release_artifact.py", "python3 -m tools.ci.release_artifact", id="action"
+        ),
+        pytest.param(
+            RELEASE, "python3 tools/ci/release_recovery.py", "python3 -m tools.ci.release_recovery", id="recover"
+        ),
+        pytest.param(PUBLISH_HELM, "          MISE_NO_CONFIG: '1'\n", "          OTHER: '1'\n", id="mise-config"),
+        pytest.param(PUBLISH_HELM, "          install: false\n", "", id="mise-install"),
+        pytest.param(PUBLISH_HELM, "helm@3.16.4", "helm@3.16.3", id="helm-version"),
+        *(
+            pytest.param(CI, f"      - {step}", f"      - {key}\n        {step}", id=f"{name}-{key}")
+            for name, step in (("tree", TREE_STEP), ("contract", CONTRACT_STEP))
+            for key in ("if: false", "continue-on-error: true", "shell: true {0}")
+        ),
+        pytest.param(CI, f"      - {TREE_STEP}", "", id="tree-removed"),
+        pytest.param(CI, f"      - {TREE_STEP}", f"      - run: 'true'\n      - {TREE_STEP}", id="tree-later"),
+        pytest.param(CI, CONTRACT_STEP, CONTRACT_STEP.rstrip("\n") + " || true\n", id="contract-ignored"),
+        *(
+            pytest.param(CI, "  policy:\n", f"  policy:\n    {key}\n", id=f"policy-{key}")
+            for key in ("if: false", "continue-on-error: true", "needs: bootstrap", "env: {BASH_ENV: x.sh}")
+        ),
+        pytest.param(CI, "jobs:\n", "defaults: {run: {shell: 'true {0}'}}\njobs:\n", id="ci-shell"),
         pytest.param(RELEASE, "jobs:\n", new_job("").replace("  extra:", '  "extra":'), id="unreadable-job"),
         pytest.param(RELEASE, RECOVER, RECOVER.replace("contents: read", "contents: write"), id="recover-contents"),
         pytest.param(RELEASE, RECOVER, "    environment: release-automation\n" + RECOVER, id="recover-environment"),
@@ -789,10 +848,44 @@ def test_contract_rejects_weakened_release_workflows(monkeypatch, tmp_path, path
     assert contract.validate()
 
 
+def test_contract_reads_and_refuses_a_hidden_workflow(monkeypatch, tmp_path):
+    (tmp_path / ".github/workflows").mkdir(parents=True)
+    workflow = "on: push\npermissions: {}\njobs:\n  extra:\n    runs-on: ubuntu-24.04\n"
+    assert contract.workflow_authority_errors({".github/workflows/x.yml": workflow}) == []
+    assert contract.workflow_authority_errors({".github/workflows/.x.yml": workflow})
+    (tmp_path / ".github/workflows/.x.yml").write_text(workflow)
+    monkeypatch.setattr(contract, "ROOT", tmp_path)
+    assert list(contract.workflow_texts()) == [".github/workflows/.x.yml"]
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "tools/ci/release_guard.py",
+        "tools/ci/release_artifact.py",
+        "tools/ci/distributions.py",
+        "tools/ci/release_recovery.py",
+        "tools/ci/publish_helm_archive.py",
+        "tools/mise_tasks/docker_task.py",
+    ],
+)
+def test_publisher_scripts_need_only_the_reviewed_directories(tmp_path, script):
+    for directory in ("tools/ci", "tools/mise_tasks"):
+        shutil.copytree(contract.ROOT / directory, tmp_path / directory, ignore=shutil.ignore_patterns("tests"))
+    for planted in ("tools/__init__.py", "argparse.py", "json.py", "release_guard.py", "sitecustomize.py"):
+        (tmp_path / planted).write_text("raise SystemExit('planted')\n")
+    # -S leaves out installed packages: a publisher has no project environment.
+    command = [sys.executable, "-S", "-B", script, "--help"]
+    result = subprocess.run(command, cwd=tmp_path, check=False, capture_output=True, text=True)  # noqa: S603
+    assert result.returncode == 0, result.stderr
+    assert "usage:" in result.stdout
+
+
 def test_job_authority_ignores_comments():
-    workflow = "on: push\njobs:\n  extra:\n    # This job does not need packages: write.\n    runs-on: ubuntu-24.04\n"
+    comment = "# This job does not need packages: write."
+    workflow = f"on: push\npermissions: {{}}\njobs:\n  extra:\n    {comment}\n    runs-on: ubuntu-24.04\n"
     assert contract.workflow_authority_errors({"x.yml": workflow}) == []
-    granted = workflow.replace("# This job does not need packages: write.", "permissions: {packages: write}")
+    granted = workflow.replace(comment, "permissions: {packages: write}")
     assert contract.workflow_authority_errors({"x.yml": granted})
 
 
@@ -824,7 +917,7 @@ def test_job_authority_ignores_comments():
     ],
 )
 def test_job_authority_reads_yaml_values_but_not_comments(line, allowed):
-    workflow = f"on: push\njobs:\n  extra:\n    {line}\n    runs-on: ubuntu-24.04\n"
+    workflow = f"on: push\npermissions: {{}}\njobs:\n  extra:\n    {line}\n    runs-on: ubuntu-24.04\n"
     assert (contract.workflow_authority_errors({"x.yml": workflow}) == []) is allowed
 
 
@@ -850,6 +943,8 @@ def test_release_pr_hold_reads_the_review_decision_or_fails(tmp_path, reply, gh_
         (["feat.core(api)!: remove a call"], "", "false"),
         (["chore: prepare\n\nRelease-As: 1.0.0"], "", "false"),
         (["chore: prepare"], "BEGIN_COMMIT_OVERRIDE\nchore: x\n\nrelease-as: 1.0.0\nEND_COMMIT_OVERRIDE", "false"),
+        (["chore: prepare"], "BEGIN_COMMIT_OVERRIDE feat!: change END_COMMIT_OVERRIDE", "false"),
+        (["chore: prepare"], "BEGIN_NESTED_COMMIT feat!: change END_NESTED_COMMIT", "false"),
         (["feat: change\n\nBREAKING CHANGE: the default differs"], "", "false"),
         (["feat: change\n\nMigration: BREAKING-CHANGE: the default differs"], "", "false"),
         (["feat: change"], "BEGIN_COMMIT_OVERRIDE\nfeat!: change\nEND_COMMIT_OVERRIDE", "false"),

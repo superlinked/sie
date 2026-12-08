@@ -85,11 +85,6 @@ jobs:
         run: >-
           python3 tools/ci/release_guard.py publish --source-ref "$RELEASE_SHA"
           --version "$RELEASE_VERSION" --tag-name "$RELEASE_TAG"
-      - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2
-        with:
-          version: 2026.5.5
-          install_args: --jobs=1
-          cache: false
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: ./.github/actions/download-release-artifact
         with:
@@ -105,7 +100,7 @@ jobs:
           password: ${{ github.token }}
       - name: Publish only the retained tested image; reject different existing bytes
         run: >-
-          mise run docker-push-loaded --
+          python3 tools/mise_tasks/docker_task.py publish
           --image 'ghcr.io/superlinked/sie-server:v${{ inputs.version }}-${{ matrix.platform }}-${{ matrix.bundle }}'
           --archive-dir artifact --version '${{ inputs.version }}'
           --source-revision '${{ inputs.sha }}' --run-id '${{ github.run_id }}'
@@ -148,11 +143,6 @@ jobs:
         run: >-
           python3 tools/ci/release_guard.py publish --source-ref "$RELEASE_SHA"
           --version "$RELEASE_VERSION" --tag-name "$RELEASE_TAG"
-      - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2
-        with:
-          version: 2026.5.5
-          install_args: --jobs=1
-          cache: false
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: ./.github/actions/download-release-artifact
         with:
@@ -168,7 +158,7 @@ jobs:
           password: ${{ github.token }}
       - name: Publish only the retained tested image; reject different existing bytes
         run: >-
-          mise run docker-push-loaded --
+          python3 tools/mise_tasks/docker_task.py publish
           --image 'ghcr.io/superlinked/${{ matrix.service }}:v${{ inputs.version }}${{ matrix.service == 'sie-server-rust' && '-cuda12-sm89' || '' }}'
           --archive-dir artifact --version '${{ inputs.version }}'
           --source-revision '${{ inputs.sha }}' --run-id '${{ github.run_id }}'
@@ -196,11 +186,6 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2
-        with:
-          version: 2026.5.5
-          install_args: --jobs=1
-          cache: false
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: ./.github/actions/download-release-artifact
         with:
@@ -216,7 +201,7 @@ jobs:
           password: ${{ github.token }}
       - name: Verify every versioned image against source-bound build evidence
         run: >-
-          mise run docker -- verify --registry ghcr.io/superlinked
+          python3 tools/mise_tasks/docker_task.py verify --registry ghcr.io/superlinked
           --version '${{ inputs.version }}' --source-revision '${{ inputs.sha }}'
           --run-id '${{ github.run_id }}' --evidence-dir evidence
 
@@ -254,11 +239,6 @@ jobs:
         run: >-
           python3 tools/ci/release_guard.py publish --source-ref "$RELEASE_SHA"
           --version "$RELEASE_VERSION" --tag-name "$RELEASE_TAG"
-      - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2
-        with:
-          version: 2026.5.5
-          install_args: --jobs=1
-          cache: false
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: ./.github/actions/download-release-artifact
         with:
@@ -276,7 +256,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: >-
-          mise run docker -- alias --registry ghcr.io/superlinked
+          python3 tools/mise_tasks/docker_task.py alias --registry ghcr.io/superlinked
           --version '${{ inputs.version }}' --source-revision '${{ inputs.sha }}'
           --run-id '${{ github.run_id }}' --evidence-dir evidence
 
