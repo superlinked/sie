@@ -47,6 +47,13 @@ impl Registry {
         format!("{:?}{}", self.models, self.adapters)
     }
 
+    fn reply_hash(&self, body: &Value, faults: &Faults) -> String {
+        if faults.echo_hash.load(Ordering::Acquire) {
+            return body["bundle_config_hash"].as_str().unwrap().to_string();
+        }
+        self.hash()
+    }
+
     fn set_adapters(&mut self, body: &Value) {
         if !body["bundle_adapters"].is_null() {
             self.adapters = body["bundle_adapters"].clone();
@@ -54,19 +61,27 @@ impl Registry {
     }
 }
 
+/// Faults a test can switch on.
+#[derive(Default)]
+struct Faults {
+    /// Number of `ReplaceModelConfigs` calls answered by closing the socket.
+    drop_replaces: Mutex<usize>,
+    /// Become a new, empty process just before the next `ApplyModelConfig`.
+    restart_on_apply: AtomicBool,
+    /// Close the connection on this many `ApplyModelConfig` calls.
+    drop_applies: Mutex<usize>,
+    /// Answer config calls with the hash of the request.
+    echo_hash: AtomicBool,
+    /// Never answer a ping.
+    hang_pings: AtomicBool,
+}
+
 struct FakeWorker {
     socket: PathBuf,
     reports_instance: bool,
     starts: usize,
     registry: Arc<Mutex<Registry>>,
-    /// Number of `ReplaceModelConfigs` calls answered by closing the socket.
-    drop_replaces: Arc<Mutex<usize>>,
-    /// Become a new, empty process just before the next `ApplyModelConfig`.
-    restart_on_apply: Arc<AtomicBool>,
-    /// Close the connection on this many `ApplyModelConfig` calls.
-    drop_applies: Arc<Mutex<usize>>,
-    /// Never answer a ping.
-    hang_pings: Arc<AtomicBool>,
+    faults: Arc<Faults>,
     server: Option<JoinHandle<()>>,
 }
 
@@ -77,10 +92,7 @@ impl FakeWorker {
             reports_instance,
             starts: 0,
             registry: Arc::default(),
-            drop_replaces: Arc::default(),
-            restart_on_apply: Arc::default(),
-            drop_applies: Arc::default(),
-            hang_pings: Arc::default(),
+            faults: Arc::default(),
             server: None,
         };
         worker.boot();
@@ -93,10 +105,7 @@ impl FakeWorker {
         let _ = std::fs::remove_file(&self.socket);
         let listener = UnixListener::bind(&self.socket).expect("bind fake worker socket");
         let registry = Arc::clone(&self.registry);
-        let drop_replaces = Arc::clone(&self.drop_replaces);
-        let restart_on_apply = Arc::clone(&self.restart_on_apply);
-        let drop_applies = Arc::clone(&self.drop_applies);
-        let hang_pings = Arc::clone(&self.hang_pings);
+        let faults = Arc::clone(&self.faults);
         let instance = if self.reports_instance {
             format!("{}#{}", self.socket.display(), self.starts)
         } else {
@@ -110,10 +119,7 @@ impl FakeWorker {
                     stream,
                     Arc::clone(&instance),
                     Arc::clone(&registry),
-                    Arc::clone(&drop_replaces),
-                    Arc::clone(&restart_on_apply),
-                    Arc::clone(&drop_applies),
-                    Arc::clone(&hang_pings),
+                    Arc::clone(&faults),
                 ));
             }
         }));
@@ -145,10 +151,7 @@ async fn serve(
     mut stream: UnixStream,
     instance: Arc<Mutex<String>>,
     registry: Arc<Mutex<Registry>>,
-    drop_replaces: Arc<Mutex<usize>>,
-    restart_on_apply: Arc<AtomicBool>,
-    drop_applies: Arc<Mutex<usize>>,
-    hang_pings: Arc<AtomicBool>,
+    faults: Arc<Faults>,
 ) {
     loop {
         let mut length = [0_u8; 4];
@@ -162,7 +165,7 @@ async fn serve(
         let request: Value = rmp_serde::from_slice(&frame).expect("decode IPC request");
         let body = &request["body"];
         let response = match request["method"].as_str().unwrap() {
-            "Ping" if hang_pings.load(Ordering::Acquire) => std::future::pending().await,
+            "Ping" if faults.hang_pings.load(Ordering::Acquire) => std::future::pending().await,
             "Ping" => json!({
                 "timestamp_ms": 0.0,
                 "worker_id": "fake",
@@ -172,7 +175,7 @@ async fn serve(
             "WorkerCapabilities" => json!({}),
             "ReplaceModelConfigs" => {
                 {
-                    let mut drops = drop_replaces.lock().unwrap();
+                    let mut drops = faults.drop_replaces.lock().unwrap();
                     if *drops > 0 {
                         *drops -= 1;
                         return;
@@ -189,27 +192,30 @@ async fn serve(
                     .collect();
                 json!({
                     "applied": true,
-                    "bundle_config_hash": registry.hash(),
+                    "bundle_config_hash": registry.reply_hash(body, &faults),
                     "applied_models": registry.models,
                 })
             }
             "ApplyModelConfig" => {
                 {
-                    let mut drops = drop_applies.lock().unwrap();
+                    let mut drops = faults.drop_applies.lock().unwrap();
                     if *drops > 0 {
                         *drops -= 1;
                         return;
                     }
                 }
                 let mut registry = registry.lock().unwrap();
-                if restart_on_apply.swap(false, Ordering::AcqRel) {
+                if faults.restart_on_apply.swap(false, Ordering::AcqRel) {
                     *registry = Registry::default();
                     instance.lock().unwrap().push_str("-replaced");
                 }
                 registry.set_adapters(body);
-                let model = body["model_id"].as_str().unwrap().to_string();
-                registry.models.insert(model);
-                json!({"applied": true, "bundle_config_hash": registry.hash()})
+                // A rejected delta leaves the model's earlier config in place.
+                if !body["model_config"].as_str().unwrap().contains("rejected") {
+                    let model = body["model_id"].as_str().unwrap().to_string();
+                    registry.models.insert(model);
+                }
+                json!({"applied": true, "bundle_config_hash": registry.reply_hash(body, &faults)})
             }
             "SetPinnedModels" => {
                 let mut registry = registry.lock().unwrap();
@@ -483,6 +489,70 @@ async fn delta_reaching_a_replaced_worker_first_is_applied_on_top_of_its_lost_co
 }
 
 #[tokio::test]
+async fn restore_keeps_the_delta_that_a_later_rejected_one_left_in_place() {
+    let dir = socket_dir();
+    let socket = dir.path().join("ipc.sock");
+    let mut worker = FakeWorker::start(socket.clone(), true);
+    let pool = pool(&[socket]);
+    pool.replace_model_configs(export(&["a"])).await.unwrap();
+    pool.apply_model_config(delta("b")).await.unwrap();
+    let mut rejected = delta("b");
+    rejected.model_config.push_str("rejected: true\n");
+    pool.apply_model_config(rejected).await.unwrap();
+
+    worker.kill().await;
+    worker.boot();
+    pool.ping_all(0.0).await;
+    pool.restore_replaced_children().await;
+    assert_eq!(worker.models(), ["a", "b"]);
+}
+
+#[tokio::test]
+async fn worker_replaced_during_a_restore_is_not_ready_until_the_next_one() {
+    let dir = socket_dir();
+    let socket = dir.path().join("ipc.sock");
+    let mut worker = FakeWorker::start(socket.clone(), true);
+    // Like the Candle worker, whose hash does not show that configs are missing.
+    worker.faults.echo_hash.store(true, Ordering::Release);
+    let pool = pool(&[socket]);
+    pool.replace_model_configs(export(&["a"])).await.unwrap();
+    pool.apply_model_config(delta("b")).await.unwrap();
+
+    worker.kill().await;
+    worker.boot();
+    pool.ping_all(0.0).await;
+    worker
+        .faults
+        .restart_on_apply
+        .store(true, Ordering::Release);
+    pool.restore_replaced_children().await;
+    assert_eq!(worker.models(), ["b"]);
+    assert_eq!(pool.ready_child_count(), 0, "ready without its configs");
+    pool.restore_replaced_children().await;
+    assert_eq!(worker.models(), ["a", "b"]);
+    assert_eq!(pool.ready_child_count(), 1);
+}
+
+#[tokio::test]
+async fn replaced_worker_gets_no_inference_before_its_configs() {
+    let dir = socket_dir();
+    let socket = dir.path().join("ipc.sock");
+    let mut worker = FakeWorker::start(socket.clone(), true);
+    let pool = pool(&[socket]);
+    pool.replace_model_configs(export(&["a"])).await.unwrap();
+
+    worker.kill().await;
+    worker.boot();
+    pool.ping_all(0.0).await;
+    // The fake worker panics on this method, so the call must not reach it.
+    let error = pool
+        .ensure_model_ready_on_placed_child("a")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("not restored yet"), "{error}");
+}
+
+#[tokio::test]
 async fn pins_return_when_the_delta_after_a_restore_needs_a_retry() {
     let dir = socket_dir();
     let socket = dir.path().join("ipc.sock");
@@ -493,7 +563,7 @@ async fn pins_return_when_the_delta_after_a_restore_needs_a_retry() {
 
     worker.kill().await;
     // The IPC client repeats a call once after a closed connection.
-    *worker.drop_applies.lock().unwrap() = 2;
+    *worker.faults.drop_applies.lock().unwrap() = 2;
     worker.boot();
     pool.apply_model_config(delta("b")).await.unwrap_err();
     assert_eq!(worker.models(), ["a"]);
@@ -510,7 +580,7 @@ async fn delta_succeeds_on_a_worker_that_is_slow_to_answer_pings() {
     let pool = pool(&[socket]);
     pool.replace_model_configs(export(&["a"])).await.unwrap();
 
-    worker.hang_pings.store(true, Ordering::Release);
+    worker.faults.hang_pings.store(true, Ordering::Release);
     pool.apply_model_config(delta("b")).await.unwrap();
     assert_eq!(worker.models(), ["a", "b"]);
 }
@@ -524,7 +594,10 @@ async fn worker_replaced_during_a_delta_fails_the_apply_and_the_retry_restores_i
     pool.replace_model_configs(export(&["a"])).await.unwrap();
 
     // The replacement answers the delta before any ping.
-    worker.restart_on_apply.store(true, Ordering::Release);
+    worker
+        .faults
+        .restart_on_apply
+        .store(true, Ordering::Release);
     let error = pool.apply_model_config(delta("b")).await.unwrap_err();
     assert!(matches!(error, IpcError::Io(_)), "not retried: {error}");
     assert_eq!(worker.models(), ["b"]);
@@ -579,12 +652,12 @@ async fn restore_is_retried_when_the_worker_dies_during_it() {
 
     worker.kill().await;
     // The IPC client repeats a call once after a closed connection.
-    *worker.drop_replaces.lock().unwrap() = 2;
+    *worker.faults.drop_replaces.lock().unwrap() = 2;
     worker.boot();
     pool.ping_all(0.0).await;
-    let drop_replaces = Arc::clone(&worker.drop_replaces);
+    let faults = Arc::clone(&worker.faults);
     wait_for("the first restore failed", || {
-        *drop_replaces.lock().unwrap() == 0
+        *faults.drop_replaces.lock().unwrap() == 0
     })
     .await;
     worker.kill().await;
@@ -597,7 +670,7 @@ async fn restore_is_retried_when_the_worker_dies_during_it() {
 }
 
 #[tokio::test]
-async fn failed_ping_identifies_a_restart_of_a_worker_that_reports_no_instance() {
+async fn broken_connection_identifies_a_restart_of_a_worker_that_reports_no_instance() {
     let dir = socket_dir();
     let socket = dir.path().join("ipc.sock");
     let mut worker = FakeWorker::start(socket.clone(), false);
@@ -606,12 +679,16 @@ async fn failed_ping_identifies_a_restart_of_a_worker_that_reports_no_instance()
     pool.ping_all(0.0).await;
     assert_eq!(pool.ready_child_count(), 1);
 
-    worker.kill().await;
-    pool.ping_all(0.0).await;
-    worker.boot();
-    pool.ping_all(0.0).await;
-    assert_eq!(pool.ready_child_count(), 0, "ready without its configs");
-    pool.restore_replaced_children().await;
-    assert_eq!(worker.models(), ["a"]);
-    assert_eq!(pool.ready_child_count(), 1);
+    for ping_while_down in [true, false] {
+        worker.kill().await;
+        if ping_while_down {
+            pool.ping_all(0.0).await;
+        }
+        worker.boot();
+        pool.ping_all(0.0).await;
+        assert_eq!(pool.ready_child_count(), 0, "ready without its configs");
+        pool.restore_replaced_children().await;
+        assert_eq!(worker.models(), ["a"]);
+        assert_eq!(pool.ready_child_count(), 1);
+    }
 }

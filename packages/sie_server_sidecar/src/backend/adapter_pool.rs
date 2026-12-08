@@ -121,16 +121,32 @@ const IDENTIFY_TIMEOUT: Duration = Duration::from_secs(2);
 struct ChildInstance {
     seen: Option<String>,
     configured: Option<String>,
-    /// Pings that failed at the transport. Stands in for the identity of a
-    /// worker that does not report one.
+    /// Pings that failed at the transport. With the client's count of broken
+    /// calls, stands in for the identity of a worker that reports none.
     lost_pings: u64,
     /// The process has its configs back but not its pins.
     pins_due: bool,
 }
 
+impl ChildInstance {
+    /// The process that held the pool's configs was replaced, and the current
+    /// one has not received them.
+    fn lost_configs(&self) -> bool {
+        self.configured.is_some() && self.seen.is_some() && self.configured != self.seen
+    }
+}
+
+/// Retryable: the next attempt configures the new process first.
+fn process_replaced(during: &str) -> IpcError {
+    IpcError::Io(std::io::Error::new(
+        std::io::ErrorKind::ConnectionReset,
+        format!("worker process was replaced during a config {during}"),
+    ))
+}
+
 /// What every configured child holds: the last full export plus the deltas
-/// applied after it, at most one per model because a delta carries the whole
-/// model config.
+/// applied after it, in order. A worker that rejects a delta keeps the model's
+/// earlier config, so an earlier delta for the same model still counts.
 #[derive(Clone)]
 struct AppliedConfigs {
     export: Option<ReplaceModelConfigsRequest>,
@@ -182,13 +198,8 @@ impl AdapterWorkerChild {
             .expect("adapter worker child instance poisoned")
     }
 
-    /// The process that held the pool's configs was replaced, and the current
-    /// one has not received them.
     fn lost_configs(&self) -> bool {
-        let instance = self.instance();
-        instance.configured.is_some()
-            && instance.seen.is_some()
-            && instance.configured != instance.seen
+        self.instance().lost_configs()
     }
 }
 
@@ -349,7 +360,8 @@ impl AdapterWorkerPool {
     ) {
         let seen = match result {
             Ok(resp) if resp.runtime_instance_id.is_empty() => {
-                format!("unreported-{}", child.instance().lost_pings)
+                let broken_calls = child.ipc.transport_errors();
+                format!("unreported-{}-{broken_calls}", child.instance().lost_pings)
             }
             Ok(resp) => resp.runtime_instance_id.clone(),
             Err(IpcError::Io(_)) => {
@@ -467,6 +479,10 @@ impl AdapterWorkerPool {
                 configs.bundle_config_hash
             )));
         }
+        // The hash does not prove this: a worker may echo the requested one.
+        if self.identify_child(child).await != instance {
+            return Err(process_replaced("restore"));
+        }
         {
             let mut state = child.instance();
             state.configured = Some(instance);
@@ -482,6 +498,7 @@ impl AdapterWorkerPool {
         if !std::mem::take(&mut child.instance().pins_due) {
             return;
         }
+        let revision = self.pinned_assignment_revision();
         let pinned: Vec<String> = self
             .pinned_models
             .lock()
@@ -499,6 +516,12 @@ impl AdapterWorkerPool {
                     error = %e,
                     "adapter-worker-pool: restoring pins to replaced worker process failed"
                 );
+            }
+            if self.pinned_assignment_revision() != revision {
+                // This push may have overwritten a newer set, so the pinned
+                // reconciler has to push once more.
+                self.pinned_assignment_revision
+                    .fetch_add(1, Ordering::AcqRel);
             }
         }
     }
@@ -553,9 +576,9 @@ impl AdapterWorkerPool {
             bundle_config_hash: String::new(),
         });
         configs.bundle_adapters = req.bundle_adapters.clone();
-        configs
-            .deltas
-            .retain(|delta| delta.model_id != req.model_id);
+        configs.deltas.retain(|delta| {
+            delta.model_id != req.model_id || delta.model_config != req.model_config
+        });
         configs.deltas.push(req);
         configs.bundle_config_hash = bundle_config_hash;
         drop(applied);
@@ -587,10 +610,7 @@ impl AdapterWorkerPool {
         let before = child.instance().seen.clone().unwrap_or_default();
         let resp = child.ipc.apply_model_config(req).await?;
         if self.identify_child(child).await != before || child.lost_configs() {
-            return Err(IpcError::Io(std::io::Error::new(
-                std::io::ErrorKind::ConnectionReset,
-                "worker process was replaced during a config apply",
-            )));
+            return Err(process_replaced("apply"));
         }
         self.restore_pins(child).await;
         Ok(resp)
@@ -881,6 +901,7 @@ impl AdapterWorkerPool {
         self.ensure_not_config_quarantined()?;
         let model_id = req.model_id.clone();
         let child = self.child_for_model(&model_id);
+        self.ensure_child_configured(&child)?;
         let _inflight_guard = ChildInflightGuard::enter(Arc::clone(&child));
         let result = if require_authority {
             child
@@ -1065,11 +1086,14 @@ impl AdapterWorkerPool {
     }
 
     fn mark_child_ready_from_health_success(&self, child: &AdapterWorkerChild) {
-        if self.config_quarantined.load(Ordering::Acquire) || child.lost_configs() {
+        // Held across the store, so a replacement seen meanwhile wins.
+        let instance = child.instance();
+        if self.config_quarantined.load(Ordering::Acquire) || instance.lost_configs() {
             child.ready.store(false, Ordering::Release);
             return;
         }
         child.ready.store(true, Ordering::Release);
+        drop(instance);
         if self.config_quarantined.load(Ordering::Acquire) {
             child.ready.store(false, Ordering::Release);
         }
@@ -1083,6 +1107,17 @@ impl AdapterWorkerPool {
         } else {
             Ok(())
         }
+    }
+
+    /// A child whose process was replaced would run the configs of its image.
+    fn ensure_child_configured(&self, child: &AdapterWorkerChild) -> Result<(), IpcError> {
+        self.ensure_not_config_quarantined()?;
+        if child.lost_configs() {
+            return Err(IpcError::Server(
+                "adapter worker process was replaced; its configs are not restored yet".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     fn begin_config_fanout(&self, operation: &'static str) -> u64 {
@@ -1142,7 +1177,10 @@ impl AdapterWorkerPool {
             );
         }
         for child in &self.children {
-            child.ready.store(!child.lost_configs(), Ordering::Release);
+            let instance = child.instance();
+            child
+                .ready
+                .store(!instance.lost_configs(), Ordering::Release);
         }
         self.runtime_state
             .worker_gpu_slots_ready
@@ -1159,7 +1197,7 @@ impl AdapterWorkerPool {
         F: FnOnce(Arc<IpcClient>) -> Fut,
         Fut: std::future::Future<Output = Result<BatchOutcome, IpcError>>,
     {
-        self.ensure_not_config_quarantined()?;
+        self.ensure_child_configured(&child)?;
         child.inflight_batches.fetch_add(1, Ordering::AcqRel);
         let result = call(Arc::clone(&child.ipc)).await;
         child.inflight_batches.fetch_sub(1, Ordering::AcqRel);
@@ -1179,6 +1217,7 @@ impl AdapterWorkerPool {
     ) -> Result<EnsureModelReadyResponse, IpcError> {
         self.ensure_not_config_quarantined()?;
         let child = self.child_for_model(model_id);
+        self.ensure_child_configured(&child)?;
         match child.ipc.ensure_model_ready(model_id).await {
             Ok(resp) => {
                 self.mark_child_call_succeeded(&child);

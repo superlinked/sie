@@ -480,6 +480,7 @@ pub struct IpcClient {
     socket_path: PathBuf,
     pool: Arc<Pool>,
     next_request_id: AtomicU64,
+    transport_errors: AtomicU64,
     request_timeout: Duration,
     model_ready_timeout: Duration,
     telemetry: Option<SidecarTelemetry>,
@@ -530,6 +531,7 @@ impl IpcClient {
             socket_path,
             pool: Arc::new(Pool::new(capacity, None)),
             next_request_id: AtomicU64::new(1),
+            transport_errors: AtomicU64::new(0),
             request_timeout: Duration::from_secs(60),
             model_ready_timeout: Duration::from_secs(60),
             telemetry: None,
@@ -613,6 +615,11 @@ impl IpcClient {
     /// next use after it has observed the transport error.
     pub async fn reset(&self) {
         self.pool.reset_idle();
+    }
+
+    /// Calls whose connection broke, including those that a retry completed.
+    pub fn transport_errors(&self) -> u64 {
+        self.transport_errors.load(Ordering::Acquire)
     }
 
     fn next_id(&self) -> String {
@@ -702,6 +709,7 @@ impl IpcClient {
                     Ok(v)
                 }
                 Err(e) if is_transport_error(&e) => {
+                    self.transport_errors.fetch_add(1, Ordering::AcqRel);
                     info!(
                         method,
                         error = %ErrChain(&e),
@@ -765,6 +773,7 @@ impl IpcClient {
                 Ok(v)
             }
             Err(e) if is_transport_error(&e) => {
+                self.transport_errors.fetch_add(1, Ordering::AcqRel);
                 info!(
                     method,
                     slot = slot_guard.slot_mut().id,
