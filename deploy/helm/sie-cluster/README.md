@@ -2117,8 +2117,14 @@ These steps are for a release that already runs chart 0.11.0 or later. Worker
 sidecars of older charts present the whole Secret key, so the gateway refuses their
 calls when the key lists several tokens. Before you start:
 
+- If the sidecars have a token of their own in
+  `workers.common.workerSidecar.extraEnv`, the chart must support
+  [`gatewayToken`](#separate-worker-sidecar-token), which 0.11.7 and earlier
+  ignore. On those, first upgrade the chart with the auth values and both
+  `extraEnv` lists unchanged, and wait for the rollouts. Otherwise step 3 gives the
+  sidecars every client token.
 - Stay on the installed chart version, which `helm list` shows: pass it as
-  `--version` in step 3. Upgrade the chart only after step 5, because a newer
+  `--version` in step 3. Do not upgrade the chart between steps 1 and 5: a newer
   chart's hooks can wait for a metric that the paused gateway does not send.
 - Set the key that `gateway.auth.tokenSecretName` will name to exactly the tokens
   the gateway accepts now, or it refuses the missing ones after step 5.
@@ -2138,8 +2144,7 @@ Then keep new gateway pods from starting until the Deployment is right:
    render fails. If it held a token of the sidecars' own, store that token in a
    Secret key and name the key in [`gatewayToken`](#separate-worker-sidecar-token)
    in the same change. The gateway's Secret must list it too. Without
-   `gatewayToken`, the sidecars receive every client token. Charts up to 0.11.7
-   ignore `gatewayToken`, so there it takes effect only once you upgrade the chart.
+   `gatewayToken`, the sidecars receive every client token.
 3. Run the same `helm upgrade` twice. Both runs must succeed: the second one
    restores what the first one deleted. After a failed run, repeat the upgrade
    until two runs have succeeded, even if the check in step 4 already passes. Leave
