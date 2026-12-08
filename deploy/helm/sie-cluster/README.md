@@ -2126,9 +2126,11 @@ Deployment is right:
    `SIE_GATEWAY_API_KEY` from `workers.common.workerSidecar.extraEnv`, or the
    render fails.
 3. Run the same `helm upgrade` twice. The second run restores what the first one
-   deleted.
+   deleted. Leave out `--wait` and any option that rolls back on failure, such as
+   `--atomic`: the paused rollout cannot finish.
 4. Check the live Deployment. This must print `SIE_AUTH_MODE` and
-   `SIE_AUTH_TOKEN`, once each, and no `SIE_AUTH_TOKENS`:
+   `SIE_AUTH_TOKEN`, once each, and no `SIE_AUTH_TOKENS`. Otherwise do not resume:
+   the running pods keep their old settings while you correct the values.
 
    ```bash
    kubectl get deployment <FULLNAME>-gateway -n <NAMESPACE> \
