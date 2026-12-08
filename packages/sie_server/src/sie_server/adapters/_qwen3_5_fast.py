@@ -53,6 +53,7 @@ _UNSUPPORTED_LORA = (
 FILLER = 16
 GROUPS = (16, 32)
 _CONV_BLOCK = 64
+_READ_BYTES = 64 * 2**20
 
 
 def group_of(length: int) -> int:
@@ -79,6 +80,19 @@ def backbone_name(key: str) -> str | None:
         if key.startswith(prefix) and name.startswith(("embed_tokens.", "layers.", "norm.")):
             return name
     return None
+
+
+def to_device(tensor: torch.Tensor, device: str) -> torch.Tensor:
+    """A checkpoint tensor in bf16 on ``device``, read from disk in parts of about ``_READ_BYTES``.
+
+    ``tensor`` is a file mapping, so a device copy straight from it waits for the disk inside the CUDA call, and CUDA
+    calls of other threads, such as the GPU health probe's, can wait with it. Each part is read into host memory first.
+    """
+    rows = max(1, _READ_BYTES * len(tensor) // tensor.nbytes)
+    out = torch.empty(tensor.shape, dtype=torch.bfloat16, device=device)
+    for part, source in zip(out.split(rows), tensor.split(rows), strict=True):
+        part.copy_(source.clone())
+    return out
 
 
 class Linear:
@@ -147,7 +161,7 @@ class Model:
                     if name is not None:
                         if name in weights:
                             raise ValueError(f"The checkpoint holds the backbone tensor {name} twice")
-                        weights[name] = handle.get_tensor(key).to(device, torch.bfloat16)
+                        weights[name] = to_device(handle.get_tensor(key), device)
                     elif key == "lm_head.weight":
                         head = handle.get_tensor(key)[list(label_ids)]
         if head is None:

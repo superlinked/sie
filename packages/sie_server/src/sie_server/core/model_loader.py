@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from sie_server.adapters._cuda_graphs import recordings_held_off
+from sie_server.adapters._lora_source import resolve_lora_source
 from sie_server.adapters.base import ModelAdapter
 from sie_server.adapters.lora import LoraRuntimeConfig
 from sie_server.config.model import ModelConfig, ProfileAdaptiveBatching, is_immutable_revision, lora_entry_ref
@@ -405,6 +406,13 @@ class ModelLoader:
             if self._disk_cache is not None:
                 self._touch_disk_locked(dependency)
             logger.debug("Tokenizer dependency %s@%s available at %s", dependency, revision, dependency_path)
+
+        # ``adapter.load()`` attaches these under the post-download timeout, which must not cover their download.
+        loadtime = config.resolve_profile("default").loadtime
+        revisions = config.lora_revisions()
+        for served_name in loadtime.get("preload_loras") or ():
+            source, _ = lora_entry_ref(loadtime["lora_paths"][served_name])
+            resolve_lora_source(source, revisions.get(source))
 
     def _ensure_disk_space_locked(self, model_id: str) -> list[str]:
         assert self._disk_cache is not None

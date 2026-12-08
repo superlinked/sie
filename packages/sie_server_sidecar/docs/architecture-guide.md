@@ -872,6 +872,31 @@ recovery. Partial or rejected replacements do not update the advertised bundle
 hash. Neither does a control-plane/backend hash mismatch; the snapshot remains
 eligible for retry rather than being recorded as reconciled.
 
+A worker container can restart while the sidecar keeps running. The new process
+has the models of its image and none of the configs delivered at run time. `Ping`
+returns `runtime_instance_id`, which is different for every worker process. When
+it changes, the sidecar sends that child the last export, the deltas applied
+after it, and the child's pinned models. It uses its own record, so this works
+while `sie-config` is unreachable and does not change the applied epoch or hash.
+Other children keep serving. The next IPC heartbeat after the new process
+answers detects it (`SIE_WORKER_PING_INTERVAL_MS`, default 2000). That can take
+longer than one interval: a round of heartbeats ends only when every child has
+answered or timed out, so a child that stalls delays the next round.
+From the first heartbeat that fails on the socket or finds a new process until
+the configs are restored, the child gets no inference or pins and does not count
+as ready. A process that no heartbeat has seen yet gets none either: before the
+first model work on a connection, the sidecar asks for the process's instance id
+on that connection and refuses the work if it is not the configured one. It asks
+with `Ping` and `identity_only`, which skips the worker's GPU check. This check
+needs a worker that reports the id. With `SIE_IPC_MUX=1` it covers only
+generation, which opens its own connection; other work stops when a heartbeat
+finds the new process, and a restart of a worker without an id can be missed. Pins that fail after a restore are sent again at the next
+heartbeat. If no other child is ready, heartbeats stop refreshing readiness; `/readyz` still returns 200 until the last successful heartbeat is
+older than its freshness window. For a worker that does not report an instance
+id, a broken IPC connection counts as a restart. If the
+restored process reports a different config hash than its predecessor, the child
+stays not ready and the sidecar logs a warning and retries at each heartbeat.
+
 Grouped encode, score, extract, and generate work carries the gateway's
 expected bundle config hash for the resolved pool and bundle. Config mutation
 takes an exclusive execution barrier and backend inference takes a shared
@@ -919,6 +944,7 @@ image.
 
 Source: [`config_subscriber.rs`](../src/config_subscriber.rs),
 [`config_reconciler.rs`](../src/config_reconciler.rs),
+[`config_restorer.rs`](../src/config_restorer.rs),
 [`dispatcher.rs`](../src/dispatcher.rs), and the gateway
 [config guide](../../sie_gateway/docs/architecture-guide.md#43-live-deltas).
 

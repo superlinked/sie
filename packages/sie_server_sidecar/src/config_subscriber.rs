@@ -193,22 +193,28 @@ impl ConfigApplyState {
     /// hash, then list, matching the heartbeat encoder, so a heartbeat never
     /// pairs one apply's hash with another apply's list.
     fn set_applied_view(&self, hash: String, unsupported_models: Vec<String>) {
-        let mut unsupported: Vec<String> = unsupported_models
-            .into_iter()
-            .map(|model| model.trim().to_string())
-            .filter(|model| !model.is_empty())
-            .collect();
-        unsupported.sort();
-        unsupported.dedup();
         let mut hash_guard = self
             .bundle_config_hash
             .write()
             .expect("bundle config hash lock poisoned");
+        self.set_unsupported_models(unsupported_models);
+        *hash_guard = hash;
+    }
+
+    /// Replace the unsupported models after a restore, which leaves the hash
+    /// as it is. The caller must exclude config applies.
+    pub fn set_unsupported_models(&self, models: Vec<String>) {
+        let mut models: Vec<String> = models
+            .into_iter()
+            .map(|model| model.trim().to_string())
+            .filter(|model| !model.is_empty())
+            .collect();
+        models.sort();
+        models.dedup();
         *self
             .unsupported_models
             .write()
-            .expect("unsupported models lock poisoned") = unsupported;
-        *hash_guard = hash;
+            .expect("unsupported models lock poisoned") = models;
     }
 
     pub fn set_loaded_models<I>(&self, models: I)
@@ -999,7 +1005,11 @@ mod tests {
         }
     }
 
-    /// Fake backend that records every request body and answers config
+    fn is_ping(raw: &serde_json::Value) -> bool {
+        raw["method"] == crate::ipc_types::METHOD_PING
+    }
+
+    /// Fake backend that records every config request body and answers config
     /// applies with `reply`.
     fn spawn_recording_apply_server(
         listener: UnixListener,
@@ -1025,10 +1035,12 @@ mod tests {
                         }
                         let raw: serde_json::Value =
                             rmp_serde::from_slice(&frame).expect("decode request envelope");
-                        requests
-                            .lock()
-                            .await
-                            .push(raw.get("body").cloned().unwrap_or_default());
+                        if !is_ping(&raw) {
+                            requests
+                                .lock()
+                                .await
+                                .push(raw.get("body").cloned().unwrap_or_default());
+                        }
                         let response = serde_json::json!({
                             "version": crate::ipc_types::IPC_VERSION,
                             "request_id": raw.get("request_id").cloned().unwrap_or_default(),
@@ -1110,9 +1122,11 @@ mod tests {
                             .get("body")
                             .and_then(|body| body.get("model_id"))
                             .and_then(serde_json::Value::as_str)
-                            .expect("model id")
+                            .unwrap_or_default()
                             .to_string();
-                        models.lock().await.push(model_id.clone());
+                        if !is_ping(&raw) {
+                            models.lock().await.push(model_id.clone());
+                        }
 
                         let response = serde_json::json!({
                             "version": crate::ipc_types::IPC_VERSION,
@@ -1608,6 +1622,7 @@ mod tests {
                         methods.lock().await.push(method.clone());
 
                         let body = match method.as_str() {
+                            crate::ipc_types::METHOD_PING => serde_json::json!({}),
                             crate::ipc_types::METHOD_APPLY_MODEL_CONFIG => serde_json::json!({
                                 "applied": true,
                                 "bundle_config_hash": "hash",
@@ -1662,7 +1677,11 @@ mod tests {
         assert!(resp.applied);
         assert_eq!(
             methods.lock().await.as_slice(),
-            [crate::ipc_types::METHOD_APPLY_MODEL_CONFIG],
+            [
+                crate::ipc_types::METHOD_PING,
+                crate::ipc_types::METHOD_APPLY_MODEL_CONFIG,
+                crate::ipc_types::METHOD_PING,
+            ],
             "config apply must not trigger Candle eager model readiness"
         );
         server.abort();

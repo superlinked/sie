@@ -27,7 +27,9 @@ Model YAML (``adapter_options.loadtime``): ``prompt_template``, ``labels``, ``no
   ``active_label_token_ids``, the label tokens the adapter scores (``none_label``'s included): the others are left
   out of its rows' softmax and score 0. The model allocates
   every slot on the device when it loads, so its memory grows with ``max_loaded_loras``: each slot holds an adapter's
-  projections, its label rows and its state for the shared prompt prefix (about 90 MB at rank 8 on Qwen3.5-9B).
+  projections, its label rows and its state for the shared prompt prefix (about 90 MB at rank 8 on Qwen3.5-9B);
+- ``preload_loras``: names in ``lora_paths`` that are resident, and never evicted, from the moment the model is
+  loaded. The load fails if one of them cannot be loaded. Unset, every adapter loads on its first request.
 
 Values refitted on every retrain live with the weights, in a ``decision_config.json`` as on the SGLang lane (``version``,
 ``calibration``, ``segments``; see ``label_scoring``). It describes only the weights of its own directory: the base
@@ -70,6 +72,7 @@ from sie_server.adapters.decision.label_scoring import (
 from sie_server.adapters.decision.questions import Question, neutralize
 from sie_server.adapters.errors import InputTooLongError
 from sie_server.adapters.lora import LoraRuntimeConfig, LoraUnavailableError
+from sie_server.adapters.sglang._lora import validate_preload_loras
 from sie_server.core.inference_output import ExtractItemError, ExtractOutput
 from sie_server.types.inputs import InvalidInputError, Item
 from sie_server.types.lora import InvalidLoraSelectionError, split_lora_selection
@@ -313,6 +316,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         revision: str | None = None,
         lora_paths: dict[str, str] | None = None,
         lora_revisions: dict[str, str | None] | None = None,
+        preload_loras: list[str] | None = None,
         max_loaded_loras: int = MAX_LORA_SLOTS,
         lora_rank: int = 8,
         **kwargs: Any,
@@ -335,6 +339,12 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
                 raise ValueError(f"max_loaded_loras must be between 1 and {MAX_LORA_SLOTS}")
             if type(lora_rank) is not int or not 1 <= lora_rank <= 64:
                 raise ValueError("lora_rank must be between 1 and 64")
+        validate_preload_loras(lora_paths, preload_loras)
+        preloaded = frozenset((lora_paths or {})[name] for name in preload_loras or ())
+        if len(preloaded) > max_loaded_loras:
+            raise ValueError("preload_loras must not name more adapters than SIE_MAX_LORAS_PER_MODEL")
+        if len(preloaded) == max_loaded_loras and set((lora_paths or {}).values()) - preloaded:
+            raise ValueError("Adapters outside preload_loras need at least one slot that no preload occupies")
         if max_seq_length is None:
             max_seq_length = 512
         if type(max_seq_length) is not int or not 1 <= max_seq_length <= 16384:
@@ -356,6 +366,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         self._graph_tokens = tuple(sorted(graph_tokens or ()))
         self._lora_aliases: dict[str, str] = dict(lora_paths or {})
         self._lora_revisions = {source: (lora_revisions or {}).get(source) for source in self._lora_aliases.values()}
+        self._preloaded = preloaded
         self._max_loaded_loras, self._lora_rank = max_loaded_loras, lora_rank
         self._lora_slots: dict[str, int] = {}
         # Per slot, the label tokens its adapter leaves out; the last row is the base model's and stays clear.
@@ -405,6 +416,8 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         self._suffix_ids = tokenizer(suffix, add_special_tokens=False)["input_ids"] if suffix else []
         if self._max_prompt_tokens is not None and self._max_prompt_tokens <= len(prefix_ids) + len(self._suffix_ids):
             raise ValueError("max_prompt_tokens must hold the whole prompt template and at least one token of text")
+        # Before the base weights, so an adapter that cannot be fetched fails the load in seconds, not minutes.
+        preloads = {source: self.fetch_lora(source) for source in sorted(self._preloaded)}
         engine = fast.Engine(fast.Model(directory, label_ids, device, self._linear))
         if self._lora_aliases:
             self._slot_bytes = engine.m.enable_lora(self._max_loaded_loras, self._lora_rank)
@@ -425,6 +438,8 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             if self._reuse_prefix:
                 engine.set_prefix(self._shared_prefix(tokenizer))
         self._warm_up(tokenizer)
+        for source, fetched in preloads.items():
+            self.load_lora(source, source=fetched)
         self._footprint = torch.cuda.memory_reserved(device) - reserved
 
     def warmup(self) -> None:
@@ -526,7 +541,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
     def lora_runtime_config(self) -> LoraRuntimeConfig | None:
         if not self._lora_aliases:
             return None
-        return LoraRuntimeConfig(dict(self._lora_aliases), frozenset(), frozenset(), self._max_loaded_loras)
+        return LoraRuntimeConfig(dict(self._lora_aliases), self._preloaded, self._preloaded, self._max_loaded_loras)
 
     def _lora_source(self, name: str) -> str:
         source = self._lora_aliases.get(name, name)
