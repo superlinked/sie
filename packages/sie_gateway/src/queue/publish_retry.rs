@@ -21,6 +21,7 @@
 
 use std::collections::HashSet;
 use std::future::ready;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -32,14 +33,17 @@ use async_nats::jetstream::ErrorCode;
 use bytes::Bytes;
 use dashmap::DashMap;
 use futures_util::{stream, StreamExt};
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, Mutex, OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info};
 
 use super::publisher::{PendingAcks, PublishAcks, WorkStreamConfig};
 
+/// How long an item may stay unacknowledged before the stream is asked whether
+/// it can be sent again. The first acknowledgement still counts if it is late.
+pub(super) const FIRST_ACK_WAIT: Duration = Duration::from_secs(1);
 /// How long after its first publish an item may still be confirmed. It covers
-/// noticing a vanished server (6 s), one reconnect attempt that times out
-/// (2 + 5 s), the next one (2 s), and a leader election in the meantime.
+/// noticing a vanished server (3 s), several reconnect attempts that time out
+/// (1 s each), and a leader election, which can take 10 s.
 pub(super) const RETRY_BUDGET: Duration = Duration::from_secs(20);
 /// How long a request waits for a stream leader before its first publish, if
 /// its own timeout is not shorter.
@@ -53,7 +57,7 @@ const CLOCK_SKEW_TOLERANCE: Duration = Duration::from_secs(5);
 const STREAM_CHECK_TIMEOUT: Duration = Duration::from_secs(1);
 const RESEND_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
-const MAX_BACKOFF: Duration = Duration::from_millis(500);
+const MAX_BACKOFF: Duration = Duration::from_millis(250);
 /// Bound on the unacknowledged payloads one gateway keeps. A request above it
 /// is published without a retry.
 const MAX_RETAINED_BYTES: usize = 128 * 1024 * 1024;
@@ -97,6 +101,11 @@ impl Delivery {
 
     fn try_resend(&self) -> bool {
         self.claim(RESENT, SUPERSEDED)
+    }
+
+    /// Give the claim back. Only for a caller that has sent nothing.
+    fn release_resend(&self) {
+        self.route.fetch_and(!RESENT, Ordering::AcqRel);
     }
 
     fn claim(&self, wanted: u8, excluded: u8) -> bool {
@@ -218,7 +227,7 @@ pub(super) struct PublishRetrier {
     jetstream: jetstream::Context,
     retained: Arc<Semaphore>,
     checks: DashMap<String, CheckSlot>,
-    reconnected: AtomicBool,
+    reconnects: watch::Sender<u64>,
     budget: Duration,
     leader_wait: Duration,
 }
@@ -235,7 +244,7 @@ impl PublishRetrier {
                 jetstream: jetstream.clone(),
                 retained: Arc::new(Semaphore::new(MAX_RETAINED_BYTES)),
                 checks: DashMap::new(),
-                reconnected: AtomicBool::new(false),
+                reconnects: watch::Sender::new(0),
                 // A failure is reported before the request itself times out.
                 budget: request_timeout
                     .saturating_sub(Duration::from_secs(1))
@@ -254,13 +263,13 @@ impl PublishRetrier {
     }
 
     pub(super) fn mark_reconnected(&self) {
-        self.reconnected.store(true, Ordering::Release);
+        self.reconnects.send_modify(|count| *count += 1);
     }
 
     /// After a reconnect, wait until the stream has a leader that can answer.
     /// Nothing has been published yet, so this needs no duplicate protection.
     pub(super) async fn wait_for_stream(&self, stream: &str) -> Result<(), String> {
-        if !self.reconnected.load(Ordering::Acquire) {
+        if *self.reconnects.borrow() == 0 {
             return Ok(());
         }
         let mut backoff = INITIAL_BACKOFF;
@@ -330,34 +339,44 @@ pub(super) struct Resend {
     pub(super) subject: String,
     pub(super) delivery: Arc<Delivery>,
     pub(super) first_publish: Instant,
+    pub(super) sent: AtomicBool,
     pub(super) _retained: OwnedSemaphorePermit,
 }
 
 impl Resend {
-    /// Send `items` again until the broker has them all. Returns `error`, the
-    /// failure of the first publish, when that is unsafe or takes too long.
+    /// Send `items` again until the broker has them all. `late` holds the
+    /// acknowledgements of the first publish that may still arrive. Returns
+    /// `error`, the failure of the first publish, when neither confirms them.
     pub(super) async fn run(
         self,
         request_id: &str,
         context: &'static str,
         mut items: Vec<UnconfirmedItem>,
+        mut late: PendingAcks,
         error: String,
     ) -> Result<(), String> {
         let unconfirmed = items.len();
         let deadline = tokio::time::Instant::from_std(self.first_publish + self.retrier.budget);
         // Claimed before the stream answers, so that no fallback starts while
         // the gateway is still disconnected.
-        let outcome = if self.delivery.try_resend() {
-            tokio::time::timeout_at(
-                deadline,
-                self.resend_until_confirmed(request_id, context, &mut items),
-            )
-            .await
-        } else {
-            Ok(false)
-        };
+        if self.delivery.try_resend() {
+            tokio::select! {
+                _ = tokio::time::timeout_at(
+                    deadline,
+                    self.resend_until_confirmed(request_id, context, &mut items),
+                ) => {}
+                () = late.all_confirmed(unconfirmed, &self.delivery) => {}
+            }
+            if !self.sent.load(Ordering::Acquire) {
+                self.delivery.release_resend();
+            }
+        }
         items.retain(|item| !self.delivery.is_delivered(item.index));
-        let confirmed = outcome == Ok(true) || items.is_empty();
+        if !items.is_empty() {
+            let _ = tokio::time::timeout_at(deadline, late.drain(&self.delivery)).await;
+            items.retain(|item| !self.delivery.is_delivered(item.index));
+        }
+        let confirmed = items.is_empty();
         info!(
             request_id = %request_id,
             context,
@@ -374,42 +393,66 @@ impl Resend {
         }
     }
 
+    /// Returns when `items` is empty or nothing more may be sent.
     async fn resend_until_confirmed(
         &self,
         request_id: &str,
         context: &'static str,
         items: &mut Vec<UnconfirmedItem>,
-    ) -> bool {
+    ) {
+        let mut reconnects = self.retrier.reconnects.subscribe();
         let mut backoff = INITIAL_BACKOFF;
         loop {
-            let check = self.retrier.check_stream(&self.stream).await;
-            items.retain(|item| !self.delivery.is_delivered(item.index));
-            if items.is_empty() {
-                return true;
-            }
-            if self.delivery.is_stopped() {
-                return false;
-            }
-            if check != StreamCheck::NoAnswer {
-                if !check.remembers(self.first_publish) {
-                    debug!(
-                        request_id = %request_id,
-                        stream = %self.stream,
-                        ?check,
-                        "not resending: the stream may not recognise a duplicate"
-                    );
-                    return false;
+            let round = async {
+                let next = self.resend_round(request_id, context, items).await;
+                if next.is_continue() {
+                    tokio::time::sleep(backoff).await;
                 }
-                let acks = self.resend_once(request_id, context, items).await;
-                let confirmed: HashSet<usize> = acks.confirmed.into_iter().collect();
-                items.retain(|item| !confirmed.contains(&item.index));
-                if acks.refused || items.is_empty() {
-                    return items.is_empty();
+                next
+            };
+            tokio::select! {
+                next = round => {
+                    if next.is_break() {
+                        return;
+                    }
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
                 }
+                // Whatever the round is waiting for went to the old connection.
+                _ = reconnects.changed() => backoff = INITIAL_BACKOFF,
             }
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(MAX_BACKOFF);
         }
+    }
+
+    async fn resend_round(
+        &self,
+        request_id: &str,
+        context: &'static str,
+        items: &mut Vec<UnconfirmedItem>,
+    ) -> ControlFlow<()> {
+        let check = self.retrier.check_stream(&self.stream).await;
+        items.retain(|item| !self.delivery.is_delivered(item.index));
+        if items.is_empty() || self.delivery.is_stopped() {
+            return ControlFlow::Break(());
+        }
+        if check == StreamCheck::NoAnswer {
+            return ControlFlow::Continue(());
+        }
+        if !check.remembers(self.first_publish) {
+            debug!(
+                request_id = %request_id,
+                stream = %self.stream,
+                ?check,
+                "not resending: the stream may not recognise a duplicate"
+            );
+            return ControlFlow::Break(());
+        }
+        let acks = self.resend_once(request_id, context, items).await;
+        let confirmed: HashSet<usize> = acks.confirmed.into_iter().collect();
+        items.retain(|item| !confirmed.contains(&item.index));
+        if acks.refused || items.is_empty() {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
     }
 
     async fn resend_once(
@@ -418,6 +461,7 @@ impl Resend {
         context: &'static str,
         items: &[UnconfirmedItem],
     ) -> PublishAcks {
+        self.sent.store(true, Ordering::Release);
         let mut acks = PendingAcks::new(request_id, context);
         let sends = stream::iter(items)
             .take_while(|_| ready(!self.delivery.is_stopped()))

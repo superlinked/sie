@@ -3619,6 +3619,10 @@ impl Dispatcher {
                         }
                     }
                 }
+                if let (Some(publisher), Delivery::Nats(message, ..)) = (&self.publisher, delivery)
+                {
+                    publisher.record_ack(message);
+                }
                 match ack(delivery, &self.runtime_state.telemetry).await {
                     Ok(()) => {}
                     Err(e) => {
@@ -7831,6 +7835,7 @@ mod tests {
         let telemetry = crate::observability::metrics::SidecarTelemetry::default();
         let publisher = Arc::new(WorkPublisher::new(
             client.clone(),
+            Default::default(),
             "worker-test",
             telemetry.clone(),
         ));

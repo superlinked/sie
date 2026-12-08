@@ -3376,9 +3376,10 @@ async fn ensure_paths_reconcile_stream_discard_policy_to_new() {
     let nats = NatsHarness::start().await;
     eprintln!("nats: {} (port {})", nats.url, nats.port);
 
-    let (_client, js) = sie_server_sidecar::nats_consumer::connect(&nats.url, None)
-        .await
-        .expect("connect JetStream");
+    let (_client, js) =
+        sie_server_sidecar::nats_consumer::connect(&nats.url, None, Default::default())
+            .await
+            .expect("connect JetStream");
 
     let config = jetstream_worker_config(&nats.url, "discardsmoke", "discard-worker");
 
@@ -3520,9 +3521,10 @@ async fn admitted_work_is_invisible_to_a_sidecar_without_the_admission_fence() {
     let _guard = smoke_test_guard().await;
 
     let nats = NatsHarness::start().await;
-    let (_client, js) = sie_server_sidecar::nats_consumer::connect(&nats.url, None)
-        .await
-        .expect("connect JetStream");
+    let (_client, js) =
+        sie_server_sidecar::nats_consumer::connect(&nats.url, None, Default::default())
+            .await
+            .expect("connect JetStream");
     let config = jetstream_worker_config(&nats.url, "admissionsmoke", "admission-worker");
 
     let older = [

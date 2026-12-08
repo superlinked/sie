@@ -2,13 +2,16 @@
 //! gateway's reply subject.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
-use async_nats::Client;
+use async_nats::jetstream::AckKind;
+use async_nats::{Client, Subject};
+use bytes::Bytes;
 use half::f16;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::ipc_types::{Disposition, ItemOutcome, RawOutput};
 use crate::observability::metrics::{
@@ -19,6 +22,7 @@ use crate::output::{
     build_multivector_payload_with_dtype_and_item_id, build_score_payload,
     build_sparse_payload_with_item_id, l2_normalize_in_place, ShapeError,
 };
+use crate::sent_log::SentLog;
 use crate::work_types::WorkResult;
 
 #[derive(Debug, Error)]
@@ -287,16 +291,55 @@ pub struct PublishResultContext<'a> {
 
 pub struct WorkPublisher {
     client: Client,
+    sent: Arc<SentLog>,
     worker_id: String,
     telemetry: SidecarTelemetry,
 }
 
 impl WorkPublisher {
-    pub fn new(client: Client, worker_id: impl Into<String>, telemetry: SidecarTelemetry) -> Self {
+    pub fn new(
+        client: Client,
+        sent: Arc<SentLog>,
+        worker_id: impl Into<String>,
+        telemetry: SidecarTelemetry,
+    ) -> Self {
         Self {
             client,
+            sent,
             worker_id: worker_id.into(),
             telemetry,
+        }
+    }
+
+    async fn publish_recorded(
+        &self,
+        subject: Subject,
+        payload: Bytes,
+    ) -> Result<(), async_nats::PublishError> {
+        self.sent.record(subject.clone(), payload.clone());
+        self.client.publish(subject, payload).await
+    }
+
+    /// Remember an ACK that is about to be sent. If it is lost with the result,
+    /// the item would run again.
+    pub(crate) fn record_ack(&self, message: &async_nats::jetstream::Message) {
+        if let Some(reply) = &message.reply {
+            self.sent.record(reply.clone(), AckKind::Ack.into());
+        }
+    }
+
+    /// After each reconnect, send what the old connection may have lost.
+    pub async fn resend_lost(&self) {
+        loop {
+            let lost = self.sent.lost().await;
+            let messages = lost.len();
+            for (subject, payload) in lost {
+                if let Err(error) = self.publish_recorded(subject, payload).await {
+                    warn!(error = %error, "failed to resend after a NATS reconnect");
+                    break;
+                }
+            }
+            info!(messages, "resent results and ACKs after a NATS reconnect");
         }
     }
 
@@ -375,8 +418,7 @@ impl WorkPublisher {
                     ResultTransportMode::Single
                 };
                 match self
-                    .client
-                    .publish(reply_subject.to_string(), bytes.into())
+                    .publish_recorded(reply_subject.into(), bytes.into())
                     .await
                 {
                     Ok(()) => self
@@ -424,8 +466,7 @@ impl WorkPublisher {
                     // whole transfer is retried.
                     let envelope_bytes = bytes.len();
                     match self
-                        .client
-                        .publish(reply_subject.to_string(), bytes.into())
+                        .publish_recorded(reply_subject.into(), bytes.into())
                         .await
                     {
                         Ok(()) => {
