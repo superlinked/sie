@@ -782,12 +782,24 @@ def test_job_authority_ignores_comments():
         ("name: ${{ SECRETS['OTHER'] }} # note", False),
         ("secrets: inherit # note", False),
         ("if: secrets.OTHER != '' # note", False),
-        ("# ${{ secrets.OTHER }}", False),
+        ("# ${{ secrets.OTHER }}", True),
+        ("steps:\n      - run: |\n          # ${{ secrets.OTHER }}", False),
         ("environment: pypi # note", False),
         ("permissions: write-all # note", False),
+        ("permissions:\n      contents: # note\n        write", False),
+        ("name: \"${{ format('{0}\n      # b', secrets.OTHER)\n      }}\"", False),
+        ('name: "${{ \\x73ecrets.OTHER }}"', False),
+        ('"\\x65nvironment": pypi', False),
+        ("environment: {name: pypi}", False),
+        ("env: &shared {KEY: value}\n    with: *shared", True),
+        ("env: &shared {KEY: '${{ secrets.OTHER }}'}\n    with: *shared", False),
+        ("env: {KEY: a, KEY: b}", False),
+        ("env: {<<: {KEY: a}}", False),
+        ("env: &loop {KEY: *loop}", False),
+        ("env: [", False),
     ],
 )
-def test_job_authority_reads_expressions_but_not_prose(line, allowed):
+def test_job_authority_reads_yaml_values_but_not_comments(line, allowed):
     workflow = f"on: push\njobs:\n  extra:\n    {line}\n    runs-on: ubuntu-24.04\n"
     assert (contract.workflow_authority_errors({"x.yml": workflow}) == []) is allowed
 

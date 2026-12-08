@@ -12,6 +12,8 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from tools.ci import distributions, release_openapi
 from tools.ci.release_guard import SEED_VERSION, stable_version
 
@@ -324,24 +326,48 @@ def job_permissions(block: str) -> dict[str, str]:
     return {}
 
 
+def workflow_entries(node: yaml.Node, key: str = "") -> list[tuple[str, str]]:
+    """List every key and value as GitHub reads them; a nested value is listed as empty, then its content."""
+    if isinstance(node, yaml.ScalarNode):
+        return [(key, node.value)]
+    entries = [(key, "")]
+    if isinstance(node, yaml.MappingNode):
+        names = [name.value if isinstance(name, yaml.ScalarNode) else None for name, _ in node.value]
+        if None in names or "<<" in names or len(names) != len(set(names)):
+            raise yaml.YAMLError("a mapping has a duplicate, merged or nested key")
+        for name, value in node.value:
+            entries += [("", name.value), *workflow_entries(value, name.value)]
+    else:
+        for value in node.value:
+            entries += workflow_entries(value)
+    return entries
+
+
 def workflow_authority_errors(workflows: dict[str, str]) -> list[str]:
     """Allow environments, secrets and write permissions only in the jobs that need them."""
     errors: list[str] = []
     for path, text in workflows.items():
-        head, _, body = text.partition("\njobs:\n")
         blocks = job_blocks(text)
-        if not blocks or re.findall(r"^  ([^\s#].*)$", body, re.MULTILINE) != [f"{name}:" for name in blocks]:
+        try:
+            root = yaml.compose(text, Loader=yaml.SafeLoader)
+            workflow_entries(root)
+            jobs = next(value for name, value in root.value if name.value == "jobs")
+            scopes = {name.value: workflow_entries(value) for name, value in jobs.value}
+            head = [(name, value) for name, value in root.value if name.value != "jobs"]
+            scopes[""] = workflow_entries(yaml.MappingNode(root.tag, head))
+        except (yaml.YAMLError, AttributeError, StopIteration, RecursionError):
+            errors.append(f"{path} is a workflow this check cannot read")
+            continue
+        lines = re.findall(r"^  ([^\s#].*)$", text.partition("\njobs:\n")[2], re.MULTILINE)
+        if not blocks or lines != [f"{name}:" for name in blocks] or {*blocks, ""} != set(scopes):
             errors.append(f"{path} has a job this check cannot read")
-        for name, block in {"": head, **blocks}.items():
+        for name, entries in scopes.items():
             environment, writes = JOB_AUTHORITY.get((path, name), (None, []))
-            # GitHub evaluates expressions even inside shell comments, so those comments stay.
-            active = re.sub(r"(^|[ \t])#(?!.*(\$\{\{|\}\})).*$", "", block, flags=re.MULTILINE)
-            environments = re.findall(r"^\s+[\"']?environment[\"']?\s*:[ \t]*(.*?)[ \t]*$", active, re.MULTILINE)
-            secrets = set(re.findall(r"\bsecrets\b[^\s})]*", active, re.IGNORECASE))
+            secrets = {use for _, value in entries for use in re.findall(r"\bsecrets\b[^\s})]*", value, re.IGNORECASE)}
             key = {"secrets.PUBLIC_RELEASE_APP_PRIVATE_KEY"}
             if (
-                environments != ([environment] if environment else [])
-                or re.findall(r"([\w-]+)[\"']?\s*:\s*[\"']?write\b", active) != writes
+                [value for field, value in entries if field == "environment"] != ([environment] if environment else [])
+                or [field for field, value in entries if re.match(r"write\b", value)] != writes
                 or secrets != (key if path == RELEASE_WORKFLOW and name in RELEASE_APP_JOBS else set())
             ):
                 errors.append(f"{path}:{name or 'workflow'} uses an environment, secret or write permission not listed")

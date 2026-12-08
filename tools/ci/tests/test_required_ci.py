@@ -272,7 +272,10 @@ def test_policy_exec_does_not_lazily_install_unrelated_tools():
     ]
     assert commands[1][len(prefix) :] == ["python", "tools/ci/check_public_tree.py"]
     # Pytest options cannot skip the release contract here.
-    assert commands[2][len(prefix) :] == ["python", "-m", "tools.ci.check_release_contract"]
+    assert commands[2][len(prefix) :] == [
+        *("uv", "run", "--frozen", "--project", "."),
+        *("python", "-m", "tools.ci.check_release_contract"),
+    ]
     assert commands[3][len(prefix)] == "actionlint"
 
 
