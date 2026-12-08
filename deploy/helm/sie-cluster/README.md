@@ -733,7 +733,7 @@ still read it, so the Secret read limits under [Who holds which
 token](#who-holds-which-token) apply.
 
 The applier reads both token files once, when it starts. After you rotate the
-gateway client token, restart it as step 2 of
+gateway client token, restart it as step 3 of
 [rotating the gateway token](#gateway-token) says. The gateway also reads its
 admin token once, when it starts, and accepts one at a time, so after you
 rotate the gateway admin token, restart the gateway and then the applier:
