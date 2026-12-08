@@ -1454,6 +1454,59 @@ def test_nats_cluster_routes_authenticate(tmp_path: Path) -> None:
     )
 
 
+def nats_spread(docs: list[dict]) -> dict[str, dict]:
+    """Return the NATS pods' spread constraints by topology key, each checked to count those pods."""
+    (nats,) = [doc for doc in docs if doc["kind"] == "StatefulSet" and doc["metadata"]["name"] == "sie-nats"]
+    template = nats["spec"]["template"]
+    constraints = {}
+    for constraint in template["spec"].get("topologySpreadConstraints", []):
+        selector = constraint.pop("labelSelector")["matchLabels"]
+        assert selector
+        assert selector.items() <= template["metadata"]["labels"].items()
+        constraints[constraint.pop("topologyKey")] = constraint
+    return constraints
+
+
+def test_ha_overlay_gives_each_nats_member_its_own_node(tmp_path: Path) -> None:
+    overlay = ("-f", str(ROOT / helm.CHART_DIR / "values-ha.yaml"))
+    zone = {"maxSkew": 1, "whenUnsatisfiable": "ScheduleAnyway"}
+    assert nats_spread(nats_documents(tmp_path, {}, *overlay)) == {
+        "kubernetes.io/hostname": {"maxSkew": 1, "minDomains": 3, "whenUnsatisfiable": "DoNotSchedule"},
+        "topology.kubernetes.io/zone": zone,
+    }
+    # The README's opt-out. The API server refuses minDomains with ScheduleAnyway.
+    readme = (ROOT / helm.CHART_DIR / "README.md").read_text(encoding="utf-8")
+    (opt_out,) = re.findall(r"```yaml\n(nats:\n  podTemplate:\n.*?)```", readme, re.DOTALL)
+    shared = nats_spread(nats_documents(tmp_path, yaml.safe_load(opt_out), *overlay))
+    assert shared["topology.kubernetes.io/zone"] == zone
+    node = shared["kubernetes.io/hostname"]
+    assert node["whenUnsatisfiable"] == "ScheduleAnyway"
+    assert node.get("minDomains") is None
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        ({}, None),
+        ({"configStore": {"enabled": True}}, {"fsGroup": 1000}),
+        (
+            {"configStore": {"enabled": True}, "podSecurityContext": {"runAsNonRoot": True}},
+            {"runAsNonRoot": True, "fsGroup": 1000},
+        ),
+        ({"configStore": {"enabled": True}, "podSecurityContext": {"fsGroup": 2000}}, {"fsGroup": 2000}),
+        ({"configStore": {"enabled": True}, "podSecurityContext": {"fsGroup": None}}, {"fsGroup": None}),
+        ({"podSecurityContext": {"runAsNonRoot": True}}, {"runAsNonRoot": True}),
+    ],
+)
+def test_config_store_volume_is_writable_by_the_config_image(
+    tmp_path: Path, config: dict, expected: dict | None
+) -> None:
+    result = render_template(tmp_path, {"config": config}, "templates/config-deployment.yaml")
+    assert result.returncode == 0, result.stderr
+    (deployment,) = [doc for doc in yaml.safe_load_all(result.stdout) if doc]
+    assert deployment["spec"]["template"]["spec"].get("securityContext") == expected
+
+
 @pytest.mark.parametrize(
     ("values", "extra"),
     [
