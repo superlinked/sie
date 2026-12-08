@@ -464,9 +464,8 @@ true
 {{- end }}
 
 {{/*
-Secret holding the gateway client tokens, which worker sidecars present to the
-gateway: gateway.auth.tokenSecretName when set, otherwise the chart-generated
-Secret, otherwise empty.
+Secret holding the gateway client tokens: gateway.auth.tokenSecretName when
+set, otherwise the chart-generated Secret, otherwise empty.
 */}}
 {{- define "sie-cluster.gateway.tokenSecretName" -}}
 {{- $name := dig "tokenSecretName" "" (.Values.gateway.auth | default dict) -}}
@@ -474,6 +473,27 @@ Secret, otherwise empty.
 {{- $name -}}
 {{- else if include "sie-cluster.gateway.generatesToken" . -}}
 {{- include "sie-cluster.gateway.generatedTokenSecretName" . -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+secretKeyRef name and key of the gateway token the worker sidecars present:
+workers.common.workerSidecar.gatewayToken when its existingSecretName is set,
+otherwise the gateway client-token Secret, otherwise empty.
+*/}}
+{{- define "sie-cluster.workerSidecar.gatewayTokenRef" -}}
+{{- $token := .Values.workers.common.workerSidecar.gatewayToken | default dict -}}
+{{- $name := trim (toString (default "" $token.existingSecretName)) -}}
+{{- $key := trim (toString (default "" $token.secretKey)) -}}
+{{- if and $name (not $key) -}}
+{{- fail "workers.common.workerSidecar.gatewayToken.secretKey is empty. Set it to the key of workers.common.workerSidecar.gatewayToken.existingSecretName that holds the gateway token the worker sidecars present." -}}
+{{- end -}}
+{{- if $name -}}
+name: {{ $name | quote }}
+key: {{ $key | quote }}
+{{- else if include "sie-cluster.gateway.tokenSecretName" . -}}
+name: {{ include "sie-cluster.gateway.tokenSecretName" . }}
+key: {{ include "sie-cluster.gateway.tokenSecretKey" . }}
 {{- end -}}
 {{- end }}
 
@@ -1185,9 +1205,9 @@ two-step upgrade and needs workers.auth.enabled.
 
 {{/*
 Validation: the worker token and every gateway client credential (the gateway
-client token, gateway.extraEnv token Secrets, and the MCP edge cluster API
-key) are kept apart from the other known credential keys listed in
-sie-cluster.wiredSecretKeys. A client or worker token that is also another
+client token, gateway.extraEnv token Secrets, the MCP edge cluster API key, and
+the placement applier and worker sidecar tokens) are kept apart from the other
+known credential keys listed in sie-cluster.wiredSecretKeys. A client or worker token that is also another
 credential's Secret key hands that credential to every holder of the token:
 API clients, worker sidecars, the MCP edge, or the worker containers that run
 model code. Gateway client credentials may share a key with each other.
@@ -1414,6 +1434,12 @@ token-separation check and the upstream-key collision check read this list.
 {{- if trim (toString (default "" $applierToken.secretKey)) -}}
 {{- $keys = append $keys (dict "owner" "placementApplier.clientToken.existingSecretName" "name" "placement applier client token" "ref" (include "sie-cluster.secretKeyRef" (dict "name" . "key" $applierToken.secretKey "nameField" "placementApplier.clientToken.existingSecretName" "keyField" "placementApplier.clientToken.secretKey")) "role" "gateway-client") -}}
 {{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $sidecarToken := $root.Values.workers.common.workerSidecar.gatewayToken | default dict -}}
+{{- with trim (toString (default "" $sidecarToken.existingSecretName)) -}}
+{{- if trim (toString (default "" $sidecarToken.secretKey)) -}}
+{{- $keys = append $keys (dict "owner" "workers.common.workerSidecar.gatewayToken.existingSecretName" "name" "worker sidecar gateway token" "ref" (include "sie-cluster.secretKeyRef" (dict "name" . "key" $sidecarToken.secretKey "nameField" "workers.common.workerSidecar.gatewayToken.existingSecretName" "keyField" "workers.common.workerSidecar.gatewayToken.secretKey")) "role" "gateway-client") -}}
 {{- end -}}
 {{- end -}}
 {{- $tls := include "sie-cluster.ingressTlsConfig" $root | fromYaml -}}
