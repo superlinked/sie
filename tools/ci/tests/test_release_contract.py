@@ -534,15 +534,58 @@ def test_recovery_cannot_read_the_release_app_credentials(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("reply", "gh_status", "expected"),
-    [("true", 0, "approved=true\n"), ("false", 0, "approved=false\n"), ("", 0, None), ("true", 1, None)],
+    ("reply", "gh_status", "expected"), [("false", 0, "hold=false\n"), ("", 0, ""), ("true", 1, "")]
 )
 def test_release_pr_hold_reads_the_review_decision_or_fails(tmp_path, reply, gh_status, expected):
     step = contract.RELEASE_PR_HOLD_STEP
     result, call, output = run_workflow_step(tmp_path, step, gh_reply=reply, gh_status=gh_status)
     assert "--state open --head release-please--branches--main" in call
-    assert (result.returncode == 0) is (expected is not None)
-    assert output == (expected or "")
+    assert (result.returncode == 0) is bool(expected)
+    assert output == expected
+
+
+@pytest.mark.parametrize(
+    ("landed", "hold"),
+    [
+        ([], "true"),
+        (["fix(sdk): correct a value", "docs: say what BREAKING CHANGE: means"], "true"),
+        (["feat(sdk)!: remove a call", "fix: later"], "false"),
+        (["refactor!: rename"], "false"),
+        (["feat: change\n\nBREAKING CHANGE: the default differs"], "false"),
+        (["feat: change\n\nBREAKING-CHANGE: the default differs"], "false"),
+    ],
+)
+def test_approved_release_pr_is_refreshed_only_for_a_later_breaking_change(tmp_path, landed, hold):
+    work, remote, fake_bin, output = (tmp_path / name for name in ("work", "remote.git", "bin", "output"))
+    fake_bin.mkdir()
+    (fake_bin / "gh").write_text("#!/usr/bin/env bash\necho true\n")
+    (fake_bin / "gh").chmod(0o755)
+    env = {
+        **os.environ,
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GITHUB_OUTPUT": str(output),
+        "GITHUB_REPOSITORY": "owner/repo",
+        "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+    }
+
+    def git(*args):
+        command = ["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", *args]
+        subprocess.run(command, cwd=work, env=env, check=True, capture_output=True)  # noqa: S603
+
+    work.mkdir()
+    git("init", "-q", "-b", "main")
+    git("commit", "-q", "--allow-empty", "-m", "feat!: already in the release PR")
+    git("checkout", "-q", "-b", "release-please--branches--main")
+    git("commit", "-q", "--allow-empty", "-m", "chore(main): release 0.12.0")
+    git("clone", "-q", "--bare", ".", str(remote))
+    git("remote", "add", "origin", str(remote))
+    git("checkout", "-q", "main")
+    for message in landed:
+        git("commit", "-q", "--allow-empty", "-m", message)
+    command = ["bash", "-c", textwrap.dedent(contract.RELEASE_PR_HOLD_STEP.partition("run: |\n")[2])]
+    subprocess.run(command, cwd=work, env=env, check=True, capture_output=True)  # noqa: S603
+    assert output.read_text() == f"hold={hold}\n"
 
 
 def test_authoring_no_longer_assumes_release_sha_is_push_sha():

@@ -596,7 +596,7 @@ RELEASE_PR_UPDATE_STEP = """\
 """
 RELEASE_PR_HOLD_STEP = """\
       - id: release-pr
-        name: Leave an approved release pull request unchanged
+        name: Leave an approved release PR unchanged unless a breaking change landed
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
@@ -605,7 +605,17 @@ RELEASE_PR_HOLD_STEP = """\
             --json isCrossRepository,reviewDecision \\
             --jq 'any(.[]; (.isCrossRepository | not) and .reviewDecision == "APPROVED")')"
           [[ "$approved" == true || "$approved" == false ]]
-          echo "approved=$approved" >> "$GITHUB_OUTPUT"
+          if [ "$approved" = true ]; then
+            git fetch --quiet origin refs/heads/release-please--branches--main
+            base="$(git merge-base HEAD FETCH_HEAD)"
+            breaking="$(git log --format=%h -E --grep='^[A-Za-z]+(\\([^)]*\\))?!:' \\
+              --grep='^BREAKING[ -]CHANGE:' "$base..HEAD")"
+            if [ -n "$breaking" ]; then
+              echo "::notice::Refreshing the approved release PR, because a breaking change can raise its version."
+              approved=false
+            fi
+          fi
+          echo "hold=$approved" >> "$GITHUB_OUTPUT"
 """
 
 
@@ -805,9 +815,9 @@ def release_app_errors() -> list[str]:
         errors.append("stock release-please must preflight the genuine 0.7.3 seed")
     if (
         RELEASE_PR_HOLD_STEP not in block.partition("        uses: googleapis/release-please-action@")[0]
-        or "skip-github-pull-request: ${{ steps.release-pr.outputs.approved }}" not in block
+        or "skip-github-pull-request: ${{ steps.release-pr.outputs.hold }}" not in block
     ):
-        errors.append("release-please must leave an approved release pull request unchanged")
+        errors.append("release-please must leave an approved release PR unchanged unless a breaking change landed")
     return errors
 
 

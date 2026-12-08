@@ -92,7 +92,7 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: python3 tools/ci/release_guard.py seed
       - id: release-pr
-        name: Leave an approved release pull request unchanged
+        name: Leave an approved release PR unchanged unless a breaking change landed
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
@@ -101,7 +101,17 @@ jobs:
             --json isCrossRepository,reviewDecision \
             --jq 'any(.[]; (.isCrossRepository | not) and .reviewDecision == "APPROVED")')"
           [[ "$approved" == true || "$approved" == false ]]
-          echo "approved=$approved" >> "$GITHUB_OUTPUT"
+          if [ "$approved" = true ]; then
+            git fetch --quiet origin refs/heads/release-please--branches--main
+            base="$(git merge-base HEAD FETCH_HEAD)"
+            breaking="$(git log --format=%h -E --grep='^[A-Za-z]+(\([^)]*\))?!:' \
+              --grep='^BREAKING[ -]CHANGE:' "$base..HEAD")"
+            if [ -n "$breaking" ]; then
+              echo "::notice::Refreshing the approved release PR, because a breaking change can raise its version."
+              approved=false
+            fi
+          fi
+          echo "hold=$approved" >> "$GITHUB_OUTPUT"
       - id: release
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5
         with:
@@ -109,7 +119,7 @@ jobs:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
           skip-github-release: ${{ steps.seed.outputs.at_seed }}
-          skip-github-pull-request: ${{ steps.release-pr.outputs.approved }}
+          skip-github-pull-request: ${{ steps.release-pr.outputs.hold }}
       - id: release-pr-base
         name: Record the release PR commit that needs refreshed locks
         if: steps.release.outputs.prs != '' && steps.release.outputs.prs != '[]'

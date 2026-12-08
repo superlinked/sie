@@ -431,11 +431,17 @@ while the new package's first upload or trusted-publisher setup is incomplete.
 
 Each push to `main` refreshes the open release PR, which restarts its checks. Approving
 the release PR stops that: while it is approved, pushes leave it unchanged, so its
-checks can finish and it can be merged. Approve it only after the newest push run ends:
-a refresh that has already started still pushes its lock commit, which dismisses the
-approval, because the PR cannot pass CI without it. To refresh an approved PR, dismiss
-the approval; the next push, or a rerun of the newest push run, updates it. Commits that land after the last refresh are part of the release but not
-of its changelog.
+checks can finish and it can be merged. Two cases still change an approved PR and
+dismiss its approval:
+
+- A breaking change lands on `main`. It can raise the version, so the PR is refreshed.
+- A refresh had already started. It still pushes its lock commit, because the PR cannot
+  pass CI without it. Approve only after the newest push run ends.
+
+To refresh an approved PR yourself, dismiss the approval; the next push, or a rerun of
+the newest push run, updates it. Other commits that land after the last refresh are part
+of the release but not of its changelog. Before merging, check that no push run is still
+in progress: a breaking change that lands just before the merge may not be in the PR yet.
 
 Merge any automation repair through normal review and CI. The manual entrypoint below
 only recovers failed publication; it does not refresh release PRs.
