@@ -4287,8 +4287,8 @@ class _SyncJobs(_SyncNamespace):
     def results(self, job_id: str) -> JobResults:
         """Retrieve a terminal job's chunk refs and decode the per-item results.
 
-        Reads every chunk that published a TTL'd payload-store ref (local path
-        or http(s) URL in the POC) and unpacks the msgpack ``WorkResult`` array;
+        Reads every chunk that published a TTL'd payload-store ref (an
+        http(s) URL) and unpacks the msgpack ``WorkResult`` array;
         dense embeddings decode to numpy arrays (like :meth:`encode`). A
         ``failed`` chunk still carries a ref with its SUCCESSFUL siblings (which
         are billed) plus the per-item failures, so those refs are read too — only
@@ -4410,32 +4410,31 @@ class _SyncJobs(_SyncNamespace):
             time.sleep(poll_s)
 
     def _read_ref(self, ref: str) -> bytes:
-        """Retrieve a chunk's payload-store ref (local path or http(s) URL, POC).
+        """Retrieve a chunk's payload-store ref, which must be an http(s) URL.
 
-        http(s) refs are fetched without the client's ``Authorization`` header.
+        The server chooses the ref, so any other value is refused: a path would
+        make the client open a local file of the server's choosing. Refs are
+        fetched without the client's ``Authorization`` header.
         An exact gateway-origin capability ref receives the configured edge
         headers (for example Modal proxy auth); external refs remain bare. Ref
         redirects are never followed, so neither credential can reach a redirect
         target.
         """
-        if ref.startswith(("http://", "https://")):
-            headers = {"Accept": "application/octet-stream"}
-            if self._c._base_url_headers and request_matches_base_url_origin(self._c._base_url, ref):
-                headers.update(self._c._base_url_headers)
-            response = httpx.get(
-                ref,
-                headers=headers,
-                timeout=self._c._client.timeout,
-                follow_redirects=False,
-            )
-            if response.status_code >= HTTP_CLIENT_ERROR:
-                handle_error(response)
-            return response.content
-        path = Path(ref)
-        if path.exists():
-            return path.read_bytes()
-        msg = f"cannot retrieve payload-store ref {ref!r} (POC reads local-path and http(s) refs)"
-        raise RequestError(msg, code="bad_ref", status_code=400)
+        if not ref.startswith(("http://", "https://")):
+            msg = f"cannot retrieve payload-store ref {ref!r} (the SDK reads http(s) refs)"
+            raise RequestError(msg, code="bad_ref", status_code=400)
+        headers = {"Accept": "application/octet-stream"}
+        if self._c._base_url_headers and request_matches_base_url_origin(self._c._base_url, ref):
+            headers.update(self._c._base_url_headers)
+        response = httpx.get(
+            ref,
+            headers=headers,
+            timeout=self._c._client.timeout,
+            follow_redirects=False,
+        )
+        if response.status_code >= HTTP_CLIENT_ERROR:
+            handle_error(response)
+        return response.content
 
 
 class _SyncConnections(_SyncNamespace):

@@ -3891,32 +3891,31 @@ class _AsyncJobs(_AsyncNamespace):
             await asyncio.sleep(poll_s)
 
     async def _read_ref(self, ref: str) -> bytes:
-        """Retrieve a chunk's payload-store ref (local path or http(s) URL, POC).
+        """Retrieve a chunk's payload-store ref, which must be an http(s) URL.
 
-        http(s) refs are fetched without the client's ``Authorization`` header.
+        The server chooses the ref, so any other value is refused: a path would
+        make the client open a local file of the server's choosing. Refs are
+        fetched without the client's ``Authorization`` header.
         An exact gateway-origin capability ref receives the configured edge
         headers (for example Modal proxy auth); external refs remain bare. Ref
         redirects are never followed, so neither credential can reach a redirect
         target.
         """
-        if ref.startswith(("http://", "https://")):
-            timeout = aiohttp.ClientTimeout(total=self._c._timeout)
-            headers = {"Accept": "application/octet-stream"}
-            if self._c._base_url_headers and request_matches_base_url_origin(self._c._base_url, ref):
-                headers.update(self._c._base_url_headers)
-            async with (
-                aiohttp.ClientSession(timeout=timeout) as session,
-                session.get(ref, headers=headers, allow_redirects=False) as resp,
-            ):
-                response = _AioResponse(resp.status, await resp.read(), resp.headers)
-            if response.status_code >= HTTP_CLIENT_ERROR:
-                handle_error(response)
-            return response.content
-        path = Path(ref)
-        if await asyncio.to_thread(path.exists):
-            return await asyncio.to_thread(path.read_bytes)
-        msg = f"cannot retrieve payload-store ref {ref!r} (POC reads local-path and http(s) refs)"
-        raise RequestError(msg, code="bad_ref", status_code=400)
+        if not ref.startswith(("http://", "https://")):
+            msg = f"cannot retrieve payload-store ref {ref!r} (the SDK reads http(s) refs)"
+            raise RequestError(msg, code="bad_ref", status_code=400)
+        timeout = aiohttp.ClientTimeout(total=self._c._timeout)
+        headers = {"Accept": "application/octet-stream"}
+        if self._c._base_url_headers and request_matches_base_url_origin(self._c._base_url, ref):
+            headers.update(self._c._base_url_headers)
+        async with (
+            aiohttp.ClientSession(timeout=timeout) as session,
+            session.get(ref, headers=headers, allow_redirects=False) as resp,
+        ):
+            response = _AioResponse(resp.status, await resp.read(), resp.headers)
+        if response.status_code >= HTTP_CLIENT_ERROR:
+            handle_error(response)
+        return response.content
 
 
 class _AsyncConnections(_AsyncNamespace):
