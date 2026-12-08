@@ -1119,6 +1119,25 @@ def test_native_audio_asset_matches_downstream_browser_download_contract() -> No
     assert contract.audio_release_errors() == []
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ('f"a-{AUDIO_PREP_VERSION}.whl"', "a-1.2.3.whl"),
+        ('"a-{AUDIO_PREP_VERSION}.whl"', "a-{AUDIO_PREP_VERSION}.whl"),
+        ('"a-1.2.3.whl"', "a-1.2.3.whl"),
+    ],
+)
+def test_native_audio_filename_is_read_as_python_reads_it(tmp_path, monkeypatch, value, expected):
+    package = tmp_path / "packages/sie_audio_prep"
+    package.mkdir(parents=True)
+    (package / "build_wheel.py").write_text(
+        'AUDIO_PREP_VERSION = "1.2.3"  # x-release-please-version\n'
+        f'AUDIO_WHEEL_COMPATIBILITY = "manylinux_2_28"\nAUDIO_WHEEL_FILENAME = {value}\n'
+    )
+    monkeypatch.setattr(contract, "ROOT", tmp_path)
+    assert contract.audio_release_contract()[:2] == ("1.2.3", expected)
+
+
 @pytest.mark.parametrize("suffix", [' + "x"', ' "x"', ".lower()"])
 @pytest.mark.parametrize("name", ["AUDIO_PREP_VERSION", "AUDIO_WHEEL_FILENAME"])
 def test_native_audio_constants_must_be_plain_strings(tmp_path, monkeypatch, name, suffix):

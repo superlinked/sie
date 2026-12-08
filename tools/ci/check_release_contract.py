@@ -1083,12 +1083,16 @@ def release_app_errors() -> list[str]:
 
 def audio_release_contract() -> tuple[str, str, str]:
     source = (ROOT / "packages/sie_audio_prep/build_wheel.py").read_text()
-    constants = dict(re.findall(r'^([A-Z_]+) = f?"([^"\\]*)"(?:  #.*)?$', source, re.MULTILINE))
+    constants: dict[str, str] = {}
+    for name, prefix, value in re.findall(r'^([A-Z_]+) = (f?)"([^"\\]*)"(?:  #.*)?$', source, re.MULTILINE):
+        constants[name] = (
+            re.sub(r"\{(\w+)\}", lambda field: constants.get(field[1], field[0]), value) if prefix else value
+        )
     for name in ("AUDIO_PREP_VERSION", "AUDIO_WHEEL_COMPATIBILITY", "AUDIO_WHEEL_FILENAME"):
         if name not in constants:
             raise ValueError(f"build_wheel.py must assign {name} one plain double-quoted string")
     version = constants["AUDIO_PREP_VERSION"]
-    filename = re.sub(r"\{(\w+)\}", lambda name: constants[name[1]], constants["AUDIO_WHEEL_FILENAME"])
+    filename = constants["AUDIO_WHEEL_FILENAME"]
     url = f"https://github.com/superlinked/sie/releases/download/v{version}/{filename}"
     return version, filename, url
 
