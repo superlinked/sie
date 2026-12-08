@@ -481,10 +481,13 @@ bot: the pinned version rewrites most of the file. Refresh the locks in an ordin
 with the pinned tools:
 
 ```bash
-mise exec -- uv lock --project .
+mise exec -- uv lock --project . --upgrade-package sie-sdk
 mise exec -- pnpm install --lockfile-only
 mise exec -- cargo metadata --format-version 1 > /dev/null
 ```
+
+A plain `uv lock` keeps a newer format while the dependencies are unchanged. Naming a
+workspace package makes uv write the file again, and keeps the other locked versions.
 
 Review and merge that PR. Its push run refreshes the release PR again. A package that
 joins the release train must also start at the current released version; any other
