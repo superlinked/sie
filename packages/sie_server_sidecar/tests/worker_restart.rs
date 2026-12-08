@@ -74,6 +74,8 @@ struct Faults {
     echo_hash: AtomicBool,
     /// Never answer a ping.
     hang_pings: AtomicBool,
+    /// Set `hang_pings` at the next `ReplaceModelConfigs`.
+    hang_pings_after_replace: AtomicBool,
     /// Report these models as unsupported after a `ReplaceModelConfigs`.
     unsupported: Mutex<Vec<String>>,
 }
@@ -182,6 +184,12 @@ async fn serve(
                         *drops -= 1;
                         return;
                     }
+                }
+                if faults
+                    .hang_pings_after_replace
+                    .swap(false, Ordering::AcqRel)
+                {
+                    faults.hang_pings.store(true, Ordering::Release);
                 }
                 let mut registry = registry.lock().unwrap();
                 registry.replaces += 1;
@@ -533,6 +541,31 @@ async fn worker_replaced_during_a_restore_is_not_ready_until_the_next_one() {
     assert_eq!(pool.ready_child_count(), 0, "ready without its configs");
     pool.restore_replaced_children().await;
     assert_eq!(worker.models(), ["a", "b"]);
+    assert_eq!(pool.ready_child_count(), 1);
+}
+
+#[tokio::test]
+async fn restore_is_not_complete_until_the_worker_answers_after_it() {
+    let dir = socket_dir();
+    let socket = dir.path().join("ipc.sock");
+    let mut worker = FakeWorker::start(socket.clone(), true);
+    let pool = pool(&[socket]);
+    pool.replace_model_configs(export(&["a"])).await.unwrap();
+
+    worker.kill().await;
+    worker.boot();
+    pool.ping_all(0.0).await;
+    let faults = Arc::clone(&worker.faults);
+    faults
+        .hang_pings_after_replace
+        .store(true, Ordering::Release);
+    pool.restore_replaced_children().await;
+    assert_eq!(worker.replaces(), 1);
+    assert_eq!(pool.ready_child_count(), 0);
+
+    faults.hang_pings.store(false, Ordering::Release);
+    pool.ping_all(0.0).await;
+    pool.restore_replaced_children().await;
     assert_eq!(pool.ready_child_count(), 1);
 }
 

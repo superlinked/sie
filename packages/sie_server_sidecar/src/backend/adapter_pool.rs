@@ -152,7 +152,7 @@ impl ChildInstance {
 fn process_replaced(during: &str) -> IpcError {
     IpcError::Io(std::io::Error::new(
         std::io::ErrorKind::ConnectionReset,
-        format!("worker process was replaced during a config {during}"),
+        format!("worker process may have been replaced during a config {during}"),
     ))
 }
 
@@ -415,10 +415,18 @@ impl AdapterWorkerPool {
     async fn identify_child(&self, child: &AdapterWorkerChild) -> String {
         // A worker that is slow to answer keeps its identity. Failing the apply
         // instead would hold up its siblings for as long as it is slow.
-        if let Ok(result) = tokio::time::timeout(IDENTIFY_TIMEOUT, child.ipc.ping(0.0)).await {
-            self.observe_ping(child, &result).await;
-        }
+        self.answering_instance(child).await;
         child.instance().seen.clone().unwrap_or_default()
+    }
+
+    /// Identity of the process that answers now, or `None` if none does.
+    async fn answering_instance(&self, child: &AdapterWorkerChild) -> Option<String> {
+        let result = tokio::time::timeout(IDENTIFY_TIMEOUT, child.ipc.ping(0.0))
+            .await
+            .ok()?;
+        self.observe_ping(child, &result).await;
+        result.ok()?;
+        child.instance().seen.clone()
     }
 
     /// Wait for a heartbeat answered by a process that lacks the pool's
@@ -505,8 +513,9 @@ impl AdapterWorkerPool {
                 configs.bundle_config_hash
             )));
         }
-        // The hash does not prove this: a worker may echo the requested one.
-        if self.identify_child(child).await != instance {
+        // The hash does not prove that one process received everything: a
+        // worker may echo the requested one.
+        if self.answering_instance(child).await.as_ref() != Some(&instance) {
             return Err(process_replaced("restore"));
         }
         {
