@@ -19,7 +19,7 @@ use tracing::{debug, info, warn};
 
 use crate::backend::python_ipc::map_ipc_error;
 use crate::backend::{BackendError, InferenceBackend};
-use crate::ipc_client::{IpcClient, IpcError};
+use crate::ipc_client::{is_connect_backlog_full, IpcClient, IpcError};
 use crate::ipc_types::{
     ApplyModelConfigRequest, ApplyModelConfigResponse, BatchOutcome, DrainResponse,
     EnsureModelReadyResponse, GenerateEvent, NumericalAdmissionObservation,
@@ -124,6 +124,9 @@ struct ChildInstance {
     /// Pings that failed at the transport. With the client's count of broken
     /// calls, stands in for the identity of a worker that reports none.
     lost_pings: u64,
+    /// The last ping failed at the transport, so the next process to answer
+    /// may be a new one.
+    unreachable: bool,
     /// The process has its configs back but not its pins.
     pins_due: bool,
 }
@@ -364,8 +367,12 @@ impl AdapterWorkerPool {
                 format!("unreported-{}-{broken_calls}", child.instance().lost_pings)
             }
             Ok(resp) => resp.runtime_instance_id.clone(),
-            Err(IpcError::Io(_)) => {
-                child.instance().lost_pings += 1;
+            Err(e @ IpcError::Io(_)) if !is_connect_backlog_full(e) => {
+                {
+                    let mut instance = child.instance();
+                    instance.lost_pings += 1;
+                    instance.unreachable = true;
+                }
                 // The other idle connections lead to the same dead process.
                 // Each would cost a later ping one attempt.
                 child.ipc.reset().await;
@@ -373,7 +380,11 @@ impl AdapterWorkerPool {
             }
             Err(_) => return,
         };
-        let previous = child.instance().seen.replace(seen.clone());
+        let previous = {
+            let mut instance = child.instance();
+            instance.unreachable = false;
+            instance.seen.replace(seen.clone())
+        };
         if previous.as_ref() == Some(&seen) {
             return;
         }
@@ -1109,12 +1120,15 @@ impl AdapterWorkerPool {
         }
     }
 
-    /// A child whose process was replaced would run the configs of its image.
+    /// A child whose process was replaced would run the configs of its image,
+    /// and a model load it starts would hold up the restore.
     fn ensure_child_configured(&self, child: &AdapterWorkerChild) -> Result<(), IpcError> {
         self.ensure_not_config_quarantined()?;
-        if child.lost_configs() {
+        let instance = child.instance();
+        if instance.lost_configs() || (instance.unreachable && instance.configured.is_some()) {
             return Err(IpcError::Server(
-                "adapter worker process was replaced; its configs are not restored yet".to_string(),
+                "adapter worker process is down or was replaced; its configs are not restored yet"
+                    .to_string(),
             ));
         }
         Ok(())

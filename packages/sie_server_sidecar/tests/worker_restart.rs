@@ -542,14 +542,20 @@ async fn replaced_worker_gets_no_inference_before_its_configs() {
     pool.replace_model_configs(export(&["a"])).await.unwrap();
 
     worker.kill().await;
-    worker.boot();
     pool.ping_all(0.0).await;
-    // The fake worker panics on this method, so the call must not reach it.
-    let error = pool
-        .ensure_model_ready_on_placed_child("a")
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("not restored yet"), "{error}");
+    worker.boot();
+    for what in ["before a ping saw the new process", "before the restore"] {
+        // The fake worker panics on this method, so the call must not reach it.
+        let error = pool
+            .ensure_model_ready_on_placed_child("a")
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("not restored yet"),
+            "{what}: {error}"
+        );
+        pool.ping_all(0.0).await;
+    }
 }
 
 #[tokio::test]

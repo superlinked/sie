@@ -118,6 +118,11 @@ fn is_transport_error(e: &IpcError) -> bool {
     }
 }
 
+/// A live process refused a connection because its listen queue is full.
+pub(crate) fn is_connect_backlog_full(e: &IpcError) -> bool {
+    matches!(e, IpcError::Io(io_err) if io_err.kind() == std::io::ErrorKind::WouldBlock)
+}
+
 fn generate_frame_timeout() -> Duration {
     let secs = std::env::var("SIE_GENERATE_IPC_FRAME_TIMEOUT_S")
         .ok()
@@ -617,6 +622,12 @@ impl IpcClient {
         self.pool.reset_idle();
     }
 
+    fn count_broken_call(&self, e: &IpcError) {
+        if !is_connect_backlog_full(e) {
+            self.transport_errors.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
     /// Calls whose connection broke, including those that a retry completed.
     pub fn transport_errors(&self) -> u64 {
         self.transport_errors.load(Ordering::Acquire)
@@ -709,7 +720,7 @@ impl IpcClient {
                     Ok(v)
                 }
                 Err(e) if is_transport_error(&e) => {
-                    self.transport_errors.fetch_add(1, Ordering::AcqRel);
+                    self.count_broken_call(&e);
                     info!(
                         method,
                         error = %ErrChain(&e),
@@ -773,7 +784,7 @@ impl IpcClient {
                 Ok(v)
             }
             Err(e) if is_transport_error(&e) => {
-                self.transport_errors.fetch_add(1, Ordering::AcqRel);
+                self.count_broken_call(&e);
                 info!(
                     method,
                     slot = slot_guard.slot_mut().id,
