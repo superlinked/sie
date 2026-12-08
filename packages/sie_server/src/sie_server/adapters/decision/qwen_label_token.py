@@ -306,7 +306,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         calibration: dict[str, dict[str, float]] | None = None,
         linear: str = "bf16",
         max_prompt_tokens: int | None = None,
-        max_seq_length: int = 512,
+        max_seq_length: int | None = None,
         max_forward_tokens: int = 2048,
         reuse_prefix: bool = True,
         graph_tokens: Sequence[int] = (),
@@ -335,6 +335,8 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
                 raise ValueError(f"max_loaded_loras must be between 1 and {MAX_LORA_SLOTS}")
             if type(lora_rank) is not int or not 1 <= lora_rank <= 64:
                 raise ValueError("lora_rank must be between 1 and 64")
+        if max_seq_length is None:
+            max_seq_length = 512
         if type(max_seq_length) is not int or not 1 <= max_seq_length <= 16384:
             raise ValueError("max_seq_length must be between 1 and 16384")
         if type(max_forward_tokens) is not int or not max_seq_length <= max_forward_tokens <= MAX_ITEM_TOKENS:

@@ -223,7 +223,7 @@ class QwenDecisionAdapter(DecisionBatchAdapter):
         model_name_or_path: str | Path,
         *,
         decision_format: str,
-        max_seq_length: int = 8192,
+        max_seq_length: int | None = None,
         max_forward_tokens: int = 16384,
         compute_precision: ComputePrecision = "bfloat16",
         packed: bool | None = None,
@@ -237,6 +237,8 @@ class QwenDecisionAdapter(DecisionBatchAdapter):
             raise ValueError("Qwen decisions require bfloat16 or float32")
         if packed is not None and type(packed) is not bool:
             raise ValueError("packed must be a boolean or None")
+        if max_seq_length is None:
+            max_seq_length = 8192
         if type(max_seq_length) is not int or not 1 <= max_seq_length <= 16384:
             raise ValueError("Qwen decision max_seq_length must be between 1 and 16384")
         if type(max_forward_tokens) is not int or not max_seq_length <= max_forward_tokens <= MAX_ITEM_TOKENS:
