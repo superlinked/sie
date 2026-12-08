@@ -505,3 +505,48 @@ def test_ensure_weights_cached_restores_a_dependency_offline_from_the_cluster_ca
     backbone = local / "models--acme--backbone"
     assert (backbone / "snapshots" / backbone_revision / "spm.model").read_bytes() == b"sp"
     assert (backbone / "refs" / "main").read_text() == backbone_revision
+
+
+@pytest.mark.parametrize(
+    ("options", "fetched"),
+    [
+        ({"preload_loras": ["a", "b"]}, [("acme/a", "a" * 40), ("acme/b", None)]),
+        ({"preload_loras": []}, []),
+        ({}, []),
+    ],
+)
+def test_ensure_weights_cached_fetches_the_loras_that_load_with_the_model(options: dict, fetched: list) -> None:
+    config = ModelConfig.model_validate(
+        {
+            "sie_id": "acme/policy",
+            "hf_id": "acme/policy",
+            "tasks": {"extract": {}},
+            "profiles": {
+                "default": {
+                    "max_batch_tokens": 8192,
+                    "adapter_path": "sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter",
+                    "adapter_options": {
+                        "loadtime": {
+                            "lora_paths": {
+                                "a": {"id": "acme/a", "revision": "a" * 40},
+                                "b": "acme/b",
+                                "c": "acme/c",
+                            },
+                            **options,
+                        }
+                    },
+                }
+            },
+        }
+    )
+    loader = ModelLoader(preprocessor_registry=MagicMock(), postprocessor_registry=MagicMock(), all_configs={})
+    try:
+        with (
+            patch("sie_sdk.cache.ensure_model_cached"),
+            patch("sie_server.core.model_loader.resolve_lora_source") as resolve,
+        ):
+            loader.ensure_weights_cached(config)
+    finally:
+        loader.shutdown()
+
+    assert [tuple(call.args) for call in resolve.call_args_list] == fetched
