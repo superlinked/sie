@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import sys
+import time
 import wave
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -15,7 +16,9 @@ from typing import Any, ClassVar
 
 import numpy as np
 import pytest
+import spacy
 import torch
+from misaki import en as misaki_en
 from sie_sdk.bundle_utils import match_bundle_models
 from sie_server.adapters._cuda_graphs import RECORDING_LOCK
 from sie_server.adapters.kokoro import adapter as kokoro_adapter
@@ -755,6 +758,7 @@ def test_a_token_longer_than_one_pass_is_read_in_pieces(monkeypatch: pytest.Monk
     speaker.model.device = "cpu"  # ty: ignore[unresolved-attribute]
     speaker.g2p = lambda text: ("", [_token(long_phonemes, space=False)])
     speaker.fallback = SimpleNamespace(prefetch=lambda texts: None)
+    speaker.subtokenize = misaki_en.subtokenize
     speaker._voices = {"voice": torch.zeros(pipeline.MAX_PHONEMES, 1, 4)}
 
     results = list(speaker("text", "voice"))
@@ -771,6 +775,7 @@ def test_paragraphs_are_prefetched_in_groups_the_parse_cache_can_hold() -> None:
     speaker.model.device = "cpu"  # ty: ignore[unresolved-attribute]
     speaker.g2p = lambda text: (events.append(("g2p", 1)) or "", [_token("a")])
     speaker.fallback = SimpleNamespace(prefetch=lambda texts: events.append(("prefetch", len(texts))))
+    speaker.subtokenize = misaki_en.subtokenize
     speaker._voices = {"voice": torch.zeros(pipeline.MAX_PHONEMES, 1, 4)}
     count = pipeline.PARSE_CACHE_SIZE + 1
 
@@ -790,6 +795,7 @@ def test_synthesis_holds_graph_recordings_off_and_phonemizing_does_not() -> None
     speaker.model.device = "cpu"  # ty: ignore[unresolved-attribute]
     speaker.g2p = lambda text: (held.append(("g2p", RECORDING_LOCK.locked())) or "", [_token("a")])
     speaker.fallback = SimpleNamespace(prefetch=lambda texts: None)
+    speaker.subtokenize = misaki_en.subtokenize
     speaker._voices = {"voice": torch.zeros(pipeline.MAX_PHONEMES, 1, 4)}
 
     for _ in speaker("one\ntwo", "voice"):
@@ -809,6 +815,7 @@ def _speaker_failing_with(error: BaseException, *, in_prefetch: bool = False) ->
 
     speaker.g2p = lambda text: ("", [_token("a")]) if in_prefetch else fail()
     speaker.fallback = SimpleNamespace(prefetch=fail if in_prefetch else lambda texts: None)
+    speaker.subtokenize = misaki_en.subtokenize
     speaker._voices = {"voice": torch.zeros(pipeline.MAX_PHONEMES, 1, 4)}
     return speaker
 
@@ -861,3 +868,134 @@ def test_other_g2p_failures_propagate_unchanged(error: BaseException) -> None:
         list(speaker("text", "voice"))
 
     assert raised.value is error
+
+
+_GOLDEN_TEXT = (
+    "Zorvexa met Dr. Quibble at 5:30 on 2026-12-08; she paid $3.50 (20% off) via "
+    'https://example.com/pay?id=7, and said: "don\'t wait!"\nA second paragraph, with km/h and ops-team.'
+)
+# "Zorvexa" is read by the fake letter-to-sound model.
+_GOLDEN_PHONEMES = [
+    "kˈætkˈæt mˈɛt dˈɑktəɹ kwˈɪbᵊl æt fˈIv θˈɜɹTi ˌɔn twˈɛnti twˈɛnti sˈɪks twˈɛlv ˈAt ʃi pˈAd θɹˈi pˈYnt fˈIv "  # noqa: RUF001
+    "zˈɪɹO twˈɛnti pəɹsˈɛnt ˈɔf vˈIə ɪɡzˈæmpəl dˈɑt kˈɑm slˈæʃ pˈA  ˈɪd ˈikwᵊlz sˈɛvən ænd sˈɛd dˈOnt wˈAt",  # noqa: RUF001
+    "ˈA sˈɛkənd pˈɛɹəɡɹˌæf wɪð kˌAˈɛm slˈæʃ ˈAʧ ænd ˌɑpstˈim",  # noqa: RUF001
+]
+
+
+class _SilentModel:
+    device = "cpu"
+
+    def __call__(self, ps: str, ref: torch.Tensor, speed: float) -> torch.Tensor:
+        return torch.zeros(1)
+
+
+def _misaki_pipeline(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """The real pipeline and misaki G2P, with spaCy's blank English tokenizer in place of its tagger.
+
+    The ``en_core_web_sm`` tagger is not installed in tests; without tags misaki
+    groups punctuation like any other sub-token, which is the slowest case.
+    """
+    monkeypatch.setattr(spacy.util, "is_package", lambda name: True)
+    monkeypatch.setattr(spacy, "load", lambda name, **kwargs: spacy.blank("en"))
+    speaker = kokoro_pipeline.EnglishPipeline(
+        _SilentModel(),  # ty: ignore[invalid-argument-type]
+        british=False,
+        letter_to_sound=_FakeLetterToSound(Path()),  # ty: ignore[invalid-argument-type]
+    )
+    speaker._voices = {"voice": torch.zeros(kokoro_pipeline.MAX_PHONEMES, 1, 4)}
+    return speaker
+
+
+def _phonemes(speaker: Any, text: str) -> list[str]:
+    return [result.phonemes for result in speaker(text, "voice")]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Hello from Zorvexa, the speech model is warming up.",
+        "Visit https://www.example.com/path/to/page.html?q=1&x=2 or support@example.com at 5:30.",
+        "State-of-the-art, U.S.A., don't, rock'n'roll, 1,000,000.25 and 20% of $3.50.",
+        "packages/sie_server/src/sie_server/adapters/kokoro/pipeline.py",
+        "a" * 3_000,
+    ],
+    ids=["sentence", "url", "punctuation", "path", "letters"],
+)
+def test_text_without_a_long_run_is_left_unchanged(text: str) -> None:
+    assert kokoro_pipeline.break_long_runs(text, misaki_en.subtokenize) == text
+    run = "%" * kokoro_pipeline.MAX_RUN_PIECES
+    assert kokoro_pipeline.break_long_runs(run, misaki_en.subtokenize) == run
+
+
+def test_a_longer_run_is_split_between_sub_tokens() -> None:
+    limit = kokoro_pipeline.MAX_RUN_PIECES
+
+    assert kokoro_pipeline.break_long_runs("go " + "%" * 70 + " now", misaki_en.subtokenize) == (
+        "go " + " ".join(["%" * limit, "%" * limit, "%" * 6]) + " now"
+    )
+    # Words and numbers are never cut: "path/" and "12" are sub-tokens of their own.
+    assert kokoro_pipeline.break_long_runs("path/12/" * 12, misaki_en.subtokenize) == (
+        "path/12/" * 8 + " " + "path/12/" * 4
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Hello from Zorvexa, the speech model is warming up.",
+        "Schedule the tomato harvest after the water tank is repaired.",
+        "Meet at 5:30 at support@example.com, speed 60 km/h, ops-team.",
+        "It costs $3.50, about 20% more; the temperature is 21°C (70°F).",
+        "Visit https://www.example.com/path/to/page.html?q=1&x=2 for details.",
+    ],
+    ids=["warmup", "sentence", "times-units", "money-percent", "url"],
+)
+def test_normal_text_reads_as_misaki_reads_it_directly(monkeypatch: pytest.MonkeyPatch, text: str) -> None:
+    speaker = _misaki_pipeline(monkeypatch)
+    direct = [phonemes for _, phonemes in kokoro_pipeline._chunks(speaker.g2p(text)[1])]
+
+    assert _phonemes(speaker, text) == direct
+
+
+def test_normal_text_keeps_its_phonemes(monkeypatch: pytest.MonkeyPatch) -> None:
+    speaker = _misaki_pipeline(monkeypatch)
+
+    # Taken from the pipeline before long runs were split.
+    assert _phonemes(speaker, _GOLDEN_TEXT) == _GOLDEN_PHONEMES
+
+
+@pytest.mark.parametrize("unit", ["%", "a", "7", ".,;:!?%&#@+-", "a1"])
+def test_a_long_run_without_spaces_is_phonemized_in_linear_time(monkeypatch: pytest.MonkeyPatch, unit: str) -> None:
+    # misaki reads a run without spaces by merging every span of its sub-tokens
+    # and looking each merge up: the cube of the run's length, so "%" * 3000 took
+    # hours. Count the merges and their width; a merge wider than four times the
+    # piece limit fails at once instead of hanging.
+    speaker = _misaki_pipeline(monkeypatch)
+    merge = misaki_en.merge_tokens
+    merges = [0]
+    widest_allowed = 128
+
+    def counted(tokens: list[Any], *args: Any, **kwargs: Any) -> Any:
+        if len(tokens) > widest_allowed:
+            raise AssertionError(f"misaki merged {len(tokens)} sub-tokens at once")
+        merges[0] += 1
+        return merge(tokens, *args, **kwargs)
+
+    monkeypatch.setattr(misaki_en, "merge_tokens", counted)
+
+    def phonemize(length: int) -> tuple[int, float]:
+        merges[0] = 0
+        started = time.perf_counter()
+        try:
+            list(speaker((unit * length)[:length], "voice"))
+        except kokoro_pipeline.UnreadableTextError:
+            pass  # a run of 3000 digits is a number too long to read
+        return merges[0], time.perf_counter() - started
+
+    half, _ = phonemize(1_500)
+    full, seconds = phonemize(3_000)
+
+    # Both passes (collecting and real) together merge about 33 times per character.
+    assert full <= 40 * 3_000
+    assert full <= 2.2 * half + 100
+    assert seconds < 30
