@@ -111,7 +111,10 @@ The gateway Service is `ClusterIP` by default. To reach it from other VPCs,
 make it a `LoadBalancer` Service that the
 [AWS Load Balancer Controller](https://docs.aws.amazon.com/eks/latest/userguide/aws-load-balancer-controller.html)
 turns into an internal Network Load Balancer. The Terraform module does not
-install the controller; install it in each cluster first. The module already
+install the controller; install it in each cluster first. IAM policy and role
+names are unique per AWS account, not per region, so for a second cluster in the
+same account either reuse the controller's IAM policy or create one under another
+name, and give each cluster its own role. The module already
 tags its private subnets with `kubernetes.io/role/internal-elb: 1`, which the
 controller uses to place internal load balancers.
 

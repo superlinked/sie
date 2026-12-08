@@ -353,9 +353,9 @@ target it finds there.
    ```
 
    Repeat this step after a worker restarts, also for the version you would roll
-   back to. The in-process label-token adapter loads every LoRA on its first
-   request. SGLang loads those in `preload_loras` with the model, which is all of
-   `lora_paths` when the option is not set.
+   back to, unless the model config lists the adapter in `preload_loras`: those
+   load with the model. When the option is not set, SGLang preloads all of
+   `lora_paths`, and the in-process label-token adapter preloads none.
 
    The in-process label-token and SGLang adapters fill that list. For the
    embedding adapters that load LoRAs through PEFT it stays empty: they load
