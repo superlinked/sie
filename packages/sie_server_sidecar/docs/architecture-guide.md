@@ -881,7 +881,7 @@ whose only worker lacks its configs. Detection takes at most one IPC heartbeat
 For a worker that does not report an instance id, a heartbeat that fails on the
 socket counts as a restart, so a restart between two heartbeats is missed. If the
 restored process reports a different config hash than its predecessor, the child
-stays not ready and the export reconciler sends a full export on its next poll.
+stays not ready and the sidecar logs a warning and retries at each heartbeat.
 
 Grouped encode, score, extract, and generate work carries the gateway's
 expected bundle config hash for the resolved pool and bundle. Config mutation

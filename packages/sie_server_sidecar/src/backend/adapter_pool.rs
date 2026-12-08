@@ -133,6 +133,10 @@ struct ChildInstance {
 struct AppliedConfigs {
     export: Option<ReplaceModelConfigsRequest>,
     deltas: Vec<ApplyModelConfigRequest>,
+    /// The last adapter list that was sent. A worker keeps it when a later
+    /// request carries none, and its hash depends on it, so the recorded
+    /// requests always carry it.
+    bundle_adapters: Option<Vec<String>>,
     bundle_config_hash: String,
 }
 
@@ -202,7 +206,6 @@ pub struct AdapterWorkerPool {
     config_fanout_generation: AtomicU64,
     applied_configs: Mutex<Option<AppliedConfigs>>,
     configs_lost: Notify,
-    restore_mismatch: AtomicBool,
     runtime_state: Arc<RuntimeState>,
 }
 
@@ -252,7 +255,6 @@ impl AdapterWorkerPool {
             config_fanout_generation: AtomicU64::new(0),
             applied_configs: Mutex::new(None),
             configs_lost: Notify::new(),
-            restore_mismatch: AtomicBool::new(false),
             runtime_state,
         });
         pool.runtime_state
@@ -458,13 +460,11 @@ impl AdapterWorkerPool {
             unsupported_models = resp.unsupported_models;
         }
         if bundle_config_hash != configs.bundle_config_hash {
-            self.restore_mismatch.store(true, Ordering::Release);
             return Err(IpcError::Server(format!(
                 "restored config hash {bundle_config_hash:?} differs from {:?}",
                 configs.bundle_config_hash
             )));
         }
-        self.restore_mismatch.store(false, Ordering::Release);
         child.instance().configured = Some(instance);
         self.mark_child_ready_from_health_success(child);
 
@@ -493,19 +493,23 @@ impl AdapterWorkerPool {
     /// identity of each child before it was sent.
     fn record_applied_export(
         &self,
-        req: ReplaceModelConfigsRequest,
+        mut req: ReplaceModelConfigsRequest,
         instances: Vec<String>,
         bundle_config_hash: String,
     ) {
-        *self
+        let mut applied = self
             .applied_configs
             .lock()
-            .expect("adapter worker applied configs poisoned") = Some(AppliedConfigs {
+            .expect("adapter worker applied configs poisoned");
+        let previous = applied.take().and_then(|configs| configs.bundle_adapters);
+        req.bundle_adapters = req.bundle_adapters.or(previous);
+        *applied = Some(AppliedConfigs {
+            bundle_adapters: req.bundle_adapters.clone(),
             export: Some(req),
             deltas: Vec::new(),
             bundle_config_hash,
         });
-        self.restore_mismatch.store(false, Ordering::Release);
+        drop(applied);
         for (child, instance) in self.children.iter().zip(instances) {
             child.instance().configured = Some(instance);
         }
@@ -514,7 +518,7 @@ impl AdapterWorkerPool {
     /// Record a delta that every child applied on top of the recorded configs.
     fn record_applied_delta(
         &self,
-        req: ApplyModelConfigRequest,
+        mut req: ApplyModelConfigRequest,
         instances: Vec<String>,
         bundle_config_hash: String,
     ) {
@@ -525,8 +529,13 @@ impl AdapterWorkerPool {
         let configs = applied.get_or_insert_with(|| AppliedConfigs {
             export: None,
             deltas: Vec::new(),
+            bundle_adapters: None,
             bundle_config_hash: String::new(),
         });
+        req.bundle_adapters = req
+            .bundle_adapters
+            .or_else(|| configs.bundle_adapters.clone());
+        configs.bundle_adapters = req.bundle_adapters.clone();
         configs
             .deltas
             .retain(|delta| delta.model_id != req.model_id);
@@ -541,7 +550,8 @@ impl AdapterWorkerPool {
 
     /// Apply a delta to one child. A replaced process first gets the configs
     /// it lost: a later restore would otherwise start from an export that
-    /// predates the delta.
+    /// predates the delta. A process that takes over meanwhile fails the call,
+    /// because its hash would describe the delta without the rest.
     async fn apply_delta_to_child(
         &self,
         child: &AdapterWorkerChild,
@@ -557,13 +567,15 @@ impl AdapterWorkerPool {
                 self.restore_child(child, &configs).await?;
             }
         }
-        child.ipc.apply_model_config(req).await
-    }
-
-    /// A replaced process took the recorded configs but reports another hash,
-    /// so only a full export can bring it back in line.
-    pub fn needs_full_export(&self) -> bool {
-        self.restore_mismatch.load(Ordering::Acquire)
+        let before = child.instance().seen.clone().unwrap_or_default();
+        let resp = child.ipc.apply_model_config(req).await?;
+        if self.identify_child(child).await != before {
+            return Err(IpcError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "worker process was replaced during a config apply",
+            )));
+        }
+        Ok(resp)
     }
 
     pub async fn worker_capabilities(&self) -> Result<WorkerCapabilitiesResponse, IpcError> {

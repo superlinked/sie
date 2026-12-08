@@ -1658,7 +1658,8 @@ mod tests {
             methods.lock().await.as_slice(),
             [
                 crate::ipc_types::METHOD_PING,
-                crate::ipc_types::METHOD_APPLY_MODEL_CONFIG
+                crate::ipc_types::METHOD_APPLY_MODEL_CONFIG,
+                crate::ipc_types::METHOD_PING,
             ],
             "config apply must not trigger Candle eager model readiness"
         );

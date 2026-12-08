@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,7 @@ use serde_json::{json, Value};
 use sie_server_sidecar::backend::AdapterWorkerPool;
 use sie_server_sidecar::config_restorer;
 use sie_server_sidecar::config_subscriber::ConfigApplyState;
+use sie_server_sidecar::ipc_client::IpcError;
 use sie_server_sidecar::ipc_types::{
     ApplyModelConfigRequest, ReplaceModelConfigEntry, ReplaceModelConfigsRequest, IPC_VERSION,
 };
@@ -34,13 +36,19 @@ struct Registry {
     models: BTreeSet<String>,
     pinned: BTreeSet<String>,
     replaces: usize,
-    /// Makes the hash depend on state a new process does not have.
-    salt: String,
+    /// Kept when a request carries no list, as the Python worker does.
+    adapters: Value,
 }
 
 impl Registry {
     fn hash(&self) -> String {
-        format!("{:?}{}", self.models, self.salt)
+        format!("{:?}{}", self.models, self.adapters)
+    }
+
+    fn set_adapters(&mut self, body: &Value) {
+        if !body["bundle_adapters"].is_null() {
+            self.adapters = body["bundle_adapters"].clone();
+        }
     }
 }
 
@@ -51,6 +59,8 @@ struct FakeWorker {
     registry: Arc<Mutex<Registry>>,
     /// Number of `ReplaceModelConfigs` calls answered by closing the socket.
     drop_replaces: Arc<Mutex<usize>>,
+    /// Become a new, empty process just before the next `ApplyModelConfig`.
+    restart_on_apply: Arc<AtomicBool>,
     server: Option<JoinHandle<()>>,
 }
 
@@ -62,6 +72,7 @@ impl FakeWorker {
             starts: 0,
             registry: Arc::default(),
             drop_replaces: Arc::default(),
+            restart_on_apply: Arc::default(),
             server: None,
         };
         worker.boot();
@@ -75,19 +86,22 @@ impl FakeWorker {
         let listener = UnixListener::bind(&self.socket).expect("bind fake worker socket");
         let registry = Arc::clone(&self.registry);
         let drop_replaces = Arc::clone(&self.drop_replaces);
+        let restart_on_apply = Arc::clone(&self.restart_on_apply);
         let instance = if self.reports_instance {
             format!("{}#{}", self.socket.display(), self.starts)
         } else {
             String::new()
         };
+        let instance = Arc::new(Mutex::new(instance));
         self.server = Some(tokio::spawn(async move {
             let mut connections = JoinSet::new();
             while let Ok((stream, _)) = listener.accept().await {
                 connections.spawn(serve(
                     stream,
-                    instance.clone(),
+                    Arc::clone(&instance),
                     Arc::clone(&registry),
                     Arc::clone(&drop_replaces),
+                    Arc::clone(&restart_on_apply),
                 ));
             }
         }));
@@ -117,9 +131,10 @@ impl FakeWorker {
 
 async fn serve(
     mut stream: UnixStream,
-    instance: String,
+    instance: Arc<Mutex<String>>,
     registry: Arc<Mutex<Registry>>,
     drop_replaces: Arc<Mutex<usize>>,
+    restart_on_apply: Arc<AtomicBool>,
 ) {
     loop {
         let mut length = [0_u8; 4];
@@ -137,7 +152,7 @@ async fn serve(
                 "timestamp_ms": 0.0,
                 "worker_id": "fake",
                 "ready": true,
-                "runtime_instance_id": instance,
+                "runtime_instance_id": *instance.lock().unwrap(),
             }),
             "WorkerCapabilities" => json!({}),
             "ReplaceModelConfigs" => {
@@ -150,6 +165,7 @@ async fn serve(
                 }
                 let mut registry = registry.lock().unwrap();
                 registry.replaces += 1;
+                registry.set_adapters(body);
                 registry.models = body["models"]
                     .as_array()
                     .unwrap()
@@ -164,6 +180,11 @@ async fn serve(
             }
             "ApplyModelConfig" => {
                 let mut registry = registry.lock().unwrap();
+                if restart_on_apply.swap(false, Ordering::AcqRel) {
+                    *registry = Registry::default();
+                    instance.lock().unwrap().push_str("-replaced");
+                }
+                registry.set_adapters(body);
                 let model = body["model_id"].as_str().unwrap().to_string();
                 registry.models.insert(model);
                 json!({"applied": true, "bundle_config_hash": registry.hash()})
@@ -432,23 +453,45 @@ async fn delta_reaching_a_replaced_worker_first_is_applied_on_top_of_its_lost_co
 }
 
 #[tokio::test]
-async fn full_export_recovers_a_worker_whose_restored_hash_differs() {
+async fn worker_replaced_during_a_delta_fails_the_apply_and_the_retry_restores_it() {
     let dir = socket_dir();
     let socket = dir.path().join("ipc.sock");
     let mut worker = FakeWorker::start(socket.clone(), true);
-    worker.registry.lock().unwrap().salt = "old".into();
     let pool = pool(&[socket]);
+    pool.replace_model_configs(export(&["a"])).await.unwrap();
+
+    // The replacement answers the delta before any ping.
+    worker.restart_on_apply.store(true, Ordering::Release);
+    let error = pool.apply_model_config(delta("b")).await.unwrap_err();
+    assert!(matches!(error, IpcError::Io(_)), "not retried: {error}");
+    assert_eq!(worker.models(), ["b"]);
+
+    pool.apply_model_config(delta("b")).await.unwrap();
+    assert_eq!(worker.models(), ["a", "b"]);
+    worker.kill().await;
+    worker.boot();
+    pool.ping_all(0.0).await;
+    pool.restore_replaced_children().await;
+    assert_eq!(worker.models(), ["a", "b"]);
+    assert_eq!(pool.ready_child_count(), 1);
+}
+
+#[tokio::test]
+async fn restore_sends_an_adapter_list_that_the_last_export_omitted() {
+    let dir = socket_dir();
+    let socket = dir.path().join("ipc.sock");
+    let mut worker = FakeWorker::start(socket.clone(), true);
+    let pool = pool(&[socket]);
+    let mut scoped = export(&["a"]);
+    scoped.bundle_adapters = Some(vec!["pkg.adapter".into()]);
+    pool.replace_model_configs(scoped).await.unwrap();
     pool.replace_model_configs(export(&["a"])).await.unwrap();
 
     worker.kill().await;
     worker.boot();
     pool.ping_all(0.0).await;
     pool.restore_replaced_children().await;
-    assert_eq!(pool.ready_child_count(), 0);
-    assert!(pool.needs_full_export());
-
-    pool.replace_model_configs(export(&["a"])).await.unwrap();
-    assert!(!pool.needs_full_export());
+    assert_eq!(worker.models(), ["a"]);
     assert_eq!(pool.ready_child_count(), 1);
 }
 
