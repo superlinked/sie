@@ -2066,16 +2066,19 @@ The second step rolls only the gateway.
 **Rotating the gateway token.** Pods read the token at start, and deleting
 the generated Secret replaces every client's token at once. For a rotation
 without a cutover, use an operator-managed Secret, named in
-`gateway.auth.tokenSecretName`. `SIE_AUTH_TOKEN` or `SIE_AUTH_TOKENS` in
-`gateway.extraEnv` replaces that Secret on the gateway: before you start, move
-all its tokens into the Secret, remove the entry, run `helm upgrade` and wait for
-the rollout.
+`gateway.auth.tokenSecretName`. Prepare it in this order, running `helm upgrade`
+and waiting for the rollout after each change:
 
-The MCP edge and the placement applier present the whole value of their key, so
-`mcpEdge.clusterApiKey` and `placementApplier.clientToken` must each name a key
-that holds one token. If either names the gateway's own key, first give it
-another key that holds only the current token, run `helm upgrade` and wait for
-its rollout. Then:
+- The MCP edge and the placement applier present the whole value of their key, so
+  `mcpEdge.clusterApiKey` and `placementApplier.clientToken` must each name a key
+  that holds one token. If either names the gateway's own key, give it another
+  key that holds only the current token.
+- `SIE_AUTH_TOKEN` or `SIE_AUTH_TOKENS` in `gateway.extraEnv` replaces the Secret
+  on the gateway. Set the Secret key to exactly the tokens the gateway accepts
+  now, and remove both entries. A non-empty `SIE_AUTH_TOKENS` is the whole list:
+  the gateway then ignores `SIE_AUTH_TOKEN`.
+
+Then rotate:
 
 1. Append the new token and keep the old one: `old-token,new-token`. Restart the
    gateway and wait for the rollout, so that every gateway pod accepts both
@@ -2135,7 +2138,7 @@ client token, inference included. It only lets you revoke the sidecars' token
 without changing a client's, and keeps the client tokens out of the sidecars.
 
 To start using a separate token, or to rotate it, without refused calls, first
-move any tokens that `gateway.extraEnv` sets into the gateway's Secret, as for
+prepare the gateway's Secret as for
 [rotating the gateway token](#gateway-token). Then:
 
 1. Append the new token to the gateway's Secret, keeping the old one, restart
