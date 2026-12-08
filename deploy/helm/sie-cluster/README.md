@@ -184,6 +184,13 @@ Request a profile with `gpu="l40s"` or `gpu="rtx-pro-6000"`. Both pools carry
 the `default` and `sglang` bundles and scale to zero; set `minReplicas: 1` on
 a latency-bound lane (see above).
 
+Models that need transformers 5, such as LightOnOCR, GLM-OCR, GLiNER2 and the
+Qwen decision models, run in the `transformers5` bundle. The `l4` pool has that
+lane switched off, because the image pre-pull would download its image to every
+L4 node. Enable it with
+`--set workers.pools.l4.bundles.transformers5.enabled=true`. It scales to zero
+unless you set its `minReplicas`.
+
 ## Cluster model cache
 
 Pre-populate shared object storage with model weights so worker pods don't re-download from HuggingFace on every cold start. The Python SDK pulls from the cache first and falls back to HF on miss.
@@ -2735,6 +2742,11 @@ API without an admin token. See [sie-config tokens](#sie-config-tokens).
 ## Observability
 
 Observability components (Prometheus, Grafana, Loki, Tempo, DCGM Exporter, Alloy, Event Exporter) are included as optional sub-chart dependencies. Enable them in your values overlay (e.g. `kube-prometheus-stack.install: true`, `observability.logs.install: true`, `observability.tracing.tempo.install: true`, or `kubernetes-event-exporter.install: true`).
+
+The bundled Loki runs as a single binary without the subchart's memcached
+caches, which request about 11 GiB of memory by default. If you need them for
+heavy log queries, set `loki.chunksCache.enabled=true` and
+`loki.resultsCache.enabled=true`, and size each with its `allocatedMemory` (MB).
 
 Every enabled OpenTelemetry producer and every bundled-collector branch uses
 the same canonical resource identity. Local installs may fall back to

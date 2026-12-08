@@ -2440,6 +2440,13 @@ loki:
     replicas: 0
   backend:
     replicas: 0
+  # -- Memcached for chunks and query results. The subchart enables both by default
+  # and requests 9.6 GiB and 1.2 GiB of memory for them; the single binary serves
+  # this chart's log volume without them.
+  chunksCache:
+    enabled: false
+  resultsCache:
+    enabled: false
   test:
     enabled: false
   gateway:
