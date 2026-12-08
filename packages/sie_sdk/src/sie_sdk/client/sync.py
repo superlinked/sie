@@ -4162,7 +4162,8 @@ class _SyncJobs(_SyncNamespace):
     ) -> JobSubmitResult:
         """Submit a batch job (``POST /v1/jobs``).
 
-        ``source`` is inline items: a list, or a bare string = one text item.
+        ``source`` is inline items: a list, or a bare string = one text item. A
+        bare string that contains ``://`` is refused; pass such text in a list.
         ``sink`` is ``"return"`` (default); read the results with
         :meth:`results`. Jobs are immediate: omit ``when`` or pass ``"now"``;
         schedule/watch are not yet part of the public jobs schema.

@@ -25,12 +25,15 @@ export const TERMINAL_JOB_STATES: ReadonlySet<JobState> = new Set([
 /** One inline input item (the `/v1/encode` item contract: `{text}` / `{id,text}`). */
 export type JobItem = { text?: string; id?: string } & Record<string, unknown>;
 
-/** A job source: inline items (a list, or a bare string = one text item). */
+/**
+ * A job source: inline items (a list, or a bare string = one text item). A bare
+ * string that contains `://` is refused; pass such text in a list.
+ */
 export type JobSource = string | Array<string | JobItem>;
 
 /** Options for `client.jobs.submit`. */
 export interface SubmitJobOptions {
-  /** Inline items. */
+  /** Inline items; a bare string that contains `://` must be passed in a list. */
   source: JobSource;
   /** Model id (e.g. "BAAI/bge-m3"). */
   model: string;
@@ -165,6 +168,15 @@ export interface JobResults {
 
 const SINK_RETURN = new Set(["return", "default"]);
 
+const REMOVED_OPTIONS = [
+  "connection",
+  "sinkConnection",
+  "fieldMap",
+  "outputField",
+  "execution",
+  "idempotencyKey",
+] as const;
+
 function normItem(item: string | JobItem, index: number): JobItem {
   if (typeof item === "string") return { text: item };
   if (item !== null && typeof item === "object") return item;
@@ -198,6 +210,21 @@ function checkSink(sink: string | null | undefined): void {
   );
 }
 
+/**
+ * Untyped callers can still pass a removed option. Ignoring it would run a job
+ * they did not ask for: `execution: "plan"` used to mean "do not run yet".
+ */
+function checkRemovedOptions(options: SubmitJobOptions): void {
+  const given = options as unknown as Record<string, unknown>;
+  const removed = REMOVED_OPTIONS.filter((name) => given[name] != null);
+  if (removed.length === 0) return;
+  throw new RequestError(
+    `jobs.submit no longer accepts ${removed.join(", ")}; jobs take inline items only`,
+    "invalid_request",
+    400,
+  );
+}
+
 function resolveWhen(when: string | null | undefined): Record<string, unknown> {
   if (when == null || when.trim() === "" || when.trim().toLowerCase() === "now") {
     return {};
@@ -223,6 +250,7 @@ export function buildJobBody(options: SubmitJobOptions): Record<string, unknown>
     items: resolveSource(options.source),
   };
   checkSink(options.sink);
+  checkRemovedOptions(options);
   Object.assign(body, resolveWhen(options.when));
   if (options.outputTypes && options.outputTypes.length > 0) {
     body.output_types = options.outputTypes;

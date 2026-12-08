@@ -83,7 +83,8 @@ def build_job_body(
 ) -> dict[str, Any]:
     """Compose the ``POST /v1/jobs`` body from the source/op/sink/when slots.
 
-    A thin, pure mapping onto inline ``items``. ``options`` is one opaque
+    A thin, pure mapping onto inline ``items``. A bare string ``source`` that
+    contains ``://`` is refused; pass such text in a list. ``options`` is one opaque
     job-level operation map, applied uniformly to every item (operation matrix:
     score → ``options.query``, extract → ``options.labels`` /
     ``options.output_schema``, generate → sampling such as ``max_new_tokens``);

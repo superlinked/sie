@@ -142,6 +142,32 @@ describe("client.jobs", () => {
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["connection", "warehouse"],
+    ["sinkConnection", "warehouse"],
+    ["fieldMap", { id_field: "id" }],
+    ["outputField", "embedding"],
+    ["execution", "plan"],
+    ["idempotencyKey", "key-1"],
+  ])("submit refuses the removed option %s before fetch", async (name, value) => {
+    const client = new SIEClient("http://gw:8080");
+    const inline = { source: ["a"], model: "m" };
+    await expect(client.jobs.submit({ ...inline, [name]: value })).rejects.toThrow(
+      `no longer accepts ${name};`,
+    );
+    expect(mockFetch).not.toHaveBeenCalled();
+
+    for (const unset of [null, undefined]) {
+      mockFetch.mockResolvedValueOnce(jsonResponse(SUBMIT_RESP, 201));
+      await client.jobs.submit({ ...inline, [name]: unset });
+      expect(JSON.parse(mockFetch.mock.lastCall?.[1].body)).toEqual({
+        operation: "encode",
+        model: "m",
+        items: [{ text: "a" }],
+      });
+    }
+  });
+
   it("submit sends no Idempotency-Key header", async () => {
     mockFetch.mockResolvedValueOnce(jsonResponse(SUBMIT_RESP, 201));
     const client = new SIEClient("http://gw:8080");

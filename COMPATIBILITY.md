@@ -117,13 +117,18 @@ methods had nothing to call here.
   (TypeScript).
 - `client.jobs.execute` and `client.jobs.repair` are removed.
 - `client.jobs.submit` takes inline items only. A URI `source`, or any `sink`
-  other than `"return"`, fails in the client before a request is sent. The
-  connection, field-map, output-field, execution and idempotency-key arguments
-  are removed.
+  other than `"return"` or its alias `"default"`, fails in the client before a
+  request is sent. The connection, field-map, output-field, execution and
+  idempotency-key arguments are removed, and passing one is an error.
 
-To migrate, read the rows in your own code, pass them as `source=[...]`, and
-write what `client.jobs.results` returns to your store. Inline jobs send the
-same request as before.
+To migrate:
+
+1. Read the rows in your own code and pass them to `client.jobs.submit` as
+   inline items: `source=[...]` (Python) or `{ source: [...] }` (TypeScript).
+2. Wait for the job to finish with `client.jobs.wait`.
+3. Read the results with `client.jobs.results` and write them to your store.
+
+Inline jobs send the same request as before.
 
 This document defines SIE's compatibility commitments: what constitutes a breaking change, how deprecations are communicated, and what must be true before declaring 1.0.
 
