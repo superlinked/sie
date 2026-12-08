@@ -168,6 +168,7 @@ def test_release_openapi_contract_rejects_inactive_or_suppressed_commands(old, n
         ("release-locks", "set -euo pipefail", "set +e"),
         ("release-locks", "      - id: refresh\n", "      - id: refresh\n        continue-on-error: true\n"),
         ("release-locks", "persist-credentials: false", "persist-credentials: true"),
+        ("release-locks", "    if: needs.release-please.outputs.release_pr_base != ''\n", "    if: false\n"),
         (
             "release-locks",
             "    timeout-minutes: 30\n",
@@ -183,7 +184,7 @@ def test_release_openapi_contract_rejects_inactive_or_suppressed_commands(old, n
         ("release-pr-update", "contents: read", "contents: write"),
         ("release-pr-update", " ':!Cargo.lock'", " ':!Cargo.lock' ':!.github'"),
         ("release-pr-update", '            test -z "$(git diff --cached --summary)"\n', ""),
-        ("release-pr-update", 'git push origin "HEAD', 'git push --force origin "HEAD'),
+        ("release-pr-update", '--force-with-lease="refs/heads/$branch:$BASE_SHA"', "--force"),
         ("release-pr-update", "    steps:\n", "    steps:\n      - run: mise exec -- uv lock --project .\n"),
         ("release-pr-update", "    steps:\n", "    steps:\n      - run: python3 tools/ci/release_openapi.py\n"),
         ("release-please", "    steps:\n", "    steps:\n      - run: mise exec -- uv lock --project .\n"),
@@ -226,7 +227,7 @@ REFRESHED = {
 }
 
 
-def run_release_pr_update(tmp_path, change, *, moved=False):
+def run_release_pr_update(tmp_path, change, *, moved=False, remote_fault=""):
     """Run the real push step on a refresh patch and return its result, output and pushed files."""
     branch = "release-please--branches--main"
     remote, work, runner = tmp_path / "remote.git", tmp_path / "work", tmp_path / "runner"
@@ -262,7 +263,8 @@ def run_release_pr_update(tmp_path, change, *, moved=False):
 
     output = tmp_path / "output"
     output.touch()
-    command = ["bash", "-c", textwrap.dedent(contract.RELEASE_PR_UPDATE_STEP.partition("run: |\n")[2])]
+    script = textwrap.dedent(contract.RELEASE_PR_UPDATE_STEP.partition("run: |\n")[2])
+    command = ["bash", "-c", f"{remote_fault}\n{script}"]
     result = subprocess.run(  # noqa: S603
         command,
         cwd=work,
@@ -272,12 +274,15 @@ def run_release_pr_update(tmp_path, change, *, moved=False):
             "PATCH": base64.b64encode(gzip.compress(patch.encode())).decode(),
             "RUNNER_TEMP": str(runner),
             "GITHUB_OUTPUT": str(output),
+            "REMOTE": str(remote),
         },
         check=False,
         capture_output=True,
         text=True,
     )
-    after = git("rev-parse", branch, cwd=remote).strip()
+    after = git("for-each-ref", "--format=%(objectname)", f"refs/heads/{branch}", cwd=remote).strip()
+    if not after:
+        return result, bool(output.read_text()), None
     if output.read_text():
         assert output.read_text() == f"sha={after}\n"
     return result, bool(output.read_text()), set(git("diff", "--name-only", before, after, cwd=remote).split())
@@ -302,6 +307,27 @@ def test_release_pr_update_leaves_a_current_or_moved_release_pr_unchanged(tmp_pa
     assert result.returncode == 0, result.stderr
     assert reported is not moved
     assert pushed == set()
+
+
+def test_release_pr_update_fails_when_it_cannot_read_the_branch(tmp_path):
+    fault = 'git() { [ "$1" != ls-remote ] && command git "$@"; }'
+    result, reported, pushed = run_release_pr_update(tmp_path, write_refreshed, remote_fault=fault)
+    assert result.returncode != 0
+    assert "has changed" not in result.stdout
+    assert not reported
+    assert pushed == set()
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_release_pr_update_never_recreates_or_overwrites_the_branch(tmp_path, deleted):
+    ref = "refs/heads/release-please--branches--main"
+    change = f"-d {ref}" if deleted else f"{ref} {ref}^"
+    fault = f'git() {{ [ "$1" = push ] && command git -C "$REMOTE" update-ref {change}; command git "$@"; }}'
+    result, reported, pushed = run_release_pr_update(tmp_path, write_refreshed, remote_fault=fault)
+    assert result.returncode != 0
+    assert "stale info" in result.stderr
+    assert not reported
+    assert pushed == (None if deleted else {".release-please-manifest.json"})
 
 
 @pytest.mark.parametrize("case", ["other-file", "new-file", "deleted", "symlink", "mode"])
@@ -614,6 +640,10 @@ UPDATE_STEPS = contract.RELEASE_PR_UPDATE_JOB.partition("    steps:\n")[0] + "  
 RECOVER = "    permissions:\n      contents: read\n      actions: write\n"
 PREPARE_GUARD = "        run: python3 tools/ci/release_guard.py prepare\n"
 PUBLISH_GUARD = "      - name: Validate trusted publication context and tag binding\n"
+PYPI_STEPS = re.split(
+    r"(?m)^(?=      - )", contract.workflow_job_blocks(RELEASE)["python-publish"].partition("    steps:\n")[2]
+)
+PYPI_GUARD, PYPI_DOWNLOAD = PYPI_STEPS[2:4]
 APP_KEY = "${{ secrets.PUBLIC_RELEASE_APP_PRIVATE_KEY }}"
 
 
@@ -635,6 +665,12 @@ def new_job(body):
             for key in ("        if: false\n", "        continue-on-error: true\n", "        shell: true {0}\n")
         ),
         pytest.param(PUBLISH_DOCKER, PUBLISH_GUARD, PUBLISH_GUARD + "        if: false\n", id="publish-guard-if"),
+        pytest.param(
+            RELEASE,
+            f"{PYPI_GUARD}{PYPI_DOWNLOAD}",
+            f"{PYPI_DOWNLOAD}{PYPI_GUARD}",
+            id="publish-guard-later",
+        ),
         pytest.param(RELEASE, "jobs:\n", "defaults:\n  run:\n    shell: true {0}\njobs:\n", id="default-shell"),
         pytest.param(RELEASE, "  prepare:\n", "  prepare:\n    continue-on-error: true\n", id="job-continue"),
         *(
@@ -715,6 +751,13 @@ def test_contract_rejects_weakened_release_workflows(monkeypatch, tmp_path, path
     assert contract.validate()
 
 
+def test_job_authority_ignores_comments():
+    workflow = "on: push\njobs:\n  extra:\n    # This job does not need packages: write.\n    runs-on: ubuntu-24.04\n"
+    assert contract.workflow_authority_errors({"x.yml": workflow}) == []
+    granted = workflow.replace("# This job does not need packages: write.", "permissions: {packages: write}")
+    assert contract.workflow_authority_errors({"x.yml": granted})
+
+
 @pytest.mark.parametrize(
     ("reply", "gh_status", "expected"), [("false", 0, "hold=false\n"), ("", 0, ""), ("true", 1, "")]
 )
@@ -754,7 +797,7 @@ def test_approved_release_pr_is_refreshed_only_when_its_version_may_change(tmp_p
     )
     (fake_bin / "gh").chmod(0o755)
     env = {
-        **os.environ,
+        **{name: value for name, value in os.environ.items() if name != "PR_BODY"},
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_CONFIG_NOSYSTEM": "1",
         "GITHUB_OUTPUT": str(output),

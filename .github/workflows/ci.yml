@@ -43,6 +43,7 @@ jobs:
           mise exec --no-deps python uv github:rhysd/actionlint -- uv run --frozen --project . pytest -q
           tools/ci/tests/test_required_ci.py tools/ci/tests/test_public_tree.py
       - run: mise exec --no-deps python uv github:rhysd/actionlint -- python tools/ci/check_public_tree.py
+      - run: mise exec --no-deps python uv github:rhysd/actionlint -- python -m tools.ci.check_release_contract
       - run: >-
           mise exec --no-deps python uv github:rhysd/actionlint -- actionlint
           -ignore '^unexpected key "queue" for "concurrency" section\. expected one of "cancel-in-progress", "group"$'

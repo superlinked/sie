@@ -337,9 +337,10 @@ def workflow_authority_errors(workflows: dict[str, str]) -> list[str]:
             environments = re.findall(r"^\s+[\"']?environment[\"']?\s*:\s*(.*)$", block, re.MULTILINE)
             secrets = set(re.findall(r"\bsecrets\b[^\s})]*", block, re.IGNORECASE))
             key = {"secrets.PUBLIC_RELEASE_APP_PRIVATE_KEY"}
+            active = re.sub(r"^\s*#.*$", "", block, flags=re.MULTILINE)
             if (
                 environments != ([environment] if environment else [])
-                or re.findall(r"([\w-]+)[\"']?\s*:\s*[\"']?write\b", block) != writes
+                or re.findall(r"([\w-]+)[\"']?\s*:\s*[\"']?write\b", active) != writes
                 or secrets != (key if path == RELEASE_WORKFLOW and name in RELEASE_APP_JOBS else set())
             ):
                 errors.append(f"{path}:{name or 'workflow'} uses an environment, secret or write permission not listed")
@@ -368,7 +369,12 @@ def publisher_job_errors() -> list[str]:
             errors.append(f"{path}:{job_name} lacks write guards: {missing}")
         if job_scalar(block, "environment") != environment or job_permissions(block) != expected_permissions:
             errors.append(f"{path}:{job_name} environment/permissions mismatch")
-        if not runs_unconditionally(block, PUBLISH_GUARD):
+        steps = re.split(r"^      - ", block.partition("    steps:\n")[2], flags=re.MULTILINE)[1:]
+        if (
+            not runs_unconditionally(block, PUBLISH_GUARD)
+            or not steps[0].startswith("uses: actions/checkout@")
+            or "release_guard.py publish" not in steps[1]
+        ):
             errors.append(f"{path}:{job_name} lacks runtime tag/SHA verification")
     return errors
 
@@ -521,7 +527,11 @@ def release_refresh_errors(blocks: dict[str, str]) -> list[str]:
     """Keep dependency tools and the release App token in separate jobs."""
     errors: list[str] = []
     locks = blocks.get("release-locks", "")
-    if not locks.rstrip("\n").endswith(RELEASE_LOCKS_STEP.rstrip("\n")):
+    if (
+        not locks.rstrip("\n").endswith(RELEASE_LOCKS_STEP.rstrip("\n"))
+        or job_scalar(locks, "needs") != "release-please"
+        or job_scalar(locks, "if") != "needs.release-please.outputs.release_pr_base != ''"
+    ):
         errors.append("release-locks must refresh exactly the coupled locks and OpenAPI versions")
     if (
         any(item in locks for item in ("environment:", "secrets.", "token", ": write"))
@@ -634,7 +644,8 @@ RELEASE_PR_UPDATE_STEP = """\
         run: |
           set -euo pipefail
           branch=release-please--branches--main
-          if [ "$(git ls-remote origin "refs/heads/$branch" | cut -f1)" != "$BASE_SHA" ]; then
+          current="$(git ls-remote origin "refs/heads/$branch" | cut -f1)"
+          if [ "$current" != "$BASE_SHA" ]; then
             echo "::notice::The release PR has changed since this run read it; leaving it unchanged."
             exit 0
           fi
@@ -664,7 +675,7 @@ RELEASE_PR_UPDATE_STEP = """\
             git config user.name github-actions[bot]
             git config user.email 41898282+github-actions[bot]@users.noreply.github.com
             git commit -m 'chore: refresh release locks and OpenAPI versions'
-            git push origin "HEAD:refs/heads/$branch"
+            git push --force-with-lease="refs/heads/$branch:$BASE_SHA" origin "HEAD:refs/heads/$branch"
           fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 """
@@ -941,7 +952,7 @@ def release_app_errors() -> list[str]:
         "permission-contents: write",
         "permission-pull-requests: write",
         "token: ${{ steps.app-token.outputs.token }}",
-        "git push origin",
+        "git push --force-with-lease=",
         "Verify the release PR final head after the App-authored push",
         'gh api "repos/$GITHUB_REPOSITORY/pulls/$pr_number" --jq .head.sha',
         'test "$remote_sha" = "$expected_sha"',
