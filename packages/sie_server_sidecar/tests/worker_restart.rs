@@ -63,6 +63,10 @@ struct FakeWorker {
     drop_replaces: Arc<Mutex<usize>>,
     /// Become a new, empty process just before the next `ApplyModelConfig`.
     restart_on_apply: Arc<AtomicBool>,
+    /// Close the connection on this many `ApplyModelConfig` calls.
+    drop_applies: Arc<Mutex<usize>>,
+    /// Never answer a ping.
+    hang_pings: Arc<AtomicBool>,
     server: Option<JoinHandle<()>>,
 }
 
@@ -75,6 +79,8 @@ impl FakeWorker {
             registry: Arc::default(),
             drop_replaces: Arc::default(),
             restart_on_apply: Arc::default(),
+            drop_applies: Arc::default(),
+            hang_pings: Arc::default(),
             server: None,
         };
         worker.boot();
@@ -89,6 +95,8 @@ impl FakeWorker {
         let registry = Arc::clone(&self.registry);
         let drop_replaces = Arc::clone(&self.drop_replaces);
         let restart_on_apply = Arc::clone(&self.restart_on_apply);
+        let drop_applies = Arc::clone(&self.drop_applies);
+        let hang_pings = Arc::clone(&self.hang_pings);
         let instance = if self.reports_instance {
             format!("{}#{}", self.socket.display(), self.starts)
         } else {
@@ -104,6 +112,8 @@ impl FakeWorker {
                     Arc::clone(&registry),
                     Arc::clone(&drop_replaces),
                     Arc::clone(&restart_on_apply),
+                    Arc::clone(&drop_applies),
+                    Arc::clone(&hang_pings),
                 ));
             }
         }));
@@ -137,6 +147,8 @@ async fn serve(
     registry: Arc<Mutex<Registry>>,
     drop_replaces: Arc<Mutex<usize>>,
     restart_on_apply: Arc<AtomicBool>,
+    drop_applies: Arc<Mutex<usize>>,
+    hang_pings: Arc<AtomicBool>,
 ) {
     loop {
         let mut length = [0_u8; 4];
@@ -150,6 +162,7 @@ async fn serve(
         let request: Value = rmp_serde::from_slice(&frame).expect("decode IPC request");
         let body = &request["body"];
         let response = match request["method"].as_str().unwrap() {
+            "Ping" if hang_pings.load(Ordering::Acquire) => std::future::pending().await,
             "Ping" => json!({
                 "timestamp_ms": 0.0,
                 "worker_id": "fake",
@@ -181,6 +194,13 @@ async fn serve(
                 })
             }
             "ApplyModelConfig" => {
+                {
+                    let mut drops = drop_applies.lock().unwrap();
+                    if *drops > 0 {
+                        *drops -= 1;
+                        return;
+                    }
+                }
                 let mut registry = registry.lock().unwrap();
                 if restart_on_apply.swap(false, Ordering::AcqRel) {
                     *registry = Registry::default();
@@ -459,6 +479,39 @@ async fn delta_reaching_a_replaced_worker_first_is_applied_on_top_of_its_lost_co
     worker.boot();
     pool.ping_all(0.0).await;
     pool.restore_replaced_children().await;
+    assert_eq!(worker.models(), ["a", "b"]);
+}
+
+#[tokio::test]
+async fn pins_return_when_the_delta_after_a_restore_needs_a_retry() {
+    let dir = socket_dir();
+    let socket = dir.path().join("ipc.sock");
+    let mut worker = FakeWorker::start(socket.clone(), true);
+    let pool = pool(&[socket]);
+    pool.replace_model_configs(export(&["a"])).await.unwrap();
+    pool.set_pinned_models(vec!["a".into()]).await.unwrap();
+
+    worker.kill().await;
+    // The IPC client repeats a call once after a closed connection.
+    *worker.drop_applies.lock().unwrap() = 2;
+    worker.boot();
+    pool.apply_model_config(delta("b")).await.unwrap_err();
+    assert_eq!(worker.models(), ["a"]);
+    pool.apply_model_config(delta("b")).await.unwrap();
+    assert_eq!(worker.models(), ["a", "b"]);
+    assert_eq!(worker.pinned(), ["a"]);
+}
+
+#[tokio::test]
+async fn delta_succeeds_on_a_worker_that_is_slow_to_answer_pings() {
+    let dir = socket_dir();
+    let socket = dir.path().join("ipc.sock");
+    let worker = FakeWorker::start(socket.clone(), true);
+    let pool = pool(&[socket]);
+    pool.replace_model_configs(export(&["a"])).await.unwrap();
+
+    worker.hang_pings.store(true, Ordering::Release);
+    pool.apply_model_config(delta("b")).await.unwrap();
     assert_eq!(worker.models(), ["a", "b"]);
 }
 

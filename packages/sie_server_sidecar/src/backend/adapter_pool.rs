@@ -124,6 +124,8 @@ struct ChildInstance {
     /// Pings that failed at the transport. Stands in for the identity of a
     /// worker that does not report one.
     lost_pings: u64,
+    /// The process has its configs back but not its pins.
+    pins_due: bool,
 }
 
 /// What every configured child holds: the last full export plus the deltas
@@ -379,19 +381,12 @@ impl AdapterWorkerPool {
     /// before they are sent, so a process that takes over at any later point
     /// has a different one.
     async fn identify_child(&self, child: &AdapterWorkerChild) -> String {
-        self.refresh_child_identity(child).await;
-        child.instance().seen.clone().unwrap_or_default()
-    }
-
-    /// Returns whether the process answered.
-    async fn refresh_child_identity(&self, child: &AdapterWorkerChild) -> bool {
-        match tokio::time::timeout(IDENTIFY_TIMEOUT, child.ipc.ping(0.0)).await {
-            Ok(result) => {
-                self.observe_ping(child, &result).await;
-                result.is_ok()
-            }
-            Err(_) => false,
+        // A worker that is slow to answer keeps its identity. Failing the apply
+        // instead would hold up its siblings for as long as it is slow.
+        if let Ok(result) = tokio::time::timeout(IDENTIFY_TIMEOUT, child.ipc.ping(0.0)).await {
+            self.observe_ping(child, &result).await;
         }
+        child.instance().seen.clone().unwrap_or_default()
     }
 
     /// Wait for a heartbeat answered by a process that lacks the pool's
@@ -472,7 +467,11 @@ impl AdapterWorkerPool {
                 configs.bundle_config_hash
             )));
         }
-        child.instance().configured = Some(instance);
+        {
+            let mut state = child.instance();
+            state.configured = Some(instance);
+            state.pins_due = true;
+        }
         self.mark_child_ready_from_health_success(child);
         Ok(unsupported_models)
     }
@@ -480,6 +479,9 @@ impl AdapterWorkerPool {
     /// Pins make a worker load models, and a config apply can wait for a load,
     /// so they follow every config the child is due.
     async fn restore_pins(&self, child: &AdapterWorkerChild) {
+        if !std::mem::take(&mut child.instance().pins_due) {
+            return;
+        }
         let pinned: Vec<String> = self
             .pinned_models
             .lock()
@@ -491,6 +493,7 @@ impl AdapterWorkerPool {
             let models = self.pinned_models_by_child(pinned).swap_remove(child.index);
             if let Err(e) = child.ipc.set_pinned_models(models).await {
                 // The pinned reconciler pushes the set again on its next poll.
+                child.instance().pins_due = true;
                 warn!(
                     child_index = child.index,
                     error = %e,
@@ -571,8 +574,7 @@ impl AdapterWorkerPool {
         child: &AdapterWorkerChild,
         req: ApplyModelConfigRequest,
     ) -> Result<ApplyModelConfigResponse, IpcError> {
-        let restore = child.lost_configs();
-        if restore {
+        if child.lost_configs() {
             let configs = self
                 .applied_configs
                 .lock()
@@ -584,18 +586,13 @@ impl AdapterWorkerPool {
         }
         let before = child.instance().seen.clone().unwrap_or_default();
         let resp = child.ipc.apply_model_config(req).await?;
-        if !self.refresh_child_identity(child).await
-            || child.instance().seen.as_ref() != Some(&before)
-            || child.lost_configs()
-        {
+        if self.identify_child(child).await != before || child.lost_configs() {
             return Err(IpcError::Io(std::io::Error::new(
                 std::io::ErrorKind::ConnectionReset,
-                "worker process may have been replaced during a config apply",
+                "worker process was replaced during a config apply",
             )));
         }
-        if restore {
-            self.restore_pins(child).await;
-        }
+        self.restore_pins(child).await;
         Ok(resp)
     }
 
