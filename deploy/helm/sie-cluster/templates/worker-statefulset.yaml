@@ -66,6 +66,9 @@ fast at render time.
 {{- if not $pool.bundles }}
 {{- fail (printf "workers.pools.%s: missing required `bundles:` map. Define at least one bundle under the pool (e.g. `bundles: { default: { minReplicas: 0, maxReplicas: 1 } }`)." $poolName) }}
 {{- end }}
+{{- if and (kindIs "map" $pool.workerSidecar) (dig "gatewayToken" "" $pool.workerSidecar) }}
+{{- fail (printf "workers.pools.%s.workerSidecar.gatewayToken is not consumed; the sidecars of every pool share workers.common.workerSidecar.gatewayToken" $poolName) }}
+{{- end }}
 {{- $platform := default $root.Values.workers.common.platform $pool.platform }}
 {{- $shmSize := default (dig "shmSize" "" $root.Values.workers.common) (dig "shmSize" "" $pool) | toString | trim }}
 {{- if eq $shmSize "" }}
@@ -86,6 +89,9 @@ fast at render time.
 {{- $extraEnvSetsWorkerAuth = true -}}
 {{- end -}}
 {{- end -}}
+{{- if and (kindIs "map" $bundleCfg.workerSidecar) (dig "gatewayToken" "" $bundleCfg.workerSidecar) }}
+{{- fail (printf "workers.pools.%s.bundles.%s.workerSidecar.gatewayToken is not consumed; the sidecars of every pool share workers.common.workerSidecar.gatewayToken" $poolName $bundleName) }}
+{{- end }}
 {{- if not (hasKey $bundleCfg "minReplicas") }}
 {{- fail (printf "workers.pools.%s.bundles.%s: missing required `minReplicas`." $poolName $bundleName) }}
 {{- end }}

@@ -1712,7 +1712,9 @@ hooks:
 # Create via Helm instead of kubectl for fully declarative deploys.
 # Pass token at install time: --set hfToken.create=true --set hfToken.value=<token>
 hfToken:
-  # -- Create an hf-token Secret in the release namespace
+  # -- Create the Secret hf-token (key: token) in the namespace of the workers.
+  # Set workers.common.hfCache.tokenSecret=hf-token to give it to the workers. No
+  # gateway, worker or upstream token setting may name this Secret key.
   create: false
   # -- Token value (passed via --set, never baked into values files)
   value: ""

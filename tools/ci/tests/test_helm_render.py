@@ -3643,7 +3643,7 @@ GATEWAY_TOKEN_LIST = {"name": "gateway-tokens", "key": "SIE_AUTH_TOKEN"}
 GATEWAY_TOKEN_LIST_AUTH = {"auth": {"mode": "token", "tokenSecretName": "gateway-tokens"}}
 
 
-def sidecar_token_values(token: dict | None, **sidecar: object) -> dict:
+def sidecar_token_values(token: object, **sidecar: object) -> dict:
     common = {"workerSidecar": {"gatewayToken": token, **sidecar}}
     pools = {"l4": {"enabled": True}, "cpu": {"enabled": True}}
     return {"gateway": GATEWAY_TOKEN_LIST_AUTH, "workers": {"common": common, "pools": pools}}
@@ -3731,6 +3731,98 @@ def test_the_sidecar_gateway_key_is_reserved_while_the_sidecars_have_their_own_t
     extra_env = [{"name": "SIE_GATEWAY_API_KEY", "value": "override"}]
     error = render_error(tmp_path, {**sidecar_token_values(token, extraEnv=extra_env), "gateway": gateway})
     assert "workers.common.workerSidecar.extraEnv must not override chart-owned variable SIE_GATEWAY_API_KEY" in error
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        {"existingSecret": "sidecar", "key": "token"},
+        {"existingSecretName": "sidecar", "secretKey": "token", "key": "token"},
+        "sidecar",
+        ["sidecar"],
+        [],
+        False,
+    ],
+    ids=["misspelled", "extra-field", "string", "list", "empty-list", "false"],
+)
+def test_a_sidecar_gateway_token_of_another_shape_fails_the_render(tmp_path: Path, token: object) -> None:
+    error = render_error(tmp_path, sidecar_token_values(token))
+    assert "workers.common.workerSidecar.gatewayToken " in error
+    assert "takes only existingSecretName and secretKey" in error or "must be a map with existingSecretName" in error
+
+
+def test_a_null_field_in_the_sidecar_gateway_token_counts_as_absent(tmp_path: Path) -> None:
+    token = {"existingSecretName": None, "secretKey": None, "existingSecret": None}
+    docs = rendered_documents(tmp_path, sidecar_token_values(token))
+    assert env_entries(docs, "SIE_GATEWAY_API_KEY")[L4_SIDECAR] == GATEWAY_TOKEN_LIST
+
+
+@pytest.mark.parametrize("level", ["workers.pools.l4", "workers.pools.l4.bundles.default"])
+def test_a_sidecar_gateway_token_set_on_a_pool_or_bundle_fails_the_render(tmp_path: Path, level: str) -> None:
+    def values(token: dict | None) -> dict:
+        sidecar = {"workerSidecar": {"gatewayToken": token}}
+        pool = {"bundles": {"default": sidecar}} if level.endswith("default") else sidecar
+        return {"gateway": GATEWAY_TOKEN_LIST_AUTH, "workers": {"pools": {"l4": {"enabled": True, **pool}}}}
+
+    error = render_error(tmp_path, values({"existingSecretName": "sidecar", "secretKey": "token"}))
+    assert f"{level}.workerSidecar.gatewayToken is not consumed" in error
+    rendered_documents(tmp_path, values(None))
+
+
+HF_TOKEN_REF = {"name": "hf-token", "key": "token"}
+HF_TOKEN_KEY = {"existingSecretName": "hf-token", "secretKey": "token"}
+HF_TOKEN_USERS = {
+    "gateway": (
+        {"gateway": {"auth": {"mode": "token", "tokenSecretName": "hf-token", "tokenSecretKey": "token"}}},
+        "The gateway client token and the ",
+    ),
+    "gateway-extra-env": (
+        {
+            "gateway": {
+                "auth": {"mode": "token"},
+                "extraEnv": [{"name": "SIE_AUTH_TOKENS", "valueFrom": {"secretKeyRef": HF_TOKEN_REF}}],
+            }
+        },
+        "The gateway client token from gateway.extraEnv SIE_AUTH_TOKENS and the ",
+    ),
+    "worker": (
+        {"workers": {"auth": {"enabled": True, "tokenSecretName": "hf-token", "tokenSecretKey": "token"}}},
+        "The worker token and the ",
+    ),
+    "mcp-edge": ({"mcpEdge": {"clusterApiKey": HF_TOKEN_KEY}}, "The MCP edge cluster API key and the "),
+    "sidecar": (
+        {"workers": {"common": {"workerSidecar": {"gatewayToken": HF_TOKEN_KEY}}}},
+        "The worker sidecar gateway token and the ",
+    ),
+    "upstream": (
+        {"upstreams": {"team": upstream(api_key_secret=HF_TOKEN_REF)}},
+        "upstreams.team.api_key_secret and hfToken.create name the same Secret key",
+    ),
+}
+
+
+@pytest.mark.parametrize("token_secret", ["", "other-hf-token"], ids=["unread", "another-secret-read"])
+@pytest.mark.parametrize(("values", "error"), HF_TOKEN_USERS.values(), ids=HF_TOKEN_USERS)
+def test_the_created_hugging_face_token_is_not_another_credential(
+    tmp_path: Path, values: dict, error: str, token_secret: str
+) -> None:
+    layers = [values, {"workers": {"common": {"hfCache": {"tokenSecret": token_secret}}}}]
+    created = render_placement(tmp_path, *layers, {"hfToken": {"create": True, "value": "example"}})
+    assert created.returncode != 0
+    assert error in created.stderr
+    assert "hfToken.create" in created.stderr
+    result = render_placement(tmp_path, *layers, {"hfToken": {"create": False}})
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("token_secret", ["", "hf-token", "other-hf-token"])
+def test_the_created_hugging_face_token_renders(tmp_path: Path, token_secret: str) -> None:
+    workers = {"common": {"hfCache": {"tokenSecret": token_secret}}, **L4_POOL["workers"]}
+    docs = rendered_documents(tmp_path, {"hfToken": {"create": True, "value": "example"}, "workers": workers})
+    (secret,) = [doc for doc in docs if doc["kind"] == "Secret" and doc["metadata"]["name"] == "hf-token"]
+    assert secret["data"] == {"token": base64.b64encode(b"example").decode()}
+    read = {L4_WORKER: {"name": token_secret, "key": "token"}} if token_secret else {}
+    assert env_entries(docs, "HF_TOKEN") == read
 
 
 MCP_TOKEN_AUTH = {"gateway": {"auth": {"mode": "token", "generateToken": True}}, "mcpEdge": {"enabled": True}}
@@ -4874,6 +4966,16 @@ def test_the_applier_client_token_is_kept_apart_from_the_admin_token(tmp_path: P
         "The placement applier client token and the gateway admin token are the same Secret key (gateway-admin/admin)"
         in result.stderr
     )
+
+
+@pytest.mark.parametrize("create", [True, False])
+def test_the_applier_client_token_is_kept_apart_from_the_created_hugging_face_token(
+    tmp_path: Path, create: bool
+) -> None:
+    hf_token = {"hfToken": {"create": create, "value": "example"}}
+    result = render_placement(tmp_path, *applier_layers(APPLIER_AUTH, hf_token, clientToken=HF_TOKEN_KEY))
+    assert (result.returncode != 0) is create, result.stderr
+    assert ("The placement applier client token and the Hugging Face token created by" in result.stderr) is create
 
 
 @pytest.mark.parametrize(

@@ -477,12 +477,33 @@ set, otherwise the chart-generated Secret, otherwise empty.
 {{- end }}
 
 {{/*
+Name and key, as JSON, of the Hugging Face token Secret the chart creates with
+hfToken.create, otherwise empty.
+*/}}
+{{- define "sie-cluster.hfToken.createdSecret" -}}
+{{- if and .Values.hfToken .Values.hfToken.create -}}
+{{- dict "name" "hf-token" "key" "token" | toJson -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 secretKeyRef name and key of the gateway token the worker sidecars present:
 workers.common.workerSidecar.gatewayToken when its existingSecretName is set,
 otherwise the gateway client-token Secret, otherwise empty.
 */}}
 {{- define "sie-cluster.workerSidecar.gatewayTokenRef" -}}
-{{- $token := .Values.workers.common.workerSidecar.gatewayToken | default dict -}}
+{{- $token := .Values.workers.common.workerSidecar.gatewayToken -}}
+{{- if kindIs "invalid" $token -}}
+{{- $token = dict -}}
+{{- end -}}
+{{- if not (kindIs "map" $token) -}}
+{{- fail "workers.common.workerSidecar.gatewayToken must be a map with existingSecretName and secretKey" -}}
+{{- end -}}
+{{- range $field, $value := $token -}}
+{{- if not (or (kindIs "invalid" $value) (has $field (list "existingSecretName" "secretKey"))) -}}
+{{- fail "workers.common.workerSidecar.gatewayToken takes only existingSecretName and secretKey" -}}
+{{- end -}}
+{{- end -}}
 {{- $name := trim (toString (default "" $token.existingSecretName)) -}}
 {{- $key := trim (toString (default "" $token.secretKey)) -}}
 {{- if and $name (not $key) -}}
@@ -1287,6 +1308,10 @@ token-separation check and the upstream-key collision check read this list.
 {{- with $hfCache.tokenSecret -}}
 {{- $keys = append $keys (dict "owner" "workers.common.hfCache.tokenSecret" "name" "Hugging Face token" "ref" (include "sie-cluster.secretKeyRef" (dict "name" . "key" $hfCache.tokenSecretKey "nameField" "workers.common.hfCache.tokenSecret" "keyField" "workers.common.hfCache.tokenSecretKey"))) -}}
 {{- end -}}
+{{- with include "sie-cluster.hfToken.createdSecret" $root -}}
+{{- $created := fromJson . -}}
+{{- $keys = append $keys (dict "owner" "hfToken.create" "name" "Hugging Face token created by hfToken.create" "ref" (printf "%s/%s" $created.name $created.key)) -}}
+{{- end -}}
 {{- $gatewayAuth := $root.Values.gateway.auth | default dict -}}
 {{- with include "sie-cluster.gateway.tokenSecretName" $root -}}
 {{- $keys = append $keys (dict "owner" (ternary "gateway.auth.tokenSecretName" "the generated gateway client token" (ne (dig "tokenSecretName" "" $gatewayAuth) "")) "name" "gateway client token" "ref" (include "sie-cluster.secretKeyRef" (dict "name" . "key" (include "sie-cluster.gateway.tokenSecretKey" $root) "nameField" "gateway.auth.tokenSecretName" "keyField" "gateway.auth.tokenSecretKey")) "role" "gateway-client") -}}
@@ -1439,11 +1464,10 @@ token-separation check and the upstream-key collision check read this list.
 {{- end -}}
 {{- end -}}
 {{- end -}}
+{{- $_ := include "sie-cluster.workerSidecar.gatewayTokenRef" $root -}}
 {{- $sidecarToken := $root.Values.workers.common.workerSidecar.gatewayToken | default dict -}}
 {{- with trim (toString (default "" $sidecarToken.existingSecretName)) -}}
-{{- if trim (toString (default "" $sidecarToken.secretKey)) -}}
 {{- $keys = append $keys (dict "owner" "workers.common.workerSidecar.gatewayToken.existingSecretName" "name" "worker sidecar gateway token" "ref" (include "sie-cluster.secretKeyRef" (dict "name" . "key" $sidecarToken.secretKey "nameField" "workers.common.workerSidecar.gatewayToken.existingSecretName" "keyField" "workers.common.workerSidecar.gatewayToken.secretKey")) "role" "gateway-client") -}}
-{{- end -}}
 {{- end -}}
 {{- $tls := include "sie-cluster.ingressTlsConfig" $root | fromYaml -}}
 {{- $tlsSecrets := list (dict "owner" "the ingress TLS certificate" "name" $tls.secretName) (dict "owner" "the MCP ingress TLS certificate" "name" (printf "%s-tls" (include "sie-cluster.mcpEdge.serviceName" $root))) -}}
