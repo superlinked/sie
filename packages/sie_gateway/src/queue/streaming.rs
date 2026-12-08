@@ -32,6 +32,7 @@ use crate::observability::metrics::{
     self as telemetry, GenerationEvent, GenerationEventOutcome, GenerationEventReason,
 };
 use crate::queue::lane_admission::LaneReservation;
+use crate::queue::publish_retry::DeliveryOwner;
 
 /// Broadcast channel capacity for the per-request SSE chunk tap.
 ///
@@ -771,6 +772,7 @@ pub struct StreamCollector {
     /// on a collector built outside it. See
     /// [`crate::queue::lane_admission`].
     pub lane_reservation: Option<LaneReservation>,
+    pub(super) delivery: DeliveryOwner,
 }
 
 /// State saved by ``bump_attempt_generation`` so a failed-publish
@@ -836,6 +838,7 @@ impl StreamCollector {
             client_disconnected: Arc::new(AtomicBool::new(false)),
             snapshot: None,
             lane_reservation: None,
+            delivery: DeliveryOwner::new(1),
         }
     }
 
@@ -1036,6 +1039,7 @@ impl StreamCollector {
             );
             return ChunkApplied::Stale;
         }
+        self.delivery.mark_delivered(0);
         if let Some(t) = chunk.ttft_ms {
             if !t.is_finite() {
                 telemetry::record_generation_event(
