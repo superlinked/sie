@@ -388,7 +388,7 @@ def test_release_pr_update_refuses_anything_but_the_release_version(tmp_path, na
 
     result, reported, pushed = run_release_pr_update(tmp_path, change)
     assert result.returncode != 0
-    assert f"::error::{name} would not change in exactly the release version" in result.stdout
+    assert f"::error::{name} must change in exactly the release version" in result.stdout
     assert "ordinary PR" in result.stdout
     assert not reported
     assert pushed == set()

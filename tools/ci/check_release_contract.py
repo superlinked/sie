@@ -675,7 +675,7 @@ RELEASE_PR_UPDATE_STEP = """\
                 cp "$RUNNER_TEMP/after" "$RUNNER_TEMP/actual"
               fi
               if ! cmp -s "$RUNNER_TEMP/expected" "$RUNNER_TEMP/actual"; then
-                echo "::error::$file would not change in exactly the release version; refresh it in an ordinary PR first."
+                echo "::error::$file must change in exactly the release version; refresh it in an ordinary PR first."
                 exit 1
               fi
             done
@@ -744,8 +744,8 @@ RELEASE_PR_HOLD_STEP = """\
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
-          approved="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base main --head release-please--branches--main \\
-            --json isCrossRepository,reviewDecision \\
+          approved="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open \\
+            --base main --head release-please--branches--main --json isCrossRepository,reviewDecision \\
             --jq 'any(.[]; (.isCrossRepository | not) and .reviewDecision == "APPROVED")')"
           [[ "$approved" == true || "$approved" == false ]]
           if [ "$approved" = true ]; then
