@@ -343,8 +343,9 @@ gateway:
     mode: none
     # -- Secret with comma-separated tokens. When set, it is used unchanged and
     # no Secret is generated. Worker sidecars receive it as SIE_GATEWAY_API_KEY
-    # and present its first token to the gateway. It must not name the Secret
-    # and key of a checked credential, such as the Hugging Face
+    # and present its first token to the gateway, unless
+    # workers.common.workerSidecar.gatewayToken names their own. It must not name
+    # the Secret and key of a checked credential, such as the Hugging Face
     # token, a NATS password, the gateway admin token, either sie-config token,
     # an image pull secret, an oauth2-proxy secret, the Better Stack token, the
     # bundled same-namespace dependency keys listed in README "Gateway token",
@@ -804,6 +805,15 @@ workers:
       probePort: 9095
       # -- Log level for the worker-sidecar (maps to RUST_LOG).
       logLevel: info
+      # -- Gateway token the sidecars present (SIE_GATEWAY_API_KEY), from an
+      # existing Secret. While existingSecretName is empty, the sidecars receive
+      # the gateway's whole client token Secret key (gateway.auth). Set
+      # both fields or neither. The key must hold one token that the gateway's
+      # client tokens also list; the chart cannot check that at render time. See
+      # README "Gateway token".
+      gatewayToken:
+        existingSecretName: ""
+        secretKey: ""
       # -- Optional startup seed for the bounded telemetry model catalog.
       # Trusted, successfully applied live config/full exports become
       # authoritative; model IDs outside the active catalog report as "other".

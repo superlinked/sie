@@ -1724,7 +1724,8 @@ run time.
   and the tooling that manages pools.
 - **Gateway client token (when set or generated):** API clients, every gateway
   pod, and every worker sidecar, which presents it when it calls the gateway.
-  See [Securing the cluster](#securing-the-cluster).
+  With `workers.common.workerSidecar.gatewayToken` set, the sidecars receive
+  that Secret key instead. See [Securing the cluster](#securing-the-cluster).
 - **Worker token (when `workers.auth.enabled`):** every gateway pod and every
   worker container that serves the worker API, which is the container that
   runs model code. All workers share it.
@@ -1936,8 +1937,10 @@ come from one Secret, generated or managed by the operator:
 While the gateway receives the generated token, `gateway.extraEnv` cannot set
 `SIE_AUTH_TOKEN` or `SIE_AUTH_TOKENS`, which would replace it.
 
-The worker sidecars receive the same Secret as `SIE_GATEWAY_API_KEY` and
-present its first comma-separated token when they call the gateway, so
+By default the worker sidecars receive the same Secret as `SIE_GATEWAY_API_KEY`
+and present its first comma-separated token when they call the gateway. Every
+sidecar then holds every client token in that Secret. To give the sidecars
+their own token, see [below](#separate-worker-sidecar-token).
 `workers.common.workerSidecar.extraEnv` cannot set `SIE_GATEWAY_API_KEY`
 while the chart wires it. The MCP edge does not receive the Secret: set
 `mcpEdge.clusterApiKey.existingSecretName` and `mcpEdge.clusterApiKey.secretKey`
@@ -1947,15 +1950,15 @@ requires a token, `mcpEdge.enabled` is set, `mcpEdge.clusterBaseUrl` is empty
 (the edge calls the in-cluster gateway), and no cluster API key is set. With
 token auth, pool create, renew, and delete also need the
 [gateway admin token](#gateway-admin-token). The render fails when the client
-token, a `gateway.extraEnv` token Secret, or the MCP edge cluster API key is
-the same Secret key as a checked credential: the Hugging Face
-token, a NATS password, the gateway admin token, either sie-config token, an
+token, a `gateway.extraEnv` token Secret, the MCP edge cluster API key, or the
+worker sidecars' own token is the same Secret key as a checked credential: the
+Hugging Face token, a NATS password, the gateway admin token, either sie-config token, an
 image pull secret, an oauth2-proxy secret, the Better Stack token, a bundled
 Grafana admin username or password, the dependency keys below, the MCP connector
 secrets, or a chart-managed ingress TLS key. Gateway client credentials may
 share a key with each other. Worker tokens, gateway client credentials (including
-`gateway.extraEnv` token refs and MCP edge client keys), and upstream credentials
-all use this same finite inventory.
+`gateway.extraEnv` token refs, MCP edge client keys and the worker sidecars' own
+token), and upstream credentials all use this same finite inventory.
 
 Bundled dependency refs are checked only when their actual consumer is enabled
 and its namespace matches the SIE workload namespace. The chart uses the enabled
@@ -2040,7 +2043,8 @@ without a cutover, use an operator-managed Secret:
 1. Put the new token first and keep the old one: `new-token,old-token`. Run
    `helm upgrade` (with the Secret's name in `gateway.auth.tokenSecretName`)
    and restart the gateway and the worker StatefulSets. The gateway accepts
-   both tokens, and the worker sidecars present the first one.
+   both tokens, and the worker sidecars present the first one, unless they have
+   [their own token](#separate-worker-sidecar-token), which must stay listed.
 2. Move every client, including the MCP edge's key and the placement
    applier's `placementApplier.clientToken` key, to the new token, and restart
    the placement applier, which reads its token at start.
@@ -2048,6 +2052,48 @@ without a cutover, use an operator-managed Secret:
 
 To leave a generated token, copy it into your own Secret as the old token in
 step 1, then set `gateway.auth.tokenSecretName`.
+
+#### Separate worker sidecar token
+
+`workers.common.workerSidecar.gatewayToken` gives the worker sidecars of every
+pool a token from another Secret key:
+
+```yaml
+gateway:
+  auth:
+    mode: token
+    tokenSecretName: sie-gateway-tokens # client tokens and the sidecar token
+workers:
+  common:
+    workerSidecar:
+      gatewayToken:
+        existingSecretName: sie-sidecar-gateway-token
+        secretKey: token # the sidecar token alone
+```
+
+The key must hold one token: every sidecar holds whatever the key lists. The
+gateway's client tokens must list the same token. Otherwise the gateway refuses
+the sidecars' calls, and workers of a named queue pool can stop pulling work. The
+chart cannot check either at render time. The render fails when only one of
+`existingSecretName` and `secretKey` is set. A generated gateway token Secret holds a single
+token, so listing a second one needs an operator-managed
+`gateway.auth.tokenSecretName`.
+
+The separate token is still a gateway client token, with the access of any other
+client token, inference included. It only lets you revoke the sidecars' token
+without changing a client's, and keeps the client tokens out of the sidecars.
+
+To start using a separate token, or to rotate it, without refused calls:
+
+1. Append the new token to the gateway's Secret, keeping the old one, restart
+   the gateway and wait for the rollout.
+2. Put the new token in the sidecars' Secret key, or point `gatewayToken` at a
+   key that holds it and run `helm upgrade`.
+3. Roll the worker StatefulSets and wait for the rollout. The sidecars read the
+   token at start: a `helm upgrade` that changes `gatewayToken` rolls them, but a
+   change to the Secret's content alone needs `kubectl rollout restart`.
+4. Remove the old token from the gateway's Secret, unless clients still use it,
+   and restart the gateway.
 
 ### Worker token
 
