@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -445,6 +446,49 @@ def test_publication_loads_same_archive_and_never_rebuilds_or_clobbers(tmp_path,
     assert (["docker", "push", IMAGE] in commands) == (existing is None)
 
 
+class Registry:
+    """A registry that each `docker push` leaves in the next listed state."""
+
+    def __init__(self, *pushes: tuple[bool, str | None]) -> None:
+        self.pushes = list(pushes)
+        self.image_id: str | None = None
+        self.push_count = 0
+
+    def run(self, command: list[str]) -> None:
+        if command[1] != "push":
+            return
+        self.push_count += 1
+        succeeded, self.image_id = self.pushes.pop(0)
+        if not succeeded:
+            raise subprocess.CalledProcessError(1, command)
+
+    def remote_image_id(self, _image: str, *, allow_missing: bool = False) -> str | None:
+        assert self.image_id is not None or allow_missing
+        return self.image_id
+
+
+@pytest.mark.parametrize(
+    ("pushes", "error", "push_count"),
+    [
+        pytest.param([(False, None), (True, IMAGE_ID)], None, 2, id="fails-once"),
+        pytest.param([(False, IMAGE_ID)], None, 1, id="fails-after-the-image-landed"),
+        pytest.param([(False, None)] * 3, subprocess.CalledProcessError, 3, id="keeps-failing"),
+        pytest.param([(False, "sha256:" + "c" * 64)], ValueError, 1, id="other-image-appears"),
+        pytest.param([(False, None), (True, "sha256:" + "c" * 64)], ValueError, 2, id="wrong-image-after-retry"),
+    ],
+)
+def test_push_retries_are_bounded_and_keep_the_image_checks(tmp_path, monkeypatch, pushes, error, push_count):
+    archive(tmp_path)
+    registry = Registry(*pushes)
+    monkeypatch.setattr(docker_task, "run", registry.run)
+    monkeypatch.setattr(docker_task, "remote_image_id", registry.remote_image_id)
+    monkeypatch.setattr(docker_task, "inspect_loaded", lambda *_: metadata())
+    monkeypatch.setattr(docker_task.time, "sleep", lambda _seconds: None)
+    with pytest.raises(error) if error else nullcontext():
+        docker_task.publish_archive(IMAGE, tmp_path, version=VERSION, source_revision=FULL_SHA, run_id="1234")
+    assert registry.push_count == push_count
+
+
 def test_remote_inspection_does_not_treat_authorization_failure_as_absent(monkeypatch):
     monkeypatch.setattr(
         docker_task.subprocess,
@@ -478,7 +522,12 @@ def test_full_set_verifier_rejects_source_or_remote_digest_mismatch(complete_sou
     monkeypatch.setattr(docker_task, "remote_image_id", lambda *_: "sha256:" + "c" * 64)
     with pytest.raises(ValueError, match="differs"):
         docker_task.verify_release("ghcr.io/superlinked", VERSION, complete_source, **kwargs)
+    command = ["docker_task", "evidence", "--registry", "ghcr.io/superlinked", "--version", VERSION]
+    command += ["--source-revision", FULL_SHA, "--run-id", "1234", "--evidence-dir", str(evidence)]
+    monkeypatch.setattr(docker_task.sys, "argv", command)
+    assert docker_task.main() == 0
     (evidence / "0.json").unlink()
+    assert docker_task.main() == 1
     with pytest.raises(ValueError, match="exact complete"):
         docker_task.verify_release("ghcr.io/superlinked", VERSION, complete_source, **kwargs)
 
