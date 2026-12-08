@@ -5505,6 +5505,32 @@ def test_aws_gpu_profile_schedules_on_its_terraform_node_group(tmp_path: Path, p
     assert values_aws["workers"]["pools"][profile]["gpu"]["product"] == product
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_aws_transformers5_lane_is_opt_in(tmp_path: Path, enabled: bool) -> None:
+    values = {"workers": {"pools": {"l4": {"bundles": {"transformers5": {"enabled": True}}}}}} if enabled else {}
+    documents = rendered_documents(tmp_path, values, ("values-aws.yaml",))
+    for kind in ("StatefulSet", "DaemonSet"):
+        images = {
+            container["image"]
+            for workload in profile_workloads(documents, kind, "l4")
+            for container in (
+                *workload["spec"]["template"]["spec"].get("initContainers", []),
+                *workload["spec"]["template"]["spec"]["containers"],
+            )
+        }
+        assert any(image.endswith("-default") for image in images)
+        assert any(image.endswith("-transformers5") for image in images) is enabled
+
+
+def test_bundled_loki_runs_without_memcached(tmp_path: Path) -> None:
+    documents = rendered_documents(tmp_path, {"observability": {"logs": {"install": True}}})
+    names = {doc["metadata"]["name"] for doc in documents if doc["kind"] == "StatefulSet"}
+    assert "loki" in names
+    assert not {"loki-chunks-cache", "loki-results-cache"} & names
+    (config,) = [doc for doc in documents if doc["kind"] == "ConfigMap" and doc["metadata"]["name"] == "loki"]
+    assert "memcached" not in config["data"]["config.yaml"]
+
+
 def test_collector_keeps_every_shipped_machine_profile() -> None:
     template = (ROOT / helm.CHART_DIR / "templates/_otel-collector-config.tpl").read_text()
     (allowlist,) = re.findall(r'IsMatch\(attributes\["machine_profile"\], "\^\(([^)]*)\)\$"\)', template)
