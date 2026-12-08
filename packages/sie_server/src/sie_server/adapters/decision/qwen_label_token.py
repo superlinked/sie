@@ -423,21 +423,30 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             if self._reuse_prefix:
                 engine.set_prefix(self._shared_prefix(tokenizer))
         self._warm_up(tokenizer)
-        if self._graph_tokens:
-            sample = [
-                tokenizer.encode(
-                    self._config.prompt_template.replace(_TEXT, "warm up " * (i % 24)), add_special_tokens=False
-                )[:row_limit]
-                for i in range(512)
-            ]
-            graphs = fast.PackedGraphs(engine, self._graph_tokens, row_limit, engine.m.head.device)
-            with torch.inference_mode():
-                graphs.capture(sample)
-            self._graphs = graphs
         self._footprint = torch.cuda.memory_reserved(device) - reserved
 
+    def warmup(self) -> None:
+        """Record the CUDA graphs; the model loader holds every recording off while ``load`` runs."""
+        if self._engine is None or not self._graph_tokens:
+            return
+        from sie_server.adapters import _qwen3_5_fast as fast
+
+        reserved = torch.cuda.memory_reserved(self._device)
+        row_limit = min(self._max_prompt_tokens or self._max_seq_length, self._max_seq_length)
+        sample = [
+            self._tokenizer.encode(
+                self._config.prompt_template.replace(_TEXT, "warm up " * (i % 24)), add_special_tokens=False
+            )[:row_limit]
+            for i in range(512)
+        ]
+        graphs = fast.PackedGraphs(self._engine, self._graph_tokens, row_limit, self._engine.m.head.device)
+        with torch.inference_mode():
+            graphs.capture(sample)
+        self._graphs = graphs
+        self._footprint += torch.cuda.memory_reserved(self._device) - reserved
+
     def memory_footprint(self) -> int:
-        """Device memory the load reserved: weights, LoRA slots, prefix state and CUDA graph pools."""
+        """Device memory the load and warm-up reserved: weights, LoRA slots, prefix state and CUDA graph pools."""
         return self._footprint if self._engine is not None else 0
 
     def unload(self) -> None:

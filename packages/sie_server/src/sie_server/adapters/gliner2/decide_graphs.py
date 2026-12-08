@@ -153,7 +153,7 @@ EagerReason = Literal[
     "budget_full",  # the memory budget holds no more graphs
     "recording_paused",  # out of recording credit, or cooling down after an out-of-memory error
     "no_headroom",  # too little free device memory to record
-    "busy",  # another model's runner is recording
+    "busy",  # another model's runner is recording, or a thread holds recordings off
     "recording_failed",  # this forward's recording failed
 ]
 
@@ -356,7 +356,7 @@ class DecideGraphRunner:
         if reason is not None:
             return None, reason
         if not RECORDING_LOCK.acquire(blocking=False):
-            return None, "busy"  # another model is recording
+            return None, "busy"
         try:
             self._recording_credit -= 1
             device = input_ids.device

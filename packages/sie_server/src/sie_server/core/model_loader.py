@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import threading
@@ -11,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from sie_server.adapters._cuda_graphs import recordings_held_off
 from sie_server.adapters.base import ModelAdapter
 from sie_server.adapters.lora import LoraRuntimeConfig
 from sie_server.config.model import ModelConfig, ProfileAdaptiveBatching, is_immutable_revision, lora_entry_ref
@@ -987,11 +989,18 @@ def _run_load_with_markers(name: str, device: str, adapter: ModelAdapter) -> Non
     time separately. They are emitted unconditionally — adapters whose ``warmup()``
     is a no-op still produce both warmup markers so the parser can attribute
     consistently across adapters (the resulting ``warmup_s`` is just ~0).
+
+    No model records CUDA graphs while ``adapter.load()`` runs, because a load
+    may draw random numbers on the GPU to initialize weights. An adapter
+    records its own graphs in ``warmup()`` or later. An engine that loads in
+    its own process holds nothing off.
     """
+    in_own_process = getattr(adapter, "manages_own_load_timeout", False) is True
     logger.info("Model deserialize start: '%s' on %s", name, device)
     started = time.monotonic()
     try:
-        adapter.load(device)
+        with contextlib.nullcontext() if in_own_process else recordings_held_off():
+            adapter.load(device)
     except RuntimeError as exc:
         _raise_if_adapter_startup_timeout(name, started, exc)
         raise
