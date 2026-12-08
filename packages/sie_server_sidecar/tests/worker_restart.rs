@@ -35,6 +35,8 @@ const MODEL: &str = "org/runtime-model";
 struct Registry {
     models: BTreeSet<String>,
     pinned: BTreeSet<String>,
+    /// The models held when the last pins arrived.
+    models_when_pinned: BTreeSet<String>,
     replaces: usize,
     /// Kept when a request carries no list, as the Python worker does.
     adapters: Value,
@@ -191,6 +193,7 @@ async fn serve(
             }
             "SetPinnedModels" => {
                 let mut registry = registry.lock().unwrap();
+                registry.models_when_pinned = registry.models.clone();
                 registry.pinned = body["models"]
                     .as_array()
                     .unwrap()
@@ -438,11 +441,18 @@ async fn delta_reaching_a_replaced_worker_first_is_applied_on_top_of_its_lost_co
     let mut worker = FakeWorker::start(socket.clone(), true);
     let pool = pool(&[socket]);
     pool.replace_model_configs(export(&["a"])).await.unwrap();
+    pool.set_pinned_models(vec!["a".into()]).await.unwrap();
 
     worker.kill().await;
     worker.boot();
     pool.apply_model_config(delta("b")).await.unwrap();
     assert_eq!(worker.models(), ["a", "b"]);
+    assert_eq!(worker.pinned(), ["a"]);
+    assert_eq!(
+        worker.registry.lock().unwrap().models_when_pinned.len(),
+        2,
+        "pins start a load that the delta would wait for"
+    );
     assert_eq!(pool.ready_child_count(), 1);
 
     worker.kill().await;
@@ -477,7 +487,7 @@ async fn worker_replaced_during_a_delta_fails_the_apply_and_the_retry_restores_i
 }
 
 #[tokio::test]
-async fn restore_sends_an_adapter_list_that_the_last_export_omitted() {
+async fn replaced_worker_gets_an_adapter_list_that_the_last_export_omitted() {
     let dir = socket_dir();
     let socket = dir.path().join("ipc.sock");
     let mut worker = FakeWorker::start(socket.clone(), true);
@@ -493,6 +503,15 @@ async fn restore_sends_an_adapter_list_that_the_last_export_omitted() {
     pool.restore_replaced_children().await;
     assert_eq!(worker.models(), ["a"]);
     assert_eq!(pool.ready_child_count(), 1);
+
+    // The next export can also reach the new process before a restore.
+    worker.kill().await;
+    worker.boot();
+    pool.replace_model_configs(export(&["a"])).await.unwrap();
+    assert_eq!(
+        worker.registry.lock().unwrap().adapters,
+        json!(["pkg.adapter"])
+    );
 }
 
 #[tokio::test]
