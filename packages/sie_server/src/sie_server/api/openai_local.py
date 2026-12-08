@@ -35,6 +35,7 @@ import os
 import re
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
 from typing import Annotated, Any, cast
 from urllib.parse import urlsplit
@@ -144,6 +145,12 @@ router = APIRouter(prefix="/v1", tags=["openai-compat"], dependencies=[Depends(r
 # it applies to either managed generation child on this route.
 _PROXY_READ_TIMEOUT_S = float(os.environ.get("SIE_MLX_READ_TIMEOUT_S", "300"))
 _PROXY_TIMEOUT = httpx.Timeout(connect=10.0, read=_PROXY_READ_TIMEOUT_S, write=10.0, pool=10.0)
+# One pooled client serves every chat request to a generation child. The pool
+# is unbounded so it never queues a request the route has already admitted.
+# Idle connections expire before the child's own keep-alive timeout (5 s for
+# uvicorn), so the proxy never reuses one the child is about to close.
+_PROXY_LIMITS = httpx.Limits(max_connections=None, max_keepalive_connections=None, keepalive_expiry=2.0)
+_PROXY_CLIENT_STATE = "generation_proxy_client"
 # Same cadence as the gateway's SSE keep-alive, so client idle limits see bytes
 # while the child is silent.
 _SSE_KEEPALIVE_S = 15.0
@@ -1251,8 +1258,39 @@ def _generation_timeout_exception() -> HTTPException:
 
 def _new_proxy_client() -> httpx.AsyncClient:
     # Ignore HTTP(S)_PROXY: even a loopback URL must connect directly to the
-    # adapter-managed child rather than an operator-shell proxy.
-    return httpx.AsyncClient(timeout=_PROXY_TIMEOUT, trust_env=False)
+    # adapter-managed child rather than an operator-shell proxy. The client is
+    # shared, so it must not carry cookies from one request to the next.
+    return httpx.AsyncClient(
+        timeout=_PROXY_TIMEOUT,
+        trust_env=False,
+        limits=_PROXY_LIMITS,
+        cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=[])),
+    )
+
+
+def _proxy_client(app: Any) -> httpx.AsyncClient:
+    """Return the app's pooled client for generation children, creating it on first use.
+
+    Building a client per request costs milliseconds of event-loop time and a new
+    connection to the child. Connections belong to the event loop that opened
+    them, so a different running loop gets its own client.
+    """
+    loop = asyncio.get_running_loop()
+    held: tuple[asyncio.AbstractEventLoop, httpx.AsyncClient] | None = getattr(app.state, _PROXY_CLIENT_STATE, None)
+    if held is None or held[0] is not loop or held[1].is_closed:
+        held = (loop, _new_proxy_client())
+        setattr(app.state, _PROXY_CLIENT_STATE, held)
+    return held[1]
+
+
+async def close_proxy_client(app: Any) -> None:
+    """Close the app's pooled generation-child client, if this loop opened one."""
+    held: tuple[asyncio.AbstractEventLoop, httpx.AsyncClient] | None = getattr(app.state, _PROXY_CLIENT_STATE, None)
+    if held is None:
+        return
+    setattr(app.state, _PROXY_CLIENT_STATE, None)
+    if held[0] is asyncio.get_running_loop():
+        await held[1].aclose()
 
 
 async def _sanitize_sse_stream(
@@ -1998,13 +2036,7 @@ async def _chat_completions(
             if slot is not None:
                 await slot.acquire()
                 lifetime.callback(slot.release)
-            client = _new_proxy_client()
-            lifetime.push_async_callback(
-                aclose_with_error_precedence,
-                client,
-                outcome_selected=True,
-                context="generation child SSE client",
-            )
+            client = _proxy_client(http_request.app)
             budget = _child_budget(config, proxied, stream=True)
             deadline = None if budget is None else asyncio.get_running_loop().time() + budget
             try:
@@ -2063,18 +2095,17 @@ async def _chat_completions(
         if slot is not None:
             await slot.acquire()
         budget = _child_budget(config, proxied, stream=False)
+        client = _proxy_client(http_request.app)
         try:
-            async with _new_proxy_client() as client:
-                try:
-                    async with (
-                        asyncio.timeout(budget),
-                        client.stream("POST", url, json=proxied, timeout=_child_timeout(budget)) as upstream,
-                    ):
-                        raw = await _read_upstream_body(upstream)
-                        upstream_status = upstream.status_code
-                except httpx.HTTPError:
-                    logger.warning("generation child chat request failed", exc_info=True)
-                    return _upstream_error_response("generation child is unavailable")
+            async with (
+                asyncio.timeout(budget),
+                client.stream("POST", url, json=proxied, timeout=_child_timeout(budget)) as upstream,
+            ):
+                raw = await _read_upstream_body(upstream)
+                upstream_status = upstream.status_code
+        except httpx.HTTPError:
+            logger.warning("generation child chat request failed", exc_info=True)
+            return _upstream_error_response("generation child is unavailable")
         except TimeoutError:
             logger.warning("generation child chat request exceeded its generation budget")
             raise _generation_timeout_exception() from None

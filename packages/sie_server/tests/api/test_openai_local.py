@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import base64
 import json
+import select
+import socket
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, MutableMapping
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -38,6 +40,7 @@ from sie_server.core.loader import expand_profile_variants
 from sie_server.core.timing import RequestTiming
 from sie_server.core.worker import WorkerResult
 from sie_server.types.inputs import MAX_ITEM_TEXT_BYTES
+from starlette.requests import ClientDisconnect, Request
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
@@ -3338,3 +3341,161 @@ def test_chat_still_rejects_out_of_scope_openai_fields(
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "unsupported_field"
     assert response.json()["error"]["param"] == field
+
+
+# -- pooled child client ---------------------------------------------------------
+
+_CHAT_BODY = {"model": "Qwen/Qwen3-0.6B", "messages": [{"role": "user", "content": "hi"}]}
+
+
+@contextmanager
+def _keepalive_child(*, port: int = 0, hold_stream: bool = False) -> Iterator[SimpleNamespace]:
+    """Serve chat answers over loopback HTTP/1.1 keep-alive and record each request's connection.
+
+    With ``hold_stream`` a streamed answer stops after its first event and
+    waits for the proxy to close the connection.
+    """
+    seen = SimpleNamespace(peers=[], cookies=[], sockets=[], peer_closed=threading.Event())
+    first = f"data: {json.dumps(_stream_event({'role': 'assistant', 'content': 'Hel'}))}\n\n".encode()
+    rest = _sse_wire([_stream_event({"content": "lo"}, finish_reason="stop")])
+
+    class _Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def setup(self) -> None:
+            super().setup()
+            seen.sockets.append(self.connection)
+
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen.peers.append(self.client_address[1])
+            seen.cookies.append(self.headers.get("Cookie"))
+            if body.get("stream"):
+                content_type, payload = "text/event-stream", first + rest
+            else:
+                content_type, payload = "application/json", json.dumps(_reasoning_child_payload("Hello")).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Set-Cookie", "child-session=private; Path=/")
+            self.end_headers()
+            if not (hold_stream and body.get("stream")):
+                self.wfile.write(payload)
+                return
+            self.wfile.write(first)
+            self.wfile.flush()
+            readable, _, _ = select.select([self.connection], [], [], 10)
+            if readable and self.connection.recv(1, socket.MSG_PEEK) == b"":
+                seen.peer_closed.set()
+            self.close_connection = True
+
+        def log_message(self, *_args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", port), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    seen.port = server.server_address[1]
+    seen.url = f"http://127.0.0.1:{seen.port}"
+    try:
+        yield seen
+    finally:
+        server.shutdown()
+        # Close kept-alive connections too, as an exiting child process does.
+        for sock in seen.sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        server.server_close()
+        thread.join()
+
+
+def _pooled_chat_app(monkeypatch: pytest.MonkeyPatch, url: str) -> tuple[Any, list[httpx.AsyncClient]]:
+    build = openai_local._new_proxy_client
+    client, _ = _cuda_chat_client(monkeypatch, lambda _request: pytest.fail("the child is real"), server_url=url)
+    built: list[httpx.AsyncClient] = []
+
+    def _counting_build() -> httpx.AsyncClient:
+        built.append(build())
+        return built[-1]
+
+    monkeypatch.setattr(openai_local, "_new_proxy_client", _counting_build)
+    return client.app, built
+
+
+async def _post_chat(app: Any, *, stream: bool) -> httpx.Response:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://sie") as caller:
+        return await caller.post("/v1/chat/completions", json={**_CHAT_BODY, "stream": stream})
+
+
+def _answer(response: httpx.Response, *, stream: bool) -> str:
+    if stream:
+        return "".join(delta.get("content") or "" for delta in _sse_deltas(response.text))
+    return response.json()["choices"][0]["message"]["content"]
+
+
+@pytest.mark.asyncio
+async def test_cuda_chat_reuses_one_pooled_child_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _keepalive_child() as child:
+        app, built = _pooled_chat_app(monkeypatch, child.url)
+        for stream in (True, False, True, False):
+            response = await _post_chat(app, stream=stream)
+            assert response.status_code == 200
+            assert _answer(response, stream=stream) == "Hello"
+        await openai_local.close_proxy_client(app)
+
+    assert len(built) == 1
+    assert built[0].is_closed
+    assert len(child.peers) == 4
+    assert len(set(child.peers)) == 1
+    # A cookie the child sets never rides along on a later request.
+    assert child.cookies == [None] * 4
+
+
+@pytest.mark.asyncio
+async def test_cuda_chat_client_disconnect_mid_stream_releases_the_child_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _keepalive_child(hold_stream=True) as child:
+        app, built = _pooled_chat_app(monkeypatch, child.url)
+        body = json.dumps({**_CHAT_BODY, "stream": True}).encode()
+
+        async def receive() -> dict[str, Any]:
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        async def send(message: MutableMapping[str, Any]) -> None:
+            if message["type"] == "http.response.body" and b"Hel" in message.get("body", b""):
+                raise OSError("client went away mid-stream")
+
+        scope = {"type": "http", "asgi": {"spec_version": "2.4"}, "app": app, "headers": []}
+        response = await openai_local.chat_completions(Request(scope, receive), None)
+        with pytest.raises(ClientDisconnect):
+            await response(scope, receive, send)
+
+        assert child.peer_closed.wait(5)
+        # The pool stays usable: the next request gets a fresh connection.
+        follow_up = await _post_chat(app, stream=False)
+        assert follow_up.status_code == 200
+        assert _answer(follow_up, stream=False) == "Hello"
+        await openai_local.close_proxy_client(app)
+
+    assert len(built) == 1
+    assert len(set(child.peers)) == 2
+
+
+@pytest.mark.asyncio
+async def test_cuda_chat_recovers_pooled_connections_after_a_child_restart(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _keepalive_child() as first:
+        app, built = _pooled_chat_app(monkeypatch, first.url)
+        assert (await _post_chat(app, stream=True)).status_code == 200
+        port = first.port
+    with _keepalive_child(port=port) as restarted:
+        for stream in (True, False):
+            response = await _post_chat(app, stream=stream)
+            assert response.status_code == 200
+            assert _answer(response, stream=stream) == "Hello"
+        await openai_local.close_proxy_client(app)
+
+    assert len(built) == 1
+    assert len(restarted.peers) == 2

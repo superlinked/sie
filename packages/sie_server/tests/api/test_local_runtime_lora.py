@@ -251,7 +251,7 @@ async def test_stream_lifetime_closes_on_asgi_error_or_cancellation(cancel):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel", [False, True])
-async def test_chat_closes_acquired_child_before_releasing_lease_on_early_disconnect(local_lora, monkeypatch, cancel):
+async def test_chat_closes_child_response_before_releasing_lease_on_early_disconnect(local_lora, monkeypatch, cancel):
     client, registry, adapter, _ = local_lora
     registry.ensure_lora_loaded_async.return_value = (True, False)
     adapter._lora._loaded.add("org/a")
@@ -271,14 +271,6 @@ async def test_chat_closes_acquired_child_before_releasing_lease_on_early_discon
             lambda _: httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=UnstartedStream())
         )
     )
-    close_client = child.aclose
-
-    async def tracked_close():
-        assert adapter._lora._leases["org/a"] == 1
-        closed.append("client")
-        await close_client()
-
-    monkeypatch.setattr(child, "aclose", tracked_close)
     monkeypatch.setattr(openai_local, "_new_proxy_client", lambda: child)
     _, body = request_for("chat", stream=True)
     body["lora_adapter"] = "support"
@@ -303,9 +295,11 @@ async def test_chat_closes_acquired_child_before_releasing_lease_on_early_discon
         task.cancel()
     with pytest.raises(asyncio.CancelledError if cancel else ClientDisconnect):
         await task
-    assert closed == ["upstream", "client"]
-    assert child.is_closed
+    assert closed == ["upstream"]
+    # The pooled client outlives the request; only its response is released.
+    assert not child.is_closed
     assert not adapter._lora._leases.get("org/a", 0)
+    await child.aclose()
 
 
 @pytest.mark.asyncio
