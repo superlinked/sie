@@ -432,6 +432,52 @@ class TestNatsPublisherPublish:
         assert mock_nc.publish.call_count == 0
 
 
+class TestNatsPublisherVanishedServer:
+    @pytest.mark.asyncio
+    async def test_replaces_a_connection_whose_server_vanished(self) -> None:
+        """The first connection stays open but goes silent; later ones are answered."""
+        vanished = asyncio.Event()
+        replaced = asyncio.Event()
+        connections = 0
+
+        async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            nonlocal connections
+            connections += 1
+            first = connections == 1
+            info = {"server_id": "test", "version": "2.11.8", "max_payload": 1048576, "proto": 1, "headers": True}
+            writer.write(f"INFO {json.dumps(info)}\r\n".encode())
+            try:
+                while line := await reader.readline():
+                    if first and vanished.is_set():
+                        continue
+                    if line == b"PING\r\n":
+                        writer.write(b"PONG\r\n")
+                    elif line.startswith(b"PUB after "):
+                        replaced.set()
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(serve, "127.0.0.1", 0)
+        publisher = NatsPublisher(nats_url=f"nats://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+        try:
+            await publisher.connect()
+            assert publisher.connected
+            vanished.set()
+
+            async def publish_until_received() -> None:
+                while not replaced.is_set():
+                    if publisher.connected:
+                        assert publisher._nc is not None
+                        await publisher._nc.publish("after", b"")
+                    await asyncio.sleep(0.05)
+
+            await asyncio.wait_for(publish_until_received(), timeout=15)
+            assert connections == 2
+        finally:
+            await publisher.disconnect()
+            server.close()
+
+
 class TestNatsPublisherCallbacks:
     @pytest.mark.asyncio
     async def test_handle_disconnect_sets_connected_false(self) -> None:

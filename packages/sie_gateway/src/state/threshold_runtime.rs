@@ -5,6 +5,7 @@ use async_nats::jetstream;
 use reqwest::Url;
 
 use crate::config::{Config, NatsCredentials};
+use crate::nats::PING_INTERVAL;
 use crate::server::AppState;
 use crate::state::model_registry::ModelRegistryGeneration;
 use crate::state::threshold_coordinator::{
@@ -116,6 +117,7 @@ pub fn spawn_threshold_runtime(
                         settings.credentials.password.clone(),
                     )
                     .connection_timeout(Duration::from_secs(2))
+                    .ping_interval(PING_INTERVAL)
                     .connect(&settings.url);
                 context = match tokio::time::timeout(Duration::from_secs(2), connect).await {
                     Ok(Ok(client)) => Some(jetstream::new(client)),
