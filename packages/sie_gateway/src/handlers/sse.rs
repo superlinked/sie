@@ -796,6 +796,7 @@ async fn run_sse_driver_with_lifecycle(
                 was_direct_dispatched,
                 republished_for_first_chunk,
                 single_consumer_lane_at_dispatch,
+                || publisher.claim_first_chunk_pool_republish(&request_id),
             );
             if deadline_action == crate::handlers::proxy::FirstChunkDeadlineAction::RepublishToPool
             {

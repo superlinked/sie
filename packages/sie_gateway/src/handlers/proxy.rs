@@ -5751,12 +5751,17 @@ pub(crate) fn first_chunk_deadline_action(
     was_direct_dispatched: bool,
     republish_already_attempted: bool,
     single_consumer_lane_at_dispatch: bool,
+    claim_republish: impl FnOnce() -> bool,
 ) -> FirstChunkDeadlineAction {
     if !supports_pool_republish {
         return FirstChunkDeadlineAction::WaitForOverall;
     }
     if was_direct_dispatched && !republish_already_attempted && !single_consumer_lane_at_dispatch {
-        return FirstChunkDeadlineAction::RepublishToPool;
+        return if claim_republish() {
+            FirstChunkDeadlineAction::RepublishToPool
+        } else {
+            FirstChunkDeadlineAction::WaitForOverall
+        };
     }
     if was_direct_dispatched && !republish_already_attempted && single_consumer_lane_at_dispatch {
         return FirstChunkDeadlineAction::WaitForOverall;
@@ -6065,6 +6070,7 @@ pub(crate) async fn run_streaming_generate(
                 was_direct_dispatched,
                 republished_for_first_chunk,
                 single_consumer_lane_at_dispatch,
+                || work_publisher.claim_first_chunk_pool_republish(&request_id),
             );
             if deadline_action == FirstChunkDeadlineAction::RepublishToPool {
                 republished_for_first_chunk = true;
@@ -16782,11 +16788,11 @@ mod tests {
     #[test]
     fn enabled_first_chunk_capability_preserves_initial_republish_and_pool_timeout_decisions() {
         assert_eq!(
-            first_chunk_deadline_action(true, true, false, false),
+            first_chunk_deadline_action(true, true, false, false, || true),
             FirstChunkDeadlineAction::RepublishToPool
         );
         assert_eq!(
-            first_chunk_deadline_action(true, false, false, false),
+            first_chunk_deadline_action(true, false, false, false, || unreachable!()),
             FirstChunkDeadlineAction::SurfaceTimeout
         );
     }
@@ -16794,7 +16800,15 @@ mod tests {
     #[test]
     fn enabled_first_chunk_capability_waits_for_overall_on_single_consumer_lane() {
         assert_eq!(
-            first_chunk_deadline_action(true, true, false, true),
+            first_chunk_deadline_action(true, true, false, true, || unreachable!()),
+            FirstChunkDeadlineAction::WaitForOverall
+        );
+    }
+
+    #[test]
+    fn a_generation_that_cannot_be_claimed_waits_for_overall_without_cancel() {
+        assert_eq!(
+            first_chunk_deadline_action(true, true, false, false, || false),
             FirstChunkDeadlineAction::WaitForOverall
         );
     }
@@ -16802,7 +16816,7 @@ mod tests {
     #[test]
     fn enabled_first_chunk_capability_surfaces_after_republish_was_already_attempted() {
         assert_eq!(
-            first_chunk_deadline_action(true, true, true, false),
+            first_chunk_deadline_action(true, true, true, false, || unreachable!()),
             FirstChunkDeadlineAction::SurfaceTimeout
         );
     }
@@ -16811,7 +16825,13 @@ mod tests {
     fn no_republish_capability_waits_for_overall_without_cancel_or_first_chunk_timeout() {
         for was_direct_dispatched in [false, true] {
             assert_eq!(
-                first_chunk_deadline_action(false, was_direct_dispatched, false, false,),
+                first_chunk_deadline_action(
+                    false,
+                    was_direct_dispatched,
+                    false,
+                    false,
+                    || unreachable!()
+                ),
                 FirstChunkDeadlineAction::WaitForOverall
             );
         }

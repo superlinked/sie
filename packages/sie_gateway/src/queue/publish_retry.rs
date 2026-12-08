@@ -12,6 +12,12 @@
 //! - The stream is older than the item, so it is not a replacement.
 //!
 //! In every other case the item fails as it would without a retry.
+//!
+//! This covers the loss of one server. A server that restarts reloads the ids
+//! of the items still in the stream, not of those already consumed, and the
+//! stream's configuration does not show that. An item could therefore run twice
+//! if it was consumed while its acknowledgement was lost, and a second server
+//! then restarts and leads the stream before the item is sent again.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -33,6 +39,8 @@ use super::publisher::{collect_publish_acks, PublishAcks, WorkStreamConfig};
 /// noticing a vanished server (6 s), one reconnect attempt that times out
 /// (2 + 5 s), the next one (2 s), and a leader election in the meantime.
 pub(super) const RETRY_BUDGET: Duration = Duration::from_secs(20);
+/// How long a request waits for a stream leader before its first publish.
+const LEADER_WAIT: Duration = Duration::from_secs(10);
 const MIN_REPLICAS: usize = 3;
 /// Part of the duplicate window kept free for a message that is slow to arrive.
 const DUPLICATE_WINDOW_MARGIN: Duration = Duration::from_secs(30);
@@ -101,12 +109,8 @@ impl Delivery {
             .is_some_and(|delivered| delivered.load(Ordering::Acquire))
     }
 
-    fn is_superseded(&self) -> bool {
-        self.route.load(Ordering::Acquire) & SUPERSEDED != 0
-    }
-
-    fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+    fn is_stopped(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || self.route.load(Ordering::Acquire) & SUPERSEDED != 0
     }
 }
 
@@ -183,6 +187,7 @@ pub(super) struct PublishRetrier {
     retained: Arc<Semaphore>,
     checks: DashMap<String, CheckSlot>,
     reconnected: AtomicBool,
+    budget: Duration,
 }
 
 impl PublishRetrier {
@@ -190,6 +195,7 @@ impl PublishRetrier {
     pub(super) fn for_streams(
         jetstream: &jetstream::Context,
         stream: &WorkStreamConfig,
+        request_timeout: Duration,
     ) -> Option<Arc<Self>> {
         (stream.storage == StorageType::File && stream.num_replicas >= MIN_REPLICAS).then(|| {
             Arc::new(Self {
@@ -197,6 +203,10 @@ impl PublishRetrier {
                 retained: Arc::new(Semaphore::new(MAX_RETAINED_BYTES)),
                 checks: DashMap::new(),
                 reconnected: AtomicBool::new(false),
+                // A failure is reported before the request itself times out.
+                budget: request_timeout
+                    .saturating_sub(Duration::from_secs(1))
+                    .min(RETRY_BUDGET),
             })
         })
     }
@@ -220,7 +230,7 @@ impl PublishRetrier {
             return Ok(());
         }
         let mut backoff = INITIAL_BACKOFF;
-        tokio::time::timeout(RETRY_BUDGET, async {
+        tokio::time::timeout(LEADER_WAIT, async {
             while self.check_stream(stream).await == StreamCheck::NoAnswer {
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -261,10 +271,11 @@ impl PublishRetrier {
             Ok(Ok(stream)) => stream,
             Ok(Err(error)) => {
                 return match error.kind() {
-                    GetStreamErrorKind::JetStream(error) if !is_transient(&error) => {
-                        StreamCheck::Unsafe
+                    GetStreamErrorKind::Request => StreamCheck::NoAnswer,
+                    GetStreamErrorKind::JetStream(error) if is_transient(&error) => {
+                        StreamCheck::NoAnswer
                     }
-                    _ => StreamCheck::NoAnswer,
+                    _ => StreamCheck::Unsafe,
                 }
             }
             Err(_) => return StreamCheck::NoAnswer,
@@ -308,12 +319,18 @@ impl Resend {
         error: String,
     ) -> Result<(), String> {
         let unconfirmed = items.len();
-        let deadline = tokio::time::Instant::from_std(self.first_publish + RETRY_BUDGET);
-        let outcome = tokio::time::timeout_at(
-            deadline,
-            self.resend_until_confirmed(request_id, context, &mut items),
-        )
-        .await;
+        let deadline = tokio::time::Instant::from_std(self.first_publish + self.retrier.budget);
+        // Claimed before the stream answers, so that no fallback starts while
+        // the gateway is still disconnected.
+        let outcome = if self.delivery.try_resend() {
+            tokio::time::timeout_at(
+                deadline,
+                self.resend_until_confirmed(request_id, context, &mut items),
+            )
+            .await
+        } else {
+            Ok(false)
+        };
         items.retain(|item| !self.delivery.is_delivered(item.index));
         let confirmed = outcome == Ok(true) || items.is_empty();
         info!(
@@ -345,10 +362,10 @@ impl Resend {
             if items.is_empty() {
                 return true;
             }
-            if self.delivery.is_closed() {
+            if self.delivery.is_stopped() {
                 return false;
             }
-            if check != StreamCheck::NoAnswer && self.delivery.try_resend() {
+            if check != StreamCheck::NoAnswer {
                 if !check.remembers(self.first_publish) {
                     debug!(
                         request_id = %request_id,
@@ -379,7 +396,7 @@ impl Resend {
         let mut sent = Vec::with_capacity(items.len());
         let mut send_error = None;
         for item in items {
-            if self.delivery.is_closed() || self.delivery.is_superseded() {
+            if self.delivery.is_stopped() {
                 break;
             }
             let message = jetstream::message::PublishMessage::build()
@@ -494,9 +511,9 @@ mod tests {
         owner.mark_delivered(1);
         owner.mark_delivered(2);
         assert!(!delivery.is_delivered(0) && delivery.is_delivered(1));
-        assert!(!delivery.is_closed());
+        assert!(!delivery.is_stopped());
         drop(owner);
-        assert!(delivery.is_closed());
+        assert!(delivery.is_stopped());
     }
 
     #[test]

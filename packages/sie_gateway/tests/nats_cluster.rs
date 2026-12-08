@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use async_nats::jetstream;
 use async_nats::jetstream::stream::StorageType;
 use sie_gateway::nats::manager::NatsManager;
+use sie_gateway::queue::dispatch::{WorkDispatcher, WorkDispatcherExt};
 use sie_gateway::queue::payload_store::DisabledPayloadStore;
 use sie_gateway::queue::publisher::{PublishTarget, WorkParams, WorkPublisher, WorkStreamConfig};
 use sie_gateway::state::config_epoch::ConfigEpoch;
@@ -28,6 +29,10 @@ const REQUEST_INTERVAL: Duration = Duration::from_millis(20);
 const REQUESTS_BEFORE_LOSS: usize = 50;
 /// Sent well after the loss and well before the gateway can notice it.
 const LOST_REQUEST: usize = REQUESTS_BEFORE_LOSS + 10;
+
+/// After the first acknowledgement times out (5 s) and before the gateway has
+/// replaced its connection (8 s).
+const FALLBACK_DELAY: Duration = Duration::from_millis(6500);
 
 struct Cluster {
     servers: Vec<Child>,
@@ -298,6 +303,7 @@ async fn publish(
     publisher: &Arc<WorkPublisher>,
     target: PublishTarget,
 ) -> (Result<(), String>, Option<String>) {
+    let is_direct = matches!(target, PublishTarget::Worker { .. });
     let published = publisher
         .publish_work(
             target,
@@ -312,7 +318,13 @@ async fn publish(
         )
         .await;
     match published {
-        Ok((request_id, _result, durability)) => (durability.wait().await, Some(request_id)),
+        Ok((request_id, _result, durability)) => {
+            if is_direct {
+                let dispatcher: Arc<dyn WorkDispatcher> = publisher.clone();
+                dispatcher.spawn_batch_direct_fallback(request_id.clone(), FALLBACK_DELAY);
+            }
+            (durability.wait().await, Some(request_id))
+        }
         Err(error) => (Err(error), None),
     }
 }
@@ -330,6 +342,22 @@ async fn stored_ids(context: &jetstream::Context, stream: &str) -> Vec<Option<St
                 .get(async_nats::header::NATS_MESSAGE_ID)
                 .map(ToString::to_string),
         );
+    }
+    ids
+}
+
+async fn stored_request_ids(context: &jetstream::Context, stream: &str) -> HashSet<String> {
+    #[derive(serde::Deserialize)]
+    struct Work {
+        request_id: String,
+    }
+    let stream = context.get_stream(stream).await.expect("stream");
+    let state = &stream.cached_info().state;
+    let mut ids = HashSet::new();
+    for sequence in state.first_sequence..=state.last_sequence {
+        let message = stream.get_raw_message(sequence).await.expect("message");
+        let work: Work = rmp_serde::from_slice(&message.payload).expect("work item");
+        ids.insert(work.request_id);
     }
     ids
 }
@@ -429,13 +457,11 @@ async fn work_whose_acknowledgement_was_lost_is_not_stored_twice() {
 
     assert_stored_once(&observer, WORKER_STREAM, &request_ids).await;
     // The pool stream cannot recognise an item of the worker's stream, so the
-    // timed fallback must leave resent items alone.
-    for (index, falls_back) in [(0, true), (LOST_REQUEST, false)] {
-        let fell_back = publisher
-            .republish_pending_result_to_pool(&request_ids[index], "batch_direct_timeout")
-            .await
-            .expect("fallback");
-        assert_eq!(fell_back, falls_back, "request {index}");
+    // fallback must leave alone every item that is or will be resent.
+    let fallbacks = stored_request_ids(&observer, POOL_STREAM).await;
+    assert!(fallbacks.contains(&request_ids[0]), "the fallback ran");
+    for request_id in &request_ids[LOST_REQUEST..LOST_REQUEST + 100] {
+        assert!(!fallbacks.contains(request_id), "{request_id} went to both");
     }
 }
 

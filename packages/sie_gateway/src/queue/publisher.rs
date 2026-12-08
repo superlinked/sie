@@ -2820,7 +2820,7 @@ impl WorkPublisher {
         stream: WorkStreamConfig,
     ) -> Self {
         Self {
-            retrier: PublishRetrier::for_streams(&jetstream, &stream),
+            retrier: PublishRetrier::for_streams(&jetstream, &stream, result_timeout),
             jetstream,
             router_id,
             payload_store,
@@ -4480,6 +4480,13 @@ impl WorkPublisher {
     /// "nothing to republish" (see [`RepublishOutcome`]). `handle_nak`
     /// uses it to surface a 429 when a NAK lands on a request that has
     /// already fallen back to the pool.
+    /// False when the stream may already hold a resent copy of the generation.
+    pub(super) fn claim_first_chunk_pool_republish(&self, request_id: &str) -> bool {
+        self.pending_streams
+            .get(request_id)
+            .is_none_or(|entry| entry.delivery.try_supersede())
+    }
+
     async fn republish_to_pool_outcome(
         &self,
         request_id: &str,
@@ -4512,6 +4519,9 @@ impl WorkPublisher {
             let Some(payload) = entry.encoded_payload.clone() else {
                 return Ok(RepublishOutcome::NotPossible);
             };
+            if reason == "first_chunk_timeout" && !entry.delivery.try_supersede() {
+                return Ok(RepublishOutcome::NotPossible);
+            }
             // H9 — gate the first-chunk-fallback path on a per-(model,
             // pool) token bucket. Skipped for the NAK-driven reasons
             // because that path is already self-throttled by the
@@ -4526,9 +4536,6 @@ impl WorkPublisher {
                 && !self.try_take_fallback_token(entry.model.as_str(), entry.pool.as_str())
             {
                 return Ok(RepublishOutcome::RateLimited);
-            }
-            if reason == "first_chunk_timeout" && !entry.delivery.try_supersede() {
-                return Ok(RepublishOutcome::NotPossible);
             }
             entry.republished = true;
             let gen = entry.bump_attempt_generation();
@@ -5148,8 +5155,8 @@ impl WorkPublisher {
         // at the end of the closure — nothing is held across the `.inc()`.
         let collector_state = self.pending_streams.get(&nak.request_id).map(|e| {
             let collector = e.value();
-            collector.delivery.supersede();
             collector.delivery.mark_delivered(0);
+            collector.delivery.supersede();
             (
                 collector.current_attempt_id.clone(),
                 collector.abandoned_attempt_id.clone(),
