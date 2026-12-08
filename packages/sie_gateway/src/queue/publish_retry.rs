@@ -1,0 +1,524 @@
+//! Sends a work item again when JetStream did not acknowledge it.
+//!
+//! An acknowledgement goes missing when the NATS server behind the gateway's
+//! connection is lost, or when the stream is electing a new leader. The item
+//! may or may not have been stored, so sending it again is safe only while the
+//! stream still remembers its `Nats-Msg-Id`:
+//!
+//! - The stream is file-backed with at least three replicas. Every replica
+//!   keeps the ids of the items it stored, so a new leader still has them. A
+//!   restarted memory-backed or single-replica stream may not.
+//! - The item is younger than the stream's duplicate window.
+//! - The stream is older than the item, so it is not a replacement.
+//!
+//! In every other case the item fails as it would without a retry.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use async_nats::jetstream;
+use async_nats::jetstream::context::{GetStreamErrorKind, PublishError, PublishErrorKind};
+use async_nats::jetstream::stream::StorageType;
+use async_nats::jetstream::ErrorCode;
+use bytes::Bytes;
+use dashmap::DashMap;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+use tracing::{debug, info};
+
+use super::publisher::{collect_publish_acks, PublishAcks, WorkStreamConfig};
+
+/// How long after its first publish an item may still be confirmed. It covers
+/// noticing a vanished server (6 s), one reconnect attempt that times out
+/// (2 + 5 s), the next one (2 s), and a leader election in the meantime.
+pub(super) const RETRY_BUDGET: Duration = Duration::from_secs(20);
+const MIN_REPLICAS: usize = 3;
+/// Part of the duplicate window kept free for a message that is slow to arrive.
+const DUPLICATE_WINDOW_MARGIN: Duration = Duration::from_secs(30);
+/// Accepted difference between the gateway and NATS server clocks.
+const CLOCK_SKEW_TOLERANCE: Duration = Duration::from_secs(5);
+const STREAM_CHECK_TIMEOUT: Duration = Duration::from_secs(1);
+const RESEND_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
+const MAX_BACKOFF: Duration = Duration::from_millis(500);
+/// Bound on the unacknowledged payloads one gateway keeps. A request above it
+/// is published without a retry.
+const MAX_RETAINED_BYTES: usize = 128 * 1024 * 1024;
+
+/// What the request's collector knows about its items, shared with the task
+/// that waits for their acknowledgements.
+#[derive(Debug)]
+pub(super) struct Delivery {
+    delivered: Box<[AtomicBool]>,
+    route: AtomicU8,
+    closed: AtomicBool,
+}
+
+/// Bits of [`Delivery::route`]. Streams cannot recognise each other's items, so
+/// a timeout may send a request's items either again or to another stream,
+/// never both.
+const RESENT: u8 = 1;
+const SUPERSEDED: u8 = 2;
+
+impl Delivery {
+    /// The broker has the item, or a replacement for it.
+    pub(super) fn mark_delivered(&self, index: usize) {
+        if let Some(delivered) = self.delivered.get(index) {
+            delivered.store(true, Ordering::Release);
+        }
+    }
+
+    /// The caller gave up, or the worker declined the item. Nothing is sent
+    /// again after this.
+    pub(super) fn supersede(&self) {
+        self.route.fetch_or(SUPERSEDED, Ordering::AcqRel);
+    }
+
+    /// Claim the items for another stream. Permanent, because that publish may
+    /// be stored even when it is not acknowledged. False when they are already
+    /// being sent again.
+    #[must_use]
+    pub(super) fn try_supersede(&self) -> bool {
+        self.claim(SUPERSEDED, RESENT)
+    }
+
+    fn try_resend(&self) -> bool {
+        self.claim(RESENT, SUPERSEDED)
+    }
+
+    fn claim(&self, wanted: u8, excluded: u8) -> bool {
+        self.route
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |route| {
+                (route & excluded == 0).then_some(route | wanted)
+            })
+            .is_ok()
+    }
+
+    fn is_delivered(&self, index: usize) -> bool {
+        self.delivered
+            .get(index)
+            .is_some_and(|delivered| delivered.load(Ordering::Acquire))
+    }
+
+    fn is_superseded(&self) -> bool {
+        self.route.load(Ordering::Acquire) & SUPERSEDED != 0
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+}
+
+/// The collector's end of [`Delivery`]. Dropping the collector closes it, after
+/// which nothing is sent again.
+#[derive(Debug)]
+pub(super) struct DeliveryOwner(Arc<Delivery>);
+
+impl DeliveryOwner {
+    pub(super) fn new(items: usize) -> Self {
+        Self(Arc::new(Delivery {
+            delivered: (0..items).map(|_| AtomicBool::new(false)).collect(),
+            route: AtomicU8::new(0),
+            closed: AtomicBool::new(false),
+        }))
+    }
+
+    pub(super) fn share(&self) -> Arc<Delivery> {
+        Arc::clone(&self.0)
+    }
+}
+
+impl std::ops::Deref for DeliveryOwner {
+    type Target = Delivery;
+
+    fn deref(&self) -> &Delivery {
+        &self.0
+    }
+}
+
+impl Drop for DeliveryOwner {
+    fn drop(&mut self) {
+        self.0.closed.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamCheck {
+    /// No leader answered, or the connection is down.
+    NoAnswer,
+    /// The stream does not exist, or does not keep message ids across the loss
+    /// of a server.
+    Unsafe,
+    Replicated {
+        created_unix_ns: i128,
+        duplicate_window: Duration,
+    },
+}
+
+impl StreamCheck {
+    fn remembers(self, first_publish: Instant) -> bool {
+        let Self::Replicated {
+            created_unix_ns,
+            duplicate_window,
+        } = self
+        else {
+            return false;
+        };
+        let item_age = first_publish.elapsed();
+        let now_unix_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as i128;
+        let newest_accepted = now_unix_ns - (item_age + CLOCK_SKEW_TOLERANCE).as_nanos() as i128;
+        created_unix_ns <= newest_accepted && item_age + DUPLICATE_WINDOW_MARGIN <= duplicate_window
+    }
+}
+
+type CheckSlot = Arc<Mutex<Option<(Instant, StreamCheck)>>>;
+
+/// Shared by every request of one gateway.
+pub(super) struct PublishRetrier {
+    jetstream: jetstream::Context,
+    retained: Arc<Semaphore>,
+    checks: DashMap<String, CheckSlot>,
+    reconnected: AtomicBool,
+}
+
+impl PublishRetrier {
+    /// `None` when the configured streams do not allow a retry.
+    pub(super) fn for_streams(
+        jetstream: &jetstream::Context,
+        stream: &WorkStreamConfig,
+    ) -> Option<Arc<Self>> {
+        (stream.storage == StorageType::File && stream.num_replicas >= MIN_REPLICAS).then(|| {
+            Arc::new(Self {
+                jetstream: jetstream.clone(),
+                retained: Arc::new(Semaphore::new(MAX_RETAINED_BYTES)),
+                checks: DashMap::new(),
+                reconnected: AtomicBool::new(false),
+            })
+        })
+    }
+
+    /// Keep `bytes` of payload until the request is confirmed or fails.
+    pub(super) fn retain(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
+        let bytes = u32::try_from(bytes).ok()?;
+        Arc::clone(&self.retained)
+            .try_acquire_many_owned(bytes)
+            .ok()
+    }
+
+    pub(super) fn mark_reconnected(&self) {
+        self.reconnected.store(true, Ordering::Release);
+    }
+
+    /// After a reconnect, wait until the stream has a leader that can answer.
+    /// Nothing has been published yet, so this needs no duplicate protection.
+    pub(super) async fn wait_for_stream(&self, stream: &str) -> Result<(), String> {
+        if !self.reconnected.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut backoff = INITIAL_BACKOFF;
+        tokio::time::timeout(RETRY_BUDGET, async {
+            while self.check_stream(stream).await == StreamCheck::NoAnswer {
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+            }
+        })
+        .await
+        .map_err(|_| format!("create/get stream {stream}: no answer from its leader"))
+    }
+
+    /// Ask the stream's leader for its configuration. Requests that wait at the
+    /// same time share one answer, so an outage costs one small request per
+    /// stream and round, however many items wait.
+    async fn check_stream(&self, stream: &str) -> StreamCheck {
+        let asked = Instant::now();
+        let slot = CheckSlot::clone(&self.checks.entry(stream.to_string()).or_default());
+        let check = {
+            let mut last = slot.lock().await;
+            match *last {
+                Some((started, check)) if started >= asked => check,
+                _ => {
+                    let started = Instant::now();
+                    let check = self.query_stream(stream).await;
+                    *last = Some((started, check));
+                    check
+                }
+            }
+        };
+        drop(slot);
+        self.checks
+            .remove_if(stream, |_, slot| Arc::strong_count(slot) == 1);
+        check
+    }
+
+    async fn query_stream(&self, stream: &str) -> StreamCheck {
+        let answer =
+            tokio::time::timeout(STREAM_CHECK_TIMEOUT, self.jetstream.get_stream(stream)).await;
+        let stream = match answer {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
+                return match error.kind() {
+                    GetStreamErrorKind::JetStream(error) if !is_transient(&error) => {
+                        StreamCheck::Unsafe
+                    }
+                    _ => StreamCheck::NoAnswer,
+                }
+            }
+            Err(_) => return StreamCheck::NoAnswer,
+        };
+        let info = stream.cached_info();
+        if info.config.storage != StorageType::File || info.config.num_replicas < MIN_REPLICAS {
+            return StreamCheck::Unsafe;
+        }
+        StreamCheck::Replicated {
+            created_unix_ns: info.created.unix_timestamp_nanos(),
+            duplicate_window: info.config.duplicate_window,
+        }
+    }
+}
+
+/// One published item whose acknowledgement is missing.
+pub(super) struct UnconfirmedItem {
+    pub(super) index: usize,
+    pub(super) message_id: String,
+    pub(super) payload: Bytes,
+}
+
+/// Everything needed to send a request's items again.
+pub(super) struct Resend {
+    pub(super) retrier: Arc<PublishRetrier>,
+    pub(super) stream: String,
+    pub(super) subject: String,
+    pub(super) delivery: Arc<Delivery>,
+    pub(super) first_publish: Instant,
+    pub(super) _retained: OwnedSemaphorePermit,
+}
+
+impl Resend {
+    /// Send `items` again until the broker has them all. Returns `error`, the
+    /// failure of the first publish, when that is unsafe or takes too long.
+    pub(super) async fn run(
+        self,
+        request_id: &str,
+        context: &'static str,
+        mut items: Vec<UnconfirmedItem>,
+        error: String,
+    ) -> Result<(), String> {
+        let unconfirmed = items.len();
+        let deadline = tokio::time::Instant::from_std(self.first_publish + RETRY_BUDGET);
+        let outcome = tokio::time::timeout_at(
+            deadline,
+            self.resend_until_confirmed(request_id, context, &mut items),
+        )
+        .await;
+        items.retain(|item| !self.delivery.is_delivered(item.index));
+        let confirmed = outcome == Ok(true) || items.is_empty();
+        info!(
+            request_id = %request_id,
+            context,
+            stream = %self.stream,
+            unconfirmed,
+            confirmed,
+            elapsed_ms = self.first_publish.elapsed().as_millis(),
+            "retried work that JetStream had not acknowledged"
+        );
+        if confirmed {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    }
+
+    async fn resend_until_confirmed(
+        &self,
+        request_id: &str,
+        context: &'static str,
+        items: &mut Vec<UnconfirmedItem>,
+    ) -> bool {
+        let mut backoff = INITIAL_BACKOFF;
+        loop {
+            let check = self.retrier.check_stream(&self.stream).await;
+            items.retain(|item| !self.delivery.is_delivered(item.index));
+            if items.is_empty() {
+                return true;
+            }
+            if self.delivery.is_closed() {
+                return false;
+            }
+            if check != StreamCheck::NoAnswer && self.delivery.try_resend() {
+                if !check.remembers(self.first_publish) {
+                    debug!(
+                        request_id = %request_id,
+                        stream = %self.stream,
+                        ?check,
+                        "not resending: the stream may not recognise a duplicate"
+                    );
+                    return false;
+                }
+                let acks = self.resend_once(request_id, context, items).await;
+                let confirmed: HashSet<usize> = acks.confirmed.into_iter().collect();
+                items.retain(|item| !confirmed.contains(&item.index));
+                if acks.refused || items.is_empty() {
+                    return items.is_empty();
+                }
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+        }
+    }
+
+    async fn resend_once(
+        &self,
+        request_id: &str,
+        context: &'static str,
+        items: &[UnconfirmedItem],
+    ) -> PublishAcks {
+        let mut sent = Vec::with_capacity(items.len());
+        let mut send_error = None;
+        for item in items {
+            if self.delivery.is_closed() || self.delivery.is_superseded() {
+                break;
+            }
+            let message = jetstream::message::PublishMessage::build()
+                .message_id(&item.message_id)
+                .payload(item.payload.clone());
+            match self
+                .retrier
+                .jetstream
+                .send_publish(self.subject.clone(), message)
+                .await
+            {
+                Ok(ack) => sent.push((item.index, ack)),
+                Err(error) => {
+                    send_error = Some(error);
+                    break;
+                }
+            }
+        }
+        let mut acks = collect_publish_acks(request_id, context, sent, RESEND_ACK_TIMEOUT).await;
+        if let Some(error) = send_error {
+            acks.record_error(&error);
+        }
+        acks
+    }
+}
+
+/// Whether a failed acknowledgement leaves room for a retry. A rejection such
+/// as a full stream does not.
+pub(super) fn may_resend(error: &PublishError) -> bool {
+    match error.kind() {
+        PublishErrorKind::TimedOut
+        | PublishErrorKind::BrokenPipe
+        | PublishErrorKind::StreamNotFound => true,
+        PublishErrorKind::Other => std::error::Error::source(error)
+            .and_then(|source| source.downcast_ref::<jetstream::Error>())
+            .is_some_and(is_transient),
+        _ => false,
+    }
+}
+
+fn is_transient(error: &jetstream::Error) -> bool {
+    matches!(
+        error.error_code(),
+        ErrorCode::CLUSTER_NOT_AVAILABLE
+            | ErrorCode::CLUSTER_NOT_LEADER
+            // The first copy is stored but not yet committed.
+            | ErrorCode::STREAM_DUPLICATE_MESSAGE_CONFLICT
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WINDOW: Duration = Duration::from_secs(120);
+
+    fn replicated(created_ago: Duration, duplicate_window: Duration) -> StreamCheck {
+        let created = SystemTime::now() - created_ago;
+        StreamCheck::Replicated {
+            created_unix_ns: created.duration_since(UNIX_EPOCH).unwrap().as_nanos() as i128,
+            duplicate_window,
+        }
+    }
+
+    fn published_ago(age: Duration) -> Instant {
+        Instant::now().checked_sub(age).expect("monotonic clock")
+    }
+
+    #[test]
+    fn a_stream_is_trusted_only_while_it_must_still_know_the_item() {
+        let hour = Duration::from_secs(3600);
+        let item = published_ago(Duration::from_secs(10));
+        assert!(replicated(hour, WINDOW).remembers(item));
+        assert!(!StreamCheck::NoAnswer.remembers(item));
+        assert!(!StreamCheck::Unsafe.remembers(item));
+        // Within the margin of the duplicate window, and past it.
+        assert!(!replicated(hour, Duration::from_secs(35)).remembers(item));
+        assert!(!replicated(hour, WINDOW).remembers(published_ago(WINDOW)));
+        // Created after the item, or too close to it to tell.
+        assert!(!replicated(Duration::from_secs(1), WINDOW).remembers(item));
+        assert!(!replicated(Duration::from_secs(12), WINDOW).remembers(item));
+        assert!(replicated(Duration::from_secs(16), WINDOW).remembers(item));
+    }
+
+    #[test]
+    fn the_default_duplicate_window_covers_the_whole_budget() {
+        assert!(RETRY_BUDGET + DUPLICATE_WINDOW_MARGIN < WINDOW);
+    }
+
+    #[test]
+    fn items_are_resent_or_sent_elsewhere_but_not_both() {
+        let resent = DeliveryOwner::new(1);
+        assert!(resent.try_resend());
+        assert!(!resent.try_supersede());
+        assert!(resent.try_resend(), "a later round may resend again");
+
+        let moved = DeliveryOwner::new(1);
+        assert!(moved.try_supersede());
+        assert!(!moved.try_resend());
+        assert!(moved.try_supersede(), "a failed move may be repeated");
+
+        // A cancel stops the resend without opening the way to another stream.
+        resent.supersede();
+        assert!(!resent.try_resend());
+        assert!(!resent.try_supersede());
+    }
+
+    #[test]
+    fn dropping_the_collector_closes_its_delivery() {
+        let owner = DeliveryOwner::new(2);
+        let delivery = owner.share();
+        owner.mark_delivered(1);
+        owner.mark_delivered(2);
+        assert!(!delivery.is_delivered(0) && delivery.is_delivered(1));
+        assert!(!delivery.is_closed());
+        drop(owner);
+        assert!(delivery.is_closed());
+    }
+
+    #[test]
+    fn only_a_missing_answer_is_retried() {
+        for kind in [
+            PublishErrorKind::TimedOut,
+            PublishErrorKind::BrokenPipe,
+            PublishErrorKind::StreamNotFound,
+        ] {
+            assert!(may_resend(&PublishError::new(kind)), "{kind:?}");
+        }
+        assert!(!may_resend(&PublishError::new(PublishErrorKind::Other)));
+
+        let refusal = |code: u64| {
+            let error: jetstream::Error = serde_json::from_value(serde_json::json!({
+                "code": 503, "err_code": code, "description": "refused"
+            }))
+            .unwrap();
+            may_resend(&PublishError::with_source(PublishErrorKind::Other, error))
+        };
+        assert!(refusal(10008), "no leader");
+        assert!(refusal(10158), "the first copy is not committed yet");
+        assert!(!refusal(10077), "the stream is full");
+    }
+}

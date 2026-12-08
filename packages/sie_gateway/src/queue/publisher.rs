@@ -1,9 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use async_nats::jetstream;
+use async_nats::jetstream::context::{PublishAckFuture, PublishError};
+use bytes::Bytes;
 use dashmap::{DashMap, DashSet};
 use futures_util::stream::FuturesUnordered;
 use futures_util::StreamExt;
@@ -21,6 +23,9 @@ use super::identity::canonical_work_item_id;
 use super::keyed_worker_pool::{KeyedWorkerPool, ShardKeyed};
 use super::lane_admission::{LaneAdmissionControl, LaneAdmissionOutcome, LaneKey, LaneReservation};
 use super::payload_store::PayloadStore;
+use super::publish_retry::{
+    may_resend, Delivery, DeliveryOwner, PublishRetrier, Resend, UnconfirmedItem,
+};
 use super::stream_durability;
 use super::streaming::{
     ChunkApplied, ChunkEnvelope, ChunkError, NakEnvelope, StreamCollector, StreamOutcome,
@@ -948,6 +953,7 @@ pub struct WorkPublisher {
     result_timeout: Duration,
     max_stream_pending: u64,
     stream: WorkStreamConfig,
+    retrier: Option<Arc<PublishRetrier>>,
     /// Pools we've already `get_or_create_stream`'d for, keyed by pool
     /// name so we skip the admin-API round trip on subsequent
     /// requests. The value is the pre-computed JetStream stream name
@@ -1085,6 +1091,7 @@ struct ResultCollector {
     direct_fallback_republished_indices: BTreeSet<usize>,
     direct_fallback_payloads: Vec<Option<Vec<u8>>>,
     direct_fallback_republished: bool,
+    delivery: DeliveryOwner,
     /// Per-lane in-flight reservation, released when this collector drops.
     /// Every terminal path (completion, timeout, publish failure, the expiry
     /// sweep) drops the collector, so no path needs its own release call.
@@ -1638,8 +1645,25 @@ fn fail_pending_result_chunk_request(
 
 struct PublishedWorkItem {
     index: usize,
-    ack: Option<jetstream::context::PublishAckFuture>,
-    encoded: Vec<u8>,
+    ack: Option<PublishAckFuture>,
+    message_id: Option<String>,
+    payload: Bytes,
+}
+
+/// What the broker answered to a group of publishes.
+#[derive(Default)]
+pub(super) struct PublishAcks {
+    pub(super) confirmed: Vec<usize>,
+    pub(super) first_error: Option<String>,
+    /// At least one publish was refused for a reason that a retry cannot fix.
+    pub(super) refused: bool,
+}
+
+impl PublishAcks {
+    pub(super) fn record_error(&mut self, error: &PublishError) {
+        self.refused |= !may_resend(error);
+        self.first_error.get_or_insert_with(|| error.to_string());
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1670,7 +1694,7 @@ fn take_direct_fallback_payloads(
             }
         }
     }
-    if payloads.is_empty() {
+    if payloads.is_empty() || !collector.delivery.try_supersede() {
         return None;
     }
     collector.direct_fallback_republished = true;
@@ -1692,6 +1716,7 @@ fn store_result_if_missing(
         return StoreResultOutcome::Duplicate;
     }
     collector.results[idx] = Some(result);
+    collector.delivery.mark_delivered(idx);
     StoreResultOutcome::Stored
 }
 
@@ -1722,19 +1747,19 @@ fn mark_direct_fallback_confirmed(
 ) {
     collector.direct_fallback_republished = true;
     mark_direct_fallback_republished_indices(collector, indices);
+    for index in &collector.direct_fallback_republished_indices {
+        collector.delivery.mark_delivered(*index);
+    }
 }
 
-fn take_ack_futures(items: &mut [PublishedWorkItem]) -> Vec<jetstream::context::PublishAckFuture> {
+fn take_ack_futures(items: &mut [PublishedWorkItem]) -> Vec<PublishAckFuture> {
     items
         .iter_mut()
         .filter_map(|item| item.ack.take())
         .collect()
 }
 
-async fn await_batch_direct_fallback_acks(
-    request_id: &str,
-    acks: Vec<jetstream::context::PublishAckFuture>,
-) -> bool {
+async fn await_batch_direct_fallback_acks(request_id: &str, acks: Vec<PublishAckFuture>) -> bool {
     await_publish_acks(request_id, "batch direct fallback", acks)
         .await
         .is_ok()
@@ -1743,20 +1768,41 @@ async fn await_batch_direct_fallback_acks(
 async fn await_publish_acks(
     request_id: &str,
     context: &'static str,
-    acks: Vec<jetstream::context::PublishAckFuture>,
+    acks: Vec<PublishAckFuture>,
 ) -> Result<(), String> {
-    let mut first_error = None;
+    let acks = acks.into_iter().enumerate().collect();
+    match collect_publish_acks(request_id, context, acks, PUBLISH_ACK_COMPLETION_TIMEOUT)
+        .await
+        .first_error
+    {
+        Some(error) => Err(publish_ack_error(context, &error)),
+        None => Ok(()),
+    }
+}
+
+fn publish_ack_error(context: &'static str, error: &str) -> String {
+    format!("{context} acknowledgement failed: {error}")
+}
+
+pub(super) async fn collect_publish_acks(
+    request_id: &str,
+    context: &'static str,
+    acks: Vec<(usize, PublishAckFuture)>,
+    timeout: Duration,
+) -> PublishAcks {
+    let mut collected = PublishAcks::default();
     let mut acknowledgements: FuturesUnordered<_> = acks
         .into_iter()
-        .map(|ack| async move { ack.await })
+        .map(|(index, ack)| async move { (index, ack.await) })
         .collect();
-    let deadline = tokio::time::Instant::now() + PUBLISH_ACK_COMPLETION_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + timeout;
     while !acknowledgements.is_empty() {
         match tokio::time::timeout_at(deadline, acknowledgements.next()).await {
-            Ok(Some(Ok(_))) => {
-                telemetry::record_queue_event(QueueEvent::PublishAck, QueueEventOutcome::Success)
+            Ok(Some((index, Ok(_)))) => {
+                telemetry::record_queue_event(QueueEvent::PublishAck, QueueEventOutcome::Success);
+                collected.confirmed.push(index);
             }
-            Ok(Some(Err(error))) => {
+            Ok(Some((_, Err(error)))) => {
                 telemetry::record_queue_event(QueueEvent::PublishAck, QueueEventOutcome::AckError);
                 warn!(
                     request_id = %request_id,
@@ -1764,7 +1810,7 @@ async fn await_publish_acks(
                     context,
                     "JetStream publish acknowledgement failed"
                 );
-                first_error.get_or_insert_with(|| error.to_string());
+                collected.record_error(&error);
             }
             Ok(None) => break,
             Err(_) => {
@@ -1779,47 +1825,64 @@ async fn await_publish_acks(
                     request_id = %request_id,
                     context,
                     unresolved,
-                    timeout_ms = PUBLISH_ACK_COMPLETION_TIMEOUT.as_millis(),
+                    timeout_ms = timeout.as_millis(),
                     "JetStream publish acknowledgement monitor timed out"
                 );
-                first_error.get_or_insert_with(|| {
+                collected.first_error.get_or_insert_with(|| {
                     format!(
                         "{unresolved} acknowledgements exceeded {} ms",
-                        PUBLISH_ACK_COMPLETION_TIMEOUT.as_millis()
+                        timeout.as_millis()
                     )
                 });
                 break;
             }
         }
     }
-
-    match first_error {
-        Some(error) => Err(format!("{context} acknowledgement failed: {error}")),
-        None => Ok(()),
-    }
+    collected
 }
 
 fn monitor_publish_acks(
     request_id: String,
     context: &'static str,
-    acks: Vec<jetstream::context::PublishAckFuture>,
+    items: Vec<PublishedWorkItem>,
+    resend: Option<Resend>,
 ) -> DispatchDurability {
-    DispatchDurability::from_future(
-        async move { await_publish_acks(&request_id, context, acks).await },
-    )
+    let mut acks = Vec::with_capacity(items.len());
+    let mut unconfirmed = Vec::new();
+    for item in items {
+        if let Some(ack) = item.ack {
+            acks.push((item.index, ack));
+        }
+        if let (Some(message_id), true) = (item.message_id, resend.is_some()) {
+            unconfirmed.push(UnconfirmedItem {
+                index: item.index,
+                message_id,
+                payload: item.payload,
+            });
+        }
+    }
+    DispatchDurability::from_future(async move {
+        let collected =
+            collect_publish_acks(&request_id, context, acks, PUBLISH_ACK_COMPLETION_TIMEOUT).await;
+        let Some(error) = &collected.first_error else {
+            return Ok(());
+        };
+        let error = publish_ack_error(context, error);
+        match resend {
+            Some(resend) if !collected.refused => {
+                let confirmed: HashSet<usize> = collected.confirmed.into_iter().collect();
+                unconfirmed.retain(|item| !confirmed.contains(&item.index));
+                resend.run(&request_id, context, unconfirmed, error).await
+            }
+            _ => Err(error),
+        }
+    })
 }
 
 /// The request's result wait as an absolute instant on the envelope clock.
 fn work_item_deadline(timestamp: f64, result_timeout: Duration) -> Option<f64> {
     let deadline = timestamp + result_timeout.as_secs_f64();
     (timestamp > 0.0 && deadline.is_finite()).then_some(deadline)
-}
-
-pub(crate) fn initial_publish_ack_count(endpoint: &str, request_items: usize) -> usize {
-    if endpoint == "score" || endpoint == "generate" {
-        return 1;
-    }
-    request_items
 }
 
 pub(crate) fn validate_queue_request_item_count(request_items: usize) -> Result<(), String> {
@@ -2013,6 +2076,30 @@ impl PublishTarget {
                 bundle,
                 model,
             } => work_subject(pool, machine_profile, bundle, model),
+        }
+    }
+
+    /// The JetStream stream that captures [`Self::subject`]. The worker streams
+    /// are created by the sidecar under these names.
+    fn stream(&self) -> String {
+        match self {
+            PublishTarget::Pool { pool, .. } => stream_name(pool),
+            PublishTarget::Worker { worker_id, .. } => {
+                format!("WORK_WORKER_{}", normalize_model_id(worker_id))
+            }
+            PublishTarget::VerifiedWorker {
+                worker_id,
+                numerical_admission,
+                ..
+            } => format!(
+                "WORK_{}_V1_{}",
+                if *numerical_admission {
+                    "ADMISSION"
+                } else {
+                    "AUTHORITY"
+                },
+                normalize_model_id(worker_id)
+            ),
         }
     }
 
@@ -2733,6 +2820,7 @@ impl WorkPublisher {
         stream: WorkStreamConfig,
     ) -> Self {
         Self {
+            retrier: PublishRetrier::for_streams(&jetstream, &stream),
             jetstream,
             router_id,
             payload_store,
@@ -2818,6 +2906,12 @@ impl WorkPublisher {
         }
 
         let name = stream_name(pool);
+        if let Some(retrier) = &self.retrier {
+            retrier.wait_for_stream(&name).await?;
+            if let Some(existing) = self.ensured_streams.get(pool) {
+                return Ok(Arc::clone(&existing));
+            }
+        }
         let desired_subject = format!("sie.work.{}.*.*.*", pool);
         let subjects = vec![desired_subject.clone()];
 
@@ -2999,6 +3093,9 @@ impl WorkPublisher {
     pub fn clear_caches(&self) {
         self.ensured_streams.clear();
         self.stream_info_cache.clear();
+        if let Some(retrier) = &self.retrier {
+            retrier.mark_reconnected();
+        }
         info!("cleared ensured_streams and stream_info caches (NATS reconnect)");
     }
 
@@ -3206,7 +3303,6 @@ impl WorkPublisher {
     > {
         target.validate_execution_contract(params, bundle_config_hash)?;
         validate_queue_request_item_count(items.len())?;
-        let ack_count = initial_publish_ack_count(endpoint, items.len());
         let pool = target.pool().to_string();
         let gpu = target.machine_profile().to_string();
 
@@ -3252,6 +3348,8 @@ impl WorkPublisher {
             None
         };
 
+        let delivery = DeliveryOwner::new(total_items as usize);
+        let shared_delivery = delivery.share();
         // Set up result collector (DashMap — lock-free per-key insert)
         let (tx, rx) = oneshot::channel();
         self.pending_results.insert(
@@ -3272,6 +3370,7 @@ impl WorkPublisher {
                 direct_fallback_republished_indices: BTreeSet::new(),
                 direct_fallback_payloads: vec![None; total_items as usize],
                 direct_fallback_republished: false,
+                delivery,
                 _lane_reservation: lane_reservation,
             },
         );
@@ -3319,6 +3418,7 @@ impl WorkPublisher {
         // and whatever payloads the successful siblings already
         // wrote to the offload store, otherwise both leak until
         // the result-timeout sweep kicks in.
+        let first_publish = Instant::now();
         let publish_outcome = self
             .publish_batch_items(endpoint, Arc::clone(&shared), total_items, items, &subject)
             .await;
@@ -3384,7 +3484,6 @@ impl WorkPublisher {
                 }
             }
         };
-        let mut ack_futures = Vec::with_capacity(ack_count);
         let should_cache_direct_fallback = self
             .pending_results
             .get(&request_id)
@@ -3393,22 +3492,28 @@ impl WorkPublisher {
             if let Some(mut entry) = self.pending_results.get_mut(&request_id) {
                 for item in &published_items {
                     if item.index < entry.direct_fallback_payloads.len() {
-                        entry.direct_fallback_payloads[item.index] = Some(item.encoded.clone());
+                        entry.direct_fallback_payloads[item.index] = Some(item.payload.to_vec());
                     }
                 }
-            }
-        }
-        for mut item in published_items {
-            if let Some(ack) = item.ack.take() {
-                ack_futures.push(ack);
             }
         }
 
         // Do not add a broker round trip to the request path. The handler
         // receives a transport-neutral completion and clears pending demand
         // only after this detached monitor confirms every durable ACK.
-        let durability =
-            monitor_publish_acks(request_id.clone(), "initial work publish", ack_futures);
+        let resend = self.resend(
+            &target,
+            subject,
+            &published_items,
+            shared_delivery,
+            first_publish,
+        );
+        let durability = monitor_publish_acks(
+            request_id.clone(),
+            "initial work publish",
+            published_items,
+            resend,
+        );
 
         let elapsed = started.elapsed();
         debug!(
@@ -3437,23 +3542,11 @@ impl WorkPublisher {
         if endpoint == "score" {
             self.publish_score(shared.as_ref(), items, subject)
                 .await
-                .map(|(ack, encoded)| {
-                    vec![PublishedWorkItem {
-                        index: 0,
-                        ack: Some(ack),
-                        encoded,
-                    }]
-                })
+                .map(|item| vec![item])
         } else if endpoint == "generate" {
             self.publish_generate(shared.as_ref(), subject)
                 .await
-                .map(|(ack, encoded)| {
-                    vec![PublishedWorkItem {
-                        index: 0,
-                        ack: Some(ack),
-                        encoded,
-                    }]
-                })
+                .map(|item| vec![item])
         } else {
             // JetStream publishes issue the send-and-receive-ack cycle
             // asynchronously per message, so a batch of N items that
@@ -3473,11 +3566,6 @@ impl WorkPublisher {
                             &subject,
                         )
                         .await
-                        .map(|(ack, encoded)| PublishedWorkItem {
-                            index,
-                            ack: Some(ack),
-                            encoded,
-                        })
                     }
                 },
             ));
@@ -3583,7 +3671,7 @@ impl WorkPublisher {
         shared: &WorkItemShared<'_>,
         score_items: Vec<rmpv::Value>,
         subject: &str,
-    ) -> Result<(jetstream::context::PublishAckFuture, Vec<u8>), String> {
+    ) -> Result<PublishedWorkItem, String> {
         let query_item = shared
             .params
             .query_item
@@ -3685,12 +3773,9 @@ impl WorkPublisher {
             }
         }
 
-        let ack = self
-            .jetstream
-            .publish(subject.to_string(), encoded.clone().into())
+        self.send_work(subject, 0, self.retry_message_id(work_item_id), encoded)
             .await
-            .map_err(|e| format!("publish score work item: {}", e))?;
-        Ok((ack, encoded))
+            .map_err(|e| format!("publish score work item: {}", e))
     }
 
     /// Publish a generation work item and wire up a streaming collector.
@@ -3801,6 +3886,7 @@ impl WorkPublisher {
         collector.display_model = display_model.to_string();
         collector.pool_fallback_subject = pool_fallback_subject.clone();
         collector.lane_reservation = lane_reservation;
+        let delivery = collector.delivery.share();
         // Capture the activity handle before the collector moves into
         // ``pending_streams`` so the caller never has to re-look it up
         // (eliminates the .expect() race window where an error path
@@ -3830,8 +3916,9 @@ impl WorkPublisher {
             tracestate: tracestate.as_deref(),
         };
 
-        let (ack, encoded) = match self.publish_generate(&shared, &subject).await {
-            Ok(pair) => pair,
+        let first_publish = Instant::now();
+        let item = match self.publish_generate(&shared, &subject).await {
+            Ok(item) => item,
             Err(e) => {
                 self.pending_streams.remove(&request_id);
                 return Err(e);
@@ -3841,11 +3928,17 @@ impl WorkPublisher {
         // ``republish_to_pool`` can re-issue the same item without
         // re-running the full serialization pipeline.
         if let Some(mut entry) = self.pending_streams.get_mut(&request_id) {
-            entry.encoded_payload = Some(encoded);
+            entry.encoded_payload = Some(item.payload.to_vec());
         }
 
-        let durability =
-            monitor_publish_acks(request_id.clone(), "initial generate publish", vec![ack]);
+        let items = vec![item];
+        let resend = self.resend(&target, subject, &items, delivery, first_publish);
+        let durability = monitor_publish_acks(
+            request_id.clone(),
+            "initial generate publish",
+            items,
+            resend,
+        );
 
         Ok((request_id, rx, activity, durability))
     }
@@ -3953,6 +4046,7 @@ impl WorkPublisher {
         collector.display_model = display_model.to_string();
         collector.pool_fallback_subject = pool_fallback_subject.clone();
         collector.lane_reservation = lane_reservation;
+        let delivery = collector.delivery.share();
         let chunk_rx = collector.install_chunk_tap();
         self.pending_streams.insert(request_id.clone(), collector);
 
@@ -3978,20 +4072,24 @@ impl WorkPublisher {
             tracestate: tracestate.as_deref(),
         };
 
-        let (ack, encoded) = match self.publish_generate(&shared, &subject).await {
-            Ok(pair) => pair,
+        let first_publish = Instant::now();
+        let item = match self.publish_generate(&shared, &subject).await {
+            Ok(item) => item,
             Err(e) => {
                 self.pending_streams.remove(&request_id);
                 return Err(e);
             }
         };
         if let Some(mut entry) = self.pending_streams.get_mut(&request_id) {
-            entry.encoded_payload = Some(encoded);
+            entry.encoded_payload = Some(item.payload.to_vec());
         }
+        let items = vec![item];
+        let resend = self.resend(&target, subject, &items, delivery, first_publish);
         let durability = monitor_publish_acks(
             request_id.clone(),
             "initial generate-sse publish",
-            vec![ack],
+            items,
+            resend,
         );
 
         Ok((request_id, rx, chunk_rx, durability))
@@ -4131,6 +4229,9 @@ impl WorkPublisher {
     /// effort: silently no-ops if the core NATS client is not yet
     /// available (deployments without an active NATS connection).
     pub async fn publish_cancel(&self, request_id: &str) {
+        if let Some(entry) = self.pending_streams.get(request_id) {
+            entry.delivery.supersede();
+        }
         let client_opt = { self.nats_client.read().await.clone() };
         let Some(client) = client_opt else {
             return;
@@ -4219,7 +4320,7 @@ impl WorkPublisher {
         &self,
         shared: &WorkItemShared<'_>,
         subject: &str,
-    ) -> Result<(jetstream::context::PublishAckFuture, Vec<u8>), String> {
+    ) -> Result<PublishedWorkItem, String> {
         if shared.params.generate.is_none() {
             return Err("generate request missing 'prompt' / 'max_new_tokens'".to_string());
         }
@@ -4318,17 +4419,9 @@ impl WorkPublisher {
         // request_id is the right identity; the pool-republish path uses
         // a generation-suffixed id (see `republish_to_pool`) precisely so
         // it is NOT swallowed as a duplicate of this publish.
-        let ack = self
-            .jetstream
-            .send_publish(
-                subject.to_string(),
-                jetstream::message::PublishMessage::build()
-                    .message_id(shared.request_id)
-                    .payload(encoded.clone().into()),
-            )
+        self.send_work(subject, 0, Some(shared.request_id.to_string()), encoded)
             .await
-            .map_err(|e| format!("publish generate work item: {}", e))?;
-        Ok((ack, encoded))
+            .map_err(|e| format!("publish generate work item: {}", e))
     }
 
     /// Re-issue a previously-published generation item to the
@@ -4434,6 +4527,9 @@ impl WorkPublisher {
             {
                 return Ok(RepublishOutcome::RateLimited);
             }
+            if reason == "first_chunk_timeout" && !entry.delivery.try_supersede() {
+                return Ok(RepublishOutcome::NotPossible);
+            }
             entry.republished = true;
             let gen = entry.bump_attempt_generation();
             if let Some(attempt_id) = abandoned_attempt_id {
@@ -4477,7 +4573,12 @@ impl WorkPublisher {
                 // report a prompt failure instead of waiting for a later
                 // first/inter-chunk timeout.
                 match await_publish_acks(request_id, "pool republish", vec![ack]).await {
-                    Ok(()) => Ok(RepublishOutcome::Republished),
+                    Ok(()) => {
+                        if let Some(entry) = self.pending_streams.get(request_id) {
+                            entry.delivery.mark_delivered(0);
+                        }
+                        Ok(RepublishOutcome::Republished)
+                    }
                     Err(error) => {
                         self.rollback_republish_attempt(request_id, generation);
                         Err(error)
@@ -4520,7 +4621,7 @@ impl WorkPublisher {
         index: usize,
         item_value: rmpv::Value,
         subject: &str,
-    ) -> Result<(jetstream::context::PublishAckFuture, Vec<u8>), String> {
+    ) -> Result<PublishedWorkItem, String> {
         let item_index = index as u32;
         let work_item_id = canonical_work_item_id(shared.request_id, item_index);
         let mut ref_item = WorkItemRef {
@@ -4612,12 +4713,60 @@ impl WorkPublisher {
             }
         }
 
+        self.send_work(subject, index, self.retry_message_id(work_item_id), encoded)
+            .await
+            .map_err(|e| format!("publish work item {}/{}: {}", index, total_items, e))
+    }
+
+    /// The id that lets the stream recognise a second copy of a work item.
+    /// Absent when the streams do not allow a retry, so that they need not
+    /// remember ids nobody uses.
+    fn retry_message_id(&self, work_item_id: String) -> Option<String> {
+        self.retrier.is_some().then_some(work_item_id)
+    }
+
+    async fn send_work(
+        &self,
+        subject: &str,
+        index: usize,
+        message_id: Option<String>,
+        encoded: Vec<u8>,
+    ) -> Result<PublishedWorkItem, PublishError> {
+        let payload = Bytes::from(encoded);
+        let mut message = jetstream::message::PublishMessage::build().payload(payload.clone());
+        if let Some(message_id) = &message_id {
+            message = message.message_id(message_id);
+        }
         let ack = self
             .jetstream
-            .publish(subject.to_string(), encoded.clone().into())
-            .await
-            .map_err(|e| format!("publish work item {}/{}: {}", index, total_items, e))?;
-        Ok((ack, encoded))
+            .send_publish(subject.to_string(), message)
+            .await?;
+        Ok(PublishedWorkItem {
+            index,
+            ack: Some(ack),
+            message_id,
+            payload,
+        })
+    }
+
+    fn resend(
+        &self,
+        target: &PublishTarget,
+        subject: String,
+        items: &[PublishedWorkItem],
+        delivery: Arc<Delivery>,
+        first_publish: Instant,
+    ) -> Option<Resend> {
+        let retrier = self.retrier.as_ref()?;
+        let retained = retrier.retain(items.iter().map(|item| item.payload.len()).sum())?;
+        Some(Resend {
+            retrier: Arc::clone(retrier),
+            stream: target.stream(),
+            subject,
+            delivery,
+            first_publish,
+            _retained: retained,
+        })
     }
 
     /// Fail a non-streaming request immediately after a malformed or
@@ -4999,6 +5148,8 @@ impl WorkPublisher {
         // at the end of the closure — nothing is held across the `.inc()`.
         let collector_state = self.pending_streams.get(&nak.request_id).map(|e| {
             let collector = e.value();
+            collector.delivery.supersede();
+            collector.delivery.mark_delivered(0);
             (
                 collector.current_attempt_id.clone(),
                 collector.abandoned_attempt_id.clone(),
@@ -5868,22 +6019,6 @@ mod tests {
         assert_eq!(decoded.pairs, Some(5));
         assert_eq!(decoded.gpu_second, Some(6));
         assert_eq!(decoded.output_tokens, None);
-    }
-
-    #[test]
-    fn initial_durability_completion_preserves_the_existing_batch_contract() {
-        assert_eq!(initial_publish_ack_count("encode", 0), 0);
-        assert_eq!(initial_publish_ack_count("encode", 4_096), 4_096);
-        assert_eq!(
-            initial_publish_ack_count("score", usize::MAX),
-            1,
-            "score folds candidates into one published work item"
-        );
-        assert_eq!(
-            initial_publish_ack_count("generate", usize::MAX),
-            1,
-            "generation publishes one work item"
-        );
     }
 
     #[test]
@@ -6835,6 +6970,7 @@ mod tests {
                 direct_fallback_republished_indices: BTreeSet::new(),
                 direct_fallback_payloads: vec![None; total_items],
                 direct_fallback_republished: false,
+                delivery: DeliveryOwner::new(total_items),
                 _lane_reservation: None,
             },
             rx,
@@ -7509,6 +7645,7 @@ mod tests {
             direct_fallback_republished_indices: BTreeSet::new(),
             direct_fallback_payloads: vec![Some(vec![0]), Some(vec![1]), Some(vec![2])],
             direct_fallback_republished: false,
+            delivery: DeliveryOwner::new(3),
             _lane_reservation: None,
         };
 
@@ -7519,6 +7656,29 @@ mod tests {
         assert_eq!(payloads, vec![(0, vec![0]), (2, vec![2])]);
         assert!(collector.direct_fallback_republished);
         assert!(take_direct_fallback_payloads(&mut collector).is_none());
+    }
+
+    #[test]
+    fn publish_target_names_the_stream_the_sidecar_creates() {
+        let verified = |numerical_admission| PublishTarget::VerifiedWorker {
+            pool: "default".into(),
+            machine_profile: "l4".into(),
+            bundle: "default".into(),
+            model: "BAAI/bge-m3".into(),
+            worker_id: "worker.1".into(),
+            numerical_admission,
+        };
+        let direct = PublishTarget::Worker {
+            pool: "default".into(),
+            machine_profile: "l4".into(),
+            bundle: "default".into(),
+            model: "BAAI/bge-m3".into(),
+            worker_id: "worker.1".into(),
+        };
+        assert_eq!(direct.stream(), "WORK_WORKER_worker_dot_1");
+        assert_eq!(direct.as_pool_fallback().stream(), "WORK_POOL_default");
+        assert_eq!(verified(false).stream(), "WORK_AUTHORITY_V1_worker_dot_1");
+        assert_eq!(verified(true).stream(), "WORK_ADMISSION_V1_worker_dot_1");
     }
 
     #[test]
@@ -7542,6 +7702,7 @@ mod tests {
             direct_fallback_republished_indices: BTreeSet::new(),
             direct_fallback_payloads: vec![None],
             direct_fallback_republished: false,
+            delivery: DeliveryOwner::new(1),
             _lane_reservation: None,
         };
 
@@ -7607,6 +7768,7 @@ mod tests {
             direct_fallback_republished_indices: BTreeSet::from([0]),
             direct_fallback_payloads: vec![Some(vec![0])],
             direct_fallback_republished: true,
+            delivery: DeliveryOwner::new(1),
             _lane_reservation: None,
         };
 
