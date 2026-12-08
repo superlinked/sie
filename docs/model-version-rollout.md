@@ -76,7 +76,21 @@ The examples use these variables:
 CONFIG_URL=http://sie-config:8080   # sie-config, for example through kubectl port-forward
 GATEWAY_URL=http://sie-gateway:8080
 ADMIN="Authorization: Bearer $SIE_ADMIN_TOKEN"
+WORKER_URL=http://localhost:8081    # one worker: kubectl port-forward pod/<worker pod> 8081:8080
 ```
+
+Some steps ask one worker directly. Forward a port to each worker's pod in turn.
+With `workers.auth.enabled`, these requests need the
+[worker token](../deploy/helm/sie-cluster/README.md#worker-token): pass it as
+`api_key` to the client, or with `curl` add
+`-H "Authorization: Bearer $WORKER_TOKEN"`.
+
+A pod with several worker containers (`worker-0`, `worker-1` and so on) is
+different: its sidecar chooses the container that gets a model, and a direct request
+can load the model on another one. [Pin](#3-warm-up-the-new-version) the model there
+instead of warming it directly. Once it is loaded, ask the container that holds it:
+each has its own port, `workers.common.port` (8080 by default) plus the container's
+number, and `GET /v1/models/<model id>` returns `"loaded": true` on the right one.
 
 ## Choose where the new version loads
 
@@ -173,16 +187,64 @@ with SIEClient(GATEWAY_URL) as client:
 ```
 
 Each worker loads a version the first time it takes work for it, and that work
-waits for the load. Keep sending warm-up requests until every worker of `v2`'s
-pool has loaded the new version; the gateway's `GET /health` lists each
-worker's `loaded_models`:
+waits for the load. Continue until every worker of `v2`'s pool has loaded the new
+version. The gateway's `GET /health` lists each worker's `loaded_models`. It lists
+the workers of all pools, and `name` is the name of the worker's pod, so when `v2`
+has a pool of its own, look only at the pods of that pool:
 
 ```bash
 curl -fsS "$GATEWAY_URL/health" | jq '[.workers[] | {name, loaded: (.loaded_models | index("acme/classifier-v2") != null)}]'
 ```
 
+Warm a worker that is still missing directly, with `SIEClient(WORKER_URL)` and the
+same request, or pin the model as below. More requests through the gateway may never
+reach it: the gateway sends text generation to workers that already have the model
+loaded.
+
 Compare the new version's outputs with what you expect before you move any
 traffic. Clients of `acme/classifier` still reach `v1` throughout.
+
+**A worker that restarts starts empty.** It loads a version again on the first
+request for it, and that request waits or is refused until the load ends. To
+have a worker load its versions by itself, pin them in their queue pool:
+
+```yaml
+queueRouting:
+  staticQueuePools:
+    surge:
+      gpus:
+        l4: 0              # the workers' machine profile
+      pinnedModels:
+        - acme/classifier-v2
+```
+
+List every machine profile of the pool under `gpus`; `0` requires no minimum
+number of workers. Workers whose profile is not listed get no pins. Workers of
+the pool load a pinned model as soon as they have its config, also
+when you added it through `sie-config`, and never evict it. The `default` entry
+of `staticQueuePools` takes no pins, so give pinned versions a queue pool of their
+own there. Pinning does not
+keep a worker out of service while it loads, so run more than one worker if a
+restart must not interrupt the version. A pinned load that fails is not retried
+until a request asks for the model, so after a restart check that the version is
+in `loaded_models`, and send a warm-up request if it is not.
+
+If a warm-up request fails with `MODEL_LOAD_FAILED`, ask the worker itself for the
+reason. The gateway reports every load failure as permanent:
+
+```bash
+curl -fsS "$WORKER_URL/v1/models/acme/classifier-v2" | jq '{state, last_error}'
+```
+
+- `state` is `failed` and `last_error.permanent` is `false`: the worker refuses the
+  model during a cooldown, whose length is in its log. Wait until `state` is
+  `available`, then repeat the warm-up request to this worker.
+- `state` is `available`: the cooldown is over, and `last_error` describes the last
+  attempt. Repeat the warm-up request to this worker now.
+- `last_error.permanent` is `true`, for example for a missing repository or no
+  access to it: fix the cause and restart the worker.
+
+Then check `loaded_models` again.
 
 ## 4. Switch the public name
 
@@ -305,8 +367,9 @@ target it finds there.
    from sie_sdk import SIEClient
 
    MODEL = "acme/policy"
+   WORKER_URL = "http://localhost:8081"
 
-   with SIEClient("http://sie-gateway:8080") as client:
+   with SIEClient(WORKER_URL) as client:
        client.extract(
            MODEL,
            {"text": "warm-up"},
@@ -318,15 +381,32 @@ target it finds there.
    `spam` stands for one of the model's own labels. Warm a model that generates
    text with a generation instead:
    `client.generate(MODEL, "warm-up", max_new_tokens=1, lora_adapter="policy-v8")`.
+   `extract` waits while the adapter loads, usually for up to a minute, and then
+   raises a `LoraLoadingError`, or a `ProvisioningError` when its provision timeout
+   ends first. `generate` does not wait: it raises a `ServerError` with the code
+   `LORA_LOADING`. Repeat the request after a few seconds. If it keeps failing, look
+   for the load failure in the worker's log.
 
-   Requests through the gateway go to whichever worker takes them, so repeat
-   until every worker lists the adapter. The gateway does not know which
-   adapters a worker holds. Ask each worker's own `GET /v1/models`, which
-   returns the resident names in `lora_adapters`:
+   Send the request to each worker itself, as above. The gateway does not know
+   which adapters a worker holds, so repeated requests through it can keep reaching
+   a worker that is already warm. Then check the worker's own `GET /v1/models`,
+   which returns the resident names in `lora_adapters`:
 
    ```bash
    curl -fsS "$WORKER_URL/v1/models/acme/policy" | jq '.lora_adapters'
    ```
+
+   Repeat this step on a worker that restarted, also for the version you would roll
+   back to. A pinned model loads again by itself. Adapters that the model config lists
+   in `preload_loras` load with the model and need no request of their own. When the
+   option is not set, SGLang preloads all of `lora_paths`, and the in-process label-token
+   adapter preloads none.
+
+   On the label-token adapter, list the serving version and the one you would roll
+   back to. List only adapters whose weights exist: the model does not load if one
+   of them cannot be loaded. Upgrade every worker before you set the option on this
+   adapter, because older workers refuse a model config that has it. Changing the
+   option reloads the model.
 
    The in-process label-token and SGLang adapters fill that list. For the
    embedding adapters that load LoRAs through PEFT it stays empty: they load
