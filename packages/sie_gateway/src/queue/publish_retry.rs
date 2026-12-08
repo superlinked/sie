@@ -20,6 +20,7 @@
 //! before the item is sent again.
 
 use std::collections::HashSet;
+use std::future::ready;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -30,20 +31,23 @@ use async_nats::jetstream::stream::StorageType;
 use async_nats::jetstream::ErrorCode;
 use bytes::Bytes;
 use dashmap::DashMap;
+use futures_util::{stream, StreamExt};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info};
 
-use super::publisher::{collect_publish_acks, PublishAcks, WorkStreamConfig};
+use super::publisher::{PendingAcks, PublishAcks, WorkStreamConfig};
 
 /// How long after its first publish an item may still be confirmed. It covers
 /// noticing a vanished server (6 s), one reconnect attempt that times out
 /// (2 + 5 s), the next one (2 s), and a leader election in the meantime.
 pub(super) const RETRY_BUDGET: Duration = Duration::from_secs(20);
-/// How long a request waits for a stream leader before its first publish.
+/// How long a request waits for a stream leader before its first publish, if
+/// its own timeout is not shorter.
 const LEADER_WAIT: Duration = Duration::from_secs(10);
 const MIN_REPLICAS: usize = 3;
 /// Part of the duplicate window kept free for a message that is slow to arrive.
-const DUPLICATE_WINDOW_MARGIN: Duration = Duration::from_secs(30);
+/// A paused server can still deliver the first copy when it resumes.
+const DUPLICATE_WINDOW_MARGIN: Duration = Duration::from_secs(90);
 /// Accepted difference between the gateway and NATS server clocks.
 const CLOCK_SKEW_TOLERANCE: Duration = Duration::from_secs(5);
 const STREAM_CHECK_TIMEOUT: Duration = Duration::from_secs(1);
@@ -195,6 +199,20 @@ impl StreamCheck {
 
 type CheckSlot = Arc<Mutex<Option<(Instant, StreamCheck)>>>;
 
+/// Removes a stream's slot after its last waiter, also when a wait is cancelled.
+/// Declare it before the slot, so that the slot is released first.
+struct RemoveUnusedSlot<'a> {
+    checks: &'a DashMap<String, CheckSlot>,
+    stream: &'a str,
+}
+
+impl Drop for RemoveUnusedSlot<'_> {
+    fn drop(&mut self) {
+        self.checks
+            .remove_if(self.stream, |_, slot| Arc::strong_count(slot) == 1);
+    }
+}
+
 /// Shared by every request of one gateway.
 pub(super) struct PublishRetrier {
     jetstream: jetstream::Context,
@@ -202,6 +220,7 @@ pub(super) struct PublishRetrier {
     checks: DashMap<String, CheckSlot>,
     reconnected: AtomicBool,
     budget: Duration,
+    leader_wait: Duration,
 }
 
 impl PublishRetrier {
@@ -221,6 +240,7 @@ impl PublishRetrier {
                 budget: request_timeout
                     .saturating_sub(Duration::from_secs(1))
                     .min(RETRY_BUDGET),
+                leader_wait: request_timeout.min(LEADER_WAIT),
             })
         })
     }
@@ -244,7 +264,7 @@ impl PublishRetrier {
             return Ok(());
         }
         let mut backoff = INITIAL_BACKOFF;
-        tokio::time::timeout(LEADER_WAIT, async {
+        tokio::time::timeout(self.leader_wait, async {
             while self.check_stream(stream).await == StreamCheck::NoAnswer {
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -259,23 +279,21 @@ impl PublishRetrier {
     /// stream and round, however many items wait.
     async fn check_stream(&self, stream: &str) -> StreamCheck {
         let asked = Instant::now();
-        let slot = CheckSlot::clone(&self.checks.entry(stream.to_string()).or_default());
-        let check = {
-            let mut last = slot.lock().await;
-            match *last {
-                Some((started, check)) if started >= asked => check,
-                _ => {
-                    let started = Instant::now();
-                    let check = self.query_stream(stream).await;
-                    *last = Some((started, check));
-                    check
-                }
-            }
+        let _cleanup = RemoveUnusedSlot {
+            checks: &self.checks,
+            stream,
         };
-        drop(slot);
-        self.checks
-            .remove_if(stream, |_, slot| Arc::strong_count(slot) == 1);
-        check
+        let slot = CheckSlot::clone(&self.checks.entry(stream.to_string()).or_default());
+        let mut last = slot.lock().await;
+        match *last {
+            Some((started, check)) if started >= asked => check,
+            _ => {
+                let started = Instant::now();
+                let check = self.query_stream(stream).await;
+                *last = Some((started, check));
+                check
+            }
+        }
     }
 
     async fn query_stream(&self, stream: &str) -> StreamCheck {
@@ -400,30 +418,20 @@ impl Resend {
         context: &'static str,
         items: &[UnconfirmedItem],
     ) -> PublishAcks {
-        let mut sent = Vec::with_capacity(items.len());
-        let mut send_error = None;
-        for item in items {
-            if self.delivery.is_stopped() {
-                break;
-            }
-            let message = jetstream::message::PublishMessage::build()
-                .message_id(&item.message_id)
-                .payload(item.payload.clone());
-            match self
-                .retrier
-                .jetstream
-                .send_publish(self.subject.clone(), message)
-                .await
-            {
-                Ok(ack) => sent.push((item.index, ack)),
-                Err(error) => {
-                    send_error = Some(error);
-                    break;
-                }
-            }
-        }
-        let mut acks = collect_publish_acks(request_id, context, sent, RESEND_ACK_TIMEOUT).await;
-        if let Some(error) = send_error {
+        let mut acks = PendingAcks::new(request_id, context);
+        let sends = stream::iter(items)
+            .take_while(|_| ready(!self.delivery.is_stopped()))
+            .then(|item| async move {
+                let message = jetstream::message::PublishMessage::build()
+                    .message_id(&item.message_id)
+                    .payload(item.payload.clone());
+                let jetstream = &self.retrier.jetstream;
+                let ack = jetstream.send_publish(self.subject.clone(), message).await;
+                ack.map(|ack| (item.index, ack))
+            });
+        let sent = acks.send_all(sends).await;
+        let mut acks = acks.finish(RESEND_ACK_TIMEOUT).await;
+        if let Err(error) = sent {
             acks.record_error(&error);
         }
         acks
@@ -480,7 +488,8 @@ mod tests {
         assert!(!StreamCheck::NoAnswer.remembers(item));
         assert!(!StreamCheck::Unsafe.remembers(item));
         // Within the margin of the duplicate window, and past it.
-        assert!(!replicated(hour, Duration::from_secs(35)).remembers(item));
+        assert!(replicated(hour, Duration::from_secs(101)).remembers(item));
+        assert!(!replicated(hour, Duration::from_secs(99)).remembers(item));
         assert!(!replicated(hour, WINDOW).remembers(published_ago(WINDOW)));
         // Created after the item, or too close to it to tell.
         assert!(!replicated(Duration::from_secs(1), WINDOW).remembers(item));
@@ -519,6 +528,40 @@ mod tests {
     #[test]
     fn the_default_duplicate_window_covers_the_whole_budget() {
         assert!(RETRY_BUDGET + DUPLICATE_WINDOW_MARGIN < WINDOW);
+    }
+
+    /// A retrier whose connection is never established.
+    async fn disconnected_retrier() -> Arc<PublishRetrier> {
+        let client = async_nats::ConnectOptions::new()
+            .retry_on_initial_connect()
+            .connect("nats://127.0.0.1:1")
+            .await
+            .unwrap();
+        let streams = WorkStreamConfig {
+            max_age: Duration::from_secs(300),
+            storage: StorageType::File,
+            num_replicas: 3,
+        };
+        let timeout = Duration::from_secs(60);
+        PublishRetrier::for_streams(&jetstream::new(client), &streams, timeout).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_stream_check_leaves_nothing_behind() {
+        let retrier = disconnected_retrier().await;
+        let checks = async { tokio::join!(retrier.check_stream("s"), retrier.check_stream("s")) };
+        let cancelled = tokio::time::timeout(Duration::from_millis(50), checks).await;
+        assert!(cancelled.is_err());
+        assert!(retrier.checks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn retained_payloads_are_bounded() {
+        let retrier = disconnected_retrier().await;
+        let retained = retrier.retain(128 * 1024 * 1024).expect("the limit");
+        assert!(retrier.retain(1).is_none());
+        drop(retained);
+        assert!(retrier.retain(1).is_some());
     }
 
     #[test]

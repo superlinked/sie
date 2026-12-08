@@ -5,10 +5,12 @@ use std::time::{Duration, Instant};
 
 use async_nats::jetstream;
 use async_nats::jetstream::context::{PublishAckFuture, PublishError};
+use async_nats::jetstream::publish::PublishAck;
 use bytes::Bytes;
 use dashmap::{DashMap, DashSet};
+use futures_util::future::BoxFuture;
 use futures_util::stream::FuturesUnordered;
-use futures_util::StreamExt;
+use futures_util::{FutureExt, Stream, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, oneshot};
@@ -1645,7 +1647,6 @@ fn fail_pending_result_chunk_request(
 
 struct PublishedWorkItem {
     index: usize,
-    ack: Option<PublishAckFuture>,
     message_id: Option<String>,
     payload: Bytes,
 }
@@ -1752,31 +1753,120 @@ fn mark_direct_fallback_confirmed(
     }
 }
 
-fn take_ack_futures(items: &mut [PublishedWorkItem]) -> Vec<PublishAckFuture> {
-    items
-        .iter_mut()
-        .filter_map(|item| item.ack.take())
-        .collect()
-}
+type PublishAckOutcome = (usize, Result<PublishAck, PublishError>);
 
-async fn await_batch_direct_fallback_acks(request_id: &str, acks: Vec<PublishAckFuture>) -> bool {
-    await_publish_acks(request_id, "batch direct fallback", acks)
-        .await
-        .is_ok()
-}
-
-async fn await_publish_acks(
-    request_id: &str,
+/// Acknowledgements of a group of publishes that belong together.
+///
+/// The NATS client limits the unacknowledged publishes of the whole gateway,
+/// and one counts until its acknowledgement is polled, even if the broker has
+/// answered. Code that sends more than one item must therefore send through
+/// [`Self::send_all`]: groups that only send would wait for each other forever.
+pub(super) struct PendingAcks {
+    request_id: String,
     context: &'static str,
-    acks: Vec<PublishAckFuture>,
-) -> Result<(), String> {
-    let acks = acks.into_iter().enumerate().collect();
-    match collect_publish_acks(request_id, context, acks, PUBLISH_ACK_COMPLETION_TIMEOUT)
-        .await
-        .first_error
-    {
-        Some(error) => Err(publish_ack_error(context, &error)),
-        None => Ok(()),
+    missing: FuturesUnordered<BoxFuture<'static, PublishAckOutcome>>,
+    received: PublishAcks,
+}
+
+impl PendingAcks {
+    pub(super) fn new(request_id: &str, context: &'static str) -> Self {
+        Self {
+            request_id: request_id.to_string(),
+            context,
+            missing: FuturesUnordered::new(),
+            received: PublishAcks::default(),
+        }
+    }
+
+    fn push(&mut self, index: usize, ack: PublishAckFuture) {
+        self.missing.push(async move { (index, ack.await) }.boxed());
+    }
+
+    /// Run `sends` to the end or to the first error, and poll the
+    /// acknowledgements of the items already sent in the meantime.
+    pub(super) async fn send_all<E>(
+        &mut self,
+        sends: impl Stream<Item = Result<(usize, PublishAckFuture), E>>,
+    ) -> Result<(), E> {
+        let mut sends = std::pin::pin!(sends);
+        loop {
+            tokio::select! {
+                Some(outcome) = self.missing.next() => self.record(outcome),
+                sent = sends.next() => match sent {
+                    Some(sent) => {
+                        let (index, ack) = sent?;
+                        self.push(index, ack);
+                    }
+                    None => return Ok(()),
+                },
+            }
+        }
+    }
+
+    fn record(&mut self, (index, outcome): PublishAckOutcome) {
+        match outcome {
+            Ok(_) => {
+                telemetry::record_queue_event(QueueEvent::PublishAck, QueueEventOutcome::Success);
+                self.received.confirmed.push(index);
+            }
+            Err(error) => {
+                telemetry::record_queue_event(QueueEvent::PublishAck, QueueEventOutcome::AckError);
+                warn!(
+                    request_id = %self.request_id,
+                    error = %error,
+                    context = self.context,
+                    "JetStream publish acknowledgement failed"
+                );
+                self.received.record_error(&error);
+            }
+        }
+    }
+
+    /// Wait up to `timeout` for the acknowledgements that are still missing.
+    pub(super) async fn finish(mut self, timeout: Duration) -> PublishAcks {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            match tokio::time::timeout_at(deadline, self.missing.next()).await {
+                Ok(Some(outcome)) => self.record(outcome),
+                Ok(None) => break,
+                Err(_) => {
+                    let unresolved = self.missing.len();
+                    for _ in 0..unresolved {
+                        telemetry::record_queue_event(
+                            QueueEvent::PublishAck,
+                            QueueEventOutcome::AckError,
+                        );
+                    }
+                    warn!(
+                        request_id = %self.request_id,
+                        context = self.context,
+                        unresolved,
+                        timeout_ms = timeout.as_millis(),
+                        "JetStream publish acknowledgement monitor timed out"
+                    );
+                    self.received.first_error.get_or_insert_with(|| {
+                        format!(
+                            "{unresolved} acknowledgements exceeded {} ms",
+                            timeout.as_millis()
+                        )
+                    });
+                    break;
+                }
+            }
+        }
+        self.received
+    }
+
+    async fn confirm(self) -> Result<(), String> {
+        let context = self.context;
+        match self
+            .finish(PUBLISH_ACK_COMPLETION_TIMEOUT)
+            .await
+            .first_error
+        {
+            Some(error) => Err(publish_ack_error(context, &error)),
+            None => Ok(()),
+        }
     }
 }
 
@@ -1784,75 +1874,13 @@ fn publish_ack_error(context: &'static str, error: &str) -> String {
     format!("{context} acknowledgement failed: {error}")
 }
 
-pub(super) async fn collect_publish_acks(
-    request_id: &str,
-    context: &'static str,
-    acks: Vec<(usize, PublishAckFuture)>,
-    timeout: Duration,
-) -> PublishAcks {
-    let mut collected = PublishAcks::default();
-    let mut acknowledgements: FuturesUnordered<_> = acks
-        .into_iter()
-        .map(|(index, ack)| async move { (index, ack.await) })
-        .collect();
-    let deadline = tokio::time::Instant::now() + timeout;
-    while !acknowledgements.is_empty() {
-        match tokio::time::timeout_at(deadline, acknowledgements.next()).await {
-            Ok(Some((index, Ok(_)))) => {
-                telemetry::record_queue_event(QueueEvent::PublishAck, QueueEventOutcome::Success);
-                collected.confirmed.push(index);
-            }
-            Ok(Some((_, Err(error)))) => {
-                telemetry::record_queue_event(QueueEvent::PublishAck, QueueEventOutcome::AckError);
-                warn!(
-                    request_id = %request_id,
-                    error = %error,
-                    context,
-                    "JetStream publish acknowledgement failed"
-                );
-                collected.record_error(&error);
-            }
-            Ok(None) => break,
-            Err(_) => {
-                let unresolved = acknowledgements.len();
-                for _ in 0..unresolved {
-                    telemetry::record_queue_event(
-                        QueueEvent::PublishAck,
-                        QueueEventOutcome::AckError,
-                    );
-                }
-                warn!(
-                    request_id = %request_id,
-                    context,
-                    unresolved,
-                    timeout_ms = timeout.as_millis(),
-                    "JetStream publish acknowledgement monitor timed out"
-                );
-                collected.first_error.get_or_insert_with(|| {
-                    format!(
-                        "{unresolved} acknowledgements exceeded {} ms",
-                        timeout.as_millis()
-                    )
-                });
-                break;
-            }
-        }
-    }
-    collected
-}
-
 fn monitor_publish_acks(
-    request_id: String,
-    context: &'static str,
+    acks: PendingAcks,
     items: Vec<PublishedWorkItem>,
     resend: Option<Resend>,
 ) -> DispatchDurability {
-    let mut acks = Vec::with_capacity(items.len());
     let mut unconfirmed = Vec::new();
     for item in items {
-        if let Some(ack) = item.ack {
-            acks.push((item.index, ack));
-        }
         if let (Some(message_id), true) = (item.message_id, resend.is_some()) {
             unconfirmed.push(UnconfirmedItem {
                 index: item.index,
@@ -1862,8 +1890,8 @@ fn monitor_publish_acks(
         }
     }
     DispatchDurability::from_future(async move {
-        let collected =
-            collect_publish_acks(&request_id, context, acks, PUBLISH_ACK_COMPLETION_TIMEOUT).await;
+        let (request_id, context) = (acks.request_id.clone(), acks.context);
+        let collected = acks.finish(PUBLISH_ACK_COMPLETION_TIMEOUT).await;
         let Some(error) = &collected.first_error else {
             return Ok(());
         };
@@ -3420,10 +3448,17 @@ impl WorkPublisher {
         // the result-timeout sweep kicks in.
         let first_publish = Instant::now();
         let publish_outcome = self
-            .publish_batch_items(endpoint, Arc::clone(&shared), total_items, items, &subject)
+            .publish_batch_items(
+                endpoint,
+                Arc::clone(&shared),
+                total_items,
+                items,
+                &subject,
+                PendingAcks::new(&request_id, "initial work publish"),
+            )
             .await;
-        let published_items = match publish_outcome {
-            Ok(items) => items,
+        let (published_items, acks) = match publish_outcome {
+            Ok(published) => published,
             Err(e) => {
                 if let (Some(fallback_subject), Some(retry_items)) =
                     (direct_publish_fallback_subject, direct_publish_retry_items)
@@ -3442,20 +3477,14 @@ impl WorkPublisher {
                             total_items,
                             retry_items,
                             &fallback_subject,
+                            PendingAcks::new(&request_id, "initial pool fallback publish"),
                         )
                         .await
                     {
-                        Ok(mut items) => {
+                        Ok((items, acks)) => {
                             let fallback_indices: Vec<usize> =
                                 items.iter().map(|item| item.index).collect();
-                            let fallback_acks = take_ack_futures(&mut items);
-                            if let Err(ack_error) = await_publish_acks(
-                                &request_id,
-                                "initial pool fallback publish",
-                                fallback_acks,
-                            )
-                            .await
-                            {
+                            if let Err(ack_error) = acks.confirm().await {
                                 self.abort_pending_dispatch(
                                     &request_id,
                                     PendingDispatchKind::Result,
@@ -3470,7 +3499,7 @@ impl WorkPublisher {
                                 self.publish_batch_direct_cancel(worker_id, &request_id)
                                     .await;
                             }
-                            items
+                            (items, PendingAcks::new(&request_id, "initial work publish"))
                         }
                         Err(fallback_err) => {
                             return Err(format!(
@@ -3508,12 +3537,7 @@ impl WorkPublisher {
             shared_delivery,
             first_publish,
         );
-        let durability = monitor_publish_acks(
-            request_id.clone(),
-            "initial work publish",
-            published_items,
-            resend,
-        );
+        let durability = monitor_publish_acks(acks, published_items, resend);
 
         let elapsed = started.elapsed();
         debug!(
@@ -3538,15 +3562,16 @@ impl WorkPublisher {
         total_items: u32,
         items: Vec<rmpv::Value>,
         subject: &str,
-    ) -> Result<Vec<PublishedWorkItem>, String> {
-        if endpoint == "score" {
-            self.publish_score(shared.as_ref(), items, subject)
-                .await
-                .map(|item| vec![item])
-        } else if endpoint == "generate" {
-            self.publish_generate(shared.as_ref(), subject)
-                .await
-                .map(|item| vec![item])
+        mut acks: PendingAcks,
+    ) -> Result<(Vec<PublishedWorkItem>, PendingAcks), String> {
+        if endpoint == "score" || endpoint == "generate" {
+            let (item, ack) = if endpoint == "score" {
+                self.publish_score(shared.as_ref(), items, subject).await?
+            } else {
+                self.publish_generate(shared.as_ref(), subject).await?
+            };
+            acks.push(item.index, ack);
+            Ok((vec![item], acks))
         } else {
             // JetStream publishes issue the send-and-receive-ack cycle
             // asynchronously per message, so a batch of N items that
@@ -3569,15 +3594,19 @@ impl WorkPublisher {
                     }
                 },
             ));
-            let mut publishes = publishes.buffer_unordered(MAX_CONCURRENT_INITIAL_PUBLISHES);
             let mut published = Vec::with_capacity(total_items as usize);
-            while let Some(item) = publishes.next().await {
-                published.push(item?);
-            }
+            let sends = publishes
+                .buffer_unordered(MAX_CONCURRENT_INITIAL_PUBLISHES)
+                .map_ok(|(item, ack)| {
+                    let index = item.index;
+                    published.push(item);
+                    (index, ack)
+                });
+            acks.send_all(sends).await?;
             // Completion order is intentionally unordered; restore request
             // order for deterministic fallback caching and diagnostics.
             published.sort_unstable_by_key(|item| item.index);
-            Ok(published)
+            Ok((published, acks))
         }
     }
 
@@ -3605,22 +3634,22 @@ impl WorkPublisher {
         };
 
         let fallback_indices: Vec<usize> = payloads.iter().map(|(index, _)| *index).collect();
-        let mut acks = Vec::with_capacity(payloads.len());
-        for (index, payload) in payloads {
-            let ack = self
-                .jetstream
-                .publish(subject.clone(), payload.into())
-                .await
-                .map_err(|e| {
+        let mut acks = PendingAcks::new(request_id, "batch direct fallback");
+        let sends = futures_util::stream::iter(payloads).then(|(index, payload)| {
+            let subject = subject.clone();
+            async move {
+                let ack = self.jetstream.publish(subject, payload.into()).await;
+                ack.map(|ack| (index, ack)).map_err(|e| {
                     format!(
                         "publish batch fallback item {} for {}: {}",
                         index, request_id, e
                     )
-                })?;
-            acks.push(ack);
-        }
+                })
+            }
+        });
+        acks.send_all(sends).await?;
 
-        let fallback_confirmed = await_batch_direct_fallback_acks(request_id, acks).await;
+        let fallback_confirmed = acks.confirm().await.is_ok();
         if fallback_confirmed {
             if let Some(mut entry) = self.pending_results.get_mut(request_id) {
                 mark_direct_fallback_confirmed(entry.value_mut(), fallback_indices);
@@ -3671,7 +3700,7 @@ impl WorkPublisher {
         shared: &WorkItemShared<'_>,
         score_items: Vec<rmpv::Value>,
         subject: &str,
-    ) -> Result<PublishedWorkItem, String> {
+    ) -> Result<(PublishedWorkItem, PublishAckFuture), String> {
         let query_item = shared
             .params
             .query_item
@@ -3917,8 +3946,8 @@ impl WorkPublisher {
         };
 
         let first_publish = Instant::now();
-        let item = match self.publish_generate(&shared, &subject).await {
-            Ok(item) => item,
+        let (item, ack) = match self.publish_generate(&shared, &subject).await {
+            Ok(published) => published,
             Err(e) => {
                 self.pending_streams.remove(&request_id);
                 return Err(e);
@@ -3933,12 +3962,9 @@ impl WorkPublisher {
 
         let items = vec![item];
         let resend = self.resend(&target, subject, &items, delivery, first_publish);
-        let durability = monitor_publish_acks(
-            request_id.clone(),
-            "initial generate publish",
-            items,
-            resend,
-        );
+        let mut acks = PendingAcks::new(&request_id, "initial generate publish");
+        acks.push(0, ack);
+        let durability = monitor_publish_acks(acks, items, resend);
 
         Ok((request_id, rx, activity, durability))
     }
@@ -4073,8 +4099,8 @@ impl WorkPublisher {
         };
 
         let first_publish = Instant::now();
-        let item = match self.publish_generate(&shared, &subject).await {
-            Ok(item) => item,
+        let (item, ack) = match self.publish_generate(&shared, &subject).await {
+            Ok(published) => published,
             Err(e) => {
                 self.pending_streams.remove(&request_id);
                 return Err(e);
@@ -4085,12 +4111,9 @@ impl WorkPublisher {
         }
         let items = vec![item];
         let resend = self.resend(&target, subject, &items, delivery, first_publish);
-        let durability = monitor_publish_acks(
-            request_id.clone(),
-            "initial generate-sse publish",
-            items,
-            resend,
-        );
+        let mut acks = PendingAcks::new(&request_id, "initial generate-sse publish");
+        acks.push(0, ack);
+        let durability = monitor_publish_acks(acks, items, resend);
 
         Ok((request_id, rx, chunk_rx, durability))
     }
@@ -4320,7 +4343,7 @@ impl WorkPublisher {
         &self,
         shared: &WorkItemShared<'_>,
         subject: &str,
-    ) -> Result<PublishedWorkItem, String> {
+    ) -> Result<(PublishedWorkItem, PublishAckFuture), String> {
         if shared.params.generate.is_none() {
             return Err("generate request missing 'prompt' / 'max_new_tokens'".to_string());
         }
@@ -4579,7 +4602,9 @@ impl WorkPublisher {
                 // bounded JetStream ACK contract used by initial dispatch and
                 // report a prompt failure instead of waiting for a later
                 // first/inter-chunk timeout.
-                match await_publish_acks(request_id, "pool republish", vec![ack]).await {
+                let mut acks = PendingAcks::new(request_id, "pool republish");
+                acks.push(0, ack);
+                match acks.confirm().await {
                     Ok(()) => {
                         if let Some(entry) = self.pending_streams.get(request_id) {
                             entry.delivery.mark_delivered(0);
@@ -4628,7 +4653,7 @@ impl WorkPublisher {
         index: usize,
         item_value: rmpv::Value,
         subject: &str,
-    ) -> Result<PublishedWorkItem, String> {
+    ) -> Result<(PublishedWorkItem, PublishAckFuture), String> {
         let item_index = index as u32;
         let work_item_id = canonical_work_item_id(shared.request_id, item_index);
         let mut ref_item = WorkItemRef {
@@ -4738,7 +4763,7 @@ impl WorkPublisher {
         index: usize,
         message_id: Option<String>,
         encoded: Vec<u8>,
-    ) -> Result<PublishedWorkItem, PublishError> {
+    ) -> Result<(PublishedWorkItem, PublishAckFuture), PublishError> {
         let payload = Bytes::from(encoded);
         let mut message = jetstream::message::PublishMessage::build().payload(payload.clone());
         if let Some(message_id) = &message_id {
@@ -4748,12 +4773,12 @@ impl WorkPublisher {
             .jetstream
             .send_publish(subject.to_string(), message)
             .await?;
-        Ok(PublishedWorkItem {
+        let item = PublishedWorkItem {
             index,
-            ack: Some(ack),
             message_id,
             payload,
-        })
+        };
+        Ok((item, ack))
     }
 
     fn resend(
