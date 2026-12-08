@@ -137,6 +137,13 @@ impl ChildInstance {
     fn lost_configs(&self) -> bool {
         self.configured.is_some() && self.seen.is_some() && self.configured != self.seen
     }
+
+    /// The process lacks the pool's configs, or may have been replaced by one
+    /// that does. It would run the configs of its image, and a model load it
+    /// starts would hold up the restore.
+    fn awaits_configs(&self) -> bool {
+        self.lost_configs() || (self.unreachable && self.configured.is_some())
+    }
 }
 
 /// Retryable: the next attempt configures the new process first.
@@ -853,6 +860,7 @@ impl AdapterWorkerPool {
                 .get(child.index)
                 .cloned()
                 .unwrap_or_default();
+            self.ensure_child_configured(child)?;
             match child.ipc.set_pinned_models(child_models).await {
                 Ok(resp) => {
                     self.mark_child_ready_from_health_success(child);
@@ -912,7 +920,7 @@ impl AdapterWorkerPool {
         self.ensure_not_config_quarantined()?;
         let model_id = req.model_id.clone();
         let child = self.child_for_model(&model_id);
-        self.ensure_child_configured(&child)?;
+        self.ensure_child_may_serve(&child)?;
         let _inflight_guard = ChildInflightGuard::enter(Arc::clone(&child));
         let result = if require_authority {
             child
@@ -1099,7 +1107,7 @@ impl AdapterWorkerPool {
     fn mark_child_ready_from_health_success(&self, child: &AdapterWorkerChild) {
         // Held across the store, so a replacement seen meanwhile wins.
         let instance = child.instance();
-        if self.config_quarantined.load(Ordering::Acquire) || instance.lost_configs() {
+        if self.config_quarantined.load(Ordering::Acquire) || instance.awaits_configs() {
             child.ready.store(false, Ordering::Release);
             return;
         }
@@ -1120,12 +1128,13 @@ impl AdapterWorkerPool {
         }
     }
 
-    /// A child whose process was replaced would run the configs of its image,
-    /// and a model load it starts would hold up the restore.
-    fn ensure_child_configured(&self, child: &AdapterWorkerChild) -> Result<(), IpcError> {
+    fn ensure_child_may_serve(&self, child: &AdapterWorkerChild) -> Result<(), IpcError> {
         self.ensure_not_config_quarantined()?;
-        let instance = child.instance();
-        if instance.lost_configs() || (instance.unreachable && instance.configured.is_some()) {
+        self.ensure_child_configured(child)
+    }
+
+    fn ensure_child_configured(&self, child: &AdapterWorkerChild) -> Result<(), IpcError> {
+        if child.instance().awaits_configs() {
             return Err(IpcError::Server(
                 "adapter worker process is down or was replaced; its configs are not restored yet"
                     .to_string(),
@@ -1194,7 +1203,7 @@ impl AdapterWorkerPool {
             let instance = child.instance();
             child
                 .ready
-                .store(!instance.lost_configs(), Ordering::Release);
+                .store(!instance.awaits_configs(), Ordering::Release);
         }
         self.runtime_state
             .worker_gpu_slots_ready
@@ -1211,7 +1220,7 @@ impl AdapterWorkerPool {
         F: FnOnce(Arc<IpcClient>) -> Fut,
         Fut: std::future::Future<Output = Result<BatchOutcome, IpcError>>,
     {
-        self.ensure_child_configured(&child)?;
+        self.ensure_child_may_serve(&child)?;
         child.inflight_batches.fetch_add(1, Ordering::AcqRel);
         let result = call(Arc::clone(&child.ipc)).await;
         child.inflight_batches.fetch_sub(1, Ordering::AcqRel);
@@ -1231,7 +1240,7 @@ impl AdapterWorkerPool {
     ) -> Result<EnsureModelReadyResponse, IpcError> {
         self.ensure_not_config_quarantined()?;
         let child = self.child_for_model(model_id);
-        self.ensure_child_configured(&child)?;
+        self.ensure_child_may_serve(&child)?;
         match child.ipc.ensure_model_ready(model_id).await {
             Ok(resp) => {
                 self.mark_child_call_succeeded(&child);

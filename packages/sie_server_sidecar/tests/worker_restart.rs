@@ -534,7 +534,7 @@ async fn worker_replaced_during_a_restore_is_not_ready_until_the_next_one() {
 }
 
 #[tokio::test]
-async fn replaced_worker_gets_no_inference_before_its_configs() {
+async fn replaced_worker_gets_no_inference_or_pins_before_its_configs() {
     let dir = socket_dir();
     let socket = dir.path().join("ipc.sock");
     let mut worker = FakeWorker::start(socket.clone(), true);
@@ -554,6 +554,10 @@ async fn replaced_worker_gets_no_inference_before_its_configs() {
             error.to_string().contains("not restored yet"),
             "{what}: {error}"
         );
+        // Pins start a load too.
+        pool.set_pinned_models(vec!["a".into()]).await.unwrap_err();
+        assert!(worker.pinned().is_empty(), "{what}");
+        assert_eq!(pool.ready_child_count(), 0, "{what}");
         pool.ping_all(0.0).await;
     }
 }
