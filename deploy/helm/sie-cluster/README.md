@@ -2120,18 +2120,32 @@ Deployment is right:
    kubectl rollout pause deployment/<FULLNAME>-gateway -n <NAMESPACE>
    ```
 
+   Charts before 0.11.0 also let `workers.common.workerSidecar.extraEnv` repeat
+   `SIE_GATEWAY_API_KEY`, and removing it can take the token from the worker
+   sidecars in the same way. If yours sets it, hold the worker pods too:
+
+   ```bash
+   kubectl get statefulset -n <NAMESPACE> -l app.kubernetes.io/instance=<RELEASE>,app.kubernetes.io/component=worker -o name |
+     xargs -I{} kubectl patch {} -n <NAMESPACE> -p '{"spec":{"updateStrategy":{"type":"RollingUpdate","rollingUpdate":{"partition":1000000}}}}'
+   ```
+
+   A held pool that scales up from zero still starts with the new settings, so keep
+   at least one worker running in each pool that must serve during the change.
+
 2. In one values change, set `gateway.auth.mode: token` and
    `gateway.auth.tokenSecretName`, and remove `SIE_AUTH_MODE`, `SIE_AUTH_TOKEN`
    and `SIE_AUTH_TOKENS` from `gateway.extraEnv`. Also remove
    `SIE_GATEWAY_API_KEY` from `workers.common.workerSidecar.extraEnv`, or the
-   render fails. If it named a token of the sidecars' own, name that Secret key in
-   [`gatewayToken`](#separate-worker-sidecar-token) in the same change. Otherwise
-   the sidecars receive every client token.
+   render fails. If it held a token of the sidecars' own, store that token in a
+   Secret key and name the key in [`gatewayToken`](#separate-worker-sidecar-token)
+   in the same change. The gateway's Secret must list it too. Without
+   `gatewayToken`, the sidecars receive every client token.
 3. Run `helm upgrade` with `--no-hooks`, then the same upgrade without it. Both
    must succeed: the second one restores what the first one deleted. After a
-   failed run, repeat the upgrade until two runs have succeeded. Leave out options
-   that roll back on failure, such as `--atomic`, and `--force`, which resumes the
-   rollout. `--wait` does not wait for a paused Deployment.
+   failed run, repeat the upgrade until two runs have succeeded, even if the check
+   in step 4 already passes. Leave out options that roll back on failure, such as
+   `--atomic`, and `--force`, which resumes the rollout. `--wait` does not wait for
+   a paused Deployment.
 4. Check the live Deployment. The command prints no token:
 
    ```bash
@@ -2149,11 +2163,28 @@ Deployment is right:
    upgrade as in step 3, and if that does not help, correct the values. Until you
    resume, gateway pods keep the old settings, including pods that are replaced or
    added.
+
+   If you held the worker pods, check them too:
+
+   ```bash
+   kubectl get statefulset -n <NAMESPACE> -l app.kubernetes.io/instance=<RELEASE>,app.kubernetes.io/component=worker -o jsonpath='{range .items[*]}{.metadata.name}:{range .spec.template.spec.containers[*].env[?(@.name=="SIE_GATEWAY_API_KEY")]} token from {.valueFrom.secretKeyRef.name}/{.valueFrom.secretKeyRef.key}{end}{"\n"}{end}'
+   ```
+
+   Every line must name one Secret and key: those of `gatewayToken`, or the
+   gateway's own without it. Otherwise do not release them, and repeat the
+   upgrade as in step 3.
 5. Only then resume, and wait for the rollout:
 
    ```bash
    kubectl rollout resume deployment/<FULLNAME>-gateway -n <NAMESPACE>
    kubectl rollout status deployment/<FULLNAME>-gateway -n <NAMESPACE>
+   ```
+
+   Then release the worker pods, if you held them, and wait for their rollouts:
+
+   ```bash
+   kubectl get statefulset -n <NAMESPACE> -l app.kubernetes.io/instance=<RELEASE>,app.kubernetes.io/component=worker -o name |
+     xargs -I{} kubectl patch {} -n <NAMESPACE> -p '{"spec":{"updateStrategy":{"rollingUpdate":{"partition":0}}}}'
    ```
 
 #### Separate worker sidecar token
