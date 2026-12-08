@@ -879,7 +879,9 @@ count as ready, so `/readyz` and the NATS health heartbeat do not report a pod
 whose only worker lacks its configs. Detection takes at most one IPC heartbeat
 (`SIE_WORKER_PING_INTERVAL_MS`, default 2000) after the new process answers IPC.
 For a worker that does not report an instance id, a heartbeat that fails on the
-socket counts as a restart.
+socket counts as a restart, so a restart between two heartbeats is missed. If the
+restored process reports a different config hash than its predecessor, the child
+stays not ready and the export reconciler sends a full export on its next poll.
 
 Grouped encode, score, extract, and generate work carries the gateway's
 expected bundle config hash for the resolved pool and bundle. Config mutation

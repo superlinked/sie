@@ -202,6 +202,7 @@ pub struct AdapterWorkerPool {
     config_fanout_generation: AtomicU64,
     applied_configs: Mutex<Option<AppliedConfigs>>,
     configs_lost: Notify,
+    restore_mismatch: AtomicBool,
     runtime_state: Arc<RuntimeState>,
 }
 
@@ -251,6 +252,7 @@ impl AdapterWorkerPool {
             config_fanout_generation: AtomicU64::new(0),
             applied_configs: Mutex::new(None),
             configs_lost: Notify::new(),
+            restore_mismatch: AtomicBool::new(false),
             runtime_state,
         });
         pool.runtime_state
@@ -456,11 +458,13 @@ impl AdapterWorkerPool {
             unsupported_models = resp.unsupported_models;
         }
         if bundle_config_hash != configs.bundle_config_hash {
+            self.restore_mismatch.store(true, Ordering::Release);
             return Err(IpcError::Server(format!(
                 "restored config hash {bundle_config_hash:?} differs from {:?}",
                 configs.bundle_config_hash
             )));
         }
+        self.restore_mismatch.store(false, Ordering::Release);
         child.instance().configured = Some(instance);
         self.mark_child_ready_from_health_success(child);
 
@@ -501,33 +505,19 @@ impl AdapterWorkerPool {
             deltas: Vec::new(),
             bundle_config_hash,
         });
+        self.restore_mismatch.store(false, Ordering::Release);
         for (child, instance) in self.children.iter().zip(instances) {
             child.instance().configured = Some(instance);
         }
     }
 
-    /// Record a delta that every child applied, unless one of them had already
-    /// lost its configs: that child's hash does not describe the whole set.
+    /// Record a delta that every child applied on top of the recorded configs.
     fn record_applied_delta(
         &self,
         req: ApplyModelConfigRequest,
         instances: Vec<String>,
         bundle_config_hash: String,
     ) {
-        let lost_configs = self
-            .children
-            .iter()
-            .zip(&instances)
-            .any(|(child, instance)| {
-                child
-                    .instance()
-                    .configured
-                    .as_ref()
-                    .is_some_and(|configured| configured != instance)
-            });
-        if lost_configs {
-            return;
-        }
         let mut applied = self
             .applied_configs
             .lock()
@@ -544,8 +534,36 @@ impl AdapterWorkerPool {
         configs.bundle_config_hash = bundle_config_hash;
         drop(applied);
         for (child, instance) in self.children.iter().zip(instances) {
-            child.instance().configured = Some(instance);
+            // A delta alone does not configure a process that lost the rest.
+            child.instance().configured.get_or_insert(instance);
         }
+    }
+
+    /// Apply a delta to one child. A replaced process first gets the configs
+    /// it lost: a later restore would otherwise start from an export that
+    /// predates the delta.
+    async fn apply_delta_to_child(
+        &self,
+        child: &AdapterWorkerChild,
+        req: ApplyModelConfigRequest,
+    ) -> Result<ApplyModelConfigResponse, IpcError> {
+        if child.lost_configs() {
+            let configs = self
+                .applied_configs
+                .lock()
+                .expect("adapter worker applied configs poisoned")
+                .clone();
+            if let Some(configs) = configs {
+                self.restore_child(child, &configs).await?;
+            }
+        }
+        child.ipc.apply_model_config(req).await
+    }
+
+    /// A replaced process took the recorded configs but reports another hash,
+    /// so only a full export can bring it back in line.
+    pub fn needs_full_export(&self) -> bool {
+        self.restore_mismatch.load(Ordering::Acquire)
     }
 
     pub async fn worker_capabilities(&self) -> Result<WorkerCapabilitiesResponse, IpcError> {
@@ -658,7 +676,7 @@ impl AdapterWorkerPool {
         let mut instances = Vec::with_capacity(self.children.len());
         for child in &self.children {
             instances.push(self.identify_child(child).await);
-            match child.ipc.apply_model_config(req.clone()).await {
+            match self.apply_delta_to_child(child, req.clone()).await {
                 Ok(resp) => {
                     if !resp.applied {
                         warn!(

@@ -34,11 +34,13 @@ struct Registry {
     models: BTreeSet<String>,
     pinned: BTreeSet<String>,
     replaces: usize,
+    /// Makes the hash depend on state a new process does not have.
+    salt: String,
 }
 
 impl Registry {
     fn hash(&self) -> String {
-        format!("{:?}", self.models)
+        format!("{:?}{}", self.models, self.salt)
     }
 }
 
@@ -279,16 +281,14 @@ impl Sidecar {
         }
     }
 
-    async fn wait_until_ready(&self) {
+    async fn wait_until_ready(&self, ready: bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if reqwest::get(&self.readyz)
-                .await
-                .is_ok_and(|response| response.status().is_success())
-            {
+            let response = reqwest::get(&self.readyz).await;
+            if response.is_ok_and(|response| response.status().is_success() == ready) {
                 return;
             }
-            assert!(Instant::now() < deadline, "sidecar never became ready");
+            assert!(Instant::now() < deadline, "/readyz never became {ready}");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -305,26 +305,28 @@ async fn restarted_worker_gets_its_configs_back_at_an_unchanged_epoch() {
         worker.models() == [MODEL]
     })
     .await;
-    sidecar.wait_until_ready().await;
+    sidecar.wait_until_ready(true).await;
 
     worker.kill().await;
+    sidecar.wait_until_ready(false).await;
     worker.boot();
     let elapsed = wait_for("the restarted worker has the configs", || {
         worker.models() == [MODEL]
     })
     .await;
     eprintln!("configs restored {elapsed:?} after the worker came back");
-    sidecar.wait_until_ready().await;
+    sidecar.wait_until_ready(true).await;
 
     // sie-config may be down when the worker restarts.
     worker.kill().await;
+    sidecar.wait_until_ready(false).await;
     drop(config);
     worker.boot();
     wait_for("the configs are restored without sie-config", || {
         worker.models() == [MODEL]
     })
     .await;
-    sidecar.wait_until_ready().await;
+    sidecar.wait_until_ready(true).await;
 }
 
 #[tokio::test]
@@ -409,7 +411,7 @@ async fn restore_covers_the_export_later_deltas_and_pins() {
 }
 
 #[tokio::test]
-async fn delta_reaching_a_replaced_worker_first_does_not_hide_the_loss() {
+async fn delta_reaching_a_replaced_worker_first_is_applied_on_top_of_its_lost_configs() {
     let dir = socket_dir();
     let socket = dir.path().join("ipc.sock");
     let mut worker = FakeWorker::start(socket.clone(), true);
@@ -419,10 +421,34 @@ async fn delta_reaching_a_replaced_worker_first_does_not_hide_the_loss() {
     worker.kill().await;
     worker.boot();
     pool.apply_model_config(delta("b")).await.unwrap();
-    assert_eq!(pool.ready_child_count(), 0, "ready without its configs");
+    assert_eq!(worker.models(), ["a", "b"]);
+    assert_eq!(pool.ready_child_count(), 1);
 
+    worker.kill().await;
+    worker.boot();
+    pool.ping_all(0.0).await;
     pool.restore_replaced_children().await;
-    assert_eq!(worker.models(), ["a"]);
+    assert_eq!(worker.models(), ["a", "b"]);
+}
+
+#[tokio::test]
+async fn full_export_recovers_a_worker_whose_restored_hash_differs() {
+    let dir = socket_dir();
+    let socket = dir.path().join("ipc.sock");
+    let mut worker = FakeWorker::start(socket.clone(), true);
+    worker.registry.lock().unwrap().salt = "old".into();
+    let pool = pool(&[socket]);
+    pool.replace_model_configs(export(&["a"])).await.unwrap();
+
+    worker.kill().await;
+    worker.boot();
+    pool.ping_all(0.0).await;
+    pool.restore_replaced_children().await;
+    assert_eq!(pool.ready_child_count(), 0);
+    assert!(pool.needs_full_export());
+
+    pool.replace_model_configs(export(&["a"])).await.unwrap();
+    assert!(!pool.needs_full_export());
     assert_eq!(pool.ready_child_count(), 1);
 }
 

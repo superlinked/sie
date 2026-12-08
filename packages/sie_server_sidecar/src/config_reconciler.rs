@@ -445,7 +445,8 @@ pub fn spawn(
                         &remote,
                         &last_bundle_config_hashes_hash,
                         full_export_due,
-                    ) else {
+                    )
+                    .or_else(|| ipc.needs_full_export().then_some("restore_mismatch")) else {
                         debug!(
                             local_epoch,
                             remote_epoch,
