@@ -35,6 +35,8 @@ MAX_PHONEMES = 510
 #: many, separated by a space. Words, numbers, URLs and addresses stay below it.
 MAX_RUN_PIECES = 32
 _RUN = re.compile(r"[^ ]+")
+#: misaki's ``LINK_REGEX``: ``[text](feature)`` sets a word's stress or phonemes.
+_LINK = re.compile(r"\[([^\]]+)\]\(([^\)]*)\)")
 _WATERFALL = ("!.?…", ":;", ",—")
 _BUMPS = (")", "”")
 _NUMBER_TOO_LONG = "text has a number too long to read aloud; separate long runs of digits with spaces"
@@ -134,8 +136,12 @@ def break_long_runs(text: str, subtokenize: Callable[[str], list[str]]) -> str:
 
     ``subtokenize`` is misaki's ``en.subtokenize``. A space only ever goes between
     two of its sub-tokens, never inside a word or a number, and text without such
-    a run is returned unchanged.
+    a run is returned unchanged. A space never goes between the ``]`` and the end
+    of a misaki link's ``(feature)``, so the link is still read as one; the group
+    is then cut at the first sub-token after it.
     """
+    # Positions where a space would break a link: after its "]" up to its ")".
+    no_cut = {at for link in _LINK.finditer(text) for at in range(link.end(1) + 1, link.end())}
 
     def split(match: re.Match[str]) -> str:
         run = match.group()
@@ -143,13 +149,15 @@ def break_long_runs(text: str, subtokenize: Callable[[str], list[str]]) -> str:
         if len(pieces) <= MAX_RUN_PIECES:
             return run
         groups: list[str] = []
-        start = cursor = 0
-        for index, piece in enumerate(pieces):
+        start = cursor = count = 0
+        for piece in pieces:
             # Sub-tokens come in order; at most an isolated quote mark falls between two.
             at = run.find(piece, cursor)
-            if index and index % MAX_RUN_PIECES == 0:
+            if count >= MAX_RUN_PIECES and match.start() + at not in no_cut:
                 groups.append(run[start:at])
                 start = at
+                count = 0
+            count += 1
             cursor = at + len(piece)
         groups.append(run[start:])
         return " ".join(groups)

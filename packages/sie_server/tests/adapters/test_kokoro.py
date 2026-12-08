@@ -940,6 +940,26 @@ def test_a_longer_run_is_split_between_sub_tokens() -> None:
 
 
 @pytest.mark.parametrize(
+    ("text", "link_text", "feature"),
+    [
+        # The 32nd sub-token is "]" and the 33rd "(": the link is not cut before its "(".
+        ("[" + "a1" * 15 + "](https://example.com)", "a1" * 15, None),
+        ("[docs](https://host/" + "a/" * 40 + ")", "docs", None),
+        ("%" * 20 + "[" + "a1" * 40 + "](/ab/)" + "%" * 40, "a1" * 40, "/ab"),
+    ],
+    ids=["link-at-limit", "long-target", "long-link-text"],
+)
+def test_a_split_keeps_misaki_links(text: str, link_text: str, feature: str | None) -> None:
+    split = kokoro_pipeline.break_long_runs(text, misaki_en.subtokenize)
+
+    assert split.replace(" ", "") == text
+    _, tokens, features = misaki_en.G2P.preprocess(split)
+    linked = [index for index, token in enumerate(tokens) if token.replace(" ", "") == link_text]
+    assert len(linked) == 1
+    assert features.get(linked[0]) == feature
+
+
+@pytest.mark.parametrize(
     "text",
     [
         "Hello from Zorvexa, the speech model is warming up.",
