@@ -39,7 +39,9 @@ use crate::observability::metrics::{
 };
 use crate::types::model::FallbackTrigger;
 
-const PAYLOAD_OFFLOAD_THRESHOLD: usize = 1_024 * 1_024; // 1 MB
+/// The default NATS `max_payload`, 1 MiB, includes the message headers.
+const PAYLOAD_OFFLOAD_THRESHOLD: usize = 1_024 * 1_024 - HEADER_RESERVE;
+const HEADER_RESERVE: usize = 1_024;
 /// Public queue request contract. This is deliberately much larger than the
 /// worker's internal coalescing window while bounding per-request result/ACK
 /// state under the gateway's 16 MiB body limit.
@@ -1879,16 +1881,8 @@ fn monitor_publish_acks(
     items: Vec<PublishedWorkItem>,
     resend: Option<Resend>,
 ) -> DispatchDurability {
-    let mut unconfirmed = Vec::new();
-    for item in items {
-        if let (Some(message_id), true) = (item.message_id, resend.is_some()) {
-            unconfirmed.push(UnconfirmedItem {
-                index: item.index,
-                message_id,
-                payload: item.payload,
-            });
-        }
-    }
+    // Only a resend needs the payloads.
+    let items = if resend.is_some() { items } else { Vec::new() };
     DispatchDurability::from_future(async move {
         let (request_id, context) = (acks.request_id.clone(), acks.context);
         let collected = acks.finish(PUBLISH_ACK_COMPLETION_TIMEOUT).await;
@@ -1896,10 +1890,21 @@ fn monitor_publish_acks(
             return Ok(());
         };
         let error = publish_ack_error(context, error);
-        match resend {
-            Some(resend) if !collected.refused => {
-                let confirmed: HashSet<usize> = collected.confirmed.into_iter().collect();
-                unconfirmed.retain(|item| !confirmed.contains(&item.index));
+        let confirmed: HashSet<usize> = collected.confirmed.into_iter().collect();
+        // `None` if one of them has no id, because it cannot be resent.
+        let unconfirmed: Option<Vec<_>> = items
+            .into_iter()
+            .filter(|item| !confirmed.contains(&item.index))
+            .map(|item| {
+                Some(UnconfirmedItem {
+                    index: item.index,
+                    message_id: item.message_id?,
+                    payload: item.payload,
+                })
+            })
+            .collect();
+        match (resend, unconfirmed) {
+            (Some(resend), Some(unconfirmed)) if !collected.refused => {
                 resend.run(&request_id, context, unconfirmed, error).await
             }
             _ => Err(error),
@@ -8466,9 +8471,60 @@ mod tests {
         assert_eq!(parsed["key"], "value");
     }
 
+    #[tokio::test]
+    async fn a_resend_counts_its_payloads_and_needs_every_message_id() {
+        let client = async_nats::ConnectOptions::new()
+            .retry_on_initial_connect()
+            .connect("nats://127.0.0.1:1")
+            .await
+            .unwrap();
+        let publisher = WorkPublisher::new(
+            jetstream::new(client),
+            "router".to_string(),
+            Arc::new(crate::queue::payload_store::DisabledPayloadStore),
+            Duration::from_secs(60),
+            1024,
+            WorkStreamConfig {
+                max_age: Duration::from_secs(300),
+                storage: jetstream::stream::StorageType::File,
+                num_replicas: 3,
+            },
+        );
+        let target = PublishTarget::Pool {
+            pool: "default".to_string(),
+            machine_profile: "cpu".to_string(),
+            bundle: "default".to_string(),
+            model: "model".to_string(),
+        };
+        let items = vec![PublishedWorkItem {
+            index: 0,
+            message_id: None,
+            payload: Bytes::from_static(b"payload"),
+        }];
+        let owner = DeliveryOwner::new(1);
+        let resend = publisher
+            .resend(
+                &target,
+                target.subject(),
+                &items,
+                owner.share(),
+                Instant::now(),
+            )
+            .expect("resend");
+        let retrier = publisher.retrier.as_ref().unwrap();
+        assert!(retrier.retain(128 * 1024 * 1024 - 6).is_none());
+        assert!(retrier.retain(128 * 1024 * 1024 - 7).is_some());
+
+        let mut acks = PendingAcks::new("request", "test publish");
+        let lost = PublishError::new(async_nats::jetstream::context::PublishErrorKind::TimedOut);
+        acks.record((0, Err(lost)));
+        let outcome = monitor_publish_acks(acks, items, Some(resend)).wait().await;
+        assert!(outcome.is_err());
+    }
+
     #[test]
     fn test_payload_offload_threshold() {
-        assert_eq!(PAYLOAD_OFFLOAD_THRESHOLD, 1_048_576);
+        assert_eq!(PAYLOAD_OFFLOAD_THRESHOLD, 1_047_552);
     }
 
     // --- B4: decode-side classification (`inbox_work_for_payload`) ---

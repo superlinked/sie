@@ -796,7 +796,8 @@ async fn run_sse_driver_with_lifecycle(
                 was_direct_dispatched,
                 republished_for_first_chunk,
                 single_consumer_lane_at_dispatch,
-                || publisher.claim_first_chunk_pool_republish(&request_id),
+                publisher.as_ref(),
+                &request_id,
             );
             if deadline_action == crate::handlers::proxy::FirstChunkDeadlineAction::RepublishToPool
             {
@@ -1941,6 +1942,7 @@ mod tests {
             cancels: AtomicUsize,
             plain_drops: AtomicUsize,
             disconnect_drops: AtomicUsize,
+            pub(super) republishes: AtomicUsize,
         }
 
         #[async_trait::async_trait]
@@ -2022,7 +2024,16 @@ mod tests {
                 _request_id: &str,
                 _reason: &'static str,
             ) -> Result<bool, String> {
+                self.republishes.fetch_add(1, Ordering::Relaxed);
                 Ok(false)
+            }
+
+            fn supports_first_chunk_pool_republish(&self) -> bool {
+                true
+            }
+
+            fn claim_first_chunk_pool_republish(&self, _request_id: &str) -> bool {
+                false
             }
 
             async fn republish_pending_result_to_pool(
@@ -2683,6 +2694,60 @@ mod tests {
             assert_eq!(done, "[DONE]");
             assert!(event_rx.recv().await.is_none());
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_generation_that_cannot_be_claimed_keeps_its_attempt_until_the_overall_deadline() {
+        use crate::queue::streaming::StreamCollector;
+        use crate::state::demand_tracker::PhysicalLaneCatalog;
+
+        let recorder = Arc::new(client_disconnect_grace::TeardownRecorder::default());
+        let lane = ["default"; 3].map(String::from);
+        let catalog = PhysicalLaneCatalog::try_from_raw([lane.into()]).expect("catalog");
+        let demand_tracker = Arc::new(DemandTracker::new(catalog));
+        let physical_lane = demand_tracker
+            .resolve_lane("default", "default", "default")
+            .expect("lane");
+        let (collector_tx, _collector_rx) = tokio::sync::oneshot::channel();
+        let mut collector =
+            StreamCollector::new(collector_tx, "model".to_string(), "default".to_string());
+        let (_outcome_tx, outcome_rx) = tokio::sync::oneshot::channel();
+        let (durability_tx, durability_completion) = tokio::sync::oneshot::channel();
+        durability_tx.send(Ok(())).expect("send durability result");
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(8);
+        let started = tokio::time::Instant::now();
+
+        run_sse_driver(SseDriverArgs {
+            first_output: None,
+            local_serving_model: None,
+            event_tx,
+            chunk_rx: collector.install_chunk_tap(),
+            outcome_rx,
+            durability_completion,
+            publisher: recorder.clone(),
+            demand_tracker,
+            physical_lane,
+            request_id: "req-resent".to_string(),
+            model: "model".to_string(),
+            pool: "default".to_string(),
+            bundle: "default".to_string(),
+            gpu: "default".to_string(),
+            endpoint: SseEndpoint::Generate,
+            stream_chat_id: "chatcmpl-resent".to_string(),
+            created: 1,
+            first_chunk_timeout: Duration::from_secs(1),
+            inter_chunk_timeout: Duration::from_secs(1),
+            overall_timeout: Duration::from_secs(10),
+            was_direct_dispatched: true,
+            pool_fallback_lane_worker_count: 2,
+        })
+        .await;
+
+        assert!(started.elapsed() >= Duration::from_secs(10));
+        let republishes = recorder
+            .republishes
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(republishes, 0);
     }
 
     #[tokio::test]

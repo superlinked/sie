@@ -17,9 +17,10 @@ use async_nats::jetstream::stream::StorageType;
 use futures_util::StreamExt;
 use sie_gateway::nats::manager::NatsManager;
 use sie_gateway::queue::dispatch::{WorkDispatcher, WorkDispatcherExt};
-use sie_gateway::queue::payload_store::DisabledPayloadStore;
+use sie_gateway::queue::payload_store::{DisabledPayloadStore, PayloadStore};
 use sie_gateway::queue::publisher::{
-    GenerateInput, GenerateParams, PublishTarget, WorkParams, WorkPublisher, WorkStreamConfig,
+    GenerateInput, GenerateParams, PublishTarget, WorkParams, WorkPublisher, WorkResult,
+    WorkStreamConfig,
 };
 use sie_gateway::queue::streaming::StreamOutcome;
 use sie_gateway::state::config_epoch::ConfigEpoch;
@@ -42,19 +43,20 @@ const STREAM_AGE: Duration = Duration::from_secs(6);
 /// replaced its connection (8 s).
 const FALLBACK_DELAY: Duration = Duration::from_millis(6500);
 
-struct Cluster {
-    servers: Vec<Child>,
-    ports: Vec<u16>,
-    _dir: tempfile::TempDir,
+/// A running `nats-server`, stopped on drop.
+struct Server(Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
-impl Drop for Cluster {
-    fn drop(&mut self) {
-        for server in &mut self.servers {
-            let _ = server.kill();
-            let _ = server.wait();
-        }
-    }
+struct Cluster {
+    servers: Vec<Server>,
+    ports: Vec<u16>,
+    _dir: tempfile::TempDir,
 }
 
 /// Ports below the range that the system assigns to other connections, so that
@@ -109,7 +111,7 @@ impl Cluster {
             .map(|index| {
                 let log = std::fs::File::create(dir.path().join(format!("n{index}.log")))
                     .expect("log file");
-                Command::new(&binary)
+                let server = Command::new(&binary)
                     .args(["-js", "-a", "127.0.0.1"])
                     .args([
                         "-n",
@@ -124,8 +126,8 @@ impl Cluster {
                     .arg(dir.path().join(format!("n{index}")))
                     .stdout(Stdio::null())
                     .stderr(log)
-                    .spawn()
-                    .expect("start nats-server")
+                    .spawn();
+                Server(server.expect("start nats-server"))
             })
             .collect();
         let cluster = Self {
@@ -155,7 +157,7 @@ impl Cluster {
 
     fn signal(&self, server: usize, signal: &str) {
         let status = Command::new("kill")
-            .args([signal, &self.servers[server].id().to_string()])
+            .args([signal, &self.servers[server].0.id().to_string()])
             .status()
             .expect("run kill");
         assert!(status.success());
@@ -288,7 +290,13 @@ async fn start_publisher(url: &str, num_replicas: usize) -> (Arc<NatsManager>, A
     manager.connect().await.expect("gateway connect");
     let client = manager.get_client().await.expect("gateway client");
     // `connect` returns before the connection is established.
+    let started = Instant::now();
     while client.connection_state() != async_nats::connection::State::Connected {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the gateway did not connect to {url}: {}",
+            client.connection_state()
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let publisher = Arc::new(WorkPublisher::new(
@@ -340,11 +348,11 @@ async fn publish(
     publish_items(publisher, target, 1).await
 }
 
-fn generate_params() -> WorkParams {
+fn generate_params(prompt: &str) -> WorkParams {
     WorkParams {
         generate: Some(GenerateParams {
             input: GenerateInput::Prompt {
-                prompt: "hello".to_string(),
+                prompt: prompt.to_string(),
             },
             max_new_tokens: 4,
             ..Default::default()
@@ -523,7 +531,7 @@ async fn a_resent_generation_is_not_republished_to_the_pool() {
     tokio::time::sleep(STREAM_AGE).await;
     let proxy = ServiceProxy::start(&cluster).await;
     let (_manager, publisher) = start_publisher(&proxy.url, 3).await;
-    let params = generate_params();
+    let params = generate_params("hello");
     let dispatcher: Arc<dyn WorkDispatcher> = publisher.clone();
 
     for (muted, may_republish) in [(false, true), (true, false)] {
@@ -643,10 +651,15 @@ async fn large_requests_do_not_block_each_other_when_they_are_resent() {
 /// How long the gateway waits for an acknowledgement from a scripted stream.
 const SCRIPTED_ACK_TIMEOUT: Duration = Duration::from_secs(1);
 
+const LONG_AGO: &str = "2026-01-01T00:00:00Z";
+const DEFAULT_WINDOW: Duration = Duration::from_secs(120);
+
 #[derive(Clone, Copy)]
 enum Answer {
     Stored,
     Lost,
+    /// Only the first item of a request is stored.
+    FirstStored,
     Full,
 }
 
@@ -654,26 +667,34 @@ struct Script {
     to_worker_stream: Answer,
     to_pool_stream: Answer,
     has_leader: bool,
+    /// Of the worker's stream. The pool's stream is always safe.
     created: String,
     duplicate_window: Duration,
     /// The message id of every copy sent to the worker's stream.
     copies: Vec<String>,
+    last_payload: usize,
+}
+
+struct AcceptingPayloadStore;
+
+#[async_trait::async_trait]
+impl PayloadStore for AcceptingPayloadStore {
+    async fn put(&self, key: &str, _data: &[u8]) -> Result<String, String> {
+        Ok(key.to_string())
+    }
+
+    async fn delete(&self, _key: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Plays the work streams on a NATS server without JetStream, so that a test
 /// decides what they answer and sees every copy of an item.
 struct ScriptedStreams {
-    server: Child,
+    _server: Server,
     script: Arc<Mutex<Script>>,
     client: async_nats::Client,
     publisher: Arc<WorkPublisher>,
-}
-
-impl Drop for ScriptedStreams {
-    fn drop(&mut self) {
-        let _ = self.server.kill();
-        let _ = self.server.wait();
-    }
 }
 
 impl ScriptedStreams {
@@ -684,16 +705,17 @@ impl ScriptedStreams {
         let server = Command::new(binary)
             .args(["-a", "127.0.0.1", "-p", &port.to_string()])
             .stderr(Stdio::null())
-            .spawn()
-            .expect("start nats-server");
+            .spawn();
+        let server = Server(server.expect("start nats-server"));
         let client = connect(port).await;
         let script = Arc::new(Mutex::new(Script {
             to_worker_stream: Answer::Lost,
             to_pool_stream: Answer::Stored,
             has_leader: true,
-            created: "2026-01-01T00:00:00Z".to_string(),
-            duplicate_window: Duration::from_secs(120),
+            created: LONG_AGO.to_string(),
+            duplicate_window: DEFAULT_WINDOW,
             copies: Vec::new(),
+            last_payload: 0,
         }));
         let mut infos = client.subscribe("scripted.STREAM.INFO.*").await.unwrap();
         let mut work = client.subscribe("sie.work.>").await.unwrap();
@@ -703,7 +725,8 @@ impl ScriptedStreams {
             loop {
                 let (message, answer) = tokio::select! {
                     Some(message) = infos.next() => {
-                        let answer = shared.lock().unwrap().info();
+                        let is_worker_stream = message.subject.ends_with(WORKER_STREAM);
+                        let answer = shared.lock().unwrap().info(is_worker_stream);
                         (message, Some(answer))
                     }
                     Some(message) = work.next() => {
@@ -723,7 +746,7 @@ impl ScriptedStreams {
         let publisher = Arc::new(WorkPublisher::new(
             context,
             "gateway".to_string(),
-            Arc::new(DisabledPayloadStore),
+            Arc::new(AcceptingPayloadStore),
             request_timeout,
             100_000,
             WorkStreamConfig {
@@ -734,7 +757,7 @@ impl ScriptedStreams {
         ));
         publisher.start_inbox_subscription(&gateway).await.unwrap();
         Some(Self {
-            server,
+            _server: server,
             script,
             client,
             publisher,
@@ -745,7 +768,11 @@ impl ScriptedStreams {
         change(&mut self.script.lock().unwrap());
     }
 
-    async fn generate(&self) -> Sent {
+    async fn generate(&self) -> Sent<StreamOutcome> {
+        self.generate_from("hello").await
+    }
+
+    async fn generate_from(&self, prompt: &str) -> Sent<StreamOutcome> {
         let (request_id, outcome, _, durability) = self
             .publisher
             .publish_generate_streaming(
@@ -753,7 +780,7 @@ impl ScriptedStreams {
                 "model",
                 "engine",
                 "",
-                &generate_params(),
+                &generate_params(prompt),
                 POOL,
             )
             .await
@@ -764,6 +791,38 @@ impl ScriptedStreams {
             _outcome: outcome,
         };
         self.wait_for_copies(1).await;
+        sent
+    }
+
+    /// Send a request with these texts to the "encode" or "score" endpoint.
+    async fn publish(&self, endpoint: &str, texts: &[&str]) -> Sent<Vec<WorkResult>> {
+        let item = |text: &str| rmpv::Value::Map(vec![("text".into(), text.into())]);
+        let params = WorkParams {
+            query_item: (endpoint == "score").then(|| item("query")),
+            ..Default::default()
+        };
+        let publisher = &self.publisher;
+        let (request_id, outcome, durability) = publisher
+            .publish_work(
+                worker_target(),
+                POOL,
+                endpoint,
+                "model",
+                "model",
+                "engine",
+                "",
+                texts.iter().copied().map(item).collect(),
+                &params,
+            )
+            .await
+            .expect("publish");
+        let sent = Sent {
+            request_id,
+            confirmed: tokio::spawn(durability.wait()),
+            _outcome: outcome,
+        };
+        let items = if endpoint == "score" { 1 } else { texts.len() };
+        self.wait_for_copies(items).await;
         sent
     }
 
@@ -787,6 +846,13 @@ impl ScriptedStreams {
         self.client.flush().await.unwrap();
     }
 
+    async fn assert_only_second_item_resent(&self, request_id: &str) {
+        let mut copies = self.copies().await;
+        copies.sort();
+        let [first, second] = [0, 1].map(|index| format!("{request_id}.{index}"));
+        assert_eq!(copies, [first, second.clone(), second]);
+    }
+
     /// Every copy sent until now, including one that is still on its way.
     async fn copies(&self) -> Vec<String> {
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -795,16 +861,32 @@ impl ScriptedStreams {
 }
 
 impl Script {
-    fn info(&self) -> serde_json::Value {
+    fn info(&self, is_worker_stream: bool) -> serde_json::Value {
+        let (name, subject, created, window) = if is_worker_stream {
+            let created = self.created.as_str();
+            (
+                WORKER_STREAM,
+                "sie.work.*.*.*.*.w1",
+                created,
+                self.duplicate_window,
+            )
+        } else {
+            (
+                POOL_STREAM,
+                "sie.work.default.*.*.*",
+                LONG_AGO,
+                DEFAULT_WINDOW,
+            )
+        };
         serde_json::json!({
             "config": {
-                "name": POOL_STREAM, "subjects": ["sie.work.default.*.*.*"],
+                "name": name, "subjects": [subject],
                 "retention": "workqueue", "max_consumers": -1, "max_msgs": 100_000,
                 "max_bytes": -1, "discard": "new", "max_age": 300_000_000_000_u64,
                 "storage": "file", "num_replicas": 3,
-                "duplicate_window": self.duplicate_window.as_nanos() as u64
+                "duplicate_window": window.as_nanos() as u64
             },
-            "created": self.created,
+            "created": created,
             "state": {
                 "messages": 0, "bytes": 0, "first_seq": 0, "last_seq": 0,
                 "first_ts": "0001-01-01T00:00:00Z", "last_ts": "0001-01-01T00:00:00Z",
@@ -818,14 +900,20 @@ impl Script {
         let answer = if message.subject.ends_with(".w1") {
             let headers = message.headers.as_ref().expect("headers");
             let id = headers.get(async_nats::header::NATS_MESSAGE_ID);
-            self.copies.push(id.expect("message id").to_string());
-            self.to_worker_stream
+            let id = id.expect("message id").to_string();
+            self.last_payload = message.payload.len();
+            let answer = match self.to_worker_stream {
+                Answer::FirstStored if id.ends_with(".0") => Answer::Stored,
+                answer => answer,
+            };
+            self.copies.push(id);
+            answer
         } else {
             self.to_pool_stream
         };
         match answer {
             Answer::Stored => Some(serde_json::json!({"stream": "test", "seq": 1})),
-            Answer::Lost => None,
+            Answer::Lost | Answer::FirstStored => None,
             Answer::Full => Some(serde_json::json!({"error": {
                 "code": 503, "err_code": 10077, "description": "maximum messages exceeded"
             }})),
@@ -833,13 +921,13 @@ impl Script {
     }
 }
 
-struct Sent {
+struct Sent<T> {
     request_id: String,
     confirmed: tokio::task::JoinHandle<Result<(), String>>,
-    _outcome: tokio::sync::oneshot::Receiver<StreamOutcome>,
+    _outcome: tokio::sync::oneshot::Receiver<T>,
 }
 
-impl Sent {
+impl<T> Sent<T> {
     async fn confirmed(self) -> Result<(), String> {
         self.confirmed.await.expect("monitor")
     }
@@ -858,9 +946,19 @@ async fn work_is_resent_only_to_a_stream_that_must_still_know_it() {
     sent.confirmed().await.expect("resent");
     assert_eq!(streams.copies().await, [id.clone(), id]);
 
+    streams.script(|script| {
+        script.copies.clear();
+        script.to_worker_stream = Answer::Lost;
+    });
+    let sent = streams.publish("score", &["a", "b"]).await;
+    streams.script(|script| script.to_worker_stream = Answer::Stored);
+    let id = format!("{}.0", sent.request_id);
+    sent.confirmed().await.expect("resent");
+    assert_eq!(streams.copies().await, [id.clone(), id]);
+
     let short_window = |script: &mut Script| script.duplicate_window = Duration::from_secs(60);
     let replaced = |script: &mut Script| {
-        script.duplicate_window = Duration::from_secs(120);
+        script.duplicate_window = DEFAULT_WINDOW;
         script.created = "2999-01-01T00:00:00Z".to_string();
     };
     for make_unsafe in [short_window as fn(&mut Script), replaced] {
@@ -952,24 +1050,8 @@ async fn work_that_a_worker_answered_is_not_resent() {
     assert_eq!(streams.copies().await.len(), 1);
 
     streams.script(|script| script.copies.clear());
-    let item = rmpv::Value::Map(vec![("text".into(), "hello".into())]);
-    let publisher = &streams.publisher;
-    let (request_id, _result, durability) = publisher
-        .publish_work(
-            worker_target(),
-            POOL,
-            "encode",
-            "model",
-            "model",
-            "engine",
-            "",
-            vec![item; 2],
-            &WorkParams::default(),
-        )
-        .await
-        .expect("publish");
-    let confirmed = tokio::spawn(durability.wait());
-    streams.wait_for_copies(2).await;
+    let sent = streams.publish("encode", &["a", "b"]).await;
+    let request_id = sent.request_id.clone();
     streams
         .reply(serde_json::json!({
             "work_item_id": format!("{request_id}.0"), "request_id": request_id,
@@ -977,11 +1059,53 @@ async fn work_that_a_worker_answered_is_not_resent() {
         }))
         .await;
     streams.script(|script| script.to_worker_stream = Answer::Stored);
-    confirmed.await.unwrap().expect("the other item is resent");
-    let mut copies = streams.copies().await;
-    copies.sort();
-    let [answered, other] = [0, 1].map(|index| format!("{request_id}.{index}"));
-    assert_eq!(copies, [answered, other.clone(), other]);
+    sent.confirmed().await.expect("the other item is resent");
+    streams.assert_only_second_item_resent(&request_id).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn confirmed_work_is_not_resent() {
+    let Some(streams) = ScriptedStreams::start(REQUEST_TIMEOUT).await else {
+        return;
+    };
+    streams.script(|script| script.to_worker_stream = Answer::FirstStored);
+    let sent = streams.publish("encode", &["a", "b"]).await;
+    let request_id = sent.request_id.clone();
+    streams.script(|script| script.to_worker_stream = Answer::Stored);
+    sent.confirmed().await.expect("the other item is resent");
+    streams.assert_only_second_item_resent(&request_id).await;
+}
+
+/// NATS counts the message id towards its limit of 1 MiB per message.
+#[tokio::test(flavor = "multi_thread")]
+async fn work_of_any_size_up_to_the_nats_limit_is_accepted() {
+    const NATS_LIMIT: usize = 1024 * 1024;
+    const LARGEST_INLINE: usize = NATS_LIMIT - 1024;
+    const PROBE: usize = 100_000;
+    let Some(streams) = ScriptedStreams::start(REQUEST_TIMEOUT).await else {
+        return;
+    };
+    streams.script(|script| script.to_worker_stream = Answer::Stored);
+    for endpoint in ["encode", "score", "generate"] {
+        let send = async |text_bytes: usize| {
+            streams.script(|script| script.copies.clear());
+            let text = "x".repeat(text_bytes);
+            if endpoint == "generate" {
+                let sent = streams.generate_from(&text).await;
+                sent.confirmed().await.expect("accepted");
+            } else {
+                let sent = streams.publish(endpoint, &[&text]).await;
+                sent.confirmed().await.expect("accepted");
+            }
+            streams.script.lock().unwrap().last_payload
+        };
+        let envelope = send(PROBE).await - PROBE;
+        assert_eq!(send(LARGEST_INLINE - envelope).await, LARGEST_INLINE);
+        for size in [LARGEST_INLINE + 1, NATS_LIMIT] {
+            let sent = send(size - envelope).await;
+            assert!(sent < PROBE, "{endpoint}: {size} bytes are offloaded");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

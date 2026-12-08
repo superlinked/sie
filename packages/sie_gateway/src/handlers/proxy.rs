@@ -139,7 +139,7 @@ pub fn compat_request_body_limit(_path: &str) -> usize {
 ///    computes `payload × 3 + 4 KiB` and checks the PRODUCT against the 64 MiB
 ///    limit, so the payload it authorises is ~21.3 MiB, not 64 MiB.
 /// 2. The rail is not even on this path. Embedding item results are ~4 KiB, far
-///    under `PAYLOAD_OFFLOAD_THRESHOLD` (1 MiB), so they never chunk. The
+///    under `PAYLOAD_OFFLOAD_THRESHOLD` (just under 1 MiB), so they never chunk. The
 ///    per-request number is also only safe because of a process-wide budget that
 ///    has no analogue here — nothing counts the compat wrapper's allocation.
 ///
@@ -5751,13 +5751,14 @@ pub(crate) fn first_chunk_deadline_action(
     was_direct_dispatched: bool,
     republish_already_attempted: bool,
     single_consumer_lane_at_dispatch: bool,
-    claim_republish: impl FnOnce() -> bool,
+    dispatcher: &dyn WorkDispatcher,
+    request_id: &str,
 ) -> FirstChunkDeadlineAction {
     if !supports_pool_republish {
         return FirstChunkDeadlineAction::WaitForOverall;
     }
     if was_direct_dispatched && !republish_already_attempted && !single_consumer_lane_at_dispatch {
-        return if claim_republish() {
+        return if dispatcher.claim_first_chunk_pool_republish(request_id) {
             FirstChunkDeadlineAction::RepublishToPool
         } else {
             FirstChunkDeadlineAction::WaitForOverall
@@ -6070,7 +6071,8 @@ pub(crate) async fn run_streaming_generate(
                 was_direct_dispatched,
                 republished_for_first_chunk,
                 single_consumer_lane_at_dispatch,
-                || work_publisher.claim_first_chunk_pool_republish(&request_id),
+                work_publisher.as_ref(),
+                &request_id,
             );
             if deadline_action == FirstChunkDeadlineAction::RepublishToPool {
                 republished_for_first_chunk = true;
@@ -16756,6 +16758,10 @@ mod tests {
             unreachable!("abandonment guard test does not republish")
         }
 
+        fn claim_first_chunk_pool_republish(&self, _request_id: &str) -> bool {
+            !self.claimed.swap(true, Ordering::AcqRel)
+        }
+
         fn drop_pending_stream(&self, _request_id: &str) {}
 
         fn pending_generation_snapshot(&self) -> PendingGenerationSnapshot {
@@ -16788,11 +16794,25 @@ mod tests {
     #[test]
     fn enabled_first_chunk_capability_preserves_initial_republish_and_pool_timeout_decisions() {
         assert_eq!(
-            first_chunk_deadline_action(true, true, false, false, || true),
+            first_chunk_deadline_action(
+                true,
+                true,
+                false,
+                false,
+                &AbandonmentProbe::default(),
+                "r"
+            ),
             FirstChunkDeadlineAction::RepublishToPool
         );
         assert_eq!(
-            first_chunk_deadline_action(true, false, false, false, || unreachable!()),
+            first_chunk_deadline_action(
+                true,
+                false,
+                false,
+                false,
+                &AbandonmentProbe::default(),
+                "r"
+            ),
             FirstChunkDeadlineAction::SurfaceTimeout
         );
     }
@@ -16800,15 +16820,17 @@ mod tests {
     #[test]
     fn enabled_first_chunk_capability_waits_for_overall_on_single_consumer_lane() {
         assert_eq!(
-            first_chunk_deadline_action(true, true, false, true, || unreachable!()),
+            first_chunk_deadline_action(true, true, false, true, &AbandonmentProbe::default(), "r"),
             FirstChunkDeadlineAction::WaitForOverall
         );
     }
 
     #[test]
     fn a_generation_that_cannot_be_claimed_waits_for_overall_without_cancel() {
+        let claimed = AbandonmentProbe::default();
+        claimed.claimed.store(true, Ordering::Relaxed);
         assert_eq!(
-            first_chunk_deadline_action(true, true, false, false, || false),
+            first_chunk_deadline_action(true, true, false, false, &claimed, "r"),
             FirstChunkDeadlineAction::WaitForOverall
         );
     }
@@ -16816,7 +16838,7 @@ mod tests {
     #[test]
     fn enabled_first_chunk_capability_surfaces_after_republish_was_already_attempted() {
         assert_eq!(
-            first_chunk_deadline_action(true, true, true, false, || unreachable!()),
+            first_chunk_deadline_action(true, true, true, false, &AbandonmentProbe::default(), "r"),
             FirstChunkDeadlineAction::SurfaceTimeout
         );
     }
@@ -16830,7 +16852,8 @@ mod tests {
                     was_direct_dispatched,
                     false,
                     false,
-                    || unreachable!()
+                    &AbandonmentProbe::default(),
+                    "r"
                 ),
                 FirstChunkDeadlineAction::WaitForOverall
             );
