@@ -760,6 +760,8 @@ adapter_options:
     max_forward_tokens: 2048
     lora_paths:
       support: acme/support-lora
+      legal: acme/legal-lora
+    preload_loras: [support]
     lora_rank: 8
 ```
 
@@ -799,6 +801,14 @@ stands. Slots
 require `linear: fp8_triton` and plain PEFT LoRA weights of
 rank `lora_rank`, without DoRA, rsLoRA, rank or alpha patterns, saved
 modules, bias, or activated-LoRA invocation tokens.
+
+An adapter loads on the first request that selects it, which is answered with
+HTTP 503 `LORA_LOADING`, also after a worker restart. `preload_loras` names the
+adapters that load with the model instead and are never evicted. Unlike on
+SGLang, leaving it out preloads none, so `lora_paths` may declare adapters whose
+weights do not exist yet. If a named adapter cannot be loaded, the model does
+not load. The preloads may not exceed `max_loaded_loras`, and must leave a slot
+free when `lora_paths` declares other adapters.
 
 ### GLiNER2.5 entity extraction
 

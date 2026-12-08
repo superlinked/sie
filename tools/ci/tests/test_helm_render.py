@@ -3639,6 +3639,100 @@ def test_the_sidecar_gateway_key_is_reserved_while_the_chart_wires_it(tmp_path: 
     assert env_entries(docs, "SIE_GATEWAY_API_KEY") == {L4_SIDECAR: "override"}
 
 
+GATEWAY_TOKEN_LIST = {"name": "gateway-tokens", "key": "SIE_AUTH_TOKEN"}
+GATEWAY_TOKEN_LIST_AUTH = {"auth": {"mode": "token", "tokenSecretName": "gateway-tokens"}}
+
+
+def sidecar_token_values(token: dict | None, **sidecar: object) -> dict:
+    common = {"workerSidecar": {"gatewayToken": token, **sidecar}}
+    pools = {"l4": {"enabled": True}, "cpu": {"enabled": True}}
+    return {"gateway": GATEWAY_TOKEN_LIST_AUTH, "workers": {"common": common, "pools": pools}}
+
+
+@pytest.mark.parametrize("token", [None, {}], ids=["predating", "default"])
+def test_the_sidecars_present_the_gateway_client_tokens_without_their_own_secret(
+    tmp_path: Path, token: dict | None
+) -> None:
+    docs = rendered_documents(tmp_path, sidecar_token_values(token))
+    assert env_entries(docs, "SIE_GATEWAY_API_KEY") == {
+        L4_SIDECAR: GATEWAY_TOKEN_LIST,
+        "sie-sie-cluster-worker-cpu-default/worker-sidecar": GATEWAY_TOKEN_LIST,
+    }
+
+
+@pytest.mark.parametrize(
+    ("token", "ref"),
+    [
+        ({"existingSecretName": "sidecar", "secretKey": "token"}, {"name": "sidecar", "key": "token"}),
+        ({"existingSecretName": " 123 ", "secretKey": " 456 "}, {"name": "123", "key": "456"}),
+        (
+            {"existingSecretName": "gateway-tokens", "secretKey": "sidecar"},
+            {"name": "gateway-tokens", "key": "sidecar"},
+        ),
+        ({"existingSecretName": "gateway-tokens", "secretKey": "SIE_AUTH_TOKEN"}, GATEWAY_TOKEN_LIST),
+    ],
+    ids=["own-secret", "trimmed-and-quoted", "own-key", "client-key"],
+)
+def test_the_sidecars_of_every_pool_present_their_own_gateway_token(tmp_path: Path, token: dict, ref: dict) -> None:
+    docs = rendered_documents(tmp_path, sidecar_token_values(token))
+    assert env_entries(docs, "SIE_GATEWAY_API_KEY") == {
+        L4_SIDECAR: ref,
+        "sie-sie-cluster-worker-cpu-default/worker-sidecar": ref,
+    }
+    assert env_entries(docs, "SIE_AUTH_TOKEN") == {GATEWAY: GATEWAY_TOKEN_LIST}
+
+
+@pytest.mark.parametrize(
+    ("token", "error"),
+    [
+        (
+            {"existingSecretName": "sidecar"},
+            "workers.common.workerSidecar.gatewayToken.secretKey is empty",
+        ),
+        (
+            {"existingSecretName": "sidecar", "secretKey": " "},
+            "workers.common.workerSidecar.gatewayToken.secretKey is empty",
+        ),
+        (
+            {"secretKey": "token"},
+            "workers.common.workerSidecar.gatewayToken.secretKey is set but existingSecretName is empty",
+        ),
+        (
+            {"existingSecretName": " ", "secretKey": "token"},
+            "workers.common.workerSidecar.gatewayToken.secretKey is set but existingSecretName is empty",
+        ),
+        (
+            {"existingSecretName": "sidecar #x", "secretKey": "token"},
+            "workers.common.workerSidecar.gatewayToken.existingSecretName must name a Kubernetes Secret",
+        ),
+        (
+            {"existingSecretName": "hf", "secretKey": "token"},
+            "The worker sidecar gateway token and the Hugging Face token are the same Secret key (hf/token)",
+        ),
+        (
+            {"existingSecretName": WORKER_TOKEN_SECRET, "secretKey": "SIE_AUTH_TOKEN"},
+            "The worker token and the worker sidecar gateway token are the same Secret key",
+        ),
+    ],
+    ids=["no-key", "blank-key", "no-name", "blank-name", "not-a-secret-name", "hugging-face", "worker-token"],
+)
+def test_an_invalid_sidecar_gateway_token_fails_the_render(tmp_path: Path, token: dict, error: str) -> None:
+    values = sidecar_token_values(token)
+    values["workers"]["common"]["hfCache"] = {"tokenSecret": "hf", "tokenSecretKey": "token"}
+    values["workers"]["auth"] = {"enabled": True}
+    assert error in render_error(tmp_path, values)
+
+
+@pytest.mark.parametrize("gateway", [{}, GATEWAY_TOKEN_LIST_AUTH], ids=["no-client-tokens", "client-tokens"])
+def test_the_sidecar_gateway_key_is_reserved_while_the_sidecars_have_their_own_token(
+    tmp_path: Path, gateway: dict
+) -> None:
+    token = {"existingSecretName": "sidecar", "secretKey": "token"}
+    extra_env = [{"name": "SIE_GATEWAY_API_KEY", "value": "override"}]
+    error = render_error(tmp_path, {**sidecar_token_values(token, extraEnv=extra_env), "gateway": gateway})
+    assert "workers.common.workerSidecar.extraEnv must not override chart-owned variable SIE_GATEWAY_API_KEY" in error
+
+
 MCP_TOKEN_AUTH = {"gateway": {"auth": {"mode": "token", "generateToken": True}}, "mcpEdge": {"enabled": True}}
 
 
