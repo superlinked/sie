@@ -13,8 +13,10 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import msgpack
 import pytest
+import safetensors
 import torch
 from fastapi import FastAPI
+from safetensors import safe_open
 from safetensors.torch import save_file
 from sie_server.adapters import _qwen3_5_fast as fast
 from sie_server.adapters.decision import qwen_label_token
@@ -32,6 +34,7 @@ from sie_server.queue_executor import QueueExecutor
 from sie_server.types.inputs import InvalidInputError, Item
 from sie_server.types.responses import ErrorCode
 from tokenizers import Tokenizer, models, pre_tokenizers
+from torch.utils._python_dispatch import TorchDispatchMode
 
 TEMPLATE = "Message: {text}\nLabel:"
 LABELS = {"spam": " SPAM", "harassment": " HARASS"}
@@ -702,6 +705,47 @@ def test_the_backbone_loads_from_the_causal_lm_and_the_multimodal_layouts(tmp_pa
         assert torch.equal(model.head, tensors["embed_tokens.weight"][[1, 2]].float())
         assert torch.equal(model.layers[0]["conv"], tensors["layers.0.linear_attn.conv1d.weight"].squeeze(1))
         assert torch.equal(model.layers[1]["o_proj"].weight, tensors["layers.1.self_attn.o_proj.weight"])
+
+
+def test_weights_are_read_from_disk_in_parts_before_they_are_copied_to_the_device(tmp_path, monkeypatch):
+    tensors = backbone_tensors()
+    save_backbone(tmp_path / "causal", "model.", tensors)
+    limit = tensors["embed_tokens.weight"][:2].nbytes
+    monkeypatch.setattr(fast, "_READ_BYTES", limit)
+    mapped, copied = [], []
+
+    class Handle:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def keys(self):
+            return self.handle.keys()
+
+        def get_tensor(self, key):
+            tensor = self.handle.get_tensor(key)
+            mapped.append(tensor)
+            return tensor
+
+    @contextlib.contextmanager
+    def recorded_open(*args):
+        with safe_open(*args) as handle:
+            yield Handle(handle)
+
+    class DeviceCopies(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            out = func(*args, **(kwargs or {}))
+            if isinstance(out, torch.Tensor) and out.is_meta:
+                copied.extend(arg for arg in args if isinstance(arg, torch.Tensor) and not arg.is_meta)
+            return out
+
+    monkeypatch.setattr(safetensors, "safe_open", recorded_open)
+    with DeviceCopies():
+        fast.Model(tmp_path / "causal", [1, 2], "meta", "bf16")
+
+    files = {tensor.untyped_storage().data_ptr() for tensor in mapped}
+    assert sum(tensor.nbytes for tensor in copied) == sum(tensor.nbytes for tensor in tensors.values())
+    assert not any(tensor.untyped_storage().data_ptr() in files for tensor in copied)
+    assert max(tensor.nbytes for tensor in copied) <= limit
 
 
 def test_a_graph_bucket_holds_a_one_token_row_behind_a_long_shared_prefix():
