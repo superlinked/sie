@@ -3759,14 +3759,21 @@ def test_a_null_field_in_the_sidecar_gateway_token_counts_as_absent(tmp_path: Pa
 
 @pytest.mark.parametrize("level", ["workers.pools.l4", "workers.pools.l4.bundles.default"])
 def test_a_sidecar_gateway_token_set_on_a_pool_or_bundle_fails_the_render(tmp_path: Path, level: str) -> None:
-    def values(token: dict | None) -> dict:
+    def values(token: object) -> dict:
         sidecar = {"workerSidecar": {"gatewayToken": token}}
         pool = {"bundles": {"default": sidecar}} if level.endswith("default") else sidecar
         return {"gateway": GATEWAY_TOKEN_LIST_AUTH, "workers": {"pools": {"l4": {"enabled": True, **pool}}}}
 
-    error = render_error(tmp_path, values({"existingSecretName": "sidecar", "secretKey": "token"}))
-    assert f"{level}.workerSidecar.gatewayToken is not consumed" in error
-    rendered_documents(tmp_path, values(None))
+    for token in ({"existingSecretName": "sidecar", "secretKey": "token"}, {"existingSecret": "sidecar"}, "sidecar"):
+        error = render_error(tmp_path, values(token))
+        assert f"{level}.workerSidecar.gatewayToken is not consumed" in error
+    for token in (
+        None,
+        {},
+        {"existingSecretName": "", "secretKey": ""},
+        {"existingSecretName": None, "secretKey": None},
+    ):
+        rendered_documents(tmp_path, values(token))
 
 
 HF_TOKEN_REF = {"name": "hf-token", "key": "token"}
@@ -3815,6 +3822,43 @@ def test_the_created_hugging_face_token_is_not_another_credential(
     assert result.returncode == 0, result.stderr
 
 
+CONTROL_TOKENS = {
+    "gateway-admin": ("gateway", "adminToken", "gateway admin token"),
+    "config-admin": ("config", "adminToken", "sie-config admin token"),
+    "config-read": ("config", "readToken", "sie-config read token"),
+}
+
+
+@pytest.mark.parametrize("source", ["created", "read", "created-and-read"])
+@pytest.mark.parametrize(("component", "setting", "name"), CONTROL_TOKENS.values(), ids=CONTROL_TOKENS)
+def test_a_hugging_face_token_is_not_the_gateway_admin_or_a_sie_config_token(
+    tmp_path: Path, component: str, setting: str, name: str, source: str
+) -> None:
+    def values(key: str) -> dict:
+        return {
+            component: {"auth": {f"{setting}SecretName": "hf-token", f"{setting}SecretKey": key}},
+            "hfToken": {"create": "created" in source, "value": "example"},
+            "workers": {
+                "common": {"hfCache": {"tokenSecret": "hf-token" if "read" in source else ""}},
+                **L4_POOL["workers"],
+            },
+        }
+
+    error = render_error(tmp_path, values(" token "))
+    assert f"The {name} and the Hugging Face token" in error
+    assert "are the same Secret key (hf-token/token), so worker containers that run model code" in error
+    rendered_documents(tmp_path, values("separate"))
+
+
+def test_the_created_hugging_face_token_renders_with_operator_admin_and_config_tokens(tmp_path: Path) -> None:
+    gateway = {"auth": {**GATEWAY_TOKEN_LIST_AUTH["auth"], "adminTokenSecretName": "gateway-admin"}}
+    config = {"auth": {"adminTokenSecretName": "config-admin", "readTokenSecretName": "config-read"}}
+    workers = {"common": {"hfCache": {"tokenSecret": "hf-token"}}, **L4_POOL["workers"]}
+    hf_token = {"create": True, "value": "example"}
+    docs = rendered_documents(tmp_path, {"gateway": gateway, "config": config, "workers": workers, "hfToken": hf_token})
+    assert env_entries(docs, "HF_TOKEN") == {L4_WORKER: HF_TOKEN_REF}
+
+
 @pytest.mark.parametrize("token_secret", ["", "hf-token", "other-hf-token"])
 def test_the_created_hugging_face_token_renders(tmp_path: Path, token_secret: str) -> None:
     workers = {"common": {"hfCache": {"tokenSecret": token_secret}}, **L4_POOL["workers"]}
@@ -3833,6 +3877,13 @@ def test_the_mcp_edge_needs_a_gateway_token_when_the_gateway_requires_one(tmp_pa
     assert "mcpEdge.enabled with gateway token auth" in error
     assert "needs mcpEdge.clusterApiKey.existingSecretName" in error
     assert f"mcpEdge.clusterApiKey.existingSecretName={GATEWAY_TOKEN_SECRET}" in error
+
+
+def test_the_mcp_edge_token_error_does_not_suggest_an_operator_token_list(tmp_path: Path) -> None:
+    error = render_error(tmp_path, {"gateway": GATEWAY_TOKEN_LIST_AUTH, "mcpEdge": {"enabled": True}})
+    assert "needs mcpEdge.clusterApiKey.existingSecretName" in error
+    assert "for example" not in error
+    assert "The MCP edge presents the whole value, so the key must not list several comma-separated tokens" in error
 
 
 RUNTIME_GATEWAY_MODE = {

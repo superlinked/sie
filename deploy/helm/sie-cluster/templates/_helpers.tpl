@@ -522,6 +522,29 @@ key: {{ include "sie-cluster.gateway.tokenSecretKey" . }}
 {{- end }}
 
 {{/*
+Fail when a pool or bundle sets workerSidecar.gatewayToken, which only
+workers.common sets. A null or empty value, or a map of them, counts as unset.
+Args (dict): path (the pool or bundle values path), sidecar (its workerSidecar).
+*/}}
+{{- define "sie-cluster.workerSidecar.refuseLaneGatewayToken" -}}
+{{- if kindIs "map" .sidecar -}}
+{{- $token := .sidecar.gatewayToken -}}
+{{- $set := $token -}}
+{{- if kindIs "map" $token -}}
+{{- $set = false -}}
+{{- range $value := $token -}}
+{{- if trim (toString (default "" $value)) -}}
+{{- $set = true -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $set -}}
+{{- fail (printf "%s.workerSidecar.gatewayToken is not consumed; the sidecars of every pool share workers.common.workerSidecar.gatewayToken" .path) -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Secret the gateway receives as SIE_AUTH_TOKEN: gateway.auth.tokenSecretName, or
 the chart-generated Secret unless the gateway mode is known to be none. With
 auth mode none the generated Secret is not wired, so clients can read the
@@ -1090,10 +1113,12 @@ every tool call may be refused.
 {{- $mayAuthenticate := or (include "sie-cluster.gateway.authenticates" .) (not $auth.known) -}}
 {{- if and $mcp.enabled (not $mcp.clusterBaseUrl) (not (trim (toString (dig "clusterApiKey" "existingSecretName" "" $mcp)))) $mayAuthenticate -}}
 {{- $example := "" -}}
+{{- if not (dig "auth" "tokenSecretName" "" (.Values.gateway | default dict)) -}}
 {{- with include "sie-cluster.gateway.tokenSecretName" . -}}
 {{- $example = printf ", for example mcpEdge.clusterApiKey.existingSecretName=%s and mcpEdge.clusterApiKey.secretKey=%s" . (include "sie-cluster.gateway.tokenSecretKey" $) -}}
 {{- end -}}
-{{- fail (printf "mcpEdge.enabled with gateway token auth (or a gateway auth mode known only at run time) needs mcpEdge.clusterApiKey.existingSecretName: the MCP edge calls the in-cluster gateway, which refuses requests without a token. Point it at a Secret key that holds one gateway client token%s." $example) -}}
+{{- end -}}
+{{- fail (printf "mcpEdge.enabled with gateway token auth (or a gateway auth mode known only at run time) needs mcpEdge.clusterApiKey.existingSecretName: the MCP edge calls the in-cluster gateway, which refuses requests without a token. Point it at a Secret key that holds one gateway client token%s. The MCP edge presents the whole value, so the key must not list several comma-separated tokens." $example) -}}
 {{- end -}}
 {{- end }}
 
@@ -1234,7 +1259,9 @@ the placement applier and worker sidecar tokens) are kept apart from the other
 known credential keys listed in sie-cluster.wiredSecretKeys. A client or worker token that is also another
 credential's Secret key hands that credential to every holder of the token:
 API clients, worker sidecars, the MCP edge, or the worker containers that run
-model code. Gateway client credentials may share a key with each other.
+model code. Gateway client credentials may share a key with each other. The
+Hugging Face tokens are also kept apart from the gateway admin token and both
+sie-config tokens, because worker containers that run model code read them.
 */}}
 {{- define "sie-cluster.validateTokenSeparation" -}}
 {{- $keys := include "sie-cluster.wiredSecretKeys" . | fromJsonArray -}}
@@ -1252,6 +1279,15 @@ model code. Gateway client credentials may share a key with each other.
 {{- range $other := $keys -}}
 {{- if and (eq (default "" $other.role) "") (eq $other.ref $token.ref) -}}
 {{- fail (printf "The %s and the %s are the same Secret key (%s), so every holder of the %s would also hold the %s. Store them in different Secrets or keys." $token.name $other.name $token.ref $token.name $other.name) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- range $token := $keys -}}
+{{- if eq (default "" $token.group) "control" -}}
+{{- range $other := $keys -}}
+{{- if and (eq (default "" $other.group) "hugging-face") (eq $other.ref $token.ref) -}}
+{{- fail (printf "The %s and the %s are the same Secret key (%s), so worker containers that run model code and read the Hugging Face token would hold the %s. Store them in different Secrets or keys." $token.name $other.name $token.ref $token.name) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -1295,10 +1331,12 @@ evaluated from, errors show the template instead of the name.
 
 {{/*
 Known chart credential keys, as a JSON list of
-{owner, name, ref, role}: owner is the values path or a description used in
+{owner, name, ref, role, group}: owner is the values path or a description used in
 upstream errors, name is a label for separation errors, ref is "secret/key",
 and role is "gateway-client" for credentials presented to the gateway as a
-client token, "worker" for the worker token, and empty otherwise. Both the
+client token, "worker" for the worker token, and empty otherwise. group is
+"hugging-face" for the Hugging Face tokens and "control" for the gateway admin
+and sie-config tokens, which the separation check compares. Both the
 token-separation check and the upstream-key collision check read this list.
 */}}
 {{- define "sie-cluster.wiredSecretKeys" -}}
@@ -1306,11 +1344,11 @@ token-separation check and the upstream-key collision check read this list.
 {{- $keys := list -}}
 {{- $hfCache := $root.Values.workers.common.hfCache | default dict -}}
 {{- with $hfCache.tokenSecret -}}
-{{- $keys = append $keys (dict "owner" "workers.common.hfCache.tokenSecret" "name" "Hugging Face token" "ref" (include "sie-cluster.secretKeyRef" (dict "name" . "key" $hfCache.tokenSecretKey "nameField" "workers.common.hfCache.tokenSecret" "keyField" "workers.common.hfCache.tokenSecretKey"))) -}}
+{{- $keys = append $keys (dict "owner" "workers.common.hfCache.tokenSecret" "name" "Hugging Face token" "ref" (include "sie-cluster.secretKeyRef" (dict "name" . "key" $hfCache.tokenSecretKey "nameField" "workers.common.hfCache.tokenSecret" "keyField" "workers.common.hfCache.tokenSecretKey")) "group" "hugging-face") -}}
 {{- end -}}
 {{- with include "sie-cluster.hfToken.createdSecret" $root -}}
 {{- $created := fromJson . -}}
-{{- $keys = append $keys (dict "owner" "hfToken.create" "name" "Hugging Face token created by hfToken.create" "ref" (printf "%s/%s" $created.name $created.key)) -}}
+{{- $keys = append $keys (dict "owner" "hfToken.create" "name" "Hugging Face token created by hfToken.create" "ref" (printf "%s/%s" $created.name $created.key) "group" "hugging-face") -}}
 {{- end -}}
 {{- $gatewayAuth := $root.Values.gateway.auth | default dict -}}
 {{- with include "sie-cluster.gateway.tokenSecretName" $root -}}
@@ -1328,13 +1366,13 @@ token-separation check and the upstream-key collision check read this list.
 {{- $keys = append $keys (dict "owner" (ternary "workers.auth.tokenSecretName" "the generated worker token" (ne (dig "auth" "tokenSecretName" "" $root.Values.workers) "")) "name" "worker token" "ref" (include "sie-cluster.secretKeyRef" (dict "name" . "key" (include "sie-cluster.workers.authTokenSecretKey" $root) "nameField" "workers.auth.tokenSecretName" "keyField" "workers.auth.tokenSecretKey")) "role" "worker") -}}
 {{- end -}}
 {{- with $gatewayAuth.adminTokenSecretName -}}
-{{- $keys = append $keys (dict "owner" "gateway.auth.adminTokenSecretName" "name" "gateway admin token" "ref" (include "sie-cluster.secretKeyRef" (dict "name" . "key" (include "sie-cluster.gateway.adminTokenSecretKey" $root) "nameField" "gateway.auth.adminTokenSecretName" "keyField" "gateway.auth.adminTokenSecretKey"))) -}}
+{{- $keys = append $keys (dict "owner" "gateway.auth.adminTokenSecretName" "name" "gateway admin token" "ref" (include "sie-cluster.secretKeyRef" (dict "name" . "key" (include "sie-cluster.gateway.adminTokenSecretKey" $root) "nameField" "gateway.auth.adminTokenSecretName" "keyField" "gateway.auth.adminTokenSecretKey")) "group" "control") -}}
 {{- end -}}
 {{- with include "sie-cluster.config.readTokenSecretName" $root -}}
-{{- $keys = append $keys (dict "owner" "the sie-config read token" "name" "sie-config read token" "ref" (include "sie-cluster.secretKeyRef" (dict "name" . "key" (include "sie-cluster.config.readTokenSecretKey" $root) "nameField" "config.auth.readTokenSecretName" "keyField" "config.auth.readTokenSecretKey"))) -}}
+{{- $keys = append $keys (dict "owner" "the sie-config read token" "name" "sie-config read token" "ref" (include "sie-cluster.secretKeyRef" (dict "name" . "key" (include "sie-cluster.config.readTokenSecretKey" $root) "nameField" "config.auth.readTokenSecretName" "keyField" "config.auth.readTokenSecretKey")) "group" "control") -}}
 {{- end -}}
 {{- with include "sie-cluster.config.adminTokenSecretName" $root -}}
-{{- $keys = append $keys (dict "owner" "the sie-config admin token" "name" "sie-config admin token" "ref" (include "sie-cluster.secretKeyRef" (dict "name" . "key" (include "sie-cluster.config.adminTokenSecretKey" $root) "nameField" "config.auth.adminTokenSecretName" "keyField" "config.auth.adminTokenSecretKey"))) -}}
+{{- $keys = append $keys (dict "owner" "the sie-config admin token" "name" "sie-config admin token" "ref" (include "sie-cluster.secretKeyRef" (dict "name" . "key" (include "sie-cluster.config.adminTokenSecretKey" $root) "nameField" "config.auth.adminTokenSecretName" "keyField" "config.auth.adminTokenSecretKey")) "group" "control") -}}
 {{- end -}}
 {{- range $secretName := $root.Values.global.imagePullSecrets -}}
 {{- range $key := list ".dockerconfigjson" ".dockercfg" -}}

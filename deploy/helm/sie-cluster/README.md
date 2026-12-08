@@ -1982,7 +1982,10 @@ Grafana admin username or password, the dependency keys below, the MCP connector
 secrets, or a chart-managed ingress TLS key. Gateway client credentials may
 share a key with each other. Worker tokens, gateway client credentials (including
 `gateway.extraEnv` token refs, MCP edge client keys and the worker sidecars' own
-token), and upstream credentials all use this same finite inventory.
+token), and upstream credentials all use this same finite inventory. The render
+also fails when a Hugging Face token is the same Secret key as the gateway admin
+token or either sie-config token, because the worker containers that run model
+code read it.
 
 Bundled dependency refs are checked only when their actual consumer is enabled
 and its namespace matches the SIE workload namespace. The chart uses the enabled
@@ -2063,24 +2066,36 @@ The second step rolls only the gateway.
 **Rotating the gateway token.** Pods read the token at start, and deleting
 the generated Secret replaces every client's token at once. For a rotation
 without a cutover, use an operator-managed Secret, named in
-`gateway.auth.tokenSecretName`:
+`gateway.auth.tokenSecretName`. The MCP edge and the placement applier present
+the whole value of their key, so `mcpEdge.clusterApiKey` and
+`placementApplier.clientToken` must each name a key that holds one token. If
+either names the gateway's own key, first give it another key that holds only
+the current token, run `helm upgrade` and wait for its rollout. Then:
 
 1. Append the new token and keep the old one: `old-token,new-token`. Restart the
    gateway and wait for the rollout, so that every gateway pod accepts both
    tokens before a worker sidecar presents the new one.
-2. Move the new token first: `new-token,old-token`. Restart the worker
-   StatefulSets and wait for the rollout: the sidecars present the first token.
-   Skip this step if they have
+2. Once the old gateway pods have exited, move the new token first:
+   `new-token,old-token`. Restart the worker StatefulSets and wait for the
+   rollout: the sidecars present the first token. Skip this step if they have
    [their own token](#separate-worker-sidecar-token), which must stay listed.
-3. Move every client, including the MCP edge's key and the placement
-   applier's `placementApplier.clientToken` key, to the new token, and restart
-   the placement applier, which reads its token at start.
-4. Remove the old token from the Secret, restart the gateway and wait for the
-   rollout. Gateway pods accept the removed token until they exit.
+3. Move every client to the new token, including the MCP edge's
+   `mcpEdge.clusterApiKey` key and the placement applier's
+   `placementApplier.clientToken` key. Both read their token at start: restart
+   both and wait for both rollouts.
+4. Once the old pods of step 3 have exited, remove the old token from the
+   Secret, restart the gateway and wait for the rollout.
+
+A rollout can report done while old pods are still terminating. They can keep
+serving for up to their termination grace period: 135 seconds for the gateway by
+default (`gateway.drain`) and 30 seconds, the Kubernetes default, for the MCP
+edge. Until its old pods have exited, the gateway can still accept a removed
+token or refuse a new one.
 
 To leave a generated token, first copy it into your own Secret as the only
 token, set `gateway.auth.tokenSecretName`, run `helm upgrade` and wait for the
-rollouts. Then start at step 1.
+rollouts. An MCP edge or placement applier key that names the generated Secret
+needs a key of its own too, as above. Then start at step 1.
 
 #### Separate worker sidecar token
 
@@ -2118,14 +2133,15 @@ To start using a separate token, or to rotate it, without refused calls:
 
 1. Append the new token to the gateway's Secret, keeping the old one, restart
    the gateway and wait for the rollout.
-2. Put the new token in the sidecars' Secret key, or point `gatewayToken` at a
-   key that holds it and run `helm upgrade`.
+2. Once the old gateway pods have exited, put the new token in the sidecars'
+   Secret key, or point `gatewayToken` at a key that holds it and run
+   `helm upgrade`.
 3. Roll the worker StatefulSets and wait for the rollout. The sidecars read the
    token at start: a `helm upgrade` that changes `gatewayToken` rolls them, but a
    change to the Secret's content alone needs `kubectl rollout restart`.
 4. Remove the old token from the gateway's Secret, unless clients still use it,
-   restart the gateway and wait for the rollout. Gateway pods accept the removed
-   token until they exit.
+   restart the gateway and wait for the rollout. Old gateway pods can accept the
+   removed token until they exit, up to 135 seconds later by default.
 
 ### Worker token
 
