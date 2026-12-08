@@ -1260,6 +1260,23 @@ helm install sie deploy/helm/sie-cluster \
   -f deploy/helm/sie-cluster/values-ha.yaml
 ```
 
+Each NATS member needs its own node, so that losing one node keeps the quorum.
+The cluster needs three nodes that accept the NATS pods, or an autoscaler that
+can add them; until then the remaining members stay `Pending`. Members also
+prefer different zones. On an existing release whose members share a node, the
+upgrade restarts them one at a time, and each needs a free node in the zone of
+its volume. To allow members to share a node, for example on a small test
+cluster:
+
+```yaml
+nats:
+  podTemplate:
+    topologySpreadConstraints:
+      kubernetes.io/hostname:
+        whenUnsatisfiable: ScheduleAnyway
+        minDomains: null   # valid only with DoNotSchedule
+```
+
 The NATS members authenticate their routes to each other as `sie-route` (see
 "NATS authentication").
 

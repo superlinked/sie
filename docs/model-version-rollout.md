@@ -62,6 +62,8 @@ existing model.
   Helm then also sets `SIE_CONFIG_RESTORE=true`; outside Helm, set both
   `SIE_CONFIG_STORE_DIR` and `SIE_CONFIG_RESTORE=true`, since `sie-config`
   reloads stored models and aliases only with the restore flag.
+  The chart makes the volume writable for `sie-config` through `fsGroup: 1000`;
+  set `config.podSecurityContext.fsGroup` if your cluster needs another group.
   Without a store they live only in `sie-config`'s memory: a restart forgets
   them, and gateways then drop the aliases too, so the public name stops
   resolving until you write it again.
