@@ -5,6 +5,7 @@ on:
     paths:
       - .github/workflows/release*.yml
       - .github/workflows/publish-*.yml
+      - .github/actions/**
       - .github/release-matrix.json
       - .dockerignore
       - .release-please-manifest.json

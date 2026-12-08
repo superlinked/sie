@@ -53,10 +53,13 @@ jobs:
         run: >-
           python3 tools/ci/release_guard.py publish --source-ref "$RELEASE_SHA"
           --version "$RELEASE_VERSION" --tag-name "$RELEASE_TAG"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: ./.github/actions/download-release-artifact
         with:
           name: helm-sie-cluster-${{ inputs.version }}
           path: artifact
+          kind: helm
+          version: ${{ inputs.version }}
+          sha: ${{ inputs.sha }}
       - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2
         with:
           version: 2026.5.5
