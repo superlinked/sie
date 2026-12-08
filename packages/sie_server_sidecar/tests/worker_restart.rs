@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,7 +29,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
 use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const PING_INTERVAL: Duration = Duration::from_millis(200);
 const MODEL: &str = "org/runtime-model";
@@ -338,28 +338,57 @@ fn socket_dir() -> tempfile::TempDir {
 
 /// `sie-config` at a constant epoch, serving one model that is not in the image.
 async fn config_service() -> MockServer {
+    config_service_at(Arc::new(AtomicU64::new(7))).await
+}
+
+/// The same content at an epoch that a test can raise, as an alias change does.
+async fn config_service_at(epoch: Arc<AtomicU64>) -> MockServer {
     let server = MockServer::start().await;
+    let current = Arc::clone(&epoch);
     Mock::given(method("GET"))
         .and(path("/v1/configs/epoch"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "epoch": 7,
-            "bundle_config_hashes_hash": "unchanged",
-        })))
+        .respond_with(move |_: &Request| {
+            ResponseTemplate::new(200).set_body_json(json!({
+                "epoch": current.load(Ordering::Acquire),
+                "bundle_config_hashes_hash": "unchanged",
+            }))
+        })
         .mount(&server)
         .await;
     Mock::given(method("GET"))
         .and(path("/v1/configs/export"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "epoch": 7,
-            "models": [{
-                "model_id": MODEL,
-                "raw_yaml": format!("sie_id: {MODEL}\n"),
-                "affected_bundles": ["default"],
-            }],
-        })))
+        .respond_with(move |_: &Request| {
+            ResponseTemplate::new(200).set_body_json(json!({
+                "epoch": epoch.load(Ordering::Acquire),
+                "models": [{
+                    "model_id": MODEL,
+                    "raw_yaml": format!("sie_id: {MODEL}\n"),
+                    "affected_bundles": ["default"],
+                }],
+            }))
+        })
         .mount(&server)
         .await;
     server
+}
+
+async fn wait_for_exports(config: &MockServer, count: usize) {
+    let started = Instant::now();
+    loop {
+        let requests = config.received_requests().await.unwrap();
+        let exports = requests
+            .iter()
+            .filter(|request| request.url.path() == "/v1/configs/export")
+            .count();
+        if exports >= count {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "timed out waiting for export {count}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 struct Sidecar {
@@ -383,6 +412,7 @@ impl Sidecar {
             .env("SIE_BUNDLE", "default")
             .env("SIE_IPC_SOCKET_PATHS", sockets.join(","))
             .env("SIE_CONFIG_SERVICE_URL", config_url)
+            .env("SIE_WORKER_CONFIG_POLL_INTERVAL_MS", "200")
             .env("SIE_WORKER_PROBE_PORT", port.to_string())
             .env("SIE_WORKER_ID", "restart-worker")
             .env(
@@ -448,6 +478,49 @@ async fn restarted_worker_gets_its_configs_back_at_an_unchanged_epoch() {
     })
     .await;
     sidecar.wait_until_ready(true).await;
+}
+
+/// An epoch increase without a config change sends the worker nothing, so it
+/// must not take the place of the restore, or undo it.
+#[tokio::test]
+async fn restarted_worker_keeps_its_configs_when_only_the_epoch_changes() {
+    let dir = socket_dir();
+    let socket = dir.path().join("ipc.sock");
+    let epoch = Arc::new(AtomicU64::new(7));
+    let config = config_service_at(Arc::clone(&epoch)).await;
+    let mut worker = FakeWorker::start(socket.clone(), true);
+    let _sidecar = Sidecar::spawn(dir.path(), &[socket], &config.uri());
+    wait_for("the startup export is applied", || {
+        worker.models() == [MODEL]
+    })
+    .await;
+    wait_for_exports(&config, 1).await;
+
+    // The worker restarts, then the epoch changes.
+    worker.kill().await;
+    worker.boot();
+    wait_for("the restarted worker has the configs", || {
+        worker.models() == [MODEL]
+    })
+    .await;
+    epoch.store(8, Ordering::Release);
+    wait_for_exports(&config, 2).await;
+    tokio::time::sleep(PING_INTERVAL * 3).await;
+    assert_eq!(worker.models(), [MODEL]);
+    assert_eq!(worker.replaces(), 1, "the configs were sent again");
+
+    // The epoch changes while the worker is down.
+    worker.kill().await;
+    epoch.store(9, Ordering::Release);
+    wait_for_exports(&config, 3).await;
+    worker.boot();
+    wait_for(
+        "the worker has the configs after the second restart",
+        || worker.models() == [MODEL],
+    )
+    .await;
+    tokio::time::sleep(PING_INTERVAL * 3).await;
+    assert_eq!(worker.replaces(), 1, "the configs were sent again");
 }
 
 #[tokio::test]
