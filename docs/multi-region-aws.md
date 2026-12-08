@@ -289,7 +289,8 @@ after it has recovered. `SIEClient` keeps connections open. In a long-running
 caller, replace the client regularly, for example every 30 seconds: create a new
 one for new requests and close the old one when its requests have finished.
 Closing a client also ends the lease renewal of the pools it created with
-`create_pool`, so keep a separate long-lived client for those.
+`create_pool`, so keep a separate long-lived client for those, and give it the
+regional name of the region that holds the pools, not the shared name.
 
 ### AWS Global Accelerator
 
@@ -396,14 +397,19 @@ ThreadingHTTPServer(("", 8081), Health).serve_forever()
   `error` instead of raising; count that as a failure too.
 - Set `SIE_GPU` to the `gpu` value your callers send, including the pool, for
   example `surge/l4`. Without it another machine profile can answer the check
-  while callers of that profile get `PROVISIONING`. Run one check for each
-  profile that callers depend on.
+  while callers of that profile get `PROVISIONING`. If your callers select a pool
+  with `pool=` instead, pass the same `pool` to this client.
+- If callers depend on several profiles, run one check for each, and combine them
+  in a Route 53 health check of type `CALCULATED` that requires all of them.
+  Attach that one to the region's record.
 - `remote="forbid"` keeps a [remote upstream](../packages/sie_server/REMOTE_BACKENDS.md)
   from answering for a region that has lost its GPU. Leave it out if your callers
   accept remote answers.
 - Expose the service through its own internal NLB. Use `/livez` for that NLB's
-  target health check and `/healthz` for the Route 53 health check, so that
-  Route 53 alone decides whether the region is healthy.
+  target health check and `/healthz` for a private-endpoint health check in
+  Route 53. With a `CLOUDWATCH_METRIC` health check, use `/healthz` as the target
+  health check instead and alarm on the `HealthyHostCount` of this NLB, not the
+  gateway's.
 - `SIE_BASE_URL` is the regional name, never the shared one. With the shared name
   the check of a failed region would pass through the other region.
 - The service marks a region healthy again only after ten answers in a row, so a

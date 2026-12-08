@@ -204,7 +204,9 @@ the pool load a pinned model as soon as they have its config, also
 when you added it through `sie-config`, and never evict it. The `default` queue
 pool takes no pins, so give pinned versions a pool of their own. Pinning does not
 keep a worker out of service while it loads, so run more than one worker if a
-restart must not interrupt the version.
+restart must not interrupt the version. A pinned load that fails is not retried
+until a request asks for the model, so after a restart check that the version is
+in `loaded_models`, and send a warm-up request if it is not.
 
 ## 4. Switch the public name
 
