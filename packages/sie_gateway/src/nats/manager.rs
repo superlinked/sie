@@ -22,6 +22,7 @@ use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
 use crate::config::{redact_url_userinfo, NatsCredentials};
+use crate::nats::PING_INTERVAL;
 use crate::observability::metrics::{self as telemetry, ConfigOperation, ConfigOutcome};
 use crate::state::config_epoch::ConfigEpoch;
 use crate::state::model_registry::ModelRegistry;
@@ -199,6 +200,7 @@ impl NatsManager {
         let client = options
             .retry_on_initial_connect()
             .connection_timeout(Duration::from_secs(5))
+            .ping_interval(PING_INTERVAL)
             .reconnect_delay_callback(|_attempts| Duration::from_secs(2))
             .event_callback(move |event| {
                 let notify = reconnect_notify_clone.clone();
