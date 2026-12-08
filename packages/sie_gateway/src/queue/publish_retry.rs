@@ -161,6 +161,20 @@ enum StreamCheck {
 }
 
 impl StreamCheck {
+    fn from_info(info: &jetstream::stream::Info) -> Self {
+        if info.config.storage != StorageType::File || info.config.num_replicas < MIN_REPLICAS {
+            return Self::Unsafe;
+        }
+        // During an election, replicas answer with their own configuration.
+        if info.cluster.as_ref().is_none_or(|c| c.leader.is_none()) {
+            return Self::NoAnswer;
+        }
+        Self::Replicated {
+            created_unix_ns: info.created.unix_timestamp_nanos(),
+            duplicate_window: info.config.duplicate_window,
+        }
+    }
+
     fn remembers(self, first_publish: Instant) -> bool {
         let Self::Replicated {
             created_unix_ns,
@@ -280,14 +294,7 @@ impl PublishRetrier {
             }
             Err(_) => return StreamCheck::NoAnswer,
         };
-        let info = stream.cached_info();
-        if info.config.storage != StorageType::File || info.config.num_replicas < MIN_REPLICAS {
-            return StreamCheck::Unsafe;
-        }
-        StreamCheck::Replicated {
-            created_unix_ns: info.created.unix_timestamp_nanos(),
-            duplicate_window: info.config.duplicate_window,
-        }
+        StreamCheck::from_info(stream.cached_info())
     }
 }
 
@@ -479,6 +486,34 @@ mod tests {
         assert!(!replicated(Duration::from_secs(1), WINDOW).remembers(item));
         assert!(!replicated(Duration::from_secs(12), WINDOW).remembers(item));
         assert!(replicated(Duration::from_secs(16), WINDOW).remembers(item));
+    }
+
+    #[test]
+    fn only_a_replicated_stream_with_a_leader_is_ready() {
+        let check = |storage: &str, replicas: usize, cluster: serde_json::Value| {
+            let info = serde_json::json!({
+                "config": {
+                    "name": "WORK_POOL_default", "subjects": ["sie.work.default.*.*.*"],
+                    "retention": "workqueue", "max_consumers": -1, "max_msgs": -1,
+                    "max_bytes": -1, "discard": "new", "max_age": 0, "storage": storage,
+                    "num_replicas": replicas, "duplicate_window": 120_000_000_000_u64
+                },
+                "created": "2026-01-01T00:00:00Z",
+                "state": {
+                    "messages": 0, "bytes": 0, "first_seq": 0, "last_seq": 0,
+                    "first_ts": "0001-01-01T00:00:00Z", "last_ts": "0001-01-01T00:00:00Z",
+                    "consumer_count": 1
+                },
+                "cluster": cluster
+            });
+            StreamCheck::from_info(&serde_json::from_value(info).expect("stream info"))
+        };
+        let led = serde_json::json!({"name": "c", "leader": "n0"});
+        let leaderless = serde_json::json!({"name": "c"});
+        assert!(check("file", 3, led.clone()).remembers(Instant::now()));
+        assert_eq!(check("file", 3, leaderless), StreamCheck::NoAnswer);
+        assert_eq!(check("file", 1, led.clone()), StreamCheck::Unsafe);
+        assert_eq!(check("memory", 3, led), StreamCheck::Unsafe);
     }
 
     #[test]

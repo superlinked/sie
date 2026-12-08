@@ -112,11 +112,15 @@ impl Cluster {
                     .expect("start nats-server")
             })
             .collect();
-        Some(Self {
+        let cluster = Self {
             servers,
             ports: clients.to_vec(),
             _dir: dir,
-        })
+        };
+        for server in 0..cluster.servers.len() {
+            cluster.connect(server).await;
+        }
+        Some(cluster)
     }
 
     async fn connect(&self, server: usize) -> jetstream::Context {
