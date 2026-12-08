@@ -62,9 +62,6 @@ from sie_sdk.jobs import (
     build_job_body,
     decode_chunk_bytes,
     job_chunks,
-    require_connection_name,
-    require_connection_schema_policy,
-    require_connector_idempotency_key,
 )
 from sie_sdk.systemone import SYSTEM_ONE_OPTIONS, system_one_request, system_one_result
 from sie_sdk.types import (
@@ -74,9 +71,6 @@ from sie_sdk.types import (
     ChatCompletion,
     ChatCompletionChunk,
     ChatMessage,
-    Connection,
-    ConnectionCreated,
-    ConnectionRevoked,
     CostEstimate,
     EncodeResult,
     ExtractResult,
@@ -474,17 +468,16 @@ class SIEAsyncClient:
             When omitted, the ``SIE_API_KEY`` environment variable is used only if
             ``base_url`` has the same origin as ``SIE_BASE_URL`` (including when
             ``base_url`` itself comes from ``SIE_BASE_URL``), or the SIE
-            Serverless origin while ``SIE_BASE_URL`` is unset; with a
-            ``control_plane_url`` on another origin the key must be passed
-            explicitly. Pass ``""`` to send no credential.
+            Serverless origin while ``SIE_BASE_URL`` is unset. Pass ``""`` to send
+            no credential.
         gpu: GPU type for requests (e.g., "l4", "a100-80gb"). Can be overridden per-call.
         options: Options dict for requests. Merged with per-call options (per-call wins).
         pool: Resource pool spec for isolated capacity. Created lazily on first request.
             Format: {"name": "pool-name", "gpus": {"l4": 2, "a100-40gb": 1}}.
         base_url_headers: Optional additional headers for the configured gateway
-            origin. Values are copied at construction and never forwarded to a
-            control-plane URL, external payload-store reference, or redirect
-            target. Same-origin capability refs receive only these edge headers.
+            origin. Values are copied at construction and never forwarded to an
+            external payload-store reference or redirect target. Same-origin
+            capability refs receive only these edge headers.
         connect_timeout_s: Seconds allowed to establish a connection (default:
             10). A connection that cannot be established is retried under
             ``wait_for_capacity``.
@@ -534,15 +527,13 @@ class SIEAsyncClient:
         pool: PoolSpec | None = None,
         max_connections: int | None = None,
         max_concurrency: int | None = None,
-        control_plane_url: str | None = None,
-        org: str | None = None,
         base_url_headers: Mapping[str, str] | None = None,
         connect_timeout_s: float | None = None,
         read_timeout_s: float | None = None,
         remote: Literal["forbid"] | None = None,
     ) -> None:
         base_url = resolve_base_url(base_url, api_key)
-        api_key = resolve_api_key(api_key, base_url, control_plane_url)
+        api_key = resolve_api_key(api_key, base_url)
         # Normalize base_url (remove trailing slash)
         validate_base_url(base_url)
         self._base_url = base_url.rstrip("/")
@@ -554,10 +545,6 @@ class SIEAsyncClient:
         self._default_gpu = gpu
         self._default_options = options
         self._api_key = api_key
-        # Control-plane base URL + org for the connections namespace (connector
-        # auth lives on the control plane, not the keyed gateway).
-        self._control_plane_url = control_plane_url.rstrip("/") if control_plane_url else None
-        self._org = org
 
         # Multi-pool state: track in-flight creations and lease renewal tasks
         self._pools: dict[str, _PoolTaskEntry] = {}
@@ -597,9 +584,8 @@ class SIEAsyncClient:
         self._session: aiohttp.ClientSession | None = None
         self._closed = False
 
-        # First-class batch + connector surface.
+        # First-class batch surface.
         self.jobs = _AsyncJobs(self)
-        self.connections = _AsyncConnections(self)
         # OpenAI-compatible Files + Batches surface — a
         # `base_url` swap makes an `openai` batch caller work unchanged.
         self.files = _AsyncFiles(self)
@@ -695,7 +681,6 @@ class SIEAsyncClient:
         json_data: Any = None,
         headers: dict[str, str] | None = None,
         timeout_s: float | None = None,
-        include_base_url_headers: bool = True,
         client_timeout: aiohttp.ClientTimeout | None = None,
         traceparent: str | None = None,
     ) -> _AioResponse:
@@ -704,9 +689,7 @@ class SIEAsyncClient:
             kw["data"] = data
         if json_data is not None:
             kw["json"] = json_data
-        request_headers = self._headers_for_request(
-            url, headers, include_base_url_headers=include_base_url_headers, traceparent=traceparent
-        )
+        request_headers = self._headers_for_request(url, headers, traceparent=traceparent)
         if request_headers:
             kw["headers"] = request_headers
         if client_timeout is not None:
@@ -723,10 +706,9 @@ class SIEAsyncClient:
         url: str,
         *,
         headers: dict[str, str] | None = None,
-        include_base_url_headers: bool = True,
     ) -> _AioResponse:
         kw: dict[str, Any] = {}
-        request_headers = self._headers_for_request(url, headers, include_base_url_headers=include_base_url_headers)
+        request_headers = self._headers_for_request(url, headers)
         if request_headers:
             kw["headers"] = request_headers
         kw["allow_redirects"] = False
@@ -739,10 +721,9 @@ class SIEAsyncClient:
         url: str,
         *,
         headers: dict[str, str] | None = None,
-        include_base_url_headers: bool = True,
     ) -> _AioResponse:
         kw: dict[str, Any] = {}
-        request_headers = self._headers_for_request(url, headers, include_base_url_headers=include_base_url_headers)
+        request_headers = self._headers_for_request(url, headers)
         if request_headers:
             kw["headers"] = request_headers
         kw["allow_redirects"] = False
@@ -755,18 +736,13 @@ class SIEAsyncClient:
         url: str,
         headers: Mapping[str, str] | None,
         *,
-        include_base_url_headers: bool = True,
         traceparent: str | None = None,
     ) -> dict[str, str]:
         """Build detached request headers with exact-origin edge credentials."""
         merged = dict(headers or {})
-        if include_base_url_headers and self._base_url_headers and request_matches_base_url_origin(self._base_url, url):
+        if self._base_url_headers and request_matches_base_url_origin(self._base_url, url):
             merged.update(self._base_url_headers)
-        if (
-            traceparent is not None
-            and include_base_url_headers
-            and request_matches_base_url_origin(self._base_url, url)
-        ):
+        if traceparent is not None and request_matches_base_url_origin(self._base_url, url):
             merged = {
                 name: value for name, value in merged.items() if name.lower() not in {"traceparent", "tracestate"}
             }
@@ -3628,13 +3604,13 @@ class SIEAsyncClient:
 
 
 # ---------------------------------------------------------------------------
-# Jobs + connections namespaces — async variants of the sync
-# namespaces; reuse the client's aiohttp session and bearer auth.
+# Jobs namespace — async variant of the sync namespace; reuses the client's
+# aiohttp session and bearer auth.
 # ---------------------------------------------------------------------------
 
 
 class _AsyncNamespace:
-    """Shared JSON transport for the async jobs/connections namespaces."""
+    """Shared JSON transport for the async namespaces."""
 
     def __init__(self, client: SIEAsyncClient) -> None:
         self._c = client
@@ -3645,9 +3621,7 @@ class _AsyncNamespace:
         url: str,
         *,
         json_body: Any = None,
-        request_headers: Mapping[str, str] | None = None,
         timeout_s: float | None = None,
-        include_base_url_headers: bool = True,
     ) -> Any:
         """One JSON request over the client's aiohttp session (bearer auth reused).
 
@@ -3655,19 +3629,17 @@ class _AsyncNamespace:
         POSTs (jobs.submit / batches.create) floor it to 120s so a large preflight
         does not abort while the server keeps working.
         """
-        headers = {"Accept": JSON_CONTENT_TYPE, **dict(request_headers or {})}
+        headers = {"Accept": JSON_CONTENT_TYPE}
         try:
             if method == "GET":
                 response = await self._c._get(
                     url,
                     headers=headers,
-                    include_base_url_headers=include_base_url_headers,
                 )
             elif method == "DELETE":
                 response = await self._c._delete(
                     url,
                     headers=headers,
-                    include_base_url_headers=include_base_url_headers,
                 )
             else:
                 # Pre-serialize so the Content-Type is unambiguously application/json.
@@ -3677,7 +3649,6 @@ class _AsyncNamespace:
                     data=json.dumps(json_body).encode("utf-8"),
                     headers=headers,
                     timeout_s=timeout_s,
-                    include_base_url_headers=include_base_url_headers,
                 )
         except TimeoutError as e:
             msg = f"Request timed out: {e}"
@@ -3703,42 +3674,24 @@ class _AsyncJobs(_AsyncNamespace):
         model: str,
         operation: str = "encode",
         sink: Any = None,
-        connection: str | None = None,
-        sink_connection: str | None = None,
-        field_map: Mapping[str, Any] | None = None,
-        output_field: str | None = None,
-        execution: Literal["plan", "run"] | None = None,
         when: Any = None,
         output_types: Sequence[str] | None = None,
         options: Mapping[str, Any] | None = None,
-        idempotency_key: str | None = None,
-    ) -> JobSubmitResult | JobStatus:
+    ) -> JobSubmitResult:
         """Async ``jobs.submit``. See :class:`SIEClient` ``.jobs.submit`` for details."""
         body = build_job_body(
             source=source,
             operation=operation,
             model=model,
             sink=sink,
-            connection=connection,
-            sink_connection=sink_connection,
-            field_map=field_map,
-            output_field=output_field,
-            execution=execution,
             when=when,
             output_types=output_types,
             options=options,
         )
-        request_headers = None
-        if "src" in body:
-            request_headers = {"Idempotency-Key": require_connector_idempotency_key(idempotency_key)}
-        elif idempotency_key is not None:
-            msg = "idempotency_key applies only to connector-src jobs; inline items must omit it"
-            raise ValueError(msg)
         return await self._request_json(
             "POST",
             "/v1/jobs",
             json_body=body,
-            request_headers=request_headers,
             timeout_s=max(self._c._timeout, 120.0),
         )
 
@@ -3756,33 +3709,6 @@ class _AsyncJobs(_AsyncNamespace):
     async def cancel(self, job_id: str) -> JobStatus:
         """Async ``jobs.cancel``."""
         return await self._request_json("POST", f"/v1/jobs/{quote(job_id, safe='')}/cancel")
-
-    async def execute(self, job_id: str, plan_revision: int, idempotency_key: str) -> JobStatus:
-        """Async ``jobs.execute`` — confirm one exact connector plan revision."""
-        return await self._request_json(
-            "POST",
-            f"/v1/jobs/{quote(job_id, safe='')}/execute",
-            json_body={"plan_revision": plan_revision},
-            request_headers={"Idempotency-Key": require_connector_idempotency_key(idempotency_key)},
-        )
-
-    async def repair(
-        self,
-        job_id: str,
-        plan_revision: int,
-        recovery_attempt_ordinal: int,
-        idempotency_key: str,
-    ) -> JobStatus:
-        """Async ``jobs.repair`` — repair one exact recovery-required attempt."""
-        return await self._request_json(
-            "POST",
-            f"/v1/jobs/{quote(job_id, safe='')}/repair",
-            json_body={
-                "plan_revision": plan_revision,
-                "recovery_attempt_ordinal": recovery_attempt_ordinal,
-            },
-            request_headers={"Idempotency-Key": require_connector_idempotency_key(idempotency_key)},
-        )
 
     async def results(self, job_id: str) -> JobResults:
         """Async ``jobs.results`` — read + decode a terminal job's chunk refs.
@@ -3858,7 +3784,7 @@ class _AsyncJobs(_AsyncNamespace):
         poll_s: float = 2.0,
         raise_on_failure: bool = False,
     ) -> JobStatus:
-        """Poll until terminal, or return a connector plan at its stable planned phase.
+        """Poll until the job reaches a terminal state.
 
         With ``raise_on_failure=True`` a non-successful terminal
         (``failed``/``suspended``/``cancelled``) raises :class:`JobFailedError`
@@ -3868,8 +3794,6 @@ class _AsyncJobs(_AsyncNamespace):
         deadline = time.monotonic() + timeout_s
         while True:
             job = await self.get(job_id)
-            if job.get("phase") == "planned":
-                return job
             state = job.get("state")
             if state in TERMINAL_JOB_STATES:
                 if raise_on_failure and state != "succeeded":
@@ -3917,48 +3841,6 @@ class _AsyncJobs(_AsyncNamespace):
             return await asyncio.to_thread(path.read_bytes)
         msg = f"cannot retrieve payload-store ref {ref!r} (POC reads local-path and http(s) refs)"
         raise RequestError(msg, code="bad_ref", status_code=400)
-
-
-class _AsyncConnections(_AsyncNamespace):
-    """Async org-scoped connections — see :class:`SIEClient` ``.connections``."""
-
-    def _base(self) -> str:
-        if not self._c._control_plane_url:
-            msg = "connections require control_plane_url on the client: SIEAsyncClient(..., control_plane_url=..., org=...)"
-            raise ValueError(msg)
-        if not self._c._org:
-            msg = "connections require org on the client: SIEAsyncClient(..., org=...)"
-            raise ValueError(msg)
-        return f"{self._c._control_plane_url}/internal/orgs/{self._c._org}/connections"
-
-    async def add(
-        self,
-        name: str,
-        type: str,
-        secret: str,
-        *,
-        source_schema: str | None = None,
-        sink_schema: str | None = None,
-    ) -> ConnectionCreated:
-        """Async ``connections.add`` with optional PostgreSQL schema policy."""
-        require_connection_name(name)
-        body: dict[str, Any] = {"type": type, "name": name, "secret": secret}
-        schema_policy = require_connection_schema_policy(type, source_schema, sink_schema)
-        if schema_policy is not None:
-            body["source_schema"], body["sink_schema"] = schema_policy
-        return await self._request_json("POST", self._base(), json_body=body, include_base_url_headers=False)
-
-    async def list(self) -> Sequence[Connection]:
-        """Async ``connections.list`` (secrets redacted)."""
-        data = await self._request_json("GET", self._base(), include_base_url_headers=False)
-        if isinstance(data, dict):
-            return data.get("connections", [])
-        return data if isinstance(data, list) else []
-
-    async def revoke(self, name: str) -> ConnectionRevoked:
-        """Async ``connections.revoke``."""
-        canonical_name = require_connection_name(name)
-        return await self._request_json("DELETE", f"{self._base()}/{canonical_name}", include_base_url_headers=False)
 
 
 # ---------------------------------------------------------------------------
