@@ -732,9 +732,11 @@ RELEASE_PR_UPDATE_STEP = """\
               git cat-file blob "HEAD:$file" > "$RUNNER_TEMP/before"
               git cat-file blob ":$file" > "$RUNNER_TEMP/after"
               if [ "$file" = packages/sie_ts_sdk/package.json ]; then
-                # Only the layout may change. Some jq versions stop at a NUL byte, so make it invalid JSON.
+                # Only the layout may change. Some jq versions stop at a NUL byte, so refuse one first.
+                tr -d '\\0' < "$RUNNER_TEMP/after" > "$RUNNER_TEMP/actual"
+                cmp "$RUNNER_TEMP/actual" "$RUNNER_TEMP/after"
                 jq -c --stream . "$RUNNER_TEMP/before" > "$RUNNER_TEMP/expected"
-                tr '\\0' '!' < "$RUNNER_TEMP/after" | jq -c --stream . > "$RUNNER_TEMP/actual"
+                jq -c --stream . "$RUNNER_TEMP/after" > "$RUNNER_TEMP/actual"
               else
                 # Exactly the version of the API documents and of SIE's packages must change.
                 # sie-placement and sie-telemetry have versions of their own.
@@ -827,7 +829,10 @@ RELEASE_PR_HOLD_STEP = """\
               git log -1 --format=%B "$sha"
               gh api "repos/$GITHUB_REPOSITORY/commits/$sha/pulls" --jq '.[].body // empty'
             done > "$RUNNER_TEMP/landed"
-            if grep -Eq '^[[:space:]]*[^[:space:]():!]+(\\([^)]*\\))?!:|BREAKING[ -]CHANGE' "$RUNNER_TEMP/landed" ||
+            # From 1.0.0 on, a feature raises the minor version.
+            major="$(jq -er '."." | split(".")[0]' .release-please-manifest.json)"
+            if { [ "$major" != 0 ] && grep -Eiq '^[[:space:]]*feat(ure)?(\\([^)]*\\))?:' "$RUNNER_TEMP/landed"; } ||
+              grep -Eq '^[[:space:]]*[^[:space:]():!]+(\\([^)]*\\))?!:|BREAKING[ -]CHANGE' "$RUNNER_TEMP/landed" ||
               grep -Eiq '^[[:space:]]*release-as|BEGIN_(COMMIT_OVERRIDE|NESTED_COMMIT)' "$RUNNER_TEMP/landed"; then
               echo "::notice::Refreshing the approved release PR, because a landed change can set its version."
               approved=false
@@ -1078,7 +1083,10 @@ def release_app_errors() -> list[str]:
 
 def audio_release_contract() -> tuple[str, str, str]:
     source = (ROOT / "packages/sie_audio_prep/build_wheel.py").read_text()
-    constants = dict(re.findall(r'^([A-Z_]+) = f?"([^"]*)"', source, re.MULTILINE))
+    constants = dict(re.findall(r'^([A-Z_]+) = f?"([^"\\]*)"(?:  #.*)?$', source, re.MULTILINE))
+    for name in ("AUDIO_PREP_VERSION", "AUDIO_WHEEL_COMPATIBILITY", "AUDIO_WHEEL_FILENAME"):
+        if name not in constants:
+            raise ValueError(f"build_wheel.py must assign {name} one plain double-quoted string")
     version = constants["AUDIO_PREP_VERSION"]
     filename = re.sub(r"\{(\w+)\}", lambda name: constants[name[1]], constants["AUDIO_WHEEL_FILENAME"])
     url = f"https://github.com/superlinked/sie/releases/download/v{version}/{filename}"

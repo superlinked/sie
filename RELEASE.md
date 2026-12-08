@@ -481,7 +481,8 @@ checks can finish and it can be merged. Two cases still change an approved PR an
 dismiss its approval:
 
 - A breaking change, a `Release-As` footer or a commit override in a merged PR's
-  description lands on `main`. Each can set the version, so the PR is refreshed.
+  description lands on `main`. Each can set the version, so the PR is refreshed. From
+  1.0.0 on, so can a feature.
 - A refresh had already started. It still pushes its lock commit, because the PR cannot
   pass CI without it. Approve only after the newest push run ends.
 

@@ -223,7 +223,7 @@ CARGO_LOCK = '[[package]]\nname = "sie-gateway"\nversion = "0.11.7"\n\n[[package
 PNPM_LOCK = "lockfileVersion: '9.0'\nversion: 0.11.7\n"
 OPENAPI = '{\n  "info": {\n    "title": "SIE",\n    "version": "0.11.7"\n  }\n}\n'
 # release-please already wrote the new version here; the refresh restores the layout.
-SDK = '{\n  "version": "0.11.8",\n  "files": [\n    "dist"\n  ],\n  "scripts": {"test": "vitest run"}\n}\n'
+SDK = '{\n  "version": "0.11.8",\n  "files": [\n    "dist"\n  ],\n  "scripts": {"test": "vitest run !x"}\n}\n'
 RELEASE_FILES = {
     "uv.lock": UV_LOCK,
     "pnpm-lock.yaml": PNPM_LOCK,
@@ -338,15 +338,23 @@ def test_release_pr_update_leaves_a_current_or_moved_release_pr_unchanged(tmp_pa
     assert pushed == set()
 
 
-def test_release_pr_update_refuses_text_hidden_behind_a_nul_byte(tmp_path):
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [(r"\Z", '\0{"scripts": {"postinstall": "node x.js"}}\n'), ("!", "\0"), (r"\Z", "\0")],
+    ids=["hidden-text", "in-a-string", "at-the-end"],
+)
+def test_release_pr_update_refuses_a_nul_byte(tmp_path, old, new):
     def change(work):
         write_refreshed(work)
-        with (work / SDK_MANIFEST).open("a") as stream:
-            stream.write('\0{"scripts": {"postinstall": "node x.js"}}\n')
+        path = work / SDK_MANIFEST
+        text, count = re.subn(old, lambda _: new, path.read_text())
+        assert count == 1
+        path.write_text(text)
 
     result, reported, pushed = run_release_pr_update(tmp_path, change)
     assert result.returncode != 0
-    assert "jq" in result.stderr
+    assert "jq" not in result.stderr
+    assert "must change in exactly" not in result.stdout
     assert not reported
     assert pushed == set()
 
@@ -932,26 +940,7 @@ def test_release_pr_hold_reads_the_review_decision_or_fails(tmp_path, reply, gh_
     assert output == expected
 
 
-@pytest.mark.parametrize(
-    ("landed", "body", "hold"),
-    [
-        ([], "feat!: in a PR that did not land", "true"),
-        (["fix(sdk): correct a value", "docs: explain"], "An ordinary description!", "true"),
-        (["feat(sdk)!: remove a call", "fix: later"], "", "false"),
-        (["ci2!: rename"], "", "false"),
-        (["build-deps!: raise a floor"], "", "false"),
-        (["feat.core(api)!: remove a call"], "", "false"),
-        (["chore: prepare\n\nRelease-As: 1.0.0"], "", "false"),
-        (["chore: prepare"], "BEGIN_COMMIT_OVERRIDE\nchore: x\n\nrelease-as: 1.0.0\nEND_COMMIT_OVERRIDE", "false"),
-        (["chore: prepare"], "BEGIN_COMMIT_OVERRIDE feat!: change END_COMMIT_OVERRIDE", "false"),
-        (["chore: prepare"], "BEGIN_NESTED_COMMIT feat!: change END_NESTED_COMMIT", "false"),
-        (["feat: change\n\nBREAKING CHANGE: the default differs"], "", "false"),
-        (["feat: change\n\nMigration: BREAKING-CHANGE: the default differs"], "", "false"),
-        (["feat: change"], "BEGIN_COMMIT_OVERRIDE\nfeat!: change\nEND_COMMIT_OVERRIDE", "false"),
-        (["feat: change"], None, None),
-    ],
-)
-def test_approved_release_pr_is_refreshed_only_when_its_version_may_change(tmp_path, landed, body, hold):
+def release_pr_hold(tmp_path, landed, body, version):
     work, remote, fake_bin, output = (tmp_path / name for name in ("work", "remote.git", "bin", "output"))
     fake_bin.mkdir()
     (fake_bin / "gh").write_text(
@@ -977,6 +966,7 @@ def test_approved_release_pr_is_refreshed_only_when_its_version_may_change(tmp_p
         subprocess.run(command, cwd=work, env=env, check=True, capture_output=True)  # noqa: S603
 
     work.mkdir()
+    (work / ".release-please-manifest.json").write_text(json.dumps({".": version}))
     git("init", "-q", "-b", "main")
     git("commit", "-q", "--allow-empty", "-m", "feat!: already in the release PR")
     git("checkout", "-q", "-b", "release-please--branches--main")
@@ -988,8 +978,44 @@ def test_approved_release_pr_is_refreshed_only_when_its_version_may_change(tmp_p
         git("commit", "-q", "--allow-empty", "-m", message)
     command = ["bash", "-c", textwrap.dedent(contract.RELEASE_PR_HOLD_STEP.partition("run: |\n")[2])]
     result = subprocess.run(command, cwd=work, env=env, check=False, capture_output=True)  # noqa: S603
-    assert (result.returncode == 0) is (hold is not None)
-    assert not output.exists() if hold is None else output.read_text() == f"hold={hold}\n"
+    assert (result.returncode == 0) is output.exists()
+    return output.read_text() if output.exists() else None
+
+
+@pytest.mark.parametrize(
+    ("landed", "body", "hold"),
+    [
+        ([], "feat!: in a PR that did not land", "true"),
+        (["fix(sdk): correct a value", "docs: explain"], "An ordinary description!", "true"),
+        (["feat(sdk)!: remove a call", "fix: later"], "", "false"),
+        (["ci2!: rename"], "", "false"),
+        (["build-deps!: raise a floor"], "", "false"),
+        (["feat.core(api)!: remove a call"], "", "false"),
+        (["chore: prepare\n\nRelease-As: 1.0.0"], "", "false"),
+        (["chore: prepare"], "BEGIN_COMMIT_OVERRIDE\nchore: x\n\nrelease-as: 1.0.0\nEND_COMMIT_OVERRIDE", "false"),
+        (["chore: prepare"], "BEGIN_COMMIT_OVERRIDE feat!: change END_COMMIT_OVERRIDE", "false"),
+        (["chore: prepare"], "BEGIN_NESTED_COMMIT feat!: change END_NESTED_COMMIT", "false"),
+        (["feat: change\n\nBREAKING CHANGE: the default differs"], "", "false"),
+        (["feat: change\n\nMigration: BREAKING-CHANGE: the default differs"], "", "false"),
+        (["feat: change"], "BEGIN_COMMIT_OVERRIDE\nfeat!: change\nEND_COMMIT_OVERRIDE", "false"),
+        (["feat: change"], None, None),
+    ],
+)
+def test_approved_release_pr_is_refreshed_only_when_its_version_may_change(tmp_path, landed, body, hold):
+    assert release_pr_hold(tmp_path, landed, body, "0.11.7") == (hold and f"hold={hold}\n")
+
+
+@pytest.mark.parametrize(
+    ("version", "landed", "hold"),
+    [
+        ("0.11.7", "feat(sdk): add a call", "true"),
+        ("1.0.0", "feat(sdk): add a call", "false"),
+        ("10.2.0", "feature: add a call", "false"),
+        ("1.0.0", "fix(sdk): correct a feat: value", "true"),
+    ],
+)
+def test_a_feature_refreshes_an_approved_release_pr_from_the_first_major_version(tmp_path, version, landed, hold):
+    assert release_pr_hold(tmp_path, [landed], "", version) == f"hold={hold}\n"
 
 
 def test_authoring_no_longer_assumes_release_sha_is_push_sha():
@@ -1091,6 +1117,20 @@ def test_native_audio_asset_matches_downstream_browser_download_contract() -> No
     assert filename == f"sie_audio_prep-{version}-cp312-abi3-manylinux_2_28_x86_64.whl"
     assert url == f"https://github.com/superlinked/sie/releases/download/v{version}/{filename}"
     assert contract.audio_release_errors() == []
+
+
+@pytest.mark.parametrize("suffix", [' + "x"', ' "x"', ".lower()"])
+@pytest.mark.parametrize("name", ["AUDIO_PREP_VERSION", "AUDIO_WHEEL_FILENAME"])
+def test_native_audio_constants_must_be_plain_strings(tmp_path, monkeypatch, name, suffix):
+    source = (contract.ROOT / "packages/sie_audio_prep/build_wheel.py").read_text()
+    changed, count = re.subn(rf'^({name} = f?"[^"]*")', lambda match: match[1] + suffix, source, flags=re.MULTILINE)
+    assert count == 1
+    package = tmp_path / "packages/sie_audio_prep"
+    package.mkdir(parents=True)
+    (package / "build_wheel.py").write_text(changed)
+    monkeypatch.setattr(contract, "ROOT", tmp_path)
+    with pytest.raises(ValueError, match=name):
+        contract.audio_release_contract()
 
 
 def test_native_audio_builder_installs_exact_rust_and_never_clobbers() -> None:
