@@ -381,10 +381,11 @@ target it finds there.
    `spam` stands for one of the model's own labels. Warm a model that generates
    text with a generation instead:
    `client.generate(MODEL, "warm-up", max_new_tokens=1, lora_adapter="policy-v8")`.
-   `extract` waits about a minute for the adapter and then raises a
-   `LoraLoadingError`. `generate` does not wait: it raises a `ServerError` with the
-   code `LORA_LOADING`. The worker goes on loading in both cases, so repeat the
-   request after a few seconds.
+   `extract` waits while the adapter loads, usually for up to a minute, and then
+   raises a `LoraLoadingError`, or a `ProvisioningError` when its provision timeout
+   ends first. `generate` does not wait: it raises a `ServerError` with the code
+   `LORA_LOADING`. Repeat the request after a few seconds. If it keeps failing, look
+   for the load failure in the worker's log.
 
    Send the request to each worker itself, as above. The gateway does not know
    which adapters a worker holds, so repeated requests through it can keep reaching
