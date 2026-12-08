@@ -22,6 +22,7 @@ from typing import Any
 
 import torch
 
+from sie_server.adapters._cuda_graphs import recordings_held_off
 from sie_server.adapters.kokoro.g2p_fallback import PARSE_CACHE_SIZE, Fallback, LetterToSound
 from sie_server.adapters.kokoro.model import KModel
 
@@ -111,7 +112,8 @@ class EnglishPipeline:
                     # override): read it in consecutive pieces instead of dropping its tail.
                     for at in range(0, len(chunk), MAX_PHONEMES):
                         ps = chunk[at : at + MAX_PHONEMES]
-                        audio = self.model(ps, pack[len(ps) - 1], speed)
+                        with recordings_held_off():  # the decoder draws noise on the GPU
+                            audio = self.model(ps, pack[len(ps) - 1], speed)
                         yield Result(graphemes=gs, phonemes=ps, audio=audio)
 
 

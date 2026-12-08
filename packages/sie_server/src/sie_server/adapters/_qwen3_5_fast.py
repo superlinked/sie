@@ -36,6 +36,8 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
+from sie_server.adapters._cuda_graphs import RECORDING_LOCK
+
 FP8 = torch.float8_e4m3fn
 _FP8_MAX = 448.0
 # Adapter options that change the base model or scale updates in ways a slot does not reproduce.
@@ -680,7 +682,7 @@ class PackedGraphs:
                 self.engine._forward_fused(batch)
             torch.cuda.synchronize()
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=pool):
+            with RECORDING_LOCK, torch.cuda.graph(graph, pool=pool, capture_error_mode="thread_local"):
                 self.outputs[tokens] = self.engine._forward_fused(batch)
             self.engine.lora_rows = None
             self.graphs[tokens] = graph

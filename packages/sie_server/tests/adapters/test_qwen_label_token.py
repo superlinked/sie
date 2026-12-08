@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import itertools
 import json
 import shutil
 import threading
@@ -562,7 +563,7 @@ class Graphs:
         self.largest = max(tokens)
 
     def capture(self, rows):
-        pass
+        self.rows = rows
 
     def run(self, rows, adapters=None):
         return None
@@ -575,6 +576,28 @@ def test_warm_up_primes_a_row_longer_than_the_largest_graph(cuda_free, checkpoin
     )
 
     assert engine.primed == 512
+
+
+def test_graphs_are_recorded_by_the_warm_up_and_count_in_the_footprint(cuda_free, checkpoint, tmp_path, monkeypatch):
+    monkeypatch.setattr(fast, "PackedGraphs", Graphs)
+    reserved = itertools.count(0, 100)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: next(reserved))
+    adapter, _, _ = loaded(
+        checkpoint, tmp_path, max_seq_length=512, max_forward_tokens=2048, graph_tokens=[128, 256], reuse_prefix=False
+    )
+    assert adapter._graphs is None, "the loader keeps every recording off while load() runs"
+    assert adapter.memory_footprint() == 100
+
+    adapter.warmup()
+
+    assert len(adapter._graphs.rows) == 512
+    assert adapter.memory_footprint() == 200
+
+
+def test_a_warm_up_without_graph_tokens_records_nothing(cuda_free, checkpoint, tmp_path):
+    adapter, _, _ = loaded(checkpoint, tmp_path)
+    adapter.warmup()
+    assert adapter._graphs is None
 
 
 def test_the_engine_refuses_adapters_it_cannot_reproduce(tmp_path):

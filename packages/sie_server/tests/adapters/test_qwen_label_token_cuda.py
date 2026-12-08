@@ -237,6 +237,7 @@ def adapter(checkpoint):
         lora_rank=RANK,
     )
     loaded.load("cuda")
+    loaded.warmup()
     loaded.load_lora("a")
     loaded.load_lora("b")
     yield loaded

@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 import torch
 from sie_sdk.bundle_utils import match_bundle_models
+from sie_server.adapters._cuda_graphs import RECORDING_LOCK
 from sie_server.adapters.kokoro import adapter as kokoro_adapter
 from sie_server.adapters.kokoro import pipeline as kokoro_pipeline
 from sie_server.adapters.kokoro.adapter import SAMPLE_RATE, KokoroAdapter, wav_bytes
@@ -779,6 +780,22 @@ def test_paragraphs_are_prefetched_in_groups_the_parse_cache_can_hold() -> None:
     assert events[0] == ("prefetch", pipeline.PARSE_CACHE_SIZE)
     assert events[pipeline.PARSE_CACHE_SIZE + 1] == ("prefetch", 1)
     assert sum(1 for kind, _ in events if kind == "g2p") == count
+
+
+def test_synthesis_holds_graph_recordings_off_and_phonemizing_does_not() -> None:
+    pipeline = importlib.import_module("sie_server.adapters.kokoro.pipeline")
+    speaker = pipeline.EnglishPipeline.__new__(pipeline.EnglishPipeline)
+    held: list[tuple[str, bool]] = []
+    speaker.model = lambda ps, ref, speed: (held.append(("model", RECORDING_LOCK.locked())), torch.zeros(1))[1]
+    speaker.model.device = "cpu"  # ty: ignore[unresolved-attribute]
+    speaker.g2p = lambda text: (held.append(("g2p", RECORDING_LOCK.locked())) or "", [_token("a")])
+    speaker.fallback = SimpleNamespace(prefetch=lambda texts: None)
+    speaker._voices = {"voice": torch.zeros(pipeline.MAX_PHONEMES, 1, 4)}
+
+    for _ in speaker("one\ntwo", "voice"):
+        held.append(("caller", RECORDING_LOCK.locked()))
+
+    assert held == [("g2p", False), ("model", True), ("caller", False)] * 2
 
 
 def _speaker_failing_with(error: BaseException, *, in_prefetch: bool = False) -> Any:

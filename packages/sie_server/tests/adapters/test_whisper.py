@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import torch
 import transformers
+from sie_server.adapters._cuda_graphs import RECORDING_LOCK
 from sie_server.adapters.whisper.adapter import WhisperAdapter
 from sie_server.core.prepared import AudioPayload, PreparedItem
 from sie_server.core.preprocessor.audio import AudioPreprocessor
@@ -125,6 +126,23 @@ def test_extract_batches_pcm_and_maps_word_and_segment_timestamps() -> None:
             "temperature": 0.0,
         },
     }
+
+
+@pytest.mark.parametrize(
+    ("options", "held"), [({"temperature": 0.4}, True), ({"temperature": 0.0}, False), ({}, False)]
+)
+def test_only_sampling_holds_graph_recordings_off(options: dict[str, Any], held: bool) -> None:
+    adapter, pipeline = _loaded_adapter({"text": "hello", "chunks": []})
+    seen: list[bool] = []
+    output = pipeline.return_value
+    pipeline.side_effect = lambda *args, **kwargs: seen.append(RECORDING_LOCK.locked()) or output
+
+    adapter.extract(
+        [Item()], options=options, prepared_items=[PreparedItem(payload=_payload(), cost=1, original_index=0)]
+    )
+
+    assert seen == [held]
+    assert not RECORDING_LOCK.locked()
 
 
 def test_extract_moves_prompt_ids_to_inference_device() -> None:
