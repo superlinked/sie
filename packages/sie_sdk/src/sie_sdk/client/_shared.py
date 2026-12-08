@@ -200,16 +200,14 @@ def _url_origin(url: str) -> tuple[str, str, int] | None:
     return scheme, parts.hostname.lower(), port or (443 if scheme == "https" else 80)
 
 
-def resolve_api_key(api_key: str | None, base_url: str, control_plane_url: str | None = None) -> str | None:
+def resolve_api_key(api_key: str | None, base_url: str) -> str | None:
     """Return ``api_key``, or ``SIE_API_KEY`` when it is omitted and ``base_url`` is the ``SIE_BASE_URL`` origin.
 
     An explicit value, including an empty string, always wins, so a caller can
     opt out of the environment credential. The environment key is scoped to
     the origin named by ``SIE_BASE_URL``, or to SIE Serverless while
     ``SIE_BASE_URL`` is unset: a client built for any other URL does not
-    select it, and a client whose ``control_plane_url`` names another origin
-    must pass its key explicitly, because connection requests reuse the
-    client's key.
+    select it.
     """
     if api_key is not None:
         return api_key
@@ -217,12 +215,6 @@ def resolve_api_key(api_key: str | None, base_url: str, control_plane_url: str |
     env_origin = _url_origin(os.environ.get(SIE_BASE_URL_ENV, "").strip() or SIE_SERVERLESS_BASE_URL)
     if not env_api_key or env_origin is None or _url_origin(base_url) != env_origin:
         return None
-    if control_plane_url and _url_origin(control_plane_url) != env_origin:
-        msg = (
-            f"{SIE_API_KEY_ENV} is scoped to the {SIE_BASE_URL_ENV} origin (SIE Serverless when unset) "
-            "and is not sent to control_plane_url on another origin; pass api_key explicitly"
-        )
-        raise ValueError(msg)
     return env_api_key
 
 

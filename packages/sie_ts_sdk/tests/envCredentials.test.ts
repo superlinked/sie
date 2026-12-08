@@ -84,34 +84,6 @@ describe("SIEClient environment fallbacks", () => {
     },
   );
 
-  it("requires an explicit key for a controlPlaneUrl on another origin", async () => {
-    vi.stubEnv("SIE_BASE_URL", "https://gateway.example.test");
-    vi.stubEnv("SIE_API_KEY", "env-key");
-
-    expect(
-      () => new SIEClient(undefined, { controlPlaneUrl: "https://control.example.test" }),
-    ).toThrow(/controlPlaneUrl/);
-    const sameOrigin = new SIEClient(undefined, {
-      controlPlaneUrl: "https://gateway.example.test/control",
-    });
-    expect(await encodeAuthorization(sameOrigin)).toBe("Bearer env-key");
-    mockFetch.mockReset();
-    const explicit = new SIEClient(undefined, {
-      apiKey: "explicit-key",
-      controlPlaneUrl: "https://control.example.test",
-    });
-    expect(await encodeAuthorization(explicit)).toBe("Bearer explicit-key");
-  });
-
-  it("treats an empty controlPlaneUrl as no control plane", async () => {
-    vi.stubEnv("SIE_BASE_URL", "https://gateway.example.test");
-    vi.stubEnv("SIE_API_KEY", "env-key");
-
-    const client = new SIEClient(undefined, { controlPlaneUrl: "" });
-
-    expect(await encodeAuthorization(client)).toBe("Bearer env-key");
-  });
-
   it("treats an unreadable environment as unset", () => {
     const original = globalThis.process.env;
     Object.defineProperty(globalThis.process, "env", {
@@ -239,13 +211,5 @@ describe("SIEClient SIE Serverless default", () => {
     vi.stubEnv("SIE_API_KEY", "env-key");
 
     expect(() => new SIEClient(undefined, { apiKey: "" })).toThrow(/baseUrl is required/);
-  });
-
-  it("requires an explicit key for a controlPlaneUrl off the SIE Serverless origin", () => {
-    vi.stubEnv("SIE_API_KEY", "env-key");
-
-    expect(
-      () => new SIEClient(undefined, { controlPlaneUrl: "https://control.example.test" }),
-    ).toThrow(/controlPlaneUrl/);
   });
 });

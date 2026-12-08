@@ -46,7 +46,7 @@ from sie_sdk.encoding import (
 )
 from sie_sdk.exceptions import GatedModelError
 from sie_sdk.files import resolve_upload
-from sie_sdk.jobs import MalformedChunkError, build_job_body, connection_name
+from sie_sdk.jobs import MalformedChunkError, build_job_body
 from sie_sdk.types import (
     # Response types
     AppliedRate,
@@ -61,9 +61,6 @@ from sie_sdk.types import (
     ChatUsage,
     ClusterStatusMessage,
     ClusterSummary,
-    Connection,
-    ConnectionCreated,
-    ConnectionRevoked,
     CostEstimate,
     EncodeResult,
     Entity,
@@ -77,7 +74,6 @@ from sie_sdk.types import (
     HealthResponse,
     Item,
     JobChunk,
-    JobFieldMap,
     JobList,
     JobResultItem,
     JobResults,
@@ -120,9 +116,6 @@ __all__ = [
     "ChatUsage",
     "ClusterStatusMessage",
     "ClusterSummary",
-    "Connection",
-    "ConnectionCreated",
-    "ConnectionRevoked",
     "CostEstimate",
     "EncodeResult",
     "Entity",
@@ -142,7 +135,6 @@ __all__ = [
     "Item",
     "JobChunk",
     "JobFailedError",
-    "JobFieldMap",
     "JobList",
     "JobResultItem",
     "JobResults",
@@ -183,7 +175,6 @@ __all__ = [
     "WorkerInfo",
     "WorkerStatusMessage",
     "build_job_body",
-    "connection_name",
     "dense_embedding",
     "multivector_embedding",
     "normalize_sparse_vector",

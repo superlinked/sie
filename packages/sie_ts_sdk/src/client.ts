@@ -105,9 +105,6 @@ import {
   buildJobBody,
   decodeChunkBytes,
   jobChunks,
-  requireConnectionName,
-  requireConnectionSchemaPolicy,
-  requireConnectorIdempotencyKey,
 } from "./jobs.js";
 import { normalizeLoraOptions, validateLoraSelectors } from "./lora.js";
 import { packMessage, unpackMessage } from "./msgpack.js";
@@ -121,7 +118,6 @@ import {
   systemOneResult,
 } from "./systemone.js";
 import type {
-  AddConnectionOptions,
   Batch,
   BatchList,
   CapacityInfo,
@@ -129,9 +125,6 @@ import type {
   ChatCompletionChunk,
   ChatCompletionOptions,
   ChatCompletionRequest,
-  Connection,
-  ConnectionCreated,
-  ConnectionRevoked,
   CostEstimate,
   CreatePoolOptions,
   EncodeOptions,
@@ -231,23 +224,14 @@ function toModelInfo(wire: WireModelInfo): ModelInfo {
 
 /** The `client.jobs` batch namespace. */
 export interface JobsNamespace {
-  /** Submit a batch job; exact connector replays may return current status. */
-  submit(options: SubmitJobOptions): Promise<JobSubmitResult | JobStatus>;
+  /** Submit a batch job (`POST /v1/jobs`). */
+  submit(options: SubmitJobOptions): Promise<JobSubmitResult>;
   /** Fetch a job's public status doc (`GET /v1/jobs/{id}`). */
   get(jobId: string): Promise<JobStatus>;
   /** List the org's jobs (`GET /v1/jobs`; scoped to the key's org). */
   list(): Promise<JobStatus[]>;
   /** Cancel a job (`POST /v1/jobs/{id}/cancel`); the hold's remainder releases. */
   cancel(jobId: string): Promise<JobStatus>;
-  /** Confirm one exact connector plan revision for execution. */
-  execute(jobId: string, planRevision: number, idempotencyKey: string): Promise<JobStatus>;
-  /** Repair one exact recovery-required connector attempt and cutoff. */
-  repair(
-    jobId: string,
-    planRevision: number,
-    recoveryAttemptOrdinal: number,
-    idempotencyKey: string,
-  ): Promise<JobStatus>;
   /**
    * Retrieve a terminal job's chunk refs and decode the per-item results.
    *
@@ -272,27 +256,12 @@ export interface JobsNamespace {
    * (`failed`/`suspended`/`cancelled`) throws {@link JobFailedError} carrying
    * the status doc's `outcome`/`error_code`, so the failure is actionable
    * without re-reading the doc. The default is unchanged and back-compatible:
-   * every terminal (and the `planned` plan phase) is returned as-is.
+   * every terminal is returned as-is.
    */
   wait(
     jobId: string,
     options?: { timeoutMs?: number; pollMs?: number; raiseOnFailure?: boolean },
   ): Promise<JobStatus>;
-}
-
-/** The `client.connections` namespace (org-scoped connector auth). */
-export interface ConnectionsNamespace {
-  /** Create an org-scoped connection (connector auth by name). */
-  add(
-    name: string,
-    type: string,
-    secret: string,
-    options?: AddConnectionOptions,
-  ): Promise<ConnectionCreated>;
-  /** List the org's active connections (secrets redacted). */
-  list(): Promise<Connection[]>;
-  /** Revoke (soft-delete) a connection; frees the name for reuse. */
-  revoke(name: string): Promise<ConnectionRevoked>;
 }
 
 /** Accepted upload payloads — the same shapes `fetch` sends as a body. */
@@ -419,20 +388,13 @@ function resolveBaseUrl(baseUrl: string | undefined, apiKey: string | undefined)
 
 /**
  * `SIE_API_KEY`, scoped to the origin named by `SIE_BASE_URL`, or to SIE
- * Serverless while `SIE_BASE_URL` is unset. Connection requests reuse the
- * client's key, so a control-plane URL on another origin requires an explicit
- * key.
+ * Serverless while `SIE_BASE_URL` is unset.
  */
-function envApiKeyFor(baseUrl: string, controlPlaneUrl: string | undefined): string | undefined {
+function envApiKeyFor(baseUrl: string): string | undefined {
   const apiKey = readEnv(SIE_API_KEY_ENV);
   const envOrigin = urlOrigin(readEnv(SIE_BASE_URL_ENV) ?? SIE_SERVERLESS_BASE_URL);
   if (!apiKey || envOrigin === undefined || urlOrigin(baseUrl) !== envOrigin) {
     return undefined;
-  }
-  if (controlPlaneUrl && urlOrigin(controlPlaneUrl) !== envOrigin) {
-    throw new TypeError(
-      `${SIE_API_KEY_ENV} is scoped to the ${SIE_BASE_URL_ENV} origin (SIE Serverless when unset) and is not sent to controlPlaneUrl on another origin; pass apiKey explicitly.`,
-    );
   }
   return apiKey;
 }
@@ -982,14 +944,10 @@ export class SIEClient {
   private readonly apiKey?: string;
   private readonly defaultWaitForCapacity: boolean;
   private readonly provisionTimeout: number;
-  private readonly controlPlaneUrl?: string;
-  private readonly org?: string;
   private readonly remote?: "forbid";
 
   /** Batch class — `POST/GET /v1/jobs` on the keyed gateway. */
   readonly jobs: JobsNamespace;
-  /** Org-scoped connections (connector auth by name) on the control plane. */
-  readonly connections: ConnectionsNamespace;
   /** OpenAI-compatible Files API — `POST/GET /v1/files`. */
   readonly files: FilesNamespace;
   /** OpenAI-compatible Batch API — `POST/GET /v1/batches`. */
@@ -1058,15 +1016,13 @@ export class SIEClient {
     // for the same MILLISECONDS value. `timeoutMs` wins if both are set.
     this.timeout = options.timeoutMs ?? options.timeout ?? DEFAULT_TIMEOUT;
     this.gpu = options.gpu;
-    this.apiKey = options.apiKey ?? envApiKeyFor(this.baseUrl, options.controlPlaneUrl);
+    this.apiKey = options.apiKey ?? envApiKeyFor(this.baseUrl);
     // BREAKING CHANGE (0.7): default flipped from `false` to `true` to match
     // the Python SDK (`wait_for_capacity=True`). Callers that relied on
     // fail-fast 503 PROVISIONING / connect-error behaviour must now pass
     // `waitForCapacity: false` explicitly.
     this.defaultWaitForCapacity = options.waitForCapacity ?? true;
     this.provisionTimeout = options.provisionTimeout ?? DEFAULT_PROVISION_TIMEOUT;
-    this.controlPlaneUrl = options.controlPlaneUrl?.replace(/\/$/, "");
-    this.org = options.org;
     if (options.remote !== undefined && options.remote !== "forbid") {
       throw new TypeError(
         `remote must be "forbid" or omitted, got ${JSON.stringify(options.remote)}`,
@@ -1074,23 +1030,14 @@ export class SIEClient {
     }
     this.remote = options.remote;
 
-    // First-class batch + connector surface.
+    // First-class batch surface.
     this.jobs = {
       submit: (submitOptions) => this.jobSubmit(submitOptions),
       get: (jobId) => this.jobGet(jobId),
       list: () => this.jobList(),
       cancel: (jobId) => this.jobCancel(jobId),
-      execute: (jobId, planRevision, idempotencyKey) =>
-        this.jobExecute(jobId, planRevision, idempotencyKey),
-      repair: (jobId, planRevision, recoveryAttemptOrdinal, idempotencyKey) =>
-        this.jobRepair(jobId, planRevision, recoveryAttemptOrdinal, idempotencyKey),
       results: (jobId) => this.jobResults(jobId),
       wait: (jobId, options) => this.jobWait(jobId, options),
-    };
-    this.connections = {
-      add: (name, type, secret, options) => this.connectionAdd(name, type, secret, options),
-      list: () => this.connectionList(),
-      revoke: (name) => this.connectionRevoke(name),
     };
     // OpenAI-compatible Files + Batches surface — a base_url
     // swap makes an `openai` batch caller work unchanged.
@@ -3275,8 +3222,7 @@ export class SIEClient {
   }
 
   // ---------------------------------------------------------------------------
-  // Jobs + connections namespaces. Jobs ride the keyed gateway
-  // (`/v1/jobs`); connections ride the control plane (`/internal/orgs/{org}/…`).
+  // Jobs namespace, on the keyed gateway (`/v1/jobs`).
   // ---------------------------------------------------------------------------
 
   /**
@@ -3293,14 +3239,12 @@ export class SIEClient {
     body?: unknown,
     timeoutMs: number = this.timeout,
     onError?: (response: Response) => Promise<void>,
-    extraHeaders?: Record<string, string>,
   ): Promise<T> {
     const url = target.startsWith("http") ? target : `${this.baseUrl}${target}`;
     const headers: Record<string, string> = {
       Accept: JSON_CONTENT_TYPE,
       [SDK_VERSION_HEADER]: SDK_VERSION,
     };
-    if (extraHeaders) Object.assign(headers, extraHeaders);
     if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
     const init: RequestInit = { method, headers };
     if (body !== undefined) {
@@ -3334,25 +3278,12 @@ export class SIEClient {
     }
   }
 
-  private async jobSubmit(options: SubmitJobOptions): Promise<JobSubmitResult | JobStatus> {
-    const body = buildJobBody(options);
-    let extraHeaders: Record<string, string> | undefined;
-    if ("src" in body) {
-      extraHeaders = { "Idempotency-Key": requireConnectorIdempotencyKey(options.idempotencyKey) };
-    } else if (options.idempotencyKey != null) {
-      throw new RequestError(
-        "idempotencyKey applies only to connector-src jobs; inline items must omit it",
-        "invalid_request",
-        400,
-      );
-    }
-    return this.jsonRequest<JobSubmitResult | JobStatus>(
+  private async jobSubmit(options: SubmitJobOptions): Promise<JobSubmitResult> {
+    return this.jsonRequest<JobSubmitResult>(
       "/v1/jobs",
       "POST",
-      body,
+      buildJobBody(options),
       Math.max(this.timeout, DEFAULT_LONG_RUNNING_TIMEOUT),
-      undefined,
-      extraHeaders,
     );
   }
 
@@ -3367,40 +3298,6 @@ export class SIEClient {
 
   private async jobCancel(jobId: string): Promise<JobStatus> {
     return this.jsonRequest<JobStatus>(`/v1/jobs/${encodeURIComponent(jobId)}/cancel`, "POST");
-  }
-
-  private async jobExecute(
-    jobId: string,
-    planRevision: number,
-    idempotencyKey: string,
-  ): Promise<JobStatus> {
-    return this.jsonRequest<JobStatus>(
-      `/v1/jobs/${encodeURIComponent(jobId)}/execute`,
-      "POST",
-      { plan_revision: planRevision },
-      this.timeout,
-      undefined,
-      { "Idempotency-Key": requireConnectorIdempotencyKey(idempotencyKey) },
-    );
-  }
-
-  private async jobRepair(
-    jobId: string,
-    planRevision: number,
-    recoveryAttemptOrdinal: number,
-    idempotencyKey: string,
-  ): Promise<JobStatus> {
-    return this.jsonRequest<JobStatus>(
-      `/v1/jobs/${encodeURIComponent(jobId)}/repair`,
-      "POST",
-      {
-        plan_revision: planRevision,
-        recovery_attempt_ordinal: recoveryAttemptOrdinal,
-      },
-      this.timeout,
-      undefined,
-      { "Idempotency-Key": requireConnectorIdempotencyKey(idempotencyKey) },
-    );
   }
 
   private async jobResults(jobId: string): Promise<JobResults> {
@@ -3483,7 +3380,6 @@ export class SIEClient {
     const deadline = Date.now() + timeoutMs;
     for (;;) {
       const job = await this.jobGet(jobId);
-      if (job.phase === "planned") return job;
       const state = job.state;
       if (state && TERMINAL_JOB_STATES.has(state)) {
         if (options?.raiseOnFailure && state !== "succeeded") {
@@ -3545,64 +3441,6 @@ export class SIEClient {
     } finally {
       clearTimeout(timeoutId);
     }
-  }
-
-  private connectionsBase(): string {
-    if (!this.controlPlaneUrl) {
-      throw new RequestError(
-        "connections require controlPlaneUrl on the client: new SIEClient(url, { controlPlaneUrl, org })",
-        "missing_control_plane_url",
-        400,
-      );
-    }
-    if (!this.org) {
-      throw new RequestError(
-        "connections require org on the client: new SIEClient(url, { controlPlaneUrl, org })",
-        "missing_org",
-        400,
-      );
-    }
-    return `${this.controlPlaneUrl}/internal/orgs/${encodeURIComponent(this.org)}/connections`;
-  }
-
-  private async connectionAdd(
-    name: string,
-    type: string,
-    secret: string,
-    options: AddConnectionOptions = {},
-  ): Promise<ConnectionCreated> {
-    requireConnectionName(name);
-    const schemaPolicy = requireConnectionSchemaPolicy(
-      type,
-      options.sourceSchema,
-      options.sinkSchema,
-    );
-    const body: Record<string, unknown> = {
-      type,
-      name,
-      secret,
-    };
-    if (schemaPolicy) {
-      body.source_schema = schemaPolicy.sourceSchema;
-      body.sink_schema = schemaPolicy.sinkSchema;
-    }
-    return this.jsonRequest<ConnectionCreated>(this.connectionsBase(), "POST", body);
-  }
-
-  private async connectionList(): Promise<Connection[]> {
-    const data = await this.jsonRequest<{ connections?: Connection[] }>(
-      this.connectionsBase(),
-      "GET",
-    );
-    return Array.isArray(data) ? data : (data.connections ?? []);
-  }
-
-  private async connectionRevoke(name: string): Promise<ConnectionRevoked> {
-    const canonicalName = requireConnectionName(name);
-    return this.jsonRequest<ConnectionRevoked>(
-      `${this.connectionsBase()}/${canonicalName}`,
-      "DELETE",
-    );
   }
 
   // ---------------------------------------------------------------------------

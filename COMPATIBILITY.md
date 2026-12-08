@@ -104,6 +104,27 @@ or undeclared keys.
   An omitted `strict` is not strict on either route, while OpenAI's Responses
   API tries strict mode whenever the schema allows it.
 
+## SDK connector jobs and connections: removed
+
+The Python and TypeScript SDKs no longer submit jobs that read from or write to
+a connector URI (`postgres://`, `s3://`, `upload://`), and no longer manage
+connections. This is a **breaking minor change**. It skips the deprecation
+window below: no server in this repository implements these requests, so the
+methods had nothing to call here.
+
+- `client.connections` is removed, with the client options that only it used:
+  `control_plane_url` and `org` (Python), `controlPlaneUrl` and `org`
+  (TypeScript).
+- `client.jobs.execute` and `client.jobs.repair` are removed.
+- `client.jobs.submit` takes inline items only. A URI `source`, or any `sink`
+  other than `"return"`, fails in the client before a request is sent. The
+  connection, field-map, output-field, execution and idempotency-key arguments
+  are removed.
+
+To migrate, read the rows in your own code, pass them as `source=[...]`, and
+write what `client.jobs.results` returns to your store. Inline jobs send the
+same request as before.
+
 This document defines SIE's compatibility commitments: what constitutes a breaking change, how deprecations are communicated, and what must be true before declaring 1.0.
 
 ---

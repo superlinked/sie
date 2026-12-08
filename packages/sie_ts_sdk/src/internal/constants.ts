@@ -17,7 +17,7 @@ export const HTTP_GATEWAY_TIMEOUT = 504;
 // (matches the Python SDK's DEFAULT_READ_TIMEOUT_S).
 export const DEFAULT_TIMEOUT = 150_000; // 150 seconds
 // Floor for long-running POSTs (jobs.submit / files.upload / batches.create) so
-// a large upload / connector preflight / batch creation does not abort while the
+// a large upload / job preflight / batch creation does not abort while the
 // server keeps working. Matches the Python SDK's 120s floor.
 export const DEFAULT_LONG_RUNNING_TIMEOUT = 120_000; // 2 minutes
 export const DEFAULT_PROVISION_TIMEOUT = 900_000; // 15 minutes (900s matches the Python SDK's DEFAULT_PROVISION_TIMEOUT_S)

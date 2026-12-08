@@ -280,14 +280,6 @@ describe("jobs.wait raiseOnFailure", () => {
     const job = await client.jobs.wait("job-1", { pollMs: 0, raiseOnFailure: true });
     expect(job.state).toBe("succeeded");
   });
-
-  it("returns a stable planned connector phase without raising", async () => {
-    mockFetch.mockResolvedValue(
-      jsonResponse({ id: "job-plan-1", state: "queued", execution: "plan", phase: "planned" }),
-    );
-    const job = await client.jobs.wait("job-plan-1", { pollMs: 0, raiseOnFailure: true });
-    expect(job.phase).toBe("planned");
-  });
 });
 
 describe("decodeResultItem scalar validation", () => {
