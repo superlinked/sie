@@ -59,6 +59,9 @@ def _namespace(root: str, gpu: str) -> str:
     info = path.stat()
     if info.st_uid != os.geteuid() or info.st_mode & stat.S_IWOTH:
         raise PermissionError(f"{path} belongs to another user or is writable by every user")
+    if info.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+        # Kubernetes can give a volume's fsGroup write access to everything on it when it mounts the volume.
+        path.chmod(0o700)
     with tempfile.NamedTemporaryFile(dir=path, prefix=".probe-"):
         pass
     return str(path)

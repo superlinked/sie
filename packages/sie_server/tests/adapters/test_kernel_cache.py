@@ -142,6 +142,12 @@ def test_the_directory_is_private_and_another_users_is_refused(machine, monkeypa
 
     triton.knobs.cache.manager_class = None
     cache._namespace.cache_clear()
+    namespace.chmod(0o2770)
+    assert cache.enable()
+    assert namespace.stat().st_mode & 0o777 == 0o700
+
+    triton.knobs.cache.manager_class = None
+    cache._namespace.cache_clear()
     namespace.chmod(0o707)
     assert not cache.enable()
     namespace.chmod(0o700)

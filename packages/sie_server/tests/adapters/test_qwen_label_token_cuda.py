@@ -227,6 +227,7 @@ def test_a_later_process_tunes_nothing_and_scores_the_same(checkpoint, monkeypat
         return len(benches), logits, picks
 
     with triton.knobs.cache.scope():
+        triton.knobs.cache.manager_class = None
         first, logits, picks = start()
         again, same_logits, same_picks = start()
         for result in tmp_path.rglob("*.autotune.json"):
