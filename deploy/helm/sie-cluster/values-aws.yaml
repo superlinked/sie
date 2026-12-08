@@ -167,6 +167,13 @@ workers:
           imageBundle: sglang
           minReplicas: 0
           maxReplicas: 4
+        # Models that need transformers 5, such as LightOnOCR, GLM-OCR, GLiNER2 and
+        # the Qwen decision models. Off by default because its image is several GB
+        # and the image pre-pull downloads it to every L4 node.
+        transformers5:
+          enabled: false
+          minReplicas: 0
+          maxReplicas: 4
 
     # AWS g6e.2xlarge pool (NVIDIA L40S). Disabled by default; enable it with a
     # terraform-aws-sie gpu_node_groups entry whose labels set
