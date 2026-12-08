@@ -129,6 +129,8 @@ struct ChildInstance {
     unreachable: bool,
     /// The process has its configs back but not its pins.
     pins_due: bool,
+    /// Models of the pool's configs that the process reported it cannot serve.
+    unsupported_models: Vec<String>,
 }
 
 impl ChildInstance {
@@ -427,31 +429,28 @@ impl AdapterWorkerPool {
     }
 
     /// Give each replaced child the configs and pins its predecessor held.
-    /// Its siblings are left alone. Returns the models the restored children
-    /// report as unsupported. A child that fails stays without configs, and so
-    /// not ready, until a later call succeeds.
+    /// Its siblings are left alone. Returns the models that any child reports
+    /// as unsupported, or `None` if nothing was restored. A child that fails
+    /// stays without configs, and so not ready, until a later call succeeds.
     ///
     /// The caller must exclude config applies.
-    pub async fn restore_replaced_children(&self) -> Vec<String> {
+    pub async fn restore_replaced_children(&self) -> Option<Vec<String>> {
         let configs = self
             .applied_configs
             .lock()
             .expect("adapter worker applied configs poisoned")
-            .clone();
-        let Some(configs) = configs else {
-            return Vec::new();
-        };
-        let mut unsupported_models = Vec::new();
+            .clone()?;
+        let mut restored = false;
         for child in self.children.iter().filter(|child| child.lost_configs()) {
             match self.restore_child(child, &configs).await {
-                Ok(unsupported) => {
+                Ok(()) => {
                     info!(
                         child_index = child.index,
                         models = configs.export.as_ref().map_or(0, |req| req.models.len()),
                         deltas = configs.deltas.len(),
                         "adapter-worker-pool: configs restored to replaced worker process"
                     );
-                    unsupported_models.extend(unsupported);
+                    restored = true;
                     self.restore_pins(child).await;
                 }
                 Err(e) => warn!(
@@ -464,14 +463,23 @@ impl AdapterWorkerPool {
         self.runtime_state
             .worker_gpu_slots_ready
             .set(self.ready_child_count() as i64);
-        unsupported_models
+        restored.then(|| {
+            let mut unsupported_models = Vec::new();
+            for child in &self.children {
+                merge_unsupported_models(
+                    &mut unsupported_models,
+                    child.instance().unsupported_models.clone(),
+                );
+            }
+            unsupported_models
+        })
     }
 
     async fn restore_child(
         &self,
         child: &AdapterWorkerChild,
         configs: &AppliedConfigs,
-    ) -> Result<Vec<String>, IpcError> {
+    ) -> Result<(), IpcError> {
         let instance = self.identify_child(child).await;
         let mut bundle_config_hash = String::new();
         let mut unsupported_models = Vec::new();
@@ -505,9 +513,10 @@ impl AdapterWorkerPool {
             let mut state = child.instance();
             state.configured = Some(instance);
             state.pins_due = true;
+            state.unsupported_models = unsupported_models;
         }
         self.mark_child_ready_from_health_success(child);
-        Ok(unsupported_models)
+        Ok(())
     }
 
     /// Pins make a worker load models, and a config apply can wait for a load,
@@ -555,11 +564,13 @@ impl AdapterWorkerPool {
     }
 
     /// Record an export that every child applied. `instances` holds the
-    /// identity of each child before it was sent.
+    /// identity of each child before it was sent, `unsupported_models` what
+    /// each child answered.
     fn record_applied_export(
         &self,
         req: ReplaceModelConfigsRequest,
         instances: Vec<String>,
+        unsupported_models: Vec<Vec<String>>,
         bundle_config_hash: String,
     ) {
         *self
@@ -571,8 +582,12 @@ impl AdapterWorkerPool {
             deltas: Vec::new(),
             bundle_config_hash,
         });
-        for (child, instance) in self.children.iter().zip(instances) {
-            child.instance().configured = Some(instance);
+        for ((child, instance), unsupported) in
+            self.children.iter().zip(instances).zip(unsupported_models)
+        {
+            let mut state = child.instance();
+            state.configured = Some(instance);
+            state.unsupported_models = unsupported;
         }
     }
 
@@ -581,6 +596,7 @@ impl AdapterWorkerPool {
         &self,
         req: ApplyModelConfigRequest,
         instances: Vec<String>,
+        unsupported_models: Vec<Vec<String>>,
         bundle_config_hash: String,
     ) {
         let mut applied = self
@@ -600,9 +616,13 @@ impl AdapterWorkerPool {
         configs.deltas.push(req);
         configs.bundle_config_hash = bundle_config_hash;
         drop(applied);
-        for (child, instance) in self.children.iter().zip(instances) {
+        for ((child, instance), unsupported) in
+            self.children.iter().zip(instances).zip(unsupported_models)
+        {
+            let mut state = child.instance();
             // A delta alone does not configure a process that lost the rest.
-            child.instance().configured.get_or_insert(instance);
+            state.configured.get_or_insert(instance);
+            state.unsupported_models = unsupported;
         }
     }
 
@@ -745,6 +765,7 @@ impl AdapterWorkerPool {
         let mut combined = None;
         let mut last_err = None;
         let mut instances = Vec::with_capacity(self.children.len());
+        let mut unsupported_models = Vec::with_capacity(self.children.len());
         for child in &self.children {
             instances.push(self.identify_child(child).await);
             match self.apply_delta_to_child(child, req.clone()).await {
@@ -755,6 +776,7 @@ impl AdapterWorkerPool {
                             "adapter-worker-pool: child rejected config apply"
                         );
                     }
+                    unsupported_models.push(resp.unsupported_models.clone());
                     merge_apply_model_config_response(&mut combined, resp);
                 }
                 Err(e) => {
@@ -769,7 +791,12 @@ impl AdapterWorkerPool {
         }
         let resp = combined.expect("at least one child exists");
         if resp.applied {
-            self.record_applied_delta(req, instances, resp.bundle_config_hash.clone());
+            self.record_applied_delta(
+                req,
+                instances,
+                unsupported_models,
+                resp.bundle_config_hash.clone(),
+            );
             self.clear_config_quarantine_after_success("apply_model_config", generation);
         } else {
             self.quarantine_config_fanout("apply_model_config rejected or diverged", generation);
@@ -788,6 +815,7 @@ impl AdapterWorkerPool {
         let mut combined = None;
         let mut last_err = None;
         let mut instances = Vec::with_capacity(self.children.len());
+        let mut unsupported_models = Vec::with_capacity(self.children.len());
         for child in &self.children {
             instances.push(self.identify_child(child).await);
             match child.ipc.replace_model_configs(req.clone()).await {
@@ -798,6 +826,7 @@ impl AdapterWorkerPool {
                             "adapter-worker-pool: child rejected config replace"
                         );
                     }
+                    unsupported_models.push(resp.unsupported_models.clone());
                     merge_replace_model_configs_response(&mut combined, resp);
                 }
                 Err(e) => {
@@ -812,7 +841,12 @@ impl AdapterWorkerPool {
         }
         let resp = combined.expect("at least one child exists");
         if resp.applied {
-            self.record_applied_export(req, instances, resp.bundle_config_hash.clone());
+            self.record_applied_export(
+                req,
+                instances,
+                unsupported_models,
+                resp.bundle_config_hash.clone(),
+            );
             self.clear_config_quarantine_after_success("replace_model_configs", generation);
         } else {
             self.quarantine_config_fanout("replace_model_configs rejected or diverged", generation);

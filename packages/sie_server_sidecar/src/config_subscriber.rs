@@ -173,34 +173,28 @@ impl ConfigApplyState {
     /// hash, then list, matching the heartbeat encoder, so a heartbeat never
     /// pairs one apply's hash with another apply's list.
     fn set_applied_view(&self, hash: String, unsupported_models: Vec<String>) {
-        let mut unsupported: Vec<String> = unsupported_models
-            .into_iter()
-            .map(|model| model.trim().to_string())
-            .filter(|model| !model.is_empty())
-            .collect();
-        unsupported.sort();
-        unsupported.dedup();
         let mut hash_guard = self
             .bundle_config_hash
             .write()
             .expect("bundle config hash lock poisoned");
-        *self
-            .unsupported_models
-            .write()
-            .expect("unsupported models lock poisoned") = unsupported;
+        self.set_unsupported_models(unsupported_models);
         *hash_guard = hash;
     }
 
-    /// Add models that a restored child reports it cannot serve. The hash is
-    /// unchanged by a restore, so the pair stays consistent.
-    pub fn add_unsupported_models(&self, models: Vec<String>) {
-        let mut unsupported = self
+    /// Replace the unsupported models after a restore, which leaves the hash
+    /// as it is. The caller must exclude config applies.
+    pub fn set_unsupported_models(&self, models: Vec<String>) {
+        let mut models: Vec<String> = models
+            .into_iter()
+            .map(|model| model.trim().to_string())
+            .filter(|model| !model.is_empty())
+            .collect();
+        models.sort();
+        models.dedup();
+        *self
             .unsupported_models
             .write()
-            .expect("unsupported models lock poisoned");
-        unsupported.extend(models);
-        unsupported.sort();
-        unsupported.dedup();
+            .expect("unsupported models lock poisoned") = models;
     }
 
     pub fn set_loaded_models<I>(&self, models: I)

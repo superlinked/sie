@@ -26,8 +26,9 @@ pub fn spawn(pool: Arc<AdapterWorkerPool>, state: Arc<ConfigApplyState>) -> Join
             // stopping inference on the other children. The replaced child is
             // not ready, and a restore does not change the committed hash.
             let _execution_guard = state.lock_execution().await;
-            let unsupported_models = pool.restore_replaced_children().await;
-            state.add_unsupported_models(unsupported_models);
+            if let Some(models) = pool.restore_replaced_children().await {
+                state.set_unsupported_models(models);
+            }
         }
     })
 }

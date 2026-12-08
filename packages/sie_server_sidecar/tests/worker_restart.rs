@@ -74,6 +74,8 @@ struct Faults {
     echo_hash: AtomicBool,
     /// Never answer a ping.
     hang_pings: AtomicBool,
+    /// Report these models as unsupported after a `ReplaceModelConfigs`.
+    unsupported: Mutex<Vec<String>>,
 }
 
 struct FakeWorker {
@@ -194,6 +196,7 @@ async fn serve(
                     "applied": true,
                     "bundle_config_hash": registry.reply_hash(body, &faults),
                     "applied_models": registry.models,
+                    "unsupported_models": *faults.unsupported.lock().unwrap(),
                 })
             }
             "ApplyModelConfig" => {
@@ -693,6 +696,41 @@ async fn restore_is_retried_when_the_worker_dies_during_it() {
 
     pool.ping_all(0.0).await;
     wait_for("the second restore succeeded", || worker.models() == ["a"]).await;
+    restorer.abort();
+}
+
+#[tokio::test]
+async fn restore_replaces_what_the_previous_process_could_not_serve() {
+    let dir = socket_dir();
+    let sockets = [dir.path().join("ipc-0.sock"), dir.path().join("ipc-1.sock")];
+    let sibling = FakeWorker::start(sockets[0].clone(), true);
+    let mut worker = FakeWorker::start(sockets[1].clone(), true);
+    *sibling.faults.unsupported.lock().unwrap() = vec!["a".into()];
+    *worker.faults.unsupported.lock().unwrap() = vec!["b".into()];
+    let pool = pool(&sockets);
+    pool.replace_model_configs(export(&["a", "b"]))
+        .await
+        .unwrap();
+    let state = Arc::new(ConfigApplyState::new(String::new()));
+    let unsupported = state.unsupported_models();
+    let restorer = config_restorer::spawn(Arc::clone(&pool), state);
+
+    worker.kill().await;
+    worker.boot();
+    pool.ping_all(0.0).await;
+    wait_for("both children's models are listed", || {
+        *unsupported.read().unwrap() == ["a", "b"]
+    })
+    .await;
+
+    worker.kill().await;
+    worker.faults.unsupported.lock().unwrap().clear();
+    worker.boot();
+    pool.ping_all(0.0).await;
+    wait_for("only the sibling's model is listed", || {
+        *unsupported.read().unwrap() == ["a"]
+    })
+    .await;
     restorer.abort();
 }
 
