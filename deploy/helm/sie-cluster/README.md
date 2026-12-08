@@ -1965,9 +1965,7 @@ and present its first comma-separated token when they call the gateway. Every
 sidecar then holds every client token in that Secret. To give the sidecars
 their own token, see [below](#separate-worker-sidecar-token).
 `workers.common.workerSidecar.extraEnv` cannot set `SIE_GATEWAY_API_KEY`
-while the chart wires it. To remove an entry that an older chart accepted, see
-[below](#moving-gateway-auth-out-of-extraenv). The MCP edge does not receive the
-Secret: set
+while the chart wires it. The MCP edge does not receive the Secret: set
 `mcpEdge.clusterApiKey.existingSecretName` and `mcpEdge.clusterApiKey.secretKey`
 to a Secret key holding one gateway token. The MCP edge presents the whole
 value, so that key must hold a single token. The render fails when the gateway
@@ -2115,33 +2113,23 @@ entry can make Helm delete both from the live Deployment. Without
 `SIE_AUTH_TOKEN` the gateway refuses every API request. Without `SIE_AUTH_MODE`
 as well, it runs without authentication.
 
-With autoscaling on, a release on chart 0.6.20 must first complete
-[its migration](#autoscaling). Migrate to chart 0.10.1, which still accepts these
-entries, and leave them unchanged.
+These steps are for a release that already runs chart 0.11.0 or later. Worker
+sidecars of older charts present the whole Secret key, so the gateway refuses their
+calls when the key lists several tokens. Before you start:
 
-Then keep new pods from starting until the Deployment is right:
+- Stay on the installed chart version, which `helm list` shows: pass it as
+  `--version` in step 3. Upgrade the chart only after step 5, because a newer
+  chart's hooks can wait for a metric that the paused gateway does not send.
+- Set the key that `gateway.auth.tokenSecretName` will name to exactly the tokens
+  the gateway accepts now, or it refuses the missing ones after step 5.
+
+Then keep new gateway pods from starting until the Deployment is right:
 
 1. Pause the gateway's rollout:
 
    ```bash
    kubectl rollout pause deployment/<FULLNAME>-gateway -n <NAMESPACE>
    ```
-
-   Charts before 0.11.0 also let `workers.common.workerSidecar.extraEnv` repeat
-   `SIE_GATEWAY_API_KEY`, and removing it can take the token from the worker
-   sidecars in the same way. If yours sets it, hold the worker pods too. The
-   command must report every worker StatefulSet as patched:
-
-   ```bash
-   kubectl get statefulset -n <NAMESPACE> -l app.kubernetes.io/instance=<RELEASE>,app.kubernetes.io/component=worker -o name |
-     xargs -I{} kubectl patch {} -n <NAMESPACE> -p '{"spec":{"updateStrategy":{"type":"RollingUpdate","rollingUpdate":{"partition":1000000}}}}'
-   ```
-
-   A held pool that scales up from zero still starts with the new settings, which
-   may lack the token until you release it. For each pool that must serve during
-   the change, first set `minReplicas` to at least 1 and run `helm upgrade`. The
-   chart sets no `updateStrategy`: if you set one on a worker StatefulSet yourself,
-   record it before the hold, and in step 5 restore it instead.
 
 2. In one values change, set `gateway.auth.mode: token` and
    `gateway.auth.tokenSecretName`, and remove `SIE_AUTH_MODE`, `SIE_AUTH_TOKEN`
@@ -2150,12 +2138,13 @@ Then keep new pods from starting until the Deployment is right:
    render fails. If it held a token of the sidecars' own, store that token in a
    Secret key and name the key in [`gatewayToken`](#separate-worker-sidecar-token)
    in the same change. The gateway's Secret must list it too. Without
-   `gatewayToken`, the sidecars receive every client token.
+   `gatewayToken`, the sidecars receive every client token. Charts up to 0.11.7
+   ignore `gatewayToken`, so there it takes effect only once you upgrade the chart.
 3. Run the same `helm upgrade` twice. Both runs must succeed: the second one
    restores what the first one deleted. After a failed run, repeat the upgrade
    until two runs have succeeded, even if the check in step 4 already passes. Leave
    out options that roll back on failure, such as `--atomic`, and `--force`, which
-   starts new pods. `--wait` does not wait for a paused Deployment.
+   resumes the rollout. `--wait` does not wait for a paused Deployment.
 4. Check the live Deployment. The command prints no token:
 
    ```bash
@@ -2173,29 +2162,11 @@ Then keep new pods from starting until the Deployment is right:
    upgrade as in step 3, and if that does not help, correct the values. Until you
    resume, gateway pods keep the old settings, including pods that are replaced or
    added.
-
-   If you held the worker pods, check them too:
-
-   ```bash
-   kubectl get statefulset -n <NAMESPACE> -l app.kubernetes.io/instance=<RELEASE>,app.kubernetes.io/component=worker -o jsonpath='{range .items[*]}{.metadata.name}:{range .spec.template.spec.containers[?(@.name=="worker-sidecar")].env[?(@.name=="SIE_GATEWAY_API_KEY")]} token from {.valueFrom.secretKeyRef.name}/{.valueFrom.secretKeyRef.key}{end}{"\n"}{end}'
-   ```
-
-   It must print one line for each worker StatefulSet, naming one Secret and key:
-   those of `gatewayToken`, or the gateway's own without it. Otherwise do not
-   release them, and repeat the upgrade as in step 3.
 5. Only then resume, and wait for the rollout:
 
    ```bash
    kubectl rollout resume deployment/<FULLNAME>-gateway -n <NAMESPACE>
    kubectl rollout status deployment/<FULLNAME>-gateway -n <NAMESPACE>
-   ```
-
-   Then release the worker pods, if you held them, and wait for each rollout with
-   `kubectl rollout status statefulset/<NAME> -n <NAMESPACE>`:
-
-   ```bash
-   kubectl get statefulset -n <NAMESPACE> -l app.kubernetes.io/instance=<RELEASE>,app.kubernetes.io/component=worker -o name |
-     xargs -I{} kubectl patch {} -n <NAMESPACE> -p '{"spec":{"updateStrategy":{"rollingUpdate":{"partition":0}}}}'
    ```
 
 #### Separate worker sidecar token
