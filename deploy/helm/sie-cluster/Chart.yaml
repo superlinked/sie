@@ -15,6 +15,7 @@ keywords:
 home: https://github.com/superlinked/sie
 sources:
   - https://github.com/superlinked/sie
+  - https://github.com/superlinked/sie/tree/main/deploy/helm/sie-cluster
 maintainers:
   - name: Superlinked
     email: support@superlinked.com

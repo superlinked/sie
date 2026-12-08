@@ -396,11 +396,8 @@ The chart stores hook-applied ScaledObjects in deterministic Helm-owned
 ConfigMap shards of at most 32 worker lanes. Chart-managed autoscaling admits
 192 physical worker lanes when KEDA and Prometheus are external, or 96 when
 either dependency is installed by this release; the gateway's telemetry
-runtime can still represent 1,024. These chart limits keep the complete Helm
-release record conservative with maximum-length, high-entropy identities. With
-Helm 3.16.4, the external profile encodes 192 lanes to about 840 KiB and the
-worst bundled profile encodes 96 lanes to about 853 KiB, each leaving at least
-64 KiB below the 917,504-byte release budget at this revision.
+runtime can still represent 1,024. These chart limits bound the
+[release record](#release-record-size).
 The ordinary post-install/post-upgrade/post-rollback hook applies the target
 shards and prunes removed release-managed ScaledObjects. It refuses to adopt a
 same-name object unless that object already carries this Helm release's exact
@@ -758,6 +755,27 @@ alerts use kube-state-metrics, while queue pressure comes from the
 gateway-owned KEDA contract. Runtime pressure still travels in the worker
 heartbeat that feeds the gateway; it is not duplicated as application
 Prometheus instrumentation.
+
+## Release record size
+
+Helm stores every release revision in one Secret: the packaged chart files, the
+values, and the rendered manifests, compressed. Kubernetes refuses a Secret over
+1,048,576 bytes, and the install then fails with `Too long: may not be more than
+1048576 bytes`. `mise run helm -- package` therefore fails when the record for
+the default values or for any shipped `values-*.yaml` is over 917,504 bytes. The
+rest is left for your own values and worker lanes.
+
+With Helm 3.16.4, the record is about 545,000 bytes for the default values and
+780,000 to 787,000 bytes for the cloud values files. At the
+[lane limits](#autoscaling), measured with one pool per lane and random
+12-character pool, profile, queue and bundle names, it is about 752,000 bytes
+for 192 lanes with external KEDA and Prometheus, and 882,000 bytes for 96 lanes
+on `values-gke.yaml`. Random 63-character names bring both close to 1,000,000
+bytes, so use short names near the lane limits.
+
+To keep the record small, the package leaves out this README (`helm show readme`
+prints nothing) and the [vendored cert-manager CRDs](#vendored-crds) have no
+field descriptions.
 
 ## Configuration
 
@@ -2534,10 +2552,22 @@ cert-manager and trust-manager CRDs are vendored at `deploy/helm/sie-cluster/crd
 
 The vendored bundles are pinned to the same version as the subchart pins in `Chart.yaml`:
 
-- `crds/cert-manager.crds.yaml` — fetched from the cert-manager release: `curl -fsSL -o crds/cert-manager.crds.yaml https://github.com/cert-manager/cert-manager/releases/download/v<X.Y.Z>/cert-manager.crds.yaml`
+- `crds/cert-manager.crds.yaml` — fetched from the cert-manager release, without the field descriptions. They validate nothing and take about 175,000 bytes of every [release record](#release-record-size); `kubectl explain` shows the fields without them. From the chart directory:
+
+  ```bash
+  curl -fsSL https://github.com/cert-manager/cert-manager/releases/download/v<X.Y.Z>/cert-manager.crds.yaml | awk '
+    BEGIN { print "# Modified by SIE: field descriptions removed."; skip = -1 }
+    { match($0, /^ */) }
+    skip >= 0 && (RLENGTH > skip || NF == 0) { next }
+    { skip = -1 }
+    /^ *description: *[^ ]/ { skip = RLENGTH; next }
+    { print }
+  ' > crds/cert-manager.crds.yaml
+  ```
+
 - `crds/trust-manager.crds.yaml` — extracted from the subchart tarball: `helm template trust-manager charts/trust-manager-v<X.Y.Z>.tgz --show-only templates/crd-trust.cert-manager.io_bundles.yaml > crds/trust-manager.crds.yaml`
 
-When bumping the subchart version pin in `Chart.yaml`, re-vendor both files and re-run the golden-diff tests to surface CRD schema changes.
+When bumping the subchart version pin in `Chart.yaml`, re-vendor both files. `tools/ci/tests/test_helm_render.py` compares the cert-manager file with the CRDs in the locked subchart, descriptions aside.
 
 ### Uninstall caveat
 
