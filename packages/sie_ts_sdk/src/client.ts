@@ -3226,21 +3226,21 @@ export class SIEClient {
   // ---------------------------------------------------------------------------
 
   /**
-   * One JSON request over `fetch` (bearer auth reused; absolute or
-   * base-relative URL).
+   * One JSON request over `fetch` to a path under the base URL, with the
+   * client's bearer key.
    *
    * `onError` runs BEFORE the generic {@link handleError} dispatch, so a route
    * with its own typed failure taxonomy (the #2435 cost estimate's unroutable
    * verdict) can short-circuit without a second copy of this request path.
    */
   private async jsonRequest<T>(
-    target: string,
+    path: string,
     method: "GET" | "POST" | "DELETE",
     body?: unknown,
     timeoutMs: number = this.timeout,
     onError?: (response: Response) => Promise<void>,
   ): Promise<T> {
-    const url = target.startsWith("http") ? target : `${this.baseUrl}${target}`;
+    const url = `${this.baseUrl}${path}`;
     const headers: Record<string, string> = {
       Accept: JSON_CONTENT_TYPE,
       [SDK_VERSION_HEADER]: SDK_VERSION,

@@ -114,24 +114,34 @@ methods had nothing to call here.
 
 - `client.connections` is removed, with the client options that only it used:
   `control_plane_url` and `org` (Python), `controlPlaneUrl` and `org`
-  (TypeScript).
+  (TypeScript). Python raises `TypeError` for them; untyped TypeScript code can
+  still pass them, and they are ignored.
 - `client.jobs.execute` and `client.jobs.repair` are removed.
 - `client.jobs.submit` takes inline items only. A URI `source`, or any `sink`
   other than `"return"` or its alias `"default"`, fails in the client before a
   request is sent. The connection, field-map, output-field, execution and
   idempotency-key arguments are removed, and passing one is an error. In
   TypeScript, a removed option set to `null` or `undefined` is ignored.
+- `client.jobs.wait` no longer returns early for a job that was planned and
+  never executed. It polls until its timeout and then raises
+  `job_wait_timeout`.
 
-To migrate:
+`client.jobs.results` decodes dense vectors only, so the steps below replace a
+connector job that stored dense embeddings. For any other output, call the
+matching client method, such as `client.score` or `client.extract`, and write
+what it returns to your store.
+
+To migrate a dense `encode` job:
 
 1. Read the rows in your own code and pass them to `client.jobs.submit` as
    inline items: `source=[...]` (Python) or `{ source: [...] }` (TypeScript).
+   Give each item an `id`, so that you can match the results to your rows.
 2. Wait for the job to finish with `client.jobs.wait`.
 3. Read the results with `client.jobs.results`.
 4. Before you write them to your store, check that the job's `state` is
    `succeeded`, that `retrieved` equals `total_items`, and that every item has
-   `success` set to true. `client.jobs.wait` also returns for a job that failed,
-   was suspended or was cancelled.
+   `success` set to true and a `dense` vector. `client.jobs.wait` also returns
+   for a job that failed, was suspended or was cancelled.
 
 Inline jobs send the same request as before.
 
