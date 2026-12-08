@@ -343,8 +343,9 @@ gateway:
     mode: none
     # -- Secret with comma-separated tokens. When set, it is used unchanged and
     # no Secret is generated. Worker sidecars receive it as SIE_GATEWAY_API_KEY
-    # and present its first token to the gateway. It must not name the Secret
-    # and key of a checked credential, such as the Hugging Face
+    # and present its first token to the gateway, unless
+    # workers.common.workerSidecar.gatewayToken names their own. It must not name
+    # the Secret and key of a checked credential, such as the Hugging Face
     # token, a NATS password, the gateway admin token, either sie-config token,
     # an image pull secret, an oauth2-proxy secret, the Better Stack token, the
     # bundled same-namespace dependency keys listed in README "Gateway token",
@@ -648,6 +649,9 @@ workers:
     # shared across replicas because upstream JIT writers are not safe under
     # concurrent cross-process mutation. A bundle-level
     # `kernelCache.enabled` overrides this common default.
+    # The in-process Qwen3.5 label-token adapter uses the same claim. Without
+    # one it keeps its Triton kernels and tuning results on the pod's model
+    # volume, where they survive a container restart but not a pod replacement.
     kernelCache:
       enabled: false
       # -- Requested storage for each retained per-replica compiler cache.
@@ -804,6 +808,15 @@ workers:
       probePort: 9095
       # -- Log level for the worker-sidecar (maps to RUST_LOG).
       logLevel: info
+      # -- Gateway token the sidecars present (SIE_GATEWAY_API_KEY), from an
+      # existing Secret. While existingSecretName is empty, the sidecars receive
+      # the gateway's whole client token Secret key (gateway.auth). Set
+      # both fields or neither. The key must hold one token that the gateway's
+      # client tokens also list; the chart cannot check that at render time. See
+      # README "Gateway token".
+      gatewayToken:
+        existingSecretName: ""
+        secretKey: ""
       # -- Optional startup seed for the bounded telemetry model catalog.
       # Trusted, successfully applied live config/full exports become
       # authoritative; model IDs outside the active catalog report as "other".
@@ -2437,6 +2450,13 @@ loki:
     replicas: 0
   backend:
     replicas: 0
+  # -- Memcached for chunks and query results. The subchart enables both by default
+  # and requests 9.6 GiB and 1.2 GiB of memory for them; the single binary serves
+  # this chart's log volume without them.
+  chunksCache:
+    enabled: false
+  resultsCache:
+    enabled: false
   test:
     enabled: false
   gateway:

@@ -11,6 +11,7 @@ pub mod backend;
 pub mod batch_cancel;
 pub mod config;
 pub mod config_reconciler;
+pub mod config_restorer;
 pub mod config_subscriber;
 pub mod delivery;
 pub mod dispatcher;
@@ -547,6 +548,8 @@ pub async fn run(config: WorkerConfig) -> anyhow::Result<()> {
         runtime_state.telemetry.clone(),
         shutdown.clone(),
     );
+    let config_restorer_handle =
+        crate::config_restorer::spawn(Arc::clone(&worker_pool), Arc::clone(&config_apply_state));
 
     // --- Background: heartbeat pings into IPC so /readyz reflects liveness
     let heartbeat_handle = spawn_heartbeat(
@@ -690,6 +693,8 @@ pub async fn run(config: WorkerConfig) -> anyhow::Result<()> {
         h.abort();
         let _ = h.await;
     }
+    config_restorer_handle.abort();
+    let _ = config_restorer_handle.await;
 
     dispatcher
         .join_parked_groups(Duration::from_millis(DRAIN_DEADLINE_MS))
@@ -925,6 +930,8 @@ pub async fn run_local(config: WorkerConfig) -> anyhow::Result<()> {
         runtime_state.telemetry.clone(),
         shutdown.clone(),
     );
+    let config_restorer_handle =
+        crate::config_restorer::spawn(Arc::clone(&worker_pool), Arc::clone(&config_apply_state));
 
     // --- Main ingest server: serves until shutdown. A bind failure is
     // fatal — main exits non-zero and the co-located shim replaces the
@@ -946,6 +953,8 @@ pub async fn run_local(config: WorkerConfig) -> anyhow::Result<()> {
         h.abort();
         let _ = h.await;
     }
+    config_restorer_handle.abort();
+    let _ = config_restorer_handle.await;
 
     dispatcher
         .join_parked_groups(Duration::from_millis(DRAIN_DEADLINE_MS))

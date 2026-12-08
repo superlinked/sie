@@ -93,7 +93,7 @@ def shrink(
     return h
 
 
-@triton.autotune(configs=_configs(), key=["M_BUCKET", "N", "K"], warmup=25, rep=100)
+@triton.autotune(configs=_configs(), key=["M_BUCKET", "N", "K", "R", "S"], warmup=25, rep=100)
 @triton.jit
 def _matmul_lora(
     a_ptr,

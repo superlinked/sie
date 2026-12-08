@@ -184,6 +184,13 @@ Request a profile with `gpu="l40s"` or `gpu="rtx-pro-6000"`. Both pools carry
 the `default` and `sglang` bundles and scale to zero; set `minReplicas: 1` on
 a latency-bound lane (see above).
 
+Models that need transformers 5, such as LightOnOCR, GLM-OCR, GLiNER2 and the
+Qwen decision models, run in the `transformers5` bundle. The `l4` pool has that
+lane switched off, because the image pre-pull would download its image to every
+L4 node. Enable it with
+`--set workers.pools.l4.bundles.transformers5.enabled=true`. It scales to zero
+unless you set its `minReplicas`.
+
 ## Cluster model cache
 
 Pre-populate shared object storage with model weights so worker pods don't re-download from HuggingFace on every cold start. The Python SDK pulls from the cache first and falls back to HF on miss.
@@ -265,6 +272,29 @@ For an existing release, enable or disable this setting during a controlled
 recreation of the affected worker StatefulSet; retained cache PVCs are
 disposable acceleration state and may be deleted separately when no longer
 needed.
+
+### In-process Triton kernels
+
+The in-process Qwen3.5 label-token adapter compiles Triton kernels and tunes
+their tile sizes when it loads. It keeps both, so a later load on the same cache
+reads them back:
+
+| Worker | Cache location | Kept across |
+| --- | --- | --- |
+| `kernelCache.enabled: false` (default) | `/models/sie-kernels/<container>`, on the pod's model volume | process and container restarts |
+| `kernelCache.enabled: true` | the replica's claim | pod replacement too, also on another node that can attach the volume |
+| `docker run` | `/app/.cache/sie-kernels`, or the volume mounted there | restarts of the same container, or as long as the volume |
+
+Files are separated by GPU product, driver, Python, torch and Triton version,
+and Triton's own keys cover the kernel source. A missing or damaged file is
+compiled or tuned again. Set `TRITON_CACHE_DIR` to use Triton's own cache
+instead; it does not keep tuning results by default.
+
+The compiled kernels are GPU code that the worker runs, and the checksums detect
+damage, not tampering. Every container gets its own directory. Do not point
+several workers at one cache, and do not fill it from a source you would not run
+code from. Containers that mount the same volume, including your
+`extraInitContainers`, can write to it.
 
 ## Payload store
 
@@ -1717,7 +1747,8 @@ run time.
   and the tooling that manages pools.
 - **Gateway client token (when set or generated):** API clients, every gateway
   pod, and every worker sidecar, which presents it when it calls the gateway.
-  See [Securing the cluster](#securing-the-cluster).
+  With `workers.common.workerSidecar.gatewayToken` set, the sidecars receive
+  that Secret key instead. See [Securing the cluster](#securing-the-cluster).
 - **Worker token (when `workers.auth.enabled`):** every gateway pod and every
   worker container that serves the worker API, which is the container that
   runs model code. All workers share it.
@@ -1929,8 +1960,10 @@ come from one Secret, generated or managed by the operator:
 While the gateway receives the generated token, `gateway.extraEnv` cannot set
 `SIE_AUTH_TOKEN` or `SIE_AUTH_TOKENS`, which would replace it.
 
-The worker sidecars receive the same Secret as `SIE_GATEWAY_API_KEY` and
-present its first comma-separated token when they call the gateway, so
+By default the worker sidecars receive the same Secret as `SIE_GATEWAY_API_KEY`
+and present its first comma-separated token when they call the gateway. Every
+sidecar then holds every client token in that Secret. To give the sidecars
+their own token, see [below](#separate-worker-sidecar-token).
 `workers.common.workerSidecar.extraEnv` cannot set `SIE_GATEWAY_API_KEY`
 while the chart wires it. The MCP edge does not receive the Secret: set
 `mcpEdge.clusterApiKey.existingSecretName` and `mcpEdge.clusterApiKey.secretKey`
@@ -1940,15 +1973,15 @@ requires a token, `mcpEdge.enabled` is set, `mcpEdge.clusterBaseUrl` is empty
 (the edge calls the in-cluster gateway), and no cluster API key is set. With
 token auth, pool create, renew, and delete also need the
 [gateway admin token](#gateway-admin-token). The render fails when the client
-token, a `gateway.extraEnv` token Secret, or the MCP edge cluster API key is
-the same Secret key as a checked credential: the Hugging Face
-token, a NATS password, the gateway admin token, either sie-config token, an
+token, a `gateway.extraEnv` token Secret, the MCP edge cluster API key, or the
+worker sidecars' own token is the same Secret key as a checked credential: the
+Hugging Face token, a NATS password, the gateway admin token, either sie-config token, an
 image pull secret, an oauth2-proxy secret, the Better Stack token, a bundled
 Grafana admin username or password, the dependency keys below, the MCP connector
 secrets, or a chart-managed ingress TLS key. Gateway client credentials may
 share a key with each other. Worker tokens, gateway client credentials (including
-`gateway.extraEnv` token refs and MCP edge client keys), and upstream credentials
-all use this same finite inventory.
+`gateway.extraEnv` token refs, MCP edge client keys and the worker sidecars' own
+token), and upstream credentials all use this same finite inventory.
 
 Bundled dependency refs are checked only when their actual consumer is enabled
 and its namespace matches the SIE workload namespace. The chart uses the enabled
@@ -2033,7 +2066,8 @@ without a cutover, use an operator-managed Secret:
 1. Put the new token first and keep the old one: `new-token,old-token`. Run
    `helm upgrade` (with the Secret's name in `gateway.auth.tokenSecretName`)
    and restart the gateway and the worker StatefulSets. The gateway accepts
-   both tokens, and the worker sidecars present the first one.
+   both tokens, and the worker sidecars present the first one, unless they have
+   [their own token](#separate-worker-sidecar-token), which must stay listed.
 2. Move every client, including the MCP edge's key and the placement
    applier's `placementApplier.clientToken` key, to the new token, and restart
    the placement applier, which reads its token at start.
@@ -2041,6 +2075,48 @@ without a cutover, use an operator-managed Secret:
 
 To leave a generated token, copy it into your own Secret as the old token in
 step 1, then set `gateway.auth.tokenSecretName`.
+
+#### Separate worker sidecar token
+
+`workers.common.workerSidecar.gatewayToken` gives the worker sidecars of every
+pool a token from another Secret key:
+
+```yaml
+gateway:
+  auth:
+    mode: token
+    tokenSecretName: sie-gateway-tokens # client tokens and the sidecar token
+workers:
+  common:
+    workerSidecar:
+      gatewayToken:
+        existingSecretName: sie-sidecar-gateway-token
+        secretKey: token # the sidecar token alone
+```
+
+The key must hold one token: every sidecar holds whatever the key lists. The
+gateway's client tokens must list the same token. Otherwise the gateway refuses
+the sidecars' calls, and workers of a named queue pool can stop pulling work. The
+chart cannot check either at render time. The render fails when only one of
+`existingSecretName` and `secretKey` is set. A generated gateway token Secret holds a single
+token, so listing a second one needs an operator-managed
+`gateway.auth.tokenSecretName`.
+
+The separate token is still a gateway client token, with the access of any other
+client token, inference included. It only lets you revoke the sidecars' token
+without changing a client's, and keeps the client tokens out of the sidecars.
+
+To start using a separate token, or to rotate it, without refused calls:
+
+1. Append the new token to the gateway's Secret, keeping the old one, restart
+   the gateway and wait for the rollout.
+2. Put the new token in the sidecars' Secret key, or point `gatewayToken` at a
+   key that holds it and run `helm upgrade`.
+3. Roll the worker StatefulSets and wait for the rollout. The sidecars read the
+   token at start: a `helm upgrade` that changes `gatewayToken` rolls them, but a
+   change to the Secret's content alone needs `kubectl rollout restart`.
+4. Remove the old token from the gateway's Secret, unless clients still use it,
+   and restart the gateway.
 
 ### Worker token
 
@@ -2712,6 +2788,11 @@ API without an admin token. See [sie-config tokens](#sie-config-tokens).
 ## Observability
 
 Observability components (Prometheus, Grafana, Loki, Tempo, DCGM Exporter, Alloy, Event Exporter) are included as optional sub-chart dependencies. Enable them in your values overlay (e.g. `kube-prometheus-stack.install: true`, `observability.logs.install: true`, `observability.tracing.tempo.install: true`, or `kubernetes-event-exporter.install: true`).
+
+The bundled Loki runs as a single binary without the subchart's memcached
+caches, which request about 11 GiB of memory by default. If you need them for
+heavy log queries, set `loki.chunksCache.enabled=true` and
+`loki.resultsCache.enabled=true`, and size each with its `allocatedMemory` (MB).
 
 Every enabled OpenTelemetry producer and every bundled-collector branch uses
 the same canonical resource identity. Local installs may fall back to
