@@ -931,8 +931,7 @@ export interface SIEClientOptions {
    * `SIE_API_KEY` environment variable is used only if the base URL has the
    * same origin as `SIE_BASE_URL` (including when the base URL itself comes
    * from `SIE_BASE_URL`), or the SIE Serverless origin
-   * (`https://api.superlinked.com`) while `SIE_BASE_URL` is unset; with a
-   * `controlPlaneUrl` on another origin the key must be passed explicitly.
+   * (`https://api.superlinked.com`) while `SIE_BASE_URL` is unset.
    * Pass `""` to send no credential.
    */
   apiKey?: string;
@@ -970,14 +969,6 @@ export interface SIEClientOptions {
   /** Maximum time to wait for provisioning in milliseconds (default: 900000, matching the Python SDK) */
   provisionTimeout?: number;
   /**
-   * Control-plane base URL for the `connections` namespace (connector
-   * auth lives on the control plane, not the keyed gateway). Required to call
-   * `client.connections.*`.
-   */
-  controlPlaneUrl?: string;
-  /** Org the `connections` namespace operates on (org-scoped by path in the POC). */
-  org?: string;
-  /**
    * `"forbid"` sends `X-SIE-Remote: forbid` with every model request, so no
    * request is served through a remote upstream. A model served locally
    * answers from local capacity, including `503 MODEL_LOADING` while it loads,
@@ -986,40 +977,6 @@ export interface SIEClientOptions {
    * client.
    */
   remote?: "forbid";
-}
-
-/** Optional immutable namespace policy for a PostgreSQL connection. */
-export interface AddConnectionOptions {
-  sourceSchema?: string | null;
-  sinkSchema?: string | null;
-}
-
-/**
- * An org-scoped connection (connector auth by name). The secret is never
- * returned by the list endpoint (only the job-runner resolve path sees it).
- */
-export interface Connection {
-  id?: number;
-  type?: string;
-  name?: string;
-  authorization_generation?: number;
-  source_schema?: string | null;
-  sink_schema?: string | null;
-  created_at?: number;
-}
-
-/** The `201` envelope from creating a connection (org + connection, no secret). */
-export interface ConnectionCreated extends Connection {
-  org?: string;
-  account_id?: number;
-}
-
-/** The envelope from revoking (soft-deleting) a connection. */
-export interface ConnectionRevoked {
-  org?: string;
-  account_id?: number;
-  name?: string;
-  state?: string;
 }
 
 /**

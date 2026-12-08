@@ -338,7 +338,9 @@ def npm_matrix() -> tuple[str, ...]:
 
 def workflow_pin_errors() -> list[str]:
     errors: list[str] = []
-    for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+    for path in sorted((ROOT / ".github").glob("workflows/*.yml")) + sorted(
+        (ROOT / ".github").glob("actions/*/action.yml")
+    ):
         for line_number, line in enumerate(path.read_text().splitlines(), start=1):
             match = re.search(r"\buses:\s*([^\s#]+)", line)
             if not match or match.group(1).startswith("./"):

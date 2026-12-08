@@ -1,0 +1,64 @@
+name: Download retained release artifacts
+description: >-
+  Download artifacts of this run, check that they are complete, and download them
+  once more if they are not. The caller still runs its own provenance check, which
+  rejects a second incomplete download before anything is published.
+inputs:
+  name:
+    description: One artifact whose files are listed in its provenance.json
+  pattern:
+    description: Image evidence artifacts, in place of name
+  path:
+    description: Destination directory
+    required: true
+  kind:
+    description: Artifact kind recorded in provenance.json
+    required: true
+  version:
+    description: Stable release version without v
+    required: true
+  sha:
+    description: Exact release source commit
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      continue-on-error: true
+      with:
+        name: ${{ inputs.name }}
+        pattern: ${{ inputs.pattern }}
+        path: ${{ inputs.path }}
+    - id: check
+      name: Check that the download is complete
+      continue-on-error: true
+      shell: bash
+      env:
+        EVIDENCE: ${{ inputs.pattern }}
+        DIRECTORY: ${{ inputs.path }}
+        KIND: ${{ inputs.kind }}
+        VERSION: ${{ inputs.version }}
+        SHA: ${{ inputs.sha }}
+      run: |
+        if [[ -n "$EVIDENCE" ]]; then
+          mise run docker -- evidence --registry ghcr.io/superlinked --version "$VERSION" \
+            --source-revision "$SHA" --run-id "$GITHUB_RUN_ID" --evidence-dir "$DIRECTORY"
+        else
+          python3 -m tools.ci.release_artifact check --directory "$DIRECTORY" --kind "$KIND" \
+            --version "$VERSION" --tag-name "v$VERSION" --source-revision "$SHA" --run-id "$GITHUB_RUN_ID"
+        fi
+    - name: Remove the incomplete download
+      if: steps.check.outcome == 'failure'
+      shell: bash
+      env:
+        DIRECTORY: ${{ inputs.path }}
+      run: |
+        echo "::warning::The artifact download was incomplete; downloading it again"
+        rm -rf -- "$DIRECTORY"
+    # A new action run also gets a new signed URL; the action's own retries reuse the first one.
+    - if: steps.check.outcome == 'failure'
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: ${{ inputs.name }}
+        pattern: ${{ inputs.pattern }}
+        path: ${{ inputs.path }}

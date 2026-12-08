@@ -57,10 +57,13 @@ jobs:
         run: >-
           python3 tools/ci/release_guard.py publish --source-ref "$RELEASE_SHA"
           --version "$RELEASE_VERSION" --tag-name "$RELEASE_TAG"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: ./.github/actions/download-release-artifact
         with:
           name: audio-prep-${{ inputs.version }}
           path: artifact
+          kind: audio
+          version: ${{ inputs.version }}
+          sha: ${{ inputs.sha }}
       - name: Attach and verify exact GitHub Release asset
         env:
           AUDIO_WHEEL_FILENAME: ${{ format('sie_audio_prep-{0}-cp312-abi3-manylinux_2_28_x86_64.whl', inputs.version) }}
@@ -69,8 +72,8 @@ jobs:
         run: |
           set -euo pipefail
           wheel="artifact/$AUDIO_WHEEL_FILENAME"
-          test -f "$wheel"
           python3 -m tools.ci.release_artifact check --directory artifact --kind audio --version '${{ inputs.version }}' --tag-name '${{ inputs.tag_name }}' --source-revision '${{ inputs.sha }}' --run-id '${{ github.run_id }}'
+          test -f "$wheel"
           python3 -c 'import runpy,sys; runpy.run_path("packages/sie_audio_prep/build_wheel.py")["_validate_wheel"](__import__("pathlib").Path(sys.argv[1]))' "$wheel"
           tools/ci/upload_audio_prep_release_asset.bash "$wheel"
 

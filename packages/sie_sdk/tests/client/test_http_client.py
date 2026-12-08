@@ -57,11 +57,10 @@ def test_mismatched_base_rejected_without_adopting_client(base) -> None:
         assert not transport.is_closed
 
 
-@pytest.mark.parametrize("kwargs", [{"max_connections": 4}, {"control_plane_url": "https://control.example.test"}])
-def test_conflicting_configuration_is_rejected(kwargs) -> None:
+def test_conflicting_configuration_is_rejected() -> None:
     with httpx.Client(base_url=BASE) as transport:
-        with pytest.raises(ValueError, match=r"connection limits|control plane"):
-            SIEClient(BASE, http_client=transport, **kwargs)
+        with pytest.raises(ValueError, match="connection limits"):
+            SIEClient(BASE, http_client=transport, max_connections=4)
         assert not transport.is_closed
 
 

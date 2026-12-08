@@ -52,10 +52,13 @@ jobs:
         run: >-
           python3 tools/ci/release_guard.py publish --source-ref "$RELEASE_SHA"
           --version "$RELEASE_VERSION" --tag-name "$RELEASE_TAG"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: ./.github/actions/download-release-artifact
         with:
           name: native-sidecar-${{ inputs.version }}
           path: artifact
+          kind: native-sidecar
+          version: ${{ inputs.version }}
+          sha: ${{ inputs.sha }}
       - name: Revalidate and attach only missing or byte-identical sidecar assets
         env:
           GH_TOKEN: ${{ github.token }}

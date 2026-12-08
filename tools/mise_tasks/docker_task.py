@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import tomllib
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -27,6 +28,8 @@ DEFAULT_DOCKER_PLATFORM = "linux/amd64"
 SOURCE_REVISION = re.compile(r"[0-9a-f]{40}")
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?")
 SERVER_RUST_SUFFIX = "cuda12-sm89"
+PUSH_ATTEMPTS = 3
+PUSH_RETRY_SECONDS = 15
 # Loads the image into Docker like --load. Docker stores layers uncompressed,
 # so gzip only shrinks the tarball in transit: the fastest level is enough.
 # Uncompressed layers do not fit the runner disk for the largest images.
@@ -398,16 +401,25 @@ def publish_archive(image: str, directory: Path, *, version: str, source_revisio
         raise ValueError("publication requires a versioned public image reference")
     manifest = load_image_archive(image, directory, version=version, source_revision=source_revision, run_id=run_id)
     expected = manifest["metadata"]["image_id"]
-    existing = remote_image_id(image, allow_missing=True)
-    if existing is not None and existing != expected:
-        raise ValueError("refusing to overwrite a different versioned image")
-    if existing is None:
-        run(["docker", "push", image])
+    for attempt in range(1, PUSH_ATTEMPTS + 1):
+        existing = remote_image_id(image, allow_missing=True)
+        if existing is not None and existing != expected:
+            raise ValueError("refusing to overwrite a different versioned image")
+        if existing is not None:
+            break
+        try:
+            run(["docker", "push", image])
+            break
+        except subprocess.CalledProcessError:
+            if attempt == PUSH_ATTEMPTS:
+                raise
+            print(f"docker push attempt {attempt} of {PUSH_ATTEMPTS} failed; retrying", file=sys.stderr, flush=True)
+            time.sleep(PUSH_RETRY_SECONDS)
     if remote_image_id(image) != expected:
         raise ValueError("remote image does not match the tested image configuration digest")
 
 
-def verify_release(
+def image_evidence(
     registry: str,
     version: str,
     targets: tuple[ServerTarget, ...],
@@ -415,7 +427,7 @@ def verify_release(
     evidence_dir: Path,
     source_revision: str,
     run_id: str,
-) -> None:
+) -> dict[str, str]:
     images = set(expected_versioned_images(registry, version, targets))
     evidence = {}
     for path in evidence_dir.rglob("*.json"):
@@ -438,7 +450,11 @@ def verify_release(
         evidence[image] = metadata["image_id"]
     if set(evidence) != images:
         raise ValueError("image evidence does not cover the exact complete release set")
-    for image, image_id in evidence.items():
+    return evidence
+
+
+def verify_release(registry: str, version: str, targets: tuple[ServerTarget, ...], **kwargs: Any) -> None:
+    for image, image_id in image_evidence(registry, version, targets, **kwargs).items():
         if remote_image_id(image) != image_id:
             raise ValueError(f"remote image differs from tested source-bound image: {image}")
 
@@ -520,7 +536,7 @@ def parser() -> argparse.ArgumentParser:
     matrix.add_argument("--file", type=Path, default=DEFAULT_MATRIX)
     matrix.add_argument("--version")
 
-    for name in ("expected", "verify", "alias"):
+    for name in ("expected", "evidence", "verify", "alias"):
         command = subparsers.add_parser(name)
         command.add_argument("--registry", required=True)
         command.add_argument("--version", required=True)
@@ -596,8 +612,9 @@ def main() -> int:
                 source_revision=args.source_revision,
                 run_id=args.run_id,
             )
-        elif args.command == "verify":
-            verify_release(
+        elif args.command in {"evidence", "verify"}:
+            operation = image_evidence if args.command == "evidence" else verify_release
+            operation(
                 args.registry,
                 args.version,
                 load_release_matrix(args.matrix_file),

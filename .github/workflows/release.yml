@@ -337,10 +337,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 tools/ci/release_guard.py publish --source-ref "$RELEASE_SHA" --version "$RELEASE_VERSION" --tag-name "$RELEASE_TAG"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: ./.github/actions/download-release-artifact
         with:
           name: python-distributions
           path: artifacts
+          kind: python
+          version: ${{ needs.prepare.outputs.version }}
+          sha: ${{ needs.prepare.outputs.sha }}
       - name: Verify the complete original tested archive set
         run: |
           python3 -m tools.ci.release_artifact check --directory artifacts --kind python --version "$RELEASE_VERSION" --tag-name "$RELEASE_TAG" --source-revision "$RELEASE_SHA" --run-id "$GITHUB_RUN_ID"
@@ -387,10 +390,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 tools/ci/release_guard.py publish --source-ref "$RELEASE_SHA" --version "$RELEASE_VERSION" --tag-name "$RELEASE_TAG"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: ./.github/actions/download-release-artifact
         with:
           name: npm-distributions
           path: artifacts
+          kind: npm
+          version: ${{ needs.prepare.outputs.version }}
+          sha: ${{ needs.prepare.outputs.sha }}
       - name: Verify the complete original tested archive set
         run: |
           python3 -m tools.ci.release_artifact check --directory artifacts --kind npm --version "$RELEASE_VERSION" --tag-name "$RELEASE_TAG" --source-revision "$RELEASE_SHA" --run-id "$GITHUB_RUN_ID"

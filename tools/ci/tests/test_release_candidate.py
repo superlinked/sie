@@ -45,6 +45,7 @@ def test_candidate_uses_every_pure_builder_at_one_source_without_publication():
         ".github/workflows/release-candidate.yml",
         ".github/workflows/release.yml",
         ".github/workflows/publish-docker.yml",
+        ".github/actions/download-release-artifact/action.yml",
         ".github/release-matrix.json",
         ".release-please-manifest.json",
         "tools/ci/rust_cuda_image_smoke.py",
