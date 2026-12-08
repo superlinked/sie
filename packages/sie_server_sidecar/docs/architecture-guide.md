@@ -874,8 +874,10 @@ returns `runtime_instance_id`, which is different for every worker process. When
 it changes, the sidecar sends that child the last export, the deltas applied
 after it, and the child's pinned models. It uses its own record, so this works
 while `sie-config` is unreachable and does not change the applied epoch or hash.
-Other children keep serving. Detection takes at most one IPC heartbeat
-(`SIE_WORKER_PING_INTERVAL_MS`, default 2000) after the new process answers IPC.
+Other children keep serving. The next IPC heartbeat after the new process
+answers detects it (`SIE_WORKER_PING_INTERVAL_MS`, default 2000). That can take
+longer than one interval: a round of heartbeats ends only when every child has
+answered or timed out, so a child that stalls delays the next round.
 From the first heartbeat that fails on the socket or finds a new process until
 the configs are restored, the child gets no inference or pins and does not count
 as ready. A process that no heartbeat has seen yet gets none either: before the
