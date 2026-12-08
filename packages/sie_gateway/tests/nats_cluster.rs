@@ -58,13 +58,14 @@ impl Drop for Cluster {
 }
 
 /// Ports below the range that the system assigns to other connections, so that
-/// none is taken before its server starts.
+/// none is taken before its server starts. Binding one to test it could leak the
+/// listener into a server that another test starts at the same time.
 fn free_ports(count: usize) -> Vec<u16> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let first = std::process::id() as usize;
     std::iter::repeat_with(|| 20_000 + (first + NEXT.fetch_add(1, Ordering::Relaxed)) % 10_000)
         .map(|port| port as u16)
-        .filter(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
+        .filter(|port| std::net::TcpStream::connect(("127.0.0.1", *port)).is_err())
         .take(count)
         .collect()
 }
@@ -620,6 +621,8 @@ async fn large_requests_do_not_block_each_other_when_they_are_resent() {
     };
     let observer = cluster.connect(2).await;
     create_stream(&observer, POOL_STREAM, "sie.work.default.*.*.*", 3).await;
+    // So that it leads again when it resumes, without an election.
+    move_leader(&observer, POOL_STREAM, 0).await;
     tokio::time::sleep(STREAM_AGE).await;
     let url = format!("nats://127.0.0.1:{}", cluster.ports[2]);
     let (_manager, publisher) = start_publisher(&url, 3).await;
