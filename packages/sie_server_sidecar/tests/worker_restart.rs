@@ -1,0 +1,476 @@
+//! A worker process that restarts behind a running sidecar gets its configs
+//! back while `sie-config` stays at the same epoch.
+//!
+//! The sidecar runs in local-ingest mode, so no NATS server is needed. The
+//! worker is a fake that keeps the configs it receives in memory and starts
+//! empty after each restart.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use sie_server_sidecar::backend::AdapterWorkerPool;
+use sie_server_sidecar::config_restorer;
+use sie_server_sidecar::config_subscriber::ConfigApplyState;
+use sie_server_sidecar::ipc_types::{
+    ApplyModelConfigRequest, ReplaceModelConfigEntry, ReplaceModelConfigsRequest, IPC_VERSION,
+};
+use sie_server_sidecar::runtime_state::RuntimeState;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::process::{Child, Command};
+use tokio::task::{JoinHandle, JoinSet};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const PING_INTERVAL: Duration = Duration::from_millis(200);
+const MODEL: &str = "org/runtime-model";
+
+#[derive(Default)]
+struct Registry {
+    models: BTreeSet<String>,
+    pinned: BTreeSet<String>,
+    replaces: usize,
+}
+
+impl Registry {
+    fn hash(&self) -> String {
+        format!("{:?}", self.models)
+    }
+}
+
+struct FakeWorker {
+    socket: PathBuf,
+    reports_instance: bool,
+    starts: usize,
+    registry: Arc<Mutex<Registry>>,
+    /// Number of `ReplaceModelConfigs` calls answered by closing the socket.
+    drop_replaces: Arc<Mutex<usize>>,
+    server: Option<JoinHandle<()>>,
+}
+
+impl FakeWorker {
+    fn start(socket: PathBuf, reports_instance: bool) -> Self {
+        let mut worker = Self {
+            socket,
+            reports_instance,
+            starts: 0,
+            registry: Arc::default(),
+            drop_replaces: Arc::default(),
+            server: None,
+        };
+        worker.boot();
+        worker
+    }
+
+    fn boot(&mut self) {
+        self.starts += 1;
+        self.registry = Arc::default();
+        let _ = std::fs::remove_file(&self.socket);
+        let listener = UnixListener::bind(&self.socket).expect("bind fake worker socket");
+        let registry = Arc::clone(&self.registry);
+        let drop_replaces = Arc::clone(&self.drop_replaces);
+        let instance = if self.reports_instance {
+            format!("{}#{}", self.socket.display(), self.starts)
+        } else {
+            String::new()
+        };
+        self.server = Some(tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                connections.spawn(serve(
+                    stream,
+                    instance.clone(),
+                    Arc::clone(&registry),
+                    Arc::clone(&drop_replaces),
+                ));
+            }
+        }));
+    }
+
+    /// Like SIGKILL: every connection closes and the socket file stays.
+    async fn kill(&mut self) {
+        let server = self.server.take().expect("fake worker is running");
+        server.abort();
+        let _ = server.await;
+    }
+
+    fn models(&self) -> Vec<String> {
+        let registry = self.registry.lock().unwrap();
+        registry.models.iter().cloned().collect()
+    }
+
+    fn pinned(&self) -> Vec<String> {
+        let registry = self.registry.lock().unwrap();
+        registry.pinned.iter().cloned().collect()
+    }
+
+    fn replaces(&self) -> usize {
+        self.registry.lock().unwrap().replaces
+    }
+}
+
+async fn serve(
+    mut stream: UnixStream,
+    instance: String,
+    registry: Arc<Mutex<Registry>>,
+    drop_replaces: Arc<Mutex<usize>>,
+) {
+    loop {
+        let mut length = [0_u8; 4];
+        if stream.read_exact(&mut length).await.is_err() {
+            return;
+        }
+        let mut frame = vec![0_u8; u32::from_be_bytes(length) as usize];
+        if stream.read_exact(&mut frame).await.is_err() {
+            return;
+        }
+        let request: Value = rmp_serde::from_slice(&frame).expect("decode IPC request");
+        let body = &request["body"];
+        let response = match request["method"].as_str().unwrap() {
+            "Ping" => json!({
+                "timestamp_ms": 0.0,
+                "worker_id": "fake",
+                "ready": true,
+                "runtime_instance_id": instance,
+            }),
+            "WorkerCapabilities" => json!({}),
+            "ReplaceModelConfigs" => {
+                {
+                    let mut drops = drop_replaces.lock().unwrap();
+                    if *drops > 0 {
+                        *drops -= 1;
+                        return;
+                    }
+                }
+                let mut registry = registry.lock().unwrap();
+                registry.replaces += 1;
+                registry.models = body["models"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|model| model["model_id"].as_str().unwrap().to_string())
+                    .collect();
+                json!({
+                    "applied": true,
+                    "bundle_config_hash": registry.hash(),
+                    "applied_models": registry.models,
+                })
+            }
+            "ApplyModelConfig" => {
+                let mut registry = registry.lock().unwrap();
+                let model = body["model_id"].as_str().unwrap().to_string();
+                registry.models.insert(model);
+                json!({"applied": true, "bundle_config_hash": registry.hash()})
+            }
+            "SetPinnedModels" => {
+                let mut registry = registry.lock().unwrap();
+                registry.pinned = body["models"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|model| model.as_str().unwrap().to_string())
+                    .collect();
+                json!({"applied": true, "pinned_count": registry.pinned.len()})
+            }
+            other => panic!("unexpected IPC method {other}"),
+        };
+        let payload = rmp_serde::to_vec_named(&json!({
+            "version": IPC_VERSION,
+            "request_id": request["request_id"],
+            "ok": true,
+            "error": null,
+            "body": response,
+        }))
+        .unwrap();
+        let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
+        frame.extend(payload);
+        if stream.write_all(&frame).await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn wait_for(what: &str, mut done: impl FnMut() -> bool) -> Duration {
+    let started = Instant::now();
+    while !done() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "timed out waiting until {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    started.elapsed()
+}
+
+fn socket_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("siewr-")
+        .tempdir_in("/tmp")
+        .expect("create short socket dir")
+}
+
+/// `sie-config` at a constant epoch, serving one model that is not in the image.
+async fn config_service() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/configs/epoch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "epoch": 7,
+            "bundle_config_hashes_hash": "unchanged",
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/configs/export"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "epoch": 7,
+            "models": [{
+                "model_id": MODEL,
+                "raw_yaml": format!("sie_id: {MODEL}\n"),
+                "affected_bundles": ["default"],
+            }],
+        })))
+        .mount(&server)
+        .await;
+    server
+}
+
+struct Sidecar {
+    _child: Child,
+    readyz: String,
+}
+
+impl Sidecar {
+    fn spawn(dir: &Path, sockets: &[PathBuf], config_url: &str) -> Self {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let sockets: Vec<&str> = sockets.iter().map(|path| path.to_str().unwrap()).collect();
+        let child = Command::new(env!("CARGO_BIN_EXE_sie-server-sidecar"))
+            .env("SIE_SIDECAR_INGEST", "local")
+            .env("SIE_SIDECAR_LOCAL_SOCKET", dir.join("local.sock"))
+            .env("SIE_POOL", "default")
+            .env("SIE_MACHINE_PROFILE", "cpu")
+            .env("SIE_BUNDLE", "default")
+            .env("SIE_IPC_SOCKET_PATHS", sockets.join(","))
+            .env("SIE_CONFIG_SERVICE_URL", config_url)
+            .env("SIE_WORKER_PROBE_PORT", port.to_string())
+            .env("SIE_WORKER_ID", "restart-worker")
+            .env(
+                "SIE_WORKER_PING_INTERVAL_MS",
+                PING_INTERVAL.as_millis().to_string(),
+            )
+            .env("RUST_LOG", "info")
+            .env_remove("SIE_NATS_URL")
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sie-server-sidecar");
+        Self {
+            _child: child,
+            readyz: format!("http://127.0.0.1:{port}/readyz"),
+        }
+    }
+
+    async fn wait_until_ready(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if reqwest::get(&self.readyz)
+                .await
+                .is_ok_and(|response| response.status().is_success())
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "sidecar never became ready");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn restarted_worker_gets_its_configs_back_at_an_unchanged_epoch() {
+    let dir = socket_dir();
+    let socket = dir.path().join("ipc.sock");
+    let config = config_service().await;
+    let mut worker = FakeWorker::start(socket.clone(), true);
+    let sidecar = Sidecar::spawn(dir.path(), &[socket], &config.uri());
+    wait_for("the startup export is applied", || {
+        worker.models() == [MODEL]
+    })
+    .await;
+    sidecar.wait_until_ready().await;
+
+    worker.kill().await;
+    worker.boot();
+    let elapsed = wait_for("the restarted worker has the configs", || {
+        worker.models() == [MODEL]
+    })
+    .await;
+    eprintln!("configs restored {elapsed:?} after the worker came back");
+    sidecar.wait_until_ready().await;
+
+    // sie-config may be down when the worker restarts.
+    worker.kill().await;
+    drop(config);
+    worker.boot();
+    wait_for("the configs are restored without sie-config", || {
+        worker.models() == [MODEL]
+    })
+    .await;
+    sidecar.wait_until_ready().await;
+}
+
+#[tokio::test]
+async fn only_the_restarted_child_is_configured_again() {
+    let dir = socket_dir();
+    let sockets = [dir.path().join("ipc-0.sock"), dir.path().join("ipc-1.sock")];
+    let config = config_service().await;
+    let sibling = FakeWorker::start(sockets[0].clone(), true);
+    let mut worker = FakeWorker::start(sockets[1].clone(), true);
+    let _sidecar = Sidecar::spawn(dir.path(), &sockets, &config.uri());
+    wait_for("the startup export is applied", || {
+        sibling.models() == [MODEL] && worker.models() == [MODEL]
+    })
+    .await;
+    let sibling_replaces = sibling.replaces();
+
+    worker.kill().await;
+    worker.boot();
+    wait_for("the restarted child has the configs", || {
+        worker.models() == [MODEL]
+    })
+    .await;
+    assert_eq!(sibling.replaces(), sibling_replaces);
+}
+
+fn pool(sockets: &[PathBuf]) -> Arc<AdapterWorkerPool> {
+    AdapterWorkerPool::new(sockets, 1, 5, 5, Arc::new(RuntimeState::new()))
+}
+
+fn export(models: &[&str]) -> ReplaceModelConfigsRequest {
+    ReplaceModelConfigsRequest {
+        bundle_id: "default".into(),
+        epoch: 7,
+        bundle_config_hash: String::new(),
+        models: models
+            .iter()
+            .map(|model| ReplaceModelConfigEntry {
+                model_id: (*model).into(),
+                model_config: format!("sie_id: {model}\n"),
+            })
+            .collect(),
+        bundle_adapters: None,
+    }
+}
+
+fn delta(model: &str) -> ApplyModelConfigRequest {
+    ApplyModelConfigRequest {
+        bundle_id: "default".into(),
+        model_id: model.into(),
+        epoch: 8,
+        bundle_config_hash: String::new(),
+        profiles_added: Vec::new(),
+        model_config: format!("sie_id: {model}\n"),
+        bundle_adapters: None,
+    }
+}
+
+#[tokio::test]
+async fn restore_covers_the_export_later_deltas_and_pins() {
+    let dir = socket_dir();
+    let socket = dir.path().join("ipc.sock");
+    let mut worker = FakeWorker::start(socket.clone(), true);
+    let pool = pool(&[socket]);
+    pool.replace_model_configs(export(&["a"])).await.unwrap();
+    pool.apply_model_config(delta("b")).await.unwrap();
+    pool.set_pinned_models(vec!["b".into()]).await.unwrap();
+    let pinned_revision = pool.pinned_assignment_revision();
+
+    worker.kill().await;
+    worker.boot();
+    pool.ping_all(0.0).await;
+    assert_eq!(pool.ready_child_count(), 0, "ready without its configs");
+    assert_ne!(pool.pinned_assignment_revision(), pinned_revision);
+
+    pool.restore_replaced_children().await;
+    assert_eq!(worker.models(), ["a", "b"]);
+    assert_eq!(worker.pinned(), ["b"]);
+    pool.ping_all(0.0).await;
+    assert_eq!(pool.ready_child_count(), 1);
+    pool.restore_replaced_children().await;
+    assert_eq!(worker.replaces(), 1, "restored more than once");
+}
+
+#[tokio::test]
+async fn delta_reaching_a_replaced_worker_first_does_not_hide_the_loss() {
+    let dir = socket_dir();
+    let socket = dir.path().join("ipc.sock");
+    let mut worker = FakeWorker::start(socket.clone(), true);
+    let pool = pool(&[socket]);
+    pool.replace_model_configs(export(&["a"])).await.unwrap();
+
+    worker.kill().await;
+    worker.boot();
+    pool.apply_model_config(delta("b")).await.unwrap();
+    assert_eq!(pool.ready_child_count(), 0, "ready without its configs");
+
+    pool.restore_replaced_children().await;
+    assert_eq!(worker.models(), ["a"]);
+    assert_eq!(pool.ready_child_count(), 1);
+}
+
+#[tokio::test]
+async fn restore_is_retried_when_the_worker_dies_during_it() {
+    let dir = socket_dir();
+    let socket = dir.path().join("ipc.sock");
+    let mut worker = FakeWorker::start(socket.clone(), true);
+    let pool = pool(&[socket]);
+    pool.replace_model_configs(export(&["a"])).await.unwrap();
+    let state = Arc::new(ConfigApplyState::new(String::new()));
+    let restorer = config_restorer::spawn(Arc::clone(&pool), state);
+
+    worker.kill().await;
+    // The IPC client repeats a call once after a closed connection.
+    *worker.drop_replaces.lock().unwrap() = 2;
+    worker.boot();
+    pool.ping_all(0.0).await;
+    let drop_replaces = Arc::clone(&worker.drop_replaces);
+    wait_for("the first restore failed", || {
+        *drop_replaces.lock().unwrap() == 0
+    })
+    .await;
+    worker.kill().await;
+    worker.boot();
+    assert!(worker.models().is_empty());
+
+    pool.ping_all(0.0).await;
+    wait_for("the second restore succeeded", || worker.models() == ["a"]).await;
+    restorer.abort();
+}
+
+#[tokio::test]
+async fn failed_ping_identifies_a_restart_of_a_worker_that_reports_no_instance() {
+    let dir = socket_dir();
+    let socket = dir.path().join("ipc.sock");
+    let mut worker = FakeWorker::start(socket.clone(), false);
+    let pool = pool(&[socket]);
+    pool.replace_model_configs(export(&["a"])).await.unwrap();
+    pool.ping_all(0.0).await;
+    assert_eq!(pool.ready_child_count(), 1);
+
+    worker.kill().await;
+    pool.ping_all(0.0).await;
+    worker.boot();
+    pool.ping_all(0.0).await;
+    assert_eq!(pool.ready_child_count(), 0, "ready without its configs");
+    pool.restore_replaced_children().await;
+    assert_eq!(worker.models(), ["a"]);
+    assert_eq!(pool.ready_child_count(), 1);
+}

@@ -868,6 +868,19 @@ recovery. Partial or rejected replacements do not update the advertised bundle
 hash. Neither does a control-plane/backend hash mismatch; the snapshot remains
 eligible for retry rather than being recorded as reconciled.
 
+A worker container can restart while the sidecar keeps running. The new process
+has the models of its image and none of the configs delivered at run time. `Ping`
+returns `runtime_instance_id`, which is different for every worker process. When
+it changes, the sidecar sends that child the last export, the deltas applied
+after it, and the child's pinned models. It uses its own record, so this works
+while `sie-config` is unreachable and does not change the applied epoch or hash.
+Other children keep serving. Until the configs are restored, the child does not
+count as ready, so `/readyz` and the NATS health heartbeat do not report a pod
+whose only worker lacks its configs. Detection takes at most one IPC heartbeat
+(`SIE_WORKER_PING_INTERVAL_MS`, default 2000) after the new process answers IPC.
+For a worker that does not report an instance id, a heartbeat that fails on the
+socket counts as a restart.
+
 Grouped encode, score, extract, and generate work carries the gateway's
 expected bundle config hash for the resolved pool and bundle. Config mutation
 takes an exclusive execution barrier and backend inference takes a shared
@@ -915,6 +928,7 @@ image.
 
 Source: [`config_subscriber.rs`](../src/config_subscriber.rs),
 [`config_reconciler.rs`](../src/config_reconciler.rs),
+[`config_restorer.rs`](../src/config_restorer.rs),
 [`dispatcher.rs`](../src/dispatcher.rs), and the gateway
 [config guide](../../sie_gateway/docs/architecture-guide.md#43-live-deltas).
 

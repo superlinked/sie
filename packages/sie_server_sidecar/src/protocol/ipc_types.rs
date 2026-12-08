@@ -191,6 +191,10 @@ pub struct PingResponse {
     /// an empty list is the steady state after Ready, Failed, or Cancelled.
     #[serde(default)]
     pub loading_models: Vec<String>,
+    /// Changes whenever the worker process is replaced. Empty from a worker
+    /// that does not report it.
+    #[serde(default)]
+    pub runtime_instance_id: String,
 }
 
 // -----------------------------------------------------------------------------
@@ -1699,6 +1703,7 @@ mod tests {
         assert_eq!(back.bundle_config_hash, "");
         assert!(back.loaded_models.is_empty());
         assert!(back.loading_models.is_empty());
+        assert!(back.runtime_instance_id.is_empty());
     }
 
     #[test]
@@ -1710,6 +1715,7 @@ mod tests {
             bundle_config_hash: String::new(),
             loaded_models: vec!["org/ready".into()],
             loading_models: vec!["org/loading".into()],
+            runtime_instance_id: String::new(),
         };
         let bytes = rmp_serde::to_vec_named(&response).unwrap();
         let back: PingResponse = rmp_serde::from_slice(&bytes).unwrap();

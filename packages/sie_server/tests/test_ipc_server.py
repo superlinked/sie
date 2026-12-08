@@ -1029,6 +1029,7 @@ class TestFraming:
             assert resp["body"]["bundle_config_hash"] == ""
             assert resp["body"]["loaded_models"] == ["test/model"]
             assert resp["body"]["loading_models"] == []
+            assert resp["body"]["runtime_instance_id"] == runtime_instance_id()
             assert srv.is_heartbeat_fresh()
         finally:
             await client.close()

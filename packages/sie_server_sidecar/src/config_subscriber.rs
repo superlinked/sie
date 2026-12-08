@@ -191,6 +191,18 @@ impl ConfigApplyState {
         *hash_guard = hash;
     }
 
+    /// Add models that a restored child reports it cannot serve. The hash is
+    /// unchanged by a restore, so the pair stays consistent.
+    pub fn add_unsupported_models(&self, models: Vec<String>) {
+        let mut unsupported = self
+            .unsupported_models
+            .write()
+            .expect("unsupported models lock poisoned");
+        unsupported.extend(models);
+        unsupported.sort();
+        unsupported.dedup();
+    }
+
     pub fn set_loaded_models<I>(&self, models: I)
     where
         I: IntoIterator<Item = String>,

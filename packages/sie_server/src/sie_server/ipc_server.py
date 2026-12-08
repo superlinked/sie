@@ -26,6 +26,7 @@ from sie_server.config.model import ModelConfig
 from sie_server.core.gpu_health import gpu_is_healthy_async
 from sie_server.core.grammar_routing import resolve_grammar_serving_model
 from sie_server.core.numerical_snapshot import numerical_profile_snapshot
+from sie_server.core.profile_identity import runtime_instance_id
 from sie_server.core.readiness import is_ready
 from sie_server.core.server_auth import acl_allows_access
 from sie_server.ipc_types import (
@@ -726,6 +727,7 @@ class IpcServer:
             bundle_config_hash=bundle_config_hash,
             loaded_models=loaded_models,
             loading_models=loading_models,
+            runtime_instance_id=runtime_instance_id(),
         )
 
     async def _handle_ensure_ready(self, req: EnsureModelReadyRequest) -> EnsureModelReadyResponse:

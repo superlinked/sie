@@ -8,12 +8,13 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::future::join_all;
 use serde::Serialize;
+use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
 use crate::backend::python_ipc::map_ipc_error;
@@ -112,6 +113,29 @@ fn valid_numerical_snapshot(snapshot: &NumericalProfileSnapshotResponse) -> bool
         })
 }
 
+const IDENTIFY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Which worker process is behind a child's socket, and which one was given
+/// the pool's configs. They differ after the process was replaced.
+#[derive(Default)]
+struct ChildInstance {
+    seen: Option<String>,
+    configured: Option<String>,
+    /// Pings that failed at the transport. Stands in for the identity of a
+    /// worker that does not report one.
+    lost_pings: u64,
+}
+
+/// What every configured child holds: the last full export plus the deltas
+/// applied after it, at most one per model because a delta carries the whole
+/// model config.
+#[derive(Clone)]
+struct AppliedConfigs {
+    export: Option<ReplaceModelConfigsRequest>,
+    deltas: Vec<ApplyModelConfigRequest>,
+    bundle_config_hash: String,
+}
+
 struct AdapterWorkerChild {
     index: usize,
     socket_path: PathBuf,
@@ -123,6 +147,7 @@ struct AdapterWorkerChild {
     pending_items: AtomicI64,
     pending_cost: AtomicI64,
     models: Mutex<HashSet<String>>,
+    instance: Mutex<ChildInstance>,
 }
 
 struct ChildInflightGuard(Arc<AdapterWorkerChild>);
@@ -147,6 +172,21 @@ impl AdapterWorkerChild {
             .expect("adapter worker child model set poisoned")
             .len()
     }
+
+    fn instance(&self) -> MutexGuard<'_, ChildInstance> {
+        self.instance
+            .lock()
+            .expect("adapter worker child instance poisoned")
+    }
+
+    /// The process that held the pool's configs was replaced, and the current
+    /// one has not received them.
+    fn lost_configs(&self) -> bool {
+        let instance = self.instance();
+        instance.configured.is_some()
+            && instance.seen.is_some()
+            && instance.configured != instance.seen
+    }
 }
 
 /// Shared pool state used by the backend, heartbeat, config fanout, and
@@ -160,6 +200,8 @@ pub struct AdapterWorkerPool {
     pinned_assignment_revision: AtomicU64,
     config_quarantined: AtomicBool,
     config_fanout_generation: AtomicU64,
+    applied_configs: Mutex<Option<AppliedConfigs>>,
+    configs_lost: Notify,
     runtime_state: Arc<RuntimeState>,
 }
 
@@ -191,6 +233,7 @@ impl AdapterWorkerPool {
                 pending_items: AtomicI64::new(0),
                 pending_cost: AtomicI64::new(0),
                 models: Mutex::new(HashSet::new()),
+                instance: Mutex::new(ChildInstance::default()),
             }));
         }
         assert!(
@@ -206,6 +249,8 @@ impl AdapterWorkerPool {
             pinned_assignment_revision: AtomicU64::new(0),
             config_quarantined: AtomicBool::new(false),
             config_fanout_generation: AtomicU64::new(0),
+            applied_configs: Mutex::new(None),
+            configs_lost: Notify::new(),
             runtime_state,
         });
         pool.runtime_state
@@ -248,6 +293,10 @@ impl AdapterWorkerPool {
     ) -> Vec<(usize, Result<PingResponse, IpcError>)> {
         let results = join_all(self.children.iter().map(|child| async move {
             let result = child.ipc.ping(timestamp_ms).await;
+            self.observe_ping(child, &result).await;
+            if result.is_ok() && child.lost_configs() {
+                self.configs_lost.notify_one();
+            }
             if result.as_ref().is_ok_and(|resp| resp.ready) {
                 self.mark_child_ready_from_health_success(child);
             } else {
@@ -288,6 +337,215 @@ impl AdapterWorkerPool {
             .worker_gpu_slots_ready
             .set(self.ready_child_count() as i64);
         out
+    }
+
+    async fn observe_ping(
+        &self,
+        child: &AdapterWorkerChild,
+        result: &Result<PingResponse, IpcError>,
+    ) {
+        let seen = match result {
+            Ok(resp) if resp.runtime_instance_id.is_empty() => {
+                format!("unreported-{}", child.instance().lost_pings)
+            }
+            Ok(resp) => resp.runtime_instance_id.clone(),
+            Err(IpcError::Io(_)) => {
+                child.instance().lost_pings += 1;
+                // The other idle connections lead to the same dead process.
+                // Each would cost a later ping one attempt.
+                child.ipc.reset().await;
+                return;
+            }
+            Err(_) => return,
+        };
+        let previous = child.instance().seen.replace(seen.clone());
+        if previous.as_ref() == Some(&seen) {
+            return;
+        }
+        if previous.is_some() {
+            info!(
+                child_index = child.index,
+                "adapter-worker-pool: worker process was replaced"
+            );
+            child.ipc.reset().await;
+        }
+        // A new process holds no pins either.
+        self.pinned_assignment_revision
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Identity of the process to which configs are about to be sent. Taken
+    /// before they are sent, so a process that takes over at any later point
+    /// has a different one.
+    async fn identify_child(&self, child: &AdapterWorkerChild) -> String {
+        if let Ok(result) = tokio::time::timeout(IDENTIFY_TIMEOUT, child.ipc.ping(0.0)).await {
+            self.observe_ping(child, &result).await;
+        }
+        child.instance().seen.clone().unwrap_or_default()
+    }
+
+    /// Wait for a heartbeat answered by a process that lacks the pool's
+    /// configs. Every such heartbeat counts, so a failed restore is retried at
+    /// the heartbeat interval, and only while the process answers.
+    pub async fn configs_lost(&self) {
+        self.configs_lost.notified().await;
+    }
+
+    /// Give each replaced child the configs and pins its predecessor held.
+    /// Its siblings are left alone. Returns the models the restored children
+    /// report as unsupported. A child that fails stays without configs, and so
+    /// not ready, until a later call succeeds.
+    ///
+    /// The caller must exclude config applies.
+    pub async fn restore_replaced_children(&self) -> Vec<String> {
+        let configs = self
+            .applied_configs
+            .lock()
+            .expect("adapter worker applied configs poisoned")
+            .clone();
+        let Some(configs) = configs else {
+            return Vec::new();
+        };
+        let mut unsupported_models = Vec::new();
+        for child in self.children.iter().filter(|child| child.lost_configs()) {
+            match self.restore_child(child, &configs).await {
+                Ok(unsupported) => {
+                    info!(
+                        child_index = child.index,
+                        models = configs.export.as_ref().map_or(0, |req| req.models.len()),
+                        deltas = configs.deltas.len(),
+                        "adapter-worker-pool: configs restored to replaced worker process"
+                    );
+                    unsupported_models.extend(unsupported);
+                }
+                Err(e) => warn!(
+                    child_index = child.index,
+                    error = %e,
+                    "adapter-worker-pool: restoring configs to replaced worker process failed; will retry"
+                ),
+            }
+        }
+        self.runtime_state
+            .worker_gpu_slots_ready
+            .set(self.ready_child_count() as i64);
+        unsupported_models
+    }
+
+    async fn restore_child(
+        &self,
+        child: &AdapterWorkerChild,
+        configs: &AppliedConfigs,
+    ) -> Result<Vec<String>, IpcError> {
+        let instance = self.identify_child(child).await;
+        let mut bundle_config_hash = String::new();
+        let mut unsupported_models = Vec::new();
+        if let Some(req) = &configs.export {
+            let resp = child.ipc.replace_model_configs(req.clone()).await?;
+            if !resp.applied {
+                return Err(IpcError::Server("config replace rejected".to_string()));
+            }
+            bundle_config_hash = resp.bundle_config_hash;
+            unsupported_models = resp.unsupported_models;
+        }
+        for req in &configs.deltas {
+            let resp = child.ipc.apply_model_config(req.clone()).await?;
+            if !resp.applied {
+                return Err(IpcError::Server("config apply rejected".to_string()));
+            }
+            bundle_config_hash = resp.bundle_config_hash;
+            unsupported_models = resp.unsupported_models;
+        }
+        if bundle_config_hash != configs.bundle_config_hash {
+            return Err(IpcError::Server(format!(
+                "restored config hash {bundle_config_hash:?} differs from {:?}",
+                configs.bundle_config_hash
+            )));
+        }
+        child.instance().configured = Some(instance);
+        self.mark_child_ready_from_health_success(child);
+
+        let pinned: Vec<String> = self
+            .pinned_models
+            .lock()
+            .expect("adapter worker pinned model set poisoned")
+            .iter()
+            .cloned()
+            .collect();
+        if !pinned.is_empty() {
+            let models = self.pinned_models_by_child(pinned).swap_remove(child.index);
+            if let Err(e) = child.ipc.set_pinned_models(models).await {
+                // The pinned reconciler pushes the set again on its next poll.
+                warn!(
+                    child_index = child.index,
+                    error = %e,
+                    "adapter-worker-pool: restoring pins to replaced worker process failed"
+                );
+            }
+        }
+        Ok(unsupported_models)
+    }
+
+    /// Record an export that every child applied. `instances` holds the
+    /// identity of each child before it was sent.
+    fn record_applied_export(
+        &self,
+        req: ReplaceModelConfigsRequest,
+        instances: Vec<String>,
+        bundle_config_hash: String,
+    ) {
+        *self
+            .applied_configs
+            .lock()
+            .expect("adapter worker applied configs poisoned") = Some(AppliedConfigs {
+            export: Some(req),
+            deltas: Vec::new(),
+            bundle_config_hash,
+        });
+        for (child, instance) in self.children.iter().zip(instances) {
+            child.instance().configured = Some(instance);
+        }
+    }
+
+    /// Record a delta that every child applied, unless one of them had already
+    /// lost its configs: that child's hash does not describe the whole set.
+    fn record_applied_delta(
+        &self,
+        req: ApplyModelConfigRequest,
+        instances: Vec<String>,
+        bundle_config_hash: String,
+    ) {
+        let lost_configs = self
+            .children
+            .iter()
+            .zip(&instances)
+            .any(|(child, instance)| {
+                child
+                    .instance()
+                    .configured
+                    .as_ref()
+                    .is_some_and(|configured| configured != instance)
+            });
+        if lost_configs {
+            return;
+        }
+        let mut applied = self
+            .applied_configs
+            .lock()
+            .expect("adapter worker applied configs poisoned");
+        let configs = applied.get_or_insert_with(|| AppliedConfigs {
+            export: None,
+            deltas: Vec::new(),
+            bundle_config_hash: String::new(),
+        });
+        configs
+            .deltas
+            .retain(|delta| delta.model_id != req.model_id);
+        configs.deltas.push(req);
+        configs.bundle_config_hash = bundle_config_hash;
+        drop(applied);
+        for (child, instance) in self.children.iter().zip(instances) {
+            child.instance().configured = Some(instance);
+        }
     }
 
     pub async fn worker_capabilities(&self) -> Result<WorkerCapabilitiesResponse, IpcError> {
@@ -397,7 +655,9 @@ impl AdapterWorkerPool {
         let generation = self.begin_config_fanout("apply_model_config");
         let mut combined = None;
         let mut last_err = None;
+        let mut instances = Vec::with_capacity(self.children.len());
         for child in &self.children {
+            instances.push(self.identify_child(child).await);
             match child.ipc.apply_model_config(req.clone()).await {
                 Ok(resp) => {
                     if !resp.applied {
@@ -420,6 +680,7 @@ impl AdapterWorkerPool {
         }
         let resp = combined.expect("at least one child exists");
         if resp.applied {
+            self.record_applied_delta(req, instances, resp.bundle_config_hash.clone());
             self.clear_config_quarantine_after_success("apply_model_config", generation);
         } else {
             self.quarantine_config_fanout("apply_model_config rejected or diverged", generation);
@@ -434,7 +695,9 @@ impl AdapterWorkerPool {
         let generation = self.begin_config_fanout("replace_model_configs");
         let mut combined = None;
         let mut last_err = None;
+        let mut instances = Vec::with_capacity(self.children.len());
         for child in &self.children {
+            instances.push(self.identify_child(child).await);
             match child.ipc.replace_model_configs(req.clone()).await {
                 Ok(resp) => {
                     if !resp.applied {
@@ -457,6 +720,7 @@ impl AdapterWorkerPool {
         }
         let resp = combined.expect("at least one child exists");
         if resp.applied {
+            self.record_applied_export(req, instances, resp.bundle_config_hash.clone());
             self.clear_config_quarantine_after_success("replace_model_configs", generation);
         } else {
             self.quarantine_config_fanout("replace_model_configs rejected or diverged", generation);
@@ -747,7 +1011,7 @@ impl AdapterWorkerPool {
     }
 
     fn mark_child_ready_from_health_success(&self, child: &AdapterWorkerChild) {
-        if self.config_quarantined.load(Ordering::Acquire) {
+        if self.config_quarantined.load(Ordering::Acquire) || child.lost_configs() {
             child.ready.store(false, Ordering::Release);
             return;
         }
@@ -824,7 +1088,7 @@ impl AdapterWorkerPool {
             );
         }
         for child in &self.children {
-            child.ready.store(true, Ordering::Release);
+            child.ready.store(!child.lost_configs(), Ordering::Release);
         }
         self.runtime_state
             .worker_gpu_slots_ready
