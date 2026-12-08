@@ -197,8 +197,9 @@ curl -fsS "$GATEWAY_URL/health" | jq '[.workers[] | {name, loaded: (.loaded_mode
 ```
 
 Warm a worker that is still missing directly, with `SIEClient(WORKER_URL)` and the
-same request, or pin the model as below. More requests through the gateway may never reach it: the gateway
-sends text generation to workers that already have the model loaded.
+same request, or pin the model as below. More requests through the gateway may never
+reach it: the gateway sends text generation to workers that already have the model
+loaded.
 
 Compare the new version's outputs with what you expect before you move any
 traffic. Clients of `acme/classifier` still reach `v1` throughout.
@@ -380,8 +381,10 @@ target it finds there.
    `spam` stands for one of the model's own labels. Warm a model that generates
    text with a generation instead:
    `client.generate(MODEL, "warm-up", max_new_tokens=1, lora_adapter="policy-v8")`.
-   `extract` waits while the adapter loads. `generate` does not: it raises a
-   `ServerError` with the code `LORA_LOADING`, so repeat it after a few seconds.
+   `extract` waits about a minute for the adapter and then raises a
+   `LoraLoadingError`. `generate` does not wait: it raises a `ServerError` with the
+   code `LORA_LOADING`. The worker goes on loading in both cases, so repeat the
+   request after a few seconds.
 
    Send the request to each worker itself, as above. The gateway does not know
    which adapters a worker holds, so repeated requests through it can keep reaching
