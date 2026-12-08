@@ -111,7 +111,10 @@ The gateway Service is `ClusterIP` by default. To reach it from other VPCs,
 make it a `LoadBalancer` Service that the
 [AWS Load Balancer Controller](https://docs.aws.amazon.com/eks/latest/userguide/aws-load-balancer-controller.html)
 turns into an internal Network Load Balancer. The Terraform module does not
-install the controller; install it in each cluster first. The module already
+install the controller; install it in each cluster first. IAM policy and role
+names are unique per AWS account, not per region, so for a second cluster in the
+same account either reuse the controller's IAM policy or create one under another
+name, and give each cluster its own role. The module already
 tags its private subnets with `kubernetes.io/role/internal-elb: 1`, which the
 controller uses to place internal load balancers.
 
@@ -279,8 +282,18 @@ The TLS certificate on each NLB must also cover the shared name, because
 callers that resolve `sie.example.com` connect with that name.
 
 DNS failover takes effect as caller resolvers expire the record's TTL; keep it
-short. A client that keeps connections open continues to use them until they
-close.
+short. An alias record to an NLB always has a TTL of 60 seconds. For a shorter
+one, make the shared name a CNAME to the NLB's DNS name and set the TTL
+yourself, for example 15 seconds.
+
+A client that keeps connections open continues to use them until they close, so
+it stays on the old region both when that region fails without closing them and
+after it has recovered. `SIEClient` keeps connections open. In a long-running
+caller, replace the client regularly, for example every 30 seconds: create a new
+one for new requests and close the old one when its requests have finished.
+Closing a client also ends the lease renewal of the pools it created with
+`create_pool`, so keep a separate long-lived client for those, and give it the
+regional name of the region that holds the pools, not the shared name.
 
 ### AWS Global Accelerator
 
@@ -302,14 +315,114 @@ the chart's Ingress. See
 
 ### What a health check sees
 
-These health checks see the gateway, not GPU capacity. A region whose worker
-pool has scaled to zero still passes, and answers a request with `503` and
-`X-SIE-Error-Code: PROVISIONING` until a GPU node and worker start, which takes
-minutes (see
+A check of `/readyz` sees the gateway, not the GPU workers behind it. It moves
+traffic when a region or all of its gateways are unreachable. It does not when
+the region's last GPU node is lost, a worker is restarting or a model is still
+loading: the region stays selected and its requests fail until a worker serves
+again. A replacement GPU node can take many minutes, or longer when the region
+has no free capacity for its instance type.
+
+The same holds for a region whose worker pool has scaled to zero. It passes, and
+answers a request with `503` and `X-SIE-Error-Code: PROVISIONING` until a GPU
+node and worker start, which takes minutes (see
 [Cold Start Expectations](../deploy/helm/sie-cluster/README.md#cold-start-expectations)).
 If a region must absorb another region's traffic at once, keep `minReplicas` at
 1 or more for the critical bundles there, and size `maxReplicas` and the GPU
 node group maximum for both regions' load.
+
+### A health check that includes the GPU
+
+To move traffic when a region cannot answer, check it with a real request. Run a
+small service in each region that sends one request every few seconds through
+the region's own NLB, and point the Route 53 health check at that service
+instead of `/readyz`:
+
+```python
+import os
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from sie_sdk import SIEClient
+
+MODEL = os.environ["SIE_MODEL"]  # the model id or alias that callers use
+GPU = os.environ.get("SIE_GPU")  # the gpu value that callers send, if any
+TIMEOUT_S = 2
+healthy = False
+
+
+def watch() -> None:
+    global healthy
+    client = SIEClient(
+        os.environ["SIE_BASE_URL"],
+        api_key=os.environ["SIE_API_KEY"],
+        gpu=GPU,
+        timeout_s=TIMEOUT_S,
+        remote="forbid",
+    )
+    good = bad = 0
+    while True:
+        try:
+            client.encode(
+                MODEL,
+                {"text": "health check"},
+                wait_for_capacity=False,
+                provision_timeout_s=TIMEOUT_S,
+                max_oom_retries=0,
+            )
+            good, bad = good + 1, 0
+        except Exception as error:
+            good, bad = 0, bad + 1
+            print(f"check failed: {type(error).__name__}: {error}", flush=True)
+        if bad >= 3:
+            healthy = False
+        elif good >= 10:
+            healthy = True
+        time.sleep(2)
+
+
+class Health(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        ok = self.path == "/livez" or (self.path == "/healthz" and healthy)
+        self.send_response(200 if ok else 503)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+threading.Thread(target=watch, daemon=True).start()
+ThreadingHTTPServer(("", 8081), Health).serve_forever()
+```
+
+- Send the kind of request your callers send: `score`, `extract` or `generate`
+  in place of `encode`. Set `TIMEOUT_S` above the model's normal latency under
+  load. A timeout that is too short takes a busy region out of service and moves
+  its load to the other one. `extract` can return a result that carries an
+  `error` instead of raising; count that as a failure too.
+- Set `SIE_GPU` to the `gpu` value your callers send, including the pool, for
+  example `surge/l4`. Without it another machine profile can answer the check
+  while callers of that profile get `PROVISIONING`. For callers that use a pool
+  without a machine profile, set it to the pool's name and a slash, for example
+  `surge/`. Do not pass `pool=` to this client: the SDK then creates the pool
+  first, which needs the admin token.
+- If callers depend on several profiles, run one check for each, and combine them
+  in a Route 53 health check of type `CALCULATED` that requires all of them.
+  Attach that one to the region's record.
+- `remote="forbid"` keeps a [remote upstream](../packages/sie_server/REMOTE_BACKENDS.md)
+  from answering for a region that has lost its GPU. Leave it out if your callers
+  accept remote answers.
+- Expose the service through its own internal NLB. Use `/livez` for that NLB's
+  target health check and `/healthz` for a private-endpoint health check in
+  Route 53. With a `CLOUDWATCH_METRIC` health check, use `/healthz` as the target
+  health check instead and alarm on the `HealthyHostCount` of this NLB, not the
+  gateway's.
+- `SIE_BASE_URL` is the regional name, never the shared one. With the shared name
+  the check of a failed region would pass through the other region.
+- The service marks a region healthy again only after ten answers in a row, so a
+  recovering region does not take its traffic back on its first answer.
+- The requests count as traffic, so do not expect a lane that is checked this way
+  to scale to zero.
+- When the health checks of all regions fail, Route 53 treats every record as
+  healthy and answers as if there were no health checks.
 
 Requests in flight when a region fails are not moved; the caller retries them.
 
