@@ -862,7 +862,11 @@ which cannot write configs. When the variable is set it decides, and a blank
 value sends no token. When it is unset, the sidecar falls back to
 `SIE_ADMIN_TOKEN` and logs a deprecation warning at startup.
 
-Export reconciliation skips unchanged periodic exports. Exports older than the
+An export that equals what the backend already holds is not sent again; the
+sidecar only takes over its epoch, and inference goes on. A model alias change is
+such a case. After a delta, the next export is sent in full. While a config
+apply is running, a model readiness check waits for it for up to 5 s instead of
+refusing the work, which would return only after the NAK delay. Exports older than the
 local epoch are skipped unless the reconciler is handling an epoch-rewind
 recovery. Partial or rejected replacements do not update the advertised bundle
 hash. Neither does a control-plane/backend hash mismatch; the snapshot remains
