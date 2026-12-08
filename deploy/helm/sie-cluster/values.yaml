@@ -86,8 +86,9 @@ config:
   # -- Pod annotations
   podAnnotations: {}
 
-  # -- Optional pod-level security context. Set fsGroup when a CSI-backed
-  # configStore volume needs to be writable by the non-root sie-config user.
+  # -- Optional pod-level security context. With configStore.enabled the chart
+  # adds fsGroup 1000, the group of the sie-config image, so the pod can write
+  # to a new volume. An fsGroup set here wins; null leaves it unset.
   podSecurityContext: {}
 
   # -- Node selector
