@@ -59,7 +59,13 @@ spec:
         checksum/otel-resource: {{ include "sie-cluster.otel.resourceChecksum" . | quote }}
     spec:
       {{- include "sie-cluster.imagePullSecrets" . | nindent 6 }}
-      {{- with .Values.config.podSecurityContext }}
+      {{- /* A new volume belongs to root on most CSI drivers; the sie-config
+             image runs as group 1000 and has to create directories on it. */}}
+      {{- $podSecurityContext := deepCopy (.Values.config.podSecurityContext | default dict) }}
+      {{- if and .Values.config.configStore.enabled (not (hasKey $podSecurityContext "fsGroup")) }}
+      {{- $_ := set $podSecurityContext "fsGroup" 1000 }}
+      {{- end }}
+      {{- with $podSecurityContext }}
       securityContext:
         {{- toYaml . | nindent 8 }}
       {{- end }}
