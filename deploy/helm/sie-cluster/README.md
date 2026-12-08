@@ -273,6 +273,29 @@ recreation of the affected worker StatefulSet; retained cache PVCs are
 disposable acceleration state and may be deleted separately when no longer
 needed.
 
+### In-process Triton kernels
+
+The in-process Qwen3.5 label-token adapter compiles Triton kernels and tunes
+their tile sizes when it loads. It keeps both, so a later load on the same cache
+reads them back:
+
+| Worker | Cache location | Kept across |
+| --- | --- | --- |
+| `kernelCache.enabled: false` (default) | `/models/sie-kernels/<container>`, on the pod's model volume | process and container restarts |
+| `kernelCache.enabled: true` | the replica's claim | pod replacement too, also on another node that can attach the volume |
+| `docker run` | `/app/.cache/sie-kernels`, or the volume mounted there | restarts of the same container, or as long as the volume |
+
+Files are separated by GPU product, driver, Python, torch and Triton version,
+and Triton's own keys cover the kernel source. A missing or damaged file is
+compiled or tuned again. Set `TRITON_CACHE_DIR` to use Triton's own cache
+instead; it does not keep tuning results by default.
+
+The compiled kernels are GPU code that the worker runs, and the checksums detect
+damage, not tampering. Every container gets its own directory. Do not point
+several workers at one cache, and do not fill it from a source you would not run
+code from. Containers that mount the same volume, including your
+`extraInitContainers`, can write to it.
+
 ## Payload store
 
 Work items larger than 1MB (for example images or long documents) are too big to put on the NATS queue inline, so the gateway offloads the payload to object storage and enqueues only a reference; workers fetch it back. **This is required for >1MB requests**: without a payload store the gateway cannot enqueue them and the request fails.

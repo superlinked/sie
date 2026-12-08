@@ -118,6 +118,42 @@ fn is_transport_error(e: &IpcError) -> bool {
     }
 }
 
+/// A live process refused a connection because its listen queue is full.
+pub(crate) fn is_connect_backlog_full(e: &IpcError) -> bool {
+    matches!(e, IpcError::Io(io_err) if io_err.kind() == std::io::ErrorKind::WouldBlock)
+}
+
+/// The process behind the socket was replaced and lacks the pool's configs.
+pub(crate) fn configs_not_restored() -> IpcError {
+    IpcError::Server(
+        "adapter worker process is down or was replaced; its configs are not restored yet"
+            .to_string(),
+    )
+}
+
+/// Methods that run or load a model, and so depend on the configs.
+fn is_model_work(method: &str) -> bool {
+    matches!(
+        method,
+        METHOD_ENSURE_MODEL_READY
+            | METHOD_SET_PINNED_MODELS
+            | METHOD_RUN_BATCH
+            | METHOD_RUN_BATCH_WITH_EXECUTION_AUTHORITY_V1
+            | METHOD_RUN_BATCH_WITH_NUMERICAL_ADMISSION_V1
+            | METHOD_PROCESS_ENCODE_BATCH
+            | METHOD_PROCESS_SCORE_BATCH
+            | METHOD_PROCESS_EXTRACT_BATCH
+    )
+}
+
+const IDENTITY_PING: PingRequest = PingRequest {
+    timestamp_ms: 0.0,
+    identity_only: true,
+};
+
+/// Whether the process with this `runtime_instance_id` may run models.
+type ProcessCheck = Box<dyn Fn(&str) -> bool + Send + Sync>;
+
 fn generate_frame_timeout() -> Duration {
     let secs = std::env::var("SIE_GENERATE_IPC_FRAME_TIMEOUT_S")
         .ok()
@@ -137,6 +173,14 @@ async fn read_frame(stream: &mut UnixStream) -> Result<Vec<u8>, IpcError> {
     let mut resp_buf = vec![0u8; resp_len as usize];
     stream.read_exact(&mut resp_buf).await?;
     Ok(resp_buf)
+}
+
+async fn write_frame(stream: &mut UnixStream, payload: &[u8]) -> Result<(), IpcError> {
+    let len = request_frame_len(payload.len())?;
+    stream.write_all(&len.to_be_bytes()).await?;
+    stream.write_all(payload).await?;
+    stream.flush().await?;
+    Ok(())
 }
 
 fn request_frame_len(payload_len: usize) -> Result<u32, IpcError> {
@@ -233,11 +277,17 @@ fn decode_response_frame<B: DeserializeOwned>(
 struct Slot {
     id: usize,
     stream: Option<UnixStream>,
+    /// The process behind `stream` passed the client's [`ProcessCheck`].
+    process_checked: bool,
 }
 
 impl Slot {
     fn new(id: usize) -> Self {
-        Self { id, stream: None }
+        Self {
+            id,
+            stream: None,
+            process_checked: false,
+        }
     }
 }
 
@@ -480,6 +530,8 @@ pub struct IpcClient {
     socket_path: PathBuf,
     pool: Arc<Pool>,
     next_request_id: AtomicU64,
+    transport_errors: AtomicU64,
+    process_check: Option<ProcessCheck>,
     request_timeout: Duration,
     model_ready_timeout: Duration,
     telemetry: Option<SidecarTelemetry>,
@@ -530,6 +582,8 @@ impl IpcClient {
             socket_path,
             pool: Arc::new(Pool::new(capacity, None)),
             next_request_id: AtomicU64::new(1),
+            transport_errors: AtomicU64::new(0),
+            process_check: None,
             request_timeout: Duration::from_secs(60),
             model_ready_timeout: Duration::from_secs(60),
             telemetry: None,
@@ -549,6 +603,44 @@ impl IpcClient {
     pub fn with_model_ready_timeout(mut self, timeout: Duration) -> Self {
         self.model_ready_timeout = timeout;
         self
+    }
+
+    /// Send model work only over connections to a process that passes `check`.
+    /// A connection leads to one process for its whole life, so each is checked
+    /// once. The multiplexed transport does not support this.
+    pub fn with_process_check(
+        mut self,
+        check: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.process_check = Some(Box::new(check));
+        self
+    }
+
+    async fn check_process(&self, stream: &mut UnixStream) -> Result<(), IpcError> {
+        let Some(check) = &self.process_check else {
+            return Ok(());
+        };
+        let request_id = self.next_id();
+        let payload = rmp_serde::to_vec_named(&RequestEnvelope {
+            version: IPC_VERSION,
+            method: METHOD_PING,
+            request_id: request_id.clone(),
+            accepts_ipc_response_chunks_v1: false,
+            body: IDENTITY_PING,
+        })?;
+        write_frame(stream, &payload).await?;
+        let frame = read_frame(stream).await?;
+        match decode_response_frame::<PingResponse>(
+            &frame,
+            &request_id,
+            self.response_chunk_limits,
+        )? {
+            DecodedResponseFrame::Legacy(resp) if check(&resp.runtime_instance_id) => Ok(()),
+            DecodedResponseFrame::Legacy(_) => Err(configs_not_restored()),
+            DecodedResponseFrame::Chunk => Err(IpcError::ResponseChunk(
+                "chunked response to a ping".to_string(),
+            )),
+        }
     }
 
     /// Attach the canonical telemetry facade used for one logical completion
@@ -613,6 +705,17 @@ impl IpcClient {
     /// next use after it has observed the transport error.
     pub async fn reset(&self) {
         self.pool.reset_idle();
+    }
+
+    fn count_broken_call(&self, e: &IpcError) {
+        if !is_connect_backlog_full(e) {
+            self.transport_errors.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Calls whose connection broke, including those that a retry completed.
+    pub fn transport_errors(&self) -> u64 {
+        self.transport_errors.load(Ordering::Acquire)
     }
 
     fn next_id(&self) -> String {
@@ -702,6 +805,7 @@ impl IpcClient {
                     Ok(v)
                 }
                 Err(e) if is_transport_error(&e) => {
+                    self.count_broken_call(&e);
                     info!(
                         method,
                         error = %ErrChain(&e),
@@ -765,6 +869,7 @@ impl IpcClient {
                 Ok(v)
             }
             Err(e) if is_transport_error(&e) => {
+                self.count_broken_call(&e);
                 info!(
                     method,
                     slot = slot_guard.slot_mut().id,
@@ -897,7 +1002,7 @@ impl IpcClient {
 
     async fn call_inner<Resp>(
         &self,
-        _method: &str,
+        method: &str,
         request_id: &str,
         payload: &[u8],
         slot: &mut Slot,
@@ -917,6 +1022,7 @@ impl IpcClient {
                         "connected IPC socket"
                     );
                     slot.stream = Some(s);
+                    slot.process_checked = false;
                 }
                 Err(e) => {
                     warn!(
@@ -934,10 +1040,14 @@ impl IpcClient {
             .as_mut()
             .expect("stream was just populated under exclusive slot ownership");
 
-        let len = request_frame_len(payload.len())?;
-        stream.write_all(&len.to_be_bytes()).await?;
-        stream.write_all(payload).await?;
-        stream.flush().await?;
+        if !slot.process_checked && is_model_work(method) {
+            if let Err(e) = self.check_process(stream).await {
+                slot.stream = None;
+                return Err(e);
+            }
+            slot.process_checked = true;
+        }
+        write_frame(stream, payload).await?;
 
         let first_frame = read_frame(stream).await?;
         match decode_response_frame::<Resp>(&first_frame, request_id, self.response_chunk_limits)? {
@@ -1053,10 +1163,10 @@ impl IpcClient {
         Fut: std::future::Future<Output = Result<(), IpcError>>,
     {
         let mut stream = UnixStream::connect(&self.socket_path).await?;
-        let len = request_frame_len(payload.len())?;
-        stream.write_all(&len.to_be_bytes()).await?;
-        stream.write_all(payload).await?;
-        stream.flush().await?;
+        timeout(generate_frame_timeout(), self.check_process(&mut stream))
+            .await
+            .map_err(|_| IpcError::Timeout)??;
+        write_frame(&mut stream, payload).await?;
 
         loop {
             let frame = timeout(generate_frame_timeout(), read_frame(&mut stream)).await;
@@ -1093,7 +1203,16 @@ impl IpcClient {
     // -- Typed method wrappers -------------------------------------------
 
     pub async fn ping(&self, timestamp_ms: f64) -> Result<PingResponse, IpcError> {
-        self.call(METHOD_PING, PingRequest { timestamp_ms }).await
+        let heartbeat = PingRequest {
+            timestamp_ms,
+            identity_only: false,
+        };
+        self.call(METHOD_PING, heartbeat).await
+    }
+
+    /// Ask which process answers. Only `runtime_instance_id` is meaningful.
+    pub async fn identify(&self) -> Result<PingResponse, IpcError> {
+        self.call(METHOD_PING, IDENTITY_PING).await
     }
 
     /// Ask the backend to make `model_id` ready.
