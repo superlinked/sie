@@ -2075,9 +2075,9 @@ and waiting for the rollout after each change:
   key that holds only the current token.
 - `SIE_AUTH_TOKEN` or `SIE_AUTH_TOKENS` in `gateway.extraEnv` replaces the Secret
   on the gateway. Set the Secret key to exactly the tokens the gateway accepts
-  now, then [move the gateway to it](#moving-gateway-auth-out-of-extraenv). A
-  non-empty `SIE_AUTH_TOKENS` is the whole list: the gateway then ignores
-  `SIE_AUTH_TOKEN`.
+  now, then follow [the steps for leaving
+  extraEnv](#moving-gateway-auth-out-of-extraenv) in their own order. A non-empty
+  `SIE_AUTH_TOKENS` is the whole list: the gateway then ignores `SIE_AUTH_TOKEN`.
 
 Then rotate:
 
@@ -2124,20 +2124,31 @@ Deployment is right:
    `gateway.auth.tokenSecretName`, and remove `SIE_AUTH_MODE`, `SIE_AUTH_TOKEN`
    and `SIE_AUTH_TOKENS` from `gateway.extraEnv`. Also remove
    `SIE_GATEWAY_API_KEY` from `workers.common.workerSidecar.extraEnv`, or the
-   render fails.
-3. Run the same `helm upgrade` twice. The second run restores what the first one
-   deleted. Leave out `--wait` and any option that rolls back on failure, such as
-   `--atomic`: the paused rollout cannot finish.
-4. Check the live Deployment. This must print `SIE_AUTH_MODE` and
-   `SIE_AUTH_TOKEN`, once each, and no `SIE_AUTH_TOKENS`. Otherwise do not resume:
-   the running pods keep their old settings while you correct the values.
+   render fails. If it named a token of the sidecars' own, name that Secret key in
+   [`gatewayToken`](#separate-worker-sidecar-token) in the same change. Otherwise
+   the sidecars receive every client token.
+3. Run `helm upgrade` with `--no-hooks`, then the same upgrade without it. Both
+   must succeed: the second one restores what the first one deleted. After a
+   failed run, repeat the upgrade until two runs have succeeded. Leave out options
+   that roll back on failure, such as `--atomic`, and `--force`, which resumes the
+   rollout. `--wait` does not wait for a paused Deployment.
+4. Check the live Deployment. The command prints no token:
 
    ```bash
-   kubectl get deployment <FULLNAME>-gateway -n <NAMESPACE> \
-     -o jsonpath='{range .spec.template.spec.containers[0].env[*]}{.name}{"\n"}{end}' |
-     grep '^SIE_AUTH_'
+   kubectl get deployment <FULLNAME>-gateway -n <NAMESPACE> -o jsonpath='{range .spec.template.spec.containers[0].env[?(@.name=="SIE_AUTH_MODE")]}mode={.value}{"\n"}{end}{range .spec.template.spec.containers[0].env[?(@.name=="SIE_AUTH_TOKEN")]}token from {.valueFrom.secretKeyRef.name}/{.valueFrom.secretKeyRef.key}{"\n"}{end}{range .spec.template.spec.containers[0].env[?(@.name=="SIE_AUTH_TOKENS")]}SIE_AUTH_TOKENS still set{"\n"}{end}'
    ```
 
+   It must print exactly these two lines, with your Secret and key:
+
+   ```text
+   mode=token
+   token from <SECRET>/<KEY>
+   ```
+
+   Anything else means that the Deployment is not ready: do not resume. Repeat the
+   upgrade as in step 3, and if that does not help, correct the values. Until you
+   resume, gateway pods keep the old settings, including pods that are replaced or
+   added.
 5. Only then resume, and wait for the rollout:
 
    ```bash
