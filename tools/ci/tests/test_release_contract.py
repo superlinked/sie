@@ -205,6 +205,10 @@ version = "0.11.70"
 wheels = [{ url = "https://example.invalid/other.whl", hash = "sha256:aa" }]
 
 [[package]]
+name = "same-version"
+version = "0.11.7"
+
+[[package]]
 name = "sie-sdk"
 version = "0.11.7"
 """
@@ -222,7 +226,9 @@ RELEASE_FILES = {
     "packages/sie_gateway/openapi.json": OPENAPI,
 }
 REFRESHED = {
-    name: text.replace('"0.11.7"', '"0.11.8"').replace('[\n    "dist"\n  ]', '["dist"]')
+    name: re.sub(r'((?:name = "sie-.*"\nversion =|"version":) )"0.11.7"', r'\1"0.11.8"', text).replace(
+        '[\n    "dist"\n  ]', '["dist"]'
+    )
     for name, text in RELEASE_FILES.items()
 }
 
@@ -361,7 +367,10 @@ def test_release_pr_update_refuses_other_files_and_file_types(tmp_path, case):
         ("uv.lock", 'version = "0.11.8"\n', 'version = "0.11.8" # note\n'),
         ("uv.lock", 'version = "0.11.8"\n', 'version = "0.11.8"\nsource = { url = "https://example.invalid" }\n'),
         ("uv.lock", 'version = "0.11.8"\n', ""),
+        ("uv.lock", 'version = "0.11.7"', 'version = "0.11.8"'),
+        ("uv.lock", 'version = "0.11.8"', 'version = "0.11.7"'),
         ("Cargo.lock", 'version = "0.11.0"', 'version = "0.11.8"'),
+        ("packages/sie_server/openapi.json", '"version": "0.11.8"', '"version": "0.11.7"'),
         ("pnpm-lock.yaml", "version: 0.11.7", "version: 0.11.8"),
         ("packages/sie_server/openapi.json", '"title": "SIE"', '"title": "Other"'),
         ("packages/sie_gateway/openapi.json", '"version": "0.11.8"', '"version": "0.11.9"'),
@@ -379,7 +388,7 @@ def test_release_pr_update_refuses_anything_but_the_release_version(tmp_path, na
 
     result, reported, pushed = run_release_pr_update(tmp_path, change)
     assert result.returncode != 0
-    assert f"::error::{name} would change beyond the release version" in result.stdout
+    assert f"::error::{name} would not change in exactly the release version" in result.stdout
     assert "ordinary PR" in result.stdout
     assert not reported
     assert pushed == set()
@@ -671,6 +680,12 @@ def new_job(body):
             f"{PYPI_DOWNLOAD}{PYPI_GUARD}",
             id="publish-guard-later",
         ),
+        pytest.param(
+            RELEASE,
+            f"{PYPI_GUARD}{PYPI_DOWNLOAD}",
+            f"      - run: echo 'release_guard.py publish'\n{PYPI_DOWNLOAD}{PYPI_GUARD}",
+            id="publish-guard-only-mentioned",
+        ),
         pytest.param(RELEASE, "jobs:\n", "defaults:\n  run:\n    shell: true {0}\njobs:\n", id="default-shell"),
         pytest.param(RELEASE, "  prepare:\n", "  prepare:\n    continue-on-error: true\n", id="job-continue"),
         *(
@@ -759,12 +774,31 @@ def test_job_authority_ignores_comments():
 
 
 @pytest.mark.parametrize(
+    ("line", "allowed"),
+    [
+        ("# No secrets or environment: needed, only contents: write elsewhere", True),
+        ("timeout-minutes: 5 # no secrets, not packages: write", True),
+        ("name: ${{ secrets.OTHER }}", False),
+        ("name: ${{ SECRETS['OTHER'] }} # note", False),
+        ("secrets: inherit # note", False),
+        ("if: secrets.OTHER != '' # note", False),
+        ("# ${{ secrets.OTHER }}", False),
+        ("environment: pypi # note", False),
+        ("permissions: write-all # note", False),
+    ],
+)
+def test_job_authority_reads_expressions_but_not_prose(line, allowed):
+    workflow = f"on: push\njobs:\n  extra:\n    {line}\n    runs-on: ubuntu-24.04\n"
+    assert (contract.workflow_authority_errors({"x.yml": workflow}) == []) is allowed
+
+
+@pytest.mark.parametrize(
     ("reply", "gh_status", "expected"), [("false", 0, "hold=false\n"), ("", 0, ""), ("true", 1, "")]
 )
 def test_release_pr_hold_reads_the_review_decision_or_fails(tmp_path, reply, gh_status, expected):
     step = contract.RELEASE_PR_HOLD_STEP
     result, call, output = run_workflow_step(tmp_path, step, gh_reply=reply, gh_status=gh_status)
-    assert "--state open --head release-please--branches--main" in call
+    assert "--state open --base main --head release-please--branches--main" in call
     assert (result.returncode == 0) is bool(expected)
     assert output == expected
 

@@ -322,9 +322,9 @@ the protected release tags, not pull-request branches. `release-automation` supp
 only on this repository with Contents and Pull requests read/write permission.
 These App credentials are not distribution-registry credentials. Refreshing the locks
 runs dependency tools, so it happens in `release-locks`, a job without the App
-credentials. `release-pr-update` then commits the result, but only if it changes nothing
-except the release version in the locks and OpenAPI documents and the layout of the SDK's
-`package.json`. See [A refused lock refresh](#a-refused-lock-refresh). If
+credentials. `release-pr-update` then commits the result, but only if it changes exactly
+the version of SIE's own packages in the locks, the version in the OpenAPI documents, and
+the layout of the SDK's `package.json`. See [A refused lock refresh](#a-refused-lock-refresh). If
 `release-automation` has required reviewers, each refresh needs an approval for both
 the `release-please` and the `release-pr-update` job.
 
@@ -574,8 +574,8 @@ so the fix is always a new version; until it is out, withdraw the bad one:
 | Output | Withdraw |
 | --- | --- |
 | PyPI | [Yank](https://docs.pypi.org/project-management/yanking/) the version in every project. Installers then skip it unless it is pinned exactly. |
-| npm | Move `latest` back with `npm dist-tag add` and `npm deprecate` the version, for every package. [Unpublishing](https://docs.npmjs.com/policies/unpublish/) is possible only in limited cases. |
-| Images | Point the floating aliases back to the previous version's digests, then [delete](https://docs.github.com/en/packages/learn-github-packages/deleting-and-restoring-a-package) the bad versions. GitHub Support must delete a public version with more than 5,000 downloads. |
+| npm | For every package, `npm deprecate` the version. If `npm dist-tag ls` shows that `latest` points to it, move `latest` back to the previous good version with `npm dist-tag add`; otherwise leave `latest` alone. [Unpublishing](https://docs.npmjs.com/policies/unpublish/) is possible only in limited cases. |
+| Images | Point each floating alias that resolves to the bad version back to the previous good version's digest, then [delete](https://docs.github.com/en/packages/learn-github-packages/deleting-and-restoring-a-package) the bad versions. GitHub Support must delete a public version with more than 5,000 downloads. |
 | Helm chart | Delete the chart version from GHCR, with the same limit. An install without `--version` takes the highest version that remains. |
 | GitHub Release | Delete the attached assets and state the problem in the release notes. Keep the tag. |
 

@@ -334,10 +334,11 @@ def workflow_authority_errors(workflows: dict[str, str]) -> list[str]:
             errors.append(f"{path} has a job this check cannot read")
         for name, block in {"": head, **blocks}.items():
             environment, writes = JOB_AUTHORITY.get((path, name), (None, []))
-            environments = re.findall(r"^\s+[\"']?environment[\"']?\s*:\s*(.*)$", block, re.MULTILINE)
-            secrets = set(re.findall(r"\bsecrets\b[^\s})]*", block, re.IGNORECASE))
+            # GitHub evaluates expressions even inside shell comments, so those comments stay.
+            active = re.sub(r"(^|[ \t])#(?!.*(\$\{\{|\}\})).*$", "", block, flags=re.MULTILINE)
+            environments = re.findall(r"^\s+[\"']?environment[\"']?\s*:[ \t]*(.*?)[ \t]*$", active, re.MULTILINE)
+            secrets = set(re.findall(r"\bsecrets\b[^\s})]*", active, re.IGNORECASE))
             key = {"secrets.PUBLIC_RELEASE_APP_PRIVATE_KEY"}
-            active = re.sub(r"^\s*#.*$", "", block, flags=re.MULTILINE)
             if (
                 environments != ([environment] if environment else [])
                 or re.findall(r"([\w-]+)[\"']?\s*:\s*[\"']?write\b", active) != writes
@@ -370,10 +371,9 @@ def publisher_job_errors() -> list[str]:
         if job_scalar(block, "environment") != environment or job_permissions(block) != expected_permissions:
             errors.append(f"{path}:{job_name} environment/permissions mismatch")
         steps = re.split(r"^      - ", block.partition("    steps:\n")[2], flags=re.MULTILINE)[1:]
-        if (
-            not runs_unconditionally(block, PUBLISH_GUARD)
-            or not steps[0].startswith("uses: actions/checkout@")
-            or "release_guard.py publish" not in steps[1]
+        checkout, guard = [*steps, "", ""][:2]
+        if not checkout.startswith("uses: actions/checkout@") or not runs_unconditionally(
+            f"      - {guard}", PUBLISH_GUARD
         ):
             errors.append(f"{path}:{job_name} lacks runtime tag/SHA verification")
     return errors
@@ -659,16 +659,23 @@ RELEASE_PR_UPDATE_STEP = """\
             previous="$(git cat-file blob HEAD^:.release-please-manifest.json | jq -er '."."')"
             version="$(git cat-file blob HEAD:.release-please-manifest.json | jq -er '."."')"
             [[ "$previous $version" =~ ^[0-9]+\\.[0-9]+\\.[0-9]+\\ [0-9]+\\.[0-9]+\\.[0-9]+$ ]]
-            either="(${previous//./[.]}|${version//./[.]})"
             for file in uv.lock pnpm-lock.yaml Cargo.lock packages/sie_ts_sdk/package.json \\
               packages/sie_server/openapi.json packages/sie_gateway/openapi.json; do
-              # The SDK manifest may change only in layout, the other files only in the release version.
-              rest=(sed -E "s/^(version = |    \\"version\\": )\\"$either\\"/\\1/")
-              if [ "$file" = packages/sie_ts_sdk/package.json ]; then rest=(jq -c --stream .); fi
-              git cat-file blob "HEAD:$file" | "${rest[@]}" > "$RUNNER_TEMP/before"
-              git cat-file blob ":$file" | "${rest[@]}" > "$RUNNER_TEMP/after"
-              if ! cmp -s "$RUNNER_TEMP/before" "$RUNNER_TEMP/after"; then
-                echo "::error::$file would change beyond the release version; refresh it in an ordinary PR first."
+              git cat-file blob "HEAD:$file" > "$RUNNER_TEMP/before"
+              git cat-file blob ":$file" > "$RUNNER_TEMP/after"
+              if [ "$file" = packages/sie_ts_sdk/package.json ]; then
+                # Only the layout may change.
+                jq -c --stream . "$RUNNER_TEMP/before" > "$RUNNER_TEMP/expected"
+                jq -c --stream . "$RUNNER_TEMP/after" > "$RUNNER_TEMP/actual"
+              else
+                # Exactly the version of SIE's own packages and of the API documents must change.
+                sed -E -e "/^name = \\"sie-/{n;s/^version = \\"${previous//./[.]}\\"\\$/version = \\"$version\\"/;}" \\
+                  -e "s/^    \\"version\\": \\"${previous//./[.]}\\"/    \\"version\\": \\"$version\\"/" \\
+                  "$RUNNER_TEMP/before" > "$RUNNER_TEMP/expected"
+                cp "$RUNNER_TEMP/after" "$RUNNER_TEMP/actual"
+              fi
+              if ! cmp -s "$RUNNER_TEMP/expected" "$RUNNER_TEMP/actual"; then
+                echo "::error::$file would not change in exactly the release version; refresh it in an ordinary PR first."
                 exit 1
               fi
             done
@@ -737,7 +744,7 @@ RELEASE_PR_HOLD_STEP = """\
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
-          approved="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --head release-please--branches--main \\
+          approved="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base main --head release-please--branches--main \\
             --json isCrossRepository,reviewDecision \\
             --jq 'any(.[]; (.isCrossRepository | not) and .reviewDecision == "APPROVED")')"
           [[ "$approved" == true || "$approved" == false ]]
