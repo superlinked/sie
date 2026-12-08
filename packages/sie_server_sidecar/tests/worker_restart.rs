@@ -13,12 +13,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use sie_server_sidecar::backend::AdapterWorkerPool;
+use sie_server_sidecar::backend::{AdapterWorkerPool, InferenceBackend};
 use sie_server_sidecar::config_restorer;
 use sie_server_sidecar::config_subscriber::ConfigApplyState;
 use sie_server_sidecar::ipc_client::IpcError;
 use sie_server_sidecar::ipc_types::{
-    ApplyModelConfigRequest, ReplaceModelConfigEntry, ReplaceModelConfigsRequest, IPC_VERSION,
+    ApplyModelConfigRequest, ProcessGenerateRequest, ReplaceModelConfigEntry,
+    ReplaceModelConfigsRequest, RunBatchRequest, IPC_VERSION,
 };
 use sie_server_sidecar::runtime_state::RuntimeState;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -38,6 +39,8 @@ struct Registry {
     /// The models held when the last pins arrived.
     models_when_pinned: BTreeSet<String>,
     replaces: usize,
+    /// Calls that load or run a model.
+    work: usize,
     /// Kept when a request carries no list, as the Python worker does.
     adapters: Value,
 }
@@ -76,6 +79,8 @@ struct Faults {
     hang_pings: AtomicBool,
     /// Set `hang_pings` at the next `ReplaceModelConfigs`.
     hang_pings_after_replace: AtomicBool,
+    /// Close the connection on this many `SetPinnedModels` calls.
+    drop_pins: Mutex<usize>,
     /// Report these models as unsupported after a `ReplaceModelConfigs`.
     unsupported: Mutex<Vec<String>>,
 }
@@ -146,9 +151,19 @@ impl FakeWorker {
         registry.pinned.iter().cloned().collect()
     }
 
+    fn work(&self) -> usize {
+        self.registry.lock().unwrap().work
+    }
+
     fn replaces(&self) -> usize {
         self.registry.lock().unwrap().replaces
     }
+}
+
+#[derive(serde::Deserialize)]
+struct RequestHead {
+    method: String,
+    request_id: String,
 }
 
 async fn serve(
@@ -166,9 +181,14 @@ async fn serve(
         if stream.read_exact(&mut frame).await.is_err() {
             return;
         }
-        let request: Value = rmp_serde::from_slice(&frame).expect("decode IPC request");
+        let head: RequestHead = rmp_serde::from_slice(&frame).expect("decode IPC request");
+        let request: Value = match head.method.as_str() {
+            // Its body holds raw bytes, which JSON cannot.
+            "ProcessGenerate" => Value::Null,
+            _ => rmp_serde::from_slice(&frame).expect("decode IPC request"),
+        };
         let body = &request["body"];
-        let response = match request["method"].as_str().unwrap() {
+        let response = match head.method.as_str() {
             "Ping" if faults.hang_pings.load(Ordering::Acquire) => std::future::pending().await,
             "Ping" => json!({
                 "timestamp_ms": 0.0,
@@ -228,7 +248,26 @@ async fn serve(
                 }
                 json!({"applied": true, "bundle_config_hash": registry.reply_hash(body, &faults)})
             }
+            "EnsureModelReady" => {
+                registry.lock().unwrap().work += 1;
+                json!({"state": "ready"})
+            }
+            "RunBatch" => {
+                registry.lock().unwrap().work += 1;
+                json!({"outcomes": []})
+            }
+            "ProcessGenerate" => {
+                registry.lock().unwrap().work += 1;
+                json!({"kind": "done"})
+            }
             "SetPinnedModels" => {
+                {
+                    let mut drops = faults.drop_pins.lock().unwrap();
+                    if *drops > 0 {
+                        *drops -= 1;
+                        return;
+                    }
+                }
                 let mut registry = registry.lock().unwrap();
                 registry.models_when_pinned = registry.models.clone();
                 registry.pinned = body["models"]
@@ -243,7 +282,7 @@ async fn serve(
         };
         let payload = rmp_serde::to_vec_named(&json!({
             "version": IPC_VERSION,
-            "request_id": request["request_id"],
+            "request_id": head.request_id,
             "ok": true,
             "error": null,
             "body": response,
@@ -267,6 +306,18 @@ async fn wait_for(what: &str, mut done: impl FnMut() -> bool) -> Duration {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     started.elapsed()
+}
+
+async fn wait_for_heartbeats(pool: &AdapterWorkerPool, what: &str, done: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "timed out waiting until {what}"
+        );
+        pool.ping_all(0.0).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 fn socket_dir() -> tempfile::TempDir {
@@ -581,7 +632,6 @@ async fn replaced_worker_gets_no_inference_or_pins_before_its_configs() {
     pool.ping_all(0.0).await;
     worker.boot();
     for what in ["before a ping saw the new process", "before the restore"] {
-        // The fake worker panics on this method, so the call must not reach it.
         let error = pool
             .ensure_model_ready_on_placed_child("a")
             .await
@@ -590,12 +640,124 @@ async fn replaced_worker_gets_no_inference_or_pins_before_its_configs() {
             error.to_string().contains("not restored yet"),
             "{what}: {error}"
         );
+        assert_eq!(worker.work(), 0, "{what}");
         // Pins start a load too.
         pool.set_pinned_models(vec!["a".into()]).await.unwrap_err();
         assert!(worker.pinned().is_empty(), "{what}");
         assert_eq!(pool.ready_child_count(), 0, "{what}");
         pool.ping_all(0.0).await;
     }
+}
+
+fn batch() -> RunBatchRequest {
+    RunBatchRequest {
+        model_id: "a".into(),
+        batch_id: 1,
+        lora_key: String::new(),
+        total_cost: 1,
+        items: Vec::new(),
+        accepts_batched_f16_multivectors: true,
+    }
+}
+
+#[tokio::test]
+async fn work_does_not_reach_a_process_that_no_heartbeat_has_seen() {
+    let dir = socket_dir();
+    let socket = dir.path().join("ipc.sock");
+    let mut worker = FakeWorker::start(socket.clone(), true);
+    let pool = pool(&[socket]);
+    let generate = || ProcessGenerateRequest {
+        model_id: "a".into(),
+        work_item_msgpack: Vec::new(),
+    };
+    pool.replace_model_configs(export(&["a"])).await.unwrap();
+    pool.run_batch(batch()).await.unwrap();
+    pool.process_generate(generate(), |_| async { Ok(()) })
+        .await
+        .unwrap();
+    assert_eq!(worker.work(), 2);
+
+    worker.kill().await;
+    worker.boot();
+    let refused = [
+        pool.run_batch(batch()).await.unwrap_err().to_string(),
+        pool.ensure_model_ready_on_placed_child("a")
+            .await
+            .unwrap_err()
+            .to_string(),
+        pool.process_generate(generate(), |_| async { Ok(()) })
+            .await
+            .unwrap_err()
+            .to_string(),
+        pool.set_pinned_models(vec!["a".into()])
+            .await
+            .unwrap_err()
+            .to_string(),
+    ];
+    for error in refused {
+        assert!(error.contains("not restored yet"), "{error}");
+    }
+    assert_eq!(worker.work(), 0);
+    assert!(worker.pinned().is_empty());
+
+    pool.ping_all(0.0).await;
+    pool.restore_replaced_children().await;
+    pool.run_batch(batch()).await.unwrap();
+    assert_eq!(worker.work(), 1);
+}
+
+#[tokio::test]
+async fn batch_waiting_for_a_connection_does_not_reach_a_replaced_process() {
+    let dir = socket_dir();
+    let socket = dir.path().join("ipc.sock");
+    let mut worker = FakeWorker::start(socket.clone(), true);
+    let pool = pool(&[socket]);
+    pool.replace_model_configs(export(&["a"])).await.unwrap();
+
+    // The heartbeat holds the only connection and the batch waits for it.
+    worker.faults.hang_pings.store(true, Ordering::Release);
+    let mut heartbeat = std::pin::pin!(pool.ping_all(0.0));
+    let mut waiting = std::pin::pin!(pool.run_batch(batch()));
+    let wait = Duration::from_millis(100);
+    assert!(tokio::time::timeout(wait, &mut heartbeat).await.is_err());
+    assert!(tokio::time::timeout(wait, &mut waiting).await.is_err());
+
+    worker.kill().await;
+    worker.faults.hang_pings.store(false, Ordering::Release);
+    worker.boot();
+    let (_, result) = tokio::join!(heartbeat, waiting);
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("not restored yet"), "{error}");
+    assert_eq!(worker.work(), 0);
+}
+
+#[tokio::test]
+async fn heartbeat_retries_pins_that_failed_after_a_restore() {
+    let dir = socket_dir();
+    let socket = dir.path().join("ipc.sock");
+    let mut worker = FakeWorker::start(socket.clone(), true);
+    let pool = pool(&[socket]);
+    pool.replace_model_configs(export(&["a"])).await.unwrap();
+    pool.set_pinned_models(vec!["a".into()]).await.unwrap();
+    let state = Arc::new(ConfigApplyState::new(String::new()));
+    let restorer = config_restorer::spawn(Arc::clone(&pool), state);
+
+    worker.kill().await;
+    // The IPC client repeats a call once after a closed connection.
+    *worker.faults.drop_pins.lock().unwrap() = 2;
+    worker.boot();
+    pool.ping_all(0.0).await;
+    let faults = Arc::clone(&worker.faults);
+    wait_for("the first push failed", || {
+        *faults.drop_pins.lock().unwrap() == 0
+    })
+    .await;
+    assert_eq!(worker.models(), ["a"]);
+    assert!(worker.pinned().is_empty());
+
+    wait_for_heartbeats(&pool, "the pins are back", || worker.pinned() == ["a"]).await;
+    assert_eq!(worker.replaces(), 1, "the configs were sent again");
+    restorer.abort();
 }
 
 #[tokio::test]

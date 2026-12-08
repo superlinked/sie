@@ -19,7 +19,7 @@ use tracing::{debug, info, warn};
 
 use crate::backend::python_ipc::map_ipc_error;
 use crate::backend::{BackendError, InferenceBackend};
-use crate::ipc_client::{is_connect_backlog_full, IpcClient, IpcError};
+use crate::ipc_client::{configs_not_restored, is_connect_backlog_full, IpcClient, IpcError};
 use crate::ipc_types::{
     ApplyModelConfigRequest, ApplyModelConfigResponse, BatchOutcome, DrainResponse,
     EnsureModelReadyResponse, GenerateEvent, NumericalAdmissionObservation,
@@ -146,6 +146,16 @@ impl ChildInstance {
     fn awaits_configs(&self) -> bool {
         self.lost_configs() || (self.unreachable && self.configured.is_some())
     }
+
+    /// The process that answers on a connection is the one that was given the
+    /// pool's configs, no configs were sent yet, or the worker reports no id.
+    fn may_run_models(&self, answering: &str) -> bool {
+        answering.is_empty()
+            || self
+                .configured
+                .as_deref()
+                .is_none_or(|configured| configured == answering)
+    }
 }
 
 /// Retryable: the next attempt configures the new process first.
@@ -178,7 +188,7 @@ struct AdapterWorkerChild {
     pending_items: AtomicI64,
     pending_cost: AtomicI64,
     models: Mutex<HashSet<String>>,
-    instance: Mutex<ChildInstance>,
+    instance: Arc<Mutex<ChildInstance>>,
 }
 
 struct ChildInflightGuard(Arc<AdapterWorkerChild>);
@@ -213,6 +223,11 @@ impl AdapterWorkerChild {
     fn lost_configs(&self) -> bool {
         self.instance().lost_configs()
     }
+
+    fn needs_restore(&self) -> bool {
+        let instance = self.instance();
+        instance.lost_configs() || instance.pins_due
+    }
 }
 
 /// Shared pool state used by the backend, heartbeat, config fanout, and
@@ -227,7 +242,7 @@ pub struct AdapterWorkerPool {
     config_quarantined: AtomicBool,
     config_fanout_generation: AtomicU64,
     applied_configs: Mutex<Option<AppliedConfigs>>,
-    configs_lost: Notify,
+    restore_due: Notify,
     runtime_state: Arc<RuntimeState>,
 }
 
@@ -241,8 +256,16 @@ impl AdapterWorkerPool {
     ) -> Arc<Self> {
         let mut children = Vec::with_capacity(socket_paths.len().max(1));
         for (index, socket_path) in socket_paths.iter().enumerate() {
+            let instance = Arc::new(Mutex::new(ChildInstance::default()));
+            let checked_instance = Arc::clone(&instance);
             let ipc = Arc::new(
                 IpcClient::new_pool(socket_path, ipc_pool_size)
+                    .with_process_check(move |answering| {
+                        checked_instance
+                            .lock()
+                            .expect("adapter worker child instance poisoned")
+                            .may_run_models(answering)
+                    })
                     .with_timeout(Duration::from_secs(ipc_request_timeout_s))
                     .with_model_ready_timeout(Duration::from_secs(model_ready_timeout_s))
                     .with_telemetry(runtime_state.telemetry.clone()),
@@ -259,7 +282,7 @@ impl AdapterWorkerPool {
                 pending_items: AtomicI64::new(0),
                 pending_cost: AtomicI64::new(0),
                 models: Mutex::new(HashSet::new()),
-                instance: Mutex::new(ChildInstance::default()),
+                instance,
             }));
         }
         assert!(
@@ -276,7 +299,7 @@ impl AdapterWorkerPool {
             config_quarantined: AtomicBool::new(false),
             config_fanout_generation: AtomicU64::new(0),
             applied_configs: Mutex::new(None),
-            configs_lost: Notify::new(),
+            restore_due: Notify::new(),
             runtime_state,
         });
         pool.runtime_state
@@ -320,8 +343,8 @@ impl AdapterWorkerPool {
         let results = join_all(self.children.iter().map(|child| async move {
             let result = child.ipc.ping(timestamp_ms).await;
             self.observe_ping(child, &result).await;
-            if result.is_ok() && child.lost_configs() {
-                self.configs_lost.notify_one();
+            if result.is_ok() && child.needs_restore() {
+                self.restore_due.notify_one();
             }
             if result.as_ref().is_ok_and(|resp| resp.ready) {
                 self.mark_child_ready_from_health_success(child);
@@ -429,11 +452,11 @@ impl AdapterWorkerPool {
         child.instance().seen.clone()
     }
 
-    /// Wait for a heartbeat answered by a process that lacks the pool's
-    /// configs. Every such heartbeat counts, so a failed restore is retried at
+    /// Wait for a heartbeat answered by a process that lacks the pool's configs
+    /// or pins. Every such heartbeat counts, so a failed restore is retried at
     /// the heartbeat interval, and only while the process answers.
-    pub async fn configs_lost(&self) {
-        self.configs_lost.notified().await;
+    pub async fn restore_due(&self) {
+        self.restore_due.notified().await;
     }
 
     /// Give each replaced child the configs and pins its predecessor held.
@@ -459,13 +482,18 @@ impl AdapterWorkerPool {
                         "adapter-worker-pool: configs restored to replaced worker process"
                     );
                     restored = true;
-                    self.restore_pins(child).await;
                 }
                 Err(e) => warn!(
                     child_index = child.index,
                     error = %e,
                     "adapter-worker-pool: restoring configs to replaced worker process failed; will retry"
                 ),
+            }
+        }
+        for child in self.children.iter().filter(|child| !child.lost_configs()) {
+            // A quarantined pool is still due a config.
+            if !self.config_quarantined.load(Ordering::Acquire) {
+                self.restore_pins(child).await;
             }
         }
         self.runtime_state
@@ -545,7 +573,7 @@ impl AdapterWorkerPool {
         if !pinned.is_empty() {
             let models = self.pinned_models_by_child(pinned).swap_remove(child.index);
             if let Err(e) = child.ipc.set_pinned_models(models).await {
-                // The pinned reconciler pushes the set again on its next poll.
+                // The next heartbeat asks for another attempt.
                 child.instance().pins_due = true;
                 warn!(
                     child_index = child.index,
@@ -910,6 +938,7 @@ impl AdapterWorkerPool {
             }
             match child.ipc.set_pinned_models(child_models).await {
                 Ok(resp) => {
+                    child.instance().pins_due = false;
                     self.mark_child_ready_from_health_success(child);
                     applied &= resp.applied;
                     pinned_count = pinned_count.saturating_add(resp.pinned_count);
@@ -1185,10 +1214,7 @@ impl AdapterWorkerPool {
 
     fn ensure_child_configured(&self, child: &AdapterWorkerChild) -> Result<(), IpcError> {
         if child.instance().awaits_configs() {
-            return Err(IpcError::Server(
-                "adapter worker process is down or was replaced; its configs are not restored yet"
-                    .to_string(),
-            ));
+            return Err(configs_not_restored());
         }
         Ok(())
     }

@@ -21,7 +21,7 @@ use crate::config_subscriber::ConfigApplyState;
 pub fn spawn(pool: Arc<AdapterWorkerPool>, state: Arc<ConfigApplyState>) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            pool.configs_lost().await;
+            pool.restore_due().await;
             // The shared side of the barrier excludes config applies without
             // stopping inference on the other children. The replaced child is
             // not ready, and a restore does not change the committed hash.
