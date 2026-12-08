@@ -350,10 +350,14 @@ class Engine:
 
     def prime(self, tokens: int) -> None:
         """Tune each linear's GEMM for every autotune row bucket up to ``tokens``, so no forward tunes on the
-        request path.
+        request path. With a kernel cache, a later process reads the tuning results and the compiled kernels.
         """
-        from sie_server.adapters._fp8_triton import m_bucket
+        from sie_server.adapters import _kernel_cache
+        from sie_server.adapters._fp8_triton import _matmul, m_bucket
+        from sie_server.adapters._lora_triton import _matmul_lora
 
+        # Triton's own cache directory does not separate GPU products, whose best tiles differ.
+        _matmul.cache_results = _matmul_lora.cache_results = _kernel_cache.enable()
         buckets = sorted({m_bucket(rows) for rows in range(1, tokens + 1)})
         seen = set()
         for layer in self.m.layers:

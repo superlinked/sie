@@ -4176,6 +4176,41 @@ def test_worker_auth_off_preserves_existing_image_compatibility(tmp_path: Path, 
     assert worker_auth_requirements(docs) == {}
 
 
+@pytest.mark.parametrize("claim", [False, True], ids=["model-volume", "claim"])
+def test_in_process_kernels_stay_on_a_volume_that_outlives_the_container(tmp_path: Path, claim: bool) -> None:
+    values = {"workers": {"common": {"kernelCache": {"enabled": claim}}, **L4_POOL["workers"]}}
+    docs = rendered_documents(tmp_path, values)
+    env = container_env(docs, "sie-sie-cluster-worker-l4-default", "worker")
+    name, root = (
+        ("SIE_SGLANG_KERNEL_CACHE_ROOT", "/var/cache/sie-kernels/worker")
+        if claim
+        else ("SIE_KERNEL_CACHE_ROOT", "/models/sie-kernels/worker")
+    )
+    assert env[name]["value"] == root
+    assert len({"SIE_SGLANG_KERNEL_CACHE_ROOT", "SIE_KERNEL_CACHE_ROOT"} & env.keys()) == 1
+    (worker,) = [
+        doc
+        for doc in docs
+        if doc["metadata"]["name"] == "sie-sie-cluster-worker-l4-default" and doc["kind"] == "StatefulSet"
+    ]
+    mounts = {m["mountPath"] for m in worker["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]}
+    assert any(root.startswith(f"{mount}/") for mount in mounts)
+
+
+def test_workers_in_one_pod_keep_separate_kernels(tmp_path: Path) -> None:
+    docs = rendered_documents(tmp_path, {"workers": {"pools": {"l4": {"enabled": True, "gpu": {"count": 2}}}}})
+    roots = [
+        container_env(docs, "sie-sie-cluster-worker-l4-default", name)["SIE_KERNEL_CACHE_ROOT"]["value"]
+        for name in ("worker-0", "worker-1")
+    ]
+    assert roots == ["/models/sie-kernels/worker-0", "/models/sie-kernels/worker-1"]
+
+
+def test_the_remote_lane_has_no_kernel_cache(tmp_path: Path) -> None:
+    env = container_env(rendered_documents(tmp_path, remote_pool_values()), REMOTE_WORKER[1], "worker")
+    assert "SIE_KERNEL_CACHE_ROOT" not in env
+
+
 EXTRA_INIT_CONTAINER = {
     "name": "wait-for-dependency",
     "image": "busybox:1.37.0",

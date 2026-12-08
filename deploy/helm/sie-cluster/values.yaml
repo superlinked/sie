@@ -648,6 +648,9 @@ workers:
     # shared across replicas because upstream JIT writers are not safe under
     # concurrent cross-process mutation. A bundle-level
     # `kernelCache.enabled` overrides this common default.
+    # The in-process Qwen3.5 label-token adapter uses the same claim. Without
+    # one it keeps its Triton kernels and tuning results on the pod's model
+    # volume, where they survive a container restart but not a pod replacement.
     kernelCache:
       enabled: false
       # -- Requested storage for each retained per-replica compiler cache.

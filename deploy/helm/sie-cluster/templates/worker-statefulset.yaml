@@ -33,7 +33,7 @@ fast at render time.
 {{- fail (printf "workers.common.modelReadyTimeoutSec=%d must be lower than the adapter worker liveness budget (%d * %d = %ds); increase workers.common.probes.liveness.failureThreshold/periodSeconds or lower modelReadyTimeoutSec" $modelReadyTimeoutS $workerLivenessFailures $workerLivenessPeriodS $workerLivenessBudgetS) }}
 {{- end }}
 {{- $reservedOtelEnv := include "sie-cluster.otel.reservedEnvNames" $root | fromJsonArray -}}
-{{- $reservedWorkerEnv := concat $reservedOtelEnv (list "SIE_BUNDLE" "SIE_GPU_TYPE" "SIE_MACHINE_PROFILE" "SIE_POOL" "SIE_REMOTE_SERVING" "SIE_SGLANG_KERNEL_CACHE_ROOT" "SIE_UPSTREAMS_FILE" "SIE_WORKER_ID" "SIE_THRESHOLD_ROUTING_ENABLED") -}}
+{{- $reservedWorkerEnv := concat $reservedOtelEnv (list "SIE_BUNDLE" "SIE_GPU_TYPE" "SIE_KERNEL_CACHE_ROOT" "SIE_MACHINE_PROFILE" "SIE_POOL" "SIE_REMOTE_SERVING" "SIE_SGLANG_KERNEL_CACHE_ROOT" "SIE_UPSTREAMS_FILE" "SIE_WORKER_ID" "SIE_THRESHOLD_ROUTING_ENABLED") -}}
 {{- range $upstreamName, $_ := (default dict $root.Values.upstreams) -}}
 {{- $reservedWorkerEnv = append $reservedWorkerEnv (include "sie-cluster.upstream.keyEnvName" $upstreamName) -}}
 {{- end -}}
@@ -433,6 +433,11 @@ spec:
             # this per-child root before setting upstream compiler cache vars.
             - name: SIE_SGLANG_KERNEL_CACHE_ROOT
               value: {{ printf "/var/cache/sie-kernels/%s" $workerContainerName | quote }}
+            {{- else if and (eq $engine "pytorch") (gt $containerGpuCount 0) }}
+            # In-process adapters check every file they read back, so their
+            # kernels can stay on the pod's volume across container restarts.
+            - name: SIE_KERNEL_CACHE_ROOT
+              value: {{ printf "/models/sie-kernels/%s" $workerContainerName | quote }}
             {{- end }}
             - name: SIE_POOL
               value: {{ $queuePool | quote }}
