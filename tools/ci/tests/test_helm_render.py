@@ -3649,11 +3649,7 @@ def sidecar_token_values(token: dict | None, **sidecar: object) -> dict:
     return {"gateway": GATEWAY_TOKEN_LIST_AUTH, "workers": {"common": common, "pools": pools}}
 
 
-@pytest.mark.parametrize(
-    "token",
-    [None, {}, {"existingSecretName": " ", "secretKey": "token"}, {"secretKey": "token"}],
-    ids=["predating", "default", "blank-name", "key-alone"],
-)
+@pytest.mark.parametrize("token", [None, {}], ids=["predating", "default"])
 def test_the_sidecars_present_the_gateway_client_tokens_without_their_own_secret(
     tmp_path: Path, token: dict | None
 ) -> None:
@@ -3698,6 +3694,14 @@ def test_the_sidecars_of_every_pool_present_their_own_gateway_token(tmp_path: Pa
             "workers.common.workerSidecar.gatewayToken.secretKey is empty",
         ),
         (
+            {"secretKey": "token"},
+            "workers.common.workerSidecar.gatewayToken.secretKey is set but existingSecretName is empty",
+        ),
+        (
+            {"existingSecretName": " ", "secretKey": "token"},
+            "workers.common.workerSidecar.gatewayToken.secretKey is set but existingSecretName is empty",
+        ),
+        (
             {"existingSecretName": "sidecar #x", "secretKey": "token"},
             "workers.common.workerSidecar.gatewayToken.existingSecretName must name a Kubernetes Secret",
         ),
@@ -3710,7 +3714,7 @@ def test_the_sidecars_of_every_pool_present_their_own_gateway_token(tmp_path: Pa
             "The worker token and the worker sidecar gateway token are the same Secret key",
         ),
     ],
-    ids=["no-key", "blank-key", "not-a-secret-name", "hugging-face", "worker-token"],
+    ids=["no-key", "blank-key", "no-name", "blank-name", "not-a-secret-name", "hugging-face", "worker-token"],
 )
 def test_an_invalid_sidecar_gateway_token_fails_the_render(tmp_path: Path, token: dict, error: str) -> None:
     values = sidecar_token_values(token)

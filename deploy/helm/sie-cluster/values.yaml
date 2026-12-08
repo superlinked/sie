@@ -807,8 +807,8 @@ workers:
       logLevel: info
       # -- Gateway token the sidecars present (SIE_GATEWAY_API_KEY), from an
       # existing Secret. While existingSecretName is empty, the sidecars receive
-      # the gateway's whole client token Secret key (gateway.auth). When it is
-      # set, secretKey is required and must hold one token that the gateway's
+      # the gateway's whole client token Secret key (gateway.auth). Set
+      # both fields or neither. The key must hold one token that the gateway's
       # client tokens also list; the chart cannot check that at render time. See
       # README "Gateway token".
       gatewayToken:

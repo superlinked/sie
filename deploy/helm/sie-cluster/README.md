@@ -2071,11 +2071,11 @@ workers:
         secretKey: token # the sidecar token alone
 ```
 
-The key must hold one token, and the gateway's client tokens must list the same
-token. Otherwise the gateway refuses the sidecars' calls, and workers of a named
-queue pool can stop pulling work. The chart cannot check either at render time.
-The render fails when `existingSecretName` is set and `secretKey` is empty;
-`secretKey` alone has no effect. A generated gateway token Secret holds a single
+The key must hold one token: every sidecar holds whatever the key lists. The
+gateway's client tokens must list the same token. Otherwise the gateway refuses
+the sidecars' calls, and workers of a named queue pool can stop pulling work. The
+chart cannot check either at render time. The render fails when only one of
+`existingSecretName` and `secretKey` is set. A generated gateway token Secret holds a single
 token, so listing a second one needs an operator-managed
 `gateway.auth.tokenSecretName`.
 
@@ -2085,8 +2085,8 @@ without changing a client's, and keeps the client tokens out of the sidecars.
 
 To start using a separate token, or to rotate it, without refused calls:
 
-1. Add the new token to the gateway's Secret, keeping the old one, and restart
-   the gateway.
+1. Append the new token to the gateway's Secret, keeping the old one, restart
+   the gateway and wait for the rollout.
 2. Put the new token in the sidecars' Secret key, or point `gatewayToken` at a
    key that holds it and run `helm upgrade`.
 3. Roll the worker StatefulSets and wait for the rollout. The sidecars read the

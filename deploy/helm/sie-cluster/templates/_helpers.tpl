@@ -488,6 +488,9 @@ otherwise the gateway client-token Secret, otherwise empty.
 {{- if and $name (not $key) -}}
 {{- fail "workers.common.workerSidecar.gatewayToken.secretKey is empty. Set it to the key of workers.common.workerSidecar.gatewayToken.existingSecretName that holds the gateway token the worker sidecars present." -}}
 {{- end -}}
+{{- if and $key (not $name) -}}
+{{- fail "workers.common.workerSidecar.gatewayToken.secretKey is set but existingSecretName is empty, so the worker sidecars would receive the gateway client tokens. Set existingSecretName to the Secret that holds the key, or clear secretKey." -}}
+{{- end -}}
 {{- if $name -}}
 name: {{ $name | quote }}
 key: {{ $key | quote }}
