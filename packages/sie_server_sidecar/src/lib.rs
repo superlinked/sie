@@ -2216,6 +2216,25 @@ async fn run_pull_loop(
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_continuous_silence_means_that_the_consumer_leader_is_gone() {
+        use MessagesErrorKind::{MissingHeartbeat, NoResponders, Other};
+        let mut silence = PullSilence::default();
+        // A timer that ran while the loop waited for capacity.
+        for _ in 0..10 {
+            assert!(!silence.leader_is_gone(MissingHeartbeat, Duration::ZERO));
+        }
+        for _ in 1..MISSED_PULL_HEARTBEATS {
+            assert!(!silence.leader_is_gone(MissingHeartbeat, PULL_SILENCE));
+        }
+        assert!(!silence.leader_is_gone(Other, PULL_SILENCE), "it answered");
+        for _ in 1..MISSED_PULL_HEARTBEATS {
+            assert!(!silence.leader_is_gone(MissingHeartbeat, PULL_SILENCE));
+        }
+        assert!(silence.leader_is_gone(MissingHeartbeat, PULL_SILENCE));
+        assert!(PullSilence::default().leader_is_gone(NoResponders, Duration::ZERO));
+    }
+
     fn failed_at(models: Vec<String>, age: Duration) -> ChildPingRound {
         ChildPingRound::Failed(Some(ChildLoadingSnapshot { models, age }))
     }

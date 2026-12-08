@@ -16791,6 +16791,27 @@ mod tests {
         assert!(!dispatcher.supports_execution_authority_v1());
     }
 
+    /// The action when a fallback is not possible, which must not take the claim:
+    /// it would stop unacknowledged work from being sent again.
+    fn action_without_claim(
+        supports_pool_republish: bool,
+        was_direct_dispatched: bool,
+        republish_already_attempted: bool,
+        single_consumer_lane_at_dispatch: bool,
+    ) -> FirstChunkDeadlineAction {
+        let probe = AbandonmentProbe::default();
+        let action = first_chunk_deadline_action(
+            supports_pool_republish,
+            was_direct_dispatched,
+            republish_already_attempted,
+            single_consumer_lane_at_dispatch,
+            &probe,
+            "r",
+        );
+        assert!(!probe.claimed.load(Ordering::Relaxed), "claimed");
+        action
+    }
+
     #[test]
     fn enabled_first_chunk_capability_preserves_initial_republish_and_pool_timeout_decisions() {
         assert_eq!(
@@ -16805,14 +16826,7 @@ mod tests {
             FirstChunkDeadlineAction::RepublishToPool
         );
         assert_eq!(
-            first_chunk_deadline_action(
-                true,
-                false,
-                false,
-                false,
-                &AbandonmentProbe::default(),
-                "r"
-            ),
+            action_without_claim(true, false, false, false),
             FirstChunkDeadlineAction::SurfaceTimeout
         );
     }
@@ -16820,7 +16834,7 @@ mod tests {
     #[test]
     fn enabled_first_chunk_capability_waits_for_overall_on_single_consumer_lane() {
         assert_eq!(
-            first_chunk_deadline_action(true, true, false, true, &AbandonmentProbe::default(), "r"),
+            action_without_claim(true, true, false, true),
             FirstChunkDeadlineAction::WaitForOverall
         );
     }
@@ -16838,7 +16852,7 @@ mod tests {
     #[test]
     fn enabled_first_chunk_capability_surfaces_after_republish_was_already_attempted() {
         assert_eq!(
-            first_chunk_deadline_action(true, true, true, false, &AbandonmentProbe::default(), "r"),
+            action_without_claim(true, true, true, false),
             FirstChunkDeadlineAction::SurfaceTimeout
         );
     }
@@ -16847,14 +16861,7 @@ mod tests {
     fn no_republish_capability_waits_for_overall_without_cancel_or_first_chunk_timeout() {
         for was_direct_dispatched in [false, true] {
             assert_eq!(
-                first_chunk_deadline_action(
-                    false,
-                    was_direct_dispatched,
-                    false,
-                    false,
-                    &AbandonmentProbe::default(),
-                    "r"
-                ),
+                action_without_claim(false, was_direct_dispatched, false, false),
                 FirstChunkDeadlineAction::WaitForOverall
             );
         }
