@@ -949,7 +949,6 @@ impl AdapterWorkerPool {
             }
             match child.ipc.set_pinned_models(child_models).await {
                 Ok(resp) => {
-                    child.instance().pins_due = false;
                     self.mark_child_ready_from_health_success(child);
                     applied &= resp.applied;
                     pinned_count = pinned_count.saturating_add(resp.pinned_count);

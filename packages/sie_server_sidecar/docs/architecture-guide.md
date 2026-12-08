@@ -882,8 +882,9 @@ as ready. A process that no heartbeat has seen yet gets none either: before the
 first model work on a connection, the sidecar asks for the process's instance id
 on that connection and refuses the work if it is not the configured one. It asks
 with `Ping` and `identity_only`, which skips the worker's GPU check. This check
-needs a worker that reports the id, and the default connection pool
-(`SIE_IPC_MUX` unset). Pins that fail after a restore are sent again at the next
+needs a worker that reports the id. With `SIE_IPC_MUX=1` it covers only
+generation, which opens its own connection; other work stops when a heartbeat
+finds the new process, and a restart of a worker without an id can be missed. Pins that fail after a restore are sent again at the next
 heartbeat. If no other child is ready, heartbeats stop refreshing readiness; `/readyz` still returns 200 until the last successful heartbeat is
 older than its freshness window. For a worker that does not report an instance
 id, a broken IPC connection counts as a restart. If the

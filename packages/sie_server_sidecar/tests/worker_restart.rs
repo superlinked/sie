@@ -17,6 +17,7 @@ use sie_server_sidecar::backend::{AdapterWorkerPool, InferenceBackend};
 use sie_server_sidecar::config_restorer;
 use sie_server_sidecar::config_subscriber::ConfigApplyState;
 use sie_server_sidecar::ipc_client::IpcError;
+use sie_server_sidecar::ipc_mux::mux_enabled;
 use sie_server_sidecar::ipc_types::{
     ApplyModelConfigRequest, ProcessGenerateRequest, ReplaceModelConfigEntry,
     ReplaceModelConfigsRequest, RunBatchRequest, IPC_VERSION,
@@ -25,6 +26,7 @@ use sie_server_sidecar::runtime_state::RuntimeState;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, Command};
+use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -77,6 +79,8 @@ struct Faults {
     echo_hash: AtomicBool,
     /// Do not answer pings while this is set.
     hang_pings: AtomicBool,
+    /// Notified when a ping arrives that is not answered.
+    ping_held: Notify,
     /// Set `hang_pings` at the next `ReplaceModelConfigs`.
     hang_pings_after_replace: AtomicBool,
     /// Close the connection on this many `SetPinnedModels` calls.
@@ -188,6 +192,9 @@ async fn serve(
             _ => rmp_serde::from_slice(&frame).expect("decode IPC request"),
         };
         let body = &request["body"];
+        if head.method == "Ping" && faults.hang_pings.load(Ordering::Acquire) {
+            faults.ping_held.notify_one();
+        }
         while head.method == "Ping" && faults.hang_pings.load(Ordering::Acquire) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -638,6 +645,8 @@ async fn slow_answer_after_a_restore_does_not_repeat_it() {
         .hang_pings_after_replace
         .store(true, Ordering::Release);
     tokio::join!(pool.restore_replaced_children(), async {
+        faults.ping_held.notified().await;
+        // Longer than the limit for a ping before an apply.
         tokio::time::sleep(Duration::from_millis(2500)).await;
         faults.hang_pings.store(false, Ordering::Release);
     });
@@ -647,6 +656,9 @@ async fn slow_answer_after_a_restore_does_not_repeat_it() {
 
 #[tokio::test]
 async fn replaced_worker_gets_no_inference_or_pins_before_its_configs() {
+    if mux_enabled() {
+        return; // Relies on pooled connections.
+    }
     let dir = socket_dir();
     let socket = dir.path().join("ipc.sock");
     let mut worker = FakeWorker::start(socket.clone(), true);
@@ -687,6 +699,9 @@ fn batch() -> RunBatchRequest {
 
 #[tokio::test]
 async fn work_does_not_reach_a_process_that_no_heartbeat_has_seen() {
+    if mux_enabled() {
+        return; // Relies on pooled connections.
+    }
     let dir = socket_dir();
     let socket = dir.path().join("ipc.sock");
     let mut worker = FakeWorker::start(socket.clone(), true);
@@ -733,6 +748,9 @@ async fn work_does_not_reach_a_process_that_no_heartbeat_has_seen() {
 
 #[tokio::test]
 async fn batch_waiting_for_a_connection_does_not_reach_a_replaced_process() {
+    if mux_enabled() {
+        return; // Relies on pooled connections.
+    }
     let dir = socket_dir();
     let socket = dir.path().join("ipc.sock");
     let mut worker = FakeWorker::start(socket.clone(), true);
@@ -824,6 +842,9 @@ async fn pins_return_when_the_delta_after_a_restore_needs_a_retry() {
 
 #[tokio::test]
 async fn delta_succeeds_on_a_worker_that_is_slow_to_answer_pings() {
+    if mux_enabled() {
+        return; // Relies on pooled connections.
+    }
     let dir = socket_dir();
     let socket = dir.path().join("ipc.sock");
     let worker = FakeWorker::start(socket.clone(), true);
@@ -956,6 +977,9 @@ async fn restore_replaces_what_the_previous_process_could_not_serve() {
 
 #[tokio::test]
 async fn broken_connection_identifies_a_restart_of_a_worker_that_reports_no_instance() {
+    if mux_enabled() {
+        return; // Relies on pooled connections.
+    }
     let dir = socket_dir();
     let socket = dir.path().join("ipc.sock");
     let mut worker = FakeWorker::start(socket.clone(), false);
