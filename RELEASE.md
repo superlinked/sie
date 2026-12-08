@@ -320,7 +320,11 @@ no environment and cannot read the App credentials. The `pypi`, `npm`, `ghcr`, `
 the protected release tags, not pull-request branches. `release-automation` supplies
 `PUBLIC_RELEASE_APP_ID` and `PUBLIC_RELEASE_APP_PRIVATE_KEY`. Install that App
 only on this repository with Contents and Pull requests read/write permission.
-These App credentials are not distribution-registry credentials.
+These App credentials are not distribution-registry credentials. Refreshing the locks
+runs dependency tools, so it happens in `release-locks`, a job without the App
+credentials. `release-pr-update` then commits only the refreshed files. If
+`release-automation` has required reviewers, each refresh needs an approval for both
+the `release-please` and the `release-pr-update` job.
 
 Keep the repository variable `PUBLIC_RELEASE_AUTOMATION_ENABLED` absent while
 setting up the App and `release-automation` environment. After the App is

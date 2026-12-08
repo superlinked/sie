@@ -51,7 +51,8 @@ jobs:
     permissions:
       contents: read
     outputs:
-      release_pr_head: ${{ steps.release-pr-head.outputs.sha }}
+      release_pr_number: ${{ steps.release-pr-base.outputs.number }}
+      release_pr_base: ${{ steps.release-pr-base.outputs.sha }}
     steps:
       - name: Refuse a run whose push is no longer the newest on main
         run: |
@@ -109,48 +110,116 @@ jobs:
           manifest-file: .release-please-manifest.json
           skip-github-release: ${{ steps.seed.outputs.at_seed }}
           skip-github-pull-request: ${{ steps.release-pr.outputs.approved }}
+      - id: release-pr-base
+        name: Record the release PR commit that needs refreshed locks
+        if: steps.release.outputs.prs != '' && steps.release.outputs.prs != '[]'
+        env:
+          RELEASE_PRS: ${{ steps.release.outputs.prs }}
+        run: |
+          set -euo pipefail
+          test "$(jq -r '.[0].headBranchName' <<<"$RELEASE_PRS")" = release-please--branches--main
+          number="$(jq -r '.[0].number' <<<"$RELEASE_PRS")"
+          [[ "$number" =~ ^[0-9]+$ ]]
+          sha="$(git ls-remote origin refs/heads/release-please--branches--main | cut -f1)"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          printf 'number=%s\nsha=%s\n' "$number" "$sha" >> "$GITHUB_OUTPUT"
+
+  release-locks:
+    # Dependency tools run here, so this job gets no environment or secret.
+    needs: release-please
+    if: needs.release-please.outputs.release_pr_base != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      patch: ${{ steps.refresh.outputs.patch }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          ref: ${{ needs.release-please.outputs.release_pr_base }}
+          persist-credentials: false
       - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2
         with:
           version: 2026.5.5
           install_args: --jobs=1
-        if: steps.release.outputs.prs != '' && steps.release.outputs.prs != '[]'
-      - name: Refresh coupled locks and OpenAPI versions on the release pull request
-        if: steps.release.outputs.prs != '' && steps.release.outputs.prs != '[]'
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          RELEASE_PRS: ${{ steps.release.outputs.prs }}
+      - id: refresh
+        name: Refresh coupled locks and OpenAPI versions
         run: |
           set -euo pipefail
-          branch="$(jq -r '.[0].headBranchName // empty' <<<"$RELEASE_PRS")"
-          test -n "$branch"
-          git fetch origin "$branch"
-          git checkout -B "$branch" FETCH_HEAD
           mise exec -- uv lock --project .
           mise exec -- pnpm install --lockfile-only
           mise exec -- pnpm --filter @superlinked/sie-sdk install --frozen-lockfile --ignore-scripts
           mise exec -- pnpm --dir packages/sie_ts_sdk exec biome format --write package.json
           mise exec -- cargo metadata --format-version 1 > /dev/null
           mise exec -- python -I tools/ci/release_openapi.py
-          if git diff --quiet -- uv.lock pnpm-lock.yaml Cargo.lock packages/sie_ts_sdk/package.json packages/sie_server/openapi.json packages/sie_gateway/openapi.json; then
-            exit 0
+          git diff -- uv.lock pnpm-lock.yaml Cargo.lock packages/sie_ts_sdk/package.json \
+            packages/sie_server/openapi.json packages/sie_gateway/openapi.json > "$RUNNER_TEMP/refresh.patch"
+          patch="$(gzip -9n < "$RUNNER_TEMP/refresh.patch" | base64 -w0)"
+          if [ "${#patch}" -gt 100000 ]; then
+            echo "::error::The refreshed locks changed too much to hand over (${#patch} bytes)."
+            exit 1
           fi
-          git config user.name github-actions[bot]
-          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
-          git add uv.lock pnpm-lock.yaml Cargo.lock packages/sie_ts_sdk/package.json packages/sie_server/openapi.json packages/sie_gateway/openapi.json
-          git commit -m 'chore: refresh release locks and OpenAPI versions'
-          git push origin "HEAD:refs/heads/$branch"
-      - id: release-pr-head
-        name: Verify the release PR final head after the App-authored push
-        if: steps.release.outputs.prs != '' && steps.release.outputs.prs != '[]'
+          echo "patch=$patch" >> "$GITHUB_OUTPUT"
+
+  release-pr-update:
+    # This job holds the App token, so it treats the patch as data and runs no repository code.
+    needs: [release-please, release-locks]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release-automation
+    permissions:
+      contents: read
+    outputs:
+      release_pr_head: ${{ steps.release-pr-head.outputs.sha }}
+    steps:
+      - id: app-token
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ vars.PUBLIC_RELEASE_APP_ID }}
+          private-key: ${{ secrets.PUBLIC_RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: read
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          ref: ${{ needs.release-please.outputs.release_pr_base }}
+          token: ${{ steps.app-token.outputs.token }}
+      - id: push
+        name: Commit only the refreshed files to the release PR
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          RELEASE_PRS: ${{ steps.release.outputs.prs }}
+          BASE_SHA: ${{ needs.release-please.outputs.release_pr_base }}
+          PATCH: ${{ needs.release-locks.outputs.patch }}
         run: |
           set -euo pipefail
-          pr_number="$(jq -r '.[0].number // empty' <<<"$RELEASE_PRS")"
-          expected_sha="$(git rev-parse HEAD)"
-          test -n "$pr_number"
-          [[ "$expected_sha" =~ ^[0-9a-f]{40}$ ]]
+          branch=release-please--branches--main
+          if [ "$(git ls-remote origin "refs/heads/$branch" | cut -f1)" != "$BASE_SHA" ]; then
+            echo "::notice::The release PR has changed since this run read it; leaving it unchanged."
+            exit 0
+          fi
+          base64 -d <<<"$PATCH" | gzip -d > "$RUNNER_TEMP/refresh.patch"
+          if [ -s "$RUNNER_TEMP/refresh.patch" ]; then
+            git apply --index "$RUNNER_TEMP/refresh.patch"
+            git diff --cached --quiet -- . ':!uv.lock' ':!pnpm-lock.yaml' ':!Cargo.lock' \
+              ':!packages/sie_ts_sdk/package.json' \
+              ':!packages/sie_server/openapi.json' ':!packages/sie_gateway/openapi.json'
+            test -z "$(git diff --cached --summary)"
+            git config user.name github-actions[bot]
+            git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+            git commit -m 'chore: refresh release locks and OpenAPI versions'
+            git push origin "HEAD:refs/heads/$branch"
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - id: release-pr-head
+        name: Verify the release PR final head after the App-authored push
+        if: steps.push.outputs.sha != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          expected_sha: ${{ steps.push.outputs.sha }}
+          pr_number: ${{ needs.release-please.outputs.release_pr_number }}
+        run: |
+          set -euo pipefail
           remote_sha=""
           for _ in 1 2 3 4 5 6; do
             remote_sha="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr_number" --jq .head.sha)"

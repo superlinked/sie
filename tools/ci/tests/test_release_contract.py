@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import gzip
 import hashlib
 import json
 import os
@@ -113,207 +115,33 @@ def test_release_please_rejects_any_other_bootstrap_boundary(monkeypatch, bootst
     assert "release-please bootstrap-sha must be the exact public v0.7.3 commit" in contract.release_config_errors()
 
 
-def openapi_surfaces() -> tuple[str, str, set[str]]:
-    refresh = contract.workflow_job_blocks(".github/workflows/release.yml")["release-please"]
+def openapi_surfaces() -> tuple[str, set[str]]:
     contracts = contract.workflow_job_blocks(".github/workflows/ci.yml")["contracts"]
-    return refresh, contracts, set(release_openapi.OPENAPI_VERSION_SOURCES)
+    return contracts, set(release_openapi.OPENAPI_VERSION_SOURCES)
 
 
 @pytest.mark.parametrize("document", sorted(contract.OPENAPI_VERSION_PATHS))
 def test_release_pr_stamps_every_openapi_version_ci_regenerates(document) -> None:
-    refresh, contracts, stamped = openapi_surfaces()
-    assert contract.release_openapi_errors(refresh, contracts, stamped) == []
-
-    assert contract.release_openapi_errors(refresh, contracts, stamped - {document})
-    assert contract.release_openapi_errors(refresh, contracts.replace(document, ""), stamped)
-    for command in ("git diff --quiet --", "git add"):
-        unstaged = re.sub(rf"({re.escape(command)} .*) {re.escape(document)}", r"\1", refresh)
-        assert unstaged != refresh
-        assert contract.release_openapi_errors(unstaged, contracts, stamped)
-    unstamped = refresh.replace(contract.OPENAPI_STAMP_COMMAND, "")
-    assert contract.release_openapi_errors(unstamped, contracts, stamped)
+    contracts, stamped = openapi_surfaces()
+    assert contract.release_openapi_errors(contracts, stamped) == []
+    assert contract.release_openapi_errors(contracts, stamped - {document})
+    assert contract.release_openapi_errors(contracts.replace(document, ""), stamped)
+    assert document in contract.RELEASE_LOCKS_STEP
+    assert f"':!{document}'" in contract.RELEASE_PR_UPDATE_STEP
 
 
 @pytest.mark.parametrize(
-    ("anchor", "offset", "valid"),
+    ("old", "new"),
     [
-        ('git checkout -B "$branch" FETCH_HEAD', 1, True),
-        ("mise exec -- cargo metadata", 1, True),
-        ('git checkout -B "$branch" FETCH_HEAD', 0, False),
-        ("git diff --quiet --", 1, False),
-        ("git add ", 1, False),
-    ],
-)
-def test_release_pr_stamps_openapi_versions_after_checkout_and_before_commit(anchor, offset, valid) -> None:
-    refresh, contracts, stamped = openapi_surfaces()
-    lines = refresh.splitlines()
-    stamp = next(line for line in lines if line.strip() == contract.OPENAPI_STAMP_COMMAND)
-    lines.remove(stamp)
-    lines.insert(next(index for index, line in enumerate(lines) if anchor in line) + offset, stamp)
-    assert (contract.release_openapi_errors("\n".join(lines), contracts, stamped) == []) is valid
-
-
-@pytest.mark.parametrize(
-    "stamp",
-    [
-        f"{contract.OPENAPI_STAMP_COMMAND} || true",
-        f"# {contract.OPENAPI_STAMP_COMMAND}",
-        contract.OPENAPI_STAMP_COMMAND.replace(" -I ", " "),
-    ],
-)
-def test_release_pr_stamp_fails_closed_in_isolated_python(stamp) -> None:
-    refresh, contracts, stamped = openapi_surfaces()
-    weakened = refresh.replace(contract.OPENAPI_STAMP_COMMAND, stamp)
-    assert weakened != refresh
-    assert contract.release_openapi_errors(weakened, contracts, stamped)
-
-
-def line_index(lines: list[str], text: str) -> int:
-    return next(index for index, line in enumerate(lines) if text in line)
-
-
-def duplicate_diff_check(lines: list[str]) -> None:
-    start = line_index(lines, "git diff --quiet --")
-    lines[start:start] = lines[start : start + 3]
-
-
-def duplicate_staging(lines: list[str]) -> None:
-    stage = line_index(lines, "git add ")
-    lines.insert(stage, lines[stage])
-
-
-def move_before(lines: list[str], moved: str, anchor: str) -> None:
-    line = lines.pop(line_index(lines, moved))
-    lines.insert(line_index(lines, anchor), line)
-
-
-@pytest.mark.parametrize(
-    ("command", "replacement"),
-    [
-        (contract.SDK_INSTALL_COMMAND, ""),
-        (contract.SDK_INSTALL_COMMAND, f"{contract.SDK_INSTALL_COMMAND} || true"),
+        ("- run: mise run openapi\n", "# - run: mise run openapi\n"),
+        ("- run: mise run openapi\n", "- run: echo mise run openapi\n"),
+        ("- run: mise run openapi\n", "- run: mise run openapi\n        if: false\n"),
+        ("packages/sie_gateway/openapi.json\n", "packages/sie_gateway/openapi.json\n          || true\n"),
         (
-            contract.SDK_INSTALL_COMMAND,
-            contract.SDK_INSTALL_COMMAND.replace("--frozen-lockfile", "--no-frozen-lockfile"),
-        ),
-        (contract.SDK_INSTALL_COMMAND, contract.SDK_INSTALL_COMMAND.replace(" --ignore-scripts", "")),
-        (contract.SDK_INSTALL_COMMAND, contract.SDK_INSTALL_COMMAND.replace("@superlinked/sie-sdk", "other-package")),
-        (contract.SDK_FORMAT_COMMAND, ""),
-        (contract.SDK_FORMAT_COMMAND, f"# {contract.SDK_FORMAT_COMMAND}"),
-        (contract.SDK_FORMAT_COMMAND, f"echo {contract.SDK_FORMAT_COMMAND}"),
-        (contract.SDK_FORMAT_COMMAND, f"{contract.SDK_FORMAT_COMMAND} || true"),
-        (
-            contract.SDK_FORMAT_COMMAND,
-            "mise exec -- pnpm dlx @biomejs/biome format --write packages/sie_ts_sdk/package.json",
-        ),
-        (contract.SDK_FORMAT_COMMAND, contract.SDK_FORMAT_COMMAND.replace(" --write", "")),
-        (
-            contract.SDK_FORMAT_COMMAND,
-            contract.SDK_FORMAT_COMMAND.replace("packages/sie_ts_sdk", "integrations/sie_ts_chroma"),
-        ),
-        (contract.SDK_FORMAT_COMMAND, contract.SDK_FORMAT_COMMAND.replace("package.json", "other.json")),
-    ],
-    ids=[
-        "missing-install",
-        "suppressed-install",
-        "unfrozen-install",
-        "install-scripts",
-        "wrong-package-install",
-        "missing-formatter",
-        "commented-formatter",
-        "echoed-formatter",
-        "suppressed-formatter",
-        "external-formatter",
-        "read-only-formatter",
-        "wrong-package-formatter",
-        "wrong-file-formatter",
-    ],
-)
-def test_release_pr_metadata_refresh_uses_active_exact_pinned_commands(command, replacement) -> None:
-    refresh, contracts, stamped = openapi_surfaces()
-    assert refresh.count(command) == 1
-    assert contract.release_openapi_errors(refresh.replace(command, replacement), contracts, stamped)
-
-
-@pytest.mark.parametrize(
-    ("moved", "anchor"),
-    [
-        (contract.SDK_INSTALL_COMMAND, "mise exec -- pnpm install --lockfile-only"),
-        (contract.SDK_FORMAT_COMMAND, contract.SDK_INSTALL_COMMAND),
-        (contract.SDK_FORMAT_COMMAND, "git add "),
-        (contract.SDK_FORMAT_COMMAND, "git commit "),
-    ],
-    ids=["install-before-lock", "format-before-install", "diff-before-format", "add-before-format"],
-)
-def test_release_pr_metadata_refresh_preserves_lock_install_format_diff_stage_order(moved, anchor) -> None:
-    refresh, contracts, stamped = openapi_surfaces()
-    lines = refresh.splitlines()
-    move_before(lines, moved, anchor)
-    assert contract.release_openapi_errors("\n".join(lines), contracts, stamped)
-
-
-@pytest.mark.parametrize("command", ["if git diff --quiet --", "git add "])
-def test_release_pr_metadata_changes_are_detected_and_staged(command) -> None:
-    refresh, contracts, stamped = openapi_surfaces()
-    lines = refresh.splitlines()
-    index = line_index(lines, command)
-    assert contract.SDK_PACKAGE_PATH in lines[index]
-    lines[index] = lines[index].replace(f" {contract.SDK_PACKAGE_PATH}", "")
-    assert contract.release_openapi_errors("\n".join(lines), contracts, stamped)
-
-
-def test_release_pr_metadata_refresh_cannot_move_to_a_skipped_step() -> None:
-    refresh, contracts, stamped = openapi_surfaces()
-    lines = refresh.splitlines()
-    index = line_index(lines, contract.SDK_FORMAT_COMMAND)
-    lines[index:index] = ["      - name: Skip formatting", "        if: false", "        run: |"]
-    assert contract.release_openapi_errors("\n".join(lines), contracts, stamped)
-
-
-@pytest.mark.parametrize(
-    "rewrite",
-    [
-        duplicate_diff_check,
-        duplicate_staging,
-        lambda lines: move_before(lines, "git add ", "git diff --quiet --"),
-        lambda lines: move_before(lines, "git commit ", "git add "),
-        lambda lines: move_before(lines, "git push origin ", "git commit "),
-    ],
-    ids=["duplicate-diff", "duplicate-add", "add-before-diff", "commit-before-add", "push-before-commit"],
-)
-def test_release_pr_refresh_diffs_adds_commits_and_pushes_once_in_order(rewrite) -> None:
-    refresh, contracts, stamped = openapi_surfaces()
-    lines = refresh.splitlines()
-    rewrite(lines)
-    assert lines != refresh.splitlines()
-    assert contract.release_openapi_errors("\n".join(lines), contracts, stamped)
-
-
-REFRESH_RUN = "        run: |\n          set -euo pipefail\n          branch="
-
-
-@pytest.mark.parametrize(
-    ("surface", "old", "new"),
-    [
-        ("contracts", "- run: mise run openapi\n", "# - run: mise run openapi\n"),
-        ("contracts", "- run: mise run openapi\n", "- run: echo mise run openapi\n"),
-        ("contracts", "- run: mise run openapi\n", "- run: mise run openapi\n        if: false\n"),
-        ("contracts", "packages/sie_gateway/openapi.json\n", "packages/sie_gateway/openapi.json\n          || true\n"),
-        (
-            "contracts",
             "packages/sie_gateway/openapi.json\n",
             "packages/sie_gateway/openapi.json\n        continue-on-error: true\n",
         ),
-        ("contracts", "    timeout-minutes: 25\n", "    timeout-minutes: 25\n    continue-on-error: true\n"),
-        ("refresh", "if git diff --quiet --", "if echo git diff --quiet --"),
-        ("refresh", "git add uv.lock", "git add --dry-run uv.lock"),
-        ("refresh", "packages/sie_gateway/openapi.json\n", "packages/sie_gateway/openapi.json || true\n"),
-        ("refresh", "OpenAPI versions'\n", "OpenAPI versions' || true\n"),
-        ("refresh", '"HEAD:refs/heads/$branch"\n', '"HEAD:refs/heads/$branch" || true\n'),
-        ("refresh", f"{contract.OPENAPI_STAMP_COMMAND}\n", f"set +e\n          {contract.OPENAPI_STAMP_COMMAND}\n"),
-        ("refresh", f"{contract.OPENAPI_STAMP_COMMAND}\n", f"exit 0\n          {contract.OPENAPI_STAMP_COMMAND}\n"),
-        ("refresh", REFRESH_RUN, f"        continue-on-error: true\n{REFRESH_RUN}"),
-        ("refresh", REFRESH_RUN, f"        shell: bash {{0}}\n{REFRESH_RUN}"),
+        ("    timeout-minutes: 25\n", "    timeout-minutes: 25\n    continue-on-error: true\n"),
     ],
     ids=[
         "commented-regeneration",
@@ -322,47 +150,127 @@ REFRESH_RUN = "        run: |\n          set -euo pipefail\n          branch="
         "diff-or-true",
         "diff-continue-on-error",
         "contracts-job-continue-on-error",
-        "echoed-refresh-diff",
-        "dry-run-add",
-        "add-or-true",
-        "commit-or-true",
-        "push-or-true",
-        "set-plus-e",
-        "early-exit",
-        "refresh-continue-on-error",
-        "refresh-shell-without-errexit",
     ],
 )
-def test_release_openapi_contract_rejects_inactive_or_suppressed_commands(surface, old, new) -> None:
-    refresh, contracts, stamped = openapi_surfaces()
-    surfaces = {"refresh": refresh, "contracts": contracts}
-    assert surfaces[surface].count(old) == 1
-    surfaces[surface] = surfaces[surface].replace(old, new)
-    assert contract.release_openapi_errors(surfaces["refresh"], surfaces["contracts"], stamped)
+def test_release_openapi_contract_rejects_inactive_or_suppressed_commands(old, new) -> None:
+    contracts, stamped = openapi_surfaces()
+    assert contracts.count(old) == 1
+    assert contract.release_openapi_errors(contracts.replace(old, new), stamped)
 
 
 @pytest.mark.parametrize(
-    ("opened", "closed"),
-    [("if false; then", "fi"), ("while false; do", "done")],
-    ids=["if-false", "while-false"],
+    ("job", "old", "new"),
+    [
+        ("release-locks", " --ignore-scripts", ""),
+        ("release-locks", "--frozen-lockfile", "--no-frozen-lockfile"),
+        ("release-locks", "python -I tools", "python tools"),
+        ("release-locks", "set -euo pipefail", "set +e"),
+        ("release-locks", "      - id: refresh\n", "      - id: refresh\n        continue-on-error: true\n"),
+        ("release-locks", "persist-credentials: false", "persist-credentials: true"),
+        (
+            "release-locks",
+            "    timeout-minutes: 30\n",
+            "    timeout-minutes: 30\n    environment: release-automation\n",
+        ),
+        ("release-locks", "contents: read", "contents: write"),
+        (
+            "release-locks",
+            "        run: |\n",
+            "        env:\n          GH_TOKEN: ${{ github.token }}\n        run: |\n",
+        ),
+        ("release-pr-update", "    environment: release-automation\n", ""),
+        ("release-pr-update", "contents: read", "contents: write"),
+        ("release-pr-update", " ':!Cargo.lock'", " ':!Cargo.lock' ':!.github'"),
+        ("release-pr-update", '            test -z "$(git diff --cached --summary)"\n', ""),
+        ("release-pr-update", 'git push origin "HEAD', 'git push --force origin "HEAD'),
+        ("release-pr-update", "    steps:\n", "    steps:\n      - run: mise exec -- uv lock --project .\n"),
+        ("release-pr-update", "    steps:\n", "    steps:\n      - run: python3 tools/ci/release_openapi.py\n"),
+        ("release-please", "    steps:\n", "    steps:\n      - run: mise exec -- uv lock --project .\n"),
+    ],
 )
-def test_release_pr_refresh_rejects_inactive_shell_wrappers(opened, closed) -> None:
-    refresh, contracts, stamped = openapi_surfaces()
-    opening = f"        run: |\n          set -euo pipefail\n          {opened}\n          branch="
-    wrapped = refresh.replace(REFRESH_RUN, opening).replace(
-        '"HEAD:refs/heads/$branch"\n', f'"HEAD:refs/heads/$branch"\n          {closed}\n'
+def test_dependency_tools_and_the_app_token_stay_in_separate_jobs(job, old, new) -> None:
+    blocks = contract.workflow_job_blocks(".github/workflows/release.yml")
+    assert contract.release_refresh_errors(blocks) == []
+    assert old in blocks[job]
+    assert contract.release_refresh_errors({**blocks, job: blocks[job].replace(old, new)})
+
+
+REFRESHED = (
+    "uv.lock",
+    "pnpm-lock.yaml",
+    "Cargo.lock",
+    "packages/sie_ts_sdk/package.json",
+    "packages/sie_server/openapi.json",
+    "packages/sie_gateway/openapi.json",
+)
+
+
+@pytest.mark.parametrize("case", ["refreshed", "unchanged", "other-file", "new-file", "symlink", "mode", "moved"])
+def test_release_pr_update_pushes_only_content_of_the_refreshed_files(tmp_path, case) -> None:
+    branch = "release-please--branches--main"
+    remote, work, runner = tmp_path / "remote.git", tmp_path / "work", tmp_path / "runner"
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+    def git(*args, cwd=work):
+        command = ["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", *args]
+        return subprocess.run(command, cwd=cwd, env=env, check=True, capture_output=True, text=True).stdout  # noqa: S603
+
+    work.mkdir()
+    runner.mkdir()
+    git("init", "-q", "-b", branch)
+    for name in (*REFRESHED, "README.md"):
+        (work / name).parent.mkdir(parents=True, exist_ok=True)
+        (work / name).write_text("version 1\n")
+    git("add", ".")
+    git("commit", "-qm", "base")
+    git("clone", "-q", "--bare", str(work), str(remote), cwd=tmp_path)
+    git("remote", "add", "origin", str(remote))
+    base = git("rev-parse", "HEAD").strip()
+
+    if case != "unchanged":
+        for name in REFRESHED:
+            (work / name).write_text("version 2\n")
+    if case == "other-file":
+        (work / "README.md").write_text("version 2\n")
+    elif case == "new-file":
+        (work / "added").write_text("new\n")
+    elif case == "symlink":
+        (work / "uv.lock").unlink()
+        (work / "uv.lock").symlink_to("README.md")
+    elif case == "mode":
+        (work / "uv.lock").chmod(0o755)
+    git("add", ".")
+    patch = git("diff", "--cached")
+    git("reset", "-q", "--hard")
+    if case == "moved":
+        git("commit", "-q", "--allow-empty", "-m", "newer")
+        git("push", "-q", "origin", branch)
+        git("reset", "-q", "--hard", base)
+    before = git("rev-parse", branch, cwd=remote).strip()
+
+    output = tmp_path / "output"
+    output.touch()
+    command = ["bash", "-c", textwrap.dedent(contract.RELEASE_PR_UPDATE_STEP.partition("run: |\n")[2])]
+    result = subprocess.run(  # noqa: S603
+        command,
+        cwd=work,
+        env={
+            **env,
+            "BASE_SHA": base,
+            "PATCH": base64.b64encode(gzip.compress(patch.encode())).decode(),
+            "RUNNER_TEMP": str(runner),
+            "GITHUB_OUTPUT": str(output),
+        },
+        check=False,
+        capture_output=True,
+        text=True,
     )
-    assert wrapped != refresh
-    assert contract.release_openapi_errors(wrapped, contracts, stamped)
-
-
-def test_release_pr_refresh_rejects_commands_moved_into_another_step() -> None:
-    refresh, contracts, stamped = openapi_surfaces()
-    lines = refresh.splitlines()
-    lines.insert(line_index(lines, 'pr_number="$(jq'), lines.pop(line_index(lines, "git push origin")))
-    moved = "\n".join(lines)
-    assert moved != refresh
-    assert contract.release_openapi_errors(moved, contracts, stamped)
+    after = git("rev-parse", branch, cwd=remote).strip()
+    assert (result.returncode == 0) is (case in {"refreshed", "unchanged", "moved"}), result.stderr
+    assert (after != before) is (case == "refreshed")
+    assert output.read_text() == (f"sha={after}\n" if case in {"refreshed", "unchanged"} else "")
+    if case == "refreshed":
+        assert set(git("diff", "--name-only", base, after, cwd=remote).split()) == set(REFRESHED)
 
 
 @pytest.mark.parametrize("document", sorted(contract.OPENAPI_VERSION_PATHS))
@@ -640,7 +548,8 @@ def test_release_pr_hold_reads_the_review_decision_or_fails(tmp_path, reply, gh_
 def test_authoring_no_longer_assumes_release_sha_is_push_sha():
     jobs = contract.workflow_job_blocks(".github/workflows/release.yml")
     assert 'test "$RELEASE_SHA" = "$EXPECTED_SHA"' not in jobs["release-please"]
-    assert "needs.release-please.outputs" not in (contract.ROOT / ".github/workflows/release.yml").read_text()
+    consumers = {name for name, block in jobs.items() if "needs.release-please" in block}
+    assert consumers == {"release-locks", "release-pr-update"}
     assert "release_guard.py prepare" in jobs["prepare"]
 
 

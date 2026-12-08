@@ -81,29 +81,10 @@ OPENAPI_VERSION_PATHS = {
     "packages/sie_server/openapi.json",
     "packages/sie_gateway/openapi.json",
 }
-OPENAPI_STAMP_COMMAND = "mise exec -- python -I tools/ci/release_openapi.py"
-SDK_PACKAGE_PATH = "packages/sie_ts_sdk/package.json"
-SDK_INSTALL_COMMAND = "mise exec -- pnpm --filter @superlinked/sie-sdk install --frozen-lockfile --ignore-scripts"
-SDK_FORMAT_COMMAND = "mise exec -- pnpm --dir packages/sie_ts_sdk exec biome format --write package.json"
 PLAIN_PATHS = r"((?:[\w.][\w./-]* )*[\w.][\w./-]*)"
 CONTRACTS_OPENAPI_COMMANDS = (
     ("mise run openapi", re.compile(re.escape("- run: mise run openapi"))),
     ("git diff", re.compile(rf"- run: git diff --exit-code -- {PLAIN_PATHS}")),
-)
-REFRESH_OPENAPI_COMMANDS = (
-    ("git checkout", re.compile(re.escape('git checkout -B "$branch" FETCH_HEAD'))),
-    ("tools/ci/release_openapi.py", re.compile(re.escape(OPENAPI_STAMP_COMMAND))),
-    ("git diff", re.compile(rf"if git diff --quiet -- {PLAIN_PATHS}; then")),
-    ("git add", re.compile(rf"git add {PLAIN_PATHS}")),
-    ("git commit", re.compile(r"git commit -m '[^'\\]*'")),
-    ("git push", re.compile(re.escape('git push origin "HEAD:refs/heads/$branch"'))),
-)
-REFRESH_METADATA_COMMANDS = (
-    REFRESH_OPENAPI_COMMANDS[0],
-    ("pnpm install", re.compile(re.escape("mise exec -- pnpm install --lockfile-only"))),
-    ("pnpm --filter", re.compile(re.escape(SDK_INSTALL_COMMAND))),
-    ("biome", re.compile(re.escape(SDK_FORMAT_COMMAND))),
-    *REFRESH_OPENAPI_COMMANDS[2:],
 )
 SHELL_CONTROL_FLOW = frozenset(
     {
@@ -398,7 +379,6 @@ def release_config_errors() -> list[str]:
         errors.append("generated OpenAPI documents must be stamped, not rewritten by release-please")
     errors.extend(
         release_openapi_errors(
-            workflow_job_blocks(".github/workflows/release.yml").get("release-please", ""),
             workflow_job_blocks(".github/workflows/ci.yml").get("contracts", ""),
             set(release_openapi.OPENAPI_VERSION_SOURCES),
         )
@@ -452,7 +432,7 @@ def refresh_control_flow(lines: list[str], commands: list[tuple[int, re.Match[st
     return [line for line in shell if line.split(" ")[0].removesuffix(";") in SHELL_CONTROL_FLOW]
 
 
-def release_openapi_errors(refresh: str, contracts: str, stamped: set[str]) -> list[str]:
+def release_openapi_errors(contracts: str, stamped: set[str]) -> list[str]:
     def documents(match: re.Match[str]) -> set[str]:
         return set(re.findall(r"[\w/]+/openapi\.json", match.group(1)))
 
@@ -471,28 +451,30 @@ def release_openapi_errors(refresh: str, contracts: str, stamped: set[str]) -> l
         or any(line.startswith("continue-on-error") for line in contract_lines)
     ):
         errors.append("CI / Contracts must regenerate and then diff exactly the stamped OpenAPI documents")
-    refresh_lines = step_lines(refresh)
-    refreshed = exact_commands(refresh_lines, REFRESH_OPENAPI_COMMANDS)
+    return errors
+
+
+def release_refresh_errors(blocks: dict[str, str]) -> list[str]:
+    """Keep dependency tools and the release App token in separate jobs."""
+    errors: list[str] = []
+    authoring, locks, update = (blocks.get(job, "") for job in ("release-please", "release-locks", "release-pr-update"))
+    if not locks.rstrip("\n").endswith(RELEASE_LOCKS_STEP.rstrip("\n")):
+        errors.append("release-locks must refresh exactly the coupled locks and OpenAPI versions")
     if (
-        refreshed is None
-        or any(documents(match) != OPENAPI_VERSION_PATHS for _, match in refreshed[2:4])
-        or any(line.startswith(("set +", "shell:", "continue-on-error")) for line in refresh_lines)
-        or refresh_control_flow(refresh_lines, refreshed) != [refresh_lines[refreshed[2][0]], "exit 0", "fi"]
+        any(item in locks for item in ("environment:", "secrets.", "token", ": write"))
+        or job_permissions(locks) != {"contents": "read"}
+        or "persist-credentials: false" not in locks
     ):
-        errors.append(
-            "release PR refresh must run checkout, OpenAPI stamp, diff, add, commit, and push once each, "
-            "in order, as exact commands without failure suppression"
-        )
-    metadata = exact_commands(refresh_lines, REFRESH_METADATA_COMMANDS)
-    if (
-        metadata is None
-        or any(SDK_PACKAGE_PATH not in match.group(1).split() for _, match in metadata[4:6])
-        or len({step_bounds(refresh_lines, index) for index, _ in metadata}) != 1
-    ):
-        errors.append(
-            "release PR refresh must refresh the pnpm lock, install the SDK's pinned formatter, and format "
-            "its package.json before diff and staging, in the same step as checkout, commit, and push"
-        )
+        errors.append("release-locks runs dependency tools and must hold no credentials")
+    if RELEASE_PR_UPDATE_STEP not in update or job_scalar(update, "needs") != "[release-please, release-locks]":
+        errors.append("release-pr-update must commit only the refreshed files to the commit that was refreshed")
+    if job_scalar(update, "environment") != "release-automation" or job_permissions(update) != {"contents": "read"}:
+        errors.append("release-pr-update must use the release App only through release-automation")
+    for name, block in (("release-please", authoring), ("release-pr-update", update)):
+        if re.search(r"\bmise\b|\b(uv|pnpm|npm|cargo) ", block):
+            errors.append(f"{name} holds the release App token and must not run dependency tools")
+    if re.search(r"\b(python3?|tools/)", update):
+        errors.append("release-pr-update must not run repository code")
     return errors
 
 
@@ -564,6 +546,53 @@ RELEASE_MAIN_ANCESTRY_STEP = """\
             echo "::error::$GITHUB_SHA is not on main ($main_sha): $status"
             exit 1
           fi
+"""
+RELEASE_LOCKS_STEP = """\
+      - id: refresh
+        name: Refresh coupled locks and OpenAPI versions
+        run: |
+          set -euo pipefail
+          mise exec -- uv lock --project .
+          mise exec -- pnpm install --lockfile-only
+          mise exec -- pnpm --filter @superlinked/sie-sdk install --frozen-lockfile --ignore-scripts
+          mise exec -- pnpm --dir packages/sie_ts_sdk exec biome format --write package.json
+          mise exec -- cargo metadata --format-version 1 > /dev/null
+          mise exec -- python -I tools/ci/release_openapi.py
+          git diff -- uv.lock pnpm-lock.yaml Cargo.lock packages/sie_ts_sdk/package.json \\
+            packages/sie_server/openapi.json packages/sie_gateway/openapi.json > "$RUNNER_TEMP/refresh.patch"
+          patch="$(gzip -9n < "$RUNNER_TEMP/refresh.patch" | base64 -w0)"
+          if [ "${#patch}" -gt 100000 ]; then
+            echo "::error::The refreshed locks changed too much to hand over (${#patch} bytes)."
+            exit 1
+          fi
+          echo "patch=$patch" >> "$GITHUB_OUTPUT"
+"""
+RELEASE_PR_UPDATE_STEP = """\
+      - id: push
+        name: Commit only the refreshed files to the release PR
+        env:
+          BASE_SHA: ${{ needs.release-please.outputs.release_pr_base }}
+          PATCH: ${{ needs.release-locks.outputs.patch }}
+        run: |
+          set -euo pipefail
+          branch=release-please--branches--main
+          if [ "$(git ls-remote origin "refs/heads/$branch" | cut -f1)" != "$BASE_SHA" ]; then
+            echo "::notice::The release PR has changed since this run read it; leaving it unchanged."
+            exit 0
+          fi
+          base64 -d <<<"$PATCH" | gzip -d > "$RUNNER_TEMP/refresh.patch"
+          if [ -s "$RUNNER_TEMP/refresh.patch" ]; then
+            git apply --index "$RUNNER_TEMP/refresh.patch"
+            git diff --cached --quiet -- . ':!uv.lock' ':!pnpm-lock.yaml' ':!Cargo.lock' \\
+              ':!packages/sie_ts_sdk/package.json' \\
+              ':!packages/sie_server/openapi.json' ':!packages/sie_gateway/openapi.json'
+            test -z "$(git diff --cached --summary)"
+            git config user.name github-actions[bot]
+            git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+            git commit -m 'chore: refresh release locks and OpenAPI versions'
+            git push origin "HEAD:refs/heads/$branch"
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 """
 RELEASE_PR_HOLD_STEP = """\
       - id: release-pr
@@ -695,6 +724,7 @@ def release_workflow_errors() -> list[str]:
         errors.append("release candidate rehearsal must be read-only and unable to publish")
     errors.extend(release_queue_errors(top, (ROOT / ".github/workflows/ci.yml").read_text()))
     errors.extend(release_authoring_concurrency_errors(blocks))
+    errors.extend(release_refresh_errors(blocks))
     recover = blocks.get("recover", "")
     if "release_recovery" not in recover or "id-token:" in recover or "publish-" in recover:
         errors.append("manual recovery must only rerun the original jobs")
@@ -760,7 +790,8 @@ def release_app_errors() -> list[str]:
     if missing:
         errors.append(f"public release GitHub App exact-head handoff is incomplete: {missing}")
     forbidden = ("secrets.GITHUB_TOKEN", "token: ${{ github.token }}")
-    leaked = [item for item in forbidden if item in block]
+    authoring = block + workflow_job_blocks(path).get("release-pr-update", "")
+    leaked = [item for item in forbidden if item in authoring]
     if leaked:
         errors.append(f"release-please or lock pushes fall back to GITHUB_TOKEN: {leaked}")
     ci = (ROOT / ".github/workflows/ci.yml").read_text()
