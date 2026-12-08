@@ -184,6 +184,24 @@ curl -fsS "$GATEWAY_URL/health" | jq '[.workers[] | {name, loaded: (.loaded_mode
 Compare the new version's outputs with what you expect before you move any
 traffic. Clients of `acme/classifier` still reach `v1` throughout.
 
+**A worker that restarts starts empty.** It loads a version again on the first
+request for it, and that request waits or is refused until the load ends. To
+have a worker load its versions by itself, pin them in their queue pool:
+
+```yaml
+queueRouting:
+  staticQueuePools:
+    surge:
+      pinnedModels:
+        - acme/classifier-v2
+```
+
+Workers of the pool load a pinned model as soon as they have its config, also
+when you added it through `sie-config`, and never evict it. The `default` queue
+pool takes no pins, so give pinned versions a pool of their own. Pinning does not
+keep a worker out of service while it loads, so run more than one worker if a
+restart must not interrupt the version.
+
 ## 4. Switch the public name
 
 ```bash
@@ -327,6 +345,11 @@ target it finds there.
    ```bash
    curl -fsS "$WORKER_URL/v1/models/acme/policy" | jq '.lora_adapters'
    ```
+
+   Repeat this step after a worker restarts, also for the version you would roll
+   back to. The in-process label-token adapter loads every LoRA on its first
+   request. SGLang loads those in `preload_loras` with the model, which is all of
+   `lora_paths` when the option is not set.
 
    The in-process label-token and SGLang adapters fill that list. For the
    embedding adapters that load LoRAs through PEFT it stays empty: they load

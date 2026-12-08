@@ -279,8 +279,15 @@ The TLS certificate on each NLB must also cover the shared name, because
 callers that resolve `sie.example.com` connect with that name.
 
 DNS failover takes effect as caller resolvers expire the record's TTL; keep it
-short. A client that keeps connections open continues to use them until they
-close.
+short. An alias record to an NLB always has a TTL of 60 seconds. For a shorter
+one, make the shared name a CNAME to the NLB's DNS name and set the TTL
+yourself, for example 15 seconds.
+
+A client that keeps connections open continues to use them until they close, so
+it stays on the old region both when that region fails without closing them and
+after it has recovered. `SIEClient` keeps connections open. In a long-running
+caller, replace the client regularly, for example every 30 seconds: create a new
+one for new requests and close the old one when its requests have finished.
 
 ### AWS Global Accelerator
 
@@ -302,14 +309,92 @@ the chart's Ingress. See
 
 ### What a health check sees
 
-These health checks see the gateway, not GPU capacity. A region whose worker
-pool has scaled to zero still passes, and answers a request with `503` and
-`X-SIE-Error-Code: PROVISIONING` until a GPU node and worker start, which takes
-minutes (see
+A check of `/readyz` sees the gateway, not the GPU workers behind it. It moves
+traffic when a region or all of its gateways are unreachable. It does not when
+the region's last GPU node is lost, a worker is restarting or a model is still
+loading: the region stays selected and its requests fail until a worker serves
+again. A replacement GPU node can take many minutes, or longer when the region
+has no free capacity for its instance type.
+
+The same holds for a region whose worker pool has scaled to zero. It passes, and
+answers a request with `503` and `X-SIE-Error-Code: PROVISIONING` until a GPU
+node and worker start, which takes minutes (see
 [Cold Start Expectations](../deploy/helm/sie-cluster/README.md#cold-start-expectations)).
 If a region must absorb another region's traffic at once, keep `minReplicas` at
 1 or more for the critical bundles there, and size `maxReplicas` and the GPU
 node group maximum for both regions' load.
+
+### A health check that includes the GPU
+
+To move traffic when a region cannot answer, check it with a real request. Run a
+small service in each region that sends one request every few seconds through
+the region's own NLB, and point the Route 53 health check at that service
+instead of `/readyz`:
+
+```python
+import os
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from sie_sdk import SIEClient
+
+MODEL = os.environ["SIE_MODEL"]  # the model id or alias that callers use
+healthy = False
+
+
+def watch() -> None:
+    global healthy
+    client = SIEClient(os.environ["SIE_BASE_URL"], api_key=os.environ["SIE_API_KEY"], timeout_s=2)
+    good = bad = 0
+    while True:
+        try:
+            client.encode(
+                MODEL,
+                {"text": "health check"},
+                wait_for_capacity=False,
+                provision_timeout_s=2,
+                max_oom_retries=0,
+            )
+            good, bad = good + 1, 0
+        except Exception as error:
+            good, bad = 0, bad + 1
+            print(f"check failed: {type(error).__name__}: {error}", flush=True)
+        if bad >= 3:
+            healthy = False
+        elif good >= 10:
+            healthy = True
+        time.sleep(2)
+
+
+class Health(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        ok = self.path == "/livez" or (self.path == "/healthz" and healthy)
+        self.send_response(200 if ok else 503)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+threading.Thread(target=watch, daemon=True).start()
+ThreadingHTTPServer(("", 8081), Health).serve_forever()
+```
+
+- Send the kind of request your callers send: `score`, `extract` or `generate`
+  in place of `encode`, with a timeout above the model's normal latency under
+  load. A timeout that is too short takes a busy region out of service and moves
+  its load to the other one. `extract` can return a result that carries an
+  `error` instead of raising; count that as a failure too.
+- Expose the service through its own internal NLB. Use `/livez` for that NLB's
+  target health check and `/healthz` for the Route 53 health check, so that
+  Route 53 alone decides whether the region is healthy.
+- `SIE_BASE_URL` is the regional name, never the shared one. With the shared name
+  the check of a failed region would pass through the other region.
+- The service marks a region healthy again only after ten answers in a row, so a
+  recovering region does not take its traffic back on its first answer.
+- The requests count as traffic, so do not expect a lane that is checked this way
+  to scale to zero.
+- When the health checks of all regions fail, Route 53 treats every record as
+  healthy and answers as if there were no health checks.
 
 Requests in flight when a region fails are not moved; the caller retries them.
 
