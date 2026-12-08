@@ -855,12 +855,16 @@ impl AdapterWorkerPool {
         let models_by_child = self.pinned_models_by_child(models);
         let mut applied = true;
         let mut pinned_count = 0u32;
+        let mut first_err = None;
         for child in &self.children {
             let child_models = models_by_child
                 .get(child.index)
                 .cloned()
                 .unwrap_or_default();
-            self.ensure_child_configured(child)?;
+            if let Err(e) = self.ensure_child_configured(child) {
+                first_err.get_or_insert(e);
+                continue;
+            }
             match child.ipc.set_pinned_models(child_models).await {
                 Ok(resp) => {
                     self.mark_child_ready_from_health_success(child);
@@ -869,13 +873,16 @@ impl AdapterWorkerPool {
                 }
                 Err(e) => {
                     self.mark_child_call_failed(child);
-                    return Err(e);
+                    first_err.get_or_insert(e);
                 }
             }
         }
         self.runtime_state
             .worker_gpu_slots_ready
             .set(self.ready_child_count() as i64);
+        if let Some(e) = first_err {
+            return Err(e);
+        }
         Ok(SetPinnedModelsResponse {
             applied,
             pinned_count,

@@ -563,6 +563,23 @@ async fn replaced_worker_gets_no_inference_or_pins_before_its_configs() {
 }
 
 #[tokio::test]
+async fn sibling_of_a_replaced_worker_still_gets_pins() {
+    let dir = socket_dir();
+    let sockets = [dir.path().join("ipc-0.sock"), dir.path().join("ipc-1.sock")];
+    let mut worker = FakeWorker::start(sockets[0].clone(), true);
+    let sibling = FakeWorker::start(sockets[1].clone(), true);
+    let pool = pool(&sockets);
+    pool.replace_model_configs(export(&["a"])).await.unwrap();
+
+    worker.kill().await;
+    worker.boot();
+    pool.ping_all(0.0).await;
+    pool.set_pinned_models(vec!["a".into()]).await.unwrap_err();
+    assert!(worker.pinned().is_empty());
+    assert_eq!(sibling.pinned(), ["a"]);
+}
+
+#[tokio::test]
 async fn pins_return_when_the_delta_after_a_restore_needs_a_retry() {
     let dir = socket_dir();
     let socket = dir.path().join("ipc.sock");
