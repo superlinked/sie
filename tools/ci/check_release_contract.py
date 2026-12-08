@@ -168,6 +168,29 @@ PUBLISHER_JOBS = (
     (".github/workflows/publish-docker.yml", "alias", "ghcr", {"contents": "read", "packages": "write"}),
     (".github/workflows/publish-helm.yml", "publish", "helm", {"contents": "read", "packages": "write"}),
 )
+RELEASE_WORKFLOW = ".github/workflows/release.yml"
+RELEASE_APP_JOBS = {"release-please", "release-pr-update"}
+# Every job that may use an environment or write permission; no other job in any workflow may.
+JOB_AUTHORITY: dict[tuple[str, str], tuple[str | None, list[str]]] = {
+    **{
+        (path, job): (environment, [name for name, access in permissions.items() if access == "write"])
+        for path, job, environment, permissions in PUBLISHER_JOBS
+    },
+    (RELEASE_WORKFLOW, "release-please"): (
+        "release-automation",
+        ["permission-contents", "permission-pull-requests"],
+    ),
+    (RELEASE_WORKFLOW, "release-pr-update"): ("release-automation", ["permission-contents"]),
+    (RELEASE_WORKFLOW, "docker"): (None, ["packages"]),
+    (RELEASE_WORKFLOW, "helm"): (None, ["packages"]),
+    (RELEASE_WORKFLOW, "audio"): (None, ["contents"]),
+    (RELEASE_WORKFLOW, "native"): (None, ["contents"]),
+    (RELEASE_WORKFLOW, "recover"): (None, ["actions"]),
+}
+PUBLISH_GUARD = (
+    'run: python3 tools/ci/release_guard.py publish --source-ref "$RELEASE_SHA"'
+    ' --version "$RELEASE_VERSION" --tag-name "$RELEASE_TAG"'
+)
 
 CANDLE_PATHS = (
     "packages/sie_server_rust/Cargo.lock",
@@ -245,8 +268,12 @@ def load_json(path: str) -> Any:
 
 
 def workflow_job_blocks(path: str) -> dict[str, str]:
+    return job_blocks((ROOT / path).read_text())
+
+
+def job_blocks(workflow: str) -> dict[str, str]:
     """Extract top-level job blocks without requiring a YAML dependency."""
-    lines = (ROOT / path).read_text().splitlines()
+    lines = workflow.splitlines()
     try:
         jobs_index = lines.index("jobs:")
     except ValueError:
@@ -297,6 +324,28 @@ def job_permissions(block: str) -> dict[str, str]:
     return {}
 
 
+def workflow_authority_errors(workflows: dict[str, str]) -> list[str]:
+    """Allow environments, secrets and write permissions only in the jobs that need them."""
+    errors: list[str] = []
+    for path, text in workflows.items():
+        head, _, body = text.partition("\njobs:\n")
+        blocks = job_blocks(text)
+        if not blocks or re.findall(r"^  ([^\s#].*)$", body, re.MULTILINE) != [f"{name}:" for name in blocks]:
+            errors.append(f"{path} has a job this check cannot read")
+        for name, block in {"": head, **blocks}.items():
+            environment, writes = JOB_AUTHORITY.get((path, name), (None, []))
+            environments = re.findall(r"^\s+[\"']?environment[\"']?\s*:\s*(.*)$", block, re.MULTILINE)
+            secrets = set(re.findall(r"\bsecrets\b[^\s})]*", block, re.IGNORECASE))
+            key = {"secrets.PUBLIC_RELEASE_APP_PRIVATE_KEY"}
+            if (
+                environments != ([environment] if environment else [])
+                or re.findall(r"([\w-]+)[\"']?\s*:\s*[\"']?write\b", block) != writes
+                or secrets != (key if path == RELEASE_WORKFLOW and name in RELEASE_APP_JOBS else set())
+            ):
+                errors.append(f"{path}:{name or 'workflow'} uses an environment, secret or write permission not listed")
+    return errors
+
+
 def publisher_job_errors() -> list[str]:
     errors: list[str] = []
     for path, job_name, environment, expected_permissions in PUBLISHER_JOBS:
@@ -319,10 +368,7 @@ def publisher_job_errors() -> list[str]:
             errors.append(f"{path}:{job_name} lacks write guards: {missing}")
         if job_scalar(block, "environment") != environment or job_permissions(block) != expected_permissions:
             errors.append(f"{path}:{job_name} environment/permissions mismatch")
-        if (
-            "release_guard.py publish" not in block
-            and "Validate trusted publication context and tag binding" not in block
-        ):
+        if not runs_unconditionally(block, PUBLISH_GUARD):
             errors.append(f"{path}:{job_name} lacks runtime tag/SHA verification")
     return errors
 
@@ -427,6 +473,21 @@ def step_bounds(lines: list[str], index: int) -> tuple[int, int]:
     return start, end
 
 
+def runs_unconditionally(block: str, command: str) -> bool:
+    """Require one step that runs exactly this command and that nothing can skip or ignore."""
+    lines = step_lines(block)
+    if lines.count(command) + lines.count(f"- {command}") != 1:
+        return False
+    start, end = step_bounds(lines, next(index for index, line in enumerate(lines) if line.endswith(command)))
+    return not any(re.match(r"(- )?[\"']?(if|continue-on-error|shell)\b", line) for line in lines[start:end])
+
+
+def has_whole_step(block: str, step: str) -> bool:
+    """Require the exact step, with no further keys after its last line."""
+    before, found, after = block.partition(step.rstrip("\n"))
+    return bool(found) and before.endswith("\n") and re.match(r"\n*(\Z|(?<=\n)      - )", after) is not None
+
+
 def refresh_control_flow(lines: list[str], commands: list[tuple[int, re.Match[str]]]) -> list[str]:
     """Return the shell control-flow lines of every step that runs one of the commands."""
     steps = sorted({step_bounds(lines, index) for index, _ in commands})
@@ -459,7 +520,7 @@ def release_openapi_errors(contracts: str, stamped: set[str]) -> list[str]:
 def release_refresh_errors(blocks: dict[str, str]) -> list[str]:
     """Keep dependency tools and the release App token in separate jobs."""
     errors: list[str] = []
-    authoring, locks, update = (blocks.get(job, "") for job in ("release-please", "release-locks", "release-pr-update"))
+    locks = blocks.get("release-locks", "")
     if not locks.rstrip("\n").endswith(RELEASE_LOCKS_STEP.rstrip("\n")):
         errors.append("release-locks must refresh exactly the coupled locks and OpenAPI versions")
     if (
@@ -468,15 +529,10 @@ def release_refresh_errors(blocks: dict[str, str]) -> list[str]:
         or "persist-credentials: false" not in locks
     ):
         errors.append("release-locks runs dependency tools and must hold no credentials")
-    if RELEASE_PR_UPDATE_STEP not in update or job_scalar(update, "needs") != "[release-please, release-locks]":
-        errors.append("release-pr-update must commit only the refreshed files to the commit that was refreshed")
-    if job_scalar(update, "environment") != "release-automation" or job_permissions(update) != {"contents": "read"}:
-        errors.append("release-pr-update must use the release App only through release-automation")
-    for name, block in (("release-please", authoring), ("release-pr-update", update)):
-        if re.search(r"\bmise\b|\b(uv|pnpm|npm|cargo) ", block):
-            errors.append(f"{name} holds the release App token and must not run dependency tools")
-    if re.search(r"\b(python3?|tools/)", update):
-        errors.append("release-pr-update must not run repository code")
+    if blocks.get("release-pr-update", "").rstrip("\n") != RELEASE_PR_UPDATE_JOB.rstrip("\n"):
+        errors.append("release-pr-update must only commit the refreshed release version, and run no repository code")
+    if re.search(r"\bmise\b|\b(uv|pnpm|npm|cargo) ", blocks.get("release-please", "")):
+        errors.append("release-please holds the release App token and must not run dependency tools")
     return errors
 
 
@@ -564,7 +620,7 @@ RELEASE_LOCKS_STEP = """\
             packages/sie_server/openapi.json packages/sie_gateway/openapi.json > "$RUNNER_TEMP/refresh.patch"
           patch="$(gzip -9n < "$RUNNER_TEMP/refresh.patch" | base64 -w0)"
           if [ "${#patch}" -gt 100000 ]; then
-            echo "::error::The refreshed locks changed too much to hand over (${#patch} bytes)."
+            echo "::error::The refresh is too large (${#patch} bytes); refresh the locks in an ordinary PR first."
             exit 1
           fi
           echo "patch=$patch" >> "$GITHUB_OUTPUT"
@@ -589,6 +645,22 @@ RELEASE_PR_UPDATE_STEP = """\
               ':!packages/sie_ts_sdk/package.json' \\
               ':!packages/sie_server/openapi.json' ':!packages/sie_gateway/openapi.json'
             test -z "$(git diff --cached --summary)"
+            previous="$(git cat-file blob HEAD^:.release-please-manifest.json | jq -er '."."')"
+            version="$(git cat-file blob HEAD:.release-please-manifest.json | jq -er '."."')"
+            [[ "$previous $version" =~ ^[0-9]+\\.[0-9]+\\.[0-9]+\\ [0-9]+\\.[0-9]+\\.[0-9]+$ ]]
+            either="(${previous//./[.]}|${version//./[.]})"
+            for file in uv.lock pnpm-lock.yaml Cargo.lock packages/sie_ts_sdk/package.json \\
+              packages/sie_server/openapi.json packages/sie_gateway/openapi.json; do
+              # The SDK manifest may change only in layout, the other files only in the release version.
+              rest=(sed -E "s/^(version = |    \\"version\\": )\\"$either\\"/\\1/")
+              if [ "$file" = packages/sie_ts_sdk/package.json ]; then rest=(jq -c --stream .); fi
+              git cat-file blob "HEAD:$file" | "${rest[@]}" > "$RUNNER_TEMP/before"
+              git cat-file blob ":$file" | "${rest[@]}" > "$RUNNER_TEMP/after"
+              if ! cmp -s "$RUNNER_TEMP/before" "$RUNNER_TEMP/after"; then
+                echo "::error::$file would change beyond the release version; refresh it in an ordinary PR first."
+                exit 1
+              fi
+            done
             git config user.name github-actions[bot]
             git config user.email 41898282+github-actions[bot]@users.noreply.github.com
             git commit -m 'chore: refresh release locks and OpenAPI versions'
@@ -596,9 +668,60 @@ RELEASE_PR_UPDATE_STEP = """\
           fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 """
+RELEASE_PR_UPDATE_JOB = (
+    """\
+  release-pr-update:
+    # This job holds the App token, so it treats the patch as data and runs no repository code.
+    needs: [release-please, release-locks]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release-automation
+    permissions:
+      contents: read
+    outputs:
+      release_pr_head: ${{ steps.release-pr-head.outputs.sha }}
+    steps:
+      - id: app-token
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ vars.PUBLIC_RELEASE_APP_ID }}
+          private-key: ${{ secrets.PUBLIC_RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: read
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          ref: ${{ needs.release-please.outputs.release_pr_base }}
+          fetch-depth: 2
+          token: ${{ steps.app-token.outputs.token }}
+"""
+    + RELEASE_PR_UPDATE_STEP
+    + """\
+      - id: release-pr-head
+        name: Verify the release PR final head after the App-authored push
+        if: steps.push.outputs.sha != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          expected_sha: ${{ steps.push.outputs.sha }}
+          pr_number: ${{ needs.release-please.outputs.release_pr_number }}
+        run: |
+          set -euo pipefail
+          remote_sha=""
+          for _ in 1 2 3 4 5 6; do
+            remote_sha="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr_number" --jq .head.sha)"
+            if [ "$remote_sha" = "$expected_sha" ]; then
+              break
+            fi
+            sleep 2
+          done
+          test "$remote_sha" = "$expected_sha"
+          echo "sha=$expected_sha" >> "$GITHUB_OUTPUT"
+"""
+)
 RELEASE_PR_HOLD_STEP = """\
       - id: release-pr
-        name: Leave an approved release PR unchanged unless a breaking change landed
+        name: Leave an approved release PR unchanged unless its version may change
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
@@ -616,8 +739,9 @@ RELEASE_PR_HOLD_STEP = """\
               git log -1 --format=%B "$sha"
               gh api "repos/$GITHUB_REPOSITORY/commits/$sha/pulls" --jq '.[].body // empty'
             done > "$RUNNER_TEMP/landed"
-            if grep -Eq '^[[:space:]]*[[:alnum:]_]*(\\([^)]*\\))?!:|BREAKING[ -]CHANGE' "$RUNNER_TEMP/landed"; then
-              echo "::notice::Refreshing the approved release PR, because a breaking change can raise its version."
+            if grep -Eq '^[[:space:]]*[^[:space:]():!]+(\\([^)]*\\))?!:|BREAKING[ -]CHANGE' "$RUNNER_TEMP/landed" ||
+              grep -Eiq '^[[:space:]]*release-as' "$RUNNER_TEMP/landed"; then
+              echo "::notice::Refreshing the approved release PR, because a landed change can set its version."
               approved=false
             fi
           fi
@@ -645,7 +769,10 @@ def release_authoring_concurrency_errors(blocks: dict[str, str]) -> list[str]:
     mappings = re.findall(r"^    concurrency:\n(?:      .*(?:\n|\Z))*", authoring, re.MULTILINE)
     if mappings != [RELEASE_AUTHORING_CONCURRENCY]:
         errors.append("a newer push must replace an older release-please job through its own concurrency group")
-    if not authoring.partition("    steps:\n")[2].startswith(RELEASE_AUTHORING_FRESHNESS_STEP):
+    steps = authoring.partition("    steps:\n")[2]
+    if not steps.startswith(RELEASE_AUTHORING_FRESHNESS_STEP) or not has_whole_step(
+        authoring, RELEASE_AUTHORING_FRESHNESS_STEP
+    ):
         errors.append("release-please must refuse a push that is behind main before using any credentials")
     others = [name for name, block in blocks.items() if name != "release-please" and "concurrency:" in block]
     if others:
@@ -662,6 +789,20 @@ def artifact_retention_errors(name: str, text: str) -> list[str]:
         if retention.isdecimal() and int(retention) >= ARTIFACT_RETENTION_DAYS:
             continue
         errors.append(f"{name} must retain published-release retry artifacts for at least 30 days")
+    return errors
+
+
+def release_step_errors(name: str, text: str) -> list[str]:
+    errors = []
+    caches = re.findall(r"uses: jdx/mise-action@.*\n        with:\n(?:          .*\n)*?          cache: (.*)\n", text)
+    builder = name.startswith("release-")
+    allowed = {"false", "${{ github.event_name != 'release' }}"} if builder else {"false"}
+    if len(caches) != text.count("uses: jdx/mise-action@") or not set(caches) <= allowed:
+        errors.append(f"{name} must not restore shared tool caches for a release")
+    if re.search(r"\bcontinue-on-error\b", text):
+        errors.append(f"{name} must not ignore a failed step or job")
+    if name == "release.yml" and re.search(r"^\s*(- )?[\"']?(defaults|shell)\b", text, re.MULTILINE):
+        errors.append(f"{name} must run its checks in the default shell")
     return errors
 
 
@@ -688,13 +829,19 @@ def release_workflow_errors() -> list[str]:
             if token_name in text:
                 errors.append(f"{path.name} references forbidden publication token {token_name}")
         errors.extend(artifact_retention_errors(path.name, text))
+        errors.extend(release_step_errors(path.name, text))
         if path.name not in {"release.yml", "release-candidate.yml"} and "workflow_dispatch" in text:
             errors.append(f"{path.name} must not expose a separate recovery writer")
     blocks = workflow_job_blocks(".github/workflows/release.yml")
     prepare = blocks.get("prepare", "")
-    if "release_guard.py prepare" not in prepare or "ref: ${{ github.sha }}" not in prepare:
+    if (
+        not runs_unconditionally(prepare, "run: python3 tools/ci/release_guard.py prepare")
+        or "ref: ${{ github.sha }}" not in prepare
+    ):
         errors.append("publication must prepare the exact published tag event")
-    if not prepare.partition("    steps:\n")[2].startswith(RELEASE_MAIN_ANCESTRY_STEP):
+    if not prepare.partition("    steps:\n")[2].startswith(RELEASE_MAIN_ANCESTRY_STEP) or not has_whole_step(
+        prepare, RELEASE_MAIN_ANCESTRY_STEP
+    ):
         errors.append("prepare must refuse a commit outside main before it checks out or runs any of its code")
     for family in (
         "python",
@@ -744,8 +891,6 @@ def release_workflow_errors() -> list[str]:
     recover = blocks.get("recover", "")
     if "release_recovery" not in recover or "id-token:" in recover or "publish-" in recover:
         errors.append("manual recovery must only rerun the original jobs")
-    if "environment:" in recover or "secrets." in recover:
-        errors.append("manual recovery must not hold the release App credentials")
     complete = blocks.get("complete", "")
     if "always()" not in complete or 'job["result"] != "success"' not in complete:
         errors.append("release completion must reject every non-success result")
@@ -820,10 +965,11 @@ def release_app_errors() -> list[str]:
     ):
         errors.append("stock release-please must preflight the genuine 0.7.3 seed")
     if (
-        RELEASE_PR_HOLD_STEP not in block.partition("        uses: googleapis/release-please-action@")[0]
+        not has_whole_step(block, RELEASE_PR_HOLD_STEP)
+        or RELEASE_PR_HOLD_STEP not in block.partition("        uses: googleapis/release-please-action@")[0]
         or "skip-github-pull-request: ${{ steps.release-pr.outputs.hold }}" not in block
     ):
-        errors.append("release-please must leave an approved release PR unchanged unless a breaking change landed")
+        errors.append("release-please must leave an approved release PR unchanged unless its version may change")
     return errors
 
 
@@ -1142,6 +1288,12 @@ def validate() -> list[str]:
         *release_workflow_errors(),
         *release_app_errors(),
         *publisher_job_errors(),
+        *workflow_authority_errors(
+            {
+                str(path.relative_to(ROOT)): path.read_text()
+                for path in sorted((ROOT / ".github/workflows").glob("*.y*ml"))
+            }
+        ),
         *audio_release_errors(),
         *docker_release_errors(),
         *helm_release_errors(),

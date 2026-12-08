@@ -322,7 +322,9 @@ the protected release tags, not pull-request branches. `release-automation` supp
 only on this repository with Contents and Pull requests read/write permission.
 These App credentials are not distribution-registry credentials. Refreshing the locks
 runs dependency tools, so it happens in `release-locks`, a job without the App
-credentials. `release-pr-update` then commits only the refreshed files. If
+credentials. `release-pr-update` then commits the result, but only if it changes nothing
+except the release version in the locks and OpenAPI documents and the layout of the SDK's
+`package.json`. See [A refused lock refresh](#a-refused-lock-refresh). If
 `release-automation` has required reviewers, each refresh needs an approval for both
 the `release-please` and the `release-pr-update` job.
 
@@ -360,10 +362,35 @@ decide what is published:
   `npm` environment. Every project must name the environment; without it, a changed
   `release.yml` on any branch could publish.
 - **`release.yml`** refuses a tag whose commit is not on `main` before it runs any code
-  from that commit, and starts no publisher until `artifacts-ready` succeeds.
+  from that commit. It also refuses a version that differs from
+  `.release-please-manifest.json` in that commit, so every release needs a reviewed change
+  to that file. No publisher starts until `artifacts-ready` succeeds. Release builders,
+  publishers and the lock refresh install their tools without the shared tool cache.
+- **The release contract check** in CI allows environments, secrets and write permissions
+  only in the jobs listed in `tools/ci/check_release_contract.py`, and refuses edits that
+  skip these release checks or ignore their result.
 
 GHCR images, the Helm chart and release assets use the repository token, which is not
 tied to an environment. For them, write access to the repository is the boundary.
+
+Before removing the required reviewers, a repository administrator sets:
+
+1. In the ruleset on `main`, a required review from `@superlinked/core-team` for these
+   files only:
+   - `.release-please-manifest.json` and `release-please-config.json`;
+   - `.github/**` and `.github/**/*`;
+   - `tools/ci/**` and `tools/ci/**/*`;
+   - `tools/mise_tasks/**`, `tools/mise_tasks/**/*` and `mise.toml`, which the publishers run.
+
+   Other PRs keep the ordinary review rule. The release PR always changes the manifest,
+   so it always needs this review.
+2. In the same ruleset, approval of the most recent push by someone other than the person
+   who pushed it (`require_last_push_approval`).
+3. A branch ruleset that lets only the release App create or update
+   `release-please--branches--main`. Leave deletion unrestricted, because GitHub deletes
+   the branch after the merge.
+
+Never give the release App the Workflows permission.
 
 A tag runs the workflow in its own commit, so commits from before the `main` check
 do not have it. They publish only when `PUBLIC_RELEASE_PUBLISHING_ENABLED` is `true`.
@@ -434,14 +461,36 @@ the release PR stops that: while it is approved, pushes leave it unchanged, so i
 checks can finish and it can be merged. Two cases still change an approved PR and
 dismiss its approval:
 
-- A breaking change lands on `main`. It can raise the version, so the PR is refreshed.
+- A breaking change or a `Release-As` footer lands on `main`. Either can set the version,
+  so the PR is refreshed.
 - A refresh had already started. It still pushes its lock commit, because the PR cannot
   pass CI without it. Approve only after the newest push run ends.
 
 To refresh an approved PR yourself, dismiss the approval; the next push, or a rerun of
 the newest push run, updates it. Other commits that land after the last refresh are part
 of the release but not of its changelog. Before merging, check that the newest push run
-succeeded: until it has, a breaking change that just landed may not be in the PR yet.
+succeeded: until it has, a breaking change or `Release-As` footer that just landed may
+not be in the PR yet.
+
+#### A refused lock refresh
+
+`release-locks` or `release-pr-update` fails if the refresh would change more than the
+release version. The release PR then keeps its old locks and cannot pass CI. The usual
+cause is a `uv.lock` on `main` written by a newer uv, for example by a dependency update
+bot: the pinned version rewrites most of the file. Refresh the locks in an ordinary PR,
+with the pinned tools:
+
+```bash
+mise exec -- uv lock --project .
+mise exec -- pnpm install --lockfile-only
+mise exec -- cargo metadata --format-version 1 > /dev/null
+```
+
+Review and merge that PR. Its push run refreshes the release PR again. A package that
+joins the release train must also start at the current released version; any other
+version is refused.
+
+#### Authoring runs
 
 Merge any automation repair through normal review and CI. The manual entrypoint below
 only recovers failed publication; it does not refresh release PRs.

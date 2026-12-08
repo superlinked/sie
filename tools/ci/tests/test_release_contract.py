@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import textwrap
 import tomllib
@@ -195,18 +196,38 @@ def test_dependency_tools_and_the_app_token_stay_in_separate_jobs(job, old, new)
     assert contract.release_refresh_errors({**blocks, job: blocks[job].replace(old, new)})
 
 
-REFRESHED = (
-    "uv.lock",
-    "pnpm-lock.yaml",
-    "Cargo.lock",
-    "packages/sie_ts_sdk/package.json",
-    "packages/sie_server/openapi.json",
-    "packages/sie_gateway/openapi.json",
-)
+SDK_MANIFEST = "packages/sie_ts_sdk/package.json"
+UV_LOCK = """\
+[[package]]
+name = "other"
+version = "0.11.70"
+wheels = [{ url = "https://example.invalid/other.whl", hash = "sha256:aa" }]
+
+[[package]]
+name = "sie-sdk"
+version = "0.11.7"
+"""
+CARGO_LOCK = '[[package]]\nname = "sie-gateway"\nversion = "0.11.7"\n\n[[package]]\nname = "x"\nversion = "0.11.0"\n'
+PNPM_LOCK = "lockfileVersion: '9.0'\nversion: 0.11.7\n"
+OPENAPI = '{\n  "info": {\n    "title": "SIE",\n    "version": "0.11.7"\n  }\n}\n'
+# release-please already wrote the new version here; the refresh restores the layout.
+SDK = '{\n  "version": "0.11.8",\n  "files": [\n    "dist"\n  ],\n  "scripts": {"test": "vitest run"}\n}\n'
+RELEASE_FILES = {
+    "uv.lock": UV_LOCK,
+    "pnpm-lock.yaml": PNPM_LOCK,
+    "Cargo.lock": CARGO_LOCK,
+    SDK_MANIFEST: SDK,
+    "packages/sie_server/openapi.json": OPENAPI,
+    "packages/sie_gateway/openapi.json": OPENAPI,
+}
+REFRESHED = {
+    name: text.replace('"0.11.7"', '"0.11.8"').replace('[\n    "dist"\n  ]', '["dist"]')
+    for name, text in RELEASE_FILES.items()
+}
 
 
-@pytest.mark.parametrize("case", ["refreshed", "unchanged", "other-file", "new-file", "symlink", "mode", "moved"])
-def test_release_pr_update_pushes_only_content_of_the_refreshed_files(tmp_path, case) -> None:
+def run_release_pr_update(tmp_path, change, *, moved=False):
+    """Run the real push step on a refresh patch and return its result, output and pushed files."""
     branch = "release-please--branches--main"
     remote, work, runner = tmp_path / "remote.git", tmp_path / "work", tmp_path / "runner"
     env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
@@ -218,31 +239,22 @@ def test_release_pr_update_pushes_only_content_of_the_refreshed_files(tmp_path, 
     work.mkdir()
     runner.mkdir()
     git("init", "-q", "-b", branch)
-    for name in (*REFRESHED, "README.md"):
+    for name, text in {**RELEASE_FILES, "README.md": "read me\n"}.items():
         (work / name).parent.mkdir(parents=True, exist_ok=True)
-        (work / name).write_text("version 1\n")
-    git("add", ".")
-    git("commit", "-qm", "base")
+        (work / name).write_text(text)
+    for version in ("0.11.7", "0.11.8"):
+        (work / ".release-please-manifest.json").write_text(json.dumps({".": version}))
+        git("add", ".")
+        git("commit", "-qm", f"chore(main): release {version}")
     git("clone", "-q", "--bare", str(work), str(remote), cwd=tmp_path)
     git("remote", "add", "origin", str(remote))
     base = git("rev-parse", "HEAD").strip()
 
-    if case != "unchanged":
-        for name in REFRESHED:
-            (work / name).write_text("version 2\n")
-    if case == "other-file":
-        (work / "README.md").write_text("version 2\n")
-    elif case == "new-file":
-        (work / "added").write_text("new\n")
-    elif case == "symlink":
-        (work / "uv.lock").unlink()
-        (work / "uv.lock").symlink_to("README.md")
-    elif case == "mode":
-        (work / "uv.lock").chmod(0o755)
+    change(work)
     git("add", ".")
     patch = git("diff", "--cached")
     git("reset", "-q", "--hard")
-    if case == "moved":
+    if moved:
         git("commit", "-q", "--allow-empty", "-m", "newer")
         git("push", "-q", "origin", branch)
         git("reset", "-q", "--hard", base)
@@ -266,11 +278,85 @@ def test_release_pr_update_pushes_only_content_of_the_refreshed_files(tmp_path, 
         text=True,
     )
     after = git("rev-parse", branch, cwd=remote).strip()
-    assert (result.returncode == 0) is (case in {"refreshed", "unchanged", "moved"}), result.stderr
-    assert (after != before) is (case == "refreshed")
-    assert output.read_text() == (f"sha={after}\n" if case in {"refreshed", "unchanged"} else "")
-    if case == "refreshed":
-        assert set(git("diff", "--name-only", base, after, cwd=remote).split()) == set(REFRESHED)
+    if output.read_text():
+        assert output.read_text() == f"sha={after}\n"
+    return result, bool(output.read_text()), set(git("diff", "--name-only", before, after, cwd=remote).split())
+
+
+def write_refreshed(work):
+    for name, text in REFRESHED.items():
+        (work / name).write_text(text)
+
+
+def test_release_pr_update_pushes_a_refreshed_version(tmp_path):
+    result, reported, pushed = run_release_pr_update(tmp_path, write_refreshed)
+    assert result.returncode == 0, result.stderr
+    assert reported
+    assert pushed == set(RELEASE_FILES) - {"pnpm-lock.yaml"}
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_release_pr_update_leaves_a_current_or_moved_release_pr_unchanged(tmp_path, moved):
+    change = write_refreshed if moved else lambda work: None
+    result, reported, pushed = run_release_pr_update(tmp_path, change, moved=moved)
+    assert result.returncode == 0, result.stderr
+    assert reported is not moved
+    assert pushed == set()
+
+
+@pytest.mark.parametrize("case", ["other-file", "new-file", "deleted", "symlink", "mode"])
+def test_release_pr_update_refuses_other_files_and_file_types(tmp_path, case):
+    def change(work):
+        write_refreshed(work)
+        if case == "other-file":
+            (work / "README.md").write_text("changed\n")
+        elif case == "new-file":
+            (work / "added").write_text("new\n")
+        elif case == "mode":
+            (work / "uv.lock").chmod(0o755)
+        else:
+            (work / "uv.lock").unlink()
+        if case == "symlink":
+            (work / "uv.lock").symlink_to("README.md")
+
+    result, reported, pushed = run_release_pr_update(tmp_path, change)
+    assert result.returncode != 0
+    assert not reported
+    assert pushed == set()
+
+
+@pytest.mark.parametrize(
+    ("name", "old", "new"),
+    [
+        ("uv.lock", "https://example.invalid/other.whl", "https://example.invalid/replaced.whl"),
+        ("uv.lock", "sha256:aa", "sha256:bb"),
+        ("uv.lock", 'version = "0.11.70"', 'version = "0.11.71"'),
+        ("uv.lock", 'version = "0.11.70"', 'version = "0.11.8"'),
+        ("uv.lock", 'version = "0.11.8"\n', 'version = "0.11.8" # note\n'),
+        ("uv.lock", 'version = "0.11.8"\n', 'version = "0.11.8"\nsource = { url = "https://example.invalid" }\n'),
+        ("uv.lock", 'version = "0.11.8"\n', ""),
+        ("Cargo.lock", 'version = "0.11.0"', 'version = "0.11.8"'),
+        ("pnpm-lock.yaml", "version: 0.11.7", "version: 0.11.8"),
+        ("packages/sie_server/openapi.json", '"title": "SIE"', '"title": "Other"'),
+        ("packages/sie_gateway/openapi.json", '"version": "0.11.8"', '"version": "0.11.9"'),
+        (SDK_MANIFEST, '"scripts": {', '"scripts": {"postinstall": "node x.js", '),
+        (SDK_MANIFEST, "vitest run", "vitestrun"),
+        (SDK_MANIFEST, '"version": "0.11.8"', '"version": "0.11.9"'),
+        (SDK_MANIFEST, '"files"', '"scripts": {"postinstall": "node x.js"}, "files"'),
+    ],
+)
+def test_release_pr_update_refuses_anything_but_the_release_version(tmp_path, name, old, new):
+    def change(work):
+        write_refreshed(work)
+        assert REFRESHED[name].count(old) == 1
+        (work / name).write_text(REFRESHED[name].replace(old, new))
+
+    result, reported, pushed = run_release_pr_update(tmp_path, change)
+    assert result.returncode != 0
+    assert f"::error::{name} would change beyond the release version" in result.stdout
+    assert "ordinary PR" in result.stdout
+    assert not reported
+    assert pushed == set()
 
 
 @pytest.mark.parametrize("document", sorted(contract.OPENAPI_VERSION_PATHS))
@@ -522,15 +608,111 @@ def test_prepare_checks_main_before_running_code_from_the_tag(monkeypatch):
     assert errors_with(lambda block: block.replace(step, "") + "\n" + step)
 
 
-def test_recovery_cannot_read_the_release_app_credentials(monkeypatch):
-    original = contract.workflow_job_blocks
+RELEASE = ".github/workflows/release.yml"
+PUBLISH_DOCKER = ".github/workflows/publish-docker.yml"
+UPDATE_STEPS = contract.RELEASE_PR_UPDATE_JOB.partition("    steps:\n")[0] + "    steps:\n"
+RECOVER = "    permissions:\n      contents: read\n      actions: write\n"
+PREPARE_GUARD = "        run: python3 tools/ci/release_guard.py prepare\n"
+PUBLISH_GUARD = "      - name: Validate trusted publication context and tag binding\n"
+APP_KEY = "${{ secrets.PUBLIC_RELEASE_APP_PRIVATE_KEY }}"
 
-    def blocks(path):
-        jobs = original(path)
-        return {**jobs, "recover": jobs.get("recover", "") + "\n    environment: release-automation\n"}
 
-    monkeypatch.setattr(contract, "workflow_job_blocks", blocks)
-    assert "manual recovery must not hold the release App credentials" in contract.release_workflow_errors()
+def new_job(body):
+    return f"jobs:\n  extra:\n    runs-on: ubuntu-24.04\n{body}    steps:\n      - run: 'true'\n"
+
+
+@pytest.mark.parametrize(
+    ("path", "old", "new"),
+    [
+        *(
+            pytest.param(RELEASE, step, step + key, id=f"{name}-{key.split(':')[0].strip()}")
+            for name, step in (
+                ("main-check", contract.RELEASE_MAIN_ANCESTRY_STEP),
+                ("freshness", contract.RELEASE_AUTHORING_FRESHNESS_STEP),
+                ("hold", contract.RELEASE_PR_HOLD_STEP),
+                ("prepare-guard", PREPARE_GUARD),
+            )
+            for key in ("        if: false\n", "        continue-on-error: true\n", "        shell: true {0}\n")
+        ),
+        pytest.param(PUBLISH_DOCKER, PUBLISH_GUARD, PUBLISH_GUARD + "        if: false\n", id="publish-guard-if"),
+        pytest.param(RELEASE, "jobs:\n", "defaults:\n  run:\n    shell: true {0}\njobs:\n", id="default-shell"),
+        pytest.param(RELEASE, "  prepare:\n", "  prepare:\n    continue-on-error: true\n", id="job-continue"),
+        *(
+            pytest.param(RELEASE, UPDATE_STEPS, UPDATE_STEPS + f"      - {step}\n", id=f"update-{step}")
+            for step in ("run: bash ./packages/x.sh", "run: node packages/x.js", "uses: ./.github/actions/x")
+        ),
+        pytest.param(
+            RELEASE,
+            "          permission-pull-requests: write\n",
+            "          permission-pull-requests: write\n          permission-workflows: write\n",
+            id="app-token-workflows",
+        ),
+        pytest.param(
+            RELEASE,
+            "          permission-contents: write\n          permission-pull-requests: write\n",
+            "",
+            id="app-token-every-permission",
+        ),
+        pytest.param(
+            RELEASE,
+            "jobs:\n",
+            new_job(f"    environment: release-automation\n    env:\n      KEY: {APP_KEY}\n"),
+            id="new-app-job",
+        ),
+        pytest.param(RELEASE, "jobs:\n", new_job("    environment:\n      name: pypi\n"), id="new-environment-job"),
+        pytest.param(
+            RELEASE,
+            "jobs:\n",
+            new_job("    environment: pypi\n    permissions:\n      id-token: write\n"),
+            id="new-pypi-job",
+        ),
+        pytest.param(
+            ".github/workflows/ci.yml",
+            "jobs:\n",
+            new_job("    permissions: {id-token: write}\n"),
+            id="other-workflow-id-token",
+        ),
+        pytest.param(".github/workflows/ci.yml", "jobs:\n", new_job("    permissions: write-all\n"), id="write-all"),
+        pytest.param(
+            ".github/workflows/ci.yml",
+            "jobs:\n",
+            new_job("    env:\n      KEY: ${{ toJSON(secrets) }}\n"),
+            id="other-workflow-secrets",
+        ),
+        pytest.param(RELEASE, "permissions:\n  contents: read\n", "permissions: write-all\n", id="workflow-write"),
+        pytest.param(RELEASE, "jobs:\n", new_job("").replace("  extra:", '  "extra":'), id="unreadable-job"),
+        pytest.param(RELEASE, RECOVER, RECOVER.replace("contents: read", "contents: write"), id="recover-contents"),
+        pytest.param(RELEASE, RECOVER, "    environment: release-automation\n" + RECOVER, id="recover-environment"),
+        pytest.param(RELEASE, "          cache: false\n", "", id="release-locks-cache"),
+        pytest.param(
+            ".github/workflows/publish-helm.yml",
+            "          cache: false\n",
+            "          cache: true\n",
+            id="publish-cache",
+        ),
+        pytest.param(
+            ".github/workflows/release-helm.yml",
+            "          cache: ${{ github.event_name != 'release' }}\n",
+            "",
+            id="builder-cache",
+        ),
+    ],
+)
+def test_contract_rejects_weakened_release_workflows(monkeypatch, tmp_path, path, old, new):
+    for entry in contract.ROOT.iterdir():
+        if entry.name not in {".git", ".github"}:
+            (tmp_path / entry.name).symlink_to(entry)
+    shutil.copytree(contract.ROOT / ".github", tmp_path / ".github")
+    monkeypatch.setattr(contract, "ROOT", tmp_path)
+    monkeypatch.setattr(contract, "candle_source_errors", list)
+    assert contract.validate() == []
+    workflow = tmp_path / path
+    text = workflow.read_text()
+    assert old in text
+    workflow.write_text(text.replace("jobs:\n", new_job(""), 1))
+    assert contract.validate() == []
+    workflow.write_text(text.replace(old, new, 1))
+    assert contract.validate()
 
 
 @pytest.mark.parametrize(
@@ -551,13 +733,17 @@ def test_release_pr_hold_reads_the_review_decision_or_fails(tmp_path, reply, gh_
         (["fix(sdk): correct a value", "docs: explain"], "An ordinary description!", "true"),
         (["feat(sdk)!: remove a call", "fix: later"], "", "false"),
         (["ci2!: rename"], "", "false"),
+        (["build-deps!: raise a floor"], "", "false"),
+        (["feat.core(api)!: remove a call"], "", "false"),
+        (["chore: prepare\n\nRelease-As: 1.0.0"], "", "false"),
+        (["chore: prepare"], "BEGIN_COMMIT_OVERRIDE\nchore: x\n\nrelease-as: 1.0.0\nEND_COMMIT_OVERRIDE", "false"),
         (["feat: change\n\nBREAKING CHANGE: the default differs"], "", "false"),
         (["feat: change\n\nMigration: BREAKING-CHANGE: the default differs"], "", "false"),
         (["feat: change"], "BEGIN_COMMIT_OVERRIDE\nfeat!: change\nEND_COMMIT_OVERRIDE", "false"),
         (["feat: change"], None, None),
     ],
 )
-def test_approved_release_pr_is_refreshed_only_for_a_later_breaking_change(tmp_path, landed, body, hold):
+def test_approved_release_pr_is_refreshed_only_when_its_version_may_change(tmp_path, landed, body, hold):
     work, remote, fake_bin, output = (tmp_path / name for name in ("work", "remote.git", "bin", "output"))
     fake_bin.mkdir()
     (fake_bin / "gh").write_text(

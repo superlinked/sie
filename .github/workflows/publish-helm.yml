@@ -64,6 +64,7 @@ jobs:
         with:
           version: 2026.5.5
           install_args: --jobs=1
+          cache: false
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io

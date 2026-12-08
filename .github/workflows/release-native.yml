@@ -29,6 +29,7 @@ jobs:
         with:
           version: 2026.5.5
           install_args: --jobs=1
+          cache: ${{ github.event_name != 'release' }}
       - uses: ./.github/actions/download-release-artifact
         with:
           name: docker-service-sie-server-sidecar-${{ inputs.version }}

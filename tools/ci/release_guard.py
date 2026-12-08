@@ -125,6 +125,8 @@ def prepare_release(environment: dict[str, str], event: dict) -> dict[str, str]:
     stable_release(SEED_VERSION)
     stable_release(version, source_sha)
     protected_main_ancestor(source_sha)
+    if json.loads(Path(".release-please-manifest.json").read_text()) != {".": version}:
+        raise ValueError("release version differs from the release manifest at the tagged commit")
     return {"sha": source_sha, "version": version, "tag_name": f"v{version}"}
 
 

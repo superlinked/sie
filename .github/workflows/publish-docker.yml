@@ -34,6 +34,7 @@ jobs:
         with:
           version: 2026.5.5
           install_args: --jobs=1
+          cache: false
       - id: resolve
         name: Validate source closure and coordinated versions
         env:
@@ -88,6 +89,7 @@ jobs:
         with:
           version: 2026.5.5
           install_args: --jobs=1
+          cache: false
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: ./.github/actions/download-release-artifact
         with:
@@ -150,6 +152,7 @@ jobs:
         with:
           version: 2026.5.5
           install_args: --jobs=1
+          cache: false
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: ./.github/actions/download-release-artifact
         with:
@@ -197,6 +200,7 @@ jobs:
         with:
           version: 2026.5.5
           install_args: --jobs=1
+          cache: false
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: ./.github/actions/download-release-artifact
         with:
@@ -254,6 +258,7 @@ jobs:
         with:
           version: 2026.5.5
           install_args: --jobs=1
+          cache: false
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: ./.github/actions/download-release-artifact
         with:

@@ -92,7 +92,7 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: python3 tools/ci/release_guard.py seed
       - id: release-pr
-        name: Leave an approved release PR unchanged unless a breaking change landed
+        name: Leave an approved release PR unchanged unless its version may change
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
@@ -110,8 +110,9 @@ jobs:
               git log -1 --format=%B "$sha"
               gh api "repos/$GITHUB_REPOSITORY/commits/$sha/pulls" --jq '.[].body // empty'
             done > "$RUNNER_TEMP/landed"
-            if grep -Eq '^[[:space:]]*[[:alnum:]_]*(\([^)]*\))?!:|BREAKING[ -]CHANGE' "$RUNNER_TEMP/landed"; then
-              echo "::notice::Refreshing the approved release PR, because a breaking change can raise its version."
+            if grep -Eq '^[[:space:]]*[^[:space:]():!]+(\([^)]*\))?!:|BREAKING[ -]CHANGE' "$RUNNER_TEMP/landed" ||
+              grep -Eiq '^[[:space:]]*release-as' "$RUNNER_TEMP/landed"; then
+              echo "::notice::Refreshing the approved release PR, because a landed change can set its version."
               approved=false
             fi
           fi
@@ -157,6 +158,7 @@ jobs:
         with:
           version: 2026.5.5
           install_args: --jobs=1
+          cache: false
       - id: refresh
         name: Refresh coupled locks and OpenAPI versions
         run: |
@@ -171,7 +173,7 @@ jobs:
             packages/sie_server/openapi.json packages/sie_gateway/openapi.json > "$RUNNER_TEMP/refresh.patch"
           patch="$(gzip -9n < "$RUNNER_TEMP/refresh.patch" | base64 -w0)"
           if [ "${#patch}" -gt 100000 ]; then
-            echo "::error::The refreshed locks changed too much to hand over (${#patch} bytes)."
+            echo "::error::The refresh is too large (${#patch} bytes); refresh the locks in an ordinary PR first."
             exit 1
           fi
           echo "patch=$patch" >> "$GITHUB_OUTPUT"
@@ -199,6 +201,7 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
           ref: ${{ needs.release-please.outputs.release_pr_base }}
+          fetch-depth: 2
           token: ${{ steps.app-token.outputs.token }}
       - id: push
         name: Commit only the refreshed files to the release PR
@@ -219,6 +222,22 @@ jobs:
               ':!packages/sie_ts_sdk/package.json' \
               ':!packages/sie_server/openapi.json' ':!packages/sie_gateway/openapi.json'
             test -z "$(git diff --cached --summary)"
+            previous="$(git cat-file blob HEAD^:.release-please-manifest.json | jq -er '."."')"
+            version="$(git cat-file blob HEAD:.release-please-manifest.json | jq -er '."."')"
+            [[ "$previous $version" =~ ^[0-9]+\.[0-9]+\.[0-9]+\ [0-9]+\.[0-9]+\.[0-9]+$ ]]
+            either="(${previous//./[.]}|${version//./[.]})"
+            for file in uv.lock pnpm-lock.yaml Cargo.lock packages/sie_ts_sdk/package.json \
+              packages/sie_server/openapi.json packages/sie_gateway/openapi.json; do
+              # The SDK manifest may change only in layout, the other files only in the release version.
+              rest=(sed -E "s/^(version = |    \"version\": )\"$either\"/\1/")
+              if [ "$file" = packages/sie_ts_sdk/package.json ]; then rest=(jq -c --stream .); fi
+              git cat-file blob "HEAD:$file" | "${rest[@]}" > "$RUNNER_TEMP/before"
+              git cat-file blob ":$file" | "${rest[@]}" > "$RUNNER_TEMP/after"
+              if ! cmp -s "$RUNNER_TEMP/before" "$RUNNER_TEMP/after"; then
+                echo "::error::$file would change beyond the release version; refresh it in an ordinary PR first."
+                exit 1
+              fi
+            done
             git config user.name github-actions[bot]
             git config user.email 41898282+github-actions[bot]@users.noreply.github.com
             git commit -m 'chore: refresh release locks and OpenAPI versions'

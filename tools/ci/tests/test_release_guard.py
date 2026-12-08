@@ -118,7 +118,7 @@ def test_publisher_rejects_unstable_or_wrong_release_event(key, value):
         guard.trusted_context(context(), SHA, event=event)
 
 
-def test_source_a_release_created_during_push_b_publishes_only_from_event_a(monkeypatch):
+def test_source_a_release_created_during_push_b_publishes_only_from_event_a(monkeypatch, tmp_path):
     main_sha = "b" * 40
     calls = []
     monkeypatch.setattr(guard, "stable_release", lambda version, source_sha=None: source_sha or "c" * 40)
@@ -129,6 +129,12 @@ def test_source_a_release_created_during_push_b_publishes_only_from_event_a(monk
         return SHA if args == ("git", "rev-parse", "HEAD") else ""
 
     monkeypatch.setattr(guard, "command", command)
+    monkeypatch.chdir(tmp_path)
+    manifest = tmp_path / ".release-please-manifest.json"
+    manifest.write_text('{".": "0.7.3"}')
+    with pytest.raises(ValueError, match="differs from the release manifest"):
+        guard.prepare_release(context(), published())
+    manifest.write_text('{".": "0.7.4"}')
     identity = guard.prepare_release(context(), published())
     assert identity == {"sha": SHA, "tag_name": "v0.7.4", "version": "0.7.4"}
     assert ("git", "merge-base", "--is-ancestor", SHA, "FETCH_HEAD") in calls
