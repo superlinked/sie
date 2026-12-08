@@ -83,10 +83,14 @@ Some steps ask one worker directly. Forward a port to each worker's pod in turn.
 With `workers.auth.enabled`, these requests need the
 [worker token](../deploy/helm/sie-cluster/README.md#worker-token): pass it as
 `api_key` to the client, or with `curl` add
-`-H "Authorization: Bearer $WORKER_TOKEN"`. A pod with several worker containers
-(`worker-0`, `worker-1` and so on) serves each on its own port, 8080 plus the
-container's number, and a model can be on any of them. There, use the port whose
-`GET /v1/models/<model id>` returns `"loaded": true`.
+`-H "Authorization: Bearer $WORKER_TOKEN"`.
+
+A pod with several worker containers (`worker-0`, `worker-1` and so on) is
+different: its sidecar chooses the container that gets a model, and a direct request
+can load the model on another one. [Pin](#3-warm-up-the-new-version) the model there
+instead of warming it directly. Once it is loaded, ask the container that holds it:
+each has its own port, `workers.common.port` (8080 by default) plus the container's
+number, and `GET /v1/models/<model id>` returns `"loaded": true` on the right one.
 
 ## Choose where the new version loads
 
@@ -193,7 +197,7 @@ curl -fsS "$GATEWAY_URL/health" | jq '[.workers[] | {name, loaded: (.loaded_mode
 ```
 
 Warm a worker that is still missing directly, with `SIEClient(WORKER_URL)` and the
-same request. More requests through the gateway may never reach it: the gateway
+same request, or pin the model as below. More requests through the gateway may never reach it: the gateway
 sends text generation to workers that already have the model loaded.
 
 Compare the new version's outputs with what you expect before you move any
