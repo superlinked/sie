@@ -108,7 +108,8 @@ def trusted_context(
         expected.update(
             GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/main", GITHUB_REF_PROTECTED="true"
         )
-    enabled = environment.get("PUBLIC_RELEASE_PUBLISHING_ENABLED") in PUBLISHING_ENABLED
+    # GitHub compares the same value without case in the job conditions.
+    enabled = (environment.get("PUBLIC_RELEASE_PUBLISHING_ENABLED") or "").lower() in PUBLISHING_ENABLED
     if not enabled or any(environment.get(key) != value for key, value in expected.items()):
         raise ValueError("publication requires activated protected public main and the correct event")
     if not SHA.fullmatch(source_sha) or environment.get("GITHUB_SHA") != source_sha:

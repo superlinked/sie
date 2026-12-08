@@ -168,6 +168,8 @@ def test_release_openapi_contract_rejects_inactive_or_suppressed_commands(old, n
         ("release-locks", "set -euo pipefail", "set +e"),
         ("release-locks", "      - id: refresh\n", "      - id: refresh\n        continue-on-error: true\n"),
         ("release-locks", "persist-credentials: false", "persist-credentials: true"),
+        ("release-locks", "    outputs:\n      patch: ${{ steps.refresh.outputs.patch }}\n", ""),
+        ("release-locks", "steps.refresh.outputs.patch", "steps.refresh.outputs.other"),
         ("release-locks", "    if: needs.release-please.outputs.release_pr_base != ''\n", "    if: false\n"),
         (
             "release-locks",
@@ -209,6 +211,10 @@ name = "same-version"
 version = "0.11.7"
 
 [[package]]
+name = "sie-placement"
+version = "0.11.7"
+
+[[package]]
 name = "sie-sdk"
 version = "0.11.7"
 """
@@ -226,7 +232,7 @@ RELEASE_FILES = {
     "packages/sie_gateway/openapi.json": OPENAPI,
 }
 REFRESHED = {
-    name: re.sub(r'((?:name = "sie-.*"\nversion =|"version":) )"0.11.7"', r'\1"0.11.8"', text).replace(
+    name: re.sub(r'((?:name = "sie-(?:sdk|gateway)"\nversion =|"version":) )"0.11.7"', r'\1"0.11.8"', text).replace(
         '[\n    "dist"\n  ]', '["dist"]'
     )
     for name, text in RELEASE_FILES.items()
@@ -299,6 +305,22 @@ def write_refreshed(work):
         (work / name).write_text(text)
 
 
+def test_release_pr_update_skips_exactly_the_packages_with_their_own_version():
+    config = json.loads((contract.ROOT / "release-please-config.json").read_text())
+    released = set()
+    for entry in config["packages"]["."]["extra-files"]:
+        if entry["path"].endswith(".toml"):
+            manifest = tomllib.loads((contract.ROOT / entry["path"]).read_text())
+            released.add((manifest.get("project") or manifest["package"])["name"])
+    locked = {
+        package["name"]
+        for lock in ("uv.lock", "Cargo.lock")
+        for package in tomllib.loads((contract.ROOT / lock).read_text())["package"]
+        if package["name"].startswith("sie-")
+    }
+    assert f"sie-({'|'.join(sorted(name[4:] for name in locked - released))})" in contract.RELEASE_PR_UPDATE_STEP
+
+
 def test_release_pr_update_pushes_a_refreshed_version(tmp_path):
     result, reported, pushed = run_release_pr_update(tmp_path, write_refreshed)
     assert result.returncode == 0, result.stderr
@@ -367,7 +389,8 @@ def test_release_pr_update_refuses_other_files_and_file_types(tmp_path, case):
         ("uv.lock", 'version = "0.11.8"\n', 'version = "0.11.8" # note\n'),
         ("uv.lock", 'version = "0.11.8"\n', 'version = "0.11.8"\nsource = { url = "https://example.invalid" }\n'),
         ("uv.lock", 'version = "0.11.8"\n', ""),
-        ("uv.lock", 'version = "0.11.7"', 'version = "0.11.8"'),
+        ("uv.lock", '"same-version"\nversion = "0.11.7"', '"same-version"\nversion = "0.11.8"'),
+        ("uv.lock", '"sie-placement"\nversion = "0.11.7"', '"sie-placement"\nversion = "0.11.8"'),
         ("uv.lock", 'version = "0.11.8"', 'version = "0.11.7"'),
         ("Cargo.lock", 'version = "0.11.0"', 'version = "0.11.8"'),
         ("packages/sie_server/openapi.json", '"version": "0.11.8"', '"version": "0.11.7"'),
@@ -791,8 +814,9 @@ def test_job_authority_ignores_comments():
         ('name: "${{ \\x73ecrets.OTHER }}"', False),
         ('"\\x65nvironment": pypi', False),
         ("environment: {name: pypi}", False),
-        ("env: &shared {KEY: value}\n    with: *shared", True),
-        ("env: &shared {KEY: '${{ secrets.OTHER }}'}\n    with: *shared", False),
+        ("env: &shared {KEY: value}\n    with: *shared", False),
+        ("name: Verify that no secrets are needed", True),
+        ("secrets: {name: value}", False),
         ("env: {KEY: a, KEY: b}", False),
         ("env: {<<: {KEY: a}}", False),
         ("env: &loop {KEY: *loop}", False),

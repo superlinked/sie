@@ -235,8 +235,10 @@ jobs:
                 jq -c --stream . "$RUNNER_TEMP/before" > "$RUNNER_TEMP/expected"
                 jq -c --stream . "$RUNNER_TEMP/after" > "$RUNNER_TEMP/actual"
               else
-                # Exactly the version of SIE's own packages and of the API documents must change.
-                sed -E -e "/^name = \"sie-/{n;s/^version = \"${previous//./[.]}\"\$/version = \"$version\"/;}" \
+                # Exactly the version of the API documents and of SIE's packages must change.
+                # sie-placement and sie-telemetry have versions of their own.
+                sed -E -e '/^name = "sie-(placement|telemetry)"$/b' \
+                  -e "/^name = \"sie-/{n;s/^version = \"${previous//./[.]}\"\$/version = \"$version\"/;}" \
                   -e "s/^    \"version\": \"${previous//./[.]}\"/    \"version\": \"$version\"/" \
                   "$RUNNER_TEMP/before" > "$RUNNER_TEMP/expected"
                 cp "$RUNNER_TEMP/after" "$RUNNER_TEMP/actual"

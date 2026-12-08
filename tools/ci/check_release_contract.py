@@ -349,21 +349,25 @@ def workflow_authority_errors(workflows: dict[str, str]) -> list[str]:
     for path, text in workflows.items():
         blocks = job_blocks(text)
         try:
+            if any(isinstance(event, yaml.AliasEvent) for event in yaml.parse(text, Loader=yaml.SafeLoader)):
+                raise yaml.YAMLError("YAML aliases are not supported")
             root = yaml.compose(text, Loader=yaml.SafeLoader)
             workflow_entries(root)
             jobs = next(value for name, value in root.value if name.value == "jobs")
             scopes = {name.value: workflow_entries(value) for name, value in jobs.value}
             head = [(name, value) for name, value in root.value if name.value != "jobs"]
             scopes[""] = workflow_entries(yaml.MappingNode(root.tag, head))
-        except (yaml.YAMLError, AttributeError, StopIteration, RecursionError):
-            errors.append(f"{path} is a workflow this check cannot read")
+        except (yaml.YAMLError, AttributeError, StopIteration, RecursionError) as error:
+            errors.append(f"{path} is a workflow this check cannot read: {error}")
             continue
         lines = re.findall(r"^  ([^\s#].*)$", text.partition("\njobs:\n")[2], re.MULTILINE)
         if not blocks or lines != [f"{name}:" for name in blocks] or {*blocks, ""} != set(scopes):
             errors.append(f"{path} has a job this check cannot read")
         for name, entries in scopes.items():
             environment, writes = JOB_AUTHORITY.get((path, name), (None, []))
-            secrets = {use for _, value in entries for use in re.findall(r"\bsecrets\b[^\s})]*", value, re.IGNORECASE)}
+            # A name without an expression is only displayed.
+            values = [value for field, value in entries if field != "name" or "${{" in value]
+            secrets = set(re.findall(r"\bsecrets\b[^\s})]*", "\n".join(values), re.IGNORECASE))
             key = {"secrets.PUBLIC_RELEASE_APP_PRIVATE_KEY"}
             if (
                 [value for field, value in entries if field == "environment"] != ([environment] if environment else [])
@@ -557,6 +561,7 @@ def release_refresh_errors(blocks: dict[str, str]) -> list[str]:
         not locks.rstrip("\n").endswith(RELEASE_LOCKS_STEP.rstrip("\n"))
         or job_scalar(locks, "needs") != "release-please"
         or job_scalar(locks, "if") != "needs.release-please.outputs.release_pr_base != ''"
+        or "\n    outputs:\n      patch: ${{ steps.refresh.outputs.patch }}\n    steps:\n" not in locks
     ):
         errors.append("release-locks must refresh exactly the coupled locks and OpenAPI versions")
     if (
@@ -694,8 +699,10 @@ RELEASE_PR_UPDATE_STEP = """\
                 jq -c --stream . "$RUNNER_TEMP/before" > "$RUNNER_TEMP/expected"
                 jq -c --stream . "$RUNNER_TEMP/after" > "$RUNNER_TEMP/actual"
               else
-                # Exactly the version of SIE's own packages and of the API documents must change.
-                sed -E -e "/^name = \\"sie-/{n;s/^version = \\"${previous//./[.]}\\"\\$/version = \\"$version\\"/;}" \\
+                # Exactly the version of the API documents and of SIE's packages must change.
+                # sie-placement and sie-telemetry have versions of their own.
+                sed -E -e '/^name = "sie-(placement|telemetry)"$/b' \\
+                  -e "/^name = \\"sie-/{n;s/^version = \\"${previous//./[.]}\\"\\$/version = \\"$version\\"/;}" \\
                   -e "s/^    \\"version\\": \\"${previous//./[.]}\\"/    \\"version\\": \\"$version\\"/" \\
                   "$RUNNER_TEMP/before" > "$RUNNER_TEMP/expected"
                 cp "$RUNNER_TEMP/after" "$RUNNER_TEMP/actual"

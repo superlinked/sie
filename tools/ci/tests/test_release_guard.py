@@ -99,7 +99,8 @@ def test_actual_writer_guard_rejects_untrusted_context(key, value, message):
 
 
 @pytest.mark.parametrize(
-    ("value", "accepted"), [("true", True), ("automatic", True), ("false", False), ("", False), (None, False)]
+    ("value", "accepted"),
+    [("true", True), ("automatic", True), ("Automatic", True), ("false", False), ("", False), (None, False)],
 )
 def test_publication_latch_accepts_only_its_two_enabled_values(value, accepted):
     environment = {**context(), "PUBLIC_RELEASE_PUBLISHING_ENABLED": value}
