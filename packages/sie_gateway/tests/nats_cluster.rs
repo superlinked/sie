@@ -1035,7 +1035,9 @@ async fn declined_work_is_not_resent() {
     let Some(streams) = ScriptedStreams::start(REQUEST_TIMEOUT).await else {
         return;
     };
-    for to_pool_stream in [Answer::Lost, Answer::Stored] {
+    // The lost answer comes last: an inbox worker waits for it, and the next
+    // request may need the same one.
+    for to_pool_stream in [Answer::Stored, Answer::Lost] {
         streams.script(|script| {
             script.copies.clear();
             script.to_pool_stream = to_pool_stream;
