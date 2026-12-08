@@ -83,7 +83,10 @@ Some steps ask one worker directly. Forward a port to each worker's pod in turn.
 With `workers.auth.enabled`, these requests need the
 [worker token](../deploy/helm/sie-cluster/README.md#worker-token): pass it as
 `api_key` to the client, or with `curl` add
-`-H "Authorization: Bearer $WORKER_TOKEN"`.
+`-H "Authorization: Bearer $WORKER_TOKEN"`. A pod with several worker containers
+(`worker-0`, `worker-1` and so on) serves each on its own port, 8080 plus the
+container's number, and a model can be on any of them. There, use the port whose
+`GET /v1/models/<model id>` returns `"loaded": true`.
 
 ## Choose where the new version loads
 
@@ -181,7 +184,9 @@ with SIEClient(GATEWAY_URL) as client:
 
 Each worker loads a version the first time it takes work for it, and that work
 waits for the load. Continue until every worker of `v2`'s pool has loaded the new
-version; the gateway's `GET /health` lists each worker's `loaded_models`:
+version. The gateway's `GET /health` lists each worker's `loaded_models`. It lists
+the workers of all pools, and `name` is the name of the worker's pod, so when `v2`
+has a pool of its own, look only at the pods of that pool:
 
 ```bash
 curl -fsS "$GATEWAY_URL/health" | jq '[.workers[] | {name, loaded: (.loaded_models | index("acme/classifier-v2") != null)}]'
@@ -357,7 +362,6 @@ target it finds there.
    from sie_sdk import SIEClient
 
    MODEL = "acme/policy"
-
    WORKER_URL = "http://localhost:8081"
 
    with SIEClient(WORKER_URL) as client:
@@ -372,6 +376,8 @@ target it finds there.
    `spam` stands for one of the model's own labels. Warm a model that generates
    text with a generation instead:
    `client.generate(MODEL, "warm-up", max_new_tokens=1, lora_adapter="policy-v8")`.
+   `extract` waits while the adapter loads. `generate` does not: it raises a
+   `ServerError` with the code `LORA_LOADING`, so repeat it after a few seconds.
 
    Send the request to each worker itself, as above. The gateway does not know
    which adapters a worker holds, so repeated requests through it can keep reaching
