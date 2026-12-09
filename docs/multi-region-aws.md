@@ -218,8 +218,16 @@ of these before you install the chart:
   kubectl label namespace sie elbv2.k8s.aws/pod-readiness-gate-inject=enabled
   ```
 
-  The gate is added when a pod is created. In an existing cluster the first
-  rollout after labelling still replaces pods that do not have it.
+  The controller adds the gate when a pod is created, and only once its
+  `TargetGroupBinding` for the Service exists. The pods of the first install can
+  therefore lack it. That does not affect later rollouts, which depend on the gate
+  of the new pods. By default, pods are also created without the gate while the
+  controller's webhook is unavailable. Before a rollout, check that the controller
+  is running. During it, check the `READINESS GATES` column for the new pods:
+
+  ```bash
+  kubectl -n sie get pods -l app.kubernetes.io/component=gateway -o wide
+  ```
 - Keep a removed gateway serving for longer than the default 10 seconds, in
   `values-common.yaml`:
 
@@ -228,6 +236,9 @@ of these before you install the chart:
     drain:
       preStopSleepSeconds: 90
   ```
+
+  Pods that are already running keep their old delay, so the rollout that
+  introduces this value can still fail some requests.
 
 Give the worker sidecars
 [their own token](../deploy/helm/sie-cluster/README.md#separate-worker-sidecar-token)

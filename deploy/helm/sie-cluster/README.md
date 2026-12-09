@@ -1319,9 +1319,14 @@ its volume. If the volumes share a zone without enough nodes, a member stays
 1. Check that the other two members are ready and hold a current replica of every
    stream. Each stream's leader lists its replicas in `/jsz?streams=true` on the
    monitoring port, `8222`.
-2. Delete the `Pending` member's volume claim and then its pod. The member starts
-   with an empty volume, in a zone that has a free node, and copies the streams.
-3. Wait until its replicas are current before you touch another member. With two
+2. Check that the claim's StorageClass has `volumeBindingMode: WaitForFirstConsumer`.
+   The new volume is then created in the zone of a node that can run the member.
+   With `Immediate` it can land in a zone without a free node again. The chart uses
+   the cluster's default class unless `nats.config.jetstream.fileStore.pvc.storageClassName`
+   names another one.
+3. Delete the `Pending` member's volume claim and then its pod. The member starts
+   with an empty volume and copies the streams.
+4. Wait until its replicas are current before you touch another member. With two
    members down the queue stops, and deleting the only current volume loses the
    queued work.
 
