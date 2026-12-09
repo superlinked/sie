@@ -1313,8 +1313,19 @@ The cluster needs three nodes that accept the NATS pods, or an autoscaler that
 can add them; until then the remaining members stay `Pending`. Members also
 prefer different zones. On an existing release whose members share a node, the
 upgrade restarts them one at a time, and each needs a free node in the zone of
-its volume. To allow members to share a node, for example on a small test
-cluster:
+its volume. If the volumes share a zone without enough nodes, a member stays
+`Pending`. With streams that have three replicas, give that member a new volume:
+
+1. Check that the other two members are ready and hold a current replica of every
+   stream. Each stream's leader lists its replicas in `/jsz?streams=true` on the
+   monitoring port, `8222`.
+2. Delete the `Pending` member's volume claim and then its pod. The member starts
+   with an empty volume, in a zone that has a free node, and copies the streams.
+3. Wait until its replicas are current before you touch another member. With two
+   members down the queue stops, and deleting the only current volume loses the
+   queued work.
+
+To allow members to share a node, for example on a small test cluster:
 
 ```yaml
 nats:
