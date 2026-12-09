@@ -1320,7 +1320,8 @@ its volume. If the volumes share a zone without enough nodes, a member stays
    stream. Each stream's leader lists its replicas in `/jsz?streams=true` on the
    monitoring port, `8222`.
 2. Check that the StorageClass of the new claim has
-   `volumeBindingMode: WaitForFirstConsumer`. That is the class named in
+   `volumeBindingMode: WaitForFirstConsumer`, and that its `allowedTopologies`, if
+   set, include a zone with a free node. That is the class named in
    `nats.config.jetstream.fileStore.pvc.storageClassName`, or the cluster's current
    default class, which can differ from the old claim's. The new volume is then
    created in the zone of a node that can run the member. With `Immediate` it can
