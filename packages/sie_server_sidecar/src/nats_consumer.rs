@@ -6,6 +6,7 @@
 //! then exposes a long-lived pull stream for the dispatcher. ACK/NAK,
 //! batching, and adaptive fetch timing live above this layer.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_nats::jetstream::consumer::pull::{Config as ConsumerConfig, Stream as PullStream};
@@ -19,6 +20,7 @@ use thiserror::Error;
 use tracing::{debug, info, warn};
 
 use crate::config::{NatsCredentials, WorkerConfig};
+use crate::sent_log::SentLog;
 use crate::subject::subjects_overlap;
 
 /// Default consumer parameters. Must match the gateway's stream creator
@@ -179,35 +181,53 @@ pub const WORKER_INBOX_PREFIX: &str = "_INBOX_WORKER";
 
 /// How often an idle connection sends a PING. `async-nats` drops the
 /// connection at the third interval in a row without any server traffic, so a
-/// server that vanished without closing the connection is noticed after 6 s.
-const PING_INTERVAL: Duration = Duration::from_secs(2);
+/// server that vanished without closing the connection is noticed after 3 s.
+pub(crate) const PING_INTERVAL: Duration = Duration::from_secs(1);
+/// Limit for one connection attempt. A Service can still name the address of a
+/// server that is gone, and nothing answers there.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+/// Limit for the second attempt at startup, after which the sidecar gives up.
+const LAST_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Connect to NATS and return a JetStream context.
+/// Connect to NATS and return a JetStream context. `sent` learns when the
+/// connection is lost and restored.
 pub async fn connect(
     nats_url: &str,
     credentials: Option<&NatsCredentials>,
+    sent: Arc<SentLog>,
 ) -> Result<(async_nats::Client, JsContext), NatsSetupError> {
     let mut options = async_nats::ConnectOptions::new()
         .custom_inbox_prefix(WORKER_INBOX_PREFIX)
+        .connection_timeout(CONNECT_TIMEOUT)
         .ping_interval(PING_INTERVAL)
-        .event_callback(|event| async move {
-            match event {
-                async_nats::Event::ServerError(error) => {
-                    warn!(error = %error, "NATS server error");
+        .event_callback(move |event| {
+            sent.observe(&event);
+            async move {
+                match event {
+                    async_nats::Event::ServerError(error) => {
+                        warn!(error = %error, "NATS server error");
+                    }
+                    async_nats::Event::ClientError(error) => {
+                        warn!(error = %error, "NATS client error");
+                    }
+                    other => info!(event = %other, "NATS event"),
                 }
-                async_nats::Event::ClientError(error) => {
-                    warn!(error = %error, "NATS client error");
-                }
-                other => info!(event = %other, "NATS event"),
             }
         });
     if let Some(credentials) = credentials {
         options = options.user_and_password(credentials.user.clone(), credentials.password.clone());
     }
-    let client = options
-        .connect(nats_url)
-        .await
-        .map_err(|source| NatsSetupError::Connect { source })?;
+    let client = match options.clone().connect(nats_url).await {
+        Ok(client) => client,
+        Err(error) => {
+            warn!(error = %error, "first NATS connection attempt failed");
+            options
+                .connection_timeout(LAST_CONNECT_TIMEOUT)
+                .connect(nats_url)
+                .await
+                .map_err(|source| NatsSetupError::Connect { source })?
+        }
+    };
     let js = async_nats::jetstream::new(client.clone());
     Ok((client, js))
 }
@@ -867,6 +887,17 @@ async fn ensure_stream_and_consumer_inner(
     Ok(consumer)
 }
 
+/// How often the consumer leader writes to a pull request that has no messages.
+/// The server refuses a value above half of the request's expiry.
+fn pull_heartbeat(expires: Duration) -> Duration {
+    (expires / 2).min(Duration::from_millis(500))
+}
+
+/// Silence after which [`PullStream`] reports a missing heartbeat.
+pub(crate) fn pull_silence(expires: Duration) -> Duration {
+    pull_heartbeat(expires) * 2
+}
+
 /// Lightweight wrapper around a pull consumer stream.
 pub struct NatsConsumer {
     consumer: PullConsumer,
@@ -898,6 +929,7 @@ impl NatsConsumer {
             .stream()
             .max_messages_per_batch(batch)
             .expires(expires)
+            .heartbeat(pull_heartbeat(expires))
             .messages()
             .await?;
         Ok(stream)

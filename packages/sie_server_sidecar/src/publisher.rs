@@ -2,8 +2,10 @@
 //! gateway's reply subject.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
-use async_nats::Client;
+use async_nats::{Client, Subject};
+use bytes::Bytes;
 use half::f16;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -19,6 +21,7 @@ use crate::output::{
     build_multivector_payload_with_dtype_and_item_id, build_score_payload,
     build_sparse_payload_with_item_id, l2_normalize_in_place, ShapeError,
 };
+use crate::sent_log::SentLog;
 use crate::work_types::WorkResult;
 
 #[derive(Debug, Error)]
@@ -287,17 +290,47 @@ pub struct PublishResultContext<'a> {
 
 pub struct WorkPublisher {
     client: Client,
+    sent: Arc<SentLog>,
     worker_id: String,
     telemetry: SidecarTelemetry,
 }
 
 impl WorkPublisher {
-    pub fn new(client: Client, worker_id: impl Into<String>, telemetry: SidecarTelemetry) -> Self {
+    pub fn new(
+        client: Client,
+        sent: Arc<SentLog>,
+        worker_id: impl Into<String>,
+        telemetry: SidecarTelemetry,
+    ) -> Self {
         Self {
             client,
+            sent,
             worker_id: worker_id.into(),
             telemetry,
         }
+    }
+
+    async fn publish_recorded(
+        &self,
+        subject: Subject,
+        payload: Vec<u8>,
+    ) -> Result<(), async_nats::PublishError> {
+        let allocated = payload.capacity();
+        let payload = Bytes::from(payload);
+        self.sent
+            .record(subject.clone(), payload.clone(), allocated);
+        self.client.publish(subject, payload).await
+    }
+
+    /// After each reconnect, repeat the results that a gateway may have missed.
+    pub async fn repeat_results(&self) {
+        self.sent
+            .repeat(|subject, payload| async move {
+                if let Err(error) = self.client.publish(subject, payload).await {
+                    warn!(error = %error, "failed to repeat a result after a NATS reconnect");
+                }
+            })
+            .await;
     }
 
     pub fn worker_id(&self) -> &str {
@@ -374,11 +407,7 @@ impl WorkPublisher {
                 } else {
                     ResultTransportMode::Single
                 };
-                match self
-                    .client
-                    .publish(reply_subject.to_string(), bytes.into())
-                    .await
-                {
+                match self.publish_recorded(reply_subject.into(), bytes).await {
                     Ok(()) => self
                         .telemetry
                         .result_transport_completed(mode, ResultTransportOutcome::Published),
@@ -423,11 +452,10 @@ impl WorkPublisher {
                     // deliberately leaves the JetStream item unacked so the
                     // whole transfer is retried.
                     let envelope_bytes = bytes.len();
-                    match self
-                        .client
-                        .publish(reply_subject.to_string(), bytes.into())
-                        .await
-                    {
+                    // Not recorded: only small results are repeated.
+                    let subject = reply_subject.to_string();
+                    let published = self.client.publish(subject, bytes.into()).await;
+                    match published {
                         Ok(()) => {
                             self.telemetry.result_chunk_published(envelope_bytes);
                         }

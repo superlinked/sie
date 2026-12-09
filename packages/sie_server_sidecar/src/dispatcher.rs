@@ -7831,6 +7831,7 @@ mod tests {
         let telemetry = crate::observability::metrics::SidecarTelemetry::default();
         let publisher = Arc::new(WorkPublisher::new(
             client.clone(),
+            Default::default(),
             "worker-test",
             telemetry.clone(),
         ));

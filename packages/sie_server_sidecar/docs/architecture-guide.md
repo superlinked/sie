@@ -203,6 +203,16 @@ subject tokens by the gateway and sidecar helpers.
 
 The sidecar creates one long-lived async-nats pull stream for pool work. A slow
 reconciler re-ensures stream and durable metadata outside the fetch loop.
+Its pull requests expire after 200 ms, and the consumer leader sends a heartbeat
+every 100 ms while it has no work. After 2 s without either, or when no leader is
+subscribed, the sidecar builds a new stream, because the requests were lost with
+the old leader. It waits 100 ms before that, doubling to 1 s.
+
+The short expiry limits how much work goes to a lost connection (see below), and
+it costs about 15 small messages per second for each pull loop. With 200 idle
+loops on 50 consumers, each of three local NATS servers used about 22% of a CPU
+core, against 2.5% with an expiry of 5 s. `SIE_NATS_PULL_EXPIRES_S` sets a longer
+one in whole seconds (1 to 29), with a heartbeat every 500 ms.
 
 The sidecar also creates and polls the worker-specific direct-dispatch stream.
 Generation uses that stream for HRW placement; capped logical batch pools use it
@@ -258,6 +268,41 @@ worker's behalf past its publish permissions, the sidecar drops cancel
 signals that carry a reply subject or a `Nats-` header, and drops (ACKs) work
 that carries a `Nats-` header other than the gateway's `Nats-Msg-Id`. A
 subject transform on the pool stream still adds work without such a header.
+
+A NATS server that vanishes without closing the connection is noticed after 3 s
+(a PING every second, dropped at the third without an answer). Results and ACKs
+written in that time are lost. The sidecar therefore repeats the encode, score,
+and extract results from 4 s before the disconnect to 4 s after the reconnect.
+It does so in 8 rounds, the first at once and the last 30 s or more after the
+reconnect, because a gateway that used the same server may return later than the
+sidecar. NATS does not tell when it has: for over a minute the other servers
+still accept messages for the subscription that the lost server held. The gateway
+keeps the first result of an item and ignores copies.
+
+Many sidecars reconnect together when a NATS server restarts, so the copies are
+bounded. Otherwise they could overload a gateway's connection, and the server
+would close it. Each sidecar:
+
+- repeats only results of at most 64 KiB, and at most 4 MiB in a round, the newest
+  ones;
+- sends copies at no more than 1 MiB per second, counting each one as at least
+  1 KiB, and adds a random delay to each round;
+- stops repeating a result 45 s after it was first sent, also when the connection
+  is replaced again.
+
+Lost ACKs are not repeated. Without a confirmation that the gateway has the
+result, JetStream must still be able to redeliver the item, so it runs again
+after `ack_wait` (30 s). Not covered:
+
+- Work that the consumer leader delivered to the lost connection before the pull
+  requests expired. JetStream redelivers it after `ack_wait`.
+- Generation chunks. The gateway's architecture guide describes what a lost one
+  causes.
+- Results above these bounds. If the ACK was lost too, JetStream redelivers the
+  item. A result sent after the sidecar's reconnect to a gateway that is still
+  disconnected is lost, and its request ends in `504`. Upgrade the gateways before
+  the sidecars, because older gateways take longer to reconnect.
+- Results published while only the gateway is disconnected.
 
 On the generation path the sidecar publishes a backend `publish` event only
 when its reply subject equals the work item's `reply_subject`. The backend

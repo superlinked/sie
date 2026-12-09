@@ -230,9 +230,13 @@ async fn sidecar_replaces_a_connection_whose_server_vanished() {
         return;
     };
     let proxy = ServiceProxy::start(&nats.url).await;
-    let (worker, _) = nats_consumer::connect(&proxy.url, Some(&worker_credentials(&nats)))
-        .await
-        .expect("connect as sie-worker");
+    let (worker, _) = nats_consumer::connect(
+        &proxy.url,
+        Some(&worker_credentials(&nats)),
+        Default::default(),
+    )
+    .await
+    .expect("connect as sie-worker");
     let mut cancels = worker.subscribe("cancel.>").await.expect("subscribe");
     worker.flush().await.expect("worker flush");
     let gateway = connect_as(&nats.url, "sie-gateway", &nats.passwords.gateway).await;
@@ -276,9 +280,13 @@ async fn worker_user_consumes_work_and_returns_results() {
         return;
     };
     let config = worker_config(&nats);
-    let (worker, js) = nats_consumer::connect(&nats.url, config.nats_credentials.as_ref())
-        .await
-        .expect("connect as sie-worker");
+    let (worker, js) = nats_consumer::connect(
+        &nats.url,
+        config.nats_credentials.as_ref(),
+        Default::default(),
+    )
+    .await
+    .expect("connect as sie-worker");
     let consumer = nats_consumer::ensure_stream_and_consumer(&js, &config)
         .await
         .expect("the worker user provisions its pool stream and consumer");
@@ -326,9 +334,13 @@ async fn worker_user_is_refused_outside_its_subjects() {
         return;
     };
     let config = worker_config(&nats);
-    let (worker, js) = nats_consumer::connect(&nats.url, config.nats_credentials.as_ref())
-        .await
-        .expect("connect as sie-worker");
+    let (worker, js) = nats_consumer::connect(
+        &nats.url,
+        config.nats_credentials.as_ref(),
+        Default::default(),
+    )
+    .await
+    .expect("connect as sie-worker");
     nats_consumer::ensure_stream_and_consumer(&js, &config)
         .await
         .expect("pool stream");
@@ -357,10 +369,14 @@ async fn worker_user_is_refused_outside_its_subjects() {
         .publish("cancel.gateway-auth-test.req-1", "".into())
         .await
         .expect("publish is sent");
-    let other_worker = nats_consumer::connect(&nats.url, Some(&worker_credentials(&nats)))
-        .await
-        .expect("second worker")
-        .0;
+    let other_worker = nats_consumer::connect(
+        &nats.url,
+        Some(&worker_credentials(&nats)),
+        Default::default(),
+    )
+    .await
+    .expect("second worker")
+    .0;
     other_worker
         .publish("_INBOX.gateway-auth-test.req-2", "result".into())
         .await
@@ -408,9 +424,13 @@ async fn deliveries_the_server_makes_for_a_worker_are_recognised() {
         return;
     };
     let config = worker_config(&nats);
-    let (worker, js) = nats_consumer::connect(&nats.url, config.nats_credentials.as_ref())
-        .await
-        .expect("connect as sie-worker");
+    let (worker, js) = nats_consumer::connect(
+        &nats.url,
+        config.nats_credentials.as_ref(),
+        Default::default(),
+    )
+    .await
+    .expect("connect as sie-worker");
     let consumer = nats_consumer::ensure_stream_and_consumer(&js, &config)
         .await
         .expect("pool stream");

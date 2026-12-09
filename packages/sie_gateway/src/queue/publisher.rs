@@ -26,7 +26,7 @@ use super::keyed_worker_pool::{KeyedWorkerPool, ShardKeyed};
 use super::lane_admission::{LaneAdmissionControl, LaneAdmissionOutcome, LaneKey, LaneReservation};
 use super::payload_store::PayloadStore;
 use super::publish_retry::{
-    may_resend, Delivery, DeliveryOwner, PublishRetrier, Resend, UnconfirmedItem,
+    may_resend, Delivery, DeliveryOwner, PublishRetrier, Resend, UnconfirmedItem, FIRST_ACK_WAIT,
 };
 use super::stream_durability;
 use super::streaming::{
@@ -1768,6 +1768,7 @@ pub(super) struct PendingAcks {
     context: &'static str,
     missing: FuturesUnordered<BoxFuture<'static, PublishAckOutcome>>,
     received: PublishAcks,
+    delivery: Option<Arc<Delivery>>,
 }
 
 impl PendingAcks {
@@ -1777,7 +1778,13 @@ impl PendingAcks {
             context,
             missing: FuturesUnordered::new(),
             received: PublishAcks::default(),
+            delivery: None,
         }
+    }
+
+    /// Mark each item that is confirmed from now on as delivered.
+    pub(super) fn report_to(&mut self, delivery: Arc<Delivery>) {
+        self.delivery = Some(delivery);
     }
 
     fn push(&mut self, index: usize, ack: PublishAckFuture) {
@@ -1810,6 +1817,9 @@ impl PendingAcks {
             Ok(_) => {
                 telemetry::record_queue_event(QueueEvent::PublishAck, QueueEventOutcome::Success);
                 self.received.confirmed.push(index);
+                if let Some(delivery) = &self.delivery {
+                    delivery.mark_delivered(index);
+                }
             }
             Err(error) => {
                 telemetry::record_queue_event(QueueEvent::PublishAck, QueueEventOutcome::AckError);
@@ -1822,6 +1832,25 @@ impl PendingAcks {
                 self.received.record_error(&error);
             }
         }
+    }
+
+    /// Wait up to `timeout`, and keep the acknowledgements that are still
+    /// missing.
+    async fn settle(&mut self, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while let Ok(Some(outcome)) = tokio::time::timeout_at(deadline, self.missing.next()).await {
+            self.record(outcome);
+        }
+    }
+
+    /// Wait until every missing acknowledgement has arrived or timed out.
+    /// Returns how many items were confirmed.
+    pub(super) async fn drain(&mut self) -> usize {
+        let confirmed = self.received.confirmed.len();
+        while let Some(outcome) = self.missing.next().await {
+            self.record(outcome);
+        }
+        self.received.confirmed.len() - confirmed
     }
 
     /// Wait up to `timeout` for the acknowledgements that are still missing.
@@ -1877,7 +1906,7 @@ fn publish_ack_error(context: &'static str, error: &str) -> String {
 }
 
 fn monitor_publish_acks(
-    acks: PendingAcks,
+    mut acks: PendingAcks,
     items: Vec<PublishedWorkItem>,
     resend: Option<Resend>,
 ) -> DispatchDurability {
@@ -1885,12 +1914,27 @@ fn monitor_publish_acks(
     let items = if resend.is_some() { items } else { Vec::new() };
     DispatchDurability::from_future(async move {
         let (request_id, context) = (acks.request_id.clone(), acks.context);
-        let collected = acks.finish(PUBLISH_ACK_COMPLETION_TIMEOUT).await;
-        let Some(error) = &collected.first_error else {
-            return Ok(());
+        let Some(mut resend) = resend else {
+            return acks.confirm().await;
         };
-        let error = publish_ack_error(context, error);
-        let confirmed: HashSet<usize> = collected.confirmed.into_iter().collect();
+        let wait = if resend.has_fallback {
+            PUBLISH_ACK_COMPLETION_TIMEOUT
+        } else {
+            FIRST_ACK_WAIT
+        };
+        tokio::select! {
+            () = acks.settle(wait) => {}
+            Ok(()) = resend.reconnects.changed() => {}
+        }
+        let overdue = acks.missing.len();
+        let collected = &acks.received;
+        let error = match &collected.first_error {
+            Some(error) => error.clone(),
+            None if overdue == 0 => return Ok(()),
+            None => format!("{overdue} acknowledgements are missing"),
+        };
+        let error = publish_ack_error(context, &error);
+        let confirmed: HashSet<usize> = collected.confirmed.iter().copied().collect();
         // `None` if one of them has no id, because it cannot be resent.
         let unconfirmed: Option<Vec<_>> = items
             .into_iter()
@@ -1903,11 +1947,13 @@ fn monitor_publish_acks(
                 })
             })
             .collect();
-        match (resend, unconfirmed) {
-            (Some(resend), Some(unconfirmed)) if !collected.refused => {
-                resend.run(&request_id, context, unconfirmed, error).await
+        match unconfirmed {
+            Some(unconfirmed) if !collected.refused => {
+                resend
+                    .run(&request_id, context, unconfirmed, acks, error)
+                    .await
             }
-            _ => Err(error),
+            _ => acks.confirm().await,
         }
     })
 }
@@ -4802,6 +4848,8 @@ impl WorkPublisher {
             subject,
             delivery,
             first_publish,
+            has_fallback: matches!(target, PublishTarget::Worker { .. }),
+            reconnects: retrier.reconnects(),
             _retained: retained,
         })
     }
@@ -5077,8 +5125,9 @@ impl WorkPublisher {
         }
     }
 
-    /// Start the inbox subscription for result collection.
-    /// Aborts the previous inbox loop if one exists (prevents duplicates on NATS reconnect).
+    /// Start the inbox subscription for result collection, unless it is
+    /// running. The client restores a running one after a reconnect; replacing
+    /// it would drop the results it has received but not yet handled.
     pub async fn start_inbox_subscription(
         self: &Arc<Self>,
         client: &async_nats::Client,
@@ -5097,6 +5146,14 @@ impl WorkPublisher {
         self.inbox_pool().await;
         self.cleanup_pool().await;
 
+        let mut handle_guard = self.inbox_handle.lock().await;
+        if handle_guard
+            .as_ref()
+            .is_some_and(|inbox| !inbox.is_finished())
+        {
+            return Ok(());
+        }
+
         let inbox_subject = format!("_INBOX.{}.>", self.router_id);
 
         let subscriber = client
@@ -5105,17 +5162,9 @@ impl WorkPublisher {
             .map_err(|e| format!("subscribe inbox: {}", e))?;
 
         let publisher = Arc::clone(self);
-        let new_handle = tokio::spawn(async move {
+        *handle_guard = Some(tokio::spawn(async move {
             publisher.handle_inbox(subscriber).await;
-        });
-
-        // Abort previous inbox loop before storing the new handle
-        let mut handle_guard = self.inbox_handle.lock().await;
-        if let Some(old_handle) = handle_guard.take() {
-            old_handle.abort();
-            debug!("aborted previous inbox subscription");
-        }
-        *handle_guard = Some(new_handle);
+        }));
 
         info!(subject = %inbox_subject, "inbox subscription started");
         Ok(())

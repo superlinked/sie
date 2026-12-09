@@ -36,6 +36,7 @@ pub mod publisher;
 pub mod readiness;
 pub mod runtime_state;
 pub mod scheduler;
+pub mod sent_log;
 pub mod shutdown;
 pub mod subject;
 pub mod tokenize;
@@ -47,6 +48,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use async_nats::jetstream::consumer::pull::MessagesErrorKind;
 use futures_util::StreamExt;
 use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
@@ -65,14 +67,16 @@ use crate::latency::{FetchExpiryController, LatencyTracker};
 use crate::log_util::ErrChain;
 use crate::nats_consumer::{
     connect, ensure_admission_stream_and_consumer, ensure_authority_stream_and_consumer,
-    ensure_stream_and_consumer, ensure_worker_stream_and_consumer, reconcile_stream_and_consumer,
-    reconcile_worker_stream_and_consumer, work_cancel_tombstone_ttl, NatsConsumer, NatsSetupError,
+    ensure_stream_and_consumer, ensure_worker_stream_and_consumer, pull_silence,
+    reconcile_stream_and_consumer, reconcile_worker_stream_and_consumer, work_cancel_tombstone_ttl,
+    NatsConsumer, NatsSetupError,
 };
 use crate::payload_store::{create_payload_store, with_telemetry as payload_store_with_telemetry};
 use crate::pool_admission::PoolAdmissionGate;
 use crate::publisher::WorkPublisher;
 use crate::readiness::Readiness;
 use crate::runtime_state::RuntimeState;
+use crate::sent_log::SentLog;
 use crate::shutdown::Shutdown;
 use crate::tokenize::TokenizerRegistry;
 
@@ -92,22 +96,36 @@ pub(crate) fn fetch_batch_size() -> usize {
         .unwrap_or(64)
 }
 
+const DEFAULT_PULL_EXPIRES: Duration = Duration::from_millis(200);
+/// Less than `ack_wait` (30 s).
+const MAX_PULL_EXPIRES_SECS: u64 = 29;
+
 /// Server-side pull-request expiry. When async-nats opens a pull
 /// subscription it asks the server to send up to `fetch_batch_size()`
 /// messages or wait this long before replying with a `408 TIMEOUT`. The
 /// stream auto-issues the next pull; this is not the dispatcher batch
 /// size nor the client-side coalesce quantum.
 ///
-/// Must stay strictly less than `ack_wait` (30 s) so a stuck stream
-/// surfaces as a heartbeat/timeout error instead of silently blocking
-/// redelivery. Override with `SIE_NATS_PULL_EXPIRES_S` (default 5).
+/// Until it expires, the consumer leader keeps delivering to a worker whose own
+/// NATS server has vanished, and those items wait for `ack_wait` (30 s). Keep it
+/// short. A longer one saves the NATS servers work for idle workers: each pull
+/// loop costs about 15 small messages per second at 200 ms. Override with
+/// `SIE_NATS_PULL_EXPIRES_S` (1 to 29, default: 200 ms).
 pub(crate) fn pull_stream_expires() -> Duration {
-    let secs = std::env::var("SIE_NATS_PULL_EXPIRES_S")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&n| n > 0 && n < 30)
-        .unwrap_or(5);
-    Duration::from_secs(secs)
+    static CACHED: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let Ok(raw) = std::env::var("SIE_NATS_PULL_EXPIRES_S") else {
+            return DEFAULT_PULL_EXPIRES;
+        };
+        let secs = raw.parse::<u64>().ok().filter(|&secs| secs > 0);
+        let expires = secs.map_or(DEFAULT_PULL_EXPIRES, |secs| {
+            Duration::from_secs(secs.min(MAX_PULL_EXPIRES_SECS))
+        });
+        if secs.is_none_or(|secs| secs > MAX_PULL_EXPIRES_SECS) {
+            warn!(value = %raw, used = ?expires, "SIE_NATS_PULL_EXPIRES_S must be a whole number from 1 to 29");
+        }
+        expires
+    })
 }
 
 const NATS_CONSUMER_RECONCILE_INTERVAL_ENV: &str = "SIE_NATS_CONSUMER_RECONCILE_INTERVAL_MS";
@@ -370,9 +388,14 @@ pub async fn run(config: WorkerConfig) -> anyhow::Result<()> {
         .nats_url
         .as_deref()
         .context("SIE_NATS_URL is required for the NATS ingest mode")?;
-    let (nats_client, jetstream) = connect(nats_url, config.nats_credentials.as_ref())
-        .await
-        .context("connect NATS")?;
+    let sent = Arc::new(SentLog::default());
+    let (nats_client, jetstream) = connect(
+        nats_url,
+        config.nats_credentials.as_ref(),
+        Arc::clone(&sent),
+    )
+    .await
+    .context("connect NATS")?;
     info!(
         nats = %crate::config::redact_url_userinfo(nats_url),
         user = config.nats_credentials.as_ref().map_or("", |c| c.user.as_str()),
@@ -400,9 +423,14 @@ pub async fn run(config: WorkerConfig) -> anyhow::Result<()> {
     // --- Publisher
     let publisher = Arc::new(WorkPublisher::new(
         nats_client.clone(),
+        sent,
         &config.worker_id,
         runtime_state.telemetry.clone(),
     ));
+    let repeat_handle = {
+        let publisher = Arc::clone(&publisher);
+        tokio::spawn(async move { publisher.repeat_results().await })
+    };
 
     // --- Adaptive fetch / latency tracker (shared across dispatcher + loop).
     // 200-sample window, 10-sample warm-up before p50 is reported.
@@ -780,6 +808,7 @@ pub async fn run(config: WorkerConfig) -> anyhow::Result<()> {
         debug!("NATS client flushed");
     }
 
+    repeat_handle.abort();
     probe_handle.abort();
     info!("sie-server-sidecar shutdown complete");
     Ok(())
@@ -1865,6 +1894,60 @@ async fn build_pull_stream(
     }
 }
 
+const MIN_LEADER_RETRY_DELAY: Duration = Duration::from_millis(100);
+const MAX_LEADER_RETRY_DELAY: Duration = Duration::from_secs(1);
+/// Rebuilding while the leader is only slow leaves the messages it still sends
+/// to the old stream waiting for `ack_wait`.
+const LEADER_SILENCE: Duration = Duration::from_secs(2);
+
+/// Tells when the server that held the pull requests is gone. They are lost
+/// with it, and async-nats would renew them only 5 s after their expiry.
+struct PullSilence {
+    /// How long a poll lasts that ends with a missing heartbeat.
+    timeout: Duration,
+    silent: Duration,
+    retry_delay: Duration,
+}
+
+impl PullSilence {
+    fn new(pull_expires: Duration) -> Self {
+        Self {
+            timeout: pull_silence(pull_expires),
+            silent: Duration::ZERO,
+            retry_delay: MIN_LEADER_RETRY_DELAY,
+        }
+    }
+
+    /// The leader answered.
+    fn reset(&mut self) {
+        *self = Self {
+            silent: Duration::ZERO,
+            retry_delay: MIN_LEADER_RETRY_DELAY,
+            ..*self
+        };
+    }
+
+    /// How long to wait before the stream is rebuilt without a leader.
+    fn next_retry_delay(&mut self) -> Duration {
+        self.silent = Duration::ZERO;
+        let delay = self.retry_delay;
+        self.retry_delay = (delay * 2).min(MAX_LEADER_RETRY_DELAY);
+        delay
+    }
+
+    /// `polled` is how long the failed poll lasted. One shorter than the timeout
+    /// reports a timer that ran while nobody polled, and messages may be waiting
+    /// in the stream.
+    fn leader_is_gone(&mut self, error: MessagesErrorKind, polled: Duration) -> bool {
+        match error {
+            MessagesErrorKind::NoResponders => return true,
+            MessagesErrorKind::MissingHeartbeat if polled >= self.timeout => self.silent += polled,
+            _ => self.reset(),
+        }
+        self.silent >= LEADER_SILENCE
+    }
+}
+
 async fn acquire_pull_admission_permit(
     permits: &Arc<Semaphore>,
     shutdown: &Arc<Shutdown>,
@@ -1897,10 +1980,11 @@ async fn acquire_pull_admission_permit(
 /// the gateway.
 ///
 /// So: keep one stream open while the worker is admitted to its pool, poll it
-/// continuously, and only rebuild on terminal (`None`) stream death or after a
-/// pool-admission pause. The stream expire inside `pull_stream_expires()`
-/// governs per-pull-request server-side lifetime (default 5 s -> a no-data
-/// `408` every 5 s when idle) and is invisible to callers — `poll_next` handles
+/// continuously, and only rebuild on terminal (`None`) stream death, when the
+/// consumer leader is gone (see [`PullSilence`]), or after a pool-admission
+/// pause. The stream expire inside `pull_stream_expires()`
+/// governs per-pull-request server-side lifetime (default 200 ms -> a no-data
+/// `408` five times a second when idle) and is invisible to callers — `poll_next` handles
 /// the refill.
 ///
 /// # Batching
@@ -1942,7 +2026,7 @@ async fn run_pull_loop(
 
     info!(
         fetch_batch,
-        pull_expires_s = pull_expires.as_secs(),
+        pull_expires_ms = pull_expires.as_millis() as u64,
         quantum_min_ms = fetch_ctrl.min.as_millis() as u64,
         quantum_max_ms = fetch_ctrl.max.as_millis() as u64,
         inflight_cap,
@@ -1952,6 +2036,7 @@ async fn run_pull_loop(
     );
 
     let mut stream: Option<async_nats::jetstream::consumer::pull::Stream> = None;
+    let mut silence = PullSilence::new(pull_expires);
 
     'outer: loop {
         if let Some(gate) = pool_admission.as_ref() {
@@ -1994,13 +2079,23 @@ async fn run_pull_loop(
         else {
             break 'outer;
         };
+        let polled = Instant::now();
         let first = tokio::select! {
             biased;
             _ = shutdown.wait() => break 'outer,
             next = stream.as_mut().expect("pull stream is initialized").next() => next,
+            // async-nats stops its heartbeat timer when a heartbeat arrives, and
+            // starts it again only with the next poll.
+            _ = sleep(silence.timeout * 2) => {
+                silence.reset();
+                continue 'outer;
+            }
         };
         let first_msg = match first {
-            Some(Ok(msg)) => QueuedMessage::new(msg, Some(first_permit)),
+            Some(Ok(msg)) => {
+                silence.reset();
+                QueuedMessage::new(msg, Some(first_permit))
+            }
             Some(Err(e)) => {
                 // Recoverable per-poll errors (server TIMEOUT 408, missed
                 // heartbeat, etc.) surface here. The underlying Stream is
@@ -2012,6 +2107,15 @@ async fn run_pull_loop(
                     .telemetry
                     .nats_operation("fetch", "error", "transport", 1);
                 drop(first_permit);
+                if silence.leader_is_gone(e.kind(), polled.elapsed()) {
+                    info!(error = %e, "no consumer leader answers; rebuilding the pull stream");
+                    stream = None;
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.wait() => break 'outer,
+                        _ = sleep(silence.next_retry_delay()) => {}
+                    }
+                }
                 continue 'outer;
             }
             None => {
@@ -2159,6 +2263,32 @@ async fn run_pull_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_continuous_silence_means_that_the_consumer_leader_is_gone() {
+        use MessagesErrorKind::{MissingHeartbeat, NoResponders, Other};
+        for (expires, polls) in [(DEFAULT_PULL_EXPIRES, 10), (Duration::from_secs(5), 2)] {
+            let mut silence = PullSilence::new(expires);
+            let timeout = pull_silence(expires);
+            // A timer that ran while the loop waited for capacity.
+            for _ in 0..20 {
+                assert!(!silence.leader_is_gone(MissingHeartbeat, Duration::ZERO));
+            }
+            for _ in 1..polls {
+                assert!(!silence.leader_is_gone(MissingHeartbeat, timeout));
+            }
+            assert!(!silence.leader_is_gone(Other, timeout), "it answered");
+            for _ in 1..polls {
+                assert!(!silence.leader_is_gone(MissingHeartbeat, timeout));
+            }
+            assert!(silence.leader_is_gone(MissingHeartbeat, timeout));
+            assert_eq!(silence.next_retry_delay(), MIN_LEADER_RETRY_DELAY);
+            assert!(silence.leader_is_gone(NoResponders, Duration::ZERO));
+            assert_eq!(silence.next_retry_delay(), MIN_LEADER_RETRY_DELAY * 2);
+            silence.reset();
+            assert_eq!(silence.next_retry_delay(), MIN_LEADER_RETRY_DELAY);
+        }
+    }
 
     fn failed_at(models: Vec<String>, age: Duration) -> ChildPingRound {
         ChildPingRound::Failed(Some(ChildLoadingSnapshot { models, age }))

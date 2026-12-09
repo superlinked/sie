@@ -39,9 +39,12 @@ const LOST_REQUEST: usize = REQUESTS_BEFORE_LOSS + 10;
 
 /// Work is resent only to a stream that is clearly older than the work.
 const STREAM_AGE: Duration = Duration::from_secs(6);
-/// After the first acknowledgement times out (5 s) and before the gateway has
-/// replaced its connection (8 s).
-const FALLBACK_DELAY: Duration = Duration::from_millis(6500);
+/// After the gateway has replaced its connection (3 s) and resent the work, and
+/// before the first acknowledgement times out (5 s).
+const FALLBACK_DELAY: Duration = Duration::from_secs(4);
+/// Noticing that a server vanished takes 3 s. The rest is for sending the work
+/// that is waiting by then.
+const VANISHED_SERVER_WAIT: Duration = Duration::from_secs(4);
 
 /// A running `nats-server`, stopped on drop.
 struct Server(Child);
@@ -428,12 +431,12 @@ async fn stored_request_ids(context: &jetstream::Context, stream: &str) -> HashS
 }
 
 /// Publish at a steady rate and run `lose` after a second. Every request must
-/// be confirmed. Returns the request ids, in order.
+/// be confirmed. Returns the request ids, in order, and the longest wait.
 async fn publish_through_a_loss(
     publisher: &Arc<WorkPublisher>,
     target: PublishTarget,
     lose: impl FnOnce(),
-) -> Vec<String> {
+) -> (Vec<String>, Duration) {
     tokio::time::sleep(STREAM_AGE).await;
     let mut lose = Some(lose);
     let mut ticks = tokio::time::interval(REQUEST_INTERVAL);
@@ -463,13 +466,12 @@ async fn publish_through_a_loss(
     );
     let (.., waited) = &requests[LOST_REQUEST];
     assert!(
-        *waited > Duration::from_secs(4),
+        *waited > Duration::from_secs(1),
         "nothing was lost: a request sent after the loss was confirmed in {waited:?}"
     );
-    requests
-        .into_iter()
-        .filter_map(|(_, _, id, _)| id)
-        .collect()
+    let longest = requests.iter().map(|(.., waited)| *waited).max();
+    let request_ids = requests.into_iter().filter_map(|(_, _, id, _)| id);
+    (request_ids.collect(), longest.expect("requests"))
 }
 
 async fn assert_stored_once(context: &jetstream::Context, stream: &str, request_ids: &[String]) {
@@ -493,8 +495,28 @@ async fn work_survives_the_loss_of_the_server_that_leads_its_stream() {
     let proxy = ServiceProxy::start(&cluster).await;
     let (_manager, publisher) = start_publisher(&proxy.url, 3).await;
 
-    let request_ids = publish_through_a_loss(&publisher, pool_target(), || cluster.freeze(0)).await;
+    let (request_ids, _) =
+        publish_through_a_loss(&publisher, pool_target(), || cluster.freeze(0)).await;
 
+    assert_stored_once(&observer, POOL_STREAM, &request_ids).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_waits_only_until_a_vanished_server_is_noticed() {
+    let Some(cluster) = Cluster::start().await else {
+        return;
+    };
+    let observer = cluster.connect(1).await;
+    create_stream(&observer, POOL_STREAM, "sie.work.default.*.*.*", 3).await;
+    // Without an election, whose length is up to the servers.
+    move_leader(&observer, POOL_STREAM, 1).await;
+    let proxy = ServiceProxy::start(&cluster).await;
+    let (_manager, publisher) = start_publisher(&proxy.url, 3).await;
+
+    let (request_ids, longest) =
+        publish_through_a_loss(&publisher, pool_target(), || cluster.freeze(0)).await;
+
+    assert!(longest < VANISHED_SERVER_WAIT, "a request took {longest:?}");
     assert_stored_once(&observer, POOL_STREAM, &request_ids).await;
 }
 
@@ -508,7 +530,9 @@ async fn work_whose_acknowledgement_was_lost_is_not_stored_twice() {
     create_stream(&observer, WORKER_STREAM, "sie.work.*.*.*.*.w1", 3).await;
     let proxy = ServiceProxy::start(&cluster).await;
     let (_manager, publisher) = start_publisher(&proxy.url, 3).await;
-    let request_ids = publish_through_a_loss(&publisher, worker_target(), || proxy.mute()).await;
+    let (request_ids, longest) =
+        publish_through_a_loss(&publisher, worker_target(), || proxy.mute()).await;
+    assert!(longest < VANISHED_SERVER_WAIT, "a request took {longest:?}");
 
     assert_stored_once(&observer, WORKER_STREAM, &request_ids).await;
     // The pool stream cannot recognise an item of the worker's stream, so the
@@ -648,8 +672,11 @@ async fn large_requests_do_not_block_each_other_when_they_are_resent() {
     assert_two_large_requests_are_stored_once(requests, &observer).await;
 }
 
-/// How long the gateway waits for an acknowledgement from a scripted stream.
-const SCRIPTED_ACK_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long the gateway accepts an acknowledgement from a scripted stream.
+const SCRIPTED_ACK_TIMEOUT: Duration = Duration::from_secs(3);
+/// When the gateway asks whether it can send unacknowledged work again.
+const FIRST_ACK_WAIT: Duration = Duration::from_secs(1);
+const LATE_ACK: Duration = Duration::from_secs(2);
 
 const LONG_AGO: &str = "2026-01-01T00:00:00Z";
 const DEFAULT_WINDOW: Duration = Duration::from_secs(120);
@@ -657,6 +684,8 @@ const DEFAULT_WINDOW: Duration = Duration::from_secs(120);
 #[derive(Clone, Copy)]
 enum Answer {
     Stored,
+    /// After [`LATE_ACK`].
+    StoredLate,
     Lost,
     /// Only the first item of a request is stored.
     FirstStored,
@@ -723,6 +752,7 @@ impl ScriptedStreams {
         let (answers, shared) = (client.clone(), Arc::clone(&script));
         tokio::spawn(async move {
             loop {
+                let mut delay = Duration::ZERO;
                 let (message, answer) = tokio::select! {
                     Some(message) = infos.next() => {
                         let is_worker_stream = message.subject.ends_with(WORKER_STREAM);
@@ -730,13 +760,21 @@ impl ScriptedStreams {
                         (message, Some(answer))
                     }
                     Some(message) = work.next() => {
-                        let answer = shared.lock().unwrap().receive(&message);
+                        let mut script = shared.lock().unwrap();
+                        if matches!(script.to_worker_stream, Answer::StoredLate) {
+                            delay = LATE_ACK;
+                        }
+                        let answer = script.receive(&message);
                         (message, answer)
                     }
                     else => return,
                 };
                 if let (Some(reply), Some(answer)) = (message.reply, answer) {
-                    let _ = answers.publish(reply, answer.to_string().into()).await;
+                    let answers = answers.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(delay).await;
+                        let _ = answers.publish(reply, answer.to_string().into()).await;
+                    });
                 }
             }
         });
@@ -912,7 +950,9 @@ impl Script {
             self.to_pool_stream
         };
         match answer {
-            Answer::Stored => Some(serde_json::json!({"stream": "test", "seq": 1})),
+            Answer::Stored | Answer::StoredLate => {
+                Some(serde_json::json!({"stream": "test", "seq": 1}))
+            }
             Answer::Lost | Answer::FirstStored => None,
             Answer::Full => Some(serde_json::json!({"error": {
                 "code": 503, "err_code": 10077, "description": "maximum messages exceeded"
@@ -995,15 +1035,17 @@ async fn declined_work_is_not_resent() {
     let Some(streams) = ScriptedStreams::start(REQUEST_TIMEOUT).await else {
         return;
     };
-    for to_pool_stream in [Answer::Lost, Answer::Stored] {
+    // The lost answer comes last: an inbox worker waits for it, and the next
+    // request may need the same one.
+    for to_pool_stream in [Answer::Stored, Answer::Lost] {
         streams.script(|script| {
             script.copies.clear();
             script.to_pool_stream = to_pool_stream;
         });
         let sent = streams.generate().await;
         let request_id = sent.request_id.clone();
-        // The first copy times out while the pool's answer is still awaited.
-        tokio::time::sleep(SCRIPTED_ACK_TIMEOUT / 2).await;
+        // The first copy is overdue while the pool's answer is still awaited.
+        tokio::time::sleep(FIRST_ACK_WAIT / 2).await;
         streams
             .reply(serde_json::json!({
                 "kind": "nak", "request_id": request_id, "reason": "kv_budget"
@@ -1021,15 +1063,15 @@ async fn cancelled_work_is_not_resent() {
     let Some(streams) = ScriptedStreams::start(REQUEST_TIMEOUT).await else {
         return;
     };
-    // Before the first copy times out, and while the stream has no leader.
-    for cancel_after in [SCRIPTED_ACK_TIMEOUT / 2, SCRIPTED_ACK_TIMEOUT * 2] {
+    // Before the first copy is overdue, and while the stream has no leader.
+    for cancel_after in [FIRST_ACK_WAIT / 2, FIRST_ACK_WAIT * 2] {
         streams.script(|script| script.copies.clear());
         let sent = streams.generate().await;
         streams.script(|script| script.has_leader = false);
         tokio::time::sleep(cancel_after).await;
         streams.publisher.publish_cancel(&sent.request_id).await;
         streams.script(|script| script.has_leader = true);
-        let confirmed = tokio::time::timeout(SCRIPTED_ACK_TIMEOUT * 3, sent.confirmed()).await;
+        let confirmed = tokio::time::timeout(SCRIPTED_ACK_TIMEOUT, sent.confirmed()).await;
         assert!(confirmed.expect("stops at once").is_err());
         assert_eq!(streams.copies().await.len(), 1);
     }
@@ -1076,6 +1118,50 @@ async fn confirmed_work_is_not_resent() {
     streams.assert_only_second_item_resent(&request_id).await;
 }
 
+/// A slow stream has not lost the work, so its first answer still counts and the
+/// timed fallback stays possible.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_acknowledgement_confirms_directly_dispatched_work() {
+    // With the short timeout, no resend is possible at the time of the answer.
+    for (request_timeout, duplicate_window) in [
+        (REQUEST_TIMEOUT, DEFAULT_WINDOW),
+        (REQUEST_TIMEOUT, Duration::from_secs(60)),
+        (LATE_ACK + FIRST_ACK_WAIT / 2, DEFAULT_WINDOW),
+    ] {
+        let Some(streams) = ScriptedStreams::start(request_timeout).await else {
+            return;
+        };
+        streams.script(|script| {
+            script.to_worker_stream = Answer::StoredLate;
+            script.duplicate_window = duplicate_window;
+        });
+        let sent = streams.generate().await;
+        let request_id = sent.request_id.clone();
+        sent.confirmed().await.expect("confirmed late");
+        assert_eq!(streams.copies().await.len(), 1);
+        let dispatcher: Arc<dyn WorkDispatcher> = streams.publisher.clone();
+        assert!(dispatcher.claim_first_chunk_pool_republish(&request_id));
+    }
+}
+
+/// Asking the stream whether a resend is safe must not block the timed fallback.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_fallback_stays_possible_until_the_first_acknowledgement_is_given_up() {
+    let Some(streams) = ScriptedStreams::start(REQUEST_TIMEOUT).await else {
+        return;
+    };
+    streams.script(|script| script.has_leader = false);
+    let dispatcher: Arc<dyn WorkDispatcher> = streams.publisher.clone();
+    let early = streams.generate().await;
+    let late = streams.generate().await;
+    tokio::time::sleep(FIRST_ACK_WAIT * 2).await;
+    assert!(dispatcher.claim_first_chunk_pool_republish(&early.request_id));
+    tokio::time::sleep(SCRIPTED_ACK_TIMEOUT).await;
+    assert!(!dispatcher.claim_first_chunk_pool_republish(&late.request_id));
+    streams.script(|script| script.has_leader = true);
+    assert!(early.confirmed().await.is_err(), "moved, so not resent");
+}
+
 /// NATS counts the message id towards its limit of 1 MiB per message.
 #[tokio::test(flavor = "multi_thread")]
 async fn work_of_any_size_up_to_the_nats_limit_is_accepted() {
@@ -1110,7 +1196,8 @@ async fn work_of_any_size_up_to_the_nats_limit_is_accepted() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn no_wait_for_a_leader_exceeds_the_request_timeout() {
-    let request_timeout = Duration::from_secs(3);
+    // Leaves a second to ask for a leader after the acknowledgement timed out.
+    let request_timeout = SCRIPTED_ACK_TIMEOUT + Duration::from_secs(2);
     let Some(streams) = ScriptedStreams::start(request_timeout).await else {
         return;
     };
