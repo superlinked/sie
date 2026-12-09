@@ -2074,9 +2074,9 @@ and waiting for the rollout after each change:
   that holds one token. If either names the gateway's own key, give it another
   key that holds only the current token.
 - `SIE_AUTH_TOKEN` or `SIE_AUTH_TOKENS` in `gateway.extraEnv` replaces the Secret
-  on the gateway. Set the Secret key to exactly the tokens the gateway accepts
-  now, and remove both entries. A non-empty `SIE_AUTH_TOKENS` is the whole list:
-  the gateway then ignores `SIE_AUTH_TOKEN`.
+  on the gateway. Before you change the Secret key, follow [the steps for leaving
+  extraEnv](#moving-gateway-auth-out-of-extraenv) in their own order. They say
+  which tokens the key must hold.
 
 Then rotate:
 
@@ -2104,6 +2104,89 @@ To leave a generated token, first copy it into your own Secret as the only
 token, set `gateway.auth.tokenSecretName`, run `helm upgrade` and wait for the
 rollouts. An MCP edge or placement applier key that names the generated Secret
 needs a key of its own too, as above. Then start at step 1.
+
+#### Moving gateway auth out of extraEnv
+
+When `gateway.extraEnv` repeats a variable that the chart also sets, removing the
+entry can make Helm delete both from the live Deployment. Without
+`SIE_AUTH_TOKEN` the gateway refuses every API request. Without `SIE_AUTH_MODE`
+as well, it runs without authentication.
+
+These steps are for a release that already runs chart 0.11.0 or later. Worker
+sidecars of older charts present the whole Secret key, so the gateway refuses their
+calls when the key lists several tokens. Before you start:
+
+- If the sidecars have a token of their own in
+  `workers.common.workerSidecar.extraEnv`, or `gatewayToken` is set, the chart
+  must support [`gatewayToken`](#separate-worker-sidecar-token), which 0.11.7 and
+  earlier ignore. From 0.11.0 to 0.11.7, first upgrade to a published release
+  later than 0.11.7, with the auth values, `gateway.extraEnv` and the sidecar
+  `extraEnv` unchanged, and wait for the rollouts. Otherwise step 3 gives the
+  sidecars every client token.
+- Use exactly the chart that is installed now, after any upgrade above, for every
+  run in step 3. For a published chart, pass the version that `helm list` shows as
+  `--version`. If the installed chart came from a checkout, use the same path at the
+  same commit, because its version can match a different published chart. Do not
+  change the chart between steps 1 and 5: an older one can ignore `gatewayToken`,
+  and a newer one's hooks can wait for a metric that the paused gateway does not
+  send.
+- If `mcpEdge.clusterApiKey`, `placementApplier.clientToken`, the sidecars'
+  `gatewayToken` or their `SIE_GATEWAY_API_KEY` entry in `extraEnv` names the key
+  that the gateway will use, give it another key that holds only its current
+  token, run `helm upgrade` with the same installed chart and wait for its
+  rollout. The first two present the whole value of their key, and the sidecars
+  would receive every client token.
+- Then, in the Secret that `gateway.auth.tokenSecretName` will name, set the key
+  `gateway.auth.tokenSecretKey` (default `SIE_AUTH_TOKEN`) to exactly the tokens
+  the gateway accepts now, separated by commas, or it refuses the missing ones
+  after step 5. A non-empty `SIE_AUTH_TOKENS` is the whole list: the gateway then
+  ignores `SIE_AUTH_TOKEN`. If the worker sidecars already read this key and you
+  changed it, restart the worker StatefulSets and wait for the rollout.
+
+Then keep new gateway pods from starting until the Deployment is right:
+
+1. Pause the gateway's rollout:
+
+   ```bash
+   kubectl rollout pause deployment/<FULLNAME>-gateway -n <NAMESPACE>
+   ```
+
+2. In one values change, set `gateway.auth.mode: token` and
+   `gateway.auth.tokenSecretName`, and remove `SIE_AUTH_MODE`, `SIE_AUTH_TOKEN`
+   and `SIE_AUTH_TOKENS` from `gateway.extraEnv`. Also remove
+   `SIE_GATEWAY_API_KEY` from `workers.common.workerSidecar.extraEnv`, or the
+   render fails. If it held a token of the sidecars' own, store that token in a
+   Secret key and name the key in [`gatewayToken`](#separate-worker-sidecar-token)
+   in the same change. The gateway's Secret must list it too. Without
+   `gatewayToken`, the sidecars receive every client token.
+3. Run the same `helm upgrade` twice. Both runs must succeed: the second one
+   restores what the first one deleted. After a failed run, repeat the upgrade
+   until two runs have succeeded, even if the check in step 4 already passes. Leave
+   out options that roll back on failure, such as `--atomic`, and `--force`, which
+   resumes the rollout. `--wait` does not wait for a paused Deployment.
+4. Check the live Deployment. The command prints no token:
+
+   ```bash
+   kubectl get deployment <FULLNAME>-gateway -n <NAMESPACE> -o jsonpath='{range .spec.template.spec.containers[0].env[?(@.name=="SIE_AUTH_MODE")]}mode={.value}{"\n"}{end}{range .spec.template.spec.containers[0].env[?(@.name=="SIE_AUTH_TOKEN")]}token from {.valueFrom.secretKeyRef.name}/{.valueFrom.secretKeyRef.key}{"\n"}{end}{range .spec.template.spec.containers[0].env[?(@.name=="SIE_AUTH_TOKENS")]}SIE_AUTH_TOKENS still set{"\n"}{end}'
+   ```
+
+   It must print exactly these two lines, with your Secret and key:
+
+   ```text
+   mode=token
+   token from <SECRET>/<KEY>
+   ```
+
+   Anything else means that the Deployment is not ready: do not resume. Repeat the
+   upgrade as in step 3, and if that does not help, correct the values. Until you
+   resume, gateway pods keep the old settings, including pods that are replaced or
+   added.
+5. Only then resume, and wait for the rollout:
+
+   ```bash
+   kubectl rollout resume deployment/<FULLNAME>-gateway -n <NAMESPACE>
+   kubectl rollout status deployment/<FULLNAME>-gateway -n <NAMESPACE>
+   ```
 
 #### Separate worker sidecar token
 
