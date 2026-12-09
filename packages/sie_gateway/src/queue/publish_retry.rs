@@ -99,13 +99,10 @@ impl Delivery {
         self.claim(SUPERSEDED, RESENT)
     }
 
-    fn try_resend(&self) -> bool {
+    /// Claim the items for a resend. Until then, a timed fallback may take them.
+    #[must_use]
+    pub(super) fn try_resend(&self) -> bool {
         self.claim(RESENT, SUPERSEDED)
-    }
-
-    /// Give the claim back. Only for a caller that has sent nothing.
-    fn release_resend(&self) {
-        self.route.fetch_and(!RESENT, Ordering::AcqRel);
     }
 
     fn claim(&self, wanted: u8, excluded: u8) -> bool {
@@ -339,7 +336,6 @@ pub(super) struct Resend {
     pub(super) subject: String,
     pub(super) delivery: Arc<Delivery>,
     pub(super) first_publish: Instant,
-    pub(super) sent: AtomicBool,
     pub(super) _retained: OwnedSemaphorePermit,
 }
 
@@ -357,23 +353,17 @@ impl Resend {
     ) -> Result<(), String> {
         let unconfirmed = items.len();
         let deadline = tokio::time::Instant::from_std(self.first_publish + self.retrier.budget);
-        // Claimed before the stream answers, so that no fallback starts while
-        // the gateway is still disconnected.
-        if self.delivery.try_resend() {
-            tokio::select! {
-                _ = tokio::time::timeout_at(
-                    deadline,
-                    self.resend_until_confirmed(request_id, context, &mut items),
-                ) => {}
-                () = late.all_confirmed(unconfirmed, &self.delivery) => {}
-            }
-            if !self.sent.load(Ordering::Acquire) {
-                self.delivery.release_resend();
-            }
+        late.report_to(Arc::clone(&self.delivery));
+        tokio::select! {
+            _ = tokio::time::timeout_at(
+                deadline,
+                self.resend_until_confirmed(request_id, context, &mut items),
+            ) => {}
+            () = self.first_publish_confirmed(&mut late, unconfirmed) => {}
         }
         items.retain(|item| !self.delivery.is_delivered(item.index));
         if !items.is_empty() {
-            let _ = tokio::time::timeout_at(deadline, late.drain(&self.delivery)).await;
+            late.drain().await;
             items.retain(|item| !self.delivery.is_delivered(item.index));
         }
         let confirmed = items.is_empty();
@@ -390,6 +380,17 @@ impl Resend {
             Ok(())
         } else {
             Err(error)
+        }
+    }
+
+    /// Returns only if the first publish of all `unconfirmed` items is
+    /// acknowledged after all.
+    async fn first_publish_confirmed(&self, late: &mut PendingAcks, unconfirmed: usize) {
+        if late.drain().await < unconfirmed {
+            // Claimed before the stream answers, so that no fallback starts
+            // while the gateway is still disconnected.
+            let _ = self.delivery.try_resend();
+            std::future::pending::<()>().await;
         }
     }
 
@@ -446,6 +447,9 @@ impl Resend {
             );
             return ControlFlow::Break(());
         }
+        if !self.delivery.try_resend() {
+            return ControlFlow::Break(());
+        }
         let acks = self.resend_once(request_id, context, items).await;
         let confirmed: HashSet<usize> = acks.confirmed.into_iter().collect();
         items.retain(|item| !confirmed.contains(&item.index));
@@ -461,8 +465,9 @@ impl Resend {
         context: &'static str,
         items: &[UnconfirmedItem],
     ) -> PublishAcks {
-        self.sent.store(true, Ordering::Release);
         let mut acks = PendingAcks::new(request_id, context);
+        // A reconnect can cancel this round after some items were confirmed.
+        acks.report_to(Arc::clone(&self.delivery));
         let sends = stream::iter(items)
             .take_while(|_| ready(!self.delivery.is_stopped()))
             .then(|item| async move {

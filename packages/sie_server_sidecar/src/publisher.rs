@@ -4,7 +4,6 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use async_nats::jetstream::AckKind;
 use async_nats::{Client, Subject};
 use bytes::Bytes;
 use half::f16;
@@ -320,27 +319,21 @@ impl WorkPublisher {
         self.client.publish(subject, payload).await
     }
 
-    /// Remember an ACK that is about to be sent. If it is lost with the result,
-    /// the item would run again.
-    pub(crate) fn record_ack(&self, message: &async_nats::jetstream::Message) {
-        if let Some(reply) = &message.reply {
-            self.sent.record(reply.clone(), AckKind::Ack.into());
-        }
-    }
-
-    /// After each reconnect, send what the old connection may have lost.
-    pub async fn resend_lost(&self) {
-        loop {
-            let lost = self.sent.lost().await;
-            let messages = lost.len();
-            for (subject, payload) in lost {
-                if let Err(error) = self.publish_recorded(subject, payload).await {
-                    warn!(error = %error, "failed to resend after a NATS reconnect");
-                    break;
+    /// After each reconnect, repeat the results that a gateway may have missed.
+    pub async fn repeat_results(&self) {
+        self.sent
+            .repeat(|results| async move {
+                info!(
+                    messages = results.len(),
+                    "repeating results after a NATS reconnect"
+                );
+                for (subject, payload) in results {
+                    if let Err(error) = self.client.publish(subject, payload).await {
+                        warn!(error = %error, "failed to repeat a result after a NATS reconnect");
+                    }
                 }
-            }
-            info!(messages, "resent results and ACKs after a NATS reconnect");
-        }
+            })
+            .await;
     }
 
     pub fn worker_id(&self) -> &str {

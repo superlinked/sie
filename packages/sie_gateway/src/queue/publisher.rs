@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -1768,6 +1768,7 @@ pub(super) struct PendingAcks {
     context: &'static str,
     missing: FuturesUnordered<BoxFuture<'static, PublishAckOutcome>>,
     received: PublishAcks,
+    delivery: Option<Arc<Delivery>>,
 }
 
 impl PendingAcks {
@@ -1777,7 +1778,13 @@ impl PendingAcks {
             context,
             missing: FuturesUnordered::new(),
             received: PublishAcks::default(),
+            delivery: None,
         }
+    }
+
+    /// Mark each item that is confirmed from now on as delivered.
+    pub(super) fn report_to(&mut self, delivery: Arc<Delivery>) {
+        self.delivery = Some(delivery);
     }
 
     fn push(&mut self, index: usize, ack: PublishAckFuture) {
@@ -1810,6 +1817,9 @@ impl PendingAcks {
             Ok(_) => {
                 telemetry::record_queue_event(QueueEvent::PublishAck, QueueEventOutcome::Success);
                 self.received.confirmed.push(index);
+                if let Some(delivery) = &self.delivery {
+                    delivery.mark_delivered(index);
+                }
             }
             Err(error) => {
                 telemetry::record_queue_event(QueueEvent::PublishAck, QueueEventOutcome::AckError);
@@ -1833,25 +1843,14 @@ impl PendingAcks {
         }
     }
 
-    /// Tell `delivery` about each acknowledgement that still arrives, until
-    /// none is missing.
-    pub(super) async fn drain(&mut self, delivery: &Delivery) {
-        while let Some(outcome) = self.missing.next().await {
-            let confirmed = self.received.confirmed.len();
-            self.record(outcome);
-            for index in &self.received.confirmed[confirmed..] {
-                delivery.mark_delivered(*index);
-            }
-        }
-    }
-
-    /// Like [`Self::drain`], but returns only if `items` more were confirmed.
-    pub(super) async fn all_confirmed(&mut self, items: usize, delivery: &Delivery) {
+    /// Wait until every missing acknowledgement has arrived or timed out.
+    /// Returns how many items were confirmed.
+    pub(super) async fn drain(&mut self) -> usize {
         let confirmed = self.received.confirmed.len();
-        self.drain(delivery).await;
-        if self.received.confirmed.len() - confirmed < items {
-            std::future::pending::<()>().await;
+        while let Some(outcome) = self.missing.next().await {
+            self.record(outcome);
         }
+        self.received.confirmed.len() - confirmed
     }
 
     /// Wait up to `timeout` for the acknowledgements that are still missing.
@@ -4841,7 +4840,6 @@ impl WorkPublisher {
             subject,
             delivery,
             first_publish,
-            sent: AtomicBool::new(false),
             _retained: retained,
         })
     }

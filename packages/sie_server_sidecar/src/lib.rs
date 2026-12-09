@@ -412,9 +412,9 @@ pub async fn run(config: WorkerConfig) -> anyhow::Result<()> {
         &config.worker_id,
         runtime_state.telemetry.clone(),
     ));
-    let resend_handle = {
+    let repeat_handle = {
         let publisher = Arc::clone(&publisher);
-        tokio::spawn(async move { publisher.resend_lost().await })
+        tokio::spawn(async move { publisher.repeat_results().await })
     };
 
     // --- Adaptive fetch / latency tracker (shared across dispatcher + loop).
@@ -793,7 +793,7 @@ pub async fn run(config: WorkerConfig) -> anyhow::Result<()> {
         debug!("NATS client flushed");
     }
 
-    resend_handle.abort();
+    repeat_handle.abort();
     probe_handle.abort();
     info!("sie-server-sidecar shutdown complete");
     Ok(())

@@ -39,9 +39,9 @@ const LOST_REQUEST: usize = REQUESTS_BEFORE_LOSS + 10;
 
 /// Work is resent only to a stream that is clearly older than the work.
 const STREAM_AGE: Duration = Duration::from_secs(6);
-/// After the first acknowledgement is overdue (1 s) and before the gateway has
-/// replaced its connection (3 s).
-const FALLBACK_DELAY: Duration = Duration::from_secs(2);
+/// After the gateway has replaced its connection (3 s) and resent the work, and
+/// before the first acknowledgement times out (5 s).
+const FALLBACK_DELAY: Duration = Duration::from_secs(4);
 /// Noticing that a server vanished takes 3 s. The rest is for sending the work
 /// that is waiting by then.
 const VANISHED_SERVER_WAIT: Duration = Duration::from_secs(4);
@@ -1121,20 +1121,40 @@ async fn confirmed_work_is_not_resent() {
 /// A slow stream is not an unsafe one: its first answer still counts.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_late_acknowledgement_confirms_work_that_may_not_be_resent() {
+    // With the second one, no resend is possible at the time of the answer.
+    for request_timeout in [REQUEST_TIMEOUT, LATE_ACK + FIRST_ACK_WAIT / 2] {
+        let Some(streams) = ScriptedStreams::start(request_timeout).await else {
+            return;
+        };
+        streams.script(|script| {
+            script.to_worker_stream = Answer::StoredLate;
+            script.duplicate_window = Duration::from_secs(60);
+        });
+        let sent = streams.generate().await;
+        let request_id = sent.request_id.clone();
+        sent.confirmed().await.expect("confirmed late");
+        assert_eq!(streams.copies().await.len(), 1);
+        let dispatcher: Arc<dyn WorkDispatcher> = streams.publisher.clone();
+        assert!(dispatcher.claim_first_chunk_pool_republish(&request_id));
+    }
+}
+
+/// Asking the stream whether a resend is safe must not block the timed fallback.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_fallback_stays_possible_until_the_first_acknowledgement_is_given_up() {
     let Some(streams) = ScriptedStreams::start(REQUEST_TIMEOUT).await else {
         return;
     };
-    streams.script(|script| {
-        script.to_worker_stream = Answer::StoredLate;
-        script.duplicate_window = Duration::from_secs(60);
-    });
-    let sent = streams.generate().await;
-    let request_id = sent.request_id.clone();
-    sent.confirmed().await.expect("confirmed late");
-    assert_eq!(streams.copies().await.len(), 1);
-    // Nothing was sent again, so the timed fallback is still possible.
+    streams.script(|script| script.has_leader = false);
     let dispatcher: Arc<dyn WorkDispatcher> = streams.publisher.clone();
-    assert!(dispatcher.claim_first_chunk_pool_republish(&request_id));
+    let early = streams.generate().await;
+    let late = streams.generate().await;
+    tokio::time::sleep(FIRST_ACK_WAIT * 2).await;
+    assert!(dispatcher.claim_first_chunk_pool_republish(&early.request_id));
+    tokio::time::sleep(SCRIPTED_ACK_TIMEOUT).await;
+    assert!(!dispatcher.claim_first_chunk_pool_republish(&late.request_id));
+    streams.script(|script| script.has_leader = true);
+    assert!(early.confirmed().await.is_err(), "moved, so not resent");
 }
 
 /// NATS counts the message id towards its limit of 1 MiB per message.

@@ -265,15 +265,23 @@ subject transform on the pool stream still adds work without such a header.
 
 A NATS server that vanishes without closing the connection is noticed after 3 s
 (a PING every second, dropped at the third without an answer). Results and ACKs
-written in that time are lost. The sidecar therefore keeps the encode, score, and
-extract results of the last 4 s and their ACKs, at most 64 MiB, and sends them
-again after the reconnect. Copies are harmless: the gateway keeps the first
-result of an item, and JetStream ignores an ACK for a settled one. Not covered:
+written in that time are lost. The sidecar therefore repeats the encode, score,
+and extract results from 4 s before the disconnect to 4 s after the reconnect.
+It sends them at once and then 0.5, 1, 2, 4, 8, 16, and 30 s after the reconnect,
+because a gateway that used the same server may return later than the sidecar.
+NATS does not tell when it has: for over a minute the other servers still accept
+messages for the subscription that the lost server held. Copies are harmless,
+because the gateway keeps the first result of an item. The sidecar keeps at most
+64 MiB for this and drops the oldest results first.
+
+Lost ACKs are not repeated. Without a confirmation that the gateway has the
+result, JetStream must still be able to redeliver the item, so it runs again
+after `ack_wait` (30 s). Not covered:
 
 - Work that the consumer leader delivered to the lost connection before the pull
-  requests expired. JetStream redelivers it after `ack_wait` (30 s).
+  requests expired. JetStream redelivers it after `ack_wait`.
 - Generation chunks. The gateway ends a stream with a gap as a transport failure.
-- Results published while the gateway, not the sidecar, is disconnected.
+- Results published while only the gateway is disconnected.
 
 On the generation path the sidecar publishes a backend `publish` event only
 when its reply subject equals the work item's `reply_subject`. The backend

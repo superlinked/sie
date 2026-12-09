@@ -22,6 +22,7 @@
 //! Python harness). If either is missing the test is skipped so clean
 //! dev machines / CI without these tools still `cargo test` green.
 
+use std::collections::HashSet;
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -2513,12 +2514,21 @@ async fn stress_concurrent_requests_do_not_stall_on_ack_wait() {
     sleep(Duration::from_millis(200)).await;
 }
 
-/// Stands in for the network between the sidecar and NATS. After `vanish`, the
+/// Stands in for the network between the sidecar and NATS. Once `Vanished`, the
 /// first connection stays open but delivers nothing in either direction, as when
 /// the server's machine is lost. Later connections work.
 struct VanishingLink {
     url: String,
-    vanished: tokio::sync::watch::Sender<bool>,
+    state: tokio::sync::watch::Sender<Link>,
+    connections: tokio::sync::watch::Receiver<u32>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Link {
+    Up,
+    /// NATS still reaches the sidecar, but what the sidecar sends is lost.
+    SidecarUnheard,
+    Vanished,
 }
 
 impl VanishingLink {
@@ -2527,40 +2537,61 @@ impl VanishingLink {
             .await
             .expect("bind link");
         let url = format!("nats://{}", listener.local_addr().expect("link address"));
-        let (vanished, _) = tokio::sync::watch::channel(false);
-        let vanishes = vanished.clone();
+        let (state, _) = tokio::sync::watch::channel(Link::Up);
+        let (accepted, connections) = tokio::sync::watch::channel(0);
+        let states = state.clone();
         tokio::spawn(async move {
-            let mut is_first = true;
             while let Ok((mut sidecar, _)) = listener.accept().await {
-                let can_vanish = std::mem::take(&mut is_first);
-                let mut vanish = vanishes.subscribe();
+                let can_vanish = *accepted.borrow() == 0;
+                accepted.send_modify(|count| *count += 1);
+                let mut state = states.subscribe();
                 tokio::spawn(async move {
                     let mut nats = tokio::net::TcpStream::connect(("127.0.0.1", nats_port))
                         .await
                         .expect("connect to nats-server");
-                    tokio::select! {
+                    let state = tokio::select! {
                         _ = tokio::io::copy_bidirectional(&mut sidecar, &mut nats) => return,
-                        Ok(_) = vanish.wait_for(|vanished| *vanished && can_vanish) => {}
-                    }
+                        Ok(state) = state.wait_for(|state| *state != Link::Up && can_vanish) => *state,
+                    };
                     // Keep reading, so that neither side sees a full socket.
+                    let (mut from_sidecar, mut to_sidecar) = sidecar.split();
+                    let (mut from_nats, _to_nats) = nats.split();
                     let (mut sink, mut nats_sink) = (tokio::io::sink(), tokio::io::sink());
-                    let _ = tokio::join!(
-                        tokio::io::copy(&mut sidecar, &mut sink),
-                        tokio::io::copy(&mut nats, &mut nats_sink),
-                    );
+                    let discard = tokio::io::copy(&mut from_sidecar, &mut sink);
+                    if state == Link::SidecarUnheard {
+                        let _ =
+                            tokio::join!(discard, tokio::io::copy(&mut from_nats, &mut to_sidecar));
+                    } else {
+                        let _ =
+                            tokio::join!(discard, tokio::io::copy(&mut from_nats, &mut nats_sink));
+                    }
                 });
             }
         });
-        Self { url, vanished }
+        Self {
+            url,
+            state,
+            connections,
+        }
     }
 
-    fn vanish(&self) {
-        self.vanished.send_replace(true);
+    fn set(&self, state: Link) {
+        self.state.send_replace(state);
+    }
+
+    async fn replaced(&mut self) {
+        timeout(
+            Duration::from_secs(10),
+            self.connections.wait_for(|count| *count > 1),
+        )
+        .await
+        .expect("the sidecar reconnects")
+        .expect("link");
     }
 }
 
 /// The sidecar notices a vanished server after 3 s and then sends the results
-/// and ACKs that went to the old connection again. Only work that JetStream
+/// that went to the old connection again. Only work that JetStream
 /// delivered to that connection, until the open pull requests expired (0.5 s),
 /// waits for its redelivery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2600,7 +2631,7 @@ async fn work_is_answered_soon_after_the_sidecars_nats_server_vanishes() {
     for index in 0..REQUESTS {
         ticks.tick().await;
         if index == VANISH_AT {
-            link.vanish();
+            link.set(Link::Vanished);
             vanished_at = Some(Instant::now());
         }
         let (client, js, subject) = (client.clone(), js.clone(), subject.clone());
@@ -2633,15 +2664,69 @@ async fn work_is_answered_soon_after_the_sidecars_nats_server_vanishes() {
         "{} requests outside the pull expiry took over {ANSWER_BUDGET:?}: {too_late:?}",
         too_late.len()
     );
+}
+
+/// A gateway that lost the same server may reconnect after the sidecar, and then
+/// it misses the first copy of each result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn results_reach_a_gateway_that_reconnects_after_the_sidecar() {
+    if skip_unless_tools_available() {
+        return;
+    }
+    let _guard = smoke_test_guard().await;
+
+    let nats = NatsHarness::start().await;
+    let mut link = VanishingLink::start(nats.port).await;
+    let sock = ShortSocket::new("ipc.sock");
+    let _python = PythonHarness::start(sock.path.clone()).await;
+    let (pool, bundle, model_id) = ("late", "default", "BAAI/bge-m3");
+    let probe_port = find_free_tcp_port();
+    let _worker = WorkerHarness::spawn(&link.url, &sock.path, pool, bundle, probe_port, None);
+    wait_for_tcp(probe_port, Duration::from_secs(30))
+        .await
+        .expect("worker probe port");
+    sleep(Duration::from_millis(500)).await;
+
+    let client = async_nats::connect(&nats.url)
+        .await
+        .expect("client connect");
+    let js = async_nats::jetstream::new(client.clone());
+    let subject = pool_work_subject(pool, pool, bundle, model_id);
+    let publish = async |request_id: &str| {
+        let reply = format!("_INBOX.late.{request_id}");
+        publish_work_item(&js, &subject, request_id, model_id, "", pool, &reply).await;
+    };
+    publish("warm-up").await;
+    sleep(Duration::from_secs(1)).await;
+
+    link.set(Link::SidecarUnheard);
+    publish("lost-with-its-ack").await;
+    link.replaced().await;
+    publish("sent-after-the-reconnect").await;
+    sleep(Duration::from_millis(1200)).await;
+
+    let mut answers = client.subscribe("_INBOX.late.>").await.expect("subscribe");
+    let mut missing = HashSet::from([
+        "_INBOX.late.lost-with-its-ack".to_string(),
+        "_INBOX.late.sent-after-the-reconnect".to_string(),
+    ]);
+    let all_answered = timeout(Duration::from_secs(3), async {
+        while !missing.is_empty() {
+            let answer = answers.next().await.expect("answer");
+            missing.remove(answer.subject.as_str());
+        }
+    })
+    .await;
+    assert!(all_answered.is_ok(), "no answer for {missing:?}");
+
     let mut stream = js
         .get_stream(format!("WORK_POOL_{pool}"))
         .await
         .expect("stream");
-    let unsettled = stream.info().await.expect("stream info").state.messages;
     assert_eq!(
-        unsettled,
-        unanswered.len() as u64,
-        "every answered item is ACKed, so none runs again"
+        stream.info().await.expect("stream info").state.messages,
+        1,
+        "the lost ACK is not repeated, so that JetStream can still redeliver"
     );
 }
 
