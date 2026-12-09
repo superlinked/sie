@@ -1196,7 +1196,8 @@ async fn work_of_any_size_up_to_the_nats_limit_is_accepted() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn no_wait_for_a_leader_exceeds_the_request_timeout() {
-    let request_timeout = Duration::from_secs(3);
+    // Leaves a second to ask for a leader after the acknowledgement timed out.
+    let request_timeout = SCRIPTED_ACK_TIMEOUT + Duration::from_secs(2);
     let Some(streams) = ScriptedStreams::start(request_timeout).await else {
         return;
     };
