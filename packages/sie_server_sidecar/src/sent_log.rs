@@ -53,6 +53,8 @@ const MAX_RESULT_BYTES: usize = 64 * 1024;
 /// first.
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const BYTES_PER_SECOND: usize = 1024 * 1024;
+/// How far a late timer may be made up for.
+const MAX_CATCH_UP: Duration = Duration::from_millis(10);
 /// A smaller result counts as this much, which also bounds the message rate.
 const MIN_COUNTED_BYTES: usize = 1024;
 
@@ -142,30 +144,31 @@ impl SentLog {
     }
 
     pub(crate) fn observe(&self, event: &Event) {
+        let mut state = self.state();
         match event {
             Event::Disconnected => {
-                self.state()
-                    .disconnected_at
-                    .get_or_insert_with(Instant::now);
+                state.disconnected_at.get_or_insert_with(Instant::now);
             }
-            Event::Connected => self.reconnected.notify_one(),
+            Event::Connected if state.disconnected_at.is_some() => {
+                state.prune();
+                state.disconnected_at = None;
+                state.reconnected_at = Some(Instant::now());
+                for sent in std::mem::take(&mut state.recent).sent {
+                    state.repeated.push(sent);
+                }
+                self.reconnected.notify_one();
+            }
             _ => {}
         }
     }
 
     /// Wait until the connection has been replaced.
     async fn replaced(&self) {
-        loop {
-            let reconnected = tokio::time::timeout(LOSS_WINDOW, self.reconnected.notified()).await;
-            let mut state = self.state();
-            state.prune();
-            if reconnected.is_ok() && state.disconnected_at.take().is_some() {
-                state.reconnected_at = Some(Instant::now());
-                for sent in std::mem::take(&mut state.recent).sent {
-                    state.repeated.push(sent);
-                }
-                return;
-            }
+        while tokio::time::timeout(LOSS_WINDOW, self.reconnected.notified())
+            .await
+            .is_err()
+        {
+            self.state().prune();
         }
     }
 
@@ -200,7 +203,14 @@ impl SentLog {
                 state.prune();
                 let repeated = state.repeated.sent.iter();
                 repeated
-                    .map(|sent| (sent.subject.clone(), sent.payload.clone(), sent.counted))
+                    .map(|sent| {
+                        (
+                            sent.at,
+                            sent.subject.clone(),
+                            sent.payload.clone(),
+                            sent.counted,
+                        )
+                    })
                     .collect()
             };
             if !copies.is_empty() {
@@ -210,9 +220,18 @@ impl SentLog {
                 );
             }
             let mut due = Instant::now();
-            for (subject, payload, counted) in copies {
+            for (at, subject, payload, counted) in copies {
+                // The client would queue the copies and send them all at once
+                // after the reconnect, which starts the rounds again.
+                if self.state().disconnected_at.is_some() {
+                    std::future::pending::<()>().await;
+                }
+                if at.elapsed() > MAX_AGE {
+                    continue;
+                }
                 send(subject, payload).await;
-                due += Duration::from_secs_f64(counted as f64 / BYTES_PER_SECOND as f64);
+                due = due.max(Instant::now() - MAX_CATCH_UP)
+                    + Duration::from_secs_f64(counted as f64 / BYTES_PER_SECOND as f64);
                 tokio::time::sleep_until(due).await;
             }
         }
@@ -341,6 +360,89 @@ mod tests {
                 assert!(sent * counted <= BYTES_PER_SECOND + 2 * MAX_RESULT_BYTES);
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_queued_while_disconnected() {
+        let (log, copies) = start();
+        record(&log, "first");
+        reconnect(&log);
+        log.observe(&Event::Disconnected);
+        record(&log, "second");
+        pass(Duration::from_secs(20)).await;
+        assert!(copies.lock().unwrap().is_empty());
+
+        log.observe(&Event::Connected);
+        pass(Duration::from_secs(60)).await;
+        assert!(count(&copies, "first") > 0);
+        assert!(count(&copies, "second") > 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_disconnect_before_the_repeats_start_is_not_missed() {
+        let (log, copies) = start();
+        reconnect(&log);
+        log.observe(&Event::Disconnected);
+        pass(LOSS_WINDOW * 2).await;
+        record(&log, "lost");
+        log.observe(&Event::Connected);
+        pass(Duration::from_secs(60)).await;
+        assert_eq!(count(&copies, "lost"), ROUNDS.len());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_age_limit_also_holds_within_a_round() {
+        let (log, copies) = start();
+        log.observe(&Event::Disconnected);
+        let sent_at = Instant::now();
+        for _ in 0..MAX_BYTES / MAX_RESULT_BYTES {
+            log.record(
+                "r".into(),
+                vec![0; MAX_RESULT_BYTES].into(),
+                MAX_RESULT_BYTES,
+            );
+        }
+        pass(MAX_AGE - Duration::from_secs(2)).await;
+        log.observe(&Event::Connected);
+        pass(Duration::from_secs(60)).await;
+        let copies = copies.lock().unwrap();
+        assert!(!copies.is_empty());
+        assert!(copies.iter().all(|(at, _)| *at - sent_at <= MAX_AGE));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_is_not_followed_by_a_burst() {
+        const COPIES: usize = 32;
+        let log = Arc::new(SentLog::default());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let (repeating, seen) = (Arc::clone(&log), Arc::clone(&sent));
+        tokio::spawn(async move {
+            repeating
+                .repeat(|_, _| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        let first = seen.lock().unwrap().is_empty();
+                        if first {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                        seen.lock().unwrap().push(Instant::now());
+                    }
+                })
+                .await;
+        });
+        for _ in 0..COPIES {
+            log.record(
+                "r".into(),
+                vec![0; MAX_RESULT_BYTES].into(),
+                MAX_RESULT_BYTES,
+            );
+        }
+        reconnect(&log);
+        pass(Duration::from_secs(10)).await;
+        let sent = sent.lock().unwrap();
+        let expected = (COPIES - 1) as f64 * MAX_RESULT_BYTES as f64 / BYTES_PER_SECOND as f64;
+        let taken = sent[COPIES - 1] - sent[0];
+        assert!(taken + MAX_CATCH_UP >= Duration::from_secs_f64(expected));
     }
 
     #[tokio::test]

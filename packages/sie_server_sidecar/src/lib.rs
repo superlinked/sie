@@ -112,16 +112,20 @@ const MAX_PULL_EXPIRES_SECS: u64 = 29;
 /// loop costs about 15 small messages per second at 200 ms. Override with
 /// `SIE_NATS_PULL_EXPIRES_S` (1 to 29, default: 200 ms).
 pub(crate) fn pull_stream_expires() -> Duration {
-    let Ok(raw) = std::env::var("SIE_NATS_PULL_EXPIRES_S") else {
-        return DEFAULT_PULL_EXPIRES;
-    };
-    match raw.parse::<u64>() {
-        Ok(secs) if secs > 0 => Duration::from_secs(secs.min(MAX_PULL_EXPIRES_SECS)),
-        _ => {
-            warn!(value = %raw, default = ?DEFAULT_PULL_EXPIRES, "SIE_NATS_PULL_EXPIRES_S is not a number of seconds from 1 to 29; using the default");
-            DEFAULT_PULL_EXPIRES
+    static CACHED: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let Ok(raw) = std::env::var("SIE_NATS_PULL_EXPIRES_S") else {
+            return DEFAULT_PULL_EXPIRES;
+        };
+        let secs = raw.parse::<u64>().ok().filter(|&secs| secs > 0);
+        let expires = secs.map_or(DEFAULT_PULL_EXPIRES, |secs| {
+            Duration::from_secs(secs.min(MAX_PULL_EXPIRES_SECS))
+        });
+        if secs.is_none_or(|secs| secs > MAX_PULL_EXPIRES_SECS) {
+            warn!(value = %raw, used = ?expires, "SIE_NATS_PULL_EXPIRES_S must be a whole number from 1 to 29");
         }
-    }
+        expires
+    })
 }
 
 const NATS_CONSUMER_RECONCILE_INTERVAL_ENV: &str = "SIE_NATS_CONSUMER_RECONCILE_INTERVAL_MS";

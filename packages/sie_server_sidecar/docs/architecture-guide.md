@@ -296,7 +296,8 @@ after `ack_wait` (30 s). Not covered:
 
 - Work that the consumer leader delivered to the lost connection before the pull
   requests expired. JetStream redelivers it after `ack_wait`.
-- Generation chunks. The gateway ends a stream with a gap as a transport failure.
+- Generation chunks. The gateway's architecture guide describes what a lost one
+  causes.
 - Results above these bounds. If the ACK was lost too, JetStream redelivers the
   item. A result sent after the sidecar's reconnect to a gateway that is still
   disconnected is lost, and its request ends in `504`. Upgrade the gateways before
