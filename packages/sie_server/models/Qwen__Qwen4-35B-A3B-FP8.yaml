@@ -35,8 +35,9 @@ inputs:
   video: false
 tasks:
   generate:
-    # Native context is 1,048,576 tokens. Keep the routes on the established
-    # 8K contract until longer windows are measured on this engine.
+    # Native context is 1,048,576 tokens. The bare and thinking routes keep
+    # the established 8K contract; the measured 256K window is exposed through
+    # the h100-256k-batch-no-spec profile below.
     context_length: 8192
     max_output_tokens: 4096
     capabilities:
@@ -53,8 +54,11 @@ profiles:
   # Correctness-first bare route: official FP8 weights, no speculation, so
   # grammar-constrained requests run here too. The linear-attention, indexer
   # and Mamba-state settings follow the upstream SGLang Qwen4 recipe. Every
-  # profile compiles JSON-schema grammars without free whitespace and bounds
-  # one image to 1,003,520 pixels (980 visual tokens) so it fits the 8K window.
+  # profile compiles JSON-schema grammars without free whitespace. A request
+  # with ONE image reads it at up to 3,211,264 pixels (3,136 visual tokens, one
+  # per merged 32x32 patch) through SIE_SGLANG_SINGLE_IMAGE_MAX_PIXELS; a
+  # request with two or more images keeps --mm-process-config's 1,003,520
+  # pixels (980 visual tokens) per image, so it fits the 8K window as before.
   default:
     max_batch_tokens: 16384
     compute_precision: bfloat16
@@ -62,6 +66,8 @@ profiles:
     kv_budget_tokens: 8192
     adapter_options:
       loadtime:
+        extra_env:
+          SIE_SGLANG_SINGLE_IMAGE_MAX_PIXELS: "3211264"
         mem_fraction_static: 0.85
         served_model_name: Qwen/Qwen4-35B-A3B-FP8
         grammar_backend: xgrammar
@@ -126,5 +132,69 @@ profiles:
           top_p: 0.95
           top_k: 20
           presence_penalty: 0.0
+        stop_tokens:
+          - "<|im_end|>"
+
+  # H100-80GB native-window batch lane: a 262,144-token window and 32,768
+  # output tokens on the bare launch shape (no speculation, so xgrammar
+  # enforces every constrained token), admitting up to 32 running requests
+  # with decode CUDA graphs through batch 32. The name matches the
+  # Qwen3.8-27B-FP8 profile of the same shape. No speculative twin: the bare
+  # route already runs without speculation. Standalone so it inherits nothing
+  # from the 8K route.
+  # Only 10 of the 40 layers keep a KV cache (2 KV heads x 256, BF16), about
+  # 20 KiB per token, so one full window is about 5 GiB; the other 30 are
+  # linear attention with fixed-size state. Measured on one H100 80GB: a
+  # 247K-token prompt, a 12,288-token completion, and 8 concurrent requests of
+  # about 30K tokens (or about 115K) each all completed. At 0.85 static memory
+  # the 8-request peak left 1.8 GiB of the card free; 0.80 leaves 5.8 GiB with
+  # the same results.
+  h100-256k-batch-no-spec:
+    max_output_tokens: 32768
+    max_batch_tokens: 262144
+    compute_precision: bfloat16
+    adapter_path: sie_server.adapters.sglang.qwen4:SGLangQwen4Adapter
+    kv_budget_tokens: 262144
+    adapter_options:
+      loadtime:
+        max_seq_length: 262144
+        extra_env:
+          SIE_SGLANG_SINGLE_IMAGE_MAX_PIXELS: "3211264"
+        mem_fraction_static: 0.80
+        served_model_name: Qwen/Qwen4-35B-A3B-FP8
+        grammar_backend: xgrammar
+        reasoning_parser: qwen4
+        tool_call_parser: qwen4
+        speculative:
+          enabled: false
+        extra_launch_args:
+          - "--mm-process-config"
+          - '{"image":{"min_pixels":65536,"max_pixels":1003520}}'
+          - "--constrained-json-disable-any-whitespace"
+          - "--qsa-indexer-dtype"
+          - "fp8_e4m3"
+          - "--linear-attn-prefill-backend"
+          - "flashinfer"
+          - "--linear-attn-decode-backend"
+          - "flashinfer"
+          - "--mamba-ssm-dtype"
+          - "bfloat16"
+          - "--chunked-prefill-size"
+          - "32768"
+          - "--max-prefill-tokens"
+          - "32768"
+          - "--max-running-requests"
+          - "32"
+          - "--cuda-graph-max-bs-decode"
+          - "32"
+      runtime:
+        first_chunk_timeout_s: 900
+        inter_chunk_timeout_s: 30
+        overall_timeout_s: 1800
+        default_sampling:
+          temperature: 0.7
+          top_p: 0.8
+          top_k: 20
+          presence_penalty: 1.5
         stop_tokens:
           - "<|im_end|>"
