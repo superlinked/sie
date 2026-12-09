@@ -2592,7 +2592,7 @@ impl VanishingLink {
 
 /// The sidecar notices a vanished server after 3 s and then sends the results
 /// that went to the old connection again. Only work that JetStream
-/// delivered to that connection, until the open pull requests expired (0.5 s),
+/// delivered to that connection, until the open pull requests expired (200 ms),
 /// waits for its redelivery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn work_is_answered_soon_after_the_sidecars_nats_server_vanishes() {
@@ -2605,7 +2605,7 @@ async fn work_is_answered_soon_after_the_sidecars_nats_server_vanishes() {
     const VANISH_AT: u32 = 50;
     const INTERVAL: Duration = Duration::from_millis(20);
     const ANSWER_BUDGET: Duration = Duration::from_secs(5);
-    const PULL_EXPIRY: Duration = Duration::from_millis(500);
+    const PULL_EXPIRY: Duration = Duration::from_millis(200);
     const MARGIN: Duration = Duration::from_millis(100);
 
     let nats = NatsHarness::start().await;

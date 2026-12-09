@@ -203,10 +203,16 @@ subject tokens by the gateway and sidecar helpers.
 
 The sidecar creates one long-lived async-nats pull stream for pool work. A slow
 reconciler re-ensures stream and durable metadata outside the fetch loop.
-Its pull requests expire after 0.5 s (`SIE_NATS_PULL_EXPIRES_S` sets whole
-seconds), and the consumer leader sends a heartbeat every 250 ms while it has no
-work. After 2 s without either, or when no leader is subscribed, the sidecar
-builds a new stream, because the requests were lost with the old leader.
+Its pull requests expire after 200 ms, and the consumer leader sends a heartbeat
+every 100 ms while it has no work. After 2 s without either, or when no leader is
+subscribed, the sidecar builds a new stream, because the requests were lost with
+the old leader.
+
+The short expiry limits how much work goes to a lost connection (see below), and
+it costs about 15 small messages per second for each pull loop. With 200 idle
+loops on 50 consumers, each of three local NATS servers used about 22% of a CPU
+core, against 2.5% with an expiry of 5 s. `SIE_NATS_PULL_EXPIRES_S` sets a longer
+one in whole seconds, with a heartbeat every 500 ms.
 
 The sidecar also creates and polls the worker-specific direct-dispatch stream.
 Generation uses that stream for HRW placement; capped logical batch pools use it

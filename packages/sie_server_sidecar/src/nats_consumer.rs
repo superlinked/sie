@@ -878,15 +878,16 @@ async fn ensure_stream_and_consumer_inner(
     Ok(consumer)
 }
 
-/// Shortest accepted expiry of a pull request.
-pub(crate) const MIN_PULL_EXPIRES: Duration = Duration::from_millis(500);
 /// How often the consumer leader writes to a pull request that has no messages.
 /// The server refuses a value above half of the request's expiry.
-const PULL_HEARTBEAT: Duration = Duration::from_millis(250);
-const _: () = assert!(PULL_HEARTBEAT.as_millis() * 2 <= MIN_PULL_EXPIRES.as_millis());
+fn pull_heartbeat(expires: Duration) -> Duration {
+    (expires / 2).min(Duration::from_millis(500))
+}
+
 /// Silence after which [`PullStream`] reports a missing heartbeat.
-pub(crate) const PULL_SILENCE: Duration = Duration::from_millis(500);
-const _: () = assert!(PULL_SILENCE.as_millis() == 2 * PULL_HEARTBEAT.as_millis());
+pub(crate) fn pull_silence(expires: Duration) -> Duration {
+    pull_heartbeat(expires) * 2
+}
 
 /// Lightweight wrapper around a pull consumer stream.
 pub struct NatsConsumer {
@@ -919,7 +920,7 @@ impl NatsConsumer {
             .stream()
             .max_messages_per_batch(batch)
             .expires(expires)
-            .heartbeat(PULL_HEARTBEAT)
+            .heartbeat(pull_heartbeat(expires))
             .messages()
             .await?;
         Ok(stream)
