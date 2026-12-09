@@ -1004,7 +1004,8 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             outside = None
             if scoring.outside is not None:
                 outside = scoring.outside[torch.tensor(call.segments)]
-                logits = logits.float().cpu().masked_fill(outside, float("-inf"))
+                if not self._config.has_none:
+                    logits = logits.float().cpu().masked_fill(outside, float("-inf"))
             probabilities = self._config.probabilities(logits, call.inactive, scoring.calibration)
             if not bool(torch.isfinite(probabilities).all()):
                 raise ValueError("Decision model returned an invalid probability distribution")

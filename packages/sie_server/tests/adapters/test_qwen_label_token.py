@@ -1138,8 +1138,8 @@ def test_the_base_checkpoints_scoring_config_applies_to_rows_without_a_lora(vers
 
     raw = raw_logits(adapter, engine, TEXTS[:2], -1)
     assert chat["violence"] == {"type": "not_applicable", "version": "base-v1"}
-    for answers, row, active in [(chat, raw[:1], [0, 1, 3]), (comment, raw[1:], [0, 1, 2, 3])]:
-        want = expected(row, active)[0].tolist()
+    for answers, row in [(chat, raw[:1]), (comment, raw[1:])]:
+        want = expected(row, [0, 1, 2, 3])[0].tolist()
         assert answers["spam"]["noul"] == pytest.approx(calibrated(want[0], 0.5, -0.25), abs=1e-6)
         assert answers["harassment"]["noul"] == pytest.approx(want[1], abs=1e-6)
         assert {answer["version"] for answer in answers.values()} == {"base-v1"}
@@ -1206,20 +1206,22 @@ def test_one_forward_scores_each_slot_with_its_own_version_calibration_and_segme
     from_a, from_b, from_c, from_base = (output.data for output in primed)
     slots = {name: adapter._lora_slots[str(sources[name])] for name in "abc"}
     for answers, raw in zip(from_a, raw_logits(adapter, engine, TEXTS[:2], slots["a"]), strict=True):
-        # In the segment and not scored by the adapter: 0. Outside the segment: not applicable.
-        assert answers["spam"]["noul"] == pytest.approx(calibrated(expected(raw[None], [0, 3])[0, 0].item(), 2.0, 0.0))
+        # In the segment and not scored by the adapter: 0. Outside the segment: not applicable, still in the softmax.
+        assert answers["spam"]["noul"] == pytest.approx(
+            calibrated(expected(raw[None], [0, 1, 3])[0, 0].item(), 2.0, 0.0)
+        )
         assert (answers["violence"]["noul"], answers["harassment"]["type"]) == (0.0, "not_applicable")
-    for answers, raw, active in zip(
-        from_b, raw_logits(adapter, engine, TEXTS, slots["b"]), ([0, 1, 3], [0, 3], [0, 1, 3]), strict=True
+    for answers, raw, segment in zip(
+        from_b, raw_logits(adapter, engine, TEXTS, slots["b"]), ("chat", "mail", "chat"), strict=True
     ):
-        want = expected(raw[None], active)[0].tolist()
+        want = expected(raw[None], [0, 1, 2, 3])[0].tolist()
         assert answers["spam"]["noul"] == pytest.approx(calibrated(want[0], 0.5, 1.0), abs=1e-6)
         assert answers["violence"]["type"] == "not_applicable"
-        assert (answers["harassment"].get("noul") is None) is (active == [0, 3])
+        assert (answers["harassment"].get("noul") is None) is (segment == "mail")
     want = expected(raw_logits(adapter, engine, TEXTS[:1], slots["c"]), [0, 1, 2, 3])[0].tolist()
     assert [from_c[0][name]["noul"] for name in THREE_LABELS] == pytest.approx(want[:3], abs=1e-6)
     for answers, raw in zip(from_base, raw_logits(adapter, engine, TEXTS[1:], -1), strict=True):
-        want = expected(raw[None], [0, 2, 3])[0].tolist()
+        want = expected(raw[None], [0, 1, 2, 3])[0].tolist()
         assert [answers["spam"]["noul"], answers["violence"]["noul"]] == pytest.approx([want[0], want[2]], abs=1e-6)
         assert answers["harassment"] == {"type": "not_applicable", "version": "base-v1"}
 

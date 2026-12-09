@@ -245,11 +245,11 @@ def scored(checkpoint, tmp_path, monkeypatch):
     return SimpleNamespace(path=directory, model=checkpoint.model, tokenizer=checkpoint.tokenizer)
 
 
-def test_segment_masks_labels_out_of_the_softmax_and_answers_them_not_applicable(scored, monkeypatch):
+def test_with_none_a_label_outside_the_segment_stays_in_the_softmax_and_is_answered_not_applicable(scored, monkeypatch):
     adapter, engine = loaded(scored, monkeypatch, none_label=" NONE")
     schema = {name: {"type": "noul"} for name in LABELS}
     output = adapter.extract([Item(text="you are awful", metadata={"segment": "chat"})], output_schema=schema)
-    _, logits = label_logits(scored, "you are awful", [" SPAM", " HARASS", " NONE"])
+    _, logits = label_logits(scored, "you are awful", [" SPAM", " HARASS", " VIOLENCE", " NONE"])
     expected = logits.softmax(0).tolist()
     answers = output.data[0]
     assert answers["spam"]["noul"] == pytest.approx(expected[0], abs=1e-12)
@@ -258,6 +258,18 @@ def test_segment_masks_labels_out_of_the_softmax_and_answers_them_not_applicable
     assert {answer["version"] for answer in answers.values()} == {"policy-2026-12-01"}
     assert len(engine.payloads) == 1
     assert engine.payloads[0]["token_ids_logprob"][0] == list(adapter._code_ids)
+
+
+def test_without_none_a_segment_chooses_among_its_own_labels(scored, monkeypatch):
+    adapter, _ = loaded(scored, monkeypatch)
+    schema = {name: {"type": "noul"} for name in LABELS}
+    output = adapter.extract([Item(text="you are awful", metadata={"segment": "chat"})], output_schema=schema)
+    _, logits = label_logits(scored, "you are awful", [" SPAM", " HARASS"])
+    expected = logits.softmax(0).tolist()
+    answers = output.data[0]
+    assert answers["spam"]["noul"] == pytest.approx(expected[0], abs=1e-12)
+    assert answers["harassment"]["noul"] == pytest.approx(expected[1], abs=1e-12)
+    assert answers["violence"] == {"type": "not_applicable", "version": "policy-2026-12-01"}
 
 
 def test_checkpoint_calibration_and_version_apply_per_segment(scored, monkeypatch):

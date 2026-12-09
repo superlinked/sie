@@ -240,14 +240,15 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
     def label_probabilities(self, logprobs: list[float], segment: str | None = None) -> dict[str, float]:
         """The probability of each label that applies in ``segment``, from the label tokens' log-probabilities.
 
-        A label outside the segment is left out, of the result and of the softmax.
+        A label outside the segment is left out of the result. With ``none_label`` it stays in the softmax, so an input
+        that matches it matches none of the segment's labels; without it, the choice is among the segment's labels.
         """
         applicable = [
             index
             for index, name in enumerate(self._label_names)
             if self._segments is None or segment is None or name in self._segments[segment]
         ]
-        scored = [*applicable, *([len(self._label_names)] if self._has_none else [])]
+        scored = [*range(len(self._label_names)), len(self._label_names)] if self._has_none else applicable
         probabilities: dict[str, float] = {}
         for index in applicable:
             name = self._label_names[index]
