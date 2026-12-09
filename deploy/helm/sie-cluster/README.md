@@ -2124,11 +2124,13 @@ calls when the key lists several tokens. Before you start:
   0.11.7, with the auth values, `gateway.extraEnv` and the sidecar `extraEnv`
   unchanged, and wait for the rollouts. Otherwise step 3 gives the sidecars every
   client token.
-- Stay on the installed chart: pass the version that `helm list` shows as
-  `--version` in step 3, or the same chart path if you installed from a checkout,
-  whose version can match a different published chart. Do not upgrade the chart
-  between steps 1 and 5: a newer chart's hooks can wait for a metric that the
-  paused gateway does not send.
+- Use exactly the chart that is installed now, after any upgrade above, for every
+  run in step 3. For a published chart, pass the version that `helm list` shows as
+  `--version`. If the installed chart came from a checkout, use the same path at the
+  same commit, because its version can match a different published chart. Do not
+  change the chart between steps 1 and 5: an older one can ignore `gatewayToken`,
+  and a newer one's hooks can wait for a metric that the paused gateway does not
+  send.
 - Set the key that `gateway.auth.tokenSecretName` will name to exactly the tokens
   the gateway accepts now, or it refuses the missing ones after step 5.
 
