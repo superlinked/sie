@@ -2074,10 +2074,9 @@ and waiting for the rollout after each change:
   that holds one token. If either names the gateway's own key, give it another
   key that holds only the current token.
 - `SIE_AUTH_TOKEN` or `SIE_AUTH_TOKENS` in `gateway.extraEnv` replaces the Secret
-  on the gateway. Set the Secret key to exactly the tokens the gateway accepts
-  now, then follow [the steps for leaving
-  extraEnv](#moving-gateway-auth-out-of-extraenv) in their own order. A non-empty
-  `SIE_AUTH_TOKENS` is the whole list: the gateway then ignores `SIE_AUTH_TOKEN`.
+  on the gateway. Before you change the Secret key, follow [the steps for leaving
+  extraEnv](#moving-gateway-auth-out-of-extraenv) in their own order. They say
+  which tokens the key must hold.
 
 Then rotate:
 
@@ -2131,10 +2130,11 @@ calls when the key lists several tokens. Before you start:
   change the chart between steps 1 and 5: an older one can ignore `gatewayToken`,
   and a newer one's hooks can wait for a metric that the paused gateway does not
   send.
-- If `mcpEdge.clusterApiKey` or `placementApplier.clientToken` names the key that
-  the gateway will use, give it another key that holds only its current token,
-  run `helm upgrade` with the same installed chart and wait for its rollout. Both
-  present the whole value of their key.
+- If `mcpEdge.clusterApiKey`, `placementApplier.clientToken` or the sidecars'
+  `gatewayToken` names the key that the gateway will use, give it another key that
+  holds only its current token, run `helm upgrade` with the same installed chart
+  and wait for its rollout. The first two present the whole value of their key, and
+  the sidecars would receive every client token.
 - Then, in the Secret that `gateway.auth.tokenSecretName` will name, set the key
   `gateway.auth.tokenSecretKey` (default `SIE_AUTH_TOKEN`) to exactly the tokens
   the gateway accepts now, separated by commas, or it refuses the missing ones
