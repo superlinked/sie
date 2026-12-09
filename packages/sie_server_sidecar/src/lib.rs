@@ -1883,7 +1883,8 @@ async fn build_pull_stream(
     }
 }
 
-const LEADER_RETRY_DELAY: Duration = Duration::from_millis(100);
+const MIN_LEADER_RETRY_DELAY: Duration = Duration::from_millis(100);
+const MAX_LEADER_RETRY_DELAY: Duration = Duration::from_secs(1);
 /// Rebuilding while the leader is only slow leaves the messages it still sends
 /// to the old stream waiting for `ack_wait`.
 const LEADER_SILENCE: Duration = Duration::from_secs(2);
@@ -1894,6 +1895,7 @@ struct PullSilence {
     /// How long a poll lasts that ends with a missing heartbeat.
     timeout: Duration,
     silent: Duration,
+    retry_delay: Duration,
 }
 
 impl PullSilence {
@@ -1901,11 +1903,25 @@ impl PullSilence {
         Self {
             timeout: pull_silence(pull_expires),
             silent: Duration::ZERO,
+            retry_delay: MIN_LEADER_RETRY_DELAY,
         }
     }
 
+    /// The leader answered.
     fn reset(&mut self) {
+        *self = Self {
+            silent: Duration::ZERO,
+            retry_delay: MIN_LEADER_RETRY_DELAY,
+            ..*self
+        };
+    }
+
+    /// How long to wait before the stream is rebuilt without a leader.
+    fn next_retry_delay(&mut self) -> Duration {
         self.silent = Duration::ZERO;
+        let delay = self.retry_delay;
+        self.retry_delay = (delay * 2).min(MAX_LEADER_RETRY_DELAY);
+        delay
     }
 
     /// `polled` is how long the failed poll lasted. One shorter than the timeout
@@ -2057,6 +2073,12 @@ async fn run_pull_loop(
             biased;
             _ = shutdown.wait() => break 'outer,
             next = stream.as_mut().expect("pull stream is initialized").next() => next,
+            // async-nats stops its heartbeat timer when a heartbeat arrives, and
+            // starts it again only with the next poll.
+            _ = sleep(silence.timeout * 2) => {
+                silence.reset();
+                continue 'outer;
+            }
         };
         let first_msg = match first {
             Some(Ok(msg)) => {
@@ -2076,12 +2098,11 @@ async fn run_pull_loop(
                 drop(first_permit);
                 if silence.leader_is_gone(e.kind(), polled.elapsed()) {
                     info!(error = %e, "no consumer leader answers; rebuilding the pull stream");
-                    silence.reset();
                     stream = None;
                     tokio::select! {
                         biased;
                         _ = shutdown.wait() => break 'outer,
-                        _ = sleep(LEADER_RETRY_DELAY) => {}
+                        _ = sleep(silence.next_retry_delay()) => {}
                     }
                 }
                 continue 'outer;
@@ -2250,8 +2271,11 @@ mod tests {
                 assert!(!silence.leader_is_gone(MissingHeartbeat, timeout));
             }
             assert!(silence.leader_is_gone(MissingHeartbeat, timeout));
-            silence.reset();
+            assert_eq!(silence.next_retry_delay(), MIN_LEADER_RETRY_DELAY);
             assert!(silence.leader_is_gone(NoResponders, Duration::ZERO));
+            assert_eq!(silence.next_retry_delay(), MIN_LEADER_RETRY_DELAY * 2);
+            silence.reset();
+            assert_eq!(silence.next_retry_delay(), MIN_LEADER_RETRY_DELAY);
         }
     }
 

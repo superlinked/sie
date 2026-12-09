@@ -2533,6 +2533,11 @@ enum Link {
 
 impl VanishingLink {
     async fn start(nats_port: u16) -> Self {
+        Self::with_dead_attempts(nats_port, 0).await
+    }
+
+    /// After the loss, the first `dead` connection attempts get no answer.
+    async fn with_dead_attempts(nats_port: u16, dead: u32) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind link");
@@ -2542,10 +2547,15 @@ impl VanishingLink {
         let states = state.clone();
         tokio::spawn(async move {
             while let Ok((mut sidecar, _)) = listener.accept().await {
-                let can_vanish = *accepted.borrow() == 0;
+                let earlier = *accepted.borrow();
+                let can_vanish = earlier == 0;
                 accepted.send_modify(|count| *count += 1);
                 let mut state = states.subscribe();
                 tokio::spawn(async move {
+                    if (1..=dead).contains(&earlier) {
+                        let _unanswered = sidecar;
+                        return std::future::pending().await;
+                    }
                     let mut nats = tokio::net::TcpStream::connect(("127.0.0.1", nats_port))
                         .await
                         .expect("connect to nats-server");
@@ -2727,6 +2737,94 @@ async fn results_reach_a_gateway_that_reconnects_after_the_sidecar() {
         stream.info().await.expect("stream info").state.messages,
         1,
         "the lost ACK is not repeated, so that JetStream can still redeliver"
+    );
+}
+
+/// The sidecar and a gateway lose the same server while a slow model runs, and
+/// the gateway is back later. Every request must be answered, at the latest by a
+/// redelivery.
+async fn assert_no_answer_is_lost(
+    pool: &'static str,
+    gateway: async_nats::ConnectOptions,
+    dead_attempts: u32,
+) {
+    const REQUESTS: usize = 120;
+    const VANISH_AT: usize = 40;
+    const INTERVAL: Duration = Duration::from_millis(50);
+    const MODEL_DELAY_MS: u64 = 800;
+    const REDELIVERED_BY: Duration = Duration::from_secs(45);
+
+    let nats = NatsHarness::start().await;
+    let worker_link = VanishingLink::start(nats.port).await;
+    let gateway_link = VanishingLink::with_dead_attempts(nats.port, dead_attempts).await;
+    let sock = ShortSocket::new("ipc.sock");
+    let _python = PythonHarness::start_with_delay_ms(sock.path.clone(), MODEL_DELAY_MS).await;
+    let (bundle, model_id) = ("default", "BAAI/bge-m3");
+    let probe_port = find_free_tcp_port();
+    let _worker =
+        WorkerHarness::spawn(&worker_link.url, &sock.path, pool, bundle, probe_port, None);
+    wait_for_tcp(probe_port, Duration::from_secs(30))
+        .await
+        .expect("worker probe port");
+    sleep(Duration::from_millis(500)).await;
+
+    let gateway = gateway.connect(&gateway_link.url).await.expect("gateway");
+    let inbox = format!("_INBOX.{pool}");
+    let mut answers = gateway
+        .subscribe(format!("{inbox}.>"))
+        .await
+        .expect("subscribe");
+    gateway.flush().await.expect("flush");
+    let observer = async_nats::connect(&nats.url).await.expect("observer");
+    let js = async_nats::jetstream::new(observer);
+    let subject = pool_work_subject(pool, pool, bundle, model_id);
+
+    let mut missing: HashSet<String> = (0..REQUESTS).map(|i| format!("{inbox}.r{i}")).collect();
+    let publish = async {
+        let mut ticks = tokio::time::interval(INTERVAL);
+        for index in 0..REQUESTS {
+            ticks.tick().await;
+            if index == VANISH_AT {
+                worker_link.set(Link::Vanished);
+                gateway_link.set(Link::Vanished);
+            }
+            let request_id = format!("r{index}");
+            let reply = format!("{inbox}.{request_id}");
+            publish_work_item(&js, &subject, &request_id, model_id, "", pool, &reply).await;
+        }
+    };
+    let collect = timeout(REDELIVERED_BY, async {
+        while !missing.is_empty() {
+            let answer = answers.next().await.expect("answer");
+            missing.remove(answer.subject.as_str());
+        }
+    });
+    let _ = tokio::join!(publish, collect);
+    assert!(
+        missing.is_empty(),
+        "{pool}: {} answers were lost: {missing:?}",
+        missing.len()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_answer_is_lost_when_a_gateway_reconnects_after_the_sidecar() {
+    if skip_unless_tools_available() {
+        return;
+    }
+    let _guard = smoke_test_guard().await;
+
+    let current = async_nats::ConnectOptions::new()
+        .ping_interval(Duration::from_secs(1))
+        .connection_timeout(Duration::from_secs(1))
+        .reconnect_delay_callback(|_| Duration::from_millis(100));
+    // Before this limit was shortened: noticed after 6 s, then a wait of 2 s.
+    let older = async_nats::ConnectOptions::new()
+        .ping_interval(Duration::from_secs(2))
+        .reconnect_delay_callback(|_| Duration::from_secs(2));
+    tokio::join!(
+        assert_no_answer_is_lost("gateway-two-dead-attempts", current, 2),
+        assert_no_answer_is_lost("gateway-older", older, 0),
     );
 }
 

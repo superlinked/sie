@@ -1118,17 +1118,22 @@ async fn confirmed_work_is_not_resent() {
     streams.assert_only_second_item_resent(&request_id).await;
 }
 
-/// A slow stream is not an unsafe one: its first answer still counts.
+/// A slow stream has not lost the work, so its first answer still counts and the
+/// timed fallback stays possible.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_late_acknowledgement_confirms_work_that_may_not_be_resent() {
-    // With the second one, no resend is possible at the time of the answer.
-    for request_timeout in [REQUEST_TIMEOUT, LATE_ACK + FIRST_ACK_WAIT / 2] {
+async fn a_late_acknowledgement_confirms_directly_dispatched_work() {
+    // With the short timeout, no resend is possible at the time of the answer.
+    for (request_timeout, duplicate_window) in [
+        (REQUEST_TIMEOUT, DEFAULT_WINDOW),
+        (REQUEST_TIMEOUT, Duration::from_secs(60)),
+        (LATE_ACK + FIRST_ACK_WAIT / 2, DEFAULT_WINDOW),
+    ] {
         let Some(streams) = ScriptedStreams::start(request_timeout).await else {
             return;
         };
         streams.script(|script| {
             script.to_worker_stream = Answer::StoredLate;
-            script.duplicate_window = Duration::from_secs(60);
+            script.duplicate_window = duplicate_window;
         });
         let sent = streams.generate().await;
         let request_id = sent.request_id.clone();

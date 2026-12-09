@@ -40,14 +40,15 @@ const ROUNDS: [Duration; 8] = [
     Duration::from_secs(16),
     Duration::from_secs(30),
 ];
-/// Bound on the payloads in the log, and on those being repeated. The oldest go
-/// first.
+/// Bound on the memory of the results in the log, and of those being repeated.
+/// The oldest go first.
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 
 struct Sent {
     at: Instant,
     subject: Subject,
     payload: Bytes,
+    allocated: usize,
 }
 
 #[derive(Default)]
@@ -58,14 +59,14 @@ struct Results {
 
 impl Results {
     fn push(&mut self, sent: Sent) {
-        self.bytes += sent.payload.len();
+        self.bytes += sent.allocated;
         self.sent.push_back(sent);
         self.drop_oldest_while(|bytes, _| bytes > MAX_BYTES);
     }
 
     fn drop_oldest_while(&mut self, unwanted: impl Fn(usize, &Sent) -> bool) {
         while let Some(oldest) = self.sent.pop_front_if(|sent| unwanted(self.bytes, sent)) {
-            self.bytes -= oldest.payload.len();
+            self.bytes -= oldest.allocated;
         }
     }
 }
@@ -96,12 +97,14 @@ impl SentLog {
     }
 
     /// Call before the publish, so that no result is missing from the log.
-    pub(crate) fn record(&self, subject: Subject, payload: Bytes) {
+    /// `allocated` is the memory that `payload` keeps in use.
+    pub(crate) fn record(&self, subject: Subject, payload: Bytes, allocated: usize) {
         let mut state = self.state();
         state.results.push(Sent {
             at: Instant::now(),
             subject,
             payload,
+            allocated,
         });
         state.prune();
     }
@@ -195,6 +198,10 @@ mod tests {
         (log, rounds)
     }
 
+    fn record(log: &SentLog, payload: &'static str) {
+        log.record("r".into(), payload.into(), payload.len());
+    }
+
     async fn pass(duration: Duration) {
         tokio::time::sleep(duration + Duration::from_millis(1)).await;
     }
@@ -207,16 +214,16 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn results_around_a_reconnect_are_repeated_until_a_redelivery_is_due() {
         let (log, rounds) = start();
-        log.record("r".into(), "old".into());
+        record(&log, "old");
         pass(LOSS_WINDOW).await;
-        log.record("r".into(), "lost".into());
+        record(&log, "lost");
         reconnect(&log);
         pass(Duration::ZERO).await;
         assert_eq!(*rounds.lock().unwrap(), [["lost"]]);
 
-        log.record("r".into(), "sent since".into());
+        record(&log, "sent since");
         pass(LOSS_WINDOW).await;
-        log.record("r".into(), "later".into());
+        record(&log, "later");
         pass(Duration::from_secs(60)).await;
         let rounds = rounds.lock().unwrap();
         assert_eq!(rounds.len(), ROUNDS.len());
@@ -228,10 +235,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_second_reconnect_starts_the_rounds_again() {
         let (log, rounds) = start();
-        log.record("r".into(), "first".into());
+        record(&log, "first");
         reconnect(&log);
         pass(Duration::from_secs(10)).await;
-        log.record("r".into(), "second".into());
+        record(&log, "second");
         reconnect(&log);
         rounds.lock().unwrap().clear();
         pass(Duration::from_secs(60)).await;
@@ -244,7 +251,7 @@ mod tests {
     async fn the_first_connection_repeats_nothing() {
         let (log, rounds) = start();
         log.observe(&Event::Connected);
-        log.record("r".into(), "result".into());
+        record(&log, "result");
         pass(Duration::from_secs(60)).await;
         assert!(rounds.lock().unwrap().is_empty());
         assert_eq!(log.state().results.bytes, 0);
@@ -253,12 +260,11 @@ mod tests {
     #[tokio::test]
     async fn the_log_is_bounded() {
         let log = SentLog::default();
-        let payload = Bytes::from(vec![0; MAX_BYTES / 4]);
         for _ in 0..10 {
-            log.record("r".into(), payload.clone());
+            log.record("r".into(), Bytes::new(), MAX_BYTES / 4);
         }
         assert_eq!(log.state().results.sent.len(), 4);
-        log.record("r".into(), vec![0; MAX_BYTES + 1].into());
+        log.record("r".into(), Bytes::new(), MAX_BYTES + 1);
         assert_eq!(log.state().results.bytes, 0);
     }
 }

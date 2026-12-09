@@ -1914,10 +1914,18 @@ fn monitor_publish_acks(
     let items = if resend.is_some() { items } else { Vec::new() };
     DispatchDurability::from_future(async move {
         let (request_id, context) = (acks.request_id.clone(), acks.context);
-        let Some(resend) = resend else {
+        let Some(mut resend) = resend else {
             return acks.confirm().await;
         };
-        acks.settle(FIRST_ACK_WAIT).await;
+        let wait = if resend.has_fallback {
+            PUBLISH_ACK_COMPLETION_TIMEOUT
+        } else {
+            FIRST_ACK_WAIT
+        };
+        tokio::select! {
+            () = acks.settle(wait) => {}
+            Ok(()) = resend.reconnects.changed() => {}
+        }
         let overdue = acks.missing.len();
         let collected = &acks.received;
         let error = match &collected.first_error {
@@ -4840,6 +4848,8 @@ impl WorkPublisher {
             subject,
             delivery,
             first_publish,
+            has_fallback: matches!(target, PublishTarget::Worker { .. }),
+            reconnects: retrier.reconnects(),
             _retained: retained,
         })
     }

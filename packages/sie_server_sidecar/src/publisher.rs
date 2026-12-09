@@ -313,9 +313,12 @@ impl WorkPublisher {
     async fn publish_recorded(
         &self,
         subject: Subject,
-        payload: Bytes,
+        payload: Vec<u8>,
     ) -> Result<(), async_nats::PublishError> {
-        self.sent.record(subject.clone(), payload.clone());
+        let allocated = payload.capacity();
+        let payload = Bytes::from(payload);
+        self.sent
+            .record(subject.clone(), payload.clone(), allocated);
         self.client.publish(subject, payload).await
     }
 
@@ -410,10 +413,7 @@ impl WorkPublisher {
                 } else {
                     ResultTransportMode::Single
                 };
-                match self
-                    .publish_recorded(reply_subject.into(), bytes.into())
-                    .await
-                {
+                match self.publish_recorded(reply_subject.into(), bytes).await {
                     Ok(()) => self
                         .telemetry
                         .result_transport_completed(mode, ResultTransportOutcome::Published),
@@ -458,10 +458,15 @@ impl WorkPublisher {
                     // deliberately leaves the JetStream item unacked so the
                     // whole transfer is retried.
                     let envelope_bytes = bytes.len();
-                    match self
-                        .publish_recorded(reply_subject.into(), bytes.into())
-                        .await
-                    {
+                    // A repeated transfer of a direct worker could displace the
+                    // one of the pool worker that replaced it.
+                    let published = if context.worker_direct {
+                        let subject = reply_subject.to_string();
+                        self.client.publish(subject, bytes.into()).await
+                    } else {
+                        self.publish_recorded(reply_subject.into(), bytes).await
+                    };
+                    match published {
                         Ok(()) => {
                             self.telemetry.result_chunk_published(envelope_bytes);
                         }

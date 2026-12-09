@@ -40,6 +40,9 @@ use super::publisher::{PendingAcks, PublishAcks, WorkStreamConfig};
 
 /// How long an item may stay unacknowledged before the stream is asked whether
 /// it can be sent again. The first acknowledgement still counts if it is late.
+/// Directly dispatched work waits until that one times out, unless the
+/// connection is replaced: a resend on a slow stream would rule out its timed
+/// fallback to the pool.
 pub(super) const FIRST_ACK_WAIT: Duration = Duration::from_secs(1);
 /// How long after its first publish an item may still be confirmed. It covers
 /// noticing a vanished server (3 s), several reconnect attempts that time out
@@ -259,6 +262,11 @@ impl PublishRetrier {
             .ok()
     }
 
+    /// Reports every reconnect from now on.
+    pub(super) fn reconnects(&self) -> watch::Receiver<u64> {
+        self.reconnects.subscribe()
+    }
+
     pub(super) fn mark_reconnected(&self) {
         self.reconnects.send_modify(|count| *count += 1);
     }
@@ -336,6 +344,8 @@ pub(super) struct Resend {
     pub(super) subject: String,
     pub(super) delivery: Arc<Delivery>,
     pub(super) first_publish: Instant,
+    pub(super) has_fallback: bool,
+    pub(super) reconnects: watch::Receiver<u64>,
     pub(super) _retained: OwnedSemaphorePermit,
 }
 
@@ -401,7 +411,7 @@ impl Resend {
         context: &'static str,
         items: &mut Vec<UnconfirmedItem>,
     ) {
-        let mut reconnects = self.retrier.reconnects.subscribe();
+        let mut reconnects = self.retrier.reconnects();
         let mut backoff = INITIAL_BACKOFF;
         loop {
             let round = async {

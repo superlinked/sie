@@ -206,7 +206,7 @@ reconciler re-ensures stream and durable metadata outside the fetch loop.
 Its pull requests expire after 200 ms, and the consumer leader sends a heartbeat
 every 100 ms while it has no work. After 2 s without either, or when no leader is
 subscribed, the sidecar builds a new stream, because the requests were lost with
-the old leader.
+the old leader. It waits 100 ms before that, doubling to 1 s.
 
 The short expiry limits how much work goes to a lost connection (see below), and
 it costs about 15 small messages per second for each pull loop. With 200 idle
@@ -287,6 +287,8 @@ after `ack_wait` (30 s). Not covered:
 - Work that the consumer leader delivered to the lost connection before the pull
   requests expired. JetStream redelivers it after `ack_wait`.
 - Generation chunks. The gateway ends a stream with a gap as a transport failure.
+- Directly dispatched results that are too large for one message. The gateway
+  sends that work to the pool when no result arrives.
 - Results published while only the gateway is disconnected.
 
 On the generation path the sidecar publishes a backend `publish` event only

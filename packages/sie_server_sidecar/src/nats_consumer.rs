@@ -186,6 +186,8 @@ pub(crate) const PING_INTERVAL: Duration = Duration::from_secs(1);
 /// Limit for one connection attempt. A Service can still name the address of a
 /// server that is gone, and nothing answers there.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+/// Limit for the second attempt at startup, after which the sidecar gives up.
+const LAST_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Connect to NATS and return a JetStream context. `sent` learns when the
 /// connection is lost and restored.
@@ -215,10 +217,17 @@ pub async fn connect(
     if let Some(credentials) = credentials {
         options = options.user_and_password(credentials.user.clone(), credentials.password.clone());
     }
-    let client = options
-        .connect(nats_url)
-        .await
-        .map_err(|source| NatsSetupError::Connect { source })?;
+    let client = match options.clone().connect(nats_url).await {
+        Ok(client) => client,
+        Err(error) => {
+            warn!(error = %error, "first NATS connection attempt failed");
+            options
+                .connection_timeout(LAST_CONNECT_TIMEOUT)
+                .connect(nats_url)
+                .await
+                .map_err(|source| NatsSetupError::Connect { source })?
+        }
+    };
     let js = async_nats::jetstream::new(client.clone());
     Ok((client, js))
 }
