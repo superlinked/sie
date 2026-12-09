@@ -5735,3 +5735,23 @@ def test_collector_keeps_every_shipped_machine_profile() -> None:
         shipped |= {pool.get("machineProfile", name) for name, pool in pools.items()}
     assert shipped
     assert shipped <= allowed, sorted(shipped - allowed)
+
+
+def test_gateway_replicas_prefer_other_nodes_and_other_zones(tmp_path: Path) -> None:
+    documents = rendered_documents(tmp_path, {})
+    (deployment,) = [
+        document
+        for document in documents
+        if document["kind"] == "Deployment"
+        and document["spec"]["selector"]["matchLabels"].get("app.kubernetes.io/component") == "gateway"
+    ]
+    (affinity,) = deployment["spec"]["template"]["spec"]["affinity"].values()
+    terms = affinity.pop("preferredDuringSchedulingIgnoredDuringExecution")
+
+    assert affinity == {}
+    assert {term["podAffinityTerm"]["topologyKey"]: term["weight"] for term in terms} == {
+        "kubernetes.io/hostname": 100,
+        "topology.kubernetes.io/zone": 50,
+    }
+    for term in terms:
+        assert term["podAffinityTerm"]["labelSelector"] == deployment["spec"]["selector"]

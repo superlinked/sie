@@ -322,16 +322,16 @@ gateway:
   tolerations: []
 
   # -- Affinity rules. Empty keeps the chart default: a PREFERRED pod
-  # anti-affinity on `kubernetes.io/hostname` that spreads gateway replicas
-  # across nodes, mirroring the worker StatefulSet. Preferred rather than
-  # required so a single-node dev cluster still schedules every replica.
+  # anti-affinity that spreads gateway replicas across nodes
+  # (`kubernetes.io/hostname`) and, with less weight, across zones
+  # (`topology.kubernetes.io/zone`). Preferred rather than required so a
+  # single-node dev cluster still schedules every replica.
   # Setting this replaces the default outright (no merge).
   #
-  # `topologySpreadConstraints` are deliberately not rendered: nothing in this
-  # chart declares a zone topology (no zone nodeSelectors, no zone-aware
-  # storage), the worker tier already establishes host-level anti-affinity as
-  # the chart's spreading idiom, and a DoNotSchedule constraint would leave
-  # replicas Pending on the single- and two-node clusters the chart supports.
+  # `topologySpreadConstraints` are deliberately not rendered: the worker tier
+  # already establishes anti-affinity as the chart's spreading idiom, and a
+  # DoNotSchedule constraint would leave replicas Pending on the single- and
+  # two-node clusters the chart supports.
   affinity: {}
 
   # -- Gateway auth (static token). The gateway does not receive the sie-config

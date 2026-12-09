@@ -152,6 +152,7 @@ gateway:
       service.beta.kubernetes.io/aws-load-balancer-type: external
       service.beta.kubernetes.io/aws-load-balancer-scheme: internal
       service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
+      service.beta.kubernetes.io/aws-load-balancer-attributes: load_balancing.cross_zone.enabled=true
       service.beta.kubernetes.io/aws-load-balancer-ssl-cert: arn:aws:acm:eu-central-1:<account>:certificate/<id>
       service.beta.kubernetes.io/aws-load-balancer-ssl-ports: "8080"
       service.beta.kubernetes.io/aws-load-balancer-healthcheck-protocol: http
@@ -165,6 +166,11 @@ gateway:
   `aws-load-balancer-scheme: internal` gives the NLB private addresses only.
   The controller reads these annotations when it creates the load balancer;
   to change them later, delete and recreate the Service.
+- `load_balancing.cross_zone.enabled=true` lets the NLB reach the gateways from
+  every zone. An NLB has an address in each zone and by default sends traffic only
+  to targets in the same one. When a zone loses its last gateway, callers that
+  still use that zone's address fail until they look the name up again. Traffic
+  between zones is charged.
 - The chart refuses a `LoadBalancer` gateway Service unless the gateway
   requires a token or `gateway.service.allowUnauthenticated=true` is set, and
   unless `gateway.service.allowPlaintext=true` acknowledges that the gateway
@@ -194,6 +200,50 @@ gateway:
 See the controller's
 [Service annotations](https://kubernetes-sigs.github.io/aws-load-balancer-controller/latest/guide/service/annotations/)
 for the full list.
+
+### Gateway rollouts behind the NLB
+
+An NLB needs longer to start sending traffic to a new gateway pod than Kubernetes
+needs to call it ready, and it keeps sending new connections to a removed pod for
+a while. With the defaults, a restart or an upgrade can therefore replace every
+gateway before the NLB uses the new ones, and requests fail in between. Set both
+of these before you install the chart:
+
+- Label the namespace, so that the controller adds its
+  [pod readiness gate](https://kubernetes-sigs.github.io/aws-load-balancer-controller/latest/deploy/pod_readiness_gate/)
+  to new pods. A gateway pod then counts as ready only once the NLB reports it
+  healthy, and the rollout waits for that:
+
+  ```bash
+  kubectl label namespace sie elbv2.k8s.aws/pod-readiness-gate-inject=enabled
+  ```
+
+  The controller adds the gate when a pod is created, and only once its
+  `TargetGroupBinding` for the Service exists. The pods of the first install can
+  therefore lack it. That does not affect later rollouts, which depend on the gate
+  of the new pods. By default, pods are also created without the gate while the
+  controller's webhook is unavailable. Before a rollout, check that the controller
+  is running. During it, check the `READINESS GATES` column for the new pods:
+
+  ```bash
+  kubectl -n sie get pods -l app.kubernetes.io/component=gateway -o wide
+  ```
+- Keep a removed gateway serving for longer than the default 10 seconds, in
+  `values-common.yaml`:
+
+  ```yaml
+  gateway:
+    drain:
+      preStopSleepSeconds: 90
+  ```
+
+  Pods that are already running keep their old delay, so the rollout that
+  introduces this value can still fail some requests.
+
+Give the worker sidecars
+[their own token](../deploy/helm/sie-cluster/README.md#separate-worker-sidecar-token)
+as well. You can then rotate a caller's token by restarting only the gateways,
+without restarting the workers and loading their models again.
 
 ### Reaching the NLB from caller VPCs
 
