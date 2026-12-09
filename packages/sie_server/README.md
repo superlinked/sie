@@ -183,7 +183,9 @@ in-process Qwen3.5 adapter accepts `scale` in [0.001, 1000] and `bias` in
 in the YAML instead when the checkpoint has none, and a file without
 `calibration` uses the YAML's. With `segments`, every
 input names its kind of content, and a label outside it is answered
-`not_applicable` and left out of the softmax.
+`not_applicable`. With `none_label`, such a label stays in the softmax, so an
+input that matches it matches none of the segment's labels; without
+`none_label`, it is left out of the softmax.
 
 On `/v1/decisions` a question's `name` selects its label and `instructions` are
 optional. `questions` may be omitted, meaning every question that applies;
@@ -738,11 +740,13 @@ well, and a LoRA has none of its own.
 
 With `segments`, the labels an input is scored on are those of its segment that
 the selected adapter scores (`active_label_token_ids`, below). A label outside
-the segment is answered `not_applicable`; a label inside it that the adapter
-does not score has probability 0. Each segment must keep at least one label the
+the segment is answered `not_applicable`, and with `none_label` it still takes
+its share of the softmax; a label inside it that the adapter does not score has
+probability 0. Each segment must keep at least one label the
 adapter scores, or two without `none_label`; otherwise the adapter's load is
 refused. An exclusive choice (`multi_label: false`) is made among the requested
-labels that are left, and returns no score for those outside the segment, so an
+labels that are left (with `none_label`, those outside the segment as well), and
+returns no score for those outside the segment, so an
 input to which none of them applies gets an empty list. Without `none_label`, a
 choice that is left with a single scored label gives it 1, and an input to which
 only labels the adapter does not score apply is refused with `INVALID_INPUT`.
