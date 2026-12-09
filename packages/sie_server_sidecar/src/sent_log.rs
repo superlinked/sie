@@ -235,7 +235,6 @@ impl SentLog {
                 tokio::time::sleep_until(due).await;
             }
         }
-        self.state().repeated = Results::default();
     }
 }
 
@@ -388,6 +387,43 @@ mod tests {
         log.observe(&Event::Connected);
         pass(Duration::from_secs(60)).await;
         assert_eq!(count(&copies, "lost"), ROUNDS.len());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnect_at_the_end_of_the_last_round_is_not_missed() {
+        let log = Arc::new(SentLog::default());
+        let copies = Arc::new(Mutex::new(Vec::new()));
+        let (repeating, seen) = (Arc::clone(&log), Arc::clone(&copies));
+        tokio::spawn(async move {
+            repeating
+                .repeat(|_, payload| {
+                    let (log, seen) = (Arc::clone(&repeating), Arc::clone(&seen));
+                    async move {
+                        let sent = {
+                            let mut seen = seen.lock().unwrap();
+                            seen.push(payload);
+                            seen.len()
+                        };
+                        if sent == ROUNDS.len() {
+                            // The round then ends without waiting again.
+                            tokio::time::sleep(MAX_CATCH_UP / 2).await;
+                            record(&log, "new");
+                            reconnect(&log);
+                        }
+                    }
+                })
+                .await;
+        });
+        record(&log, "old");
+        reconnect(&log);
+        pass(Duration::from_secs(120)).await;
+        let copies = copies.lock().unwrap();
+        assert_eq!(
+            copies.iter().filter(|copy| *copy == "new").count(),
+            ROUNDS.len()
+        );
+        // Emptied by age, without further traffic.
+        assert_eq!(log.state().repeated.bytes, 0);
     }
 
     #[tokio::test(start_paused = true)]
