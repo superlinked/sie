@@ -212,7 +212,7 @@ The short expiry limits how much work goes to a lost connection (see below), and
 it costs about 15 small messages per second for each pull loop. With 200 idle
 loops on 50 consumers, each of three local NATS servers used about 22% of a CPU
 core, against 2.5% with an expiry of 5 s. `SIE_NATS_PULL_EXPIRES_S` sets a longer
-one in whole seconds, with a heartbeat every 500 ms.
+one in whole seconds (1 to 29), with a heartbeat every 500 ms.
 
 The sidecar also creates and polls the worker-specific direct-dispatch stream.
 Generation uses that stream for HRW placement; capped logical batch pools use it

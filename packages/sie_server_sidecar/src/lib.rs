@@ -97,6 +97,8 @@ pub(crate) fn fetch_batch_size() -> usize {
 }
 
 const DEFAULT_PULL_EXPIRES: Duration = Duration::from_millis(200);
+/// Less than `ack_wait` (30 s).
+const MAX_PULL_EXPIRES_SECS: u64 = 29;
 
 /// Server-side pull-request expiry. When async-nats opens a pull
 /// subscription it asks the server to send up to `fetch_batch_size()`
@@ -108,13 +110,15 @@ const DEFAULT_PULL_EXPIRES: Duration = Duration::from_millis(200);
 /// NATS server has vanished, and those items wait for `ack_wait` (30 s). Keep it
 /// short. A longer one saves the NATS servers work for idle workers: each pull
 /// loop costs about 15 small messages per second at 200 ms. Override with
-/// `SIE_NATS_PULL_EXPIRES_S` (default: 200 ms).
+/// `SIE_NATS_PULL_EXPIRES_S` (1 to 29, default: 200 ms).
 pub(crate) fn pull_stream_expires() -> Duration {
     std::env::var("SIE_NATS_PULL_EXPIRES_S")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&n| n > 0 && n < 30)
-        .map_or(DEFAULT_PULL_EXPIRES, Duration::from_secs)
+        .filter(|&n| n > 0)
+        .map_or(DEFAULT_PULL_EXPIRES, |n| {
+            Duration::from_secs(n.min(MAX_PULL_EXPIRES_SECS))
+        })
 }
 
 const NATS_CONSUMER_RECONCILE_INTERVAL_ENV: &str = "SIE_NATS_CONSUMER_RECONCILE_INTERVAL_MS";
