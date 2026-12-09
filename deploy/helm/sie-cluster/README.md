@@ -2131,7 +2131,11 @@ calls when the key lists several tokens. Before you start:
   change the chart between steps 1 and 5: an older one can ignore `gatewayToken`,
   and a newer one's hooks can wait for a metric that the paused gateway does not
   send.
-- Set the key that `gateway.auth.tokenSecretName` will name to exactly the tokens
+- If `mcpEdge.clusterApiKey` or `placementApplier.clientToken` names the key that
+  the gateway will use, give it another key that holds only its current token, run
+  `helm upgrade` and wait for its rollout. Both present the whole value of their
+  key.
+- Then set the key that `gateway.auth.tokenSecretName` will name to exactly the tokens
   the gateway accepts now, or it refuses the missing ones after step 5.
 
 Then keep new gateway pods from starting until the Deployment is right:
