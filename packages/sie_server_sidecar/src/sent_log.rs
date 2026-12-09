@@ -5,14 +5,15 @@
 //! gateway that used the same server may reconnect later than the sidecar, and
 //! nothing tells the sidecar when: for over a minute the other servers accept
 //! messages for the subscription that the vanished server held. So the results
-//! are repeated. A copy is harmless: the gateway keeps the first result of an
-//! item.
+//! are repeated. The gateway keeps the first result of an item and ignores
+//! copies.
 //!
 //! The lost ACKs are never sent again. Without a confirmation that the gateway
 //! has the result, the redelivery after `ack_wait` must stay possible.
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -20,6 +21,7 @@ use async_nats::{Event, Subject};
 use bytes::Bytes;
 use tokio::sync::Notify;
 use tokio::time::Instant;
+use tracing::info;
 
 use crate::nats_consumer::PING_INTERVAL;
 
@@ -27,28 +29,38 @@ use crate::nats_consumer::PING_INTERVAL;
 /// client notices after three PING intervals, and the server may have stopped
 /// reading shortly before its last answer.
 const LOSS_WINDOW: Duration = Duration::from_secs(PING_INTERVAL.as_secs() * 3 + 1);
-/// When the results are sent again, counted from the reconnect. The rounds up
-/// to [`LOSS_WINDOW`] include the results sent since the reconnect, whose ACKs
-/// were sent too. The last round is not earlier than a redelivery would be.
+/// When the results are sent again, counted from the reconnect. Each sidecar
+/// adds its own jitter. The last round is not earlier than a redelivery would be.
 const ROUNDS: [Duration; 8] = [
     Duration::ZERO,
     Duration::from_millis(500),
     Duration::from_secs(1),
     Duration::from_secs(2),
-    LOSS_WINDOW,
+    Duration::from_secs(4),
     Duration::from_secs(8),
     Duration::from_secs(16),
     Duration::from_secs(30),
 ];
-/// Bound on the memory of the results in the log, and of those being repeated.
-/// The oldest go first.
-const MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Further reconnects start the rounds again, but not for older results.
+const MAX_AGE: Duration = Duration::from_secs(45);
+
+// Many sidecars reconnect together when a NATS server restarts. If their copies
+// overload a gateway's connection, the server closes it, and results that were
+// never sent before are lost. These bounds keep the copies of 100 sidecars small.
+/// Larger results are not repeated.
+const MAX_RESULT_BYTES: usize = 64 * 1024;
+/// Bound on the results in the log, and on those being repeated. The oldest go
+/// first.
+const MAX_BYTES: usize = 4 * 1024 * 1024;
+const BYTES_PER_SECOND: usize = 1024 * 1024;
+/// A smaller result counts as this much, which also bounds the message rate.
+const MIN_COUNTED_BYTES: usize = 1024;
 
 struct Sent {
     at: Instant,
     subject: Subject,
     payload: Bytes,
-    allocated: usize,
+    counted: usize,
 }
 
 #[derive(Default)]
@@ -59,29 +71,36 @@ struct Results {
 
 impl Results {
     fn push(&mut self, sent: Sent) {
-        self.bytes += sent.allocated;
+        self.bytes += sent.counted;
         self.sent.push_back(sent);
         self.drop_oldest_while(|bytes, _| bytes > MAX_BYTES);
     }
 
     fn drop_oldest_while(&mut self, unwanted: impl Fn(usize, &Sent) -> bool) {
         while let Some(oldest) = self.sent.pop_front_if(|sent| unwanted(self.bytes, sent)) {
-            self.bytes -= oldest.allocated;
+            self.bytes -= oldest.counted;
         }
+    }
+
+    fn drop_older_than(&mut self, age: Duration, now: Instant) {
+        self.drop_oldest_while(|_, sent| now.saturating_duration_since(sent.at) > age);
     }
 }
 
 #[derive(Default)]
 struct State {
-    results: Results,
+    recent: Results,
+    repeated: Results,
     disconnected_at: Option<Instant>,
+    reconnected_at: Option<Instant>,
 }
 
 impl State {
     fn prune(&mut self) {
-        let end = self.disconnected_at.unwrap_or_else(Instant::now);
-        self.results
-            .drop_oldest_while(|_, sent| end.saturating_duration_since(sent.at) > LOSS_WINDOW);
+        let now = Instant::now();
+        self.recent
+            .drop_older_than(LOSS_WINDOW, self.disconnected_at.unwrap_or(now));
+        self.repeated.drop_older_than(MAX_AGE, now);
     }
 }
 
@@ -99,13 +118,26 @@ impl SentLog {
     /// Call before the publish, so that no result is missing from the log.
     /// `allocated` is the memory that `payload` keeps in use.
     pub(crate) fn record(&self, subject: Subject, payload: Bytes, allocated: usize) {
+        if payload.len() > MAX_RESULT_BYTES {
+            return;
+        }
         let mut state = self.state();
-        state.results.push(Sent {
+        let sent = Sent {
             at: Instant::now(),
             subject,
             payload,
-            allocated,
-        });
+            counted: allocated.max(MIN_COUNTED_BYTES),
+        };
+        // A gateway that is still disconnected misses these too, and their ACKs
+        // are not lost.
+        if state
+            .reconnected_at
+            .is_some_and(|at| at.elapsed() <= LOSS_WINDOW)
+        {
+            state.repeated.push(sent);
+        } else {
+            state.recent.push(sent);
+        }
         state.prune();
     }
 
@@ -128,15 +160,12 @@ impl SentLog {
             let mut state = self.state();
             state.prune();
             if reconnected.is_ok() && state.disconnected_at.take().is_some() {
+                state.reconnected_at = Some(Instant::now());
+                for sent in std::mem::take(&mut state.recent).sent {
+                    state.repeated.push(sent);
+                }
                 return;
             }
-        }
-    }
-
-    fn take_into(&self, repeated: &mut Results) {
-        let taken = std::mem::take(&mut self.state().results);
-        for sent in taken.sent {
-            repeated.push(sent);
         }
     }
 
@@ -144,35 +173,56 @@ impl SentLog {
     /// `send`, once per round.
     pub(crate) async fn repeat<F: Future<Output = ()>>(
         &self,
-        mut send: impl FnMut(Vec<(Subject, Bytes)>) -> F,
+        mut send: impl FnMut(Subject, Bytes) -> F,
     ) {
+        self.replaced().await;
         loop {
-            self.replaced().await;
-            let mut repeated = Results::default();
-            let mut reconnected_at = Instant::now();
-            let mut rounds = ROUNDS.iter();
-            while let Some(round) = rounds.next() {
-                tokio::select! {
-                    biased;
-                    () = self.replaced() => {
-                        reconnected_at = Instant::now();
-                        rounds = ROUNDS.iter();
-                        continue;
-                    }
-                    () = tokio::time::sleep_until(reconnected_at + *round) => {}
-                }
-                if *round <= LOSS_WINDOW {
-                    self.take_into(&mut repeated);
-                }
-                let copies = repeated
-                    .sent
-                    .iter()
-                    .map(|sent| (sent.subject.clone(), sent.payload.clone()))
-                    .collect();
-                send(copies).await;
+            tokio::select! {
+                biased;
+                () = self.replaced() => {}
+                () = self.send_rounds(&mut send) => self.replaced().await,
             }
         }
     }
+
+    async fn send_rounds<F: Future<Output = ()>>(
+        &self,
+        send: &mut impl FnMut(Subject, Bytes) -> F,
+    ) {
+        let reconnected_at = Instant::now();
+        for round in ROUNDS {
+            let jitter = round
+                .max(Duration::from_secs(1))
+                .mul_f64(random_fraction() / 4.0);
+            tokio::time::sleep_until(reconnected_at + round + jitter).await;
+            let copies: Vec<_> = {
+                let mut state = self.state();
+                state.prune();
+                let repeated = state.repeated.sent.iter();
+                repeated
+                    .map(|sent| (sent.subject.clone(), sent.payload.clone(), sent.counted))
+                    .collect()
+            };
+            if !copies.is_empty() {
+                info!(
+                    messages = copies.len(),
+                    "repeating results after a NATS reconnect"
+                );
+            }
+            let mut due = Instant::now();
+            for (subject, payload, counted) in copies {
+                send(subject, payload).await;
+                due += Duration::from_secs_f64(counted as f64 / BYTES_PER_SECOND as f64);
+                tokio::time::sleep_until(due).await;
+            }
+        }
+        self.state().repeated = Results::default();
+    }
+}
+
+/// From 0 to 1, different for each call and process.
+fn random_fraction() -> f64 {
+    RandomState::new().hash_one(()) as f64 / u64::MAX as f64
 }
 
 #[cfg(test)]
@@ -181,25 +231,29 @@ mod tests {
 
     use super::*;
 
-    type Rounds = Arc<Mutex<Vec<Vec<Bytes>>>>;
+    type Copies = Arc<Mutex<Vec<(Instant, Bytes)>>>;
 
-    fn start() -> (Arc<SentLog>, Rounds) {
-        let (log, rounds) = (Arc::new(SentLog::default()), Rounds::default());
-        let (repeating, seen) = (Arc::clone(&log), Arc::clone(&rounds));
+    fn start() -> (Arc<SentLog>, Copies) {
+        let (log, copies) = (Arc::new(SentLog::default()), Copies::default());
+        let (repeating, seen) = (Arc::clone(&log), Arc::clone(&copies));
         tokio::spawn(async move {
             repeating
-                .repeat(|copies| {
-                    let payloads = copies.into_iter().map(|(_, payload)| payload).collect();
-                    seen.lock().unwrap().push(payloads);
+                .repeat(|_, payload| {
+                    seen.lock().unwrap().push((Instant::now(), payload));
                     async {}
                 })
                 .await;
         });
-        (log, rounds)
+        (log, copies)
     }
 
     fn record(log: &SentLog, payload: &'static str) {
         log.record("r".into(), payload.into(), payload.len());
+    }
+
+    fn count(copies: &Copies, payload: &str) -> usize {
+        let copies = copies.lock().unwrap();
+        copies.iter().filter(|(_, copy)| copy == payload).count()
     }
 
     async fn pass(duration: Duration) {
@@ -213,48 +267,80 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn results_around_a_reconnect_are_repeated_until_a_redelivery_is_due() {
-        let (log, rounds) = start();
+        let (log, copies) = start();
         record(&log, "old");
         pass(LOSS_WINDOW).await;
         record(&log, "lost");
+        let reconnected_at = Instant::now();
         reconnect(&log);
-        pass(Duration::ZERO).await;
-        assert_eq!(*rounds.lock().unwrap(), [["lost"]]);
+        pass(Duration::from_millis(300)).await;
+        assert_eq!(count(&copies, "lost"), 1);
 
         record(&log, "sent since");
         pass(LOSS_WINDOW).await;
         record(&log, "later");
         pass(Duration::from_secs(60)).await;
-        let rounds = rounds.lock().unwrap();
-        assert_eq!(rounds.len(), ROUNDS.len());
-        assert!(rounds[1..]
-            .iter()
-            .all(|round| round == &["lost", "sent since"]));
+        assert_eq!(count(&copies, "old"), 0);
+        assert_eq!(count(&copies, "lost"), ROUNDS.len());
+        assert_eq!(count(&copies, "sent since"), ROUNDS.len() - 1);
+        assert_eq!(count(&copies, "later"), 0);
+        let (last, _) = copies.lock().unwrap().last().cloned().unwrap();
+        assert!(last - reconnected_at >= Duration::from_secs(30));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_second_reconnect_starts_the_rounds_again() {
-        let (log, rounds) = start();
+    async fn further_reconnects_do_not_repeat_a_result_forever() {
+        let (log, copies) = start();
+        let sent_at = Instant::now();
         record(&log, "first");
-        reconnect(&log);
-        pass(Duration::from_secs(10)).await;
+        for _ in 0..10 {
+            reconnect(&log);
+            pass(Duration::from_secs(10)).await;
+        }
+        let (last, _) = copies.lock().unwrap().last().cloned().unwrap();
+        assert!(last - sent_at > Duration::from_secs(30) && last - sent_at <= MAX_AGE);
+
         record(&log, "second");
         reconnect(&log);
-        rounds.lock().unwrap().clear();
         pass(Duration::from_secs(60)).await;
-        let rounds = rounds.lock().unwrap();
-        assert_eq!(rounds.len(), ROUNDS.len());
-        assert!(rounds.iter().all(|round| round == &["first", "second"]));
+        assert_eq!(count(&copies, "second"), ROUNDS.len());
     }
 
     #[tokio::test(start_paused = true)]
     async fn the_first_connection_repeats_nothing() {
-        let (log, rounds) = start();
+        let (log, copies) = start();
         log.observe(&Event::Connected);
         record(&log, "result");
         pass(Duration::from_secs(60)).await;
-        assert!(rounds.lock().unwrap().is_empty());
-        assert_eq!(log.state().results.bytes, 0);
+        assert!(copies.lock().unwrap().is_empty());
+        assert_eq!(log.state().recent.bytes, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn copies_are_small_and_paced() {
+        for size in [10, MAX_RESULT_BYTES] {
+            let (log, copies) = start();
+            log.record("r".into(), vec![0; MAX_RESULT_BYTES + 1].into(), 0);
+            for _ in 0..2 * MAX_BYTES / size.max(MIN_COUNTED_BYTES) {
+                log.record("r".into(), vec![0; size].into(), size);
+            }
+            let reconnected_at = Instant::now();
+            reconnect(&log);
+            pass(Duration::from_secs(120)).await;
+
+            let counted = size.max(MIN_COUNTED_BYTES);
+            let copies = copies.lock().unwrap();
+            assert!(copies.iter().all(|(_, copy)| copy.len() == size));
+            assert!(copies.len() * counted <= MAX_BYTES * ROUNDS.len());
+            for second in 0..120 {
+                let start = reconnected_at + Duration::from_secs(second);
+                let sent = copies
+                    .iter()
+                    .filter(|(at, _)| (start..start + Duration::from_secs(1)).contains(at))
+                    .count();
+                assert!(sent * counted <= BYTES_PER_SECOND + 2 * MAX_RESULT_BYTES);
+            }
+        }
     }
 
     #[tokio::test]
@@ -263,8 +349,8 @@ mod tests {
         for _ in 0..10 {
             log.record("r".into(), Bytes::new(), MAX_BYTES / 4);
         }
-        assert_eq!(log.state().results.sent.len(), 4);
+        assert_eq!(log.state().recent.sent.len(), 4);
         log.record("r".into(), Bytes::new(), MAX_BYTES + 1);
-        assert_eq!(log.state().results.bytes, 0);
+        assert_eq!(log.state().recent.bytes, 0);
     }
 }

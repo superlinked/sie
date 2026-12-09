@@ -273,12 +273,22 @@ A NATS server that vanishes without closing the connection is noticed after 3 s
 (a PING every second, dropped at the third without an answer). Results and ACKs
 written in that time are lost. The sidecar therefore repeats the encode, score,
 and extract results from 4 s before the disconnect to 4 s after the reconnect.
-It sends them at once and then 0.5, 1, 2, 4, 8, 16, and 30 s after the reconnect,
-because a gateway that used the same server may return later than the sidecar.
-NATS does not tell when it has: for over a minute the other servers still accept
-messages for the subscription that the lost server held. Copies are harmless,
-because the gateway keeps the first result of an item. The sidecar keeps at most
-64 MiB for this and drops the oldest results first.
+It does so in 8 rounds, the first at once and the last 30 s or more after the
+reconnect, because a gateway that used the same server may return later than the
+sidecar. NATS does not tell when it has: for over a minute the other servers
+still accept messages for the subscription that the lost server held. The gateway
+keeps the first result of an item and ignores copies.
+
+Many sidecars reconnect together when a NATS server restarts, so the copies are
+bounded. Otherwise they could overload a gateway's connection, and the server
+would close it. Each sidecar:
+
+- repeats only results of at most 64 KiB, and at most 4 MiB in a round, the newest
+  ones;
+- sends copies at no more than 1 MiB per second, counting each one as at least
+  1 KiB, and adds a random delay to each round;
+- stops repeating a result 45 s after it was first sent, also when the connection
+  is replaced again.
 
 Lost ACKs are not repeated. Without a confirmation that the gateway has the
 result, JetStream must still be able to redeliver the item, so it runs again
@@ -287,8 +297,10 @@ after `ack_wait` (30 s). Not covered:
 - Work that the consumer leader delivered to the lost connection before the pull
   requests expired. JetStream redelivers it after `ack_wait`.
 - Generation chunks. The gateway ends a stream with a gap as a transport failure.
-- Directly dispatched results that are too large for one message. The gateway
-  sends that work to the pool when no result arrives.
+- Results above these bounds. If the ACK was lost too, JetStream redelivers the
+  item. A result sent after the sidecar's reconnect to a gateway that is still
+  disconnected is lost, and its request ends in `504`. Upgrade the gateways before
+  the sidecars, because older gateways take longer to reconnect.
 - Results published while only the gateway is disconnected.
 
 On the generation path the sidecar publishes a backend `publish` event only

@@ -10,7 +10,7 @@ use half::f16;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 use crate::ipc_types::{Disposition, ItemOutcome, RawOutput};
 use crate::observability::metrics::{
@@ -325,15 +325,9 @@ impl WorkPublisher {
     /// After each reconnect, repeat the results that a gateway may have missed.
     pub async fn repeat_results(&self) {
         self.sent
-            .repeat(|results| async move {
-                info!(
-                    messages = results.len(),
-                    "repeating results after a NATS reconnect"
-                );
-                for (subject, payload) in results {
-                    if let Err(error) = self.client.publish(subject, payload).await {
-                        warn!(error = %error, "failed to repeat a result after a NATS reconnect");
-                    }
+            .repeat(|subject, payload| async move {
+                if let Err(error) = self.client.publish(subject, payload).await {
+                    warn!(error = %error, "failed to repeat a result after a NATS reconnect");
                 }
             })
             .await;
@@ -458,14 +452,9 @@ impl WorkPublisher {
                     // deliberately leaves the JetStream item unacked so the
                     // whole transfer is retried.
                     let envelope_bytes = bytes.len();
-                    // A repeated transfer of a direct worker could displace the
-                    // one of the pool worker that replaced it.
-                    let published = if context.worker_direct {
-                        let subject = reply_subject.to_string();
-                        self.client.publish(subject, bytes.into()).await
-                    } else {
-                        self.publish_recorded(reply_subject.into(), bytes).await
-                    };
+                    // Not recorded: only small results are repeated.
+                    let subject = reply_subject.to_string();
+                    let published = self.client.publish(subject, bytes.into()).await;
                     match published {
                         Ok(()) => {
                             self.telemetry.result_chunk_published(envelope_bytes);
