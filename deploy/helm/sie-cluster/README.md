@@ -2132,11 +2132,15 @@ calls when the key lists several tokens. Before you start:
   and a newer one's hooks can wait for a metric that the paused gateway does not
   send.
 - If `mcpEdge.clusterApiKey` or `placementApplier.clientToken` names the key that
-  the gateway will use, give it another key that holds only its current token, run
-  `helm upgrade` and wait for its rollout. Both present the whole value of their
-  key.
-- Then set the key that `gateway.auth.tokenSecretName` will name to exactly the tokens
-  the gateway accepts now, or it refuses the missing ones after step 5.
+  the gateway will use, give it another key that holds only its current token,
+  run `helm upgrade` with the same installed chart and wait for its rollout. Both
+  present the whole value of their key.
+- Then, in the Secret that `gateway.auth.tokenSecretName` will name, set the key
+  `gateway.auth.tokenSecretKey` (default `SIE_AUTH_TOKEN`) to exactly the tokens
+  the gateway accepts now, separated by commas, or it refuses the missing ones
+  after step 5. A non-empty `SIE_AUTH_TOKENS` is the whole list: the gateway then
+  ignores `SIE_AUTH_TOKEN`. If the worker sidecars already read this key and you
+  changed it, restart the worker StatefulSets and wait for the rollout.
 
 Then keep new gateway pods from starting until the Deployment is right:
 
