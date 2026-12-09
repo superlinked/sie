@@ -2120,12 +2120,15 @@ calls when the key lists several tokens. Before you start:
 - If the sidecars have a token of their own in
   `workers.common.workerSidecar.extraEnv`, the chart must support
   [`gatewayToken`](#separate-worker-sidecar-token), which 0.11.7 and earlier
-  ignore. On those, first upgrade the chart with the auth values and both
-  `extraEnv` lists unchanged, and wait for the rollouts. Otherwise step 3 gives the
-  sidecars every client token.
-- Stay on the installed chart version, which `helm list` shows: pass it as
-  `--version` in step 3. Do not upgrade the chart between steps 1 and 5: a newer
-  chart's hooks can wait for a metric that the paused gateway does not send.
+  ignore. From 0.11.0 to 0.11.7, first upgrade to a published release later than
+  0.11.7, with the auth values, `gateway.extraEnv` and the sidecar `extraEnv`
+  unchanged, and wait for the rollouts. Otherwise step 3 gives the sidecars every
+  client token.
+- Stay on the installed chart: pass the version that `helm list` shows as
+  `--version` in step 3, or the same chart path if you installed from a checkout,
+  whose version can match a different published chart. Do not upgrade the chart
+  between steps 1 and 5: a newer chart's hooks can wait for a metric that the
+  paused gateway does not send.
 - Set the key that `gateway.auth.tokenSecretName` will name to exactly the tokens
   the gateway accepts now, or it refuses the missing ones after step 5.
 
