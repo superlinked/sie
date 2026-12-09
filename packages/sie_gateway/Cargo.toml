@@ -1,6 +1,6 @@
 [package]
 name = "sie-gateway"
-version = "0.11.7"
+version = "0.12.0"
 edition = "2021"
 publish = false
 

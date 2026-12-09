@@ -1,5 +1,43 @@
 # Changelog
 
+## [0.12.0](https://github.com/superlinked/sie/compare/v0.11.7...v0.12.0) (2026-12-09)
+
+
+### ⚠ BREAKING CHANGES
+
+* **sdk:** the SDKs no longer have `client.connections`, `client.jobs.execute`, `client.jobs.repair`, the connector arguments of `client.jobs.submit`, the `control_plane_url`/`controlPlaneUrl` and `org` client options, or the connector and connection types and helpers. Pass inline items to `client.jobs.submit` and write what `client.jobs.results` returns to your own store. COMPATIBILITY.md lists what was removed.
+
+### Features
+
+* **helm:** let worker sidecars use their own gateway token ([#1185](https://github.com/superlinked/sie/issues/1185)) ([46393b9](https://github.com/superlinked/sie/commit/46393b92d835d8e1e2acceda32f49fa8f6936897))
+* **sdk:** remove connector jobs and connections ([#1167](https://github.com/superlinked/sie/issues/1167)) ([51b1df4](https://github.com/superlinked/sie/commit/51b1df431ddfcc34923c2790686f84a88bbaba06))
+* **server:** preload LoRAs on the in-process label-token adapter ([#1181](https://github.com/superlinked/sie/issues/1181)) ([6cf2107](https://github.com/superlinked/sie/commit/6cf2107a5ba722b900d31dc225d18620e15707b9))
+
+
+### Bug Fixes
+
+* answer requests sooner after a NATS server vanishes ([#1193](https://github.com/superlinked/sie/issues/1193)) ([143789b](https://github.com/superlinked/sie/commit/143789bd730bb51cec265f88b3810f913aa4337b))
+* **gateway:** resend work that a lost NATS server did not acknowledge ([#1186](https://github.com/superlinked/sie/issues/1186)) ([1787a0e](https://github.com/superlinked/sie/commit/1787a0e80ba7abac53b3654b880df00f9ad10be2))
+* **helm:** keep the created Hugging Face token apart from other credentials ([#1188](https://github.com/superlinked/sie/issues/1188)) ([b058a5d](https://github.com/superlinked/sie/commit/b058a5df108b705f3ae288188640a171fcb5bd9c))
+* **helm:** keep the release record under the Secret size limit ([#1172](https://github.com/superlinked/sie/issues/1172)) ([b99bb9a](https://github.com/superlinked/sie/commit/b99bb9a8a317ca844060ce8ac4a49605e7fab0a6))
+* **helm:** make the config store writable and spread NATS across nodes ([#1173](https://github.com/superlinked/sie/issues/1173)) ([9325eb0](https://github.com/superlinked/sie/commit/9325eb03e288b8c93270c218e32d8a33896bb311))
+* **helm:** offer the transformers5 lane on AWS and drop Loki's memcached ([#1180](https://github.com/superlinked/sie/issues/1180)) ([a386163](https://github.com/superlinked/sie/commit/a3861633c47df93e88f1c6958bb0448f4934f925))
+* **helm:** spread gateways across zones and document rollouts behind an NLB ([#1195](https://github.com/superlinked/sie/issues/1195)) ([69549bd](https://github.com/superlinked/sie/commit/69549bd32d1071e4921afde383165570b4e47654))
+* **release:** retry interrupted image pushes and incomplete artifact downloads ([#1169](https://github.com/superlinked/sie/issues/1169)) ([c10d691](https://github.com/superlinked/sie/commit/c10d691abe6b2ae289c0e0932030b78107288976))
+* replace a NATS connection to a vanished server within seconds ([#1174](https://github.com/superlinked/sie/issues/1174)) ([00c6c89](https://github.com/superlinked/sie/commit/00c6c89ae3578296d6b729447f5257bfcd9316ae))
+* **sdk:** refuse job result refs that are not http(s) URLs ([#1171](https://github.com/superlinked/sie/issues/1171)) ([fbaa853](https://github.com/superlinked/sie/commit/fbaa8530feb0540b8046d5bf5e23c1a3a48733e3))
+* **server-sidecar:** avoid work refusals during config epoch takeover ([#1178](https://github.com/superlinked/sie/issues/1178)) ([f3685c9](https://github.com/superlinked/sie/commit/f3685c9e81e7023421fdeeb31e1dc8c2eb76cadb))
+* **server-sidecar:** restore configs to a restarted worker process ([#1176](https://github.com/superlinked/sie/issues/1176)) ([e0938f1](https://github.com/superlinked/sie/commit/e0938f1c932d6212d61894463d000b6d58f41892))
+* **server:** keep GPU random draws apart from CUDA graph recording ([#1168](https://github.com/superlinked/sie/issues/1168)) ([58bd2d4](https://github.com/superlinked/sie/commit/58bd2d40c2a5a358365b01dcd390749f9f3e81d2))
+* **server:** keep label-token scores independent of batch size ([#1189](https://github.com/superlinked/sie/issues/1189)) ([e79115c](https://github.com/superlinked/sie/commit/e79115c84b51d877fc42b69b838daf1dfad7c3b6))
+* **server:** let decision adapters default an unset max_sequence_length ([#1175](https://github.com/superlinked/sie/issues/1175)) ([2fba0b0](https://github.com/superlinked/sie/commit/2fba0b0eff6b37a600574f651d413b946f02346a))
+* **server:** read label-token weights before copying them to the GPU ([#1182](https://github.com/superlinked/sie/issues/1182)) ([9d2dc92](https://github.com/superlinked/sie/commit/9d2dc92be4770cc701c0bc954c869fdca21a1c80))
+
+
+### Performance Improvements
+
+* **server:** keep in-process Triton kernels and tuning results across restarts ([#1184](https://github.com/superlinked/sie/issues/1184)) ([507a3d8](https://github.com/superlinked/sie/commit/507a3d83349ff36962df16b3460781d580b055ce))
+
 ## [0.11.7](https://github.com/superlinked/sie/compare/v0.11.6...v0.11.7) (2026-12-07)
 
 
