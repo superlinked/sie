@@ -2117,12 +2117,12 @@ sidecars of older charts present the whole Secret key, so the gateway refuses th
 calls when the key lists several tokens. Before you start:
 
 - If the sidecars have a token of their own in
-  `workers.common.workerSidecar.extraEnv`, the chart must support
-  [`gatewayToken`](#separate-worker-sidecar-token), which 0.11.7 and earlier
-  ignore. From 0.11.0 to 0.11.7, first upgrade to a published release later than
-  0.11.7, with the auth values, `gateway.extraEnv` and the sidecar `extraEnv`
-  unchanged, and wait for the rollouts. Otherwise step 3 gives the sidecars every
-  client token.
+  `workers.common.workerSidecar.extraEnv`, or `gatewayToken` is set, the chart
+  must support [`gatewayToken`](#separate-worker-sidecar-token), which 0.11.7 and
+  earlier ignore. From 0.11.0 to 0.11.7, first upgrade to a published release
+  later than 0.11.7, with the auth values, `gateway.extraEnv` and the sidecar
+  `extraEnv` unchanged, and wait for the rollouts. Otherwise step 3 gives the
+  sidecars every client token.
 - Use exactly the chart that is installed now, after any upgrade above, for every
   run in step 3. For a published chart, pass the version that `helm list` shows as
   `--version`. If the installed chart came from a checkout, use the same path at the
@@ -2130,11 +2130,12 @@ calls when the key lists several tokens. Before you start:
   change the chart between steps 1 and 5: an older one can ignore `gatewayToken`,
   and a newer one's hooks can wait for a metric that the paused gateway does not
   send.
-- If `mcpEdge.clusterApiKey`, `placementApplier.clientToken` or the sidecars'
-  `gatewayToken` names the key that the gateway will use, give it another key that
-  holds only its current token, run `helm upgrade` with the same installed chart
-  and wait for its rollout. The first two present the whole value of their key, and
-  the sidecars would receive every client token.
+- If `mcpEdge.clusterApiKey`, `placementApplier.clientToken`, the sidecars'
+  `gatewayToken` or their `SIE_GATEWAY_API_KEY` entry in `extraEnv` names the key
+  that the gateway will use, give it another key that holds only its current
+  token, run `helm upgrade` with the same installed chart and wait for its
+  rollout. The first two present the whole value of their key, and the sidecars
+  would receive every client token.
 - Then, in the Secret that `gateway.auth.tokenSecretName` will name, set the key
   `gateway.auth.tokenSecretKey` (default `SIE_AUTH_TOKEN`) to exactly the tokens
   the gateway accepts now, separated by commas, or it refuses the missing ones
