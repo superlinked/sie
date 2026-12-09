@@ -87,14 +87,18 @@ class TestSparseEncoderVisionAdapter:
     def test_dims_before_load_returns_none(self, adapter: SparseEncoderVisionAdapter) -> None:
         assert adapter.dims.sparse is None
 
+    @pytest.mark.parametrize("offline", [False, True])
     @patch("sie_server.adapters.st_sparse_vision.adapter.SparseEncoder")
     def test_load(
         self,
         mock_class: MagicMock,
         adapter: SparseEncoderVisionAdapter,
         mock_sparse_model: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+        offline: bool,
     ) -> None:
         mock_class.return_value = mock_sparse_model
+        monkeypatch.setattr("huggingface_hub.constants.HF_HUB_OFFLINE", offline)
         adapter.load("cpu")
 
         mock_class.assert_called_once_with(
@@ -103,6 +107,7 @@ class TestSparseEncoderVisionAdapter:
             trust_remote_code=True,
             model_kwargs={"torch_dtype": "float32"},
             revision=IMMUTABLE_REV,
+            **({"local_files_only": True} if offline else {}),
         )
         assert mock_sparse_model.max_seq_length == 512
         assert adapter.dims.sparse == VOCAB
