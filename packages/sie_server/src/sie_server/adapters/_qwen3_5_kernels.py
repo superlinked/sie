@@ -233,7 +233,9 @@ def _conv_rows(proj, pre, stride_t, bos, valid, pos, cols, conv_w, conv_b, HAS_B
     return acc * tl.sigmoid(acc)
 
 
-@triton.jit
+# Triton compiles a kernel again for every alignment of a pointer and for integers that are 1 or a multiple of 16. This
+# kernel takes seconds to compile, and these arguments only locate a sequence.
+@triton.jit(do_not_specialize=["cu", "first", "bounds", "group", "pre_sel"])
 def _gdn_short_kernel(
     proj,
     pre,
