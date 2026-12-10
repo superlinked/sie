@@ -45,6 +45,7 @@ from sie_server.core.worker.handlers.extract import ExtractHandler
 from sie_server.core.worker.model_worker import PreformedExtractRequest, PreformedScoreRequest
 from sie_server.core.worker.types import LoraNotReadyError, WorkerDrainedError
 from sie_server.ipc_types import (
+    AdaptiveBatchingOverrides,
     ApplyModelConfigRequest,
     ApplyModelConfigResponse,
     BatchOutcome,
@@ -1102,6 +1103,40 @@ class QueueExecutor:
         if isinstance(budget, int) and not isinstance(budget, bool) and budget > 0:
             return budget
         return None
+
+    def get_adaptive_batching(self, model_id: str) -> AdaptiveBatchingOverrides | None:
+        """Return the model's profile adaptive-batching overrides (#1135).
+
+        Reads the merged profile the worker was loaded with
+        (``WorkerConfig.adaptive_batching_profile``): only fields the
+        operator actually set are carried, so a model without profile
+        overrides reports ``None`` and the worker-sidecar keeps its
+        env/default controller for it. ``None`` also when the model is
+        unknown / not loaded.
+        """
+        try:
+            worker = self._registry.get_worker(model_id)
+        except (KeyError, AttributeError):
+            return None
+        if worker is None:
+            return None
+        profile = getattr(getattr(worker, "config", None), "adaptive_batching_profile", None)
+        if profile is None:
+            return None
+        overrides = AdaptiveBatchingOverrides(
+            enabled=profile.enabled,
+            target_p50_ms=profile.target_p50_ms,
+            calibration_multiplier=profile.calibration_multiplier,
+            min_target_p50_ms=profile.min_target_p50_ms,
+            max_target_p50_ms=profile.max_target_p50_ms,
+            min_wait_ms=profile.min_wait_ms,
+            max_wait_ms=profile.max_wait_ms,
+            gain=profile.gain,
+            integral_gain=profile.integral_gain,
+        )
+        if all(value is None for value in msgspec.structs.astuple(overrides)):
+            return None
+        return overrides
 
     @staticmethod
     def _options_key(options: dict[str, Any] | None) -> bytes:
