@@ -624,7 +624,10 @@ const READY_CACHE_TTL: Duration = Duration::from_secs(2);
 struct CachedReady {
     response: crate::ipc_types::EnsureModelReadyResponse,
     bundle_config_hash: String,
-    stored_at: Instant,
+    // Tokio clock (not std): tests advance paused Tokio time to expire
+    // entries, and production behaviour is identical (real time when not
+    // paused). See the width-reload dispatcher test (#1203 review).
+    stored_at: tokio::time::Instant,
 }
 
 /// Per-model cache of the last `Ready` answer (#1137 part 2). Entries are
@@ -641,7 +644,7 @@ impl ReadyCache {
         &mut self,
         model_id: &str,
         bundle_config_hash: &str,
-        now: Instant,
+        now: tokio::time::Instant,
     ) -> Option<crate::ipc_types::EnsureModelReadyResponse> {
         let entry = self.entries.get(model_id)?;
         if entry.bundle_config_hash != bundle_config_hash
@@ -658,7 +661,7 @@ impl ReadyCache {
         model_id: &str,
         response: crate::ipc_types::EnsureModelReadyResponse,
         bundle_config_hash: String,
-        now: Instant,
+        now: tokio::time::Instant,
     ) {
         self.entries.insert(
             model_id.to_owned(),
@@ -1285,16 +1288,23 @@ impl Dispatcher {
         self.ready_cache
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .get(model_id, &hash, Instant::now())
+            .get(model_id, &hash, tokio::time::Instant::now())
     }
 
     fn ready_cache_put(
         &self,
         model_id: &str,
         response: &crate::ipc_types::EnsureModelReadyResponse,
+        probed_hash: &str,
     ) {
-        let hash = self.current_bundle_config_hash().unwrap_or_default();
-        let now = Instant::now();
+        // Store only under the hash the probe ran with, and only if it is
+        // still current (#1203 review): a config commit during the probe
+        // must not inherit the previous config's Ready response.
+        if self.current_bundle_config_hash().unwrap_or_default() != probed_hash {
+            return;
+        }
+        let hash = probed_hash.to_owned();
+        let now = tokio::time::Instant::now();
         let mut cache = self.ready_cache.write().unwrap_or_else(|e| e.into_inner());
         // A hit on this check means the response being stored came from
         // the cache itself (the readiness loop re-stores every Ready it
@@ -1326,10 +1336,11 @@ impl Dispatcher {
         if let Some(cached) = self.ready_cache_get(model_id) {
             return Ok(cached);
         }
+        let probed_hash = self.current_bundle_config_hash().unwrap_or_default();
         let response = self.backend.ensure_model_ready(model_id).await;
         match &response {
             Ok(resp) if resp.state == ReadinessState::Ready => {
-                self.ready_cache_put(model_id, resp);
+                self.ready_cache_put(model_id, resp, &probed_hash);
             }
             _ => self.ready_cache_evict(model_id),
         }
@@ -2594,12 +2605,19 @@ impl Dispatcher {
     /// model in `unsupported_models` (a config commit can add it after
     /// intake), the deadline passed first, a progress ACK failed, or shutdown
     /// requested redelivery.
+    ///
+    /// The `bool` in the success tuple is the answer's provenance: `true`
+    /// when it came from the ready cache (#1137 part 2), `false` for a fresh
+    /// backend probe. Only probe answers may be (re)stored in the cache.
     async fn ensure_model_ready_by(
         &self,
         model_id: &str,
         items: &[(WorkItem, Delivery)],
         ready_wait: Option<&mut ModelReadinessWait>,
-    ) -> Option<Result<crate::ipc_types::EnsureModelReadyResponse, BackendError>> {
+    ) -> Option<(
+        bool,
+        Result<crate::ipc_types::EnsureModelReadyResponse, BackendError>,
+    )> {
         if self.model_is_unsupported(model_id) {
             info!(
                 model = %model_id,
@@ -2618,20 +2636,35 @@ impl Dispatcher {
             return None;
         }
         // #1137 part 2: a still-valid cached Ready answers without an IPC
-        // probe. A parked group cannot hold a valid entry (parking only
-        // follows a non-ready reply, which evicts), so checking here —
-        // before the parked/unparked split — is both safe and sufficient:
-        // a group parked while another group's probe cached Ready hits
-        // this on its next loop iteration and proceeds.
-        if let Some(cached) = self.ready_cache_get(model_id) {
-            return Some(Ok(cached));
+        // probe — except for groups carrying a load-only item, whose whole
+        // purpose is to start the load: a cached Ready there would ACK the
+        // item without any backend operation ever loading the model
+        // (#1203 review). Parked groups keep their deadline/shutdown
+        // semantics on a hit (shutdown first, then deadline, as in
+        // `wait_during_model_loading`).
+        let load_only_present = items.iter().any(|(wi, _)| wi.operation == LOAD_OPERATION);
+        if !load_only_present {
+            if let Some(cached) = self.ready_cache_get(model_id) {
+                if let Some(ready_wait) = ready_wait.as_ref() {
+                    if self.shutdown.as_ref().is_some_and(|s| s.is_fired()) {
+                        nak_all(items, NAK_DELAY_DRAINING_MS, &self.runtime_state.telemetry).await;
+                        return None;
+                    }
+                    if tokio::time::Instant::now() >= ready_wait.deadline {
+                        self.nak_group_past_ready_deadline(model_id, items).await;
+                        return None;
+                    }
+                }
+                return Some((true, Ok(cached)));
+            }
         }
         let readiness = self.backend.ensure_model_ready(model_id);
         let Some(ready_wait) = ready_wait else {
-            return Some(readiness.await);
+            return Some((false, readiness.await));
         };
         self.wait_during_model_loading(model_id, items, ready_wait, readiness)
             .await
+            .map(|result| (false, result))
     }
 
     async fn wait_during_model_loading<T>(
@@ -2735,7 +2768,11 @@ impl Dispatcher {
             if items.is_empty() {
                 return Ok(());
             }
-            let Some(readiness) = self
+            // Capture the config hash before the probe: the answer is
+            // stored under it only if no config commit landed meanwhile
+            // (#1203 review).
+            let probed_hash = self.current_bundle_config_hash().unwrap_or_default();
+            let Some((from_cache, readiness)) = self
                 .ensure_model_ready_by(model_id, &items, ready_wait.as_mut())
                 .await
             else {
@@ -2756,7 +2793,12 @@ impl Dispatcher {
                 }
             };
             if readiness_resp.state == ReadinessState::Ready {
-                self.ready_cache_put(model_id, &readiness_resp);
+                // Only genuine probe answers enter (or refresh) the cache;
+                // a hit re-stored here could outlive its TTL by racing the
+                // expiry between the cache check and this put (#1203 review).
+                if !from_cache {
+                    self.ready_cache_put(model_id, &readiness_resp, &probed_hash);
+                }
                 break readiness_resp;
             }
             // Any non-ready answer (loading, retry-later, terminal
@@ -3774,6 +3816,12 @@ impl Dispatcher {
                 }
             }
             Disposition::NakRetry => {
+                // A NakRetry outcome can mean the backend no longer holds
+                // the model (e.g. the Python score path NakRetries instead
+                // of loading): evict so the next group re-probes and starts
+                // recovery instead of repeating the failure on a stale
+                // cached Ready (#1203 review).
+                self.ready_cache_evict(&wi.model_id);
                 let delay_ms = outcome.nak_delay_ms.unwrap_or_else(base_nak_delay_ms);
                 if wi.fallback_reason.is_some() || wi.numerical_admission_sha256.is_some() {
                     let retry_after_s = outcome
@@ -6996,7 +7044,7 @@ mod tests {
         }
 
         let mut cache = ReadyCache::default();
-        let t0 = Instant::now();
+        let t0 = tokio::time::Instant::now();
         cache.put("m", ready(1), "hash-a".to_owned(), t0);
         assert_eq!(
             cache.get("m", "hash-a", t0).map(|r| r.batch_budget),
@@ -9209,6 +9257,7 @@ mod tests {
                 .ensure_model_ready_by("cold", &items, Some(&mut wait))
                 .await
                 .unwrap()
+                .1
                 .unwrap();
             assert_eq!(response.state, ReadinessState::LoadingInProgress);
             assert!(dispatcher
