@@ -611,6 +611,70 @@ impl std::ops::Deref for QueuedMessage {
     }
 }
 
+/// How long a cached `Ready` answer may be served before the next group
+/// re-probes the backend (#1137 part 2). The TTL is only a backstop for
+/// the cases with no local signal — a Python-side eviction or a worker
+/// restart under an unchanged config hash. Every other invalidation
+/// (config-hash change, non-ready reply, backend error) is event-driven.
+/// Two seconds still collapses the saturated hot path (hundreds of
+/// probes a second, ~20 per batch) to at most one probe per model per
+/// window.
+const READY_CACHE_TTL: Duration = Duration::from_secs(2);
+
+struct CachedReady {
+    response: crate::ipc_types::EnsureModelReadyResponse,
+    bundle_config_hash: String,
+    stored_at: Instant,
+}
+
+/// Per-model cache of the last `Ready` answer (#1137 part 2). Entries are
+/// keyed by the bundle config hash they were reported under, so a config
+/// apply (which changes the hash) misses without any explicit
+/// invalidation sweep.
+#[derive(Default)]
+struct ReadyCache {
+    entries: HashMap<String, CachedReady>,
+}
+
+impl ReadyCache {
+    fn get(
+        &mut self,
+        model_id: &str,
+        bundle_config_hash: &str,
+        now: Instant,
+    ) -> Option<crate::ipc_types::EnsureModelReadyResponse> {
+        let entry = self.entries.get(model_id)?;
+        if entry.bundle_config_hash != bundle_config_hash
+            || now.duration_since(entry.stored_at) > READY_CACHE_TTL
+        {
+            self.entries.remove(model_id);
+            return None;
+        }
+        Some(entry.response.clone())
+    }
+
+    fn put(
+        &mut self,
+        model_id: &str,
+        response: crate::ipc_types::EnsureModelReadyResponse,
+        bundle_config_hash: String,
+        now: Instant,
+    ) {
+        self.entries.insert(
+            model_id.to_owned(),
+            CachedReady {
+                response,
+                bundle_config_hash,
+                stored_at: now,
+            },
+        );
+    }
+
+    fn evict(&mut self, model_id: &str) {
+        self.entries.remove(model_id);
+    }
+}
+
 /// Pre-bundled handles the dispatcher needs — avoids a giant fn signature.
 pub struct Dispatcher {
     /// Inference backend — typically a [`crate::backend::BackendRouter`]
@@ -699,6 +763,12 @@ pub struct Dispatcher {
     /// `EnsureModelReady` (`ModelDescriptor::max_concurrent_dispatch`).
     /// Only widths above 1 are kept; see [`Dispatcher::dispatch_width`].
     dispatch_widths: Arc<std::sync::RwLock<HashMap<String, usize>>>,
+    /// Models the backend last reported `Ready`, with the bundle config
+    /// hash they were reported under (#1137 part 2). A valid hit answers
+    /// `EnsureModelReady` from memory instead of an IPC probe on the
+    /// worker's event loop. Evicted on any non-ready or failed reply and
+    /// on config-hash change; see [`ReadyCache`].
+    ready_cache: Arc<std::sync::RwLock<ReadyCache>>,
     /// Models whose backend reported `extract_items_share_batches`: their
     /// extract items share a `RunBatch` at any dispatch width.
     shared_extract_batches: Arc<std::sync::RwLock<HashSet<String>>>,
@@ -1003,6 +1073,7 @@ impl Dispatcher {
             request_cancel_state,
             work_deadline: WorkDeadlinePolicy::from_env(),
             dispatch_widths: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            ready_cache: Arc::new(std::sync::RwLock::new(ReadyCache::default())),
             shared_extract_batches: Arc::new(std::sync::RwLock::new(HashSet::new())),
             pipelines: Arc::new(std::sync::Mutex::new(HashMap::new())),
             pull_admissions: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1031,7 +1102,7 @@ impl Dispatcher {
                 "worker configuration cannot serve this model",
             ));
         }
-        match self.backend.ensure_model_ready(&model_id).await {
+        match self.ensure_model_ready_cached(&model_id).await {
             Ok(response) => match response.state {
                 ReadinessState::Ready => {}
                 ReadinessState::LoadingStarted
@@ -1202,6 +1273,67 @@ impl Dispatcher {
                     format!("generation cancel IPC failed: {error}"),
                 )
             })
+    }
+
+    /// The cached `Ready` answer for `model_id` under the current bundle
+    /// config hash, if still valid (#1137 part 2).
+    fn ready_cache_get(
+        &self,
+        model_id: &str,
+    ) -> Option<crate::ipc_types::EnsureModelReadyResponse> {
+        let hash = self.current_bundle_config_hash().unwrap_or_default();
+        self.ready_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(model_id, &hash, Instant::now())
+    }
+
+    fn ready_cache_put(
+        &self,
+        model_id: &str,
+        response: &crate::ipc_types::EnsureModelReadyResponse,
+    ) {
+        let hash = self.current_bundle_config_hash().unwrap_or_default();
+        let now = Instant::now();
+        let mut cache = self.ready_cache.write().unwrap_or_else(|e| e.into_inner());
+        // A hit on this check means the response being stored came from
+        // the cache itself (the readiness loop re-stores every Ready it
+        // sees): refreshing `stored_at` there would defeat the TTL
+        // backstop under continuous traffic, serving a stale Ready
+        // indefinitely. Only genuine probe answers (cache miss) enter.
+        if cache.get(model_id, &hash, now).is_some() {
+            return;
+        }
+        cache.put(model_id, response.clone(), hash, now);
+    }
+
+    fn ready_cache_evict(&self, model_id: &str) {
+        self.ready_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .evict(model_id);
+    }
+
+    /// `EnsureModelReady` through the ready cache (#1137 part 2), for the
+    /// generation paths that probe directly instead of going through
+    /// `handle_model_group`'s readiness loop. A cached `Ready` answers
+    /// without a probe; a probe answer updates the cache exactly as the
+    /// batch path does (store on `Ready`, evict on anything else).
+    async fn ensure_model_ready_cached(
+        &self,
+        model_id: &str,
+    ) -> Result<crate::ipc_types::EnsureModelReadyResponse, BackendError> {
+        if let Some(cached) = self.ready_cache_get(model_id) {
+            return Ok(cached);
+        }
+        let response = self.backend.ensure_model_ready(model_id).await;
+        match &response {
+            Ok(resp) if resp.state == ReadinessState::Ready => {
+                self.ready_cache_put(model_id, resp);
+            }
+            _ => self.ready_cache_evict(model_id),
+        }
+        response
     }
 
     fn model_is_unsupported(&self, model_id: &str) -> bool {
@@ -1835,7 +1967,7 @@ impl Dispatcher {
             .await;
             return;
         }
-        let readiness_resp = match self.backend.ensure_model_ready(&model_id).await {
+        let readiness_resp = match self.ensure_model_ready_cached(&model_id).await {
             Ok(r) => r,
             Err(e) => {
                 warn!(
@@ -2485,6 +2617,15 @@ impl Dispatcher {
             }
             return None;
         }
+        // #1137 part 2: a still-valid cached Ready answers without an IPC
+        // probe. A parked group cannot hold a valid entry (parking only
+        // follows a non-ready reply, which evicts), so checking here —
+        // before the parked/unparked split — is both safe and sufficient:
+        // a group parked while another group's probe cached Ready hits
+        // this on its next loop iteration and proceeds.
+        if let Some(cached) = self.ready_cache_get(model_id) {
+            return Some(Ok(cached));
+        }
         let readiness = self.backend.ensure_model_ready(model_id);
         let Some(ready_wait) = ready_wait else {
             return Some(readiness.await);
@@ -2609,13 +2750,19 @@ impl Dispatcher {
                         error = %ErrChain(&e),
                         "EnsureModelReady failed — NAKing group"
                     );
+                    self.ready_cache_evict(model_id);
                     nak_all(&items, base_delay_ms, &self.runtime_state.telemetry).await;
                     return Err(e.into());
                 }
             };
             if readiness_resp.state == ReadinessState::Ready {
+                self.ready_cache_put(model_id, &readiness_resp);
                 break readiness_resp;
             }
+            // Any non-ready answer (loading, retry-later, terminal
+            // failure below) evicts: the backend just told us a cached
+            // Ready would be wrong (#1137 part 2).
+            self.ready_cache_evict(model_id);
             if readiness_resp.state == ReadinessState::Failed {
                 // Terminal load failure (permanent cooldown on the Python
                 // registry). Re-driving `EnsureModelReady` would loop forever
@@ -6836,6 +6983,47 @@ mod tests {
 
     use crate::delivery::LocalDelivery;
     use crate::scheduler::{BatchConfig, Scheduler};
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_cache_hits_until_ttl_hash_change_or_evict() {
+        fn ready(budget: u32) -> crate::ipc_types::EnsureModelReadyResponse {
+            crate::ipc_types::EnsureModelReadyResponse {
+                state: ReadinessState::Ready,
+                batch_budget: Some(budget),
+                descriptor: None,
+                max_batch_tokens: None,
+            }
+        }
+
+        let mut cache = ReadyCache::default();
+        let t0 = Instant::now();
+        cache.put("m", ready(1), "hash-a".to_owned(), t0);
+        assert_eq!(
+            cache.get("m", "hash-a", t0).map(|r| r.batch_budget),
+            Some(Some(1))
+        );
+        // Within the TTL: still a hit.
+        assert!(cache
+            .get("m", "hash-a", t0 + Duration::from_secs(1))
+            .is_some());
+        // Hash change (config apply) misses and evicts.
+        assert!(cache.get("m", "hash-b", t0).is_none());
+        assert!(cache.get("m", "hash-a", t0).is_none());
+        // TTL expiry misses and evicts.
+        cache.put("m", ready(2), "hash-a".to_owned(), t0);
+        assert!(cache
+            .get(
+                "m",
+                "hash-a",
+                t0 + READY_CACHE_TTL + Duration::from_millis(1)
+            )
+            .is_none());
+        assert!(cache.get("m", "hash-a", t0).is_none());
+        // Explicit eviction (non-ready reply / backend error) drops it.
+        cache.put("m", ready(3), "hash-a".to_owned(), t0);
+        cache.evict("m");
+        assert!(cache.get("m", "hash-a", t0).is_none());
+    }
 
     #[derive(Clone, Default)]
     struct GroupLogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
