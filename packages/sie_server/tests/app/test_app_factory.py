@@ -19,7 +19,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sie_server import main
 from sie_server.api import openai_local
-from sie_server.app.app_factory import AppFactory
+from sie_server.app.app_factory import AppFactory, _apply_python_switchinterval
 from sie_server.app.app_state_config import AppStateConfig
 from sie_server.config.model import EmbeddingDim, EncodeTask, ModelConfig, ProfileConfig, Tasks
 from sie_server.core import readiness
@@ -36,6 +36,38 @@ def client() -> TestClient:
 @asynccontextmanager
 async def _async_value(value: Any = None) -> AsyncGenerator[Any, None]:
     yield value
+
+
+class TestPythonSwitchInterval:
+    """#1136: the serving process shortens the GIL switch interval so the
+    inference thread is not starved by event-loop completion work between
+    pre-formed batches.
+    """
+
+    def test_defaults_to_the_measured_half_millisecond(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("SIE_SWITCHINTERVAL_MS", raising=False)
+        calls: list[float] = []
+        monkeypatch.setattr("sie_server.app.app_factory.sys.setswitchinterval", calls.append)
+
+        _apply_python_switchinterval()
+
+        assert calls == [0.0005]
+
+    def test_env_override_and_opt_out(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: list[float] = []
+        monkeypatch.setattr("sie_server.app.app_factory.sys.setswitchinterval", calls.append)
+
+        monkeypatch.setenv("SIE_SWITCHINTERVAL_MS", "2")
+        _apply_python_switchinterval()
+        assert calls == [0.002]
+
+        monkeypatch.setenv("SIE_SWITCHINTERVAL_MS", "0")
+        _apply_python_switchinterval()
+        assert calls == [0.002]  # unchanged: interpreter default kept
+
+        monkeypatch.setenv("SIE_SWITCHINTERVAL_MS", "not-a-number")
+        _apply_python_switchinterval()
+        assert calls == [0.002]  # unchanged: unparsable value ignored
 
 
 class TestAppFactory:

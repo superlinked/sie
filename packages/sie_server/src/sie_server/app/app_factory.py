@@ -1,5 +1,6 @@
 import logging
 import os
+import sys
 import time
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
@@ -67,6 +68,37 @@ def _env_flag(name: str, default: bool = False) -> bool:
     return raw.strip().lower() not in {"", "0", "false", "no", "off"}
 
 
+def _apply_python_switchinterval() -> None:
+    """Shorten the GIL switch interval for the serving process (#1136).
+
+    Between pre-formed batches the inference thread needs the GIL to start
+    the next forward while the event loop is still completing the finished
+    batch and writing its response. At CPython's 5 ms default switch
+    interval that loop work (measured ~2 ms per 64 items, ~5 ms per 128)
+    is never preempted, so the GPU idles waiting for it; at 0.5 ms the
+    measured GPU idle between forwards fell from ~3-7 ms to ~1.6-1.7 ms.
+
+    ``SIE_SWITCHINTERVAL_MS`` overrides the measured 0.5 ms default;
+    ``0`` (or negative) opts out and keeps the interpreter default, for
+    deployments whose adapters do substantial CPU work on worker threads
+    (tokenizers, preprocessors) and measure a cost from the shorter
+    interval. Unparsable values are ignored with a warning.
+    """
+    raw = os.environ.get("SIE_SWITCHINTERVAL_MS")
+    if raw is None:
+        interval_ms = 0.5
+    else:
+        try:
+            interval_ms = float(raw)
+        except ValueError:
+            logger.warning("Ignoring unparsable SIE_SWITCHINTERVAL_MS=%r", raw)
+            return
+        if interval_ms <= 0:
+            return
+    sys.setswitchinterval(interval_ms / 1000.0)
+    logger.info("python switch interval set to %.3f ms", interval_ms)
+
+
 @asynccontextmanager
 async def _timed_stage(name: str, cm: Any) -> AsyncGenerator[Any, None]:
     """Wrap an async context manager to log its entry-phase elapsed time.
@@ -91,6 +123,7 @@ async def _timed_stage(name: str, cm: Any) -> AsyncGenerator[Any, None]:
 class AppFactory:
     @classmethod
     def create_app(cls, config: AppStateConfig) -> FastAPI:
+        _apply_python_switchinterval()
         shutdown_state = ShutdownState()
         app = FastAPI(
             title="SIE Server",
