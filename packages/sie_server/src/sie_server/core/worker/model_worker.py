@@ -1441,11 +1441,18 @@ class ModelWorker:
                 defer_completion=True,
             )
 
-        # Only reached when dispatch succeeded: a cancellation above
-        # propagates without completing, preserving the in-flight
-        # registration handoff in ``_process_batch``.
-        self._complete_requests(synthetic_batch)
-        await asyncio.sleep(0)
+        # Yield before completing (#1136 review): a batch waiting on the
+        # lock resumes and submits its forward before this batch's
+        # completion work (which can include array concatenation in the
+        # handlers) runs on the event loop and delays it. Only reached
+        # when dispatch succeeded — a cancellation above propagates
+        # without completing, preserving the in-flight registration
+        # handoff in ``_process_batch`` — and completion is preserved if
+        # the yield itself is cancelled (drain/stop) via the finally.
+        try:
+            await asyncio.sleep(0)
+        finally:
+            self._complete_requests(synthetic_batch)
         return futures
 
     # =========================================================================

@@ -1,4 +1,5 @@
 import logging
+import math
 import os
 import sys
 import time
@@ -93,9 +94,22 @@ def _apply_python_switchinterval() -> None:
         except ValueError:
             logger.warning("Ignoring unparsable SIE_SWITCHINTERVAL_MS=%r", raw)
             return
+        if not math.isfinite(interval_ms):
+            logger.warning("Ignoring nonfinite SIE_SWITCHINTERVAL_MS=%r", raw)
+            return
         if interval_ms <= 0:
             return
-    sys.setswitchinterval(interval_ms / 1000.0)
+    interval_s = interval_ms / 1000.0
+    if not math.isfinite(interval_s) or interval_s <= 0:
+        # Huge finite ms can overflow to inf in seconds; tiny positives
+        # (e.g. 1e-321 ms) underflow to 0.0, which the setter rejects.
+        logger.warning("Ignoring out-of-range SIE_SWITCHINTERVAL_MS=%r", raw)
+        return
+    try:
+        sys.setswitchinterval(interval_s)
+    except ValueError:
+        logger.warning("Ignoring rejected SIE_SWITCHINTERVAL_MS=%r", raw)
+        return
     logger.info("python switch interval set to %.3f ms", interval_ms)
 
 

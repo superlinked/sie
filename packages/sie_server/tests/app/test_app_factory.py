@@ -69,6 +69,15 @@ class TestPythonSwitchInterval:
         _apply_python_switchinterval()
         assert calls == [0.002]  # unchanged: unparsable value ignored
 
+    def test_rejects_nonfinite_and_underflowing_values(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: list[float] = []
+        monkeypatch.setattr("sie_server.app.app_factory.sys.setswitchinterval", calls.append)
+
+        for raw in ("nan", "inf", "-inf", "1e-321"):
+            monkeypatch.setenv("SIE_SWITCHINTERVAL_MS", raw)
+            _apply_python_switchinterval()
+            assert calls == [], raw  # setter never reached
+
 
 class TestAppFactory:
     """Tests for the FastAPI app factory."""
