@@ -9,15 +9,27 @@ import os
 import re
 from datetime import UTC, datetime, timedelta
 
-from tools.ci.release_guard import (
-    REPOSITORY,
-    api,
-    command,
-    protected_main_ancestor,
-    stable_release,
-    stable_version,
-    trusted_context,
-)
+if __package__:
+    from tools.ci.release_guard import (
+        REPOSITORY,
+        api,
+        command,
+        protected_main_ancestor,
+        stable_release,
+        stable_version,
+        trusted_context,
+    )
+else:
+    # As a script, import from this directory only, never from the repository root.
+    from release_guard import (
+        REPOSITORY,
+        api,
+        command,
+        protected_main_ancestor,
+        stable_release,
+        stable_version,
+        trusted_context,
+    )
 
 FAMILIES = ("python", "npm", "docker", "helm", "audio", "native")
 FAILED = {"failure", "timed_out", "cancelled", "action_required"}

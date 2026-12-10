@@ -152,7 +152,7 @@ def test_npm_retry_checks_all_versions_before_any_upload(tmp_path, monkeypatch):
     monkeypatch.setattr(packages, "verify", lambda *args: [archive])
     monkeypatch.setattr(packages, "archive_metadata", lambda path: ("@superlinked/sie-sdk", "0.7.4"))
     uploads = []
-    monkeypatch.setattr(packages, "run", lambda *args: uploads.append(args))
+    monkeypatch.setattr(packages, "run", lambda *args, **kwargs: uploads.append(args))
     monkeypatch.setattr(
         packages.subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess([], 0, '"sha512-different"', "")
     )
@@ -170,12 +170,22 @@ def npm_publish_fixture(tmp_path, monkeypatch, replies, *, count=1):
     calls, uploads = [], []
     results = iter(replies)
 
-    def query(args, **kwargs):
+    def in_empty_directory(cwd):
+        assert not cwd.is_relative_to(packages.ROOT)
+        assert list(cwd.iterdir()) == []
+
+    def query(args, *, cwd, **kwargs):
+        in_empty_directory(cwd)
         calls.append(args)
         return next(results)
 
+    def upload(*args, cwd):
+        in_empty_directory(cwd)
+        assert Path(args[2]).is_absolute()
+        uploads.append(args)
+
     monkeypatch.setattr(packages.subprocess, "run", query)
-    monkeypatch.setattr(packages, "run", lambda *args: uploads.append(args))
+    monkeypatch.setattr(packages, "run", upload)
     return calls, uploads
 
 

@@ -27,7 +27,7 @@ jobs:
   publish:
     if: >-
       inputs.publish == true &&
-      vars.PUBLIC_RELEASE_PUBLISHING_ENABLED == 'true' &&
+      contains(fromJSON('["true", "automatic"]'), vars.PUBLIC_RELEASE_PUBLISHING_ENABLED) &&
       github.event_name == 'release' &&
       github.event.action == 'published' &&
       github.event.release.draft == false &&
@@ -72,9 +72,8 @@ jobs:
         run: |
           set -euo pipefail
           wheel="artifact/$AUDIO_WHEEL_FILENAME"
-          python3 -m tools.ci.release_artifact check --directory artifact --kind audio --version '${{ inputs.version }}' --tag-name '${{ inputs.tag_name }}' --source-revision '${{ inputs.sha }}' --run-id '${{ github.run_id }}'
+          python3 tools/ci/release_artifact.py check --directory artifact --kind audio --version '${{ inputs.version }}' --tag-name '${{ inputs.tag_name }}' --source-revision '${{ inputs.sha }}' --run-id '${{ github.run_id }}'
           test -f "$wheel"
-          python3 -c 'import runpy,sys; runpy.run_path("packages/sie_audio_prep/build_wheel.py")["_validate_wheel"](__import__("pathlib").Path(sys.argv[1]))' "$wheel"
           tools/ci/upload_audio_prep_release_asset.bash "$wheel"
 
   complete:

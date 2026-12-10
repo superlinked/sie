@@ -41,10 +41,10 @@ runs:
         SHA: ${{ inputs.sha }}
       run: |
         if [[ -n "$EVIDENCE" ]]; then
-          mise run docker -- evidence --registry ghcr.io/superlinked --version "$VERSION" \
+          python3 tools/mise_tasks/docker_task.py evidence --registry ghcr.io/superlinked --version "$VERSION" \
             --source-revision "$SHA" --run-id "$GITHUB_RUN_ID" --evidence-dir "$DIRECTORY"
         else
-          python3 -m tools.ci.release_artifact check --directory "$DIRECTORY" --kind "$KIND" \
+          python3 tools/ci/release_artifact.py check --directory "$DIRECTORY" --kind "$KIND" \
             --version "$VERSION" --tag-name "v$VERSION" --source-revision "$SHA" --run-id "$GITHUB_RUN_ID"
         fi
     - name: Remove the incomplete download

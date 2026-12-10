@@ -255,6 +255,7 @@ def test_policy_exec_does_not_lazily_install_unrelated_tools():
     workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
     policy = workflow["jobs"]["policy"]
     commands = [shlex.split(step["run"]) for step in policy["steps"] if "run" in step]
+    assert commands.pop(0) == ["python3", "tools/ci/check_public_tree.py"]
     commands = [command for command in commands if command != ["bash", "tools/ci/mise_binary.bash"]]
     prefix = ["mise", "exec", "--no-deps", "python", "uv", "github:rhysd/actionlint", "--"]
     assert len(commands) == 3
@@ -270,7 +271,11 @@ def test_policy_exec_does_not_lazily_install_unrelated_tools():
         "tools/ci/tests/test_required_ci.py",
         "tools/ci/tests/test_public_tree.py",
     ]
-    assert commands[1][len(prefix) :] == ["python", "tools/ci/check_public_tree.py"]
+    # Pytest options cannot skip the release contract here.
+    assert commands[1][len(prefix) :] == [
+        *("uv", "run", "--frozen", "--project", "."),
+        *("python", "tools/ci/check_release_contract.py"),
+    ]
     assert commands[2][len(prefix)] == "actionlint"
 
 
