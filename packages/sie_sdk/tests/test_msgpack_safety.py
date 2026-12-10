@@ -52,6 +52,38 @@ def test_numeric_msgpack_encoder_rejects_object_and_structured_arrays(array: np.
         packb({"value": array})
 
 
+def test_packb_reused_packer_stays_correct_after_a_failed_pack() -> None:
+    # #1137: packb reuses one packer per thread. A pack that raises in the
+    # NumPy default hook must not poison the reused packer for later calls.
+    with pytest.raises(UnsafeMessagePackError):
+        packb({"value": np.array([object()], dtype=object)})
+
+    array = np.array([1.0, 2.0], dtype=np.float32)
+    first = packb({"value": array})
+    assert first == packb({"value": array})
+    decoded = unpackb(first, numeric_arrays=True)["value"]
+    assert isinstance(decoded, np.ndarray)
+    np.testing.assert_array_equal(decoded, array)
+    assert packb({"a": 1}) == msgpack.packb({"a": 1}, use_bin_type=True)
+
+
+def test_packb_from_multiple_threads_matches_fresh_packs() -> None:
+    # #1137: the reused packers are per-thread, so concurrent packb calls
+    # must not interleave partial buffers.
+    from concurrent.futures import ThreadPoolExecutor
+
+    def pack_one(index: int) -> bytes:
+        return packb({"i": index, "v": np.array([index], dtype=np.int32)})
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        results = list(executor.map(pack_one, range(64)))
+
+    for index, raw in enumerate(results):
+        decoded = unpackb(raw, numeric_arrays=True)
+        assert decoded["i"] == index
+        np.testing.assert_array_equal(decoded["v"], np.array([index], dtype=np.int32))
+
+
 @pytest.mark.parametrize(
     "sentinel",
     [

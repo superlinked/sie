@@ -46,7 +46,9 @@ from sie_server.ipc_types import (
     ApplyModelConfigRequest,
     BatchOutcome,
     IpcResponseChunkV1,
+    ItemOutcome,
     NumericalProfileSnapshotRequest,
+    PingResponse,
     ProcessEncodeBatchRequest,
     ProcessExtractBatchRequest,
     ProcessGenerateRequest,
@@ -57,6 +59,7 @@ from sie_server.ipc_types import (
     RunBatchRequest,
     SetPinnedModelsRequest,
     SignalGenerateCancelRequest,
+    UnitCounts,
     WorkerCapabilitiesResponse,
 )
 from sie_server.observability import worker_telemetry
@@ -847,6 +850,58 @@ class TestFraming:
                 "request_id": "r-small",
                 "ok": True,
                 "body": {"value": [1, 2, 3]},
+                "error": None,
+            },
+            use_bin_type=True,
+        )
+
+        await server._write_response_envelope(
+            writer,  # type: ignore[arg-type]
+            envelope,
+            accepts_response_chunks_v1=True,
+        )
+
+        assert _written_payloads(writer) == [expected]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "body",
+        [
+            PingResponse(timestamp_ms=1.5, worker_id="w1", ready=True, loaded_models=["m"]),
+            BatchOutcome(
+                outcomes=[
+                    ItemOutcome(
+                        work_item_id="w0",
+                        request_id="r0",
+                        item_index=0,
+                        disposition="publish_and_ack",
+                        result_msgpack=b"\x01\x02",
+                        units=UnitCounts(input_tokens=12, content_input_tokens=5),
+                    )
+                ]
+            ),
+        ],
+    )
+    async def test_struct_body_matches_legacy_double_encode_bytes(self, body: object) -> None:
+        # #1137: responses are encoded with one msgspec msgpack Encoder over
+        # the envelope dict with the body Struct inside, instead of
+        # ``msgspec.to_builtins(body)`` followed by ``msgpack.packb``. The
+        # bytes on the wire must be identical to the legacy double encode.
+        executor, _reg = _make_executor()
+        server = IpcServer(_short_sock_path(), executor, worker_id="w")
+        writer = _CapturingWriter()
+        envelope = ResponseEnvelope(
+            version=IPC_VERSION,
+            request_id="r-struct",
+            ok=True,
+            body=body,  # type: ignore[arg-type]
+        )
+        expected = msgpack.packb(
+            {
+                "version": IPC_VERSION,
+                "request_id": "r-struct",
+                "ok": True,
+                "body": msgspec.to_builtins(body, builtin_types=(bytes, memoryview)),
                 "error": None,
             },
             use_bin_type=True,
