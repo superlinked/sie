@@ -236,7 +236,10 @@ class EnsureModelReadyResponse(msgspec.Struct):
     # ``AdaptiveBatchingOverrides``. The worker-sidecar applies the set
     # fields to that model's scheduler controller, as ``ModelWorker`` does
     # on the direct HTTP path. ``None`` when the model is not ready, its
-    # profile sets no adaptive batching, or the peer is older.
+    # profile sets no adaptive batching, or the peer is older. Note for
+    # producers: ``None`` after overrides were previously reported clears
+    # them on the sidecar (rebuild to env/default) — it does not mean
+    # "retain the previous profile".
     adaptive_batching: AdaptiveBatchingOverrides | None = None
 
 

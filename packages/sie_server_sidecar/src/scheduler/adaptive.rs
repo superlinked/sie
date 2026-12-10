@@ -537,7 +537,11 @@ impl AdaptiveBatchController {
     /// `cost_gain` as `gain * 0.5`, Python's production coupling (see
     /// [`Self::from_batch_config`]). Current knob values are re-clamped
     /// into the new bounds, never reset to the initial values, so applying
-    /// mid-flight does not discard what the loop has learned.
+    /// mid-flight does not discard what the loop has learned. This patches
+    /// only the fields present in `overrides`; replacing a whole profile
+    /// snapshot (where fields the new profile no longer sets must fall
+    /// back to env/default) is the caller's job — scheduler adoption
+    /// rebuilds from budget+env first, then applies.
     pub fn apply_profile_overrides(&mut self, overrides: &AdaptiveBatchingOverrides) {
         if let Some(v) = overrides.enabled {
             self.enabled = v;
@@ -901,6 +905,15 @@ impl AdaptiveBatchController {
         self.min_wait_ms = self.min_wait_ms.min(min_wait_ms).min(self.max_wait_ms);
         self.initial_wait_ms = clamp(self.initial_wait_ms, self.min_wait_ms, self.max_wait_ms);
         self.current_wait_ms = clamp(self.current_wait_ms, self.min_wait_ms, self.max_wait_ms);
+    }
+
+    /// Restore previously learned knob positions, clamped into the current
+    /// bounds (#1135 adoption): a rebuilt controller starts at its initial
+    /// values, which would discard what the loop had learned; positions
+    /// outside the new bounds clamp to the nearest bound instead.
+    pub fn restore_currents(&mut self, wait_ms: f64, batch_cost: u64) {
+        self.current_wait_ms = clamp(wait_ms, self.min_wait_ms, self.max_wait_ms);
+        self.current_batch_cost = clamp_u64(batch_cost, self.min_batch_cost, self.max_batch_cost);
     }
 
     #[must_use]

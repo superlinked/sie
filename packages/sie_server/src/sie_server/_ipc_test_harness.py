@@ -37,6 +37,7 @@ import msgpack
 
 from sie_server.ipc_server import IpcServer
 from sie_server.ipc_types import (
+    AdaptiveBatchingOverrides,
     BatchOutcome,
     ItemOutcome,
     ModelDescriptor,
@@ -126,11 +127,13 @@ class _StubExecutor:
         generation_model: str | None = None,
         generation_hidden_polls: int = 0,
         max_batch_tokens: int | None = None,
+        adaptive_batching: AdaptiveBatchingOverrides | None = None,
     ) -> None:
         self._readiness = readiness
         self._batch_budget = batch_budget
         self._descriptor = descriptor
         self._max_batch_tokens = max_batch_tokens
+        self._adaptive_batching = adaptive_batching
         self._per_request_delay_ms = per_request_delay_ms
         self._pinned_models: frozenset[str] = frozenset()
         self.registry = _StubRegistry(generation_model, generation_hidden_polls)
@@ -146,6 +149,9 @@ class _StubExecutor:
 
     def get_max_batch_tokens(self, model_id: str) -> int | None:  # noqa: ARG002
         return self._max_batch_tokens
+
+    def get_adaptive_batching(self, model_id: str) -> AdaptiveBatchingOverrides | None:  # noqa: ARG002
+        return self._adaptive_batching
 
     def loaded_model_names(self) -> list[str]:
         return []
