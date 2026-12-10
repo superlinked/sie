@@ -30,13 +30,8 @@ jobs:
         with:
           ref: ${{ inputs.sha }}
           persist-credentials: false
-      - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2
-        with:
-          version: 2026.5.5
-          install_args: --jobs=1
-          cache: false
       - id: resolve
-        name: Validate source closure and coordinated versions
+        name: Read the release matrix and check coordinated versions
         env:
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_TAG: ${{ inputs.tag_name }}
@@ -45,7 +40,7 @@ jobs:
           set -euo pipefail
           test "$RELEASE_TAG" = "v$RELEASE_VERSION"
           test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
-          matrix="$(mise run docker -- matrix --version "$RELEASE_VERSION")"
+          matrix="$(python3 tools/mise_tasks/docker_task.py matrix --skip-bundle-check --version "$RELEASE_VERSION")"
           echo "server=$(jq -c . <<<"$matrix")" >> "$GITHUB_OUTPUT"
 
   push-server:
@@ -99,11 +94,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
       - name: Publish only the retained tested image; reject different existing bytes
+        env:
+          IMAGE: ghcr.io/superlinked/sie-server:v${{ inputs.version }}-${{ matrix.platform }}-${{ matrix.bundle }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_SHA: ${{ inputs.sha }}
         run: >-
-          python3 tools/mise_tasks/docker_task.py publish
-          --image 'ghcr.io/superlinked/sie-server:v${{ inputs.version }}-${{ matrix.platform }}-${{ matrix.bundle }}'
-          --archive-dir artifact --version '${{ inputs.version }}'
-          --source-revision '${{ inputs.sha }}' --run-id '${{ github.run_id }}'
+          python3 tools/mise_tasks/docker_task.py publish --image "$IMAGE"
+          --archive-dir artifact --version "$RELEASE_VERSION"
+          --source-revision "$RELEASE_SHA" --run-id "$GITHUB_RUN_ID"
 
   push-service:
     needs: matrix
@@ -157,11 +155,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
       - name: Publish only the retained tested image; reject different existing bytes
+        env:
+          IMAGE: ghcr.io/superlinked/${{ matrix.service }}:v${{ inputs.version }}${{ matrix.service == 'sie-server-rust' && '-cuda12-sm89' || '' }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_SHA: ${{ inputs.sha }}
         run: >-
-          python3 tools/mise_tasks/docker_task.py publish
-          --image 'ghcr.io/superlinked/${{ matrix.service }}:v${{ inputs.version }}${{ matrix.service == 'sie-server-rust' && '-cuda12-sm89' || '' }}'
-          --archive-dir artifact --version '${{ inputs.version }}'
-          --source-revision '${{ inputs.sha }}' --run-id '${{ github.run_id }}'
+          python3 tools/mise_tasks/docker_task.py publish --image "$IMAGE"
+          --archive-dir artifact --version "$RELEASE_VERSION"
+          --source-revision "$RELEASE_SHA" --run-id "$GITHUB_RUN_ID"
 
   verify:
     needs: [matrix, push-server, push-service]

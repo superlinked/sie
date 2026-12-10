@@ -837,6 +837,65 @@ def new_job(body):
             "",
             id="builder-cache",
         ),
+        pytest.param(
+            PUBLISH_DOCKER,
+            '--image "$IMAGE"',
+            "--image 'ghcr.io/superlinked/sie-server:${{ matrix.bundle }}'",
+            id="publisher-matrix-in-shell",
+        ),
+        pytest.param(
+            PUBLISH_DOCKER, '--image "$IMAGE"', "--image '${{ needs.matrix.outputs.server }}'", id="needs-in-shell"
+        ),
+        pytest.param(
+            PUBLISH_DOCKER,
+            "python3 tools/mise_tasks/docker_task.py matrix",
+            "mise run docker -- matrix",
+            id="docker-matrix-project",
+        ),
+        pytest.param(
+            PUBLISH_DOCKER,
+            "      github.sha == inputs.sha\n    runs-on: blacksmith-8vcpu-ubuntu-2404\n",
+            "      github.sha == inputs.sha || true\n    runs-on: blacksmith-8vcpu-ubuntu-2404\n",
+            id="publisher-condition-or",
+        ),
+        pytest.param(
+            RELEASE,
+            "      needs.artifacts-ready.result == 'success' &&\n      contains(",
+            "      needs.artifacts-ready.result == 'success' && false == false &&\n      contains(",
+            id="publisher-condition-extra",
+        ),
+        pytest.param(
+            PUBLISH_HELM,
+            "          ref: ${{ inputs.sha }}\n          persist-credentials: false\n",
+            "          ref: main\n          persist-credentials: false\n",
+            id="publisher-checkout-ref",
+        ),
+        pytest.param(
+            PUBLISH_HELM,
+            "          persist-credentials: false\n",
+            "          persist-credentials: true\n",
+            id="publisher-checkout-credentials",
+        ),
+        pytest.param(
+            RELEASE,
+            "      PUBLIC_RELEASE_PUBLISHING_ENABLED: ${{ vars.PUBLIC_RELEASE_PUBLISHING_ENABLED }}\n    steps:\n",
+            "      PUBLIC_RELEASE_PUBLISHING_ENABLED: ${{ vars.PUBLIC_RELEASE_PUBLISHING_ENABLED }}\n"
+            "      PYTHONPATH: .\n    steps:\n",
+            id="publisher-job-env",
+        ),
+        pytest.param(
+            RELEASE,
+            "    timeout-minutes: 10\n    outputs:\n      sha:",
+            "    timeout-minutes: 10\n    env:\n      BASH_ENV: x.sh\n    outputs:\n      sha:",
+            id="prepare-env",
+        ),
+        pytest.param(
+            RELEASE,
+            "    runs-on: ubuntu-24.04\n    timeout-minutes: 10\n    outputs:\n      sha:",
+            "    runs-on: self-hosted\n    timeout-minutes: 10\n    outputs:\n      sha:",
+            id="prepare-runner",
+        ),
+        pytest.param(PUBLISH_HELM, "          sha256: ", "          # sha256: ", id="mise-checksum"),
     ],
 )
 def test_contract_rejects_weakened_release_workflows(monkeypatch, tmp_path, path, old, new):

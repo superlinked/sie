@@ -32,6 +32,7 @@ else:
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MATRIX = ROOT / ".github/release-matrix.json"
 DEFAULT_DOCKER_PLATFORM = "linux/amd64"
+PUBLIC_REGISTRY = "ghcr.io/superlinked"
 SOURCE_REVISION = re.compile(r"[0-9a-f]{40}")
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?")
 SERVER_RUST_SUFFIX = "cuda12-sm89"
@@ -408,8 +409,8 @@ def remote_image_id(image: str, *, allow_missing: bool = False) -> str | None:
 
 def publish_archive(image: str, directory: Path, *, version: str, source_revision: str, run_id: str) -> None:
     stable_version(version)
-    if not image.startswith("ghcr.io/superlinked/") or f":v{version}" not in image:
-        raise ValueError("publication requires a versioned public image reference")
+    if image not in expected_versioned_images(PUBLIC_REGISTRY, version, load_release_matrix(check_bundles=False)):
+        raise ValueError("publication requires a versioned image of the release matrix")
     manifest = load_image_archive(image, directory, version=version, source_revision=source_revision, run_id=run_id)
     expected = manifest["metadata"]["image_id"]
     for attempt in range(1, PUSH_ATTEMPTS + 1):
@@ -546,6 +547,7 @@ def parser() -> argparse.ArgumentParser:
     matrix = subparsers.add_parser("matrix")
     matrix.add_argument("--file", type=Path, default=DEFAULT_MATRIX)
     matrix.add_argument("--version")
+    matrix.add_argument("--skip-bundle-check", action="store_true")
 
     for name in ("expected", "evidence", "verify", "alias"):
         command = subparsers.add_parser(name)
@@ -590,7 +592,8 @@ def main() -> int:
         if args.command in {"build-server", "build-service"} and args.archive_dir and not args.run_id:
             raise ValueError("archiving requires the original Actions run ID")
         if args.command == "matrix":
-            print(json.dumps({"include": [item.as_json() for item in load_release_matrix(args.file)]}))
+            targets = load_release_matrix(args.file, check_bundles=not args.skip_bundle_check)
+            print(json.dumps({"include": [item.as_json() for item in targets]}))
             if args.version:
                 validate_release_versions(args.version)
         elif args.command == "expected":

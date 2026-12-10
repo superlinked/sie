@@ -74,17 +74,22 @@ jobs:
         if: github.run_attempt > 1
         env:
           GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ matrix.platform }}
+          BUNDLE: ${{ matrix.bundle }}
         run: >-
           python3 -m tools.ci.restore_release_artifact
-          --directory artifact --name 'docker-server-${{ matrix.platform }}-${{ matrix.bundle }}-${{ inputs.version }}'
+          --directory artifact --name "docker-server-$PLATFORM-$BUNDLE-${{ inputs.version }}"
           --kind docker --version '${{ inputs.version }}' --tag-name '${{ inputs.tag_name }}'
           --source-revision '${{ inputs.sha }}' --run-id '${{ github.run_id }}'
       - name: Build once, smoke the loaded image, and save those bytes
         if: steps.restore.outputs.restored != 'true'
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          BUNDLE: ${{ matrix.bundle }}
         run: >-
           mise run docker -- build-server
           --registry ghcr.io/superlinked --version '${{ inputs.version }}'
-          --platform '${{ matrix.platform }}' --bundle '${{ matrix.bundle }}'
+          --platform "$PLATFORM" --bundle "$BUNDLE"
           --source-revision '${{ inputs.sha }}'
           --run-id '${{ github.run_id }}' --archive-dir artifact --evidence-dir evidence
       - if: steps.restore.outputs.restored != 'true'
@@ -103,10 +108,12 @@ jobs:
         if: github.run_attempt > 1
         env:
           GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ matrix.platform }}
+          BUNDLE: ${{ matrix.bundle }}
         run: >-
           python3 -m tools.ci.restore_release_artifact
           --directory retained-evidence --evidence-of artifact
-          --name 'docker-evidence-server-${{ matrix.platform }}-${{ matrix.bundle }}-${{ inputs.version }}'
+          --name "docker-evidence-server-$PLATFORM-$BUNDLE-${{ inputs.version }}"
           --kind docker --version '${{ inputs.version }}' --tag-name '${{ inputs.tag_name }}'
           --source-revision '${{ inputs.sha }}' --run-id '${{ github.run_id }}'
       - name: Derive verification evidence from the retained archive
