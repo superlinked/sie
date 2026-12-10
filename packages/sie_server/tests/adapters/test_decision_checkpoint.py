@@ -73,8 +73,65 @@ def test_local_directory_bypasses_hub_and_cache_policy(tmp_path: Path, monkeypat
     denied = Mock(side_effect=AssertionError("local checkpoint used Hub/cache lookup"))
     monkeypatch.setattr(_checkpoint, "snapshot_download", denied)
     monkeypatch.setattr(_checkpoint, "get_cache_config", denied)
-    assert _checkpoint.resolve_checkpoint(tmp_path, revision=REVISION, allow_patterns=["config.json"]) == tmp_path
+    assert _checkpoint.resolve_checkpoint(tmp_path, revision=REVISION, allow_patterns=["config.json"]) == (
+        tmp_path.resolve()
+    )
     denied.assert_not_called()
+
+
+def test_local_symlink_resolves_to_its_target(tmp_path: Path) -> None:
+    # #1143: a local checkpoint reached through a symlink resolves once, to
+    # the target it points at now, so later reads cannot be retargeted.
+    real = tmp_path / "real-checkpoint"
+    real.mkdir()
+    link = tmp_path / "linked-checkpoint"
+    try:
+        link.symlink_to(real, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlink creation not permitted on this platform")
+
+    assert _checkpoint.resolve_checkpoint(link, revision=None, allow_patterns=["config.json"]) == real.resolve()
+
+
+def test_offline_snapshot_missing_scoring_config_without_marker_is_incomplete(
+    cache: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # #1143: offline, a cached snapshot missing decision_config.json with no
+    # .no_exist marker confirming its absence must not load as "no scoring
+    # config" (unversioned, segment-less scoring).
+    monkeypatch.setattr(_checkpoint.constants, "HF_HUB_OFFLINE", True)
+    monkeypatch.setenv("SIE_HF_FALLBACK", "false")
+
+    with pytest.raises(FileNotFoundError, match="incomplete"):
+        _checkpoint.resolve_checkpoint(MODEL, revision=REVISION, allow_patterns=["config.json", "decision_config.json"])
+
+
+def test_offline_snapshot_missing_scoring_config_with_marker_loads(
+    cache: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_checkpoint.constants, "HF_HUB_OFFLINE", True)
+    monkeypatch.setenv("SIE_HF_FALLBACK", "false")
+    marker = cache.parent.parent / ".no_exist" / REVISION / "decision_config.json"
+    marker.parent.mkdir(parents=True)
+    marker.touch()
+
+    assert (
+        _checkpoint.resolve_checkpoint(MODEL, revision=REVISION, allow_patterns=["config.json", "decision_config.json"])
+        == cache
+    )
+
+
+def test_online_download_records_scoring_config_absence_marker(cache: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # An online download enumerates the revision, so a missing
+    # decision_config.json is confirmed absence: leave the .no_exist marker
+    # a later offline load can check (#1143).
+    monkeypatch.setattr(_checkpoint.constants, "HF_HUB_OFFLINE", False)
+    monkeypatch.setenv("SIE_HF_FALLBACK", "true")
+    monkeypatch.setattr(_checkpoint, "snapshot_download", Mock(return_value=str(cache)))
+
+    patterns = ("config.json", "decision_config.json")
+    assert _checkpoint.resolve_checkpoint(MODEL, revision=REVISION, allow_patterns=patterns) == cache
+    assert (cache.parent.parent / ".no_exist" / REVISION / "decision_config.json").is_file()
 
 
 @pytest.mark.parametrize("adapter_class", [GLiNER2DecideAdapter, LayaAdapter])
@@ -97,6 +154,10 @@ def test_pplx_load_uses_the_configured_cache_before_reading_weights(
     monkeypatch.setenv("SIE_HF_FALLBACK", "false")
     denied = Mock(side_effect=AssertionError("adapter checkpoint attempted network access"))
     monkeypatch.setattr("socket.socket.connect", denied)
+    # The pplx patterns include decision_config.json; present it so the
+    # offline completeness check (#1143) passes and resolution reaches the
+    # config reader below.
+    (cache / "decision_config.json").write_text("{}")
     # Stop at the native config reader: resolution must finish before any model
     # initialization, and this cache fixture intentionally contains no weights.
     read_config = Mock(side_effect=ValueError("checkpoint reader reached"))

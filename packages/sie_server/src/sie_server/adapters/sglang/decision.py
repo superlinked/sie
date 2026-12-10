@@ -249,6 +249,13 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
             # The engine downloads its own snapshot; launching it at the commit read here keeps
             # the configuration and the weights from one revision.
             self._engine._revision = directory.name
+        elif Path(self._model_name_or_path).is_dir():
+            # Local checkpoint (#1143): launch the engine at the resolved
+            # directory the configuration was just read from, not the
+            # original path — a symlink retargeted between the config reads
+            # above and the engine child's weight load must not swap the
+            # weights out from under the scoring config.
+            self._engine._model_name_or_path = str(directory)
         codes, ids = self._label_tokens(tokenizer)
         try:
             self._engine.load(device)
