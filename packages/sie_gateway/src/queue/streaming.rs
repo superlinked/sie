@@ -1107,41 +1107,44 @@ impl StreamCollector {
         // accepts its own first chunk regardless of the abandoned
         // attempt's seq.
         // The terminal chunk (``done == true``) is exempt from the
-        // watermark drop: a worker that batches the final text and the
-        // terminal marker can legitimately re-use a ``seq`` already seen
-        // on a non-terminal chunk, and dropping the terminal as a
+        // duplicate drop only: a worker that batches the final text and
+        // the terminal marker can legitimately re-use a ``seq`` already
+        // seen on a non-terminal chunk, and dropping the terminal as a
         // duplicate would hang the request forever (the caller only
         // completes on a ``Terminal``). Non-terminal chunks still dedupe
         // so a JetStream redelivery cannot double-count text. The
         // watermark is still advanced below so the build path sees the
         // terminal's seq.
-        if !chunk.done {
-            if let Some(last) = self.last_applied_seq {
-                if chunk.seq <= last {
-                    telemetry::record_generation_event(
-                        GenerationEvent::Chunk,
-                        GenerationEventReason::Duplicate,
-                        GenerationEventOutcome::Dropped,
-                    );
-                    return ChunkApplied::Duplicate;
-                }
-                // H6: a gap in the per-attempt ``seq`` means a required
-                // content chunk was dropped between worker and gateway.
-                // The worker's own H6 fix guarantees ``seq`` is only
-                // advanced after a successful enqueue, so a gap on the
-                // wire is a genuine transport failure (not a worker-side
-                // skip). The stream is no longer reconstructable —
-                // fail the pending request with ``transport_failure``;
-                // the caller (handle_chunk) drops the collector and
-                // surfaces the error to the client.
-                if chunk.seq > last + 1 {
-                    telemetry::record_generation_event(
-                        GenerationEvent::Chunk,
-                        GenerationEventReason::SequenceGap,
-                        GenerationEventOutcome::Rejected,
-                    );
-                    return ChunkApplied::SeqGap;
-                }
+        //
+        // The gap check below is NOT exempted for terminals (#1194): a
+        // terminal that skips ahead of the watermark means the content
+        // chunk(s) directly before it were lost in transit, and accepting
+        // it would complete the request with silently truncated output.
+        if let Some(last) = self.last_applied_seq {
+            // H6: a gap in the per-attempt ``seq`` means a required
+            // content chunk was dropped between worker and gateway.
+            // The worker's own H6 fix guarantees ``seq`` is only
+            // advanced after a successful enqueue, so a gap on the
+            // wire is a genuine transport failure (not a worker-side
+            // skip). The stream is no longer reconstructable —
+            // fail the pending request with ``transport_failure``;
+            // the caller (handle_chunk) drops the collector and
+            // surfaces the error to the client.
+            if chunk.seq > last + 1 {
+                telemetry::record_generation_event(
+                    GenerationEvent::Chunk,
+                    GenerationEventReason::SequenceGap,
+                    GenerationEventOutcome::Rejected,
+                );
+                return ChunkApplied::SeqGap;
+            }
+            if !chunk.done && chunk.seq <= last {
+                telemetry::record_generation_event(
+                    GenerationEvent::Chunk,
+                    GenerationEventReason::Duplicate,
+                    GenerationEventOutcome::Dropped,
+                );
+                return ChunkApplied::Duplicate;
             }
         }
         self.last_applied_seq = Some(chunk.seq);
@@ -2372,15 +2375,13 @@ mod tests {
         );
     }
 
-    /// H6: the terminal chunk is exempt from the gap check by design —
-    /// it follows the same exemption as the stale-seq check, since the
-    /// worker is allowed to re-use a ``seq`` already seen on a non-terminal
-    /// chunk for the terminal marker. (Dropping the terminal as a gap
-    /// would hang the request forever waiting for a Terminal that never
-    /// arrives.) This test pins that behaviour so a future refactor
-    /// does not accidentally extend the gap check to terminals.
+    /// The terminal chunk is exempt from the duplicate drop: the worker
+    /// is allowed to re-use a ``seq`` already seen on a non-terminal
+    /// chunk for the terminal marker. (Dropping the terminal as a
+    /// duplicate would hang the request forever waiting for a Terminal
+    /// that never arrives.)
     #[test]
-    fn test_streaming_gap_check_does_not_apply_to_terminal() {
+    fn test_streaming_terminal_may_reuse_seen_seq() {
         let (tx, _rx) = oneshot::channel();
         let mut collector =
             StreamCollector::new(tx, "test/model".to_string(), "default".to_string());
@@ -2389,10 +2390,38 @@ mod tests {
             collector.apply(_make_chunk("att-A", 0, "hi", false)),
             ChunkApplied::Delta
         );
-        // A terminal that "skips ahead" (seq 5 after seq 0) is still
-        // accepted as the request-completing chunk.
+        // Terminal re-using the already-seen seq 0 is accepted.
         assert_eq!(
-            collector.apply(_make_chunk("att-A", 5, "", true)),
+            collector.apply(_make_chunk("att-A", 0, "", true)),
+            ChunkApplied::Terminal
+        );
+    }
+
+    /// #1194: the terminal chunk is NOT exempt from the H6 gap check. A
+    /// terminal that skips ahead (seq 2 after seq 0) means the content
+    /// chunk directly before it was lost; accepting it would complete
+    /// the request with silently truncated output. The publisher fails
+    /// the pending stream on ``SeqGap`` instead, so nothing hangs.
+    #[test]
+    fn test_streaming_terminal_after_gap_rejected_as_stream_error() {
+        let (tx, _rx) = oneshot::channel();
+        let mut collector =
+            StreamCollector::new(tx, "test/model".to_string(), "default".to_string());
+
+        assert_eq!(
+            collector.apply(_make_chunk("att-A", 0, "hi", false)),
+            ChunkApplied::Delta
+        );
+        // seq 1 (the last content chunk) is skipped; the terminal at
+        // seq 2 must be rejected as a gap, not silently accepted.
+        assert_eq!(
+            collector.apply(_make_chunk("att-A", 2, "", true)),
+            ChunkApplied::SeqGap
+        );
+        // The watermark must not advance on the rejected terminal: the
+        // in-order seq 1 terminal is still accepted afterwards.
+        assert_eq!(
+            collector.apply(_make_chunk("att-A", 1, "", true)),
             ChunkApplied::Terminal
         );
     }
