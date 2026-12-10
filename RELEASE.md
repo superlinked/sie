@@ -372,15 +372,18 @@ decide what is published:
   configuration, and npm runs outside the checkout. The same holds for the job that
   reads the server image matrix for the image publishers. A publisher passes matrix
   values to its shell only through environment variables, and the image publisher
-  refuses any image that is not listed in `.github/release-matrix.json`.
+  refuses any image other than the server images of `.github/release-matrix.json` and
+  the service images listed in `tools/mise_tasks/docker_task.py`.
 - **The required Core team review** of those directories decides who can change the
   release process.
 - **Two CI checks** support that review; they do not replace it.
   `tools/ci/check_public_tree.py` refuses files that Python, mise or npm would load by name
   from the repository root, and hidden files in those directories.
   `tools/ci/check_release_contract.py` allows environments, secrets and write permissions
-  only in the jobs it lists. It fixes each publisher's condition, checked-out commit and
-  job variables, and refuses common mistakes in the release steps. It does not
+  only in the jobs it lists. It fixes each publisher's condition, its single checkout of
+  the release commit and its job variables. It refuses inherited variables, working
+  directories, containers and expressions other than the release identity in a
+  publisher's shell, and common mistakes in the release steps. It does not
   recognize every edit that weakens them, so review release changes in full.
 
 GHCR images, the Helm chart and release assets use the repository token, which is not

@@ -896,6 +896,85 @@ def new_job(body):
             id="prepare-runner",
         ),
         pytest.param(PUBLISH_HELM, "          sha256: ", "          # sha256: ", id="mise-checksum"),
+        *(
+            pytest.param(PUBLISH_DOCKER, '--image "$IMAGE"', f"--image '{value}'", id=f"shell-{name}")
+            for name, value in (
+                ("index", "${{ matrix['platform'] }}"),
+                ("format", "${{ format('{0}', matrix.platform) }}"),
+                ("json", "${{ toJSON(matrix) }}"),
+                ("upper", "${{ MATRIX.platform }}"),
+                ("event", "${{ github.event.release.body }}"),
+                ("open", "${{ inputs.version"),
+            )
+        ),
+        pytest.param(PUBLISH_DOCKER, "jobs:\n", "env:\n  BASH_ENV: x.sh\njobs:\n", id="publisher-workflow-env"),
+        pytest.param(
+            PUBLISH_DOCKER,
+            "jobs:\n",
+            "defaults:\n  run:\n    working-directory: packages/sie_server\njobs:\n",
+            id="publisher-workflow-directory",
+        ),
+        pytest.param(
+            PUBLISH_DOCKER,
+            "          IMAGE: ghcr.io/superlinked/sie-server:",
+            "          BASH_ENV: packages/x.sh\n          IMAGE: ghcr.io/superlinked/sie-server:",
+            id="publisher-step-loader",
+        ),
+        pytest.param(
+            PUBLISH_DOCKER,
+            "      - name: Publish only the retained tested image; reject different existing bytes\n        env:\n"
+            "          IMAGE: ghcr.io/superlinked/sie-server:",
+            "      - name: Publish only the retained tested image; reject different existing bytes\n"
+            "        working-directory: packages/sie_server\n        env:\n"
+            "          IMAGE: ghcr.io/superlinked/sie-server:",
+            id="publisher-step-directory",
+        ),
+        pytest.param(
+            PUBLISH_HELM,
+            "    environment: helm\n",
+            "    environment: helm\n    defaults:\n      run:\n        working-directory: packages\n",
+            id="publisher-job-directory",
+        ),
+        pytest.param(
+            PUBLISH_HELM,
+            "    environment: helm\n",
+            "    environment: helm\n    container: python:3.12\n",
+            id="container",
+        ),
+        pytest.param(
+            PUBLISH_HELM,
+            "      - name: Publish and verify the same chart bytes",
+            "      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5\n"
+            "        with:\n          ref: main\n          persist-credentials: false\n"
+            "      - name: Publish and verify the same chart bytes",
+            id="second-checkout",
+        ),
+        pytest.param(
+            PUBLISH_HELM,
+            "      - name: Publish and verify the same chart bytes",
+            "      - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2\n"
+            "        with:\n          version: 2026.7.11\n          install: false\n          cache: false\n"
+            "      - name: Publish and verify the same chart bytes",
+            id="second-mise-unpinned",
+        ),
+        pytest.param(
+            RELEASE,
+            "    timeout-minutes: 10\n    outputs:\n      sha:",
+            '    timeout-minutes: 10\n    "env": {BASH_ENV: x.sh}\n    outputs:\n      sha:',
+            id="prepare-quoted-env",
+        ),
+        pytest.param(
+            RELEASE,
+            "    timeout-minutes: 10\n    outputs:\n      sha:",
+            "    timeout-minutes: 10\n    container: python:3.12\n    outputs:\n      sha:",
+            id="prepare-container",
+        ),
+        pytest.param(
+            RELEASE,
+            PREPARE_GUARD,
+            "        working-directory: packages\n" + PREPARE_GUARD,
+            id="prepare-directory",
+        ),
     ],
 )
 def test_contract_rejects_weakened_release_workflows(monkeypatch, tmp_path, path, old, new):

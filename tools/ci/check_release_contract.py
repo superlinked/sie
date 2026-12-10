@@ -178,8 +178,11 @@ PUBLISHER_JOBS = (
 RELEASE_WORKFLOW = ".github/workflows/release.yml"
 PUBLISH_DOCKER_WORKFLOW = ".github/workflows/publish-docker.yml"
 PUBLISHER_ENV = {"RELEASE_VERSION", "RELEASE_TAG", "RELEASE_SHA", "PUBLIC_RELEASE_PUBLISHING_ENABLED"}
-# A value a shell would parse as code once GitHub pastes it into a script.
-SHELL_EXPRESSION = re.compile(r"\$\{\{[^}]*\b(?:matrix|needs|steps)\.")
+# GitHub pastes an expression into a script before the shell parses it, so only these validated values may appear.
+SHELL_VALUES = {
+    f"{context}.{name}" for context in ("inputs", "needs.prepare.outputs") for name in ("version", "sha", "tag_name")
+} | {"github.run_id"}
+LOADER_VARIABLE = re.compile(r"(?i)BASH_ENV|ENV|PYTHON\w*|LD_\w+|DYLD_\w+|NODE_\w+|NPM_CONFIG_\w+|PERL5\w*|RUBY\w*")
 RELEASE_APP_JOBS = {"release-please", "release-pr-update"}
 # Every job that may use an environment or write permission; no other job in any workflow may.
 JOB_AUTHORITY: dict[tuple[str, str], tuple[str | None, list[str]]] = {
@@ -418,14 +421,41 @@ def publisher_code_errors(name: str, text: str) -> list[str]:
     return errors
 
 
-def publisher_step_errors(path: str, job_name: str) -> list[str]:
-    """Check out the release commit first, set only release variables, and keep values out of shell code."""
+def release_job(path: str, job_name: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
     try:
-        job = (yaml.safe_load((ROOT / path).read_text()) or {})["jobs"][job_name]
+        workflow = yaml.safe_load((ROOT / path).read_text()) or {}
+        return workflow, workflow["jobs"][job_name]
     except (yaml.YAMLError, KeyError, TypeError):
-        return [f"{path}:{job_name} is a publisher this check cannot read"]
+        return None
+
+
+def release_job_errors(path: str, job_name: str, workflow: dict[str, Any], job: dict[str, Any]) -> list[str]:
+    """Keep variables, working directories, containers and later checkouts from redirecting a release job."""
     errors = []
-    steps = job.get("steps") or [{}]
+    defaults = ({}, {"run": {"shell": "bash"}})
+    if "env" in workflow or workflow.get("defaults", {}) not in defaults or job.get("defaults", {}) not in defaults:
+        errors.append(f"{path}:{job_name} must not inherit variables or a working directory")
+    if "container" in job or "services" in job:
+        errors.append(f"{path}:{job_name} must run directly on its runner")
+    for step in job.get("steps") or []:
+        if not isinstance(step, dict):
+            errors.append(f"{path}:{job_name} has a step this check cannot read")
+            continue
+        if step.get("working-directory", "${{ runner.temp }}") != "${{ runner.temp }}":
+            errors.append(f"{path}:{job_name} may change directory only to the runner's temporary directory")
+        if any(LOADER_VARIABLE.fullmatch(str(name)) for name in step.get("env") or {}):
+            errors.append(f"{path}:{job_name} must not set a variable that loads code")
+    return errors
+
+
+def publisher_step_errors(path: str, job_name: str) -> list[str]:
+    """Check out only the release commit, set only release variables, and keep values out of shell code."""
+    found = release_job(path, job_name)
+    if found is None:
+        return [f"{path}:{job_name} is a publisher this check cannot read"]
+    workflow, job = found
+    errors = release_job_errors(path, job_name, workflow, job)
+    steps = [step for step in job.get("steps") or [] if isinstance(step, dict)] or [{}]
     sha = "${{ needs.prepare.outputs.sha }}" if path == RELEASE_WORKFLOW else "${{ inputs.sha }}"
     checkout = steps[0]
     if (
@@ -434,10 +464,19 @@ def publisher_step_errors(path: str, job_name: str) -> list[str]:
         or {**checkout["with"], "fetch-depth": 1} != {"ref": sha, "persist-credentials": False, "fetch-depth": 1}
     ):
         errors.append(f"{path}:{job_name} must first check out exactly the release commit")
+    if any(str(step.get("uses", "")).startswith("actions/checkout@") for step in steps[1:]):
+        errors.append(f"{path}:{job_name} must check out only once")
     if not isinstance(job.get("env", {}), dict) or set(job.get("env") or {}) - PUBLISHER_ENV:
         errors.append(f"{path}:{job_name} may set only the release identity for every step")
-    if any(SHELL_EXPRESSION.search(str(step.get("run", ""))) for step in steps):
-        errors.append(f"{path}:{job_name} must pass matrix, job and step values to a shell through env")
+    for step in steps:
+        script = str(step.get("run", ""))
+        values = re.findall(r"\$\{\{(.*?)\}\}", script, re.DOTALL)
+        if script.count("${{") != len(values) or any(value.strip() not in SHELL_VALUES for value in values):
+            errors.append(f"{path}:{job_name} must pass values other than the release identity to a shell through env")
+        if str(step.get("uses", "")).startswith("jdx/mise-action@") and not re.fullmatch(
+            r"[0-9a-f]{64}", str((step.get("with") or {}).get("sha256", ""))
+        ):
+            errors.append(f"{path}:{job_name} must check each mise binary against a pinned SHA-256")
     return errors
 
 
@@ -970,7 +1009,13 @@ def release_workflow_errors() -> list[str]:
         or "ref: ${{ github.sha }}" not in prepare
     ):
         errors.append("publication must prepare the exact published tag event")
-    if re.search(r"^    env:", prepare, re.MULTILINE) or job_scalar(prepare, "runs-on") != "ubuntu-24.04":
+    found = release_job(RELEASE_WORKFLOW, "prepare")
+    if (
+        found is None
+        or "env" in found[1]
+        or found[1].get("runs-on") != "ubuntu-24.04"
+        or release_job_errors(RELEASE_WORKFLOW, "prepare", *found)
+    ):
         errors.append("prepare must run on a hosted runner without variables for every step")
     if not prepare.partition("    steps:\n")[2].startswith(RELEASE_MAIN_ANCESTRY_STEP) or not has_whole_step(
         prepare, RELEASE_MAIN_ANCESTRY_STEP
