@@ -364,18 +364,26 @@ where
     /// (#1135), as reported on `EnsureModelReady`.
     ///
     /// A no-op returning `false` when the overrides are unchanged — the
-    /// steady-state case for every group after the first. Setting fields
-    /// applies them over the env/default controller in place (learned knob
-    /// positions are re-clamped, not reset); clearing a previously applied
-    /// set rebuilds the controller from the current budget+env, exactly as
-    /// [`Self::adopt_cost_budget`] rebuilds it. Either way the static caps
+    /// steady-state case for every group after the first. Otherwise the
+    /// incoming value is treated as a complete snapshot, not a patch:
+    /// the controller is rebuilt from the current budget+env, the new
+    /// fields are applied on top, and learned knob positions carry over
+    /// re-clamped into the resulting bounds. Fields the new profile no
+    /// longer sets therefore fall back to env/default instead of keeping
+    /// the previous profile's values — and passing `None` after overrides
+    /// were applied clears them the same way (rebuild to env/default); it
+    /// does not retain the previous profile. Either way the static caps
     /// move to the controller's current values and live batchers are
     /// updated. Returns whether anything changed.
     pub async fn adopt_adaptive_overrides(
         &self,
         overrides: Option<AdaptiveBatchingOverrides>,
     ) -> bool {
-        // Same lock order as `adopt_cost_budget` (controller, then config).
+        // Same lock order as `adopt_cost_budget` (controller, then config), and
+        // the controller lock is held until propagation completes, as in
+        // `record_completion`: unlocking first would let a concurrent
+        // completion commit newer caps that this adoption then overwrites
+        // on live batchers with its older snapshot.
         let mut controller = self.controller.lock().await;
         {
             let stored = self
@@ -386,31 +394,37 @@ where
                 return false;
             }
         }
-        match &overrides {
-            Some(overrides) => controller.apply_profile_overrides(overrides),
-            None => {
-                let budget_cfg = BatchConfig {
-                    max_batch_cost: self.cost_budget(),
-                    ..self.initial_config
-                };
-                *controller =
-                    AdaptiveBatchController::from_batch_config_and_lookup(&budget_cfg, &*self.env);
-                if self.engine_batched.load(Ordering::Acquire) {
-                    self.cap_engine_batched_wait(&mut controller);
-                }
-            }
-        }
+        // Store the incoming snapshot before the engine-batched wait cap
+        // below reads it, so the cap exemption follows the incoming
+        // profile's `max_wait_ms`, not the previous profile's.
         *self
             .adaptive_overrides
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = overrides;
+            .unwrap_or_else(|e| e.into_inner()) = overrides.clone();
+
+        let (prev_wait, prev_cost) = (
+            controller.current_wait_ms(),
+            controller.current_batch_cost(),
+        );
+        let budget_cfg = BatchConfig {
+            max_batch_cost: self.cost_budget(),
+            ..self.initial_config
+        };
+        *controller =
+            AdaptiveBatchController::from_batch_config_and_lookup(&budget_cfg, &*self.env);
+        if let Some(overrides) = &overrides {
+            controller.apply_profile_overrides(overrides);
+        }
+        controller.restore_currents(prev_wait, prev_cost);
+        if self.engine_batched.load(Ordering::Acquire) {
+            self.cap_engine_batched_wait(&mut controller);
+        }
         let new_cfg = {
             let mut cfg = self.config.write().await;
             cfg.max_batch_wait_ms = controller.current_wait_ms();
             cfg.max_batch_cost = controller.current_batch_cost();
             *cfg
         };
-        drop(controller);
         self.propagate_config(new_cfg).await;
         true
     }
@@ -2156,6 +2170,24 @@ mod tests {
         let before = s.controller_snapshot().await.current_wait_ms;
         let outcome = s.record_completion(10_000, 1).await;
         assert_eq!(outcome.new_wait_ms, before);
+
+        // Replacing the snapshot wholesale: fields the new profile no
+        // longer sets fall back to env/default instead of keeping the
+        // previous profile's values (enabled/target are restored).
+        let replacement = AdaptiveBatchingOverrides {
+            max_wait_ms: Some(9.0),
+            ..Default::default()
+        };
+        assert!(s.adopt_adaptive_overrides(Some(replacement)).await);
+        let snap = s.controller_snapshot().await;
+        assert_eq!(snap.target_p50_ms, None);
+        assert!(snap.enabled);
+        {
+            let ctrl = s.controller.lock().await;
+            assert_eq!(ctrl.max_wait_ms, 9.0);
+            // The 15 ms production floor lowers to the profile's ceiling.
+            assert_eq!(ctrl.min_wait_ms, 9.0);
+        }
 
         assert!(s.adopt_adaptive_overrides(None).await);
         let snap = s.controller_snapshot().await;
