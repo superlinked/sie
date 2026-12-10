@@ -752,21 +752,23 @@ choice that is left with a single scored label gives it 1, and an input to which
 only labels the adapter does not score apply is refused with `INVALID_INPUT`.
 
 ```yaml
-adapter_path: sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter
-adapter_options:
-  loadtime:
-    prompt_template: "Message: {text}\nLabel:"
-    labels: {spam: " SPAM", harassment: " HARASS"}
-    none_label: " NONE"
-    linear: fp8_triton
-    max_prompt_tokens: 96
-    graph_tokens: [128, 256, 384, 512, 768, 1024, 1536, 2048]
-    max_forward_tokens: 2048
-    lora_paths:
-      support: acme/support-lora
-      legal: acme/legal-lora
-    preload_loras: [support]
-    lora_rank: 8
+profiles:
+  default:
+    adapter_path: sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter
+    adapter_options:
+      loadtime:
+        prompt_template: "Message: {text}\nLabel:"
+        labels: {spam: " SPAM", harassment: " HARASS"}
+        none_label: " NONE"
+        linear: fp8_triton
+        max_prompt_tokens: 96
+        graph_tokens: [128, 256, 384, 512, 768, 1024, 1536, 2048]
+        max_forward_tokens: 2048
+        lora_paths:
+          support: acme/support-lora
+          legal: acme/legal-lora
+        preload_loras: [support]
+        lora_rank: 8
 ```
 
 `linear: fp8_triton` runs the projections in FP8 with per-channel weight and

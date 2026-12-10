@@ -186,6 +186,9 @@ static OPENAPI_JSON: LazyLock<String> = LazyLock::new(|| {
         SystemOneUsage,
         DecisionRequest,
         DecisionResponse,
+        DecisionAnswer,
+        DecisionChoiceProbability,
+        DecisionScoreProbability,
         DecisionBatchResponse,
         DecisionInput,
         DecisionInputValue,
@@ -3211,6 +3214,60 @@ pub struct DecisionUsage {
     pub total_tokens: u64,
 }
 
+/// One answer to a decision question (#1143): the `type` discriminator
+/// selects the closed shape. Schema-only — runtime answers pass through as
+/// `Value` and are published under this shape via `value_type`.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DecisionAnswer {
+    Predicate {
+        /// The question's name, or null for an unnamed question.
+        name: Option<String>,
+        probability: f64,
+    },
+    Choice {
+        /// The question's name, or null for an unnamed question.
+        name: Option<String>,
+        /// The chosen option's value (boolean or string).
+        choice: Value,
+        probabilities: Vec<DecisionChoiceProbability>,
+        confidence: f64,
+    },
+    Score {
+        /// The question's name, or null for an unnamed question.
+        name: Option<String>,
+        score: f64,
+        probabilities: Vec<DecisionScoreProbability>,
+        confidence: f64,
+    },
+    Refusal {
+        /// The question's name, or null for an unnamed question.
+        name: Option<String>,
+    },
+    NotApplicable {
+        /// The question's name, or null for an unnamed question.
+        name: Option<String>,
+    },
+}
+
+/// One option's probability in a `choice` answer.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionChoiceProbability {
+    /// The option's value (boolean or string).
+    pub value: Value,
+    pub probability: f64,
+}
+
+/// One level's probability in a `score` answer.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionScoreProbability {
+    pub value: u64,
+    pub label: String,
+    pub probability: f64,
+}
+
 /// Ordered OpenAI-style answers retaining boolean/string choice identities.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -3226,6 +3283,7 @@ pub struct DecisionResponse {
     /// repeated names. For a fixed-question model, a requested label outside the
     /// input's segment is answered `not_applicable`; with `questions` omitted it
     /// is left out, so `answers` can be empty.
+    #[schema(value_type = Vec<DecisionAnswer>)]
     pub answers: Vec<Value>,
     pub usage: DecisionUsage,
 }
@@ -3241,6 +3299,9 @@ pub struct DecisionBatchResponse {
     pub version: Option<String>,
     /// One entry per input in request order: `{"answers": [...]}`, or
     /// `{"error": {"message", "code"}}` for an input the model could not read.
+    /// Answer counts can differ per input when `questions` is omitted: a
+    /// label outside an input's segment is left out of that input's answers
+    /// rather than answered `not_applicable`.
     #[schema(min_items = 1, max_items = 512)]
     pub results: Vec<DecisionInputResult>,
     pub usage: DecisionUsage,
@@ -3271,7 +3332,7 @@ pub struct DecisionInput {
 #[serde(deny_unknown_fields)]
 pub struct DecisionInputAnswers {
     /// One answer per question, as in a single-input response.
-    #[schema(value_type = Vec<Object>)]
+    #[schema(value_type = Vec<DecisionAnswer>)]
     pub answers: Vec<Value>,
 }
 

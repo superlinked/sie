@@ -6,7 +6,7 @@ import json
 import math
 import re
 from dataclasses import dataclass
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, Literal, cast
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from fastapi.responses import JSONResponse
@@ -290,12 +290,79 @@ def _optional_version(schema: dict[str, Any]) -> None:
     field.pop("default", None)
 
 
+# Closed answer shapes (#1143), as built by ``response_from_systemone`` on the
+# general path and by the fixed-question conversion below: the ``type``
+# discriminator selects the shape, and no other fields are carried. ``name``
+# echoes the question's name and is null for unnamed questions.
+class PredicateAnswer(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["predicate"]
+    name: str | None
+    probability: float
+
+
+class ChoiceProbability(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    value: bool | str
+    probability: float
+
+
+class ChoiceAnswer(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["choice"]
+    name: str | None
+    choice: bool | str
+    probabilities: list[ChoiceProbability]
+    confidence: float
+
+
+class ScoreProbability(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    value: int
+    label: str
+    probability: float
+
+
+class ScoreAnswer(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["score"]
+    name: str | None
+    score: float
+    probabilities: list[ScoreProbability]
+    confidence: float
+
+
+class RefusalAnswer(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["refusal"]
+    name: str | None
+
+
+class NotApplicableAnswer(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["not_applicable"]
+    name: str | None
+
+
+DecisionAnswer = Annotated[
+    PredicateAnswer | ChoiceAnswer | ScoreAnswer | RefusalAnswer | NotApplicableAnswer,
+    Field(discriminator="type"),
+]
+
+
 class DecisionResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", json_schema_extra=_optional_version)
 
     model: str
     version: str | None = Field(default=None, description=_VERSION_DESCRIPTION)
-    answers: list[dict[str, Any]] = Field(
+    answers: list[DecisionAnswer] = Field(
         description=(
             "One answer per question, in question order. For a fixed-question model a requested label outside the "
             "input's segment is answered not_applicable; with questions omitted it is left out, so answers can be "
@@ -310,7 +377,7 @@ class DecisionInputAnswers(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    answers: list[dict[str, Any]]
+    answers: list[DecisionAnswer]
 
 
 class DecisionInputError(BaseModel):
@@ -888,6 +955,24 @@ def _translate_error(error: HTTPException) -> HTTPException:
     return HTTPException(response_status, detail, headers=systemone._retry_headers(error.headers))
 
 
+# Retry headers the 429/503 decision responses carry at runtime
+# (``_retry_headers`` / ``failure_headers``), declared for clients (#1143).
+_RETRY_RESPONSE_HEADERS = {
+    "Retry-After": {
+        "description": "Suggested retry delay in seconds, when retryable",
+        "schema": {"type": "string"},
+    },
+    "retry-after-ms": {
+        "description": "Suggested retry delay in milliseconds, when retryable",
+        "schema": {"type": "string"},
+    },
+    "X-SIE-Error-Code": {
+        "description": "Machine-readable error code for the refusal",
+        "schema": {"type": "string"},
+    },
+}
+
+
 @router.post(
     "/decisions",
     response_model=DecisionResponse | DecisionBatchResponse,
@@ -916,6 +1001,7 @@ def _translate_error(error: HTTPException) -> HTTPException:
             "description": (
                 "A fixed-question input's worker was rate limited (rate_limit_exceeded, COLD_START_RATE_LIMITED)"
             ),
+            "headers": _RETRY_RESPONSE_HEADERS,
         },
         500: {"model": DecisionError, "description": "Invalid model result or a failed inference"},
         502: {"model": DecisionError, "description": "Model load failed (MODEL_LOAD_FAILED)"},
@@ -926,6 +1012,7 @@ def _translate_error(error: HTTPException) -> HTTPException:
                 "checkpoint versions, or from versioned and unversioned weights, during a rollout "
                 "(MODEL_VERSION_CONFLICT)"
             ),
+            "headers": _RETRY_RESPONSE_HEADERS,
         },
     },
 )
