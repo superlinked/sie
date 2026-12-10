@@ -6,6 +6,7 @@ import msgpack
 import numpy as np
 import pytest
 from sie_sdk import SIEAsyncClient, SIEClient
+from sie_sdk import _msgpack as _msgpack_module
 from sie_sdk._msgpack import UnsafeMessagePackError, packb, unpackb
 from sie_sdk.jobs import decode_chunk_bytes
 
@@ -82,6 +83,19 @@ def test_packb_from_multiple_threads_matches_fresh_packs() -> None:
         decoded = unpackb(raw, numeric_arrays=True)
         assert decoded["i"] == index
         np.testing.assert_array_equal(decoded["v"], np.array([index], dtype=np.int32))
+
+
+def test_packb_evicts_packer_after_an_oversized_result() -> None:
+    # #1199 review: the reused native packer retains its buffer capacity
+    # after a large pack; evicting it after oversized results bounds the
+    # scratch memory a long-lived thread pins.
+    large = packb({"blob": b"x" * (_msgpack_module._PACKER_EVICT_BYTES + 16)})
+    assert len(large) > _msgpack_module._PACKER_EVICT_BYTES
+    assert True not in getattr(_msgpack_module._packers_local, "packers", {})
+
+    # Small packs still work (and repopulate the thread cache).
+    assert packb({"a": 1}) == msgpack.packb({"a": 1}, use_bin_type=True)
+    assert True in _msgpack_module._packers_local.packers
 
 
 @pytest.mark.parametrize(

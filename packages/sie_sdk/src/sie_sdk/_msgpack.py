@@ -83,7 +83,11 @@ def _numeric_default(value: object) -> Mapping[bytes, object]:
 # One packer per thread per ``use_bin_type`` (#1137): constructing a packer
 # per call costs ~0.75 µs per item on the extract hot path. A packer whose
 # ``pack`` raised may hold a partial buffer, so it is evicted and recreated
-# instead of being reused.
+# instead of being reused. A packer that just produced an oversized result
+# is also evicted: the native Packer resets its buffer length per pack but
+# retains the allocated capacity, so one huge batch would pin that much
+# scratch per long-lived thread forever.
+_PACKER_EVICT_BYTES = 1024 * 1024
 _packers_local = threading.local()
 
 
@@ -103,10 +107,13 @@ def packb(value: object, *, use_bin_type: bool = True) -> bytes:
     """Pack one SDK body without installing process-global NumPy hooks."""
     packer = _thread_packer(use_bin_type)
     try:
-        return packer.pack(value)
+        packed = packer.pack(value)
     except Exception:
         _packers_local.packers.pop(use_bin_type, None)
         raise
+    if len(packed) > _PACKER_EVICT_BYTES:
+        _packers_local.packers.pop(use_bin_type, None)
+    return packed
 
 
 def _numeric_object_hook(value: dict[object, object]) -> object:
