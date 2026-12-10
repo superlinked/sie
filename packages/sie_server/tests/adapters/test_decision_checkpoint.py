@@ -122,16 +122,42 @@ def test_offline_snapshot_missing_scoring_config_with_marker_loads(
 
 
 def test_online_download_records_scoring_config_absence_marker(cache: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # An online download enumerates the revision, so a missing
-    # decision_config.json is confirmed absence: leave the .no_exist marker
-    # a later offline load can check (#1143).
+    # Absence is confirmed against the pinned commit's file listing (a
+    # downloads-enabled snapshot_download can silently fall back to an
+    # incomplete cache, so reaching the snapshot proves nothing): leave the
+    # .no_exist marker a later offline load can check (#1143, #1204 review).
     monkeypatch.setattr(_checkpoint.constants, "HF_HUB_OFFLINE", False)
     monkeypatch.setenv("SIE_HF_FALLBACK", "true")
     monkeypatch.setattr(_checkpoint, "snapshot_download", Mock(return_value=str(cache)))
 
+    class FakeHfApi:
+        def list_repo_files(self, repo_id: str, *, revision: str, repo_type: str) -> list[str]:
+            assert (repo_id, revision, repo_type) == (MODEL, REVISION, "model")
+            return ["config.json"]
+
+    monkeypatch.setattr(_checkpoint, "HfApi", FakeHfApi)
+
     patterns = ("config.json", "decision_config.json")
     assert _checkpoint.resolve_checkpoint(MODEL, revision=REVISION, allow_patterns=patterns) == cache
     assert (cache.parent.parent / ".no_exist" / REVISION / "decision_config.json").is_file()
+
+
+def test_online_lookup_failure_leaves_no_marker(cache: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A failed confirming lookup proves nothing either way: resolution still
+    # returns the snapshot, but no marker is recorded.
+    monkeypatch.setattr(_checkpoint.constants, "HF_HUB_OFFLINE", False)
+    monkeypatch.setenv("SIE_HF_FALLBACK", "true")
+    monkeypatch.setattr(_checkpoint, "snapshot_download", Mock(return_value=str(cache)))
+
+    class FailingHfApi:
+        def list_repo_files(self, repo_id: str, *, revision: str, repo_type: str) -> list[str]:
+            raise ConnectionError("metadata lookup unavailable")
+
+    monkeypatch.setattr(_checkpoint, "HfApi", FailingHfApi)
+
+    patterns = ("config.json", "decision_config.json")
+    assert _checkpoint.resolve_checkpoint(MODEL, revision=REVISION, allow_patterns=patterns) == cache
+    assert not (cache.parent.parent / ".no_exist" / REVISION / "decision_config.json").exists()
 
 
 @pytest.mark.parametrize("adapter_class", [GLiNER2DecideAdapter, LayaAdapter])

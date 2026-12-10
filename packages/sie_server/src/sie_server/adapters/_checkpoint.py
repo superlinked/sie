@@ -3,7 +3,7 @@
 from collections.abc import Sequence
 from pathlib import Path
 
-from huggingface_hub import constants, snapshot_download
+from huggingface_hub import HfApi, constants, snapshot_download
 from sie_sdk.cache import get_cache_config
 
 # The scoring config whose absence changes semantics (``label_scoring.SCORING_CONFIG``):
@@ -22,17 +22,19 @@ def _scoring_config_marker(snapshot: Path) -> Path:
     return snapshot.parent.parent / ".no_exist" / snapshot.name / _SCORING_CONFIG
 
 
-def _confirm_scoring_config(snapshot: Path, allow_patterns: Sequence[str], *, offline: bool) -> None:
+def _confirm_scoring_config(snapshot: Path, allow_patterns: Sequence[str], *, offline: bool, repo_id: str) -> None:
     """Distinguish "no scoring config at this revision" from "incomplete cache" (#1143).
 
     An offline ``snapshot_download`` returns the cached snapshot dir without
     checking its files, so a cache missing ``decision_config.json`` would load
     as "no scoring config" and the model would silently run without its
     version and segments. Offline, absence counts as confirmed only when the
-    hub cache carries the ``.no_exist`` marker for this commit. Online, the
-    download just enumerated the revision, so absence is confirmed by
-    construction; record the same marker HF leaves for per-file 404s (best
-    effort) so a later offline load can tell the two cases apart.
+    hub cache carries the ``.no_exist`` marker for this commit. Online, a
+    download with networking enabled can still silently fall back to an
+    incomplete cached snapshot when metadata lookup fails, so absence is
+    confirmed against the revision's file listing at the pinned commit
+    instead; only a confirmed absence records the marker (best effort) a
+    later offline load can check.
     """
     if _SCORING_CONFIG not in allow_patterns:
         return
@@ -48,6 +50,12 @@ def _confirm_scoring_config(snapshot: Path, allow_patterns: Sequence[str], *, of
                 f"or load from a local directory."
             )
     else:
+        try:
+            files = HfApi().list_repo_files(repo_id, revision=snapshot.name, repo_type="model")
+        except Exception:  # noqa: BLE001 -- a failed lookup confirms nothing either way
+            return
+        if _SCORING_CONFIG in files:
+            return  # Present at the revision but not downloaded: leave unmarked.
         try:
             marker.parent.mkdir(parents=True, exist_ok=True)
             marker.touch(exist_ok=True)
@@ -76,5 +84,5 @@ def resolve_checkpoint(model_name_or_path: str | Path, *, revision: str | None, 
             local_files_only=offline,
         )
     )
-    _confirm_scoring_config(snapshot, allow_patterns, offline=offline)
+    _confirm_scoring_config(snapshot, allow_patterns, offline=offline, repo_id=str(model_name_or_path))
     return snapshot

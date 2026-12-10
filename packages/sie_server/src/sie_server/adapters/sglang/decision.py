@@ -245,17 +245,20 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
         install_transformers_security_fixes()
         tokenizer = AutoTokenizer.from_pretrained(str(directory), local_files_only=True, trust_remote_code=False)
         self._configure(directory)
-        if _COMMIT.fullmatch(directory.name):
-            # The engine downloads its own snapshot; launching it at the commit read here keeps
-            # the configuration and the weights from one revision.
-            self._engine._revision = directory.name
-        elif Path(self._model_name_or_path).is_dir():
+        if Path(self._model_name_or_path).is_dir():
             # Local checkpoint (#1143): launch the engine at the resolved
             # directory the configuration was just read from, not the
             # original path — a symlink retargeted between the config reads
             # above and the engine child's weight load must not swap the
-            # weights out from under the scoring config.
+            # weights out from under the scoring config. Checked before the
+            # commit-name branch: a local snapshots/<40-hex> target is a
+            # local path that happens to be commit-named, and --revision
+            # does not pin a local path for the engine's own loader.
             self._engine._model_name_or_path = str(directory)
+        elif _COMMIT.fullmatch(directory.name):
+            # The engine downloads its own snapshot; launching it at the commit read here keeps
+            # the configuration and the weights from one revision.
+            self._engine._revision = directory.name
         codes, ids = self._label_tokens(tokenizer)
         try:
             self._engine.load(device)
