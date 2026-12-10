@@ -15,6 +15,7 @@ from sie_server.core.oom import OomRecoveryConfig, OomRecoveryStats
 from sie_server.core.timing import RequestTiming
 
 if TYPE_CHECKING:
+    from sie_server.config.model import ProfileAdaptiveBatching
     from sie_server.types.inputs import Item
 
 # Type alias for worker output union
@@ -227,6 +228,12 @@ class WorkerConfig:
     max_queue_size: int = 1000  # Maximum pending items in queue (0 = unlimited)
     instrumentation: bool = False
     adaptive_batching: AdaptiveBatchingParams = field(default_factory=AdaptiveBatchingParams)
+    # The merged profile's adaptive-batching overrides (#1135): only the
+    # fields the operator actually set (``None`` = inherit). Reported to the
+    # worker-sidecar on EnsureModelReady so queue-mode batching honours the
+    # same per-model overrides as the direct HTTP path. ``None`` when the
+    # profile sets no adaptive batching.
+    adaptive_batching_profile: ProfileAdaptiveBatching | None = None
     # Reactive OOM recovery applied inside `_process_batch`. When disabled,
     # OOM exceptions propagate as before (legacy behaviour).
     oom_recovery: OomRecoveryConfig = field(default_factory=OomRecoveryConfig)

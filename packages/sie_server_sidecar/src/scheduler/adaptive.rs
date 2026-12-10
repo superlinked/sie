@@ -17,6 +17,7 @@
 use std::time::Instant;
 
 use super::batch_config::BatchConfig;
+use crate::ipc_types::AdaptiveBatchingOverrides;
 use crate::latency::LatencyTracker;
 
 /// Production floor for `min_wait_ms`. Python's config dataclass defaults
@@ -145,6 +146,11 @@ pub struct AdaptiveBatchState {
 #[derive(Debug, Clone)]
 pub struct AdaptiveBatchController {
     // ── Configuration (mirror of Python's field defaults) ──────────
+    /// When `false`, [`Self::step_impl`] is a no-op: wait/cost stay at
+    /// their initial caps (static batching), as when Python's
+    /// `ModelWorker` builds no controller for a profile that sets
+    /// `adaptive_batching.enabled: false` (#1135).
+    pub enabled: bool,
     target_p50_ms: Option<f64>,
     pub calibration_multiplier: f64,
     pub min_target_p50_ms: f64,
@@ -521,6 +527,66 @@ impl AdaptiveBatchController {
         c.current_batch_cost = clamp_u64(c.initial_batch_cost, c.min_batch_cost, c.max_batch_cost);
     }
 
+    /// Apply one model's profile `adaptive_batching` overrides (#1135) to
+    /// an already-constructed controller. Only fields the merged profile
+    /// actually set are touched (the rest keep their env/default values),
+    /// and the profile is applied last so the per-model values win over
+    /// lane env — as they win over engine config on the direct HTTP path.
+    /// Field handling mirrors [`Self::apply_env_overrides`], plus
+    /// `enabled` and the gains (which have no env vars): `gain` re-derives
+    /// `cost_gain` as `gain * 0.5`, Python's production coupling (see
+    /// [`Self::from_batch_config`]). Current knob values are re-clamped
+    /// into the new bounds, never reset to the initial values, so applying
+    /// mid-flight does not discard what the loop has learned.
+    pub fn apply_profile_overrides(&mut self, overrides: &AdaptiveBatchingOverrides) {
+        if let Some(v) = overrides.enabled {
+            self.enabled = v;
+        }
+        if let Some(v) = overrides.target_p50_ms {
+            self.target_p50_ms = Some(v);
+            self.auto_calibrate = false;
+            self.calibrated = true;
+        }
+        if let Some(v) = overrides.calibration_multiplier {
+            self.calibration_multiplier = v;
+        }
+        if let Some(v) = overrides.min_target_p50_ms {
+            self.min_target_p50_ms = v;
+        }
+        if let Some(v) = overrides.max_target_p50_ms {
+            self.max_target_p50_ms = v;
+        }
+        if let Some(v) = overrides.min_wait_ms {
+            self.min_wait_ms = v;
+        }
+        if let Some(v) = overrides.max_wait_ms {
+            self.max_wait_ms = v;
+        }
+        if let Some(v) = overrides.gain {
+            self.gain = v;
+            self.cost_gain = v * PRODUCTION_COST_GAIN_RATIO;
+        }
+        if let Some(v) = overrides.integral_gain {
+            self.integral_gain = v;
+        }
+
+        if self.min_wait_ms > self.max_wait_ms {
+            tracing::warn!(
+                min_wait_ms = self.min_wait_ms,
+                max_wait_ms = self.max_wait_ms,
+                "adaptive-batch: min_wait_ms > max_wait_ms after profile overrides; \
+                 lowering floor to match ceiling"
+            );
+            self.min_wait_ms = self.max_wait_ms;
+        }
+        self.current_wait_ms = clamp(self.current_wait_ms, self.min_wait_ms, self.max_wait_ms);
+        self.current_batch_cost = clamp_u64(
+            self.current_batch_cost,
+            self.min_batch_cost,
+            self.max_batch_cost,
+        );
+    }
+
     /// Fluent builder. Prefer this over direct field assignment
     /// because `initial_wait_ms` / `initial_batch_cost` are anchored
     /// in `finish()` — bypassing the builder leaves the recovery
@@ -598,6 +664,12 @@ impl AdaptiveBatchController {
         fill_ratio: Option<f64>,
         batch_size: Option<usize>,
     ) -> (f64, u64) {
+        // A profile that turns adaptive batching off (#1135) freezes the
+        // knobs at their initial caps: no adaptation and no starvation
+        // reset, matching Python's no-controller static batching.
+        if !self.enabled {
+            return (self.current_wait_ms, self.current_batch_cost);
+        }
         // Starvation counter runs on every call — it's a batch-rate
         // signal, not a controller-rate one.
         self.update_starvation_tracker(batch_size);
@@ -872,7 +944,7 @@ impl AdaptiveBatchController {
             _ => None,
         };
         AdaptiveBatchState {
-            enabled: true,
+            enabled: self.enabled,
             calibrated: self.calibrated,
             target_p50_ms: self.target_p50_ms,
             current_wait_ms: self.current_wait_ms,
@@ -925,6 +997,7 @@ impl Default for AdaptiveBatchController {
         let initial_batch_cost: u64 = 16_384;
 
         Self {
+            enabled: true,
             target_p50_ms: None,
             calibration_multiplier: 1.5,
             min_target_p50_ms: 5.0,

@@ -739,21 +739,25 @@ class IpcServer:
 
     async def _handle_ensure_ready(self, req: EnsureModelReadyRequest) -> EnsureModelReadyResponse:
         state = await self._executor.ensure_model_ready(req.model_id)
-        # Only populate batch_budget, descriptor and max_batch_tokens on the
-        # "ready" path — the worker isn't guaranteed to exist in other states
-        # and the Rust side will re-query after the NAK delay anyway.
+        # Only populate batch_budget, descriptor, max_batch_tokens and the
+        # profile adaptive-batching overrides (#1135) on the "ready" path —
+        # the worker isn't guaranteed to exist in other states and the Rust
+        # side will re-query after the NAK delay anyway.
         batch_budget: int | None = None
         descriptor = None
         max_batch_tokens: int | None = None
+        adaptive_batching = None
         if state == "ready":
             batch_budget = self._executor.get_batch_budget(req.model_id)
             descriptor = self._executor.get_model_descriptor(req.model_id)
             max_batch_tokens = self._executor.get_max_batch_tokens(req.model_id)
+            adaptive_batching = self._executor.get_adaptive_batching(req.model_id)
         return EnsureModelReadyResponse(
             state=state,
             batch_budget=batch_budget,
             descriptor=descriptor,
             max_batch_tokens=max_batch_tokens,
+            adaptive_batching=adaptive_batching,
         )
 
     async def _handle_process_encode(self, req: ProcessEncodeBatchRequest) -> BatchOutcome:

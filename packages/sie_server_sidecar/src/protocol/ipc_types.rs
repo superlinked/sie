@@ -327,6 +327,38 @@ pub struct ModelDescriptor {
     pub max_loras_per_batch: Option<u32>,
 }
 
+/// Per-model profile adaptive-batching overrides (#1135). Mirrors
+/// `sie_server.ipc_types.AdaptiveBatchingOverrides` (and Python's
+/// `ProfileAdaptiveBatching`) field-for-field: every field is optional and
+/// absent means "inherit" — from the sidecar's `SIE_ADAPTIVE_BATCH_*` env
+/// layer, then the production-parity defaults. Older servers omit the whole
+/// struct; the scheduler then runs exactly as before.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AdaptiveBatchingOverrides {
+    /// `false` turns adaptive batching off for this model (static caps):
+    /// the profile can turn it off, never on — see `_merge_adaptive_params`.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub target_p50_ms: Option<f64>,
+    #[serde(default)]
+    pub calibration_multiplier: Option<f64>,
+    #[serde(default)]
+    pub min_target_p50_ms: Option<f64>,
+    #[serde(default)]
+    pub max_target_p50_ms: Option<f64>,
+    #[serde(default)]
+    pub min_wait_ms: Option<f64>,
+    #[serde(default)]
+    pub max_wait_ms: Option<f64>,
+    /// Proportional gain; the cost gain follows it as `gain * 0.5`, as in
+    /// Python's production wiring.
+    #[serde(default)]
+    pub gain: Option<f64>,
+    #[serde(default)]
+    pub integral_gain: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnsureModelReadyResponse {
     pub state: ReadinessState,
@@ -352,6 +384,14 @@ pub struct EnsureModelReadyResponse {
     /// budget.
     #[serde(default)]
     pub max_batch_tokens: Option<u64>,
+    /// The model's profile adaptive-batching overrides (#1135). Mirrors
+    /// `sie_server.ipc_types.EnsureModelReadyResponse.adaptive_batching`;
+    /// the Candle worker does not send it. Only populated when
+    /// `state == Ready`. The scheduler applies the set fields per model on
+    /// top of its env/default controller, as `ModelWorker` does on the
+    /// direct HTTP path.
+    #[serde(default)]
+    pub adaptive_batching: Option<AdaptiveBatchingOverrides>,
 }
 
 // -----------------------------------------------------------------------------

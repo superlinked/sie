@@ -189,6 +189,29 @@ class ModelDescriptor(msgspec.Struct):
     max_loras_per_batch: int | None = None
 
 
+class AdaptiveBatchingOverrides(msgspec.Struct):
+    """Per-model profile adaptive-batching overrides (#1135).
+
+    Mirrors ``ProfileAdaptiveBatching`` field-for-field: every field the
+    merged profile actually sets, ``None`` for the rest. The worker-sidecar
+    applies the set fields over its env/default controller for that model,
+    exactly as the direct HTTP path applies them in ``ModelWorker``; a
+    field left ``None`` inherits. ``None`` for the whole struct (older
+    servers, or a profile that sets no adaptive batching) changes nothing
+    on the Rust side.
+    """
+
+    enabled: bool | None = None
+    target_p50_ms: float | None = None
+    calibration_multiplier: float | None = None
+    min_target_p50_ms: float | None = None
+    max_target_p50_ms: float | None = None
+    min_wait_ms: float | None = None
+    max_wait_ms: float | None = None
+    gain: float | None = None
+    integral_gain: float | None = None
+
+
 class EnsureModelReadyResponse(msgspec.Struct):
     state: ReadinessState
     # Per-model batch budget for fair dispatch. The worker-sidecar uses this to
@@ -209,6 +232,12 @@ class EnsureModelReadyResponse(msgspec.Struct):
     # from it, as ``ModelWorker`` does for its own batcher. ``None`` when the
     # model is not ready.
     max_batch_tokens: int | None = None
+    # The model's profile adaptive-batching overrides (#1135), as
+    # ``AdaptiveBatchingOverrides``. The worker-sidecar applies the set
+    # fields to that model's scheduler controller, as ``ModelWorker`` does
+    # on the direct HTTP path. ``None`` when the model is not ready, its
+    # profile sets no adaptive batching, or the peer is older.
+    adaptive_batching: AdaptiveBatchingOverrides | None = None
 
 
 # -----------------------------------------------------------------------------

@@ -33,6 +33,14 @@
 //! and the static cost cap starts at the controller's starting cost, so an
 //! overridden cost range holds from a scheduler's first batch.
 //!
+//! Above the env layer sit the model's own profile `adaptive_batching`
+//! overrides (#1135), reported on `EnsureModelReady` exactly like the
+//! budget: only the fields the merged profile sets are carried, and they
+//! apply per model on top of env, as they apply over engine config on the
+//! direct HTTP path. A model whose profile sets nothing keeps the
+//! env/default controller unchanged. The cost pin above does not block
+//! profile overrides (it pins only the cost budget).
+//!
 //! There is no per-model scheduler env list any more. Active models route
 //! through the Rust scheduler when their worker pool is the sidecar pool.
 //! Every model that lands on a worker-sidecar goes through the
@@ -51,6 +59,7 @@ use tracing::info;
 use super::batch_config::{process_env, BatchConfig, EnvLookup};
 use super::batch_former::HasCost;
 use super::engine::Scheduler;
+use crate::ipc_types::AdaptiveBatchingOverrides;
 
 /// Per-model scheduler registry.
 pub struct SchedulerRegistry<I: HasCost, T> {
@@ -135,6 +144,13 @@ where
     /// [`Scheduler::adopt_cost_budget`]). `None` never resets a budget a
     /// scheduler already adopted. A cost-pinned registry ignores it.
     ///
+    /// `model_adaptive_batching` is the model's profile adaptive-batching
+    /// overrides as reported on `EnsureModelReady` (#1135; `None` when the
+    /// profile sets none or the backend is older). A new scheduler applies
+    /// them over its env/default controller; an existing one adopts them
+    /// when they differ, and rebuilds to env/default when they clear (see
+    /// [`Scheduler::adopt_adaptive_overrides`]).
+    ///
     /// The second tuple element is `true` only on the call that
     /// actually materialised the scheduler. The dispatcher uses it
     /// to spawn exactly one drain loop per model — see
@@ -147,6 +163,7 @@ where
         &self,
         model_id: &str,
         model_max_batch_tokens: Option<u64>,
+        model_adaptive_batching: Option<AdaptiveBatchingOverrides>,
     ) -> (Arc<Scheduler<I, T>>, bool) {
         let budget = if self.cost_pinned {
             None
@@ -155,13 +172,13 @@ where
         };
         let existing = self.schedulers.read().await.get(model_id).cloned();
         if let Some(sched) = existing {
-            Self::adopt(model_id, &sched, budget).await;
+            Self::adopt(model_id, &sched, budget, model_adaptive_batching).await;
             return (sched, false);
         }
         let mut map = self.schedulers.write().await;
         if let Some(sched) = map.get(model_id).cloned() {
             drop(map);
-            Self::adopt(model_id, &sched, budget).await;
+            Self::adopt(model_id, &sched, budget, model_adaptive_batching).await;
             return (sched, false);
         }
         let mut config = self.default_config;
@@ -188,13 +205,37 @@ where
             "rust-scheduler: scheduler created"
         );
         map.insert(model_id.to_owned(), Arc::clone(&sched));
+        drop(map);
+        // Apply the profile overrides (#1135) before the dispatcher spawns
+        // this scheduler's drain loop, so its first batches already honour
+        // them. The write lock is released first: adoption awaits the
+        // scheduler's own locks.
+        if model_adaptive_batching.is_some() {
+            sched
+                .adopt_adaptive_overrides(model_adaptive_batching)
+                .await;
+        }
         (sched, true)
     }
 
-    async fn adopt(model_id: &str, sched: &Scheduler<I, T>, budget: Option<u64>) {
-        let Some(budget) = budget else {
-            return;
-        };
+    async fn adopt(
+        model_id: &str,
+        sched: &Scheduler<I, T>,
+        budget: Option<u64>,
+        adaptive_batching: Option<AdaptiveBatchingOverrides>,
+    ) {
+        if let Some(budget) = budget {
+            Self::adopt_budget(model_id, sched, budget).await;
+        }
+        if sched.adopt_adaptive_overrides(adaptive_batching).await {
+            info!(
+                model = %model_id,
+                "rust-scheduler: profile adaptive-batching overrides applied"
+            );
+        }
+    }
+
+    async fn adopt_budget(model_id: &str, sched: &Scheduler<I, T>, budget: u64) {
         let previous = sched.cost_budget();
         if sched.adopt_cost_budget(budget).await {
             let max_batch_cost = sched.config().await.max_batch_cost;
@@ -242,9 +283,9 @@ mod tests {
     #[tokio::test]
     async fn get_or_create_marks_first_call_as_created() {
         let reg: SchedulerRegistry<StubItem, ()> = SchedulerRegistry::new(BatchConfig::default());
-        let (_, created1) = reg.get_or_create("foo", None).await;
+        let (_, created1) = reg.get_or_create("foo", None, None).await;
         assert!(created1, "first call for a model must report created=true");
-        let (_, created2) = reg.get_or_create("foo", None).await;
+        let (_, created2) = reg.get_or_create("foo", None, None).await;
         assert!(
             !created2,
             "subsequent call for the same model must report created=false"
@@ -254,8 +295,8 @@ mod tests {
     #[tokio::test]
     async fn get_or_create_returns_same_arc_on_repeat_calls() {
         let reg: SchedulerRegistry<StubItem, ()> = SchedulerRegistry::new(BatchConfig::default());
-        let (a, _) = reg.get_or_create("foo", None).await;
-        let (b, _) = reg.get_or_create("foo", None).await;
+        let (a, _) = reg.get_or_create("foo", None, None).await;
+        let (b, _) = reg.get_or_create("foo", None, None).await;
         // Pointer equality — lazy creation must memoize the Arc so
         // adaptive-controller state persists across dispatcher calls.
         assert!(Arc::ptr_eq(&a, &b));
@@ -264,8 +305,8 @@ mod tests {
     #[tokio::test]
     async fn different_models_get_different_schedulers() {
         let reg: SchedulerRegistry<StubItem, ()> = SchedulerRegistry::new(BatchConfig::default());
-        let (a, _) = reg.get_or_create("foo", None).await;
-        let (b, _) = reg.get_or_create("bar", None).await;
+        let (a, _) = reg.get_or_create("foo", None, None).await;
+        let (b, _) = reg.get_or_create("bar", None, None).await;
         assert!(!Arc::ptr_eq(&a, &b));
     }
 
@@ -273,8 +314,8 @@ mod tests {
     async fn active_models_reports_materialised_schedulers() {
         let reg: SchedulerRegistry<StubItem, ()> = SchedulerRegistry::new(BatchConfig::default());
         assert!(reg.active_models().await.is_empty());
-        let _ = reg.get_or_create("foo", None).await;
-        let _ = reg.get_or_create("bar", None).await;
+        let _ = reg.get_or_create("foo", None, None).await;
+        let _ = reg.get_or_create("bar", None, None).await;
         let mut active = reg.active_models().await;
         active.sort();
         assert_eq!(active, vec!["bar".to_string(), "foo".to_string()]);
@@ -313,7 +354,7 @@ mod tests {
     #[tokio::test]
     async fn model_budget_sets_the_cost_cap_and_adaptive_start() {
         let reg: SchedulerRegistry<StubItem, ()> = SchedulerRegistry::new(BatchConfig::default());
-        let (sched, created) = reg.get_or_create(WHISPER, Some(720_000)).await;
+        let (sched, created) = reg.get_or_create(WHISPER, Some(720_000), None).await;
         assert!(created);
         assert_eq!(cost_state(&sched).await, (720_000, 720_000, 720_000));
         // Everything but the cost cap still comes from the default config.
@@ -331,7 +372,7 @@ mod tests {
         for reported in [None, Some(0)] {
             let reg: SchedulerRegistry<StubItem, ()> =
                 SchedulerRegistry::new(BatchConfig::default());
-            let (sched, _) = reg.get_or_create("m", reported).await;
+            let (sched, _) = reg.get_or_create("m", reported, None).await;
             assert_eq!(cost_state(&sched).await, (16_384, 16_384, 16_384));
             assert_eq!(sched.config().await, BatchConfig::default());
         }
@@ -341,8 +382,8 @@ mod tests {
     async fn a_16384_budget_runs_exactly_like_the_default() {
         // Most profiles declare 16384; their schedulers must not change.
         let reg: SchedulerRegistry<StubItem, ()> = SchedulerRegistry::new(BatchConfig::default());
-        let (reported, _) = reg.get_or_create("reported", Some(16_384)).await;
-        let (silent, _) = reg.get_or_create("silent", None).await;
+        let (reported, _) = reg.get_or_create("reported", Some(16_384), None).await;
+        let (silent, _) = reg.get_or_create("silent", None, None).await;
         assert_eq!(reported.config().await, silent.config().await);
         assert_eq!(
             reported.controller_snapshot().await,
@@ -352,7 +393,7 @@ mod tests {
         // Reporting 16384 to a scheduler created without a budget keeps
         // its controller: nothing re-calibrates.
         assert_eq!(mark_controller(&silent, 3).await, 3);
-        let (again, _) = reg.get_or_create("silent", Some(16_384)).await;
+        let (again, _) = reg.get_or_create("silent", Some(16_384), None).await;
         assert!(Arc::ptr_eq(&again, &silent));
         assert_eq!(again.controller_snapshot().await.starvation_streak, 3);
     }
@@ -366,19 +407,19 @@ mod tests {
         };
         let reg: SchedulerRegistry<StubItem, ()> =
             SchedulerRegistry::new(pinned).with_cost_pinned(true);
-        let (sched, _) = reg.get_or_create(WHISPER, Some(720_000)).await;
+        let (sched, _) = reg.get_or_create(WHISPER, Some(720_000), None).await;
         assert_eq!(cost_state(&sched).await, (32_768, 32_768, 32_768));
-        let (sched, _) = reg.get_or_create(WHISPER, Some(4_096)).await;
+        let (sched, _) = reg.get_or_create(WHISPER, Some(4_096), None).await;
         assert_eq!(cost_state(&sched).await, (32_768, 32_768, 32_768));
     }
 
     #[tokio::test]
     async fn same_budget_again_keeps_the_scheduler_and_its_controller() {
         let reg: SchedulerRegistry<StubItem, ()> = SchedulerRegistry::new(BatchConfig::default());
-        let (first, _) = reg.get_or_create(WHISPER, Some(720_000)).await;
+        let (first, _) = reg.get_or_create(WHISPER, Some(720_000), None).await;
         assert_eq!(mark_controller(&first, 3).await, 3);
 
-        let (second, created) = reg.get_or_create(WHISPER, Some(720_000)).await;
+        let (second, created) = reg.get_or_create(WHISPER, Some(720_000), None).await;
         assert!(!created);
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(second.controller_snapshot().await.starvation_streak, 3);
@@ -390,13 +431,13 @@ mod tests {
         // Created against a backend that reported nothing, then the
         // backend restarts and reports the model's budget.
         let reg: SchedulerRegistry<StubItem, ()> = SchedulerRegistry::new(BatchConfig::default());
-        let (sched, _) = reg.get_or_create(WHISPER, None).await;
+        let (sched, _) = reg.get_or_create(WHISPER, None, None).await;
         sched
             .submit(Op::Extract, LoraKey::base(), StubItem, ())
             .await;
         assert_eq!(mark_controller(&sched, 3).await, 3);
 
-        let (same, created) = reg.get_or_create(WHISPER, Some(720_000)).await;
+        let (same, created) = reg.get_or_create(WHISPER, Some(720_000), None).await;
         assert!(!created);
         assert!(Arc::ptr_eq(&sched, &same));
         assert_eq!(cost_state(&sched).await, (720_000, 720_000, 720_000));
@@ -407,11 +448,11 @@ mod tests {
         );
 
         // `None` from a later answer never undoes an adopted budget.
-        let _ = reg.get_or_create(WHISPER, None).await;
+        let _ = reg.get_or_create(WHISPER, None, None).await;
         assert_eq!(cost_state(&sched).await, (720_000, 720_000, 720_000));
 
         // A further change re-bases again.
-        let _ = reg.get_or_create(WHISPER, Some(4_096)).await;
+        let _ = reg.get_or_create(WHISPER, Some(4_096), None).await;
         assert_eq!(cost_state(&sched).await, (4_096, 4_096, 4_096));
     }
 
@@ -430,22 +471,22 @@ mod tests {
         // Set: every model keeps the operator's cap and the range it derives.
         let reg: SchedulerRegistry<StubItem, ()> =
             SchedulerRegistry::from_lookup(env_table(&[("SIE_BATCHER_MAX_BATCH_COST", "32768")]));
-        let (sched, _) = reg.get_or_create(WHISPER, Some(720_000)).await;
+        let (sched, _) = reg.get_or_create(WHISPER, Some(720_000), None).await;
         assert_eq!(cost_state(&sched).await, (32_768, 32_768, 32_768));
-        let (sched, _) = reg.get_or_create("text-model", None).await;
+        let (sched, _) = reg.get_or_create("text-model", None, None).await;
         assert_eq!(cost_state(&sched).await, (32_768, 32_768, 32_768));
 
         // Unset or unparseable: the reported budget applies, else 16384.
         for pairs in [&[][..], &[("SIE_BATCHER_MAX_BATCH_COST", "16k")][..]] {
             let reg: SchedulerRegistry<StubItem, ()> =
                 SchedulerRegistry::from_lookup(env_table(pairs));
-            let (sched, _) = reg.get_or_create(WHISPER, Some(720_000)).await;
+            let (sched, _) = reg.get_or_create(WHISPER, Some(720_000), None).await;
             assert_eq!(
                 cost_state(&sched).await,
                 (720_000, 720_000, 720_000),
                 "{pairs:?}"
             );
-            let (sched, _) = reg.get_or_create("text-model", None).await;
+            let (sched, _) = reg.get_or_create("text-model", None, None).await;
             assert_eq!(
                 cost_state(&sched).await,
                 (16_384, 16_384, 16_384),
@@ -467,7 +508,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        let (sched, _) = reg.get_or_create(WHISPER, Some(720_000)).await;
+        let (sched, _) = reg.get_or_create(WHISPER, Some(720_000), None).await;
         assert_eq!(cost_state(&sched).await, (720_000, 65_536, 65_536));
         sched.submit_many(Op::Extract, base(), clips()).await;
         let first = sched
@@ -477,10 +518,12 @@ mod tests {
         assert_eq!((first.size(), first.total_cost), (2, 50_000));
 
         // Re-based from the default budget onto the model's.
-        let (other, _) = reg.get_or_create("other-speech-model", None).await;
+        let (other, _) = reg.get_or_create("other-speech-model", None, None).await;
         assert_eq!(cost_state(&other).await, (16_384, 16_384, 16_384));
         other.submit_many(Op::Extract, base(), clips()).await;
-        let _ = reg.get_or_create("other-speech-model", Some(720_000)).await;
+        let _ = reg
+            .get_or_create("other-speech-model", Some(720_000), None)
+            .await;
         assert_eq!(cost_state(&other).await, (720_000, 65_536, 65_536));
         let batch = other
             .try_drain_same(Op::Extract, base())
@@ -546,7 +589,7 @@ mod tests {
                     max_batch_requests: 12,
                     ..BatchConfig::default()
                 });
-            let (sched, _) = reg.get_or_create(WHISPER, budget).await;
+            let (sched, _) = reg.get_or_create(WHISPER, budget, None).await;
             let base = LoraKey::base;
 
             sched
