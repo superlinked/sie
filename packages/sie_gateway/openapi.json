@@ -1204,150 +1204,22 @@
         "type": "object"
       },
       "DecisionAnswer": {
-        "description": "One answer to a decision question (#1143): the `type` discriminator\nselects the closed shape. Schema-only — runtime answers pass through as\n`Value` and are published under this shape via `value_type`.",
+        "description": "One answer to a decision question (#1143): the `type` discriminator selects the closed shape. Schema-only — runtime answers pass through as `Value` and are published under this shape via `value_type`. Each variant hand-builds its schema (`additionalProperties: false`, `name` required-but-nullable) because utoipa 5.5's derive cannot emit either.",
         "oneOf": [
           {
-            "properties": {
-              "name": {
-                "description": "The question's name, or null for an unnamed question.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "probability": {
-                "format": "double",
-                "type": "number"
-              },
-              "type": {
-                "enum": [
-                  "predicate"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "probability",
-              "type"
-            ],
-            "type": "object"
+            "$ref": "#/components/schemas/DecisionPredicateAnswer"
           },
           {
-            "properties": {
-              "choice": {
-                "description": "The chosen option's value (boolean or string)."
-              },
-              "confidence": {
-                "format": "double",
-                "type": "number"
-              },
-              "name": {
-                "description": "The question's name, or null for an unnamed question.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "probabilities": {
-                "items": {
-                  "$ref": "#/components/schemas/DecisionChoiceProbability"
-                },
-                "type": "array"
-              },
-              "type": {
-                "enum": [
-                  "choice"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "choice",
-              "probabilities",
-              "confidence",
-              "type"
-            ],
-            "type": "object"
+            "$ref": "#/components/schemas/DecisionChoiceAnswer"
           },
           {
-            "properties": {
-              "confidence": {
-                "format": "double",
-                "type": "number"
-              },
-              "name": {
-                "description": "The question's name, or null for an unnamed question.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "probabilities": {
-                "items": {
-                  "$ref": "#/components/schemas/DecisionScoreProbability"
-                },
-                "type": "array"
-              },
-              "score": {
-                "format": "double",
-                "type": "number"
-              },
-              "type": {
-                "enum": [
-                  "score"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "score",
-              "probabilities",
-              "confidence",
-              "type"
-            ],
-            "type": "object"
+            "$ref": "#/components/schemas/DecisionScoreAnswer"
           },
           {
-            "properties": {
-              "name": {
-                "description": "The question's name, or null for an unnamed question.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "type": {
-                "enum": [
-                  "refusal"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "type"
-            ],
-            "type": "object"
+            "$ref": "#/components/schemas/DecisionRefusalAnswer"
           },
           {
-            "properties": {
-              "name": {
-                "description": "The question's name, or null for an unnamed question.",
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "type": {
-                "enum": [
-                  "not_applicable"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "type"
-            ],
-            "type": "object"
+            "$ref": "#/components/schemas/DecisionNotApplicableAnswer"
           }
         ]
       },
@@ -1382,16 +1254,54 @@
         ],
         "type": "object"
       },
+      "DecisionChoiceAnswer": {
+        "additionalProperties": false,
+        "properties": {
+          "choice": {
+            "$ref": "#/components/schemas/DecisionChoiceValue"
+          },
+          "confidence": {
+            "format": "double",
+            "type": "number"
+          },
+          "name": {
+            "description": "The question's name, or null for an unnamed question.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "probabilities": {
+            "items": {
+              "$ref": "#/components/schemas/DecisionChoiceProbability"
+            },
+            "type": "array"
+          },
+          "type": {
+            "enum": [
+              "choice"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "name",
+          "choice",
+          "probabilities",
+          "confidence"
+        ],
+        "type": "object"
+      },
       "DecisionChoiceProbability": {
         "additionalProperties": false,
-        "description": "One option's probability in a `choice` answer.",
         "properties": {
           "probability": {
             "format": "double",
             "type": "number"
           },
           "value": {
-            "description": "The option's value (boolean or string)."
+            "$ref": "#/components/schemas/DecisionChoiceValue"
           }
         },
         "required": [
@@ -1399,6 +1309,17 @@
           "probability"
         ],
         "type": "object"
+      },
+      "DecisionChoiceValue": {
+        "description": "A choice identity: boolean or string (schema-only; runtime stays `Value`).",
+        "oneOf": [
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "string"
+          }
+        ]
       },
       "DecisionInput": {
         "additionalProperties": false,
@@ -1620,6 +1541,80 @@
           }
         ]
       },
+      "DecisionNotApplicableAnswer": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "description": "The question's name, or null for an unnamed question.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "enum": [
+              "not_applicable"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "name"
+        ],
+        "type": "object"
+      },
+      "DecisionPredicateAnswer": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "description": "The question's name, or null for an unnamed question.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "probability": {
+            "format": "double",
+            "type": "number"
+          },
+          "type": {
+            "enum": [
+              "predicate"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "name",
+          "probability"
+        ],
+        "type": "object"
+      },
+      "DecisionRefusalAnswer": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "description": "The question's name, or null for an unnamed question.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "enum": [
+              "refusal"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "name"
+        ],
+        "type": "object"
+      },
       "DecisionRequest": {
         "additionalProperties": false,
         "allOf": [
@@ -1836,9 +1831,48 @@
           }
         ]
       },
+      "DecisionScoreAnswer": {
+        "additionalProperties": false,
+        "properties": {
+          "confidence": {
+            "format": "double",
+            "type": "number"
+          },
+          "name": {
+            "description": "The question's name, or null for an unnamed question.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "probabilities": {
+            "items": {
+              "$ref": "#/components/schemas/DecisionScoreProbability"
+            },
+            "type": "array"
+          },
+          "score": {
+            "format": "double",
+            "type": "number"
+          },
+          "type": {
+            "enum": [
+              "score"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "name",
+          "score",
+          "probabilities",
+          "confidence"
+        ],
+        "type": "object"
+      },
       "DecisionScoreProbability": {
         "additionalProperties": false,
-        "description": "One level's probability in a `score` answer.",
         "properties": {
           "label": {
             "type": "string"
@@ -1848,8 +1882,6 @@
             "type": "number"
           },
           "value": {
-            "format": "int64",
-            "minimum": 0,
             "type": "integer"
           }
         },
