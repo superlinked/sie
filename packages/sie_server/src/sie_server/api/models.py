@@ -133,8 +133,9 @@ class ModelInfo(BaseModel):
         description=(
             "Lifecycle state on this server: ``available`` (catalogued but not loaded — a first "
             "request served locally starts the load and returns 503 ``MODEL_LOADING`` with "
-            "``Retry-After``; with fallback routing enabled the load still starts but the request "
-            "is served through the remote profile instead; a remote model may wait for the load), "
+            "``Retry-After``; with fallback routing enabled and ``model_loading`` among its "
+            "triggers the load still starts but the request is served through the remote profile "
+            "instead; a remote model may wait for the load), "
             "``loading`` / ``unloading`` (transition "
             "in progress), ``loaded`` (resident and serving), or ``failed`` (the last load failed; "
             "see ``last_error``). The gateway collapses these to ``loaded`` / ``available``."
