@@ -17,6 +17,24 @@ else:
     from release_guard import stable_version
 
 REGISTRY = "oci://ghcr.io/superlinked/charts"
+CHART = "sie-cluster"
+
+
+def check_chart_identity(chart: Path, version: str) -> None:
+    # helm push takes the repository and tag from the packaged Chart.yaml, not from the file name.
+    shown = subprocess.run(  # noqa: S603
+        ["helm", "show", "chart", str(chart)],  # noqa: S607
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    fields: dict[str, list[str]] = {"name": [], "version": []}
+    for line in shown.splitlines():
+        key, separator, value = line.partition(":")
+        if separator and key in fields:
+            fields[key].append(value.strip())
+    if fields != {"name": [CHART], "version": [version]}:
+        raise ValueError(f"chart archive must declare exactly name {CHART} and version {version}")
 
 
 def publish(directory: Path, *, version: str, source_revision: str, run_id: str) -> None:
@@ -29,12 +47,13 @@ def publish(directory: Path, *, version: str, source_revision: str, run_id: str)
         source_revision=source_revision,
         run_id=run_id,
     )
-    filename = f"sie-cluster-{version}.tgz"
+    filename = f"{CHART}-{version}.tgz"
     if [item["name"] for item in manifest["files"]] != [filename]:
         raise ValueError("chart archive must contain exactly the versioned package")
     chart = directory / filename
+    check_chart_identity(chart, version)
     with tempfile.TemporaryDirectory(prefix="sie-chart-verify-") as temporary:
-        pull = ["helm", "pull", f"{REGISTRY}/sie-cluster", "--version", version, "--destination", temporary]
+        pull = ["helm", "pull", f"{REGISTRY}/{CHART}", "--version", version, "--destination", temporary]
         result = subprocess.run(pull, check=False, capture_output=True, text=True)  # noqa: S603
         remote = Path(temporary) / filename
         if result.returncode:

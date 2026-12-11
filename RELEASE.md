@@ -373,7 +373,9 @@ decide what is published:
   reads the server image matrix for the image publishers. A publisher passes matrix
   values to its shell only through environment variables, and the image publisher
   refuses any image other than the server images of `.github/release-matrix.json` and
-  the service images listed in `tools/mise_tasks/docker_task.py`.
+  the service images listed in `tools/mise_tasks/docker_task.py`. The chart publisher
+  refuses a chart whose packaged `Chart.yaml` does not declare `sie-cluster` at the
+  release version, because `helm push` takes the published name and version from it.
 - **The required Core team review** of those directories decides who can change the
   release process.
 - **Two CI checks** support that review; they do not replace it.
