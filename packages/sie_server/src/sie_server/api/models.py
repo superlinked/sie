@@ -132,15 +132,16 @@ class ModelInfo(BaseModel):
         default="available",
         description=(
             "Lifecycle state on this server: ``available`` (catalogued but not loaded — a first "
-            "request served locally starts the load and returns 503 ``MODEL_LOADING`` with "
-            "``Retry-After``; with fallback routing enabled, ``model_loading`` among its triggers, "
-            "no ``X-SIE-Remote: forbid`` header and no explicit profile selection, the load still "
+            "request served locally can start the load and answer 503 ``MODEL_LOADING`` with "
+            "``Retry-After``, or serve once the load completes (502 if it fails); with fallback "
+            "routing and remote serving enabled, ``model_loading`` among its triggers, no "
+            "``X-SIE-Remote: forbid`` header and no explicit profile selection, the load still "
             "starts but the request may be served through the remote profile instead (a failed "
             "remote attempt before stream output re-surfaces this 503; a failure after the first "
             "stream event returns HTTP 200 with an in-band error instead); a remote model may "
             "wait for the load), "
             "``loading`` / ``unloading`` (transition "
-            "in progress), ``loaded`` (resident and serving), or ``failed`` (the last load failed; "
+            "in progress), ``loaded`` (resident), or ``failed`` (the last load failed; "
             "see ``last_error``). The gateway collapses these to ``loaded`` / ``available``."
         ),
     )

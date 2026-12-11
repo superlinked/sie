@@ -2700,24 +2700,28 @@ pub struct ModelInfoWire {
     /// wait while capacity starts (see `state`).
     pub loaded: bool,
     /// Availability as seen by this gateway: `"loaded"` when resident on a healthy
-    /// worker, otherwise `"available"` — catalogued, but not
-    /// loaded yet. The first request to an `"available"` model can wait
-    /// while capacity starts, answered with a retryable 503
-    /// `PROVISIONING` and `Retry-After` until a worker is ready — or, when a
-    /// healthy local worker is present but has not loaded the model, the
-    /// original 503 `MODEL_LOADING` with `Retry-After: 5`. Remote
-    /// fallback may serve the request through the remote profile instead —
-    /// only for a bare (no `:` selector) default-profile model whose routing
-    /// permits the `provisioning`/`model_loading` trigger, when the request
-    /// neither forbids remote (`X-SIE-Remote: forbid`) nor selects a profile
-    /// explicitly, and only if the remote attempt succeeds (a failed attempt
-    /// before stream output re-surfaces the original 503; a failure after
-    /// the first stream event returns HTTP 200 with an in-band error
-    /// instead); it does not mean the model is
-    /// broken or slow once loaded. `loaded` is a residency indicator, not
-    /// a readiness guarantee; `state` is the wire-compatible string
-    /// form (sie-server distinguishes loading/unloading/failed natively;
-    /// the gateway reports only these two values).
+    /// worker, otherwise `"available"` — catalogued, but not loaded yet. The
+    /// first request to an `"available"` model can wait while capacity
+    /// starts: with no healthy worker in the resolved lane it is answered
+    /// with a retryable 503 `PROVISIONING` and `Retry-After` until a worker
+    /// is ready; when a remote-fallback bridge is planned and a healthy
+    /// local worker in the lane has not loaded the model, the bridge's
+    /// original refusal is 503 `MODEL_LOADING` with `Retry-After: 5` (a
+    /// worker-emitted `MODEL_LOADING` may carry the worker's own hint
+    /// instead). Remote fallback may serve the request through the remote
+    /// profile instead — only for a bare (no `:` selector) default-profile
+    /// model whose routing permits the refusal's trigger
+    /// (`provisioning`/`model_loading`, or `saturated`/`unhealthy` behind a
+    /// `PROVISIONING` answer), when the request neither forbids remote
+    /// (`X-SIE-Remote: forbid`) nor pins a profile, bundle, machine profile,
+    /// pool or engine, and only if the remote attempt succeeds (a failed
+    /// attempt before stream output re-surfaces the original 503; a failure
+    /// after the first stream event returns HTTP 200 with an in-band error
+    /// instead); it does not mean the model is broken or slow once loaded.
+    /// `loaded` is a residency indicator, not a readiness guarantee; `state`
+    /// is the wire-compatible string form (sie-server distinguishes
+    /// loading/unloading/failed natively; the gateway reports only these
+    /// two values).
     pub state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<serde_json::Value>,
