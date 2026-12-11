@@ -2681,7 +2681,7 @@
           "loaded": {
             "type": "boolean",
             "title": "Loaded",
-            "description": "Whether the model is currently loaded on this worker. Backwards-compatible boolean; ``state`` carries the full lifecycle. On the gateway, ``loaded`` means resident on at least one worker."
+            "description": "Whether the model is currently loaded on this worker. Backwards-compatible boolean; ``state`` carries the full lifecycle. On the gateway, ``loaded`` means resident on at least one healthy worker."
           },
           "state": {
             "type": "string",
@@ -2693,7 +2693,7 @@
               "failed"
             ],
             "title": "State",
-            "description": "Lifecycle state on this server: ``available`` (catalogued but not loaded \u2014 a first request starts the load and may wait for it), ``loading`` / ``unloading`` (transition in progress), ``loaded`` (resident and serving), or ``failed`` (the last load failed; see ``last_error``). The gateway collapses these to ``loaded`` / ``available``.",
+            "description": "Lifecycle state on this server: ``available`` (catalogued but not loaded \u2014 a first request starts the load and returns 503 ``MODEL_LOADING`` with ``Retry-After`` for a local model; a remote model may wait for the load), ``loading`` / ``unloading`` (transition in progress), ``loaded`` (resident and serving), or ``failed`` (the last load failed; see ``last_error``). The gateway collapses these to ``loaded`` / ``available``.",
             "default": "available"
           },
           "last_error": {

@@ -124,7 +124,7 @@ class ModelInfo(BaseModel):
         description=(
             "Whether the model is currently loaded on this worker. Backwards-compatible boolean; "
             "``state`` carries the full lifecycle. On the gateway, ``loaded`` means resident on "
-            "at least one worker."
+            "at least one healthy worker."
         )
     )
 
@@ -132,7 +132,8 @@ class ModelInfo(BaseModel):
         default="available",
         description=(
             "Lifecycle state on this server: ``available`` (catalogued but not loaded — a first "
-            "request starts the load and may wait for it), ``loading`` / ``unloading`` (transition "
+            "request starts the load and returns 503 ``MODEL_LOADING`` with ``Retry-After`` for a "
+            "local model; a remote model may wait for the load), ``loading`` / ``unloading`` (transition "
             "in progress), ``loaded`` (resident and serving), or ``failed`` (the last load failed; "
             "see ``last_error``). The gateway collapses these to ``loaded`` / ``available``."
         ),
