@@ -21,7 +21,7 @@ import wave
 from dataclasses import dataclass
 from typing import Annotated, Any, cast
 
-import orjson
+import meteorjson
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from fastapi.responses import JSONResponse, Response
 from sie_sdk.queue_types import denormalize_model_id
@@ -152,8 +152,8 @@ async def _read_body(request: Request) -> bytes:
 
 def _parse_speech_request(body: bytes) -> _SpeechRequest:
     try:
-        parsed = orjson.loads(body)
-    except orjson.JSONDecodeError as exc:
+        parsed = meteorjson.loads(body)
+    except meteorjson.JSONDecodeError as exc:
         raise _SpeechRequestError("request body must be a JSON object") from exc
     if not isinstance(parsed, dict):
         raise _SpeechRequestError("request body must be a JSON object")

@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any, ClassVar, Literal, cast
 
 import httpx
-import orjson
+import meteorjson
 
 from sie_server.adapters._generation_base import (
     REASONING_CONTROL_TOKENS,
@@ -1754,7 +1754,7 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
             elif grammar.kind == "structural_tag":
                 # Built by the worker for ``strict`` function tools and only on
                 # an XGrammar backend, which compiles SGLang's ``structural_tag``.
-                sampling_params["structural_tag"] = orjson.dumps(grammar.value).decode()
+                sampling_params["structural_tag"] = meteorjson.dumps(grammar.value).decode()
 
         thinking_budget = self._thinking_budget_spec(prompt) if require_reasoning else None
         if thinking_budget is not None:

@@ -13,7 +13,7 @@ from __future__ import annotations
 from http import HTTPStatus
 from typing import Any
 
-import orjson
+import meteorjson
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 OPENAI_PATHS = (
@@ -122,15 +122,15 @@ def _rewritable(headers: list[tuple[bytes, bytes]]) -> bool:
 
 def _render(status: int, body: bytes) -> bytes | None:
     try:
-        parsed = orjson.loads(body)
-    except orjson.JSONDecodeError:
+        parsed = meteorjson.loads(body)
+    except meteorjson.JSONDecodeError:
         return None
     envelope = openai_error_from_detail(status, parsed)
     if envelope is None:
         return None
     try:
-        return orjson.dumps(envelope)
-    except orjson.JSONEncodeError:
+        return meteorjson.dumps(envelope)
+    except meteorjson.JSONEncodeError:
         return None
 
 

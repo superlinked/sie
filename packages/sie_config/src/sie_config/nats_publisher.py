@@ -7,8 +7,8 @@ import os
 import socket
 from typing import cast
 
+import meteorjson
 import nats
-import orjson
 
 from sie_config import metrics as sie_metrics
 
@@ -368,7 +368,7 @@ class NatsPublisher:
                 "bundle_pool_config_hashes": pool_hashes,
                 "bundle_adapters": adapters_by_bundle,
             }
-            encoded = orjson.dumps(payload)
+            encoded = meteorjson.dumps(payload)
 
             bundle_subject = _BUNDLE_SUBJECT.format(bundle_id=bundle_id)
             try:
