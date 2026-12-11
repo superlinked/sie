@@ -186,6 +186,15 @@ static OPENAPI_JSON: LazyLock<String> = LazyLock::new(|| {
         SystemOneUsage,
         DecisionRequest,
         DecisionResponse,
+        DecisionAnswer,
+        DecisionPredicateAnswer,
+        DecisionChoiceAnswer,
+        DecisionScoreAnswer,
+        DecisionRefusalAnswer,
+        DecisionNotApplicableAnswer,
+        DecisionChoiceValue,
+        DecisionChoiceProbability,
+        DecisionScoreProbability,
         DecisionBatchResponse,
         DecisionInput,
         DecisionInputValue,
@@ -3211,6 +3220,345 @@ pub struct DecisionUsage {
     pub total_tokens: u64,
 }
 
+use utoipa::openapi::schema::{
+    AdditionalProperties, ArrayBuilder, ArrayItems, KnownFormat, ObjectBuilder, OneOfBuilder, Ref,
+    Schema, SchemaFormat, SchemaType, Type,
+};
+use utoipa::openapi::RefOr;
+use utoipa::PartialSchema;
+
+fn closed_object_schema(
+    properties: Vec<(&str, RefOr<Schema>)>,
+    required: &[&str],
+) -> RefOr<Schema> {
+    let mut builder = ObjectBuilder::new()
+        .schema_type(Type::Object)
+        .additional_properties(Some(AdditionalProperties::FreeForm(false)));
+    for (name, schema) in properties {
+        builder = builder.property(name, schema);
+    }
+    for field in required {
+        builder = builder.required(*field);
+    }
+    builder.into()
+}
+
+fn answer_name_schema() -> RefOr<Schema> {
+    ObjectBuilder::new()
+        .schema_type(SchemaType::Array(vec![Type::String, Type::Null]))
+        .description(Some(
+            "The question's name, or null for an unnamed question.",
+        ))
+        .into()
+}
+
+fn answer_type_schema(tag: &'static str) -> RefOr<Schema> {
+    ObjectBuilder::new()
+        .schema_type(Type::String)
+        .enum_values(Some([tag]))
+        .into()
+}
+
+fn f64_schema() -> RefOr<Schema> {
+    ObjectBuilder::new()
+        .schema_type(Type::Number)
+        .format(Some(SchemaFormat::KnownFormat(KnownFormat::Double)))
+        .into()
+}
+
+fn ref_array_schema(name: &str) -> RefOr<Schema> {
+    ArrayBuilder::new()
+        .items(ArrayItems::RefOrSchema(Box::new(RefOr::<Schema>::Ref(
+            Ref::from_schema_name(name),
+        ))))
+        .into()
+}
+
+/// One answer to a decision question (#1143): the `type` discriminator
+/// selects the closed shape. Schema-only — runtime answers pass through as
+/// `Value` and are published under this shape via `value_type`. Each variant
+/// is a closed object (`additionalProperties: false`) and always carries
+/// `name` (null for unnamed questions).
+// Maintainer note: the variants below hand-build their schemas via
+// PartialSchema so every variant stays closed with a uniform
+// required-but-nullable `name`.
+#[derive(Debug)]
+#[allow(dead_code)]
+pub enum DecisionAnswer {
+    Predicate(DecisionPredicateAnswer),
+    Choice(DecisionChoiceAnswer),
+    Score(DecisionScoreAnswer),
+    Refusal(DecisionRefusalAnswer),
+    NotApplicable(DecisionNotApplicableAnswer),
+}
+
+impl PartialSchema for DecisionAnswer {
+    fn schema() -> RefOr<Schema> {
+        fn variant_ref(name: &str) -> RefOr<Schema> {
+            RefOr::<Schema>::Ref(Ref::from_schema_name(name))
+        }
+        OneOfBuilder::new()
+            .description(Some(
+                "One answer to a decision question (#1143): the `type` discriminator \
+                 selects the closed shape. Schema-only — runtime answers pass through as \
+                 `Value` and are published under this shape via `value_type`. Each variant \
+                 is a closed object (`additionalProperties: false`) and always carries \
+                 `name` (null for unnamed questions).",
+            ))
+            .item(variant_ref("DecisionPredicateAnswer"))
+            .item(variant_ref("DecisionChoiceAnswer"))
+            .item(variant_ref("DecisionScoreAnswer"))
+            .item(variant_ref("DecisionRefusalAnswer"))
+            .item(variant_ref("DecisionNotApplicableAnswer"))
+            .into()
+    }
+}
+
+impl ToSchema for DecisionAnswer {
+    fn name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("DecisionAnswer")
+    }
+}
+
+/// A `predicate` answer: one label's probability.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionPredicateAnswer {
+    #[serde(rename = "type")]
+    pub type_: String,
+    /// The question's name, or null for an unnamed question.
+    pub name: Option<String>,
+    pub probability: f64,
+}
+
+impl PartialSchema for DecisionPredicateAnswer {
+    fn schema() -> RefOr<Schema> {
+        closed_object_schema(
+            vec![
+                ("type", answer_type_schema("predicate")),
+                ("name", answer_name_schema()),
+                ("probability", f64_schema()),
+            ],
+            &["type", "name", "probability"],
+        )
+    }
+}
+
+impl ToSchema for DecisionPredicateAnswer {
+    fn name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("DecisionPredicateAnswer")
+    }
+}
+
+/// A `choice` answer: the chosen option and every option's probability.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionChoiceAnswer {
+    #[serde(rename = "type")]
+    pub type_: String,
+    /// The question's name, or null for an unnamed question.
+    pub name: Option<String>,
+    /// The chosen option's value (boolean or string).
+    pub choice: DecisionChoiceValue,
+    pub probabilities: Vec<DecisionChoiceProbability>,
+    pub confidence: f64,
+}
+
+impl PartialSchema for DecisionChoiceAnswer {
+    fn schema() -> RefOr<Schema> {
+        closed_object_schema(
+            vec![
+                ("type", answer_type_schema("choice")),
+                ("name", answer_name_schema()),
+                (
+                    "choice",
+                    RefOr::<Schema>::Ref(Ref::from_schema_name("DecisionChoiceValue")),
+                ),
+                (
+                    "probabilities",
+                    ref_array_schema("DecisionChoiceProbability"),
+                ),
+                ("confidence", f64_schema()),
+            ],
+            &["type", "name", "choice", "probabilities", "confidence"],
+        )
+    }
+}
+
+impl ToSchema for DecisionChoiceAnswer {
+    fn name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("DecisionChoiceAnswer")
+    }
+}
+
+/// A `score` answer: the expected level and every level's probability.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionScoreAnswer {
+    #[serde(rename = "type")]
+    pub type_: String,
+    /// The question's name, or null for an unnamed question.
+    pub name: Option<String>,
+    pub score: f64,
+    pub probabilities: Vec<DecisionScoreProbability>,
+    pub confidence: f64,
+}
+
+impl PartialSchema for DecisionScoreAnswer {
+    fn schema() -> RefOr<Schema> {
+        closed_object_schema(
+            vec![
+                ("type", answer_type_schema("score")),
+                ("name", answer_name_schema()),
+                ("score", f64_schema()),
+                (
+                    "probabilities",
+                    ref_array_schema("DecisionScoreProbability"),
+                ),
+                ("confidence", f64_schema()),
+            ],
+            &["type", "name", "score", "probabilities", "confidence"],
+        )
+    }
+}
+
+impl ToSchema for DecisionScoreAnswer {
+    fn name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("DecisionScoreAnswer")
+    }
+}
+
+/// A `refusal` answer: the model would not answer this question.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionRefusalAnswer {
+    #[serde(rename = "type")]
+    pub type_: String,
+    /// The question's name, or null for an unnamed question.
+    pub name: Option<String>,
+}
+
+impl PartialSchema for DecisionRefusalAnswer {
+    fn schema() -> RefOr<Schema> {
+        closed_object_schema(
+            vec![
+                ("type", answer_type_schema("refusal")),
+                ("name", answer_name_schema()),
+            ],
+            &["type", "name"],
+        )
+    }
+}
+
+impl ToSchema for DecisionRefusalAnswer {
+    fn name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("DecisionRefusalAnswer")
+    }
+}
+
+/// A `not_applicable` answer: the label does not apply (outside the segment).
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionNotApplicableAnswer {
+    #[serde(rename = "type")]
+    pub type_: String,
+    /// The question's name, or null for an unnamed question.
+    pub name: Option<String>,
+}
+
+impl PartialSchema for DecisionNotApplicableAnswer {
+    fn schema() -> RefOr<Schema> {
+        closed_object_schema(
+            vec![
+                ("type", answer_type_schema("not_applicable")),
+                ("name", answer_name_schema()),
+            ],
+            &["type", "name"],
+        )
+    }
+}
+
+impl ToSchema for DecisionNotApplicableAnswer {
+    fn name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("DecisionNotApplicableAnswer")
+    }
+}
+
+/// A choice identity: boolean or string (schema-only; runtime stays `Value`).
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(untagged)]
+pub enum DecisionChoiceValue {
+    Bool(bool),
+    Text(String),
+}
+
+/// One option's probability in a `choice` answer.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionChoiceProbability {
+    /// The option's value (boolean or string).
+    pub value: DecisionChoiceValue,
+    pub probability: f64,
+}
+
+impl PartialSchema for DecisionChoiceProbability {
+    fn schema() -> RefOr<Schema> {
+        closed_object_schema(
+            vec![
+                (
+                    "value",
+                    RefOr::<Schema>::Ref(Ref::from_schema_name("DecisionChoiceValue")),
+                ),
+                ("probability", f64_schema()),
+            ],
+            &["value", "probability"],
+        )
+    }
+}
+
+impl ToSchema for DecisionChoiceProbability {
+    fn name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("DecisionChoiceProbability")
+    }
+}
+
+/// One level's probability in a `score` answer.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionScoreProbability {
+    pub value: u64,
+    pub label: String,
+    pub probability: f64,
+}
+
+impl PartialSchema for DecisionScoreProbability {
+    fn schema() -> RefOr<Schema> {
+        closed_object_schema(
+            vec![
+                (
+                    "value",
+                    ObjectBuilder::new()
+                        .schema_type(Type::Integer)
+                        .minimum(Some(0))
+                        .into(),
+                ),
+                (
+                    "label",
+                    ObjectBuilder::new().schema_type(Type::String).into(),
+                ),
+                ("probability", f64_schema()),
+            ],
+            &["value", "label", "probability"],
+        )
+    }
+}
+
+impl ToSchema for DecisionScoreProbability {
+    fn name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("DecisionScoreProbability")
+    }
+}
+
 /// Ordered OpenAI-style answers retaining boolean/string choice identities.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -3226,6 +3574,7 @@ pub struct DecisionResponse {
     /// repeated names. For a fixed-question model, a requested label outside the
     /// input's segment is answered `not_applicable`; with `questions` omitted it
     /// is left out, so `answers` can be empty.
+    #[schema(value_type = Vec<DecisionAnswer>)]
     pub answers: Vec<Value>,
     pub usage: DecisionUsage,
 }
@@ -3241,6 +3590,9 @@ pub struct DecisionBatchResponse {
     pub version: Option<String>,
     /// One entry per input in request order: `{"answers": [...]}`, or
     /// `{"error": {"message", "code"}}` for an input the model could not read.
+    /// Answer counts can differ per input when `questions` is omitted: a
+    /// label outside an input's segment is left out of that input's answers
+    /// rather than answered `not_applicable`.
     #[schema(min_items = 1, max_items = 512)]
     pub results: Vec<DecisionInputResult>,
     pub usage: DecisionUsage,
@@ -3271,7 +3623,7 @@ pub struct DecisionInput {
 #[serde(deny_unknown_fields)]
 pub struct DecisionInputAnswers {
     /// One answer per question, as in a single-input response.
-    #[schema(value_type = Vec<Object>)]
+    #[schema(value_type = Vec<DecisionAnswer>)]
     pub answers: Vec<Value>,
 }
 

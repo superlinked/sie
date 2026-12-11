@@ -1203,6 +1203,26 @@
         ],
         "type": "object"
       },
+      "DecisionAnswer": {
+        "description": "One answer to a decision question (#1143): the `type` discriminator selects the closed shape. Schema-only — runtime answers pass through as `Value` and are published under this shape via `value_type`. Each variant is a closed object (`additionalProperties: false`) and always carries `name` (null for unnamed questions).",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/DecisionPredicateAnswer"
+          },
+          {
+            "$ref": "#/components/schemas/DecisionChoiceAnswer"
+          },
+          {
+            "$ref": "#/components/schemas/DecisionScoreAnswer"
+          },
+          {
+            "$ref": "#/components/schemas/DecisionRefusalAnswer"
+          },
+          {
+            "$ref": "#/components/schemas/DecisionNotApplicableAnswer"
+          }
+        ]
+      },
       "DecisionBatchResponse": {
         "additionalProperties": false,
         "description": "Answers to a fixed-question model's `inputs`, one entry per input.",
@@ -1211,7 +1231,7 @@
             "type": "string"
           },
           "results": {
-            "description": "One entry per input in request order: `{\"answers\": [...]}`, or\n`{\"error\": {\"message\", \"code\"}}` for an input the model could not read.",
+            "description": "One entry per input in request order: `{\"answers\": [...]}`, or\n`{\"error\": {\"message\", \"code\"}}` for an input the model could not read.\nAnswer counts can differ per input when `questions` is omitted: a\nlabel outside an input's segment is left out of that input's answers\nrather than answered `not_applicable`.",
             "items": {
               "$ref": "#/components/schemas/DecisionInputResult"
             },
@@ -1233,6 +1253,73 @@
           "usage"
         ],
         "type": "object"
+      },
+      "DecisionChoiceAnswer": {
+        "additionalProperties": false,
+        "properties": {
+          "choice": {
+            "$ref": "#/components/schemas/DecisionChoiceValue"
+          },
+          "confidence": {
+            "format": "double",
+            "type": "number"
+          },
+          "name": {
+            "description": "The question's name, or null for an unnamed question.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "probabilities": {
+            "items": {
+              "$ref": "#/components/schemas/DecisionChoiceProbability"
+            },
+            "type": "array"
+          },
+          "type": {
+            "enum": [
+              "choice"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "name",
+          "choice",
+          "probabilities",
+          "confidence"
+        ],
+        "type": "object"
+      },
+      "DecisionChoiceProbability": {
+        "additionalProperties": false,
+        "properties": {
+          "probability": {
+            "format": "double",
+            "type": "number"
+          },
+          "value": {
+            "$ref": "#/components/schemas/DecisionChoiceValue"
+          }
+        },
+        "required": [
+          "value",
+          "probability"
+        ],
+        "type": "object"
+      },
+      "DecisionChoiceValue": {
+        "description": "A choice identity: boolean or string (schema-only; runtime stays `Value`).",
+        "oneOf": [
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "string"
+          }
+        ]
       },
       "DecisionInput": {
         "additionalProperties": false,
@@ -1261,7 +1348,7 @@
           "answers": {
             "description": "One answer per question, as in a single-input response.",
             "items": {
-              "type": "object"
+              "$ref": "#/components/schemas/DecisionAnswer"
             },
             "type": "array"
           }
@@ -1454,6 +1541,80 @@
           }
         ]
       },
+      "DecisionNotApplicableAnswer": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "description": "The question's name, or null for an unnamed question.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "enum": [
+              "not_applicable"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "name"
+        ],
+        "type": "object"
+      },
+      "DecisionPredicateAnswer": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "description": "The question's name, or null for an unnamed question.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "probability": {
+            "format": "double",
+            "type": "number"
+          },
+          "type": {
+            "enum": [
+              "predicate"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "name",
+          "probability"
+        ],
+        "type": "object"
+      },
+      "DecisionRefusalAnswer": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "description": "The question's name, or null for an unnamed question.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "enum": [
+              "refusal"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "name"
+        ],
+        "type": "object"
+      },
       "DecisionRequest": {
         "additionalProperties": false,
         "allOf": [
@@ -1636,7 +1797,9 @@
         "properties": {
           "answers": {
             "description": "One predicate, choice, score, refusal, or `not_applicable` answer per\nquestion. Names are echoed, including null for unnamed questions and\nrepeated names. For a fixed-question model, a requested label outside the\ninput's segment is answered `not_applicable`; with `questions` omitted it\nis left out, so `answers` can be empty.",
-            "items": {},
+            "items": {
+              "$ref": "#/components/schemas/DecisionAnswer"
+            },
             "type": "array"
           },
           "model": {
@@ -1667,6 +1830,68 @@
             "$ref": "#/components/schemas/DecisionBatchResponse"
           }
         ]
+      },
+      "DecisionScoreAnswer": {
+        "additionalProperties": false,
+        "properties": {
+          "confidence": {
+            "format": "double",
+            "type": "number"
+          },
+          "name": {
+            "description": "The question's name, or null for an unnamed question.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "probabilities": {
+            "items": {
+              "$ref": "#/components/schemas/DecisionScoreProbability"
+            },
+            "type": "array"
+          },
+          "score": {
+            "format": "double",
+            "type": "number"
+          },
+          "type": {
+            "enum": [
+              "score"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "name",
+          "score",
+          "probabilities",
+          "confidence"
+        ],
+        "type": "object"
+      },
+      "DecisionScoreProbability": {
+        "additionalProperties": false,
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "probability": {
+            "format": "double",
+            "type": "number"
+          },
+          "value": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "value",
+          "label",
+          "probability"
+        ],
+        "type": "object"
       },
       "DecisionUsage": {
         "properties": {

@@ -1352,6 +1352,26 @@
           },
           "429": {
             "description": "A fixed-question input's worker was rate limited (rate_limit_exceeded, COLD_START_RATE_LIMITED)",
+            "headers": {
+              "Retry-After": {
+                "description": "Suggested retry delay in seconds, when retryable",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "retry-after-ms": {
+                "description": "Suggested retry delay in milliseconds, when retryable",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Error-Code": {
+                "description": "Machine-readable error code for the refusal",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -1382,6 +1402,26 @@
           },
           "503": {
             "description": "Model loading, capacity exhausted, or a fixed-question request whose answers came from two checkpoint versions, or from versioned and unversioned weights, during a rollout (MODEL_VERSION_CONFLICT)",
+            "headers": {
+              "Retry-After": {
+                "description": "Suggested retry delay in seconds, when retryable",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "retry-after-ms": {
+                "description": "Suggested retry delay in milliseconds, when retryable",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Error-Code": {
+                "description": "Machine-readable error code for the refusal",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -1775,6 +1815,84 @@
   },
   "components": {
     "schemas": {
+      "ChoiceAnswer": {
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "choice",
+            "title": "Type"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "choice": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "title": "Choice"
+          },
+          "probabilities": {
+            "items": {
+              "$ref": "#/components/schemas/ChoiceProbability"
+            },
+            "type": "array",
+            "title": "Probabilities"
+          },
+          "confidence": {
+            "type": "number",
+            "title": "Confidence"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "type",
+          "name",
+          "choice",
+          "probabilities",
+          "confidence"
+        ],
+        "title": "ChoiceAnswer"
+      },
+      "ChoiceProbability": {
+        "properties": {
+          "value": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "title": "Value"
+          },
+          "probability": {
+            "type": "number",
+            "title": "Probability"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "value",
+          "probability"
+        ],
+        "title": "ChoiceProbability"
+      },
       "ClassificationModel": {
         "properties": {
           "label": {
@@ -1898,8 +2016,33 @@
         "properties": {
           "answers": {
             "items": {
-              "additionalProperties": true,
-              "type": "object"
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/PredicateAnswer"
+                },
+                {
+                  "$ref": "#/components/schemas/ChoiceAnswer"
+                },
+                {
+                  "$ref": "#/components/schemas/ScoreAnswer"
+                },
+                {
+                  "$ref": "#/components/schemas/RefusalAnswer"
+                },
+                {
+                  "$ref": "#/components/schemas/NotApplicableAnswer"
+                }
+              ],
+              "discriminator": {
+                "propertyName": "type",
+                "mapping": {
+                  "choice": "#/components/schemas/ChoiceAnswer",
+                  "not_applicable": "#/components/schemas/NotApplicableAnswer",
+                  "predicate": "#/components/schemas/PredicateAnswer",
+                  "refusal": "#/components/schemas/RefusalAnswer",
+                  "score": "#/components/schemas/ScoreAnswer"
+                }
+              }
             },
             "type": "array",
             "title": "Answers"
@@ -1959,8 +2102,33 @@
           },
           "answers": {
             "items": {
-              "additionalProperties": true,
-              "type": "object"
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/PredicateAnswer"
+                },
+                {
+                  "$ref": "#/components/schemas/ChoiceAnswer"
+                },
+                {
+                  "$ref": "#/components/schemas/ScoreAnswer"
+                },
+                {
+                  "$ref": "#/components/schemas/RefusalAnswer"
+                },
+                {
+                  "$ref": "#/components/schemas/NotApplicableAnswer"
+                }
+              ],
+              "discriminator": {
+                "propertyName": "type",
+                "mapping": {
+                  "choice": "#/components/schemas/ChoiceAnswer",
+                  "not_applicable": "#/components/schemas/NotApplicableAnswer",
+                  "predicate": "#/components/schemas/PredicateAnswer",
+                  "refusal": "#/components/schemas/RefusalAnswer",
+                  "score": "#/components/schemas/ScoreAnswer"
+                }
+              }
             },
             "type": "array",
             "title": "Answers",
@@ -2973,6 +3141,33 @@
         "title": "MultiVectorModel",
         "description": "Multi-vector (token-level) embedding."
       },
+      "NotApplicableAnswer": {
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "not_applicable",
+            "title": "Type"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "type",
+          "name"
+        ],
+        "title": "NotApplicableAnswer"
+      },
       "OpenAICompletionChoiceModel": {
         "properties": {
           "text": {
@@ -3427,6 +3622,38 @@
         "title": "OpenAIUsage",
         "description": "Token usage information."
       },
+      "PredicateAnswer": {
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "predicate",
+            "title": "Type"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "probability": {
+            "type": "number",
+            "title": "Probability"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "type",
+          "name",
+          "probability"
+        ],
+        "title": "PredicateAnswer"
+      },
       "ProfileInfo": {
         "properties": {
           "is_default": {
@@ -3499,6 +3726,33 @@
         "title": "PromptTokensDetailsModel",
         "description": "Breakdown of the prompt tokens in one generation request."
       },
+      "RefusalAnswer": {
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "refusal",
+            "title": "Type"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "type",
+          "name"
+        ],
+        "title": "RefusalAnswer"
+      },
       "RelationModel": {
         "properties": {
           "head": {
@@ -3531,6 +3785,51 @@
         ],
         "title": "RelationModel",
         "description": "Extracted relation between entities."
+      },
+      "ScoreAnswer": {
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "score",
+            "title": "Type"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "score": {
+            "type": "number",
+            "title": "Score"
+          },
+          "probabilities": {
+            "items": {
+              "$ref": "#/components/schemas/ScoreProbability"
+            },
+            "type": "array",
+            "title": "Probabilities"
+          },
+          "confidence": {
+            "type": "number",
+            "title": "Confidence"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "type",
+          "name",
+          "score",
+          "probabilities",
+          "confidence"
+        ],
+        "title": "ScoreAnswer"
       },
       "ScoreEntryModel": {
         "properties": {
@@ -3574,6 +3873,30 @@
         ],
         "title": "ScoreInputTokensDetailsModel",
         "description": "Breakdown of score input tokens."
+      },
+      "ScoreProbability": {
+        "properties": {
+          "value": {
+            "type": "integer",
+            "title": "Value"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "probability": {
+            "type": "number",
+            "title": "Probability"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "value",
+          "label",
+          "probability"
+        ],
+        "title": "ScoreProbability"
       },
       "ScoreResponseModel": {
         "properties": {
