@@ -49,17 +49,25 @@ fn guard_labels(entry: &ModelEntry) -> Option<GuardLabels> {
         .get("default")
         .or_else(|| entry.profile_configs.get(&entry.canonical_profile))?;
     let options = profile.adapter_options.as_ref()?;
+    let loadtime = options.get("loadtime");
     // As in the adapter, a runtime option overrides a load-time one.
     let option = |name: &str| {
         let runtime = options.get("runtime").and_then(|runtime| runtime.get(name));
-        runtime.or_else(|| options.get("loadtime")?.get(name))
+        runtime.or_else(|| loadtime?.get(name))
     };
     option("classification_task")?.as_str()?;
-    if option("multi_label") == Some(&Value::Bool(true)) {
+    // The adapter refuses every request whose `multi_label` is not a boolean.
+    if !matches!(option("multi_label"), None | Some(Value::Bool(false))) {
         return None;
     }
+    // The adapter drops a label scored below its threshold, 0.5 when unset. The
+    // more probable of two labels can score 0.5, so a higher threshold can leave
+    // a text with no label.
+    let threshold = option("threshold").map_or(Some(0.5), Value::as_f64);
+    threshold.filter(|threshold| (0.0..=0.5).contains(threshold))?;
     let positive = option("positive_label")?.as_str()?;
-    let [first, second] = option("default_labels")?.as_array()?.as_slice() else {
+    // The adapter reads its default labels only when it loads.
+    let [first, second] = loadtime?.get("default_labels")?.as_array()?.as_slice() else {
         return None;
     };
     let both = [first.as_str()?, second.as_str()?];
@@ -89,6 +97,9 @@ fn served_models(state: &AppState, ext: &Extensions) -> Vec<String> {
     models
 }
 
+/// The most characters of an unknown field's name that a refusal repeats.
+const MAX_FIELD_ECHO: usize = 64;
+
 fn refuse(param: Option<&str>, code: &'static str, message: impl Into<String>) -> Response {
     let body = json_openai_error(message, oai_type::INVALID_REQUEST, param, code);
     (StatusCode::BAD_REQUEST, Json(body)).into_response()
@@ -109,8 +120,10 @@ fn parse_request(body: &[u8]) -> Result<(String, Vec<String>), Response> {
     };
     let input = fields.remove("input").unwrap_or(Value::Null);
     if let Some(field) = fields.keys().next() {
+        // The refusal repeats the name twice, and the caller chose its length.
+        let field: String = field.chars().take(MAX_FIELD_ECHO).collect();
         let message = format!("field '{field}' is not supported");
-        return Err(refuse(Some(field), oai_code::UNSUPPORTED_FIELD, message));
+        return Err(refuse(Some(&field), oai_code::UNSUPPORTED_FIELD, message));
     }
     let inputs = match input {
         Value::String(text) => Some(vec![text]),
@@ -164,7 +177,7 @@ fn moderation_results(native: &Value, count: usize, labels: &GuardLabels) -> Opt
     post,
     path = "/v1/moderations",
     tag = "inference",
-    description = "OpenAI-compatible text moderations over SIE's native extract primitive. Served for guard models whose answer scores each of their labels; any other model is refused with 400 and the models that work. `flagged` is the guard model's own verdict. `categories` and `category_scores` hold the guard model's own label and never an OpenAI category, so read `flagged`. Image and multimodal input is refused with 400.",
+    description = "OpenAI-compatible text moderations over SIE's native extract primitive. Served for guard models whose answer scores each of their labels. Any other model is refused with 400 and the models that work. A client must read `flagged`, the guard model's own verdict. `categories` and `category_scores` hold only the guard model's own label, such as `unsafe`, and never an OpenAI category, so a check of one OpenAI category such as `categories.violence` never fires. Image and multimodal input is refused with 400.",
     request_body = crate::openapi::OpenAIModerationRequest,
     params(
         ("X-SIE-MACHINE-PROFILE" = Option<String>, Header, description = "Preferred GPU or machine profile"),
@@ -210,7 +223,9 @@ pub async fn proxy_moderations(State(state): State<Arc<AppState>>, req: Request)
             models => format!("Models that do: {models}."),
         };
         let message = format!(
-            "Model '{model}' does not return a score per label, which /v1/moderations needs. {hint}"
+            "Model '{model}' does not return a score per label, which /v1/moderations needs. \
+             {hint} A result names only the guard model's own label, never an OpenAI category, \
+             so a client must read 'flagged'."
         );
         return refuse(Some("model"), oai_code::INVALID_REQUEST, message);
     };
@@ -385,11 +400,34 @@ mod tests {
             assert_eq!(error["param"], "model");
             let message = format!(
                 "Model '{model}' does not return a score per label, which /v1/moderations \
-                 needs. Models that do: {GUARD_ID}."
+                 needs. Models that do: {GUARD_ID}. A result names only the guard model's own \
+                 label, never an OpenAI category, so a client must read 'flagged'."
             );
             assert_eq!(error["message"], message);
         }
         assert!(gateway.dispatcher.dispatched().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_models_that_work_are_only_those_a_request_can_name() {
+        // A second profile adds the variant `{GUARD_ID}:strict`, which a request cannot name.
+        let variant = format!("{GUARD}  strict:\n    extends: default\n");
+        let unrouted = GUARD
+            .replace(GUARD_ID, "acme/guard")
+            .replace("gliner2.classification:", "gliner2.unbundled:");
+        let gateway = gateway(&[&variant, &unrouted, LOCAL_ENCODE_MODEL]).await;
+        let registry = &gateway.state.model_registry;
+        for model in [format!("{GUARD_ID}:strict"), "acme/guard".to_string()] {
+            let entry = registry.get_model_info(&model).unwrap();
+            assert!(guard_labels(&entry).is_some(), "{model}");
+        }
+        assert!(registry.resolve_bundle("acme/guard", None).is_err());
+
+        let response = moderate(&gateway, "acme/local", json!("hi")).await;
+        let refusal = error(response, StatusCode::BAD_REQUEST).await;
+        let message = refusal["message"].as_str().unwrap();
+        let models = format!(" Models that do: {GUARD_ID}. ");
+        assert!(message.contains(&models), "{message}");
     }
 
     #[tokio::test]
@@ -401,7 +439,7 @@ mod tests {
             let response = moderate(&gateway, "acme/local", json!("hi")).await;
             let refusal = error(response, StatusCode::BAD_REQUEST).await;
             let message = refusal["message"].as_str().unwrap();
-            assert!(message.ends_with("No model here does."), "{message}");
+            assert!(message.contains(" No model here does. "), "{message}");
             if hide {
                 let hidden = moderate(&gateway, GUARD_ID, json!("hi")).await;
                 let absent = moderate(&absent, GUARD_ID, json!("hi")).await;
@@ -427,6 +465,57 @@ mod tests {
             let response = moderate(&gateway, GUARD_ID, json!("hi")).await;
             let error = error(response, StatusCode::BAD_REQUEST).await;
             assert_eq!(error["param"], "model", "{to}");
+        }
+    }
+
+    #[tokio::test]
+    async fn options_are_read_as_the_adapter_reads_them() {
+        let three_labels = ("- unsafe\n", "- unsafe\n          - controversial\n");
+        let runtime = |options| ("runtime: {}", options);
+        for (edits, served) in [
+            // The adapter reads `default_labels` only when it loads.
+            (
+                vec![runtime("runtime: {default_labels: [ham, spam]}")],
+                true,
+            ),
+            (
+                vec![
+                    three_labels,
+                    runtime("runtime: {default_labels: [safe, unsafe]}"),
+                ],
+                false,
+            ),
+            // Above one half, a text can come back with no label.
+            (vec![("multi_label: false", "threshold: 0.25")], true),
+            (vec![("multi_label: false", "threshold: 0.5")], true),
+            (vec![("multi_label: false", "threshold: 0.75")], false),
+            (vec![runtime("runtime: {threshold: 0.6}")], false),
+            (vec![runtime("runtime: {threshold: null}")], false),
+            (
+                vec![
+                    ("multi_label: false", "threshold: 0.9"),
+                    runtime("runtime: {threshold: 0.5}"),
+                ],
+                true,
+            ),
+            (vec![runtime("runtime: {multi_label: null}")], false),
+        ] {
+            let config = edits.iter().fold(GUARD.to_string(), |config, (from, to)| {
+                assert!(config.contains(from), "{from}");
+                config.replace(from, to)
+            });
+            let gateway = gateway(&[&config]).await;
+            let answers = vec![answer("unsafe", 0.75)];
+            gateway.dispatcher.return_extract_results(answers);
+            let response = moderate(&gateway, GUARD_ID, json!("hi")).await;
+            if served {
+                assert_eq!(response.status(), StatusCode::OK, "{edits:?}");
+                let result = &body_json(response).await["results"][0];
+                assert_eq!(result["category_scores"], json!({"unsafe": 0.75}));
+            } else {
+                let error = error(response, StatusCode::BAD_REQUEST).await;
+                assert_eq!(error["param"], "model", "{edits:?}");
+            }
         }
     }
 
@@ -457,6 +546,13 @@ mod tests {
             let error = error(send(&gateway, body).await, StatusCode::BAD_REQUEST).await;
             assert_eq!(error["param"], param, "{body}");
         }
+        let long = "é".repeat(1 << 16);
+        let body = format!(r#"{{"model": "m", "{long}": 1}}"#);
+        let error = error(send(&gateway, body).await, StatusCode::BAD_REQUEST).await;
+        let field = "é".repeat(MAX_FIELD_ECHO);
+        assert_eq!(error["param"], field);
+        let message = format!("field '{field}' is not supported");
+        assert_eq!(error["message"], message);
         let oversized = vec![b' '; compat_request_body_limit("/v1/moderations") + 1];
         let response = send(&gateway, oversized).await;
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);

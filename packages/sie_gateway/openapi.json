@@ -9302,7 +9302,7 @@
     },
     "/v1/moderations": {
       "post": {
-        "description": "OpenAI-compatible text moderations over SIE's native extract primitive. Served for guard models whose answer scores each of their labels; any other model is refused with 400 and the models that work. `flagged` is the guard model's own verdict. `categories` and `category_scores` hold the guard model's own label and never an OpenAI category, so read `flagged`. Image and multimodal input is refused with 400.",
+        "description": "OpenAI-compatible text moderations over SIE's native extract primitive. Served for guard models whose answer scores each of their labels. Any other model is refused with 400 and the models that work. A client must read `flagged`, the guard model's own verdict. `categories` and `category_scores` hold only the guard model's own label, such as `unsafe`, and never an OpenAI category, so a check of one OpenAI category such as `categories.violence` never fires. Image and multimodal input is refused with 400.",
         "operationId": "proxy_moderations",
         "parameters": [
           {
