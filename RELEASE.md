@@ -149,15 +149,23 @@ actual package versions in that source tree. Release builds additionally
 require the complete package set to match the release version.
 
 The `Release candidate` workflow rehearses all six artifact families without
-registry credentials or release-writing permissions. It runs on release
-pipeline changes and release version updates, and can be dispatched manually
-against a reviewed branch. It builds the full image matrix and extracts the
+registry credentials or release-writing permissions. It runs:
+
+- on every push to the release PR
+- every night on `main`
+- on a PR that receives the `release-candidate` label
+- by manual dispatch against a reviewed branch
+
+No other PR starts it, so label a PR that changes the release pipeline, an image or
+a package build. A later push to a labelled PR does not start another run. Remove
+the label and add it again instead. The workflow builds the full image matrix and extracts the
 native sidecar from its tested image, as well as building Python, npm, audio,
 and the packaged Helm chart. Require its final `Release candidate / Complete`
-check on the final release PR head before merging that PR.
+check on the final release PR head before merging that PR. GitHub does not block
+the merge without it.
 
-Non-release build artifacts, including CI package archives and PR or manually
-dispatched rehearsals, expire after five days. This includes Docker archives
+Non-release build artifacts, including CI package archives and release-candidate
+rehearsals, expire after five days. This includes Docker archives
 and verification evidence; the native sidecar still
 consumes its tested image within the same run. After expiry, start a new
 rehearsal instead of relying on its old artifacts. Published-release builds

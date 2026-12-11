@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import fnmatch
 import json
 import os
 import re
@@ -37,33 +36,34 @@ def run_step(job: str, environment: dict[str, str]) -> subprocess.CompletedProce
     )
 
 
-def test_candidate_uses_every_pure_builder_at_one_source_without_publication():
+def test_candidate_runs_for_the_release_pr_a_label_nightly_and_on_dispatch():
     candidate = workflow()
     triggers = candidate.get("on", candidate.get(True))
-    assert set(triggers) == {"pull_request", "workflow_dispatch"}
-    for path in (
-        ".github/workflows/release-candidate.yml",
-        ".github/workflows/release.yml",
-        ".github/workflows/publish-docker.yml",
-        ".github/actions/download-release-artifact/action.yml",
-        ".github/release-matrix.json",
-        ".release-please-manifest.json",
-        "tools/ci/rust_cuda_image_smoke.py",
-        "tools/mise_tasks/docker_task.py",
-        "tools/mise_tasks/helm.py",
-        "packages/sie_server/Dockerfile.cuda13",
-        "packages/sie_server/bundle-locks/cuda13-sglang-cu130-amd64/pylock.toml",
-        "uv.lock",
-        "packages/sie_audio_prep/build_wheel.py",
-        "packages/sie_server_rust/Cargo.lock",
-        "deploy/helm/sie-cluster/Chart.yaml",
-        "packages/sie_server/models/Qwen__Qwen3.6-27B.yaml",
-        "packages/sie_server/src/sie_server/adapters/sglang/cuda13.py",
-        "packages/sie_server/src/sie_server/adapters/sglang_vision_extract/adapter.py",
-        "conformance/engine-flags/sglang-0.5.20.txt",
-        "tools/ci/engine_launch_probe.py",
-    ):
-        assert any(fnmatch.fnmatchcase(path, pattern) for pattern in triggers["pull_request"]["paths"]), path
+    assert triggers == {
+        "push": {"branches": ["release-please--branches--main"]},
+        "pull_request": {"types": ["labeled"]},
+        "schedule": [{"cron": "17 1 * * *"}],
+        "workflow_dispatch": None,
+    }
+    # The release workflow must keep the release PR on the branch that starts a candidate.
+    release = (ROOT / ".github/workflows/release.yml").read_text()
+    assert set(re.findall(r"release-please--branches--[\w-]+", release)) == set(triggers["push"]["branches"])
+    # Without the label in the group, any other label would cancel a running candidate.
+    assert candidate["concurrency"] == {
+        "group": (
+            "release-candidate-${{ github.event.pull_request.number || github.ref }}-${{ github.event.label.name }}"
+        ),
+        "cancel-in-progress": True,
+    }
+    # Every other job needs prepare, so skipping it skips the run.
+    assert {name: job["if"] for name, job in candidate["jobs"].items() if "if" in job} == {
+        "prepare": "${{ github.event_name != 'pull_request' || github.event.label.name == 'release-candidate' }}",
+        "complete": "${{ always() && needs.prepare.result != 'skipped' }}",
+    }
+
+
+def test_candidate_uses_every_pure_builder_at_one_source_without_publication():
+    candidate = workflow()
     assert candidate["permissions"] == {"contents": "read"}
     jobs = candidate["jobs"]
     assert set(jobs) == {"prepare", *FAMILIES, "complete"}
@@ -85,7 +85,6 @@ def test_candidate_uses_every_pure_builder_at_one_source_without_publication():
         assert all(value == "read" for value in job.get("permissions", {}).values())
     assert jobs["docker"]["permissions"] == {"contents": "read", "actions": "read"}
     assert set(jobs["complete"]["needs"]) == {"prepare", *FAMILIES}
-    assert jobs["complete"]["if"] == "${{ always() }}"
     for forbidden in (
         "pull_request_target",
         "id-token",
