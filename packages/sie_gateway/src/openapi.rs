@@ -64,7 +64,7 @@ static OPENAPI_JSON: LazyLock<String> = LazyLock::new(|| {
         crate::handlers::proxy::proxy_completions,
         crate::handlers::responses::proxy_responses,
         crate::handlers::messages::proxy_messages,
-        crate::handlers::proxy::proxy_moderations,
+        crate::handlers::moderations::proxy_moderations,
         docs_ui
     ),
     components(schemas(
@@ -128,6 +128,9 @@ static OPENAPI_JSON: LazyLock<String> = LazyLock::new(|| {
         OpenAIEmbeddingUsage,
         OpenAIEmbeddingVector,
         OpenAIEmbeddingsListResponse,
+        OpenAIModerationRequest,
+        OpenAIModerationResponse,
+        OpenAIModerationResult,
         OpenAISpeechAudio,
         OpenAISpeechRequest,
         OpenAISpeechResponseFormat,
@@ -1332,6 +1335,7 @@ fn inject_remote_control_header(paths: &mut serde_json::Map<String, Value>) {
         "/v1/responses",
         "/v1/decisions",
         "/v1/messages",
+        "/v1/moderations",
         "/v1/audio/transcriptions",
         "/v1/audio/speech",
     ] {
@@ -1837,6 +1841,38 @@ pub struct OpenAIEmbeddingsListResponse {
     pub data: Vec<OpenAIEmbeddingDataEntry>,
     pub model: String,
     pub usage: OpenAIEmbeddingUsage,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAIModerationRequest {
+    /// A guard model that scores each of its labels. Required: there is no default.
+    pub model: String,
+    /// Text: one string, or 1 to 4,096 strings. Image and multimodal input is
+    /// refused with 400.
+    pub input: OpenAIEmbeddingInput,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct OpenAIModerationResult {
+    /// Whether the guard model gave the text its policy-violation label.
+    pub flagged: bool,
+    /// The guard model's policy-violation label, such as `unsafe`, equal to
+    /// `flagged`. OpenAI's own categories are absent.
+    pub categories: std::collections::HashMap<String, bool>,
+    /// The probability of that label, between 0 and 1.
+    pub category_scores: std::collections::HashMap<String, f64>,
+    pub category_applied_input_types: std::collections::HashMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct OpenAIModerationResponse {
+    pub id: String,
+    pub model: String,
+    pub results: Vec<OpenAIModerationResult>,
+    /// SIE extension. Omitted when the serving path could not count.
+    #[serde(default)]
+    pub usage: Option<Usage>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
