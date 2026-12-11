@@ -637,6 +637,13 @@ struct CachedReady {
 #[derive(Default)]
 struct ReadyCache {
     entries: HashMap<String, CachedReady>,
+    /// Per-model invalidation generation (#1203 review): explicit evictions
+    /// increment it, and a probe may store its answer only if the generation
+    /// it captured before probing still matches — so a slow probe cannot
+    /// resurrect `Ready` after a concurrent eviction (e.g. a NakRetry
+    /// outcome) landed while it was in flight. Lazy expiry/hash-mismatch
+    /// cleanup in `get`/`put` deliberately does not increment.
+    generations: HashMap<String, u64>,
 }
 
 impl ReadyCache {
@@ -656,13 +663,30 @@ impl ReadyCache {
         Some(entry.response.clone())
     }
 
+    fn generation(&self, model_id: &str) -> u64 {
+        self.generations.get(model_id).copied().unwrap_or(0)
+    }
+
     fn put(
         &mut self,
         model_id: &str,
         response: crate::ipc_types::EnsureModelReadyResponse,
         bundle_config_hash: String,
+        generation: u64,
         now: tokio::time::Instant,
-    ) {
+    ) -> bool {
+        if self.generation(model_id) != generation {
+            return false;
+        }
+        // A concurrent probe's fresh entry wins over a late store.
+        if let Some(entry) = self.entries.get(model_id) {
+            if entry.bundle_config_hash == bundle_config_hash
+                && now.duration_since(entry.stored_at) <= READY_CACHE_TTL
+            {
+                return false;
+            }
+            self.entries.remove(model_id);
+        }
         self.entries.insert(
             model_id.to_owned(),
             CachedReady {
@@ -671,10 +695,13 @@ impl ReadyCache {
                 stored_at: now,
             },
         );
+        true
     }
 
     fn evict(&mut self, model_id: &str) {
         self.entries.remove(model_id);
+        let generation = self.generations.entry(model_id.to_owned()).or_insert(0);
+        *generation = generation.saturating_add(1);
     }
 }
 
@@ -1291,30 +1318,39 @@ impl Dispatcher {
             .get(model_id, &hash, tokio::time::Instant::now())
     }
 
+    fn ready_cache_generation(&self, model_id: &str) -> u64 {
+        self.ready_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation(model_id)
+    }
+
     fn ready_cache_put(
         &self,
         model_id: &str,
         response: &crate::ipc_types::EnsureModelReadyResponse,
         probed_hash: &str,
+        probed_generation: u64,
     ) {
         // Store only under the hash the probe ran with, and only if it is
         // still current (#1203 review): a config commit during the probe
-        // must not inherit the previous config's Ready response.
+        // must not inherit the previous config's Ready response. The cache
+        // itself additionally rejects stores whose captured generation an
+        // intervening eviction has moved past, and fresh entries from a
+        // concurrent probe.
         if self.current_bundle_config_hash().unwrap_or_default() != probed_hash {
             return;
         }
-        let hash = probed_hash.to_owned();
-        let now = tokio::time::Instant::now();
-        let mut cache = self.ready_cache.write().unwrap_or_else(|e| e.into_inner());
-        // A hit on this check means the response being stored came from
-        // the cache itself (the readiness loop re-stores every Ready it
-        // sees): refreshing `stored_at` there would defeat the TTL
-        // backstop under continuous traffic, serving a stale Ready
-        // indefinitely. Only genuine probe answers (cache miss) enter.
-        if cache.get(model_id, &hash, now).is_some() {
-            return;
-        }
-        cache.put(model_id, response.clone(), hash, now);
+        self.ready_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .put(
+                model_id,
+                response.clone(),
+                probed_hash.to_owned(),
+                probed_generation,
+                tokio::time::Instant::now(),
+            );
     }
 
     fn ready_cache_evict(&self, model_id: &str) {
@@ -1337,10 +1373,11 @@ impl Dispatcher {
             return Ok(cached);
         }
         let probed_hash = self.current_bundle_config_hash().unwrap_or_default();
+        let probed_generation = self.ready_cache_generation(model_id);
         let response = self.backend.ensure_model_ready(model_id).await;
         match &response {
             Ok(resp) if resp.state == ReadinessState::Ready => {
-                self.ready_cache_put(model_id, resp, &probed_hash);
+                self.ready_cache_put(model_id, resp, &probed_hash, probed_generation);
             }
             _ => self.ready_cache_evict(model_id),
         }
@@ -2772,6 +2809,7 @@ impl Dispatcher {
             // stored under it only if no config commit landed meanwhile
             // (#1203 review).
             let probed_hash = self.current_bundle_config_hash().unwrap_or_default();
+            let probed_generation = self.ready_cache_generation(model_id);
             let Some((from_cache, readiness)) = self
                 .ensure_model_ready_by(model_id, &items, ready_wait.as_mut())
                 .await
@@ -2797,7 +2835,12 @@ impl Dispatcher {
                 // a hit re-stored here could outlive its TTL by racing the
                 // expiry between the cache check and this put (#1203 review).
                 if !from_cache {
-                    self.ready_cache_put(model_id, &readiness_resp, &probed_hash);
+                    self.ready_cache_put(
+                        model_id,
+                        &readiness_resp,
+                        &probed_hash,
+                        probed_generation,
+                    );
                 }
                 break readiness_resp;
             }
@@ -6136,6 +6179,10 @@ async fn process_scheduler_contract_batch(
         Ok(o) => o,
         Err(e) => {
             dispatcher.runtime_state.inflight_batches.dec();
+            // A failed backend RPC may mean the worker no longer holds the
+            // model: evict so the next group re-probes instead of serving
+            // a stale cached Ready (#1203 review).
+            dispatcher.ready_cache_evict(model_id);
             let delay = nak_delay_for_backend_error(&e);
             warn!(
                 model = %model_id,
@@ -7045,7 +7092,8 @@ mod tests {
 
         let mut cache = ReadyCache::default();
         let t0 = tokio::time::Instant::now();
-        cache.put("m", ready(1), "hash-a".to_owned(), t0);
+        let gen = cache.generation("m");
+        assert!(cache.put("m", ready(1), "hash-a".to_owned(), gen, t0));
         assert_eq!(
             cache.get("m", "hash-a", t0).map(|r| r.batch_budget),
             Some(Some(1))
@@ -7058,7 +7106,7 @@ mod tests {
         assert!(cache.get("m", "hash-b", t0).is_none());
         assert!(cache.get("m", "hash-a", t0).is_none());
         // TTL expiry misses and evicts.
-        cache.put("m", ready(2), "hash-a".to_owned(), t0);
+        assert!(cache.put("m", ready(2), "hash-a".to_owned(), gen, t0));
         assert!(cache
             .get(
                 "m",
@@ -7067,10 +7115,16 @@ mod tests {
             )
             .is_none());
         assert!(cache.get("m", "hash-a", t0).is_none());
-        // Explicit eviction (non-ready reply / backend error) drops it.
-        cache.put("m", ready(3), "hash-a".to_owned(), t0);
+        // Explicit eviction (non-ready reply / backend error) drops it and
+        // bumps the generation: a slow probe that captured the old
+        // generation cannot resurrect Ready afterwards (#1203 review).
+        assert!(cache.put("m", ready(3), "hash-a".to_owned(), gen, t0));
         cache.evict("m");
         assert!(cache.get("m", "hash-a", t0).is_none());
+        assert!(!cache.put("m", ready(4), "hash-a".to_owned(), gen, t0));
+        assert!(cache.get("m", "hash-a", t0).is_none());
+        let gen_after_evict = cache.generation("m");
+        assert!(cache.put("m", ready(5), "hash-a".to_owned(), gen_after_evict, t0));
     }
 
     #[derive(Clone, Default)]
