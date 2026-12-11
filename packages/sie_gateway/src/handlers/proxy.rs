@@ -16543,32 +16543,6 @@ async fn proxy_rerank_inner(
     output
 }
 
-#[utoipa::path(
-    post,
-    path = "/v1/moderations",
-    tag = "inference",
-    description = "OpenAI-compatible moderations endpoint. Not implemented: SIE serves \
-                   operator-provided models only and has no moderation model or governance \
-                   store yet (Tier 0). The route is registered so the surface is discoverable \
-                   and returns an explicit 501 `not_implemented` rather than a 404 — never a \
-                   silent 'not flagged', which would be an unsafe lie about content safety.",
-    responses(
-        (status = 501, description = "Moderations not implemented", body = crate::openapi::OpenAIErrorEnvelope),
-    )
-)]
-pub async fn proxy_moderations() -> Response {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json_openai_error(
-            "the /v1/moderations endpoint is not implemented; no moderation model is configured.",
-            oai_type::SERVER_ERROR,
-            None,
-            "not_implemented",
-        )),
-    )
-        .into_response()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -29937,19 +29911,6 @@ mod tests {
         assert!(a.starts_with("fp_"));
         // Changes when the model changes (different backend config).
         assert_ne!(a, system_fingerprint("BAAI/bge-m3"));
-    }
-
-    #[tokio::test]
-    async fn test_moderations_returns_501_not_implemented() {
-        let resp = proxy_moderations().await;
-        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
-        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
-            .await
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        // Explicit OpenAI-shaped 501 — never a silent "not flagged".
-        assert_eq!(v["error"]["code"], "not_implemented");
-        assert_eq!(v["error"]["type"], "server_error");
     }
 
     /// ``content_filter`` and ``function_call`` are valid OpenAI finish
