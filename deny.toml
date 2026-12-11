@@ -2,6 +2,8 @@
 # Each dependency graph is audited against its own committed lockfile.
 #
 # Workspace: `mise run gateway-deny`; standalone worker: the CI Rust audit lane.
+# Every pull request checks bans, licenses and sources. The daily Advisories workflow
+# checks advisories, and so does a change to a Cargo lockfile or to this file.
 # Docs:     https://embarkstudios.github.io/cargo-deny/
 
 [graph]
