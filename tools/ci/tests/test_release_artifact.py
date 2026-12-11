@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -103,6 +104,8 @@ def test_chart_publisher_only_uploads_missing_exact_archive(tmp_path, monkeypatc
     def execute(command, **_kwargs):
         nonlocal uploaded
         calls.append(command)
+        if command[1] == "show":
+            return subprocess.CompletedProcess(command, 0, "name: sie-cluster\nversion: 0.7.4\n", "")
         if command[1] == "push":
             uploaded = True
         if command[1] == "pull":
@@ -120,7 +123,52 @@ def test_chart_publisher_only_uploads_missing_exact_archive(tmp_path, monkeypatc
     else:
         helm.publish(tmp_path, **kwargs)
     assert uploaded == (remote is None)
-    assert all(command[1] in {"pull", "push"} for command in calls)
+    assert calls[0][1] == "show"
+    assert all(command[1] in {"pull", "push"} for command in calls[1:])
+
+
+@pytest.mark.parametrize(
+    "shown",
+    [
+        "name: sie-cluster\nversion: 0.7.3\n",
+        "name: sie-cluster\nversion: 99.0.0\n",
+        "name: other-chart\nversion: 0.7.4\n",
+        "name: sie-cluster\n",
+        "name: sie-cluster\nversion: 0.7.4\nversion: 0.7.3\n",
+        "name: sie-cluster\nversion: '0.7.4'\n",
+        "dependencies:\n- name: sie-cluster\n  version: 0.7.4\n",
+    ],
+)
+def test_chart_publisher_refuses_a_chart_declaring_another_identity(tmp_path, monkeypatch, shown):
+    (tmp_path / "sie-cluster-0.7.4.tgz").write_bytes(b"tested chart")
+    artifact.create_manifest(tmp_path, kind="helm", **IDENTITY)
+    calls = []
+
+    def execute(command, **_kwargs):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, shown, "")
+
+    monkeypatch.setattr(helm.subprocess, "run", execute)
+    kwargs = {key: value for key, value in IDENTITY.items() if key != "tag_name"}
+    with pytest.raises(ValueError, match="must declare exactly"):
+        helm.publish(tmp_path, **kwargs)
+    assert [command[1] for command in calls] == ["show"]
+
+
+@pytest.mark.skipif(shutil.which("helm") is None, reason="needs helm")
+@pytest.mark.parametrize(("declared", "accepted"), [("0.7.4", True), ("0.7.3", False)])
+def test_chart_identity_reads_the_packaged_chart(tmp_path, declared, accepted):
+    source = tmp_path / "sie-cluster"
+    source.mkdir()
+    (source / "Chart.yaml").write_text(f"apiVersion: v2\nname: sie-cluster\nversion: {declared}\n")
+    subprocess.run(["helm", "package", str(source), "-d", str(tmp_path)], check=True, capture_output=True)  # noqa: S603, S607
+    chart = tmp_path / "sie-cluster-0.7.4.tgz"
+    (tmp_path / f"sie-cluster-{declared}.tgz").rename(chart)
+    if accepted:
+        helm.check_chart_identity(chart, "0.7.4")
+    else:
+        with pytest.raises(ValueError, match="must declare exactly"):
+            helm.check_chart_identity(chart, "0.7.4")
 
 
 @pytest.mark.parametrize("mode", ["missing", "valid", "wrong_sha", "expired"])
