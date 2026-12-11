@@ -3270,7 +3270,7 @@
           },
           "last_error": {},
           "loaded": {
-            "description": "Whether the model is currently loaded on at least one healthy worker.\n`false` means catalogued but not resident: the first request may\nwait while capacity starts (see `state`).",
+            "description": "Whether the model is currently loaded on at least one healthy worker.\nResidency only, not an inference-readiness guarantee: an id a healthy\nworker reports but this gateway's catalog does not know can read\n`loaded: true` while inference returns 404 `MODEL_NOT_FOUND`.\n`false` means catalogued but not resident: the first request may\nwait while capacity starts (see `state`).",
             "type": "boolean"
           },
           "max_output_tokens": {
@@ -3334,7 +3334,7 @@
             ]
           },
           "state": {
-            "description": "Availability as seen by this gateway: `\"loaded\"` when resident on a healthy\nworker, otherwise `\"available\"` — catalogued, but not\nloaded yet. The first request to an `\"available\"` model can wait\nwhile capacity starts, answered with a retryable 503\n`PROVISIONING` and `Retry-After` until a worker is ready; it does\nnot mean the model is broken or slow once loaded. Use `loaded` for\na boolean readiness check; `state` is the wire-compatible string\nform (sie-server distinguishes loading/unloading/failed natively;\nthe gateway reports only these two values).",
+            "description": "Availability as seen by this gateway: `\"loaded\"` when resident on a healthy\nworker, otherwise `\"available\"` — catalogued, but not\nloaded yet. The first request to an `\"available\"` model can wait\nwhile capacity starts, answered with a retryable 503\n`PROVISIONING` and `Retry-After` until a worker is ready — unless\nremote fallback is configured, in which case the request is served\nthrough the remote profile instead; it does not mean the model is\nbroken or slow once loaded. `loaded` is a residency indicator, not\na readiness guarantee; `state` is the wire-compatible string\nform (sie-server distinguishes loading/unloading/failed natively;\nthe gateway reports only these two values).",
             "type": "string"
           }
         },

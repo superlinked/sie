@@ -2693,6 +2693,9 @@ pub struct ModelInfoWire {
     pub outputs: Vec<String>,
     pub dims: std::collections::HashMap<String, i64>,
     /// Whether the model is currently loaded on at least one healthy worker.
+    /// Residency only, not an inference-readiness guarantee: an id a healthy
+    /// worker reports but this gateway's catalog does not know can read
+    /// `loaded: true` while inference returns 404 `MODEL_NOT_FOUND`.
     /// `false` means catalogued but not resident: the first request may
     /// wait while capacity starts (see `state`).
     pub loaded: bool,
@@ -2700,9 +2703,11 @@ pub struct ModelInfoWire {
     /// worker, otherwise `"available"` — catalogued, but not
     /// loaded yet. The first request to an `"available"` model can wait
     /// while capacity starts, answered with a retryable 503
-    /// `PROVISIONING` and `Retry-After` until a worker is ready; it does
-    /// not mean the model is broken or slow once loaded. Use `loaded` for
-    /// a boolean readiness check; `state` is the wire-compatible string
+    /// `PROVISIONING` and `Retry-After` until a worker is ready — unless
+    /// remote fallback is configured, in which case the request is served
+    /// through the remote profile instead; it does not mean the model is
+    /// broken or slow once loaded. `loaded` is a residency indicator, not
+    /// a readiness guarantee; `state` is the wire-compatible string
     /// form (sie-server distinguishes loading/unloading/failed natively;
     /// the gateway reports only these two values).
     pub state: String,
