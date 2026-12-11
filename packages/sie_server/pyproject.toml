@@ -13,7 +13,7 @@ dependencies = [
     # Serialization
     "msgpack>=1.2.1,<2",
     "msgpack-numpy>=0.4,<1",
-    "orjson>=3.10,<4",
+    "meteorjson[orjson]>=3.13,<4",
     # ML / Inference
     # torch 2.9.x required - flash-attn prebuilt wheels are version-specific
     "torch>=2.9,<2.10",

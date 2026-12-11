@@ -4,7 +4,7 @@ import sys
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
-import orjson
+import meteorjson
 import typer
 import uvicorn
 
@@ -38,7 +38,7 @@ class JSONFormatter(logging.Formatter):
 
         if record.exc_info:
             log_data["exception"] = self.formatException(record.exc_info)
-        return orjson.dumps(log_data, default=str).decode()
+        return meteorjson.dumps(log_data, default=str).decode()
 
 
 def setup_logging(level: str, *, json_format: bool = False) -> None:

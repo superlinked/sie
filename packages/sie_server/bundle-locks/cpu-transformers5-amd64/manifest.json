@@ -23,11 +23,11 @@
   ],
   "inputs": {
     "requirements_sha256": "f9e0f7979fcd2920254e6e9a62bdd767d87ceea7794d7df2d9af2ece4e02a324",
-    "root_versions_sha256": "0c75653ad255191b3135e7beceae78a7e22d3bcba566b5dd98100aedc1dcabf7"
+    "root_versions_sha256": "a1fcb5621ca44fedf451225f7845e792737798ad91bcb9ec6304059585c9a131"
   },
   "lock_sha256": "10452672afe0787b16f22684f42ac29392f53d8c5ecdadd67f30f8db7f774eaa",
   "policy_sha256": "2544be4f77141752d366996b5de4acaca0d32b0b48a400740d6628ea8869d505",
-  "root_exclude_newer": "2026-11-06T20:00:00Z",
+  "root_exclude_newer": "2026-12-10T00:00:00Z",
   "schema_version": 1,
   "source_pins_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
   "target": {

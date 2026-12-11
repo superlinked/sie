@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
-import orjson
+import meteorjson
 import yaml
 
 logger = logging.getLogger(__name__)
@@ -1962,7 +1962,7 @@ class ModelRegistry:
         if not items:
             return ""
 
-        serialized = orjson.dumps(items, option=orjson.OPT_SORT_KEYS)
+        serialized = meteorjson.dumps(items, option=meteorjson.OPT_SORT_KEYS)
         return hashlib.sha256(serialized).hexdigest()
 
 
