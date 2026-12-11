@@ -250,6 +250,8 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
           persist-credentials: false
+          # The advisory step compares the commit with its first parent.
+          fetch-depth: 2
       - name: Keep the Rust toolchain inside the directory mise-action caches
         run: |
           echo "RUSTUP_HOME=$HOME/.local/share/mise/rustup" >> "$GITHUB_ENV"
@@ -268,12 +270,21 @@ jobs:
       - run: mise run rust-fmt -- --check
       - run: mise run rust-check
       - run: mise run rust-clippy
-      - run: mise run gateway-deny
+      - run: mise run gateway-deny -- bans,licenses,sources
       - name: Audit standalone Rust worker dependencies
         run: >-
           mise exec -- cargo-deny --locked
           --manifest-path packages/sie_server_rust/Cargo.toml --all-features
-          --config deny.toml check
+          --config deny.toml check bans licenses sources
+      # A new advisory must not fail a change that leaves the dependencies alone.
+      # The Advisories workflow finds it within a day.
+      - name: Check advisories when the Rust dependencies or their policy change
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- Cargo.lock packages/sie_server_rust/Cargo.lock deny.toml; then
+            echo "No Cargo lockfile or deny.toml change."
+          else
+            bash tools/ci/rust_advisories.bash
+          fi
       - run: mise exec -- cargo fmt --manifest-path packages/sie_server_rust/Cargo.toml -- --check
       - run: mise exec -- cargo check --manifest-path packages/sie_server_rust/Cargo.toml --locked --all-targets
       - run: mise exec -- cargo clippy --manifest-path packages/sie_server_rust/Cargo.toml --locked --all-targets -- -D warnings

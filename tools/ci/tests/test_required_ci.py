@@ -396,23 +396,74 @@ def test_cpu_lane_uses_cpu_stack_task():
     assert commands == ["bash tools/ci/mise_binary.bash", "mise run cpu-stack"]
 
 
+STANDALONE_DENY = [
+    *("mise", "exec", "--", "cargo-deny", "--locked"),
+    *("--manifest-path", "packages/sie_server_rust/Cargo.toml", "--all-features", "--config", "deny.toml", "check"),
+]
+
+
 def test_rust_audits_both_committed_dependency_graphs():
     workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
     commands = [shlex.split(step.get("run", "")) for step in workflow["jobs"]["rust-checks"]["steps"]]
-    assert ["mise", "run", "gateway-deny"] in commands
-    assert [
-        "mise",
-        "exec",
-        "--",
-        "cargo-deny",
-        "--locked",
-        "--manifest-path",
-        "packages/sie_server_rust/Cargo.toml",
-        "--all-features",
-        "--config",
-        "deny.toml",
-        "check",
-    ] in commands
+    assert ["mise", "run", "gateway-deny", "--", "bans,licenses,sources"] in commands
+    assert [*STANDALONE_DENY, "bans", "licenses", "sources"] in commands
+    script = (ROOT / "tools/ci/rust_advisories.bash").read_text().replace("\\\n", " ")
+    commands = [shlex.split(line) for line in script.splitlines()]
+    assert ["mise", "run", "gateway-deny", "--", "advisories"] in commands
+    assert [*STANDALONE_DENY, "advisories"] in commands
+
+
+@pytest.mark.parametrize(
+    ("changed", "audited"),
+    [
+        ("Cargo.lock", True),
+        ("packages/sie_server_rust/Cargo.lock", True),
+        ("deny.toml", True),
+        ("packages/sie_gateway/src/main.rs", False),
+        (None, True),  # no first parent to compare with
+    ],
+)
+def test_rust_checks_audit_advisories_when_the_dependencies_change(tmp_path, changed, audited):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    steps = workflow["jobs"]["rust-checks"]["steps"]
+    assert steps[0]["with"]["fetch-depth"] == 2
+    script = next(step["run"] for step in steps if "rust_advisories.bash" in step.get("run", ""))
+
+    def git(*args):
+        identity = ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
+        subprocess.run(["git", *identity, *args], cwd=tmp_path, check=True, capture_output=True)
+
+    def commit(name):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("changed\n")
+        git("add", name)
+        git("commit", "-m", name)
+
+    git("init", "--initial-branch=main")
+    commit("README.md")
+    if changed is not None:
+        # CI tests a merge of the change into main, where main may have changed the dependencies too.
+        git("switch", "-c", "change")
+        commit(changed)
+        git("switch", "main")
+        commit("Cargo.lock" if changed != "Cargo.lock" else "deny.toml")
+        git("merge", "--no-ff", "--no-edit", "change")
+    audit = tmp_path / "tools/ci/rust_advisories.bash"
+    audit.parent.mkdir(parents=True)
+    audit.write_text("touch audited\n")
+    subprocess.run(["bash", "-e", "-c", script], cwd=tmp_path, check=True)
+    assert (tmp_path / "audited").exists() is audited
+
+
+def test_advisories_workflow_audits_main_every_day():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/advisories.yml").read_text())
+    triggers = workflow.get("on", workflow.get(True))
+    assert triggers == {"schedule": [{"cron": "41 4 * * *"}], "workflow_dispatch": None}
+    assert workflow["permissions"] == {"contents": "read"}
+    job = workflow["jobs"]["rust"]
+    assert not {"if", "continue-on-error"} & job.keys()
+    assert job["steps"][-1] == {"run": "bash tools/ci/rust_advisories.bash"}
 
 
 CUDA13_SHARED_PATHS = {
