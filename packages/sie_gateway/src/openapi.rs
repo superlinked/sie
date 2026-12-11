@@ -1855,10 +1855,12 @@ pub struct OpenAIModerationRequest {
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct OpenAIModerationResult {
-    /// Whether the guard model gave the text its policy-violation label.
+    /// Whether the guard model gave the text its policy-violation label. This
+    /// is the field a client must read.
     pub flagged: bool,
     /// The guard model's policy-violation label, such as `unsafe`, equal to
-    /// `flagged`. OpenAI's own categories are absent.
+    /// `flagged`. OpenAI's own categories are absent, so a check of one of
+    /// them, such as `violence`, never fires.
     pub categories: std::collections::HashMap<String, bool>,
     /// The probability of that label, between 0 and 1.
     pub category_scores: std::collections::HashMap<String, f64>,

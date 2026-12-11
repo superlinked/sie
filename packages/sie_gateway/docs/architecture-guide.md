@@ -113,26 +113,51 @@ worker reports it.
 **Which models are served.** The route never invents a score, so it serves a
 model only when the model's answer fixes the score of every label. The gateway
 reads that from the model config it already holds. There is no list of model
-ids and no new config field. The adapter options of the model's default profile
-must:
+ids and no new config field. The default profile's `adapter_path` must be the
+GLiNER2 adapter, `sie_server.adapters.gliner2.adapter:GLiNER2Adapter`, or its
+classification seam, `GLiNER2ClassificationAdapter` in
+`sie_server.adapters.gliner2.classification`. Its adapter options are read as
+that adapter reads them: a `runtime` option overrides a `loadtime` one, and
+`default_labels` count only under `loadtime`, because the adapter reads them
+only when it loads. Labels are compared after removing the surrounding white
+space, as the adapter does. The options must:
 
-- name a `classification_task`,
-- list exactly two `default_labels`,
+- name a `classification_task` that is not blank,
+- list exactly two distinct, non-blank `default_labels` under `loadtime`,
 - name one of them as `positive_label`, the label that means a violation,
-- not set `multi_label`.
+- leave `multi_label` unset or `false`,
+- leave `threshold` unset (the adapter's default is 0.5) or at most 0.5.
+
+Write `threshold` as a decimal such as `0.5`, and booleans as `true` or
+`false`. The workers load model configs with PyYAML, which follows YAML 1.1 and
+reads `5e-1` and `n` as strings. The gateway's parser reads them as `0.5` and
+`false`. Such a model would be served here, and the adapter would refuse each
+request.
 
 Such a classification returns one label, the more probable one, and its
 probability. The two probabilities sum to one (the adapter takes a softmax over
 the labels), so the score of the other label is one minus the returned score,
 exactly. `pool_window_classifications` in `sie_server` uses the same rule. An
-adapter that accepts `positive_label` must keep to it. With three or more
-labels the remaining scores are unknown, so the model is not served. Neither is
-a generative guard such as Qwen3Guard, which answers in text. In the shipped
-catalog `fastino/gliguard-LLMGuardrails-300M` qualifies.
+adapter that accepts `positive_label` must keep to it. The adapter drops a
+label whose probability is below `threshold`. The more probable of two labels
+can have a probability of 0.5, so a higher threshold could leave a text with no
+label and fail the whole request. With three or more labels the remaining
+scores are unknown, so the model is not served. Neither is a generative guard
+such as Qwen3Guard, which answers in text. In the shipped catalog
+`fastino/gliguard-LLMGuardrails-300M` qualifies.
 
-Any other model gets `400` with `param: "model"`, and the message names the
-models that work, limited to those this caller can see and use. An unknown or
-hidden model gets the usual `404`.
+No model config field marks an extract model as a guard. The one guard marker,
+`tasks.generate.capabilities.guard`, is a capability of the generate task, for
+a generative guard. An extract-only model such as GLiGuard has no generate task
+to carry it. `positive_label` is therefore what puts a two-label classifier on
+this route. Set it only on a guard model whose positive label means a policy
+violation. A two-label spam or topic classifier must not set it, or this route
+serves it and `flagged` means spam or a topic.
+
+Any other model gets `400` with `param: "model"`. The message names the models
+that work, limited to those this caller can see and use, and says that a client
+must read `flagged`. It repeats at most the first 256 characters of the
+caller's model string. An unknown or hidden model gets the usual `404`.
 
 A guard model can also score named harms, through a multi-label task that the
 caller of `/v1/extract` spells out. This route does not use such a task. The
@@ -140,11 +165,11 @@ model config names neither the task nor its labels, and nothing defines which
 of those scores make a text flagged. If one is adopted later, its labels and
 its rule belong in the model config, not in the handler.
 
-**`flagged`** is the adapter's own verdict: `true` when the returned label is
-`positive_label`. For a text longer than one model window, the adapter returns
-`positive_label` when any window takes it. The gateway applies no threshold of
-its own, because a second one could contradict the answer the same model gives
-on `/v1/extract`.
+**`flagged`** is the field a client must read. It is the adapter's own verdict:
+`true` when the returned label is `positive_label`. For a text longer than one
+model window, the adapter returns `positive_label` when any window takes it.
+The gateway applies no threshold of its own, because a second one could
+contradict the answer the same model gives on `/v1/extract`.
 
 **`categories` and `category_scores`** hold one key, the positive label under
 its own name. `category_scores` holds its probability.
@@ -164,10 +189,19 @@ category as an attribute and in `model_dump()`, and reads a missing one as
 therefore always sees a falsy value. Clients must read `flagged`. The Python
 client's strict response validation, off by default, rejects the answer.
 
+A successful answer cannot carry this warning. OpenAI's response has no text
+field to hold it, and the OpenAI clients return only the parsed body unless the
+caller asks for the raw response, so a header would not reach the code that
+reads `categories`. The
+warning is in the OpenAPI description of the route and of `flagged` and
+`categories`, in this section, and in the `400` for a model that is not served.
+In the answer itself, `categories` names only the guard model's own label.
+
 **Request.** `model` is required. `input` is a string or an array of 1 to 4,096
 strings, and the results keep its order. Image and multimodal input gets `400`
 with `param: "input"`. Every other field gets `400 unsupported_field`, so a
-field meant to change a verdict is never silently ignored. The body is limited
+field meant to change a verdict is never silently ignored. The refusal repeats
+at most the first 64 characters of the field's name. The body is limited
 to 16 MiB, as on `/v1/embeddings`, and each text to the limits of
 `/v1/extract`.
 
