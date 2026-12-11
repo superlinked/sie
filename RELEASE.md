@@ -376,6 +376,9 @@ decide what is published:
   the service images listed in `tools/mise_tasks/docker_task.py`. The chart publisher
   refuses a chart whose packaged `Chart.yaml` does not declare `sie-cluster` at the
   release version, because `helm push` takes the published name and version from it.
+  It also requires `https://github.com/superlinked/sie` as the chart's `home` and first
+  `sources` entry and refuses `org.opencontainers.image` annotations, because `helm push`
+  writes the package's URL and source annotations from them.
 - **The required Core team review** of those directories decides who can change the
   release process.
 - **Two CI checks** support that review; they do not replace it.
