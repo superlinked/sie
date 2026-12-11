@@ -1,6 +1,7 @@
 """Native decision checkpoint lookup respects the same cache and offline policy."""
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -131,9 +132,10 @@ def test_online_download_records_scoring_config_absence_marker(cache: Path, monk
     monkeypatch.setattr(_checkpoint, "snapshot_download", Mock(return_value=str(cache)))
 
     class FakeHfApi:
-        def list_repo_files(self, repo_id: str, *, revision: str, repo_type: str) -> list[str]:
-            assert (repo_id, revision, repo_type) == (MODEL, REVISION, "model")
-            return ["config.json"]
+        def model_info(self, repo_id: str, *, revision: str, timeout: float) -> SimpleNamespace:
+            assert (repo_id, revision) == (MODEL, REVISION)
+            assert timeout is not None  # bounded confirmation (#1204 review)
+            return SimpleNamespace(siblings=[SimpleNamespace(rfilename="config.json")])
 
     monkeypatch.setattr(_checkpoint, "HfApi", FakeHfApi)
 
@@ -150,8 +152,8 @@ def test_online_lookup_failure_leaves_no_marker(cache: Path, monkeypatch: pytest
     monkeypatch.setattr(_checkpoint, "snapshot_download", Mock(return_value=str(cache)))
 
     class FailingHfApi:
-        def list_repo_files(self, repo_id: str, *, revision: str, repo_type: str) -> list[str]:
-            raise ConnectionError("metadata lookup unavailable")
+        def model_info(self, repo_id: str, *, revision: str, timeout: float) -> SimpleNamespace:
+            raise TimeoutError("metadata lookup timed out")
 
     monkeypatch.setattr(_checkpoint, "HfApi", FailingHfApi)
 

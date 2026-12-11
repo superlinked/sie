@@ -33,8 +33,8 @@ def _confirm_scoring_config(snapshot: Path, allow_patterns: Sequence[str], *, of
     download with networking enabled can still silently fall back to an
     incomplete cached snapshot when metadata lookup fails, so absence is
     confirmed against the revision's file listing at the pinned commit
-    instead; only a confirmed absence records the marker (best effort) a
-    later offline load can check.
+    (bounded `model_info` lookup) instead; only a confirmed absence
+    records the marker (best effort) a later offline load can check.
     """
     if _SCORING_CONFIG not in allow_patterns:
         return
@@ -50,11 +50,18 @@ def _confirm_scoring_config(snapshot: Path, allow_patterns: Sequence[str], *, of
                 f"or load from a local directory."
             )
     else:
+        # Bounded, commit-pinned lookup (the default transport timeout can be
+        # None, which would stall resolution indefinitely): only a complete
+        # sibling listing confirming absence earns the marker; unavailable
+        # siblings or a failed/timed-out lookup confirm nothing either way.
         try:
-            files = HfApi().list_repo_files(repo_id, revision=snapshot.name, repo_type="model")
+            info = HfApi().model_info(repo_id, revision=snapshot.name, timeout=10)
         except Exception:  # noqa: BLE001 -- a failed lookup confirms nothing either way
             return
-        if _SCORING_CONFIG in files:
+        siblings = getattr(info, "siblings", None)
+        if siblings is None:
+            return
+        if _SCORING_CONFIG in {sibling.rfilename for sibling in siblings}:
             return  # Present at the revision but not downloaded: leave unmarked.
         try:
             marker.parent.mkdir(parents=True, exist_ok=True)
