@@ -2692,7 +2692,37 @@ pub struct ModelInfoWire {
     pub inputs: Vec<String>,
     pub outputs: Vec<String>,
     pub dims: std::collections::HashMap<String, i64>,
+    /// Whether the model is currently loaded on at least one healthy worker.
+    /// Residency only, not an inference-readiness guarantee: an id a healthy
+    /// worker reports but this gateway's catalog does not know can read
+    /// `loaded: true` while inference returns 404 `MODEL_NOT_FOUND`.
+    /// `false` means catalogued but not resident: the first request may
+    /// wait while capacity starts (see `state`).
     pub loaded: bool,
+    /// Availability as seen by this gateway: `"loaded"` when resident on a healthy
+    /// worker, otherwise `"available"` — catalogued, but not loaded yet. The
+    /// first request to an `"available"` model can wait while capacity
+    /// starts: with no healthy worker in the resolved lane it is answered
+    /// with a retryable 503 `PROVISIONING` and `Retry-After` until a worker
+    /// is ready; when a remote-fallback bridge is planned and a healthy
+    /// local worker in the lane has not loaded the model, the bridge's
+    /// original refusal is 503 `MODEL_LOADING` with `Retry-After: 5` (a
+    /// worker-emitted `MODEL_LOADING` may carry the worker's own hint
+    /// instead). Remote fallback may serve the request through the remote
+    /// profile instead — only for a bare (no `:` selector) default-profile
+    /// model whose routing permits the refusal's trigger
+    /// (`provisioning`/`model_loading`, or `saturated`/`unhealthy` behind a
+    /// `PROVISIONING` refusal on the cold path or a `QUEUE_UNAVAILABLE`
+    /// refusal on the spill path), when the request neither forbids remote
+    /// (`X-SIE-Remote: forbid`) nor pins a profile, bundle, machine profile,
+    /// pool or engine, and only if the remote attempt succeeds (a failed
+    /// attempt before stream output re-surfaces the original 503; a failure
+    /// after the first stream event returns HTTP 200 with an in-band error
+    /// instead); it does not mean the model is broken or slow once loaded.
+    /// `loaded` is a residency indicator, not a readiness guarantee; `state`
+    /// is the wire-compatible string form (sie-server distinguishes
+    /// loading/unloading/failed natively; the gateway reports only these
+    /// two values).
     pub state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<serde_json::Value>,

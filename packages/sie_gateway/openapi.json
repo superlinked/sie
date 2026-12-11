@@ -3270,6 +3270,7 @@
           },
           "last_error": {},
           "loaded": {
+            "description": "Whether the model is currently loaded on at least one healthy worker.\nResidency only, not an inference-readiness guarantee: an id a healthy\nworker reports but this gateway's catalog does not know can read\n`loaded: true` while inference returns 404 `MODEL_NOT_FOUND`.\n`false` means catalogued but not resident: the first request may\nwait while capacity starts (see `state`).",
             "type": "boolean"
           },
           "max_output_tokens": {
@@ -3333,6 +3334,7 @@
             ]
           },
           "state": {
+            "description": "Availability as seen by this gateway: `\"loaded\"` when resident on a healthy\nworker, otherwise `\"available\"` — catalogued, but not loaded yet. The\nfirst request to an `\"available\"` model can wait while capacity\nstarts: with no healthy worker in the resolved lane it is answered\nwith a retryable 503 `PROVISIONING` and `Retry-After` until a worker\nis ready; when a remote-fallback bridge is planned and a healthy\nlocal worker in the lane has not loaded the model, the bridge's\noriginal refusal is 503 `MODEL_LOADING` with `Retry-After: 5` (a\nworker-emitted `MODEL_LOADING` may carry the worker's own hint\ninstead). Remote fallback may serve the request through the remote\nprofile instead — only for a bare (no `:` selector) default-profile\nmodel whose routing permits the refusal's trigger\n(`provisioning`/`model_loading`, or `saturated`/`unhealthy` behind a\n`PROVISIONING` refusal on the cold path or a `QUEUE_UNAVAILABLE`\nrefusal on the spill path), when the request neither forbids remote\n(`X-SIE-Remote: forbid`) nor pins a profile, bundle, machine profile,\npool or engine, and only if the remote attempt succeeds (a failed\nattempt before stream output re-surfaces the original 503; a failure\nafter the first stream event returns HTTP 200 with an in-band error\ninstead); it does not mean the model is broken or slow once loaded.\n`loaded` is a residency indicator, not a readiness guarantee; `state`\nis the wire-compatible string form (sie-server distinguishes\nloading/unloading/failed natively; the gateway reports only these\ntwo values).",
             "type": "string"
           }
         },
