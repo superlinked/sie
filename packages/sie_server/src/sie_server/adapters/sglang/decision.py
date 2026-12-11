@@ -228,6 +228,7 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
 
         if not device.startswith("cuda"):
             raise ValueError("SGLang decision scoring requires CUDA")
+        local = Path(self._model_name_or_path).is_dir()
         directory = resolve_checkpoint(
             self._model_name_or_path,
             revision=self._revision,
@@ -245,6 +246,9 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
         install_transformers_security_fixes()
         tokenizer = AutoTokenizer.from_pretrained(str(directory), local_files_only=True, trust_remote_code=False)
         self._configure(directory)
+        if local:
+            # The engine child loads the weights later; give it the directory the configuration came from.
+            self._engine._model_name_or_path = str(directory)
         if _COMMIT.fullmatch(directory.name):
             # The engine downloads its own snapshot; launching it at the commit read here keeps
             # the configuration and the weights from one revision.

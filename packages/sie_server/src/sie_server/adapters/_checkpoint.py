@@ -11,7 +11,8 @@ def resolve_checkpoint(model_name_or_path: str | Path, *, revision: str | None, 
     """Keep local paths local and resolve Hub snapshots under the serving cache policy."""
     directory = Path(model_name_or_path)
     if directory.is_dir():
-        return directory
+        # Callers read config and weights at different times; a retargeted symlink must not split them.
+        return directory.resolve()
     config = get_cache_config()
     return Path(
         snapshot_download(
