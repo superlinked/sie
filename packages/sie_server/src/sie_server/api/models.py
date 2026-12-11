@@ -120,11 +120,23 @@ class ModelInfo(BaseModel):
     inputs: list[str]
     outputs: list[str]
     dims: dict[str, int]
-    loaded: bool
-    """Backwards-compatible boolean. Prefer ``state`` for full lifecycle."""
+    loaded: bool = Field(
+        description=(
+            "Whether the model is currently loaded on this worker. Backwards-compatible boolean; "
+            "``state`` carries the full lifecycle. On the gateway, ``loaded`` means resident on "
+            "at least one worker."
+        )
+    )
 
-    state: ModelStateStr = "available"
-    """Lifecycle state including the terminal ``failed`` branch."""
+    state: ModelStateStr = Field(
+        default="available",
+        description=(
+            "Lifecycle state on this server: ``available`` (catalogued but not loaded — a first "
+            "request starts the load and may wait for it), ``loading`` / ``unloading`` (transition "
+            "in progress), ``loaded`` (resident and serving), or ``failed`` (the last load failed; "
+            "see ``last_error``). The gateway collapses these to ``loaded`` / ``available``."
+        ),
+    )
 
     last_error: ModelLoadError | None = None
     """Recorded load failure (when ``state == 'failed'``), else ``None``."""

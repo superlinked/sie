@@ -3270,6 +3270,7 @@
           },
           "last_error": {},
           "loaded": {
+            "description": "Whether the model is currently loaded on at least one worker.\n`false` means catalogued but not resident: the first request may\nwait while capacity starts (see `state`).",
             "type": "boolean"
           },
           "max_output_tokens": {
@@ -3333,6 +3334,7 @@
             ]
           },
           "state": {
+            "description": "Availability as seen by this gateway: `\"loaded\"` when resident on a\nworker, otherwise `\"available\"` — catalogued and routable, but not\nloaded yet. The first request to an `\"available\"` model can wait\nwhile capacity starts, answered with a retryable 503\n`PROVISIONING` and `Retry-After` until a worker is ready; it does\nnot mean the model is broken or slow once loaded. Use `loaded` for\na boolean readiness check; `state` is the wire-compatible string\nform (sie-server distinguishes loading/unloading/failed natively;\nthe gateway reports only these two values).",
             "type": "string"
           }
         },
