@@ -61,6 +61,8 @@ One SIE cluster runs the inference behind a whole agent. Each task is a handful 
 
 The quickstart uses the smallest model in each family so the first run is fast on a laptop. Swap in any model from the table above for production quality.
 
+If you would rather not run a server, [SIE Serverless](https://superlinked.com/serverless) is the hosted SIE API.
+
 **1. Start the server**
 
 ```bash
