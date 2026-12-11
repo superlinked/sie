@@ -45,11 +45,15 @@ fn vectors(name: &str) -> Value {
 }
 
 fn messages_request(body: Value) -> Request {
+    versioned_request(body, "2023-06-01")
+}
+
+fn versioned_request(body: Value, anthropic_version: &str) -> Request {
     Request::builder()
         .method(Method::POST)
         .uri("/v1/messages?beta=true")
         .header("content-type", "application/json")
-        .header("anthropic-version", "2023-06-01")
+        .header("anthropic-version", anthropic_version)
         .header(
             "anthropic-beta",
             "claude-code-20250219,interleaved-thinking-2025-05-14",
@@ -978,6 +982,44 @@ async fn a_translation_refusal_publishes_nothing() {
         })
     );
     assert!(gateway.dispatcher.dispatched().is_empty());
+}
+
+#[tokio::test]
+async fn the_header_the_current_anthropic_clients_send_is_served() {
+    let gateway = chat_gateway(&[HYBRID_GENERATE_MODEL], &["acme/chat"]).await;
+    let body = json!({"model": "acme/chat", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]});
+    let response = proxy_messages(
+        State(Arc::clone(&gateway.state)),
+        versioned_request(body.clone(), "2026-10-21"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["content"][0]["text"], "ok");
+    assert_eq!(gateway.dispatcher.dispatched().len(), 1);
+
+    for version in ["2027-01-01", ""] {
+        let response = proxy_messages(
+            State(Arc::clone(&gateway.state)),
+            versioned_request(body.clone(), version),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{version}");
+        let answer = json_body(response).await;
+        assert_eq!(
+            answer["error"]["message"],
+            "anthropic-version: only 2023-06-01 and 2026-10-21 are supported",
+            "{version}"
+        );
+    }
+    let mut sampled = body;
+    sampled["temperature"] = json!(0.2);
+    let response = proxy_messages(
+        State(Arc::clone(&gateway.state)),
+        versioned_request(sampled, "2026-10-21"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(gateway.dispatcher.dispatched().len(), 1);
 }
 
 #[tokio::test]
