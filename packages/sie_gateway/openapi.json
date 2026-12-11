@@ -3943,7 +3943,7 @@
             "additionalProperties": {
               "type": "boolean"
             },
-            "description": "The guard model's policy-violation label, such as `unsafe`, equal to\n`flagged`. OpenAI's own categories are absent.",
+            "description": "The guard model's policy-violation label, such as `unsafe`, equal to\n`flagged`. OpenAI's own categories are absent, so a check of one of\nthem, such as `violence`, never fires.",
             "propertyNames": {
               "type": "string"
             },
@@ -3973,7 +3973,7 @@
             "type": "object"
           },
           "flagged": {
-            "description": "Whether the guard model gave the text its policy-violation label.",
+            "description": "Whether the guard model gave the text its policy-violation label. This\nis the field a client must read.",
             "type": "boolean"
           }
         },

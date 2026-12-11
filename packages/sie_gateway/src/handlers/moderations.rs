@@ -36,6 +36,21 @@ struct GuardLabels {
     positive: String,
 }
 
+/// The adapter classes whose options [`guard_labels`] reads: the GLiNER2
+/// adapter, which defines `positive_label`, and its classification seam. Its
+/// entity-only LoRA subclass is left out: it refuses classification options.
+const GUARD_ADAPTERS: [&str; 2] = [
+    "sie_server.adapters.gliner2.adapter:GLiNER2Adapter",
+    "sie_server.adapters.gliner2.classification:GLiNER2ClassificationAdapter",
+];
+
+/// `value` without the surrounding whitespace that Python's `str.strip`
+/// removes, as the adapter strips labels: Unicode white space and the
+/// separators U+001C to U+001F.
+fn strip(value: &str) -> &str {
+    value.trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
+}
+
 /// The labels of `entry` when its one answer fixes the score of both, read from
 /// the profile a request to this route runs on, `extends` applied.
 ///
@@ -48,6 +63,9 @@ fn guard_labels(entry: &ModelEntry) -> Option<GuardLabels> {
         .profile_configs
         .get("default")
         .or_else(|| entry.profile_configs.get(&entry.canonical_profile))?;
+    if !GUARD_ADAPTERS.contains(&profile.adapter_path.as_deref()?) {
+        return None;
+    }
     let options = profile.adapter_options.as_ref()?;
     let loadtime = options.get("loadtime");
     // As in the adapter, a runtime option overrides a load-time one.
@@ -55,7 +73,10 @@ fn guard_labels(entry: &ModelEntry) -> Option<GuardLabels> {
         let runtime = options.get("runtime").and_then(|runtime| runtime.get(name));
         runtime.or_else(|| loadtime?.get(name))
     };
-    option("classification_task")?.as_str()?;
+    // The adapter refuses every request whose task is blank.
+    if strip(option("classification_task")?.as_str()?).is_empty() {
+        return None;
+    }
     // The adapter refuses every request whose `multi_label` is not a boolean.
     if !matches!(option("multi_label"), None | Some(Value::Bool(false))) {
         return None;
@@ -65,13 +86,15 @@ fn guard_labels(entry: &ModelEntry) -> Option<GuardLabels> {
     // a text with no label.
     let threshold = option("threshold").map_or(Some(0.5), Value::as_f64);
     threshold.filter(|threshold| (0.0..=0.5).contains(threshold))?;
-    let positive = option("positive_label")?.as_str()?;
+    // The adapter strips the labels it compares and returns.
+    let positive = strip(option("positive_label")?.as_str()?);
     // The adapter reads its default labels only when it loads.
     let [first, second] = loadtime?.get("default_labels")?.as_array()?.as_slice() else {
         return None;
     };
-    let both = [first.as_str()?, second.as_str()?];
-    (both[0] != both[1] && both.contains(&positive)).then(|| GuardLabels {
+    let both = [strip(first.as_str()?), strip(second.as_str()?)];
+    let distinct = !both.contains(&"") && both[0] != both[1];
+    (distinct && both.contains(&positive)).then(|| GuardLabels {
         both: both.map(str::to_string),
         positive: positive.to_string(),
     })
@@ -99,6 +122,8 @@ fn served_models(state: &AppState, ext: &Extensions) -> Vec<String> {
 
 /// The most characters of an unknown field's name that a refusal repeats.
 const MAX_FIELD_ECHO: usize = 64;
+/// The most characters of the caller's model string that a refusal repeats.
+const MAX_MODEL_ECHO: usize = 256;
 
 fn refuse(param: Option<&str>, code: &'static str, message: impl Into<String>) -> Response {
     let body = json_openai_error(message, oai_type::INVALID_REQUEST, param, code);
@@ -222,8 +247,10 @@ pub async fn proxy_moderations(State(state): State<Arc<AppState>>, req: Request)
             models if models.is_empty() => "No model here does.".to_string(),
             models => format!("Models that do: {models}."),
         };
+        // A registry with no models resolves any string the caller sends.
+        let shown: String = model.chars().take(MAX_MODEL_ECHO).collect();
         let message = format!(
-            "Model '{model}' does not return a score per label, which /v1/moderations needs. \
+            "Model '{shown}' does not return a score per label, which /v1/moderations needs. \
              {hint} A result names only the guard model's own label, never an OpenAI category, \
              so a client must read 'flagged'."
         );
@@ -406,15 +433,24 @@ mod tests {
             assert_eq!(error["message"], message);
         }
         assert!(gateway.dispatcher.dispatched().is_empty());
+
+        // A registry with no models resolves any model string the caller sends.
+        let empty = TestGateway::new(&[]).await;
+        let response = moderate(&empty, &"a".repeat(1 << 16), json!("hi")).await;
+        let error = error(response, StatusCode::BAD_REQUEST).await;
+        let shown = format!("Model '{}' does not", "a".repeat(MAX_MODEL_ECHO));
+        assert!(error["message"].as_str().unwrap().starts_with(&shown));
     }
 
     #[tokio::test]
     async fn the_models_that_work_are_only_those_a_request_can_name() {
         // A second profile adds the variant `{GUARD_ID}:strict`, which a request cannot name.
         let variant = format!("{GUARD}  strict:\n    extends: default\n");
-        let unrouted = GUARD
-            .replace(GUARD_ID, "acme/guard")
-            .replace("gliner2.classification:", "gliner2.unbundled:");
+        // No bundle of these tests holds the base GLiNER2 adapter's module.
+        let unrouted = GUARD.replace(GUARD_ID, "acme/guard").replace(
+            "gliner2.classification:GLiNER2ClassificationAdapter",
+            "gliner2.adapter:GLiNER2Adapter",
+        );
         let gateway = gateway(&[&variant, &unrouted, LOCAL_ENCODE_MODEL]).await;
         let registry = &gateway.state.model_registry;
         for model in [format!("{GUARD_ID}:strict"), "acme/guard".to_string()] {
@@ -470,6 +506,8 @@ mod tests {
 
     #[tokio::test]
     async fn options_are_read_as_the_adapter_reads_them() {
+        let labels = "default_labels:\n          - safe\n          - unsafe\n";
+        let task = "classification_task: prompt_safety";
         let three_labels = ("- unsafe\n", "- unsafe\n          - controversial\n");
         let runtime = |options| ("runtime: {}", options);
         for (edits, served) in [
@@ -499,6 +537,25 @@ mod tests {
                 true,
             ),
             (vec![runtime("runtime: {multi_label: null}")], false),
+            (vec![("multi_label: false", "threshold: '0.5'")], false),
+            (vec![runtime("runtime: {threshold: true}")], false),
+            (vec![(labels, "default_labels: null\n")], false),
+            // The adapter strips labels, and refuses a blank one or a blank task.
+            (
+                vec![
+                    ("- safe\n", "- ' safe '\n"),
+                    ("- unsafe\n", "- \"unsafe\\t\\x1f\"\n"),
+                    ("positive_label: unsafe", "positive_label: ' unsafe'"),
+                ],
+                true,
+            ),
+            (vec![("- safe\n", "- ' '\n")], false),
+            (vec![("- safe\n", "- ' unsafe'\n")], false),
+            (
+                vec![("positive_label: unsafe", "positive_label: ' '")],
+                false,
+            ),
+            (vec![(task, "classification_task: ' '")], false),
         ] {
             let config = edits.iter().fold(GUARD.to_string(), |config, (from, to)| {
                 assert!(config.contains(from), "{from}");
@@ -516,6 +573,59 @@ mod tests {
                 let error = error(response, StatusCode::BAD_REQUEST).await;
                 assert_eq!(error["param"], "model", "{edits:?}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_profile_that_sets_loadtime_replaces_all_of_it() {
+        let profile = |name, loadtime| {
+            format!(
+                "  {name}:\n    extends: default\n    adapter_options:\n      loadtime: {loadtime}\n"
+            )
+        };
+        let config = [
+            GUARD,
+            &profile(
+                "bare",
+                "{classification_task: prompt_safety, positive_label: unsafe}",
+            ),
+            &profile(
+                "spam",
+                "{classification_task: spam, default_labels: [ham, spam], positive_label: spam}",
+            ),
+        ]
+        .concat();
+        let gateway = TestGateway::new(&[&config]).await;
+        let labels = |model: &str| {
+            let entry = gateway.state.model_registry.get_model_info(model).unwrap();
+            guard_labels(&entry).map(|labels| labels.positive)
+        };
+        assert_eq!(labels(GUARD_ID).as_deref(), Some("unsafe"));
+        assert_eq!(labels(&format!("{GUARD_ID}:bare")), None);
+        assert_eq!(labels(&format!("{GUARD_ID}:spam")).as_deref(), Some("spam"));
+    }
+
+    #[tokio::test]
+    async fn only_the_gliner2_adapter_classes_are_read() {
+        let shipped = "gliner2.classification:GLiNER2ClassificationAdapter";
+        for (path, read) in [
+            ("gliner2.adapter:GLiNER2Adapter", true),
+            (shipped, true),
+            ("gliner2.entity_lora:GLiNER2EntityLoraAdapter", false),
+            ("gliner2.decide:GLiNER2DecideAdapter", false),
+        ] {
+            let gateway = TestGateway::new(&[&GUARD.replace(shipped, path)]).await;
+            let entry = gateway.state.model_registry.get_model_info(GUARD_ID);
+            assert_eq!(guard_labels(&entry.unwrap()).is_some(), read, "{path}");
+        }
+        // The classes keep these names in the server.
+        let sources = [
+            include_str!("../../../sie_server/src/sie_server/adapters/gliner2/adapter.py"),
+            include_str!("../../../sie_server/src/sie_server/adapters/gliner2/classification.py"),
+        ];
+        for (path, source) in GUARD_ADAPTERS.iter().zip(sources) {
+            let class = path.rsplit_once(':').unwrap().1;
+            assert!(source.contains(&format!("\nclass {class}(")), "{path}");
         }
     }
 
