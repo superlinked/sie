@@ -9,8 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
 use crate::handlers::{
-    audio, config_api, decisions, health, messages, models, pools, proxy, responses, speech,
-    systemone,
+    audio, config_api, decisions, health, messages, models, moderations, pools, proxy, responses,
+    speech, systemone,
 };
 use crate::middleware::audit::AuditLayer;
 use crate::middleware::auth::AuthLayer;
@@ -682,9 +682,7 @@ pub fn create_router_core(
         .route("/v1/responses", post(responses::proxy_responses))
         // Anthropic Messages API, translated onto chat completions.
         .route("/v1/messages", post(messages::proxy_messages))
-        // OpenAI moderations surface — registered but not implemented (501)
-        // until a moderation model + governance store land (Tier 0).
-        .route("/v1/moderations", post(proxy::proxy_moderations))
+        .route("/v1/moderations", post(moderations::proxy_moderations))
         // Proxy endpoints - use wildcard for model path
         .route("/v1/encode/{*model}", post(proxy::proxy_encode))
         .route("/v1/score/{*model}", post(proxy::proxy_score))

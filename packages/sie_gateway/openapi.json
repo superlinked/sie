@@ -3886,6 +3886,105 @@
         ],
         "type": "object"
       },
+      "OpenAIModerationRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "input": {
+            "$ref": "#/components/schemas/OpenAIEmbeddingInput",
+            "description": "Text: one string, or 1 to 4,096 strings. Image and multimodal input is\nrefused with 400."
+          },
+          "model": {
+            "description": "A guard model that scores each of its labels. Required: there is no default.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "model",
+          "input"
+        ],
+        "type": "object"
+      },
+      "OpenAIModerationResponse": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/OpenAIModerationResult"
+            },
+            "type": "array"
+          },
+          "usage": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Usage",
+                "description": "SIE extension. Omitted when the serving path could not count."
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "model",
+          "results"
+        ],
+        "type": "object"
+      },
+      "OpenAIModerationResult": {
+        "properties": {
+          "categories": {
+            "additionalProperties": {
+              "type": "boolean"
+            },
+            "description": "The guard model's policy-violation label, such as `unsafe`, equal to\n`flagged`. OpenAI's own categories are absent.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "category_applied_input_types": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "category_scores": {
+            "additionalProperties": {
+              "format": "double",
+              "type": "number"
+            },
+            "description": "The probability of that label, between 0 and 1.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "flagged": {
+            "description": "Whether the guard model gave the text its policy-violation label.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "flagged",
+          "categories",
+          "category_scores",
+          "category_applied_input_types"
+        ],
+        "type": "object"
+      },
       "OpenAISpeechAudio": {
         "description": "The binary audio body of `POST /v1/audio/speech`. Documentation only.",
         "format": "binary",
@@ -9203,9 +9302,89 @@
     },
     "/v1/moderations": {
       "post": {
-        "description": "OpenAI-compatible moderations endpoint. Not implemented: SIE serves operator-provided models only and has no moderation model or governance store yet (Tier 0). The route is registered so the surface is discoverable and returns an explicit 501 `not_implemented` rather than a 404 — never a silent 'not flagged', which would be an unsafe lie about content safety.",
+        "description": "OpenAI-compatible text moderations over SIE's native extract primitive. Served for guard models whose answer scores each of their labels; any other model is refused with 400 and the models that work. `flagged` is the guard model's own verdict. `categories` and `category_scores` hold the guard model's own label and never an OpenAI category, so read `flagged`. Image and multimodal input is refused with 400.",
         "operationId": "proxy_moderations",
+        "parameters": [
+          {
+            "description": "Preferred GPU or machine profile",
+            "in": "header",
+            "name": "X-SIE-MACHINE-PROFILE",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Explicit pool routing override",
+            "in": "header",
+            "name": "X-SIE-Pool",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Client SDK version for skew warnings",
+            "in": "header",
+            "name": "X-SIE-SDK-Version",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Require local serving through a current worker execution fence. A selected remote profile returns 400; no verified local worker returns retryable 503. Duplicate or other values return 400.",
+            "in": "header",
+            "name": "X-SIE-Remote",
+            "required": false,
+            "schema": {
+              "enum": [
+                "forbid"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpenAIModerationRequest"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIModerationResponse"
+                }
+              }
+            },
+            "description": "One moderation result per input, in request order"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid request, image input, or a model that does not score its labels"
+          },
           "401": {
             "content": {
               "application/json": {
@@ -9214,7 +9393,37 @@
                 }
               }
             },
-            "description": "Missing or invalid bearer token (inference token)"
+            "description": "Missing or invalid bearer token"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "Model not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "Bundle override conflicts with model routing"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "Request body too large"
           },
           "500": {
             "content": {
@@ -9224,9 +9433,9 @@
                 }
               }
             },
-            "description": "Gateway auth enabled but no tokens configured"
+            "description": "Malformed or partial native extract result; gateway auth enabled but no tokens configured"
           },
-          "501": {
+          "502": {
             "content": {
               "application/json": {
                 "schema": {
@@ -9234,7 +9443,27 @@
                 }
               }
             },
-            "description": "Moderations not implemented"
+            "description": "MODEL_LOAD_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "Provisioning, model loading, or capacity exhausted"
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "Result channel closed"
           }
         },
         "tags": [
