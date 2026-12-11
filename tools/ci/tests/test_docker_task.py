@@ -446,6 +446,45 @@ def test_publication_loads_same_archive_and_never_rebuilds_or_clobbers(tmp_path,
     assert (["docker", "push", IMAGE] in commands) == (existing is None)
 
 
+@pytest.mark.parametrize(
+    "image",
+    [
+        f"ghcr.io/superlinked/sie-server:v{VERSION}-cpu-other",
+        f"ghcr.io/superlinked/sie-config:v{VERSION}-cpu",
+        f"ghcr.io/superlinked/sie-other:v{VERSION}",
+        f"ghcr.io/superlinked/sie-server:latest-cpu-default:v{VERSION}",
+    ],
+)
+def test_publication_refuses_an_image_outside_the_release_matrix(tmp_path, monkeypatch, image):
+    archive(tmp_path, image)
+    commands = []
+    monkeypatch.setattr(docker_task, "run", commands.append)
+    with pytest.raises(ValueError, match="release matrix"):
+        docker_task.publish_archive(image, tmp_path, version=VERSION, source_revision=FULL_SHA, run_id="1234")
+    assert commands == []
+
+
+def test_publication_accepts_every_image_of_the_release_matrix(monkeypatch):
+    images = docker_task.expected_versioned_images(
+        docker_task.PUBLIC_REGISTRY, VERSION, docker_task.load_release_matrix(check_bundles=False)
+    )
+    monkeypatch.setattr(
+        docker_task, "load_image_archive", lambda *_args, **_kwargs: {"metadata": {"image_id": IMAGE_ID}}
+    )
+    monkeypatch.setattr(docker_task, "remote_image_id", lambda *_args, **_kwargs: IMAGE_ID)
+    for image in images:
+        docker_task.publish_archive(image, Path(), version=VERSION, source_revision=FULL_SHA, run_id="1234")
+
+
+def test_matrix_can_skip_bundle_checks_for_a_publisher(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(docker_task, "ROOT", tmp_path)
+    monkeypatch.setattr("sys.argv", ["docker_task.py", "matrix", "--file", str(MATRIX), "--skip-bundle-check"])
+    assert docker_task.main() == 0
+    assert {"platform": "cpu", "bundle": "default"} in json.loads(capsys.readouterr().out)["include"]
+    monkeypatch.setattr("sys.argv", ["docker_task.py", "matrix", "--file", str(MATRIX)])
+    assert docker_task.main() == 1
+
+
 class Registry:
     """A registry that each `docker push` leaves in the next listed state."""
 

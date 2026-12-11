@@ -708,6 +708,7 @@ PYPI_STEPS = re.split(
 )
 PYPI_GUARD, PYPI_DOWNLOAD = PYPI_STEPS[2:4]
 APP_KEY = "${{ secrets.PUBLIC_RELEASE_APP_PRIVATE_KEY }}"
+PUBLISH_STEP = "      - name: Publish and verify the same chart bytes"
 
 
 def new_job(body):
@@ -836,6 +837,195 @@ def new_job(body):
             "          cache: ${{ github.event_name != 'release' }}\n",
             "",
             id="builder-cache",
+        ),
+        pytest.param(
+            PUBLISH_DOCKER,
+            '--image "$IMAGE"',
+            "--image 'ghcr.io/superlinked/sie-server:${{ matrix.bundle }}'",
+            id="publisher-matrix-in-shell",
+        ),
+        pytest.param(
+            PUBLISH_DOCKER, '--image "$IMAGE"', "--image '${{ needs.matrix.outputs.server }}'", id="needs-in-shell"
+        ),
+        pytest.param(
+            PUBLISH_DOCKER,
+            "python3 tools/mise_tasks/docker_task.py matrix",
+            "mise run docker -- matrix",
+            id="docker-matrix-project",
+        ),
+        pytest.param(
+            PUBLISH_DOCKER,
+            "      github.sha == inputs.sha\n    runs-on: blacksmith-8vcpu-ubuntu-2404\n",
+            "      github.sha == inputs.sha || true\n    runs-on: blacksmith-8vcpu-ubuntu-2404\n",
+            id="publisher-condition-or",
+        ),
+        pytest.param(
+            RELEASE,
+            "      needs.artifacts-ready.result == 'success' &&\n      contains(",
+            "      needs.artifacts-ready.result == 'success' && false == false &&\n      contains(",
+            id="publisher-condition-extra",
+        ),
+        pytest.param(
+            PUBLISH_HELM,
+            "          ref: ${{ inputs.sha }}\n          persist-credentials: false\n",
+            "          ref: main\n          persist-credentials: false\n",
+            id="publisher-checkout-ref",
+        ),
+        pytest.param(
+            PUBLISH_HELM,
+            "          persist-credentials: false\n",
+            "          persist-credentials: true\n",
+            id="publisher-checkout-credentials",
+        ),
+        pytest.param(
+            RELEASE,
+            "      PUBLIC_RELEASE_PUBLISHING_ENABLED: ${{ vars.PUBLIC_RELEASE_PUBLISHING_ENABLED }}\n    steps:\n",
+            "      PUBLIC_RELEASE_PUBLISHING_ENABLED: ${{ vars.PUBLIC_RELEASE_PUBLISHING_ENABLED }}\n"
+            "      PYTHONPATH: .\n    steps:\n",
+            id="publisher-job-env",
+        ),
+        pytest.param(
+            RELEASE,
+            "    timeout-minutes: 10\n    outputs:\n      sha:",
+            "    timeout-minutes: 10\n    env:\n      BASH_ENV: x.sh\n    outputs:\n      sha:",
+            id="prepare-env",
+        ),
+        pytest.param(
+            RELEASE,
+            "    runs-on: ubuntu-24.04\n    timeout-minutes: 10\n    outputs:\n      sha:",
+            "    runs-on: self-hosted\n    timeout-minutes: 10\n    outputs:\n      sha:",
+            id="prepare-runner",
+        ),
+        pytest.param(PUBLISH_HELM, "          sha256: ", "          # sha256: ", id="mise-checksum"),
+        *(
+            pytest.param(PUBLISH_HELM, PUBLISH_STEP, f"{extra}{PUBLISH_STEP}", id=f"publisher-{name}")
+            for name, extra in (
+                ("expression-env", "      - run: 'true'\n        env: ${{ fromJSON(inputs.version) }}\n"),
+                ("path-env", "      - run: 'true'\n        env:\n          PATH: packages/bin\n"),
+                ("github-env", '      - run: echo PYTHONPATH=packages >> "$GITHUB_ENV"\n'),
+                ("github-path", '      - run: echo "$PWD/packages" >> "$GITHUB_PATH"\n'),
+                ("shell", "      - run: 'true'\n        shell: bash --rcfile packages/x.sh -i {0}\n"),
+                ("git", "      - run: git fetch --depth=1 origin main && git checkout FETCH_HEAD\n"),
+                (
+                    "upper-checkout",
+                    "      - uses: Actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd\n"
+                    "        with:\n          ref: main\n",
+                ),
+                (
+                    "upper-mise",
+                    "      - uses: JDX/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac\n"
+                    "        with:\n          version: 2026.7.11\n",
+                ),
+                (
+                    "github-script",
+                    "      - uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea\n"
+                    "        with:\n          script: console.log('x')\n",
+                ),
+            )
+        ),
+        *(
+            pytest.param(PUBLISH_DOCKER, '--image "$IMAGE"', f"--image '{value}'", id=f"shell-{name}")
+            for name, value in (
+                ("index", "${{ matrix['platform'] }}"),
+                ("format", "${{ format('{0}', matrix.platform) }}"),
+                ("json", "${{ toJSON(matrix) }}"),
+                ("upper", "${{ MATRIX.platform }}"),
+                ("event", "${{ github.event.release.body }}"),
+                ("open", "${{ inputs.version"),
+            )
+        ),
+        pytest.param(PUBLISH_DOCKER, "jobs:\n", "env:\n  BASH_ENV: x.sh\njobs:\n", id="publisher-workflow-env"),
+        pytest.param(
+            PUBLISH_DOCKER,
+            "jobs:\n",
+            "defaults:\n  run:\n    working-directory: packages/sie_server\njobs:\n",
+            id="publisher-workflow-directory",
+        ),
+        pytest.param(
+            PUBLISH_DOCKER,
+            "          IMAGE: ghcr.io/superlinked/sie-server:",
+            "          BASH_ENV: packages/x.sh\n          IMAGE: ghcr.io/superlinked/sie-server:",
+            id="publisher-step-loader",
+        ),
+        pytest.param(
+            PUBLISH_DOCKER,
+            "      - name: Publish only the retained tested image; reject different existing bytes\n        env:\n"
+            "          IMAGE: ghcr.io/superlinked/sie-server:",
+            "      - name: Publish only the retained tested image; reject different existing bytes\n"
+            "        working-directory: packages/sie_server\n        env:\n"
+            "          IMAGE: ghcr.io/superlinked/sie-server:",
+            id="publisher-step-directory",
+        ),
+        pytest.param(
+            PUBLISH_HELM,
+            "    environment: helm\n",
+            "    environment: helm\n    defaults:\n      run:\n        working-directory: packages\n",
+            id="publisher-job-directory",
+        ),
+        pytest.param(
+            PUBLISH_HELM,
+            "    environment: helm\n",
+            "    environment: helm\n    container: python:3.12\n",
+            id="container",
+        ),
+        pytest.param(
+            PUBLISH_HELM,
+            "      - name: Publish and verify the same chart bytes",
+            "      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5\n"
+            "        with:\n          ref: main\n          persist-credentials: false\n"
+            "      - name: Publish and verify the same chart bytes",
+            id="second-checkout",
+        ),
+        pytest.param(
+            PUBLISH_HELM,
+            "      - name: Publish and verify the same chart bytes",
+            "      - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2\n"
+            "        with:\n          version: 2026.7.11\n          install: false\n          cache: false\n"
+            "      - name: Publish and verify the same chart bytes",
+            id="second-mise-unpinned",
+        ),
+        *(
+            pytest.param(
+                PUBLISH_HELM,
+                PUBLISH_STEP,
+                "      - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2\n"
+                "        with:\n          version: 2026.7.11\n"
+                "          sha256: d31578a16ae2708385249b439c95533068e04b9507a118e905aa6768905671fc\n"
+                f"{extra}{PUBLISH_STEP}",
+                id=f"second-mise-{name}",
+            )
+            for name, extra in (
+                ("reads-config", "          install: false\n          cache: false\n"),
+                ("installs", "          cache: false\n        env:\n          MISE_NO_CONFIG: '1'\n"),
+                (
+                    "commented-config",
+                    "          install: false\n          cache: false\n        env:\n"
+                    "          MISE_NO_CONFIG: '0'\n          # MISE_NO_CONFIG: '1'\n",
+                ),
+                (
+                    "expression-env",
+                    "          install: false\n          cache: false\n        env: ${{ fromJSON(inputs.version) }}\n",
+                ),
+                ("list-env", "          install: false\n          cache: false\n        env: [MISE_NO_CONFIG]\n"),
+            )
+        ),
+        pytest.param(
+            RELEASE,
+            "    timeout-minutes: 10\n    outputs:\n      sha:",
+            '    timeout-minutes: 10\n    "env": {BASH_ENV: x.sh}\n    outputs:\n      sha:',
+            id="prepare-quoted-env",
+        ),
+        pytest.param(
+            RELEASE,
+            "    timeout-minutes: 10\n    outputs:\n      sha:",
+            "    timeout-minutes: 10\n    container: python:3.12\n    outputs:\n      sha:",
+            id="prepare-container",
+        ),
+        pytest.param(
+            RELEASE,
+            PREPARE_GUARD,
+            "        working-directory: packages\n" + PREPARE_GUARD,
+            id="prepare-directory",
         ),
     ],
 )

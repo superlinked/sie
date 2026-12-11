@@ -176,6 +176,23 @@ PUBLISHER_JOBS = (
     (".github/workflows/publish-helm.yml", "publish", "helm", {"contents": "read", "packages": "write"}),
 )
 RELEASE_WORKFLOW = ".github/workflows/release.yml"
+PUBLISH_DOCKER_WORKFLOW = ".github/workflows/publish-docker.yml"
+PUBLISHER_ENV = {"RELEASE_VERSION", "RELEASE_TAG", "RELEASE_SHA", "PUBLIC_RELEASE_PUBLISHING_ENABLED"}
+# GitHub pastes an expression into a script before the shell parses it, so only these validated values may appear.
+SHELL_VALUES = {
+    f"{context}.{name}" for context in ("inputs", "needs.prepare.outputs") for name in ("version", "sha", "tag_name")
+} | {"github.run_id"}
+STEP_ENV = PUBLISHER_ENV | {"GH_TOKEN", "IMAGE", "MISE_NO_CONFIG", "AUDIO_WHEEL_FILENAME"}
+# Owner and repository names are not case-sensitive.
+PUBLISHER_ACTIONS = {
+    "./.github/actions/download-release-artifact",
+    "actions/checkout",
+    "actions/setup-node",
+    "docker/login-action",
+    "docker/setup-buildx-action",
+    "jdx/mise-action",
+    "pypa/gh-action-pypi-publish",
+}
 RELEASE_APP_JOBS = {"release-please", "release-pr-update"}
 # Every job that may use an environment or write permission; no other job in any workflow may.
 JOB_AUTHORITY: dict[tuple[str, str], tuple[str | None, list[str]]] = {
@@ -407,8 +424,78 @@ def publisher_code_errors(name: str, text: str) -> list[str]:
     other = r"python[\d.]* (?!tools/(ci|mise_tasks)/)|mise (?!--no-config )|uvx? "
     if re.search(rf"(^\s*|run: | -- |[;&|(]\s*)({other})", text, re.MULTILINE):
         errors.append(f"{name} must run Python only as a script from tools/ci or tools/mise_tasks, without uv")
-    if "uses: jdx/mise-action@" in text and ("MISE_NO_CONFIG: '1'" not in text or "install: false" not in text):
+    mise = re.search(r"uses: jdx/mise-action@", text, re.IGNORECASE)
+    if mise and ("MISE_NO_CONFIG: '1'" not in text or "install: false" not in text):
         errors.append(f"{name} must not read mise configuration from the checkout")
+    if mise and not re.search(r"^\s+sha256: [0-9a-f]{64}$", text, re.MULTILINE):
+        errors.append(f"{name} must check the mise binary against a pinned SHA-256")
+    return errors
+
+
+def release_job(path: str, job_name: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    try:
+        workflow = yaml.safe_load((ROOT / path).read_text()) or {}
+        return workflow, workflow["jobs"][job_name]
+    except (yaml.YAMLError, KeyError, TypeError):
+        return None
+
+
+def release_job_errors(path: str, job_name: str, workflow: dict[str, Any], job: dict[str, Any]) -> list[str]:
+    """Keep variables, working directories, containers and later checkouts from redirecting a release job."""
+    errors = []
+    defaults = ({}, {"run": {"shell": "bash"}})
+    if "env" in workflow or workflow.get("defaults", {}) not in defaults or job.get("defaults", {}) not in defaults:
+        errors.append(f"{path}:{job_name} must not inherit variables or a working directory")
+    if "container" in job or "services" in job:
+        errors.append(f"{path}:{job_name} must run directly on its runner")
+    for step in job.get("steps") or []:
+        if not isinstance(step, dict):
+            errors.append(f"{path}:{job_name} has a step this check cannot read")
+            continue
+        if step.get("working-directory", "${{ runner.temp }}") != "${{ runner.temp }}":
+            errors.append(f"{path}:{job_name} may change directory only to the runner's temporary directory")
+        if not isinstance(step.get("env", {}), dict) or set(step.get("env") or {}) - STEP_ENV:
+            errors.append(f"{path}:{job_name} may set only the listed release variables in a step")
+        if "shell" in step or re.search(r"GITHUB_(ENV|PATH)", str(step.get("run", "")), re.IGNORECASE):
+            errors.append(f"{path}:{job_name} must not choose a shell or change later steps' environment")
+    return errors
+
+
+def publisher_step_errors(path: str, job_name: str) -> list[str]:
+    """Check out only the release commit, set only release variables, and keep values out of shell code."""
+    found = release_job(path, job_name)
+    if found is None:
+        return [f"{path}:{job_name} is a publisher this check cannot read"]
+    workflow, job = found
+    errors = release_job_errors(path, job_name, workflow, job)
+    steps = [step for step in job.get("steps") or [] if isinstance(step, dict)] or [{}]
+    actions = [str(step.get("uses", "")).partition("@")[0].lower() for step in steps]
+    sha = "${{ needs.prepare.outputs.sha }}" if path == RELEASE_WORKFLOW else "${{ inputs.sha }}"
+    checkout = steps[0]
+    if (
+        set(checkout) != {"uses", "with"}
+        or actions[0] != "actions/checkout"
+        or {**checkout["with"], "fetch-depth": 1} != {"ref": sha, "persist-credentials": False, "fetch-depth": 1}
+    ):
+        errors.append(f"{path}:{job_name} must first check out exactly the release commit")
+    if "actions/checkout" in actions[1:]:
+        errors.append(f"{path}:{job_name} must check out only once")
+    if {action for action in actions if action} - PUBLISHER_ACTIONS:
+        errors.append(f"{path}:{job_name} may use only the listed actions")
+    if any(re.search(r"\bgit\b", str(step.get("run", ""))) for step in steps):
+        errors.append(f"{path}:{job_name} must not run git, which could replace the checked-out tree")
+    if not isinstance(job.get("env", {}), dict) or set(job.get("env") or {}) - PUBLISHER_ENV:
+        errors.append(f"{path}:{job_name} may set only the release identity for every step")
+    for step, action in zip(steps, actions, strict=True):
+        script = str(step.get("run", ""))
+        values = re.findall(r"\$\{\{(.*?)\}\}", script, re.DOTALL)
+        if script.count("${{") != len(values) or any(value.strip() not in SHELL_VALUES for value in values):
+            errors.append(f"{path}:{job_name} must pass values other than the release identity to a shell through env")
+        inputs, env = (value if isinstance(value, dict) else {} for value in (step.get("with"), step.get("env")))
+        if action == "jdx/mise-action" and not re.fullmatch(r"[0-9a-f]{64}", str(inputs.get("sha256", ""))):
+            errors.append(f"{path}:{job_name} must check each mise binary against a pinned SHA-256")
+        if action == "jdx/mise-action" and (env.get("MISE_NO_CONFIG") != "1" or inputs.get("install") is not False):
+            errors.append(f"{path}:{job_name} must not let any mise step read configuration from the checkout")
     return errors
 
 
@@ -416,6 +503,9 @@ def publisher_job_errors() -> list[str]:
     action = ".github/actions/download-release-artifact/action.yml"
     errors = publisher_code_errors(action, (ROOT / action).read_text())
     errors += publisher_code_errors("recover", workflow_job_blocks(RELEASE_WORKFLOW).get("recover", ""))
+    errors += publisher_code_errors(
+        f"{PUBLISH_DOCKER_WORKFLOW}:matrix", workflow_job_blocks(PUBLISH_DOCKER_WORKFLOW).get("matrix", "")
+    )
     for path, job_name, environment, expected_permissions in PUBLISHER_JOBS:
         if not (ROOT / path).exists():
             errors.append(f"publisher workflow is missing: {path}")
@@ -434,6 +524,12 @@ def publisher_job_errors() -> list[str]:
         missing = [term for term in terms if term not in condition]
         if missing:
             errors.append(f"{path}:{job_name} lacks write guards: {missing}")
+        exact = set(terms)
+        if path == RELEASE_WORKFLOW:
+            exact |= {"needs.prepare.result == 'success'", "needs.artifacts-ready.result == 'success'"}
+        if set(condition.split(" && ")) != exact or len(condition.split(" && ")) != len(exact):
+            errors.append(f"{path}:{job_name} must run only under the exact publication condition")
+        errors += publisher_step_errors(path, job_name)
         if job_scalar(block, "environment") != environment or job_permissions(block) != expected_permissions:
             errors.append(f"{path}:{job_name} environment/permissions mismatch")
         errors += publisher_code_errors(f"{path}:{job_name}", block)
@@ -932,6 +1028,14 @@ def release_workflow_errors() -> list[str]:
         or "ref: ${{ github.sha }}" not in prepare
     ):
         errors.append("publication must prepare the exact published tag event")
+    found = release_job(RELEASE_WORKFLOW, "prepare")
+    if (
+        found is None
+        or "env" in found[1]
+        or found[1].get("runs-on") != "ubuntu-24.04"
+        or release_job_errors(RELEASE_WORKFLOW, "prepare", *found)
+    ):
+        errors.append("prepare must run on a hosted runner without variables for every step")
     if not prepare.partition("    steps:\n")[2].startswith(RELEASE_MAIN_ANCESTRY_STEP) or not has_whole_step(
         prepare, RELEASE_MAIN_ANCESTRY_STEP
     ):

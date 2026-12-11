@@ -369,15 +369,26 @@ decide what is published:
 - **The publishers** run repository code only from `.github`, `tools/ci` and
   `tools/mise_tasks`. They start Python files as scripts, so Python does not import from
   the repository root. They do not use the uv project or the repository's mise
-  configuration, and npm runs outside the checkout.
+  configuration, and npm runs outside the checkout. The same holds for the job that
+  reads the server image matrix for the image publishers. A publisher passes matrix
+  values to its shell only through environment variables, and the image publisher
+  refuses any image other than the server images of `.github/release-matrix.json` and
+  the service images listed in `tools/mise_tasks/docker_task.py`.
 - **The required Core team review** of those directories decides who can change the
   release process.
 - **Two CI checks** support that review; they do not replace it.
   `tools/ci/check_public_tree.py` refuses files that Python, mise or npm would load by name
   from the repository root, and hidden files in those directories.
   `tools/ci/check_release_contract.py` allows environments, secrets and write permissions
-  only in the jobs it lists, and refuses common mistakes in the release steps. It does not
-  recognize every edit that weakens them, so review release changes in full.
+  only in the jobs it lists. It fixes each publisher's condition, its single checkout of
+  the release commit, its job and step variables, and the actions it may use. In a
+  publisher it refuses inherited variables, a `working-directory` other than the runner's
+  temporary directory, containers, a step-level shell or a default shell other than
+  `bash`, and expressions other than the release identity in a shell. It also refuses
+  common mistakes in the release steps, such as a literal `git` command or a write to
+  `GITHUB_ENV` or `GITHUB_PATH`, but it reads shell scripts only as text: a rewritten
+  command such as `cd`, `bash` or an indirect variable name gets past it. Review release
+  changes in full.
 
 GHCR images, the Helm chart and release assets use the repository token, which is not
 tied to an environment. For them, write access to the repository is the boundary.
