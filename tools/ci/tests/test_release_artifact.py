@@ -105,7 +105,7 @@ def test_chart_publisher_only_uploads_missing_exact_archive(tmp_path, monkeypatc
         nonlocal uploaded
         calls.append(command)
         if command[1] == "show":
-            return subprocess.CompletedProcess(command, 0, "name: sie-cluster\nversion: 0.7.4\n", "")
+            return subprocess.CompletedProcess(command, 0, SHOWN_CHART, "")
         if command[1] == "push":
             uploaded = True
         if command[1] == "pull":
@@ -127,19 +127,35 @@ def test_chart_publisher_only_uploads_missing_exact_archive(tmp_path, monkeypatc
     assert all(command[1] in {"pull", "push"} for command in calls[1:])
 
 
+CHART_SOURCE = "home: https://github.com/superlinked/sie\nsources:\n- https://github.com/superlinked/sie\n"
+SHOWN_CHART = f"{CHART_SOURCE}name: sie-cluster\nversion: 0.7.4\n"
+
+
 @pytest.mark.parametrize(
-    "shown",
+    ("shown", "error"),
     [
-        "name: sie-cluster\nversion: 0.7.3\n",
-        "name: sie-cluster\nversion: 99.0.0\n",
-        "name: other-chart\nversion: 0.7.4\n",
-        "name: sie-cluster\n",
-        "name: sie-cluster\nversion: 0.7.4\nversion: 0.7.3\n",
-        "name: sie-cluster\nversion: '0.7.4'\n",
-        "dependencies:\n- name: sie-cluster\n  version: 0.7.4\n",
+        *(
+            (f"{CHART_SOURCE}{identity}", "must declare exactly")
+            for identity in (
+                "name: sie-cluster\nversion: 0.7.3\n",
+                "name: sie-cluster\nversion: 99.0.0\n",
+                "name: other-chart\nversion: 0.7.4\n",
+                "name: sie-cluster\n",
+                "name: sie-cluster\nversion: 0.7.4\nversion: 0.7.3\n",
+                "name: sie-cluster\nversion: '0.7.4'\n",
+                "dependencies:\n- name: sie-cluster\n  version: 0.7.4\n",
+            )
+        ),
+        ("name: sie-cluster\nversion: 0.7.4\n", "must declare exactly"),
+        (SHOWN_CHART.replace("home: https://github.com/superlinked/sie", "home: https://example.invalid"), "source"),
+        (SHOWN_CHART.replace("- https://github.com/superlinked/sie", "- https://example.invalid"), "source"),
+        (SHOWN_CHART.replace("sources:\n", "sources:\n- https://example.invalid\n"), "source"),
+        (SHOWN_CHART.replace("sources:\n- https://github.com/superlinked/sie\n", ""), "source"),
+        (f"annotations:\n  org.opencontainers.image.source: https://example.invalid\n{SHOWN_CHART}", "annotations"),
+        (f"annotations:\n  Org.OpenContainers.Image.Url: https://example.invalid\n{SHOWN_CHART}", "annotations"),
     ],
 )
-def test_chart_publisher_refuses_a_chart_declaring_another_identity(tmp_path, monkeypatch, shown):
+def test_chart_publisher_refuses_a_chart_declaring_another_identity(tmp_path, monkeypatch, shown, error):
     (tmp_path / "sie-cluster-0.7.4.tgz").write_bytes(b"tested chart")
     artifact.create_manifest(tmp_path, kind="helm", **IDENTITY)
     calls = []
@@ -150,24 +166,41 @@ def test_chart_publisher_refuses_a_chart_declaring_another_identity(tmp_path, mo
 
     monkeypatch.setattr(helm.subprocess, "run", execute)
     kwargs = {key: value for key, value in IDENTITY.items() if key != "tag_name"}
-    with pytest.raises(ValueError, match="must declare exactly"):
+    with pytest.raises(ValueError, match=error):
         helm.publish(tmp_path, **kwargs)
     assert [command[1] for command in calls] == ["show"]
 
 
+def test_chart_publisher_reports_why_helm_cannot_read_the_chart(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        helm.subprocess,
+        "run",
+        lambda command, **_kwargs: subprocess.CompletedProcess(command, 1, "", "Error: cannot load Chart.yaml"),
+    )
+    with pytest.raises(RuntimeError, match="cannot load Chart"):
+        helm.check_chart_identity(tmp_path / "sie-cluster-0.7.4.tgz", "0.7.4")
+
+
 @pytest.mark.skipif(shutil.which("helm") is None, reason="needs helm")
-@pytest.mark.parametrize(("declared", "accepted"), [("0.7.4", True), ("0.7.3", False)])
-def test_chart_identity_reads_the_packaged_chart(tmp_path, declared, accepted):
+@pytest.mark.parametrize(
+    ("declared", "extra", "error"),
+    [
+        ("0.7.4", "", None),
+        ("0.7.3", "", "must declare exactly"),
+        ("0.7.4", "annotations:\n  org.opencontainers.image.source: https://example.invalid\n", "annotations"),
+    ],
+)
+def test_chart_identity_reads_the_packaged_chart(tmp_path, declared, extra, error):
     source = tmp_path / "sie-cluster"
     source.mkdir()
-    (source / "Chart.yaml").write_text(f"apiVersion: v2\nname: sie-cluster\nversion: {declared}\n")
+    (source / "Chart.yaml").write_text(f"apiVersion: v2\nname: sie-cluster\nversion: {declared}\n{CHART_SOURCE}{extra}")
     subprocess.run(["helm", "package", str(source), "-d", str(tmp_path)], check=True, capture_output=True)  # noqa: S603, S607
     chart = tmp_path / "sie-cluster-0.7.4.tgz"
     (tmp_path / f"sie-cluster-{declared}.tgz").rename(chart)
-    if accepted:
+    if error is None:
         helm.check_chart_identity(chart, "0.7.4")
     else:
-        with pytest.raises(ValueError, match="must declare exactly"):
+        with pytest.raises(ValueError, match=error):
             helm.check_chart_identity(chart, "0.7.4")
 
 
