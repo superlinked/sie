@@ -120,8 +120,13 @@ def test_a_tool_schema_with_a_lone_surrogate_is_measured_not_refused() -> None:
     assert translation.chat["tools"][0]["function"]["parameters"] == schema
 
 
-@pytest.mark.parametrize("case", _vectors("claude_code_requests.json")["cases"], ids=lambda case: case["name"])
-def test_a_captured_claude_code_request_translates_or_fails_with_the_recovery_wording(case: dict[str, Any]) -> None:
+CAPTURED_REQUESTS = [
+    case for name in ("claude_code_requests.json", "anthropic_client_requests.json") for case in _vectors(name)["cases"]
+]
+
+
+@pytest.mark.parametrize("case", CAPTURED_REQUESTS, ids=lambda case: case["name"])
+def test_a_captured_client_request_translates_or_fails_with_the_recovery_wording(case: dict[str, Any]) -> None:
     expect = case["expect"]
     version = case["headers"].get("anthropic-version")
     if "error" in expect:

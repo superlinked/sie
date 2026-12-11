@@ -425,6 +425,18 @@
       "anthropic_version": "2026-10-21",
       "body": {"model": "m", "max_tokens": 16, "stop_sequences": ["END"], "thinking": {"type": "adaptive"}, "messages": [{"role": "user", "content": "x"}]},
       "chat": {"model": "m", "messages": [{"role": "user", "content": "x"}], "max_tokens": 16, "stop": ["END"], "stream": false, "include_reasoning": true}
+    },
+    {
+      "name": "sampling on an explicit 2023-06-01",
+      "anthropic_version": "2023-06-01",
+      "body": {"model": "m", "max_tokens": 16, "temperature": 0.5, "top_p": 0.9, "top_k": 40, "messages": [{"role": "user", "content": "x"}]},
+      "chat": {"model": "m", "messages": [{"role": "user", "content": "x"}], "max_tokens": 16, "temperature": 0.5, "top_p": 0.9, "top_k": 40, "stream": false, "include_reasoning": false}
+    },
+    {
+      "name": "null sampling on 2026-10-21 is absent",
+      "anthropic_version": "2026-10-21",
+      "body": {"model": "m", "max_tokens": 16, "temperature": null, "top_p": null, "top_k": null, "messages": [{"role": "user", "content": "x"}]},
+      "chat": {"model": "m", "messages": [{"role": "user", "content": "x"}], "max_tokens": 16, "stream": false, "include_reasoning": false}
     }
   ],
   "rejected": [
@@ -441,9 +453,12 @@
     {"name": "context management", "body": {"model": "m", "max_tokens": 1, "context_management": {"edits": []}, "messages": [{"role": "user", "content": "x"}]}, "message": "context_management: Extra inputs are not permitted (Claude Code: set CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1)"},
     {"name": "unsupported anthropic-version", "anthropic_version": "2024-01-01", "body": {"model": "m", "max_tokens": 1, "messages": [{"role": "user", "content": "x"}]}, "message": "anthropic-version: only 2023-06-01 and 2026-10-21 are supported"},
     {"name": "later anthropic-version", "anthropic_version": "2027-01-01", "body": {"model": "m", "max_tokens": 1, "messages": [{"role": "user", "content": "x"}]}, "message": "anthropic-version: only 2023-06-01 and 2026-10-21 are supported"},
+    {"name": "empty anthropic-version", "anthropic_version": "", "body": {"model": "m", "max_tokens": 1, "messages": [{"role": "user", "content": "x"}]}, "message": "anthropic-version: only 2023-06-01 and 2026-10-21 are supported"},
     {"name": "temperature on 2026-10-21", "anthropic_version": "2026-10-21", "body": {"model": "m", "max_tokens": 1, "temperature": 1, "messages": [{"role": "user", "content": "x"}]}, "message": "temperature: Extra inputs are not permitted (removed in anthropic-version 2026-10-21, still accepted on 2023-06-01)"},
     {"name": "top_p on 2026-10-21", "anthropic_version": "2026-10-21", "body": {"model": "m", "max_tokens": 1, "top_p": 0.9, "messages": [{"role": "user", "content": "x"}]}, "message": "top_p: Extra inputs are not permitted (removed in anthropic-version 2026-10-21, still accepted on 2023-06-01)"},
     {"name": "top_k on 2026-10-21", "anthropic_version": "2026-10-21", "body": {"model": "m", "max_tokens": 1, "top_k": 40, "messages": [{"role": "user", "content": "x"}]}, "message": "top_k: Extra inputs are not permitted (removed in anthropic-version 2026-10-21, still accepted on 2023-06-01)"},
+    {"name": "several sampling fields on 2026-10-21 name temperature first", "anthropic_version": "2026-10-21", "body": {"model": "m", "max_tokens": 1, "top_k": 40, "top_p": 0.9, "temperature": 1, "messages": [{"role": "user", "content": "x"}]}, "message": "temperature: Extra inputs are not permitted (removed in anthropic-version 2026-10-21, still accepted on 2023-06-01)"},
+    {"name": "top_p before top_k on 2026-10-21", "anthropic_version": "2026-10-21", "body": {"model": "m", "max_tokens": 1, "top_k": 40, "top_p": 0.9, "messages": [{"role": "user", "content": "x"}]}, "message": "top_p: Extra inputs are not permitted (removed in anthropic-version 2026-10-21, still accepted on 2023-06-01)"},
     {"name": "document in an assistant message on 2026-10-21", "anthropic_version": "2026-10-21", "body": {"model": "m", "max_tokens": 1, "messages": [{"role": "user", "content": "x"}, {"role": "assistant", "content": [{"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "x"}}]}, {"role": "user", "content": "y"}]}, "message": "messages.1.content.0.document: content blocks of type 'document' are not supported here"},
     {"name": "citations on user text on 2026-10-21", "anthropic_version": "2026-10-21", "body": {"model": "m", "max_tokens": 1, "messages": [{"role": "user", "content": [{"type": "text", "text": "x", "citations": [{"type": "char_location", "cited_text": "x", "document_index": 0, "start_char_index": 0, "end_char_index": 1}]}]}]}, "message": "messages.0.content.0.text.citations: citations are not supported"},
     {"name": "mid-conversation system turn", "body": {"model": "m", "max_tokens": 1, "messages": [{"role": "user", "content": "x"}, {"role": "system", "content": "context"}]}, "message": "messages.1.role: role \"system\" is not supported in messages; use the top-level system parameter"},

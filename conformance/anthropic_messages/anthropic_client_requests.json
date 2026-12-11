@@ -1,0 +1,71 @@
+{
+  "clients": {"python": "anthropic 2.20.0 (PyPI)", "typescript": "@anthropic-ai/sdk 1.20.0 (npm)"},
+  "recorded": "11/12/2026, default client settings against a local stub that answered canned Messages replies. No model was called",
+  "scrubbed": "the credential is a placeholder. Host, connection, length, encoding and platform headers are left out",
+  "cases": [
+    {
+      "name": "python_create",
+      "client": "python",
+      "path": "/v1/messages",
+      "headers": {"anthropic-version": "2026-10-21", "authorization": "Bearer (key)", "content-type": "application/json", "accept": "application/json", "user-agent": "Anthropic/Python 2.20.0", "x-stainless-lang": "python", "x-stainless-package-version": "2.20.0", "x-stainless-retry-count": "0", "x-stainless-timeout": "600", "x-stainless-read-timeout": "600", "x-stainless-async": "false"},
+      "body": {"max_tokens": 64, "messages": [{"role": "user", "content": "Reply with a word."}], "model": "org/model"},
+      "expect": {"chat": {"roles": ["user"], "stream": false, "max_tokens": 64, "include_reasoning": false, "tool_count": 0}}
+    },
+    {
+      "name": "python_stream",
+      "client": "python",
+      "path": "/v1/messages",
+      "headers": {"anthropic-version": "2026-10-21", "authorization": "Bearer (key)", "content-type": "application/json", "accept": "application/json", "user-agent": "Anthropic/Python 2.20.0", "x-stainless-lang": "python", "x-stainless-package-version": "2.20.0", "x-stainless-retry-count": "0", "x-stainless-timeout": "NOT_GIVEN", "x-stainless-read-timeout": "600", "x-stainless-async": "false", "x-stainless-helper-method": "stream", "x-stainless-stream-helper": "messages"},
+      "body": {"max_tokens": 64, "messages": [{"role": "user", "content": "Reply with a word."}], "model": "org/model", "stream": true},
+      "expect": {"chat": {"roles": ["user"], "stream": true, "max_tokens": 64, "include_reasoning": false, "tool_count": 0}}
+    },
+    {
+      "name": "python_stream_tool_turn_with_thinking",
+      "client": "python",
+      "path": "/v1/messages",
+      "headers": {"anthropic-version": "2026-10-21", "authorization": "Bearer (key)", "content-type": "application/json", "accept": "application/json", "user-agent": "Anthropic/Python 2.20.0", "x-stainless-lang": "python", "x-stainless-package-version": "2.20.0", "x-stainless-retry-count": "0", "x-stainless-timeout": "NOT_GIVEN", "x-stainless-read-timeout": "600", "x-stainless-async": "false", "x-stainless-helper-method": "stream", "x-stainless-stream-helper": "messages"},
+      "body": {"max_tokens": 64, "messages": [{"role": "user", "content": "What is the weather in Paris?"}], "model": "org/model", "tools": [{"name": "get_weather", "description": "Current weather for a city.", "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}], "thinking": {"type": "adaptive"}, "stream": true},
+      "expect": {"chat": {"roles": ["user"], "stream": true, "max_tokens": 64, "include_reasoning": true, "tool_count": 1}}
+    },
+    {
+      "name": "python_tool_result_replays_the_turn",
+      "client": "python",
+      "path": "/v1/messages",
+      "headers": {"anthropic-version": "2026-10-21", "authorization": "Bearer (key)", "content-type": "application/json", "accept": "application/json", "user-agent": "Anthropic/Python 2.20.0", "x-stainless-lang": "python", "x-stainless-package-version": "2.20.0", "x-stainless-retry-count": "0", "x-stainless-timeout": "600", "x-stainless-read-timeout": "600", "x-stainless-async": "false"},
+      "body": {"max_tokens": 64, "messages": [{"role": "user", "content": "What is the weather in Paris?"}, {"role": "assistant", "content": [{"signature": "sie-unsigned", "thinking": "Call the tool.", "type": "thinking"}, {"id": "call_1", "input": {"city": "Paris"}, "name": "get_weather", "type": "tool_use"}]}, {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "18 C, clear"}]}], "model": "org/model", "tools": [{"name": "get_weather", "description": "Current weather for a city.", "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}]},
+      "expect": {"chat": {"roles": ["user", "assistant", "tool"], "stream": false, "max_tokens": 64, "include_reasoning": false, "tool_count": 1}}
+    },
+    {
+      "name": "typescript_create",
+      "client": "typescript",
+      "path": "/v1/messages",
+      "headers": {"anthropic-version": "2026-10-21", "authorization": "Bearer (key)", "content-type": "application/json", "accept": "application/json", "user-agent": "Anthropic/JS 1.20.0", "x-stainless-lang": "js", "x-stainless-package-version": "1.20.0", "x-stainless-retry-count": "0", "x-stainless-timeout": "600"},
+      "body": {"model": "org/model", "max_tokens": 64, "messages": [{"role": "user", "content": "Reply with a word."}]},
+      "expect": {"chat": {"roles": ["user"], "stream": false, "max_tokens": 64, "include_reasoning": false, "tool_count": 0}}
+    },
+    {
+      "name": "typescript_stream",
+      "client": "typescript",
+      "path": "/v1/messages",
+      "headers": {"anthropic-version": "2026-10-21", "authorization": "Bearer (key)", "content-type": "application/json", "accept": "application/json", "user-agent": "Anthropic/JS 1.20.0", "x-stainless-lang": "js", "x-stainless-package-version": "1.20.0", "x-stainless-retry-count": "0", "x-stainless-timeout": "600", "x-stainless-helper-method": "stream"},
+      "body": {"model": "org/model", "max_tokens": 64, "messages": [{"role": "user", "content": "Reply with a word."}], "stream": true},
+      "expect": {"chat": {"roles": ["user"], "stream": true, "max_tokens": 64, "include_reasoning": false, "tool_count": 0}}
+    },
+    {
+      "name": "typescript_stream_tool_turn_with_thinking",
+      "client": "typescript",
+      "path": "/v1/messages",
+      "headers": {"anthropic-version": "2026-10-21", "authorization": "Bearer (key)", "content-type": "application/json", "accept": "application/json", "user-agent": "Anthropic/JS 1.20.0", "x-stainless-lang": "js", "x-stainless-package-version": "1.20.0", "x-stainless-retry-count": "0", "x-stainless-timeout": "600", "x-stainless-helper-method": "stream"},
+      "body": {"model": "org/model", "max_tokens": 64, "tools": [{"name": "get_weather", "description": "Current weather for a city.", "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}], "thinking": {"type": "adaptive"}, "messages": [{"role": "user", "content": "What is the weather in Paris?"}], "stream": true},
+      "expect": {"chat": {"roles": ["user"], "stream": true, "max_tokens": 64, "include_reasoning": true, "tool_count": 1}}
+    },
+    {
+      "name": "typescript_tool_result_replays_the_turn",
+      "client": "typescript",
+      "path": "/v1/messages",
+      "headers": {"anthropic-version": "2026-10-21", "authorization": "Bearer (key)", "content-type": "application/json", "accept": "application/json", "user-agent": "Anthropic/JS 1.20.0", "x-stainless-lang": "js", "x-stainless-package-version": "1.20.0", "x-stainless-retry-count": "0", "x-stainless-timeout": "600"},
+      "body": {"model": "org/model", "max_tokens": 64, "tools": [{"name": "get_weather", "description": "Current weather for a city.", "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}], "messages": [{"role": "user", "content": "What is the weather in Paris?"}, {"role": "assistant", "content": [{"type": "thinking", "thinking": "Call the tool.", "signature": "sie-unsigned"}, {"type": "tool_use", "id": "call_1", "name": "get_weather", "input": {"city": "Paris"}}]}, {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "18 C, clear"}]}]},
+      "expect": {"chat": {"roles": ["user", "assistant", "tool"], "stream": false, "max_tokens": 64, "include_reasoning": false, "tool_count": 1}}
+    }
+  ]
+}

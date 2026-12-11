@@ -128,11 +128,18 @@ fn request_vectors_translate_onto_the_chat_body() {
 }
 
 #[test]
-fn every_captured_claude_code_request_translates_or_fails_with_the_recovery_wording() {
-    let fixture = vectors("claude_code_requests.json");
-    let cases = fixture["cases"].as_array().unwrap();
-    assert!(!cases.is_empty());
-    for case in cases {
+fn every_captured_client_request_translates_or_fails_with_the_recovery_wording() {
+    let fixtures = [
+        vectors("claude_code_requests.json"),
+        vectors("anthropic_client_requests.json"),
+    ];
+    for fixture in &fixtures {
+        assert!(!fixture["cases"].as_array().unwrap().is_empty());
+    }
+    for case in fixtures
+        .iter()
+        .flat_map(|fixture| fixture["cases"].as_array().unwrap())
+    {
         let name = case["name"].as_str().unwrap();
         let version = case["headers"]["anthropic-version"].as_str();
         let expect = &case["expect"];
@@ -764,16 +771,28 @@ async fn a_buffered_message_is_served_by_the_chat_route() {
 
 #[tokio::test]
 async fn a_streamed_message_is_served_by_the_chat_route() {
+    assert_a_streamed_message_is_served("2023-06-01").await;
+}
+
+#[tokio::test]
+async fn a_streamed_message_on_the_current_anthropic_version_is_the_same_stream() {
+    assert_a_streamed_message_is_served("2026-10-21").await;
+}
+
+async fn assert_a_streamed_message_is_served(anthropic_version: &str) {
     let gateway = chat_gateway(&[HYBRID_GENERATE_MODEL], &["acme/chat"]).await;
     let response = proxy_messages(
         State(Arc::clone(&gateway.state)),
-        messages_request(json!({
-            "model": "acme/chat",
-            "max_tokens": 16,
-            "stream": true,
-            "thinking": {"type": "adaptive"},
-            "messages": [{"role": "user", "content": "hi"}],
-        })),
+        versioned_request(
+            json!({
+                "model": "acme/chat",
+                "max_tokens": 16,
+                "stream": true,
+                "thinking": {"type": "adaptive"},
+                "messages": [{"role": "user", "content": "hi"}],
+            }),
+            anthropic_version,
+        ),
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
