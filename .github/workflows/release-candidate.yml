@@ -1,54 +1,27 @@
 name: Release candidate
 
 on:
+  # The release PR. Its branch is pushed here, so the run tests the PR's head commit.
+  push:
+    branches: [release-please--branches--main]
+  # Any other PR, when it receives the release-candidate label.
   pull_request:
-    paths:
-      - .github/workflows/release*.yml
-      - .github/workflows/publish-*.yml
-      - .github/actions/**
-      - .github/release-matrix.json
-      - .dockerignore
-      - .release-please-manifest.json
-      - release-please-config.json
-      - mise.toml
-      - pyproject.toml
-      - uv.lock
-      - package.json
-      - pnpm-lock.yaml
-      - pnpm-workspace.yaml
-      - Cargo.toml
-      - Cargo.lock
-      - tools/ci/**
-      - tools/mise_tasks/docker*
-      - tools/mise_tasks/helm*
-      - packages/**/Dockerfile*
-      - packages/**/pyproject.toml
-      - packages/**/package.json
-      - packages/**/Cargo.toml
-      - packages/**/Cargo.lock
-      - packages/sie_audio_prep/**
-      - packages/sie_server_rust/**
-      - packages/sie_telemetry/**
-      - packages/sie_server/bundle-locks/**
-      - packages/sie_server/bundles/**
-      - packages/sie_server/models/**
-      - packages/sie_server/src/sie_server/adapters/sglang/**
-      - packages/sie_server/src/sie_server/adapters/sglang_vision_extract/**
-      - conformance/engine-flags/**
-      - integrations/**/pyproject.toml
-      - integrations/**/package.json
-      - deploy/helm/**
+    types: [labeled]
+  schedule:
+    - cron: "17 1 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-candidate-${{ github.event.pull_request.number || github.ref }}
+  # The label is part of the group, so another label cannot cancel a running candidate.
+  group: release-candidate-${{ github.event.pull_request.number || github.ref }}-${{ github.event.label.name }}
   cancel-in-progress: true
 
 jobs:
   prepare:
+    if: ${{ github.event_name != 'pull_request' || github.event.label.name == 'release-candidate' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -140,7 +113,8 @@ jobs:
   complete:
     name: Release candidate / Complete
     needs: [prepare, python, npm, docker, audio, helm, native]
-    if: ${{ always() }}
+    # prepare is skipped only for a label that does not ask for a candidate.
+    if: ${{ always() && needs.prepare.result != 'skipped' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
