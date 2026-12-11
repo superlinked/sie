@@ -382,8 +382,9 @@ decide what is published:
   `tools/ci/check_release_contract.py` allows environments, secrets and write permissions
   only in the jobs it lists. It fixes each publisher's condition, its single checkout of
   the release commit, its job and step variables, and the actions it may use. In a
-  publisher it refuses inherited variables, a `working-directory`, containers, a chosen
-  shell, and expressions other than the release identity in a shell. It also refuses
+  publisher it refuses inherited variables, a `working-directory` other than the runner's
+  temporary directory, containers, a step-level shell or a default shell other than
+  `bash`, and expressions other than the release identity in a shell. It also refuses
   common mistakes in the release steps, such as a literal `git` command or a write to
   `GITHUB_ENV` or `GITHUB_PATH`, but it reads shell scripts only as text: a rewritten
   command such as `cd`, `bash` or an indirect variable name gets past it. Review release

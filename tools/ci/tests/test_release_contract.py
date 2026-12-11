@@ -1002,6 +1002,11 @@ def new_job(body):
                     "          install: false\n          cache: false\n        env:\n"
                     "          MISE_NO_CONFIG: '0'\n          # MISE_NO_CONFIG: '1'\n",
                 ),
+                (
+                    "expression-env",
+                    "          install: false\n          cache: false\n        env: ${{ fromJSON(inputs.version) }}\n",
+                ),
+                ("list-env", "          install: false\n          cache: false\n        env: [MISE_NO_CONFIG]\n"),
             )
         ),
         pytest.param(

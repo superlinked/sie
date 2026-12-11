@@ -491,13 +491,10 @@ def publisher_step_errors(path: str, job_name: str) -> list[str]:
         values = re.findall(r"\$\{\{(.*?)\}\}", script, re.DOTALL)
         if script.count("${{") != len(values) or any(value.strip() not in SHELL_VALUES for value in values):
             errors.append(f"{path}:{job_name} must pass values other than the release identity to a shell through env")
-        if action == "jdx/mise-action" and not re.fullmatch(
-            r"[0-9a-f]{64}", str((step.get("with") or {}).get("sha256", ""))
-        ):
+        inputs, env = (value if isinstance(value, dict) else {} for value in (step.get("with"), step.get("env")))
+        if action == "jdx/mise-action" and not re.fullmatch(r"[0-9a-f]{64}", str(inputs.get("sha256", ""))):
             errors.append(f"{path}:{job_name} must check each mise binary against a pinned SHA-256")
-        if action == "jdx/mise-action" and (
-            (step.get("env") or {}).get("MISE_NO_CONFIG") != "1" or (step.get("with") or {}).get("install") is not False
-        ):
+        if action == "jdx/mise-action" and (env.get("MISE_NO_CONFIG") != "1" or inputs.get("install") is not False):
             errors.append(f"{path}:{job_name} must not let any mise step read configuration from the checkout")
     return errors
 
