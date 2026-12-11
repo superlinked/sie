@@ -182,7 +182,17 @@ PUBLISHER_ENV = {"RELEASE_VERSION", "RELEASE_TAG", "RELEASE_SHA", "PUBLIC_RELEAS
 SHELL_VALUES = {
     f"{context}.{name}" for context in ("inputs", "needs.prepare.outputs") for name in ("version", "sha", "tag_name")
 } | {"github.run_id"}
-LOADER_VARIABLE = re.compile(r"(?i)BASH_ENV|ENV|PYTHON\w*|LD_\w+|DYLD_\w+|NODE_\w+|NPM_CONFIG_\w+|PERL5\w*|RUBY\w*")
+STEP_ENV = PUBLISHER_ENV | {"GH_TOKEN", "IMAGE", "MISE_NO_CONFIG", "AUDIO_WHEEL_FILENAME"}
+# Owner and repository names are not case-sensitive.
+PUBLISHER_ACTIONS = {
+    "./.github/actions/download-release-artifact",
+    "actions/checkout",
+    "actions/setup-node",
+    "docker/login-action",
+    "docker/setup-buildx-action",
+    "jdx/mise-action",
+    "pypa/gh-action-pypi-publish",
+}
 RELEASE_APP_JOBS = {"release-please", "release-pr-update"}
 # Every job that may use an environment or write permission; no other job in any workflow may.
 JOB_AUTHORITY: dict[tuple[str, str], tuple[str | None, list[str]]] = {
@@ -414,9 +424,10 @@ def publisher_code_errors(name: str, text: str) -> list[str]:
     other = r"python[\d.]* (?!tools/(ci|mise_tasks)/)|mise (?!--no-config )|uvx? "
     if re.search(rf"(^\s*|run: | -- |[;&|(]\s*)({other})", text, re.MULTILINE):
         errors.append(f"{name} must run Python only as a script from tools/ci or tools/mise_tasks, without uv")
-    if "uses: jdx/mise-action@" in text and ("MISE_NO_CONFIG: '1'" not in text or "install: false" not in text):
+    mise = re.search(r"uses: jdx/mise-action@", text, re.IGNORECASE)
+    if mise and ("MISE_NO_CONFIG: '1'" not in text or "install: false" not in text):
         errors.append(f"{name} must not read mise configuration from the checkout")
-    if "uses: jdx/mise-action@" in text and not re.search(r"^\s+sha256: [0-9a-f]{64}$", text, re.MULTILINE):
+    if mise and not re.search(r"^\s+sha256: [0-9a-f]{64}$", text, re.MULTILINE):
         errors.append(f"{name} must check the mise binary against a pinned SHA-256")
     return errors
 
@@ -443,8 +454,10 @@ def release_job_errors(path: str, job_name: str, workflow: dict[str, Any], job: 
             continue
         if step.get("working-directory", "${{ runner.temp }}") != "${{ runner.temp }}":
             errors.append(f"{path}:{job_name} may change directory only to the runner's temporary directory")
-        if any(LOADER_VARIABLE.fullmatch(str(name)) for name in step.get("env") or {}):
-            errors.append(f"{path}:{job_name} must not set a variable that loads code")
+        if not isinstance(step.get("env", {}), dict) or set(step.get("env") or {}) - STEP_ENV:
+            errors.append(f"{path}:{job_name} may set only the listed release variables in a step")
+        if "shell" in step or re.search(r"GITHUB_(ENV|PATH)", str(step.get("run", "")), re.IGNORECASE):
+            errors.append(f"{path}:{job_name} must not choose a shell or change later steps' environment")
     return errors
 
 
@@ -456,24 +469,29 @@ def publisher_step_errors(path: str, job_name: str) -> list[str]:
     workflow, job = found
     errors = release_job_errors(path, job_name, workflow, job)
     steps = [step for step in job.get("steps") or [] if isinstance(step, dict)] or [{}]
+    actions = [str(step.get("uses", "")).partition("@")[0].lower() for step in steps]
     sha = "${{ needs.prepare.outputs.sha }}" if path == RELEASE_WORKFLOW else "${{ inputs.sha }}"
     checkout = steps[0]
     if (
         set(checkout) != {"uses", "with"}
-        or not str(checkout["uses"]).startswith("actions/checkout@")
+        or actions[0] != "actions/checkout"
         or {**checkout["with"], "fetch-depth": 1} != {"ref": sha, "persist-credentials": False, "fetch-depth": 1}
     ):
         errors.append(f"{path}:{job_name} must first check out exactly the release commit")
-    if any(str(step.get("uses", "")).startswith("actions/checkout@") for step in steps[1:]):
+    if "actions/checkout" in actions[1:]:
         errors.append(f"{path}:{job_name} must check out only once")
+    if {action for action in actions if action} - PUBLISHER_ACTIONS:
+        errors.append(f"{path}:{job_name} may use only the listed actions")
+    if any(re.search(r"\bgit\b", str(step.get("run", ""))) for step in steps):
+        errors.append(f"{path}:{job_name} must not run git, which could replace the checked-out tree")
     if not isinstance(job.get("env", {}), dict) or set(job.get("env") or {}) - PUBLISHER_ENV:
         errors.append(f"{path}:{job_name} may set only the release identity for every step")
-    for step in steps:
+    for step, action in zip(steps, actions, strict=True):
         script = str(step.get("run", ""))
         values = re.findall(r"\$\{\{(.*?)\}\}", script, re.DOTALL)
         if script.count("${{") != len(values) or any(value.strip() not in SHELL_VALUES for value in values):
             errors.append(f"{path}:{job_name} must pass values other than the release identity to a shell through env")
-        if str(step.get("uses", "")).startswith("jdx/mise-action@") and not re.fullmatch(
+        if action == "jdx/mise-action" and not re.fullmatch(
             r"[0-9a-f]{64}", str((step.get("with") or {}).get("sha256", ""))
         ):
             errors.append(f"{path}:{job_name} must check each mise binary against a pinned SHA-256")

@@ -708,6 +708,7 @@ PYPI_STEPS = re.split(
 )
 PYPI_GUARD, PYPI_DOWNLOAD = PYPI_STEPS[2:4]
 APP_KEY = "${{ secrets.PUBLIC_RELEASE_APP_PRIVATE_KEY }}"
+PUBLISH_STEP = "      - name: Publish and verify the same chart bytes"
 
 
 def new_job(body):
@@ -896,6 +897,32 @@ def new_job(body):
             id="prepare-runner",
         ),
         pytest.param(PUBLISH_HELM, "          sha256: ", "          # sha256: ", id="mise-checksum"),
+        *(
+            pytest.param(PUBLISH_HELM, PUBLISH_STEP, f"{extra}{PUBLISH_STEP}", id=f"publisher-{name}")
+            for name, extra in (
+                ("expression-env", "      - run: 'true'\n        env: ${{ fromJSON(inputs.version) }}\n"),
+                ("path-env", "      - run: 'true'\n        env:\n          PATH: packages/bin\n"),
+                ("github-env", '      - run: echo PYTHONPATH=packages >> "$GITHUB_ENV"\n'),
+                ("github-path", '      - run: echo "$PWD/packages" >> "$GITHUB_PATH"\n'),
+                ("shell", "      - run: 'true'\n        shell: bash --rcfile packages/x.sh -i {0}\n"),
+                ("git", "      - run: git fetch --depth=1 origin main && git checkout FETCH_HEAD\n"),
+                (
+                    "upper-checkout",
+                    "      - uses: Actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd\n"
+                    "        with:\n          ref: main\n",
+                ),
+                (
+                    "upper-mise",
+                    "      - uses: JDX/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac\n"
+                    "        with:\n          version: 2026.7.11\n",
+                ),
+                (
+                    "github-script",
+                    "      - uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea\n"
+                    "        with:\n          script: console.log('x')\n",
+                ),
+            )
+        ),
         *(
             pytest.param(PUBLISH_DOCKER, '--image "$IMAGE"', f"--image '{value}'", id=f"shell-{name}")
             for name, value in (
