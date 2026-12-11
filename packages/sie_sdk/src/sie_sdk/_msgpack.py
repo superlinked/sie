@@ -108,7 +108,10 @@ def packb(value: object, *, use_bin_type: bool = True) -> bytes:
     packer = _thread_packer(use_bin_type)
     try:
         packed = packer.pack(value)
-    except Exception:
+    except BaseException:
+        # Evict on any failure — including KeyboardInterrupt mid-pack, after
+        # which the native buffer may retain an oversized allocation the
+        # next small pack would otherwise inherit (#1199 review).
         _packers_local.packers.pop(use_bin_type, None)
         raise
     if len(packed) > _PACKER_EVICT_BYTES:

@@ -98,6 +98,21 @@ def test_packb_evicts_packer_after_an_oversized_result() -> None:
     assert True in _msgpack_module._packers_local.packers
 
 
+def test_packb_evicts_packer_on_keyboard_interrupt(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A Ctrl+C mid-pack skips ``except Exception``; eviction must cover
+    # BaseException too or the oversized buffer survives into later packs.
+    class ExplodingPacker:
+        def pack(self, value: object) -> bytes:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(_msgpack_module, "_thread_packer", lambda use_bin_type: ExplodingPacker())
+    _msgpack_module._packers_local.packers = {True: ExplodingPacker()}
+
+    with pytest.raises(KeyboardInterrupt):
+        packb({"a": 1})
+    assert True not in _msgpack_module._packers_local.packers
+
+
 @pytest.mark.parametrize(
     "sentinel",
     [
