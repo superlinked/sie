@@ -984,6 +984,26 @@ def new_job(body):
             "      - name: Publish and verify the same chart bytes",
             id="second-mise-unpinned",
         ),
+        *(
+            pytest.param(
+                PUBLISH_HELM,
+                PUBLISH_STEP,
+                "      - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2\n"
+                "        with:\n          version: 2026.7.11\n"
+                "          sha256: d31578a16ae2708385249b439c95533068e04b9507a118e905aa6768905671fc\n"
+                f"{extra}{PUBLISH_STEP}",
+                id=f"second-mise-{name}",
+            )
+            for name, extra in (
+                ("reads-config", "          install: false\n          cache: false\n"),
+                ("installs", "          cache: false\n        env:\n          MISE_NO_CONFIG: '1'\n"),
+                (
+                    "commented-config",
+                    "          install: false\n          cache: false\n        env:\n"
+                    "          MISE_NO_CONFIG: '0'\n          # MISE_NO_CONFIG: '1'\n",
+                ),
+            )
+        ),
         pytest.param(
             RELEASE,
             "    timeout-minutes: 10\n    outputs:\n      sha:",

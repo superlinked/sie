@@ -382,10 +382,12 @@ decide what is published:
   `tools/ci/check_release_contract.py` allows environments, secrets and write permissions
   only in the jobs it lists. It fixes each publisher's condition, its single checkout of
   the release commit, its job and step variables, and the actions it may use. In a
-  publisher it refuses inherited variables, working directories, containers, a chosen
-  shell, writes to `GITHUB_ENV` or `GITHUB_PATH`, `git` commands and expressions other
-  than the release identity in a shell, and common mistakes in the release steps. It does not
-  recognize every edit that weakens them, so review release changes in full.
+  publisher it refuses inherited variables, a `working-directory`, containers, a chosen
+  shell, and expressions other than the release identity in a shell. It also refuses
+  common mistakes in the release steps, such as a literal `git` command or a write to
+  `GITHUB_ENV` or `GITHUB_PATH`, but it reads shell scripts only as text: a rewritten
+  command such as `cd`, `bash` or an indirect variable name gets past it. Review release
+  changes in full.
 
 GHCR images, the Helm chart and release assets use the repository token, which is not
 tied to an environment. For them, write access to the repository is the boundary.

@@ -495,6 +495,10 @@ def publisher_step_errors(path: str, job_name: str) -> list[str]:
             r"[0-9a-f]{64}", str((step.get("with") or {}).get("sha256", ""))
         ):
             errors.append(f"{path}:{job_name} must check each mise binary against a pinned SHA-256")
+        if action == "jdx/mise-action" and (
+            (step.get("env") or {}).get("MISE_NO_CONFIG") != "1" or (step.get("with") or {}).get("install") is not False
+        ):
+            errors.append(f"{path}:{job_name} must not let any mise step read configuration from the checkout")
     return errors
 
 
