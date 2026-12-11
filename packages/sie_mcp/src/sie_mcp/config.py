@@ -223,7 +223,8 @@ class MCPConfig:
         # route each tool to its own lane (docling on l4, generation on rtx6000, ...).
         gpu = os.getenv("SIE_MCP_GPU") or None
         return cls(
-            sie_base_url=os.getenv("SIE_BASE_URL", _DEFAULT_BASE_URL),
+            # Treat an empty/whitespace override as unset so the client keeps a real URL.
+            sie_base_url=(os.getenv("SIE_BASE_URL") or "").strip() or _DEFAULT_BASE_URL,
             sie_api_key=os.getenv("SIE_API_KEY") or None,
             connector_secrets=secrets,
             # Fail closed: anonymous access is opt-in only. A missing/misnamed secret
@@ -234,16 +235,17 @@ class MCPConfig:
             allowed_hosts=_parse_csv(os.getenv("SIE_MCP_ALLOWED_HOSTS", "")),
             max_document_bytes=_env_int("SIE_MCP_MAX_DOCUMENT_BYTES", default=DEFAULT_MAX_DOCUMENT_BYTES),
             max_image_bytes=_env_int("SIE_MCP_MAX_IMAGE_BYTES", default=DEFAULT_MAX_IMAGE_BYTES),
-            docling_model=os.getenv("SIE_MCP_DOCLING_MODEL", _DEFAULT_MODEL),
-            generate_model=os.getenv("SIE_MCP_GENERATE_MODEL", _DEFAULT_GENERATE_MODEL),
+            # Treat an empty/whitespace override as unset so a real model id always stands.
+            docling_model=(os.getenv("SIE_MCP_DOCLING_MODEL") or "").strip() or _DEFAULT_MODEL,
+            generate_model=(os.getenv("SIE_MCP_GENERATE_MODEL") or "").strip() or _DEFAULT_GENERATE_MODEL,
             extract_model=(os.getenv("SIE_MCP_EXTRACT_MODEL") or "").strip() or DEFAULT_EXTRACT_MODEL,
             pii_model=(os.getenv("SIE_MCP_PII_MODEL") or "").strip() or DEFAULT_PII_MODEL,
             max_output_tokens=_env_int("SIE_MCP_MAX_OUTPUT_TOKENS", default=_DEFAULT_MAX_OUTPUT_TOKENS),
             # Treat an empty/whitespace override as unset so OCR routing keeps a real model id.
             vlocr_model=(os.getenv("SIE_MCP_VLOCR_MODEL") or "").strip() or DEFAULT_VLOCR_MODEL,
-            encode_model=os.getenv("SIE_MCP_ENCODE_MODEL", _DEFAULT_ENCODE_MODEL),
-            rerank_model=os.getenv("SIE_MCP_RERANK_MODEL", _DEFAULT_RERANK_MODEL),
             # Treat an empty/whitespace override as unset so a real model id always stands.
+            encode_model=(os.getenv("SIE_MCP_ENCODE_MODEL") or "").strip() or _DEFAULT_ENCODE_MODEL,
+            rerank_model=(os.getenv("SIE_MCP_RERANK_MODEL") or "").strip() or _DEFAULT_RERANK_MODEL,
             caption_model=(os.getenv("SIE_MCP_CAPTION_MODEL") or "").strip() or _DEFAULT_CAPTION_MODEL,
             embed_model=(os.getenv("SIE_MCP_EMBED_MODEL") or "").strip() or _DEFAULT_EMBED_MODEL,
             image_labels=_parse_labels(os.getenv("SIE_MCP_IMAGE_LABELS", ""), default=_DEFAULT_IMAGE_LABELS),
