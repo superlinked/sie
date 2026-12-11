@@ -73,7 +73,9 @@ class TestPythonSwitchInterval:
         calls: list[float] = []
         monkeypatch.setattr("sie_server.app.app_factory.sys.setswitchinterval", calls.append)
 
-        for raw in ("nan", "inf", "-inf", "1e-321"):
+        # 1e300 ms is finite and positive, but its microsecond conversion
+        # overflows the setter's unsigned long: rejected by the bound.
+        for raw in ("nan", "inf", "-inf", "1e-321", "1e300"):
             monkeypatch.setenv("SIE_SWITCHINTERVAL_MS", raw)
             _apply_python_switchinterval()
             assert calls == [], raw  # setter never reached

@@ -1,3 +1,4 @@
+import ctypes
 import logging
 import math
 import os
@@ -103,6 +104,14 @@ def _apply_python_switchinterval() -> None:
     if not math.isfinite(interval_s) or interval_s <= 0:
         # Huge finite ms can overflow to inf in seconds; tiny positives
         # (e.g. 1e-321 ms) underflow to 0.0, which the setter rejects.
+        logger.warning("Ignoring out-of-range SIE_SWITCHINTERVAL_MS=%r", raw)
+        return
+    # The setter converts seconds to microseconds in an unsigned long with
+    # no range check (undefined conversion past its max, and the log would
+    # misreport the effective interval). Reject anything past that bound;
+    # the limit is platform-sized (narrower on Windows), so derive it.
+    max_us = (1 << (8 * ctypes.sizeof(ctypes.c_ulong))) - 1
+    if interval_s * 1_000_000 > max_us:
         logger.warning("Ignoring out-of-range SIE_SWITCHINTERVAL_MS=%r", raw)
         return
     try:
