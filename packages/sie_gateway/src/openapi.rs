@@ -2703,13 +2703,17 @@ pub struct ModelInfoWire {
     /// worker, otherwise `"available"` — catalogued, but not
     /// loaded yet. The first request to an `"available"` model can wait
     /// while capacity starts, answered with a retryable 503
-    /// `PROVISIONING` and `Retry-After` until a worker is ready. Remote
+    /// `PROVISIONING` and `Retry-After` until a worker is ready — or, when a
+    /// healthy local worker is present but has not loaded the model, the
+    /// original 503 `MODEL_LOADING` with `Retry-After: 5`. Remote
     /// fallback may serve the request through the remote profile instead —
     /// only for a bare (no `:` selector) default-profile model whose routing
     /// permits the `provisioning`/`model_loading` trigger, when the request
     /// neither forbids remote (`X-SIE-Remote: forbid`) nor selects a profile
     /// explicitly, and only if the remote attempt succeeds (a failed attempt
-    /// re-surfaces the original 503); it does not mean the model is
+    /// before stream output re-surfaces the original 503; a failure after
+    /// the first stream event returns HTTP 200 with an in-band error
+    /// instead); it does not mean the model is
     /// broken or slow once loaded. `loaded` is a residency indicator, not
     /// a readiness guarantee; `state` is the wire-compatible string
     /// form (sie-server distinguishes loading/unloading/failed natively;
