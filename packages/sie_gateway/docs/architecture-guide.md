@@ -120,14 +120,21 @@ classification seam, `GLiNER2ClassificationAdapter` in
 same options and score each label with its own sigmoid, as GLiFormer does. The
 profile's adapter options are read as the GLiNER2 adapter reads them: a
 `runtime` option overrides a `loadtime` one, and `default_labels` count only
-under `loadtime`, because the adapter reads them only when it loads. The
+under `loadtime`, because the adapter reads them only when it loads. Labels are
+compared after removing the surrounding white space, as the adapter does. The
 options must:
 
-- name a `classification_task`,
-- list exactly two `default_labels` under `loadtime`,
+- name a `classification_task` that is not blank,
+- list exactly two distinct, non-blank `default_labels` under `loadtime`,
 - name one of them as `positive_label`, the label that means a violation,
 - leave `multi_label` unset or `false`,
 - leave `threshold` unset (the adapter's default is 0.5) or at most 0.5.
+
+Write `threshold` as a decimal such as `0.5`, and booleans as `true` or
+`false`. The workers load model configs with PyYAML, which follows YAML 1.1 and
+reads `5e-1` and `n` as strings. The gateway's parser reads them as `0.5` and
+`false`. Such a model would be served here, and the adapter would refuse each
+request.
 
 Such a classification returns one label, the more probable one, and its
 probability. The two probabilities sum to one (the adapter takes a softmax over
@@ -151,7 +158,8 @@ serves it and `flagged` means spam or a topic.
 
 Any other model gets `400` with `param: "model"`. The message names the models
 that work, limited to those this caller can see and use, and says that a client
-must read `flagged`. An unknown or hidden model gets the usual `404`.
+must read `flagged`. It repeats at most the first 256 characters of the
+caller's model string. An unknown or hidden model gets the usual `404`.
 
 A guard model can also score named harms, through a multi-label task that the
 caller of `/v1/extract` spells out. This route does not use such a task. The
@@ -182,6 +190,14 @@ category as an attribute and in `model_dump()`, and reads a missing one as
 `undefined`. Code that tests one OpenAI category, such as `categories.violence`,
 therefore always sees a falsy value. Clients must read `flagged`. The Python
 client's strict response validation, off by default, rejects the answer.
+
+A successful answer cannot carry this warning. OpenAI's response has no text
+field to hold it, and the OpenAI clients return only the parsed body unless the
+caller asks for the raw response, so a header would not reach the code that
+reads `categories`. The
+warning is in the OpenAPI description of the route and of `flagged` and
+`categories`, in this section, and in the `400` for a model that is not served.
+In the answer itself, `categories` names only the guard model's own label.
 
 **Request.** `model` is required. `input` is a string or an array of 1 to 4,096
 strings, and the results keep its order. Image and multimodal input gets `400`
