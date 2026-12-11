@@ -3277,8 +3277,11 @@ fn ref_array_schema(name: &str) -> RefOr<Schema> {
 /// One answer to a decision question (#1143): the `type` discriminator
 /// selects the closed shape. Schema-only — runtime answers pass through as
 /// `Value` and are published under this shape via `value_type`. Each variant
-/// below hand-builds its schema (`additionalProperties: false`, `name`
-/// required-but-nullable) because utoipa 5.5's derive cannot emit either.
+/// is a closed object (`additionalProperties: false`) and always carries
+/// `name` (null for unnamed questions).
+// Maintainer note: the variants below hand-build their schemas via
+// PartialSchema so every variant stays closed with a uniform
+// required-but-nullable `name`.
 #[derive(Debug)]
 #[allow(dead_code)]
 pub enum DecisionAnswer {
@@ -3299,8 +3302,8 @@ impl PartialSchema for DecisionAnswer {
                 "One answer to a decision question (#1143): the `type` discriminator \
                  selects the closed shape. Schema-only — runtime answers pass through as \
                  `Value` and are published under this shape via `value_type`. Each variant \
-                 hand-builds its schema (`additionalProperties: false`, `name` \
-                 required-but-nullable) because utoipa 5.5's derive cannot emit either.",
+                 is a closed object (`additionalProperties: false`) and always carries \
+                 `name` (null for unnamed questions).",
             ))
             .item(variant_ref("DecisionPredicateAnswer"))
             .item(variant_ref("DecisionChoiceAnswer"))
@@ -3534,7 +3537,10 @@ impl PartialSchema for DecisionScoreProbability {
             vec![
                 (
                     "value",
-                    ObjectBuilder::new().schema_type(Type::Integer).into(),
+                    ObjectBuilder::new()
+                        .schema_type(Type::Integer)
+                        .minimum(Some(0))
+                        .into(),
                 ),
                 (
                     "label",

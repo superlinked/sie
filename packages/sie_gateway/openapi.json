@@ -1204,7 +1204,7 @@
         "type": "object"
       },
       "DecisionAnswer": {
-        "description": "One answer to a decision question (#1143): the `type` discriminator selects the closed shape. Schema-only — runtime answers pass through as `Value` and are published under this shape via `value_type`. Each variant hand-builds its schema (`additionalProperties: false`, `name` required-but-nullable) because utoipa 5.5's derive cannot emit either.",
+        "description": "One answer to a decision question (#1143): the `type` discriminator selects the closed shape. Schema-only — runtime answers pass through as `Value` and are published under this shape via `value_type`. Each variant is a closed object (`additionalProperties: false`) and always carries `name` (null for unnamed questions).",
         "oneOf": [
           {
             "$ref": "#/components/schemas/DecisionPredicateAnswer"
@@ -1882,6 +1882,7 @@
             "type": "number"
           },
           "value": {
+            "minimum": 0,
             "type": "integer"
           }
         },
