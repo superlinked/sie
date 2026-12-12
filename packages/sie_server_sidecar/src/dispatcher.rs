@@ -2809,7 +2809,11 @@ impl Dispatcher {
         // Registry absent ⇒ legacy path unchanged. Only unit tests
         // exercise that branch today.
         let scheduler_opt = self
-            .resolve_scheduler(model_id, readiness_resp.max_batch_tokens)
+            .resolve_scheduler(
+                model_id,
+                readiness_resp.max_batch_tokens,
+                readiness_resp.adaptive_batching.clone(),
+            )
             .await;
         if let Some(sched) = scheduler_opt.as_ref() {
             let limit = readiness_resp
@@ -3996,15 +4000,19 @@ impl Dispatcher {
     /// `EnsureModelReady` answer for this group; the registry sizes the
     /// scheduler's cost cap and adaptive range from it (see
     /// [`crate::scheduler::SchedulerRegistry::get_or_create`]).
+    /// `model_adaptive_batching` is the group's profile adaptive-batching
+    /// overrides from the same answer (#1135), applied per model on top of
+    /// the env/default controller.
     async fn resolve_scheduler(
         self: &Arc<Self>,
         model_id: &str,
         model_max_batch_tokens: Option<u64>,
+        model_adaptive_batching: Option<crate::ipc_types::AdaptiveBatchingOverrides>,
     ) -> Option<Arc<ProductionScheduler>> {
         let registry = self.scheduler_registry.as_ref()?;
         let shutdown = self.shutdown.as_ref()?;
         let (sched, created) = registry
-            .get_or_create(model_id, model_max_batch_tokens)
+            .get_or_create(model_id, model_max_batch_tokens, model_adaptive_batching)
             .await;
         if created {
             let mut handles = self.scheduler_drain_handles.lock().await;
@@ -7257,6 +7265,7 @@ mod tests {
                 batch_budget: None,
                 descriptor: None,
                 max_batch_tokens: self.max_batch_tokens,
+                adaptive_batching: None,
             })
         }
 
@@ -7449,6 +7458,7 @@ mod tests {
                 batch_budget: None,
                 descriptor: None,
                 max_batch_tokens: None,
+                adaptive_batching: None,
             })
         }
 
@@ -8039,6 +8049,7 @@ mod tests {
                     ..Default::default()
                 }),
                 max_batch_tokens: None,
+                adaptive_batching: None,
             })
         }
 
@@ -9421,7 +9432,7 @@ mod tests {
                 .dispatch_decoded(local_group("req", "warm", 0..2, &tx), 2, Instant::now())
                 .await;
 
-            let (sched, created) = registry.get_or_create("warm", None).await;
+            let (sched, created) = registry.get_or_create("warm", None, None).await;
             assert!(!created, "the group created the model's scheduler");
             assert_eq!(sched.cost_budget(), expected, "reported {reported:?}");
             assert_eq!(
@@ -10271,6 +10282,7 @@ mod tests {
                 batch_budget: None,
                 descriptor: None,
                 max_batch_tokens: None,
+                adaptive_batching: None,
             })
         }
 

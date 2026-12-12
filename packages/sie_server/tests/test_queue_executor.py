@@ -14,7 +14,14 @@ from sie_server.adapters._base_adapter import BaseAdapter
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters.gliner2.adapter import GLiNER2Adapter
 from sie_server.adapters.laya.adapter import LayaAdapter
-from sie_server.config.model import EmbeddingDim, EncodeTask, ModelConfig, ProfileConfig, Tasks
+from sie_server.config.model import (
+    EmbeddingDim,
+    EncodeTask,
+    ModelConfig,
+    ProfileAdaptiveBatching,
+    ProfileConfig,
+    Tasks,
+)
 from sie_server.core.batcher import BatchConfig
 from sie_server.core.extract_cost import MAX_EXTRACT_LABELS
 from sie_server.core.inference_output import ExtractOutput, ScoreOutput
@@ -565,6 +572,55 @@ class TestGetMaxBatchTokens:
         reg.get_worker.return_value = worker
         ex = QueueExecutor(reg)
         assert ex.get_max_batch_tokens("test/model") is None
+
+
+class TestGetAdaptiveBatching:
+    """Per-model profile adaptive-batching overrides advertised to the
+    worker-sidecar via EnsureModelReadyResponse (#1135).
+    """
+
+    def test_returns_only_the_fields_the_profile_sets(self) -> None:
+        reg = _make_registry()
+        worker = MagicMock()
+        worker.config = WorkerConfig(
+            adaptive_batching_profile=ProfileAdaptiveBatching(target_p50_ms=123.0, min_wait_ms=7.0)
+        )
+        reg.get_worker.return_value = worker
+        ex = QueueExecutor(reg)
+
+        overrides = ex.get_adaptive_batching("test/model")
+
+        assert overrides is not None
+        assert overrides.target_p50_ms == 123.0
+        assert overrides.min_wait_ms == 7.0
+        assert overrides.enabled is None
+        assert overrides.max_wait_ms is None
+        assert overrides.gain is None
+
+    def test_returns_none_when_profile_sets_nothing(self) -> None:
+        reg = _make_registry()
+        worker = MagicMock()
+        worker.config = WorkerConfig()
+        reg.get_worker.return_value = worker
+        ex = QueueExecutor(reg)
+        assert ex.get_adaptive_batching("test/model") is None
+
+    def test_returns_none_when_profile_block_is_all_none(self) -> None:
+        reg = _make_registry()
+        worker = MagicMock()
+        worker.config = WorkerConfig(adaptive_batching_profile=ProfileAdaptiveBatching())
+        reg.get_worker.return_value = worker
+        ex = QueueExecutor(reg)
+        assert ex.get_adaptive_batching("test/model") is None
+
+    def test_returns_none_when_worker_missing_or_registry_raises(self) -> None:
+        reg = _make_registry()
+        reg.get_worker.return_value = None
+        ex = QueueExecutor(reg)
+        assert ex.get_adaptive_batching("test/model") is None
+
+        reg.get_worker.side_effect = KeyError("test/model")
+        assert ex.get_adaptive_batching("test/model") is None
 
 
 # -----------------------------------------------------------------------------

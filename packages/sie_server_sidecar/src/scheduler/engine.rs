@@ -48,6 +48,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, Notify, RwLock};
 
+use crate::ipc_types::AdaptiveBatchingOverrides;
 use crate::latency::LatencyTracker;
 
 use super::adaptive::AdaptiveBatchController;
@@ -218,6 +219,12 @@ pub struct Scheduler<I: HasCost, T> {
     /// Where the `SIE_ADAPTIVE_BATCH_*` overrides are read when the
     /// controller is derived from a budget, at build time and on re-base.
     env: EnvLookup,
+    /// The profile adaptive-batching overrides (#1135) currently applied to
+    /// the controller, as last reported by the backend. Re-applied after a
+    /// controller rebuild ([`Self::adopt_cost_budget`]) and compared on
+    /// adoption so steady-state groups never rebuild. A plain mutex: held
+    /// only briefly, never across an await.
+    adaptive_overrides: std::sync::Mutex<Option<AdaptiveBatchingOverrides>>,
     /// Fired on every submit, and on every batch return reported through
     /// [`Scheduler::note_return`]. [`Scheduler::consume_next`] and
     /// [`Scheduler::next_dispatch`] use this to wake without polling.
@@ -322,6 +329,16 @@ where
         };
         *controller =
             AdaptiveBatchController::from_batch_config_and_lookup(&budget_cfg, &*self.env);
+        // The rebuild derives from budget+env only; the model's profile
+        // overrides (#1135) sit on top of both and must survive a re-base.
+        if let Some(overrides) = self
+            .adaptive_overrides
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            controller.apply_profile_overrides(&overrides);
+        }
         let capped = self.engine_batched.load(Ordering::Acquire)
             && self.cap_engine_batched_wait(&mut controller);
         // Batches formed before the first controller step already honour
@@ -339,6 +356,75 @@ where
         *self.config.write().await = new_cfg;
         self.efficiency.lock().await.reset();
         self.cost_budget.store(max_batch_tokens, Ordering::Release);
+        self.propagate_config(new_cfg).await;
+        true
+    }
+
+    /// Apply (or clear) the model's profile adaptive-batching overrides
+    /// (#1135), as reported on `EnsureModelReady`.
+    ///
+    /// A no-op returning `false` when the overrides are unchanged — the
+    /// steady-state case for every group after the first. Otherwise the
+    /// incoming value is treated as a complete snapshot, not a patch:
+    /// the controller is rebuilt from the current budget+env, the new
+    /// fields are applied on top, and learned knob positions carry over
+    /// re-clamped into the resulting bounds. Fields the new profile no
+    /// longer sets therefore fall back to env/default instead of keeping
+    /// the previous profile's values — and passing `None` after overrides
+    /// were applied clears them the same way (rebuild to env/default); it
+    /// does not retain the previous profile. Either way the static caps
+    /// move to the controller's current values and live batchers are
+    /// updated. Returns whether anything changed.
+    pub async fn adopt_adaptive_overrides(
+        &self,
+        overrides: Option<AdaptiveBatchingOverrides>,
+    ) -> bool {
+        // Same lock order as `adopt_cost_budget` (controller, then config), and
+        // the controller lock is held until propagation completes, as in
+        // `record_completion`: unlocking first would let a concurrent
+        // completion commit newer caps that this adoption then overwrites
+        // on live batchers with its older snapshot.
+        let mut controller = self.controller.lock().await;
+        {
+            let stored = self
+                .adaptive_overrides
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *stored == overrides {
+                return false;
+            }
+        }
+        // Store the incoming snapshot before the engine-batched wait cap
+        // below reads it, so the cap exemption follows the incoming
+        // profile's `max_wait_ms`, not the previous profile's.
+        *self
+            .adaptive_overrides
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = overrides.clone();
+
+        let (prev_wait, prev_cost) = (
+            controller.current_wait_ms(),
+            controller.current_batch_cost(),
+        );
+        let budget_cfg = BatchConfig {
+            max_batch_cost: self.cost_budget(),
+            ..self.initial_config
+        };
+        *controller =
+            AdaptiveBatchController::from_batch_config_and_lookup(&budget_cfg, &*self.env);
+        if let Some(overrides) = &overrides {
+            controller.apply_profile_overrides(overrides);
+        }
+        controller.restore_currents(prev_wait, prev_cost);
+        if self.engine_batched.load(Ordering::Acquire) {
+            self.cap_engine_batched_wait(&mut controller);
+        }
+        let new_cfg = {
+            let mut cfg = self.config.write().await;
+            cfg.max_batch_wait_ms = controller.current_wait_ms();
+            cfg.max_batch_cost = controller.current_batch_cost();
+            *cfg
+        };
         self.propagate_config(new_cfg).await;
         true
     }
@@ -403,6 +489,17 @@ where
 
     fn cap_engine_batched_wait(&self, controller: &mut AdaptiveBatchController) -> bool {
         if (self.env)("SIE_ADAPTIVE_BATCH_MAX_WAIT_MS").is_some() {
+            return false;
+        }
+        // A profile that sets `max_wait_ms` explicitly (#1135) is the
+        // per-model operator intent and likewise opts out of the cap.
+        let profile_sets_max_wait = self
+            .adaptive_overrides
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|overrides| overrides.max_wait_ms.is_some());
+        if profile_sets_max_wait {
             return false;
         }
         controller.cap_wait(ENGINE_BATCHED_MIN_WAIT_MS, ENGINE_BATCHED_MAX_WAIT_MS);
@@ -984,6 +1081,7 @@ where
             initial_config: self.config,
             cost_budget: AtomicU64::new(self.config.max_batch_cost),
             env,
+            adaptive_overrides: std::sync::Mutex::new(None),
             new_item: Notify::new(),
             lane: std::sync::Mutex::new(Lane::default()),
             gather_quiet_us: AtomicU64::new(whole_micros(self.config.effective_coalesce_ms())),
@@ -2038,6 +2136,63 @@ mod tests {
         // scheduler — production deploys auto-calibrate target_p50.
         assert!(!snap.calibrated);
         assert!(snap.target_p50_ms.is_none());
+    }
+
+    #[tokio::test]
+    async fn profile_adaptive_overrides_apply_change_and_clear() {
+        // #1135: a profile's adaptive_batching overrides reported on
+        // EnsureModelReady reach this model's controller — target and wait
+        // bounds change, `enabled: false` freezes adaptation, adopting the
+        // same set again is a no-op, and clearing rebuilds env/default.
+        let s: Scheduler<StubItem, u32> =
+            Scheduler::builder().config(BatchConfig::default()).build();
+        let overrides = AdaptiveBatchingOverrides {
+            enabled: Some(false),
+            target_p50_ms: Some(123.0),
+            min_wait_ms: Some(7.0),
+            max_wait_ms: Some(9.0),
+            ..Default::default()
+        };
+
+        assert!(s.adopt_adaptive_overrides(Some(overrides.clone())).await);
+        assert!(!s.adopt_adaptive_overrides(Some(overrides)).await);
+
+        let snap = s.controller_snapshot().await;
+        assert_eq!(snap.target_p50_ms, Some(123.0));
+        assert!(!snap.enabled);
+        {
+            let ctrl = s.controller.lock().await;
+            assert_eq!(ctrl.min_wait_ms, 7.0);
+            assert_eq!(ctrl.max_wait_ms, 9.0);
+        }
+
+        // Disabled: completions never adapt the wait off its current value.
+        let before = s.controller_snapshot().await.current_wait_ms;
+        let outcome = s.record_completion(10_000, 1).await;
+        assert_eq!(outcome.new_wait_ms, before);
+
+        // Replacing the snapshot wholesale: fields the new profile no
+        // longer sets fall back to env/default instead of keeping the
+        // previous profile's values (enabled/target are restored).
+        let replacement = AdaptiveBatchingOverrides {
+            max_wait_ms: Some(9.0),
+            ..Default::default()
+        };
+        assert!(s.adopt_adaptive_overrides(Some(replacement)).await);
+        let snap = s.controller_snapshot().await;
+        assert_eq!(snap.target_p50_ms, None);
+        assert!(snap.enabled);
+        {
+            let ctrl = s.controller.lock().await;
+            assert_eq!(ctrl.max_wait_ms, 9.0);
+            // The 15 ms production floor lowers to the profile's ceiling.
+            assert_eq!(ctrl.min_wait_ms, 9.0);
+        }
+
+        assert!(s.adopt_adaptive_overrides(None).await);
+        let snap = s.controller_snapshot().await;
+        assert_eq!(snap.target_p50_ms, None);
+        assert!(snap.enabled);
     }
 
     #[tokio::test]

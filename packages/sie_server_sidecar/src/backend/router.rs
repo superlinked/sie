@@ -542,6 +542,7 @@ mod tests {
                 batch_budget: Some(32),
                 descriptor: None,
                 max_batch_tokens: None,
+                adaptive_batching: None,
             })
         }
         async fn process_encode_batch(
