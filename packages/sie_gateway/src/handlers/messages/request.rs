@@ -12,7 +12,13 @@ use serde_json::{json, Map, Value};
 use super::error::MessagesError;
 use crate::handlers::grammar::validate_tool_parameters;
 
-pub(crate) const SUPPORTED_ANTHROPIC_VERSION: &str = "2023-06-01";
+/// `2026-10-21` changes only what a request may carry, and every other change
+/// it makes is a refusal this route already gives on `2023-06-01`. An unknown
+/// later version is refused, because a version can also change the answer.
+pub(crate) const SUPPORTED_ANTHROPIC_VERSIONS: [&str; 2] = ["2023-06-01", "2026-10-21"];
+/// The version that removed the sampling parameters.
+const NO_SAMPLING_VERSION: &str = "2026-10-21";
+const SAMPLING_PARAMETERS: [&str; 3] = ["temperature", "top_p", "top_k"];
 pub(crate) const MAX_TOOLS: usize = 64;
 const MAX_TOOL_NAME_LEN: usize = 64;
 const MAX_USER_ID_CHARS: usize = 512;
@@ -153,15 +159,16 @@ impl Parts {
 
 /// Translate an Anthropic Messages body into a chat completions body.
 ///
-/// `anthropic_version` is the `anthropic-version` header, absent or
-/// `2023-06-01`.
+/// `anthropic_version` is the `anthropic-version` header, absent or one of
+/// [`SUPPORTED_ANTHROPIC_VERSIONS`].
 pub(crate) fn messages_to_chat(
     body: &Value,
     anthropic_version: Option<&str>,
 ) -> Result<ChatTranslation, MessagesError> {
-    if anthropic_version.is_some_and(|version| version != SUPPORTED_ANTHROPIC_VERSION) {
+    if anthropic_version.is_some_and(|version| !SUPPORTED_ANTHROPIC_VERSIONS.contains(&version)) {
         return Err(invalid(format!(
-            "anthropic-version: only {SUPPORTED_ANTHROPIC_VERSION} is supported"
+            "anthropic-version: only {} are supported",
+            SUPPORTED_ANTHROPIC_VERSIONS.join(" and ")
         )));
     }
     let Some(body) = body.as_object() else {
@@ -176,6 +183,16 @@ pub(crate) fn messages_to_chat(
             "output_config" => effort = output_config(body.get(key).unwrap_or(&Value::Null))?,
             "context_management" => return Err(invalid(CONTEXT_MANAGEMENT_REFUSAL)),
             other => return Err(extra(other)),
+        }
+    }
+    if anthropic_version == Some(NO_SAMPLING_VERSION) {
+        if let Some(key) = SAMPLING_PARAMETERS
+            .iter()
+            .find(|key| present(body, key).is_some())
+        {
+            return Err(invalid(format!(
+                "{key}: Extra inputs are not permitted (removed in anthropic-version {NO_SAMPLING_VERSION}, still accepted on 2023-06-01)"
+            )));
         }
     }
 

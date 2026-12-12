@@ -113,6 +113,17 @@ def _names(events: list[dict[str, Any]]) -> list[str]:
     return [event["type"] for event in events]
 
 
+def _without_ids(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The stream with the per-request message and tool call ids blanked."""
+    masked = []
+    for event in events:
+        blocks = {
+            key: {**event[key], "id": "(id)"} for key in ("message", "content_block") if "id" in event.get(key, {})
+        }
+        masked.append({**event, **blocks})
+    return masked
+
+
 def _chat_events(response: Any) -> list[dict[str, Any]]:
     assert response.status_code == 200, response.text
     data = [block.removeprefix("data: ") for block in response.text.split("\n\n") if block.startswith("data: ")]
@@ -285,6 +296,42 @@ def test_a_translation_refusal_reaches_no_engine(client: TestClient, registry: M
     assert _error(response, 400, "invalid_request_error") == "output_config.format: Extra inputs are not permitted"
     assert response.headers["x-sie-error-code"] == "INVALID_REQUEST"
     registry.get.assert_not_called()
+
+
+def test_the_header_the_current_anthropic_clients_send_is_served(client: TestClient, registry: MagicMock) -> None:
+    current = {**HEADERS, "anthropic-version": "2026-10-21"}
+    message = _post(client, _body("Reply with a word."), current).json()
+
+    assert message["type"] == "message"
+    assert message["stop_reason"] == "end_turn"
+    registry.get.reset_mock()
+    later = _post(client, _body(), {**HEADERS, "anthropic-version": "2027-01-01"})
+    empty = _post(client, _body(), {**HEADERS, "anthropic-version": ""})
+    sampled = _post(client, _body(temperature=0.2), current)
+
+    for refused in (later, empty):
+        assert _error(refused, 400, "invalid_request_error") == (
+            "anthropic-version: only 2023-06-01 and 2026-10-21 are supported"
+        )
+    assert _error(sampled, 400, "invalid_request_error") == (
+        "temperature: Extra inputs are not permitted (removed in anthropic-version 2026-10-21, still accepted on 2023-06-01)"
+    )
+    registry.get.assert_not_called()
+
+
+def test_a_streamed_tool_turn_on_the_current_anthropic_version_is_the_same_stream(client: TestClient) -> None:
+    body = _body(QUESTION, stream=True, tools=[WEATHER], tool_choice={"type": "auto"}, thinking={"type": "adaptive"})
+    pinned = _events(_post(client, body))
+    current = _events(_post(client, body, {**HEADERS, "anthropic-version": "2026-10-21"}))
+    starts = [event["content_block"] for event in current if event["type"] == "content_block_start"]
+
+    assert _without_ids(current) == _without_ids(pinned)
+    assert _names(current)[0] == "message_start"
+    assert current[0]["message"]["id"].startswith("msg_")
+    assert [start["type"] for start in starts] == ["thinking", "tool_use"]
+    assert starts[1]["id"].startswith("call_")
+    assert current[-2]["delta"] == {"stop_reason": "tool_use", "stop_sequence": None}
+    assert _names(current)[-2:] == ["message_delta", "message_stop"]
 
 
 def test_an_effort_the_model_does_not_accept_answers_the_recovery_wording(
