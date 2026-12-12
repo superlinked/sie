@@ -829,8 +829,15 @@ async fn a_streamed_message_on_the_current_anthropic_version_is_the_same_stream(
         .await;
         assert_eq!(response.status(), StatusCode::OK, "{version}");
         assert_eq!(response.headers()["content-type"], "text/event-stream");
+        assert_eq!(response.headers()["request-id"], "request-1", "{version}");
         streams.push(events_of(response).await);
     }
+    let dispatched = gateway.dispatcher.dispatched();
+    let params = gateway.dispatcher.generate_params();
+    assert_eq!(dispatched.len(), 2);
+    assert_eq!(dispatched[1], dispatched[0]);
+    assert_eq!(params.len(), 2);
+    assert_eq!(params[1], params[0]);
     let (pinned, current) = (&streams[0], &streams[1]);
     assert_eq!(current, pinned);
     assert_eq!(

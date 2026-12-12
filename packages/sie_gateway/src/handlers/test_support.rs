@@ -196,6 +196,7 @@ pub(crate) struct RecordingDispatcher {
     numerical_admissions: Mutex<Vec<Option<String>>>,
     work: Mutex<Vec<(Vec<rmpv::Value>, Option<serde_json::Value>)>>,
     generate_loras: Mutex<Vec<Option<String>>>,
+    generate_params: Mutex<Vec<serde_json::Value>>,
     lora_is_version: AtomicBool,
     on_model_load: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     on_remote_work: Mutex<Option<RemoteWorkAction>>,
@@ -322,12 +323,22 @@ impl RecordingDispatcher {
         self.generate_loras.lock().unwrap().clone()
     }
 
-    fn record_generate_lora(&self, params: &WorkParams) {
+    /// The params each published generation carried, as serialized for the
+    /// worker, in order.
+    pub(crate) fn generate_params(&self) -> Vec<serde_json::Value> {
+        self.generate_params.lock().unwrap().clone()
+    }
+
+    fn record_generate(&self, params: &WorkParams) {
         let lora = params
             .generate
             .as_ref()
             .and_then(|generate| generate.lora_adapter.clone());
         self.generate_loras.lock().unwrap().push(lora);
+        self.generate_params
+            .lock()
+            .unwrap()
+            .push(serde_json::to_value(params).unwrap());
     }
 
     /// Answer remote-lane work the way a remote worker whose backend asks for
@@ -760,7 +771,7 @@ impl WorkDispatcher for RecordingDispatcher {
         }
         self.record_authority(&target, params);
         self.record(Dispatched::new("generate", &target));
-        self.record_generate_lora(params);
+        self.record_generate(params);
         self.fallback_reasons
             .lock()
             .unwrap()
@@ -808,7 +819,7 @@ impl WorkDispatcher for RecordingDispatcher {
     > {
         self.record_authority(&target, params);
         self.record(Dispatched::new("generate", &target));
-        self.record_generate_lora(params);
+        self.record_generate(params);
         self.fallback_reasons
             .lock()
             .unwrap()
