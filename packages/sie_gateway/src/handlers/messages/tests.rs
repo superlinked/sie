@@ -771,28 +771,16 @@ async fn a_buffered_message_is_served_by_the_chat_route() {
 
 #[tokio::test]
 async fn a_streamed_message_is_served_by_the_chat_route() {
-    assert_a_streamed_message_is_served("2023-06-01").await;
-}
-
-#[tokio::test]
-async fn a_streamed_message_on_the_current_anthropic_version_is_the_same_stream() {
-    assert_a_streamed_message_is_served("2026-10-21").await;
-}
-
-async fn assert_a_streamed_message_is_served(anthropic_version: &str) {
     let gateway = chat_gateway(&[HYBRID_GENERATE_MODEL], &["acme/chat"]).await;
     let response = proxy_messages(
         State(Arc::clone(&gateway.state)),
-        versioned_request(
-            json!({
-                "model": "acme/chat",
-                "max_tokens": 16,
-                "stream": true,
-                "thinking": {"type": "adaptive"},
-                "messages": [{"role": "user", "content": "hi"}],
-            }),
-            anthropic_version,
-        ),
+        messages_request(json!({
+            "model": "acme/chat",
+            "max_tokens": 16,
+            "stream": true,
+            "thinking": {"type": "adaptive"},
+            "messages": [{"role": "user", "content": "hi"}],
+        })),
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -817,6 +805,77 @@ async fn assert_a_streamed_message_is_served(anthropic_version: &str) {
         json!({"input_tokens": 1, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 1})
     );
     assert_eq!(events[4]["data"]["delta"]["stop_reason"], "end_turn");
+}
+
+/// The test dispatcher answers every request as `request-1`, so no generated
+/// id differs between the two streams and their events are compared whole.
+#[tokio::test]
+async fn a_streamed_message_on_the_current_anthropic_version_is_the_same_stream() {
+    let gateway = chat_gateway(&[HYBRID_GENERATE_MODEL], &["acme/chat"]).await;
+    gateway.dispatcher.stream_reasoning("Answer briefly.");
+    let body = json!({
+        "model": "acme/chat",
+        "max_tokens": 16,
+        "stream": true,
+        "thinking": {"type": "adaptive"},
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let mut streams = Vec::new();
+    for version in ["2023-06-01", "2026-10-21"] {
+        let response = proxy_messages(
+            State(Arc::clone(&gateway.state)),
+            versioned_request(body.clone(), version),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "{version}");
+        assert_eq!(response.headers()["content-type"], "text/event-stream");
+        streams.push(events_of(response).await);
+    }
+    let (pinned, current) = (&streams[0], &streams[1]);
+    assert_eq!(current, pinned);
+    assert_eq!(
+        event_names(current),
+        [
+            "message_start",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_delta",
+            "content_block_stop",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_stop",
+            "message_delta",
+            "message_stop"
+        ]
+    );
+    assert_eq!(
+        current[0]["data"]["message"],
+        json!({
+            "id": "msg_request-1", "type": "message", "role": "assistant", "model": "acme/chat",
+            "content": [], "stop_reason": null, "stop_sequence": null,
+            "usage": {"input_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 0},
+        })
+    );
+    assert_eq!(
+        current[1]["data"]["content_block"],
+        json!({"type": "thinking", "thinking": "", "signature": ""})
+    );
+    assert_eq!(
+        current[2]["data"]["delta"],
+        json!({"type": "thinking_delta", "thinking": "Answer briefly."})
+    );
+    assert_eq!(
+        current[5]["data"]["content_block"],
+        json!({"type": "text", "text": ""})
+    );
+    assert_eq!(
+        current[6]["data"]["delta"],
+        json!({"type": "text_delta", "text": "ok"})
+    );
+    assert_eq!(
+        current[8]["data"]["delta"],
+        json!({"stop_reason": "end_turn", "stop_sequence": null})
+    );
 }
 
 #[tokio::test]

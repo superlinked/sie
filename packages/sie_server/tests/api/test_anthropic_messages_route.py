@@ -306,11 +306,13 @@ def test_the_header_the_current_anthropic_clients_send_is_served(client: TestCli
     assert message["stop_reason"] == "end_turn"
     registry.get.reset_mock()
     later = _post(client, _body(), {**HEADERS, "anthropic-version": "2027-01-01"})
+    empty = _post(client, _body(), {**HEADERS, "anthropic-version": ""})
     sampled = _post(client, _body(temperature=0.2), current)
 
-    assert _error(later, 400, "invalid_request_error") == (
-        "anthropic-version: only 2023-06-01 and 2026-10-21 are supported"
-    )
+    for refused in (later, empty):
+        assert _error(refused, 400, "invalid_request_error") == (
+            "anthropic-version: only 2023-06-01 and 2026-10-21 are supported"
+        )
     assert _error(sampled, 400, "invalid_request_error") == (
         "temperature: Extra inputs are not permitted (removed in anthropic-version 2026-10-21, still accepted on 2023-06-01)"
     )
