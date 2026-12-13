@@ -1,7 +1,9 @@
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
-from tools.ci.model_rollout import Rollout, Sample, verify
+from tools.ci.model_rollout import Rollout, Sample, split_version, verify
 
 V1, V2 = "acme/classifier-v1", "acme/classifier-v2"
 
@@ -93,3 +95,16 @@ def test_a_run_whose_baseline_failed_reports_instead_of_crashing() -> None:
     samples = [Sample(s.started, s.latency_s, None, "ServerError: down") if s.started < 10.0 else s for s in steady()]
     with pytest.raises(RuntimeError, match="no baseline request succeeded"):
         verify(rollout_with(samples).report())
+
+
+def test_a_version_is_a_model_or_one_of_its_loras() -> None:
+    assert split_version("acme/classifier-v1") == ("acme/classifier-v1", None)
+    assert split_version("acme/policy:fast?lora=v8") == ("acme/policy:fast", "v8")
+
+
+def test_a_lora_switch_is_applied_once_the_gateway_lists_the_lora() -> None:
+    rollout = rollout_with([])
+    answers = iter([{"aliases": [rollout.alias], "alias_loras": {rollout.alias: lora}} for lora in ("v7", "v8")])
+    client = SimpleNamespace(get_model=lambda model: next(answers))
+    assert rollout.wait_applied(client, "acme/policy?lora=v8") >= 0.25
+    assert next(answers, None) is None

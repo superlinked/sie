@@ -333,6 +333,13 @@ pub trait WorkDispatcher: Send + Sync {
         false
     }
 
+    /// Reserve one generation for that republish, before its current attempt is
+    /// cancelled. False when republishing it could run it twice; the driver
+    /// then keeps the current attempt until the overall deadline.
+    fn claim_first_chunk_pool_republish(&self, _request_id: &str) -> bool {
+        true
+    }
+
     fn drop_pending_stream(&self, request_id: &str);
 
     /// Extra members for the terminal event's `usage` block, contributed by the
@@ -544,6 +551,10 @@ impl WorkDispatcher for WorkPublisher {
 
     fn supports_first_chunk_pool_republish(&self) -> bool {
         nats_supports_first_chunk_pool_republish()
+    }
+
+    fn claim_first_chunk_pool_republish(&self, request_id: &str) -> bool {
+        WorkPublisher::claim_first_chunk_pool_republish(self, request_id)
     }
 
     fn drop_pending_stream(&self, request_id: &str) {

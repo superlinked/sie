@@ -2,3 +2,7 @@
 # interrupted build's residue from release records and the Kubernetes Secret
 # size budget.
 tmpcharts-*
+
+# Helm stores every packaged file in each release record. The README alone
+# takes about 100 KB of the 1 MiB that Kubernetes allows.
+/README.md

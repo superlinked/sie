@@ -995,6 +995,26 @@ mod tests {
     /// Serve a control plane whose export holds both classifier versions and
     /// points the alias `acme/classifier` at `target`.
     async fn mount_versioned_control_plane(server: &MockServer, target: &str) {
+        mount_control_plane(
+            server,
+            "sie_server.adapters.bert_flash",
+            &[
+                ("acme/classifier-v1", CLASSIFIER_V1),
+                ("acme/classifier-v2", CLASSIFIER_V2),
+            ],
+            target,
+        )
+        .await;
+    }
+
+    /// Serve a control plane whose default bundle holds `adapter`, whose export
+    /// holds `models` and whose alias `acme/classifier` has the target `target`.
+    async fn mount_control_plane(
+        server: &MockServer,
+        adapter: &str,
+        models: &[(&str, &str)],
+        target: &str,
+    ) {
         server.reset().await;
         Mock::given(method("GET"))
             .and(path("/v1/configs/epoch"))
@@ -1012,9 +1032,9 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/v1/configs/bundles/default"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(
-                "name: default\npriority: 10\nadapters:\n  - sie_server.adapters.bert_flash\n",
-            ))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "name: default\npriority: 10\nadapters:\n  - {adapter}\n"
+            )))
             .mount(server)
             .await;
         Mock::given(method("GET"))
@@ -1029,10 +1049,10 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "snapshot_version": 1,
                 "epoch": 0,
-                "models": [
-                    {"model_id": "acme/classifier-v1", "raw_yaml": CLASSIFIER_V1},
-                    {"model_id": "acme/classifier-v2", "raw_yaml": CLASSIFIER_V2},
-                ],
+                "models": models
+                    .iter()
+                    .map(|(id, yaml)| serde_json::json!({"model_id": id, "raw_yaml": yaml}))
+                    .collect::<Vec<_>>(),
                 "model_aliases": {"acme/classifier": target},
             })))
             .mount(server)
@@ -1140,6 +1160,109 @@ mod tests {
         assert!(dispatched
             .iter()
             .any(|work| work.model == "acme/classifier-v2"));
+    }
+
+    const POLICY: &str = "sie_id: acme/policy\nhf_id: acme/policy\ntasks:\n  extract: {}\nprofiles:\n  default:\n    adapter_path: sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter\n    max_batch_tokens: 8192\n    adapter_options:\n      loadtime:\n        prompt_template: \"{text}\"\n        labels: {spam: \" A\"}\n        lora_paths: {v7: acme/policy-v7, v8: acme/policy-v8}\n";
+
+    /// Publish a version that is a LoRA of one loaded model and roll it back.
+    /// The model is dispatched to throughout, every `/v1/decisions` answer
+    /// carries one of the two versions, and once an export is installed the
+    /// next answer carries the version it names.
+    #[tokio::test]
+    async fn exported_alias_switch_moves_requests_between_loras_of_one_model() {
+        use crate::handlers::test_support::{TestGateway, LOCAL_LANE};
+        use crate::server::create_router;
+        use axum::body::{to_bytes, Body};
+        use axum::http::{Request, StatusCode};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tower::ServiceExt;
+
+        async fn version(state: Arc<crate::server::AppState>) -> String {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/v1/decisions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"model":"acme/classifier","inputs":[{"input":"a"},{"input":"b"}]}"#,
+                ))
+                .unwrap();
+            let config = Arc::clone(&state.config);
+            let response = create_router(state, config).oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["version"].as_str().unwrap().to_string()
+        }
+
+        let gateway = TestGateway::new(&[POLICY]).await;
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &["acme/policy"])
+            .await;
+        gateway.dispatcher.answer_lora_versions();
+        let server = MockServer::start().await;
+        let client = BootstrapClient::new(server.uri(), None).unwrap();
+        let state = Arc::clone(&gateway.state);
+        let install = |target: &'static str| {
+            let (server, client, state) = (&server, &client, Arc::clone(&state));
+            async move {
+                mount_control_plane(
+                    server,
+                    "sie_server.adapters.decision.qwen_label_token",
+                    &[("acme/policy", POLICY)],
+                    target,
+                )
+                .await;
+                bootstrap_once(
+                    client,
+                    &state.model_registry,
+                    &state.config_epoch,
+                    &BundlesHash::new(),
+                    &BundleConfigHashesHash::new(),
+                )
+                .await
+                .unwrap();
+            }
+        };
+        install("acme/policy?lora=v7").await;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let load: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let mut versions = Vec::new();
+                    while !stop.load(Ordering::Relaxed) {
+                        versions.push(version(Arc::clone(&state)).await);
+                        tokio::task::yield_now().await;
+                    }
+                    versions
+                })
+            })
+            .collect();
+
+        for (target, expected) in [
+            ("acme/policy?lora=v7", "v7"),
+            ("acme/policy?lora=v8", "v8"),
+            ("acme/policy?lora=v7", "v7"),
+        ] {
+            install(target).await;
+            assert_eq!(version(Arc::clone(&state)).await, expected);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        stop.store(true, Ordering::Relaxed);
+
+        let mut versions = std::collections::BTreeSet::new();
+        for task in load {
+            versions.extend(task.await.unwrap());
+        }
+        assert_eq!(Vec::from_iter(versions), ["v7", "v8"]);
+        assert!(gateway
+            .dispatcher
+            .dispatched()
+            .iter()
+            .all(|work| work.model == "acme/policy"));
     }
 
     #[tokio::test]

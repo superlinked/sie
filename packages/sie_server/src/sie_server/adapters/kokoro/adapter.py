@@ -30,7 +30,10 @@ packages that the bundle does not ship.
 An item longer than ``max_chars_per_item`` characters (scaled down for speeds
 below 1.0), or whose audio would exceed ``max_audio_ms``, fails on its own with
 ``INPUT_TOO_LONG``; the rest of the batch is synthesized. The defaults keep one
-item under four minutes of audio, about 15 MB once base64-encoded.
+item under four minutes of audio, about 15 MB once base64-encoded. An item with
+no text, one the G2P cannot read (a number of more than about 300 digits), or
+one with nothing to speak (only other scripts, emoji or punctuation) fails on its
+own with ``INVALID_INPUT``.
 
 Kokoro's weights, config and voices come from one pinned snapshot, and the
 letter-to-sound model from a second one (loadtime options ``g2p_model`` and
@@ -61,7 +64,7 @@ from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._types import ERR_NOT_LOADED
 from sie_server.adapters.kokoro.g2p_fallback import LetterToSound
 from sie_server.adapters.kokoro.model import KModel
-from sie_server.adapters.kokoro.pipeline import EnglishPipeline
+from sie_server.adapters.kokoro.pipeline import EnglishPipeline, UnreadableTextError
 from sie_server.core.inference_output import EncodeOutput, ExtractItemError, ExtractOutput
 from sie_server.types.inputs import InvalidInputError
 from sie_server.types.responses import ErrorCode
@@ -107,6 +110,9 @@ _BOUNDARY_IDS_PER_CHUNK = 2
 _WARMUP_TEXT = "Hello from Zorvexa, the speech model is warming up."
 
 _ERR_ENCODE_NOT_SUPPORTED = "KokoroAdapter does not support encode(). Use extract() instead."
+_ERR_NOTHING_TO_SPEAK = (
+    "text has nothing to speak: it has no English words, numbers or symbols, only other scripts, emoji or punctuation"
+)
 
 
 class KokoroAdapter(BaseAdapter):
@@ -287,7 +293,13 @@ class KokoroAdapter(BaseAdapter):
                 )
                 token_counts.append(0)
                 continue
-            audio, tokens = self._synthesize(pipeline, text, voice_path, speed, max_samples)
+            try:
+                audio, tokens = self._synthesize(pipeline, text, voice_path, speed, max_samples)
+            except UnreadableTextError as exc:
+                data.append({})
+                errors.append(ExtractItemError(code=ErrorCode.INVALID_INPUT.value, message=str(exc)))
+                token_counts.append(0)
+                continue
             if audio is None:
                 data.append({})
                 errors.append(
@@ -331,22 +343,28 @@ class KokoroAdapter(BaseAdapter):
         """Audio of one item as float32 samples, and the phoneme ids the model read.
 
         Returns ``(None, tokens)`` as soon as the audio passes ``max_samples``.
+        Raises ``UnreadableTextError`` when the G2P cannot read the text, or
+        when it reads nothing but punctuation: text in another script or only
+        emoji or symbols leaves no sound to speak.
         """
         vocab = self._model.vocab
         parts: list[np.ndarray] = []
         samples = 0
         tokens = 0
+        spoken = False
         for result in pipeline(text, voice=voice_path, speed=speed):
             if result.audio is None:
                 continue
+            # Kokoro's phoneme letters are Unicode letters; its punctuation is not.
+            spoken = spoken or any(phoneme.isalpha() for phoneme in result.phonemes)
             tokens += sum(1 for phoneme in result.phonemes if phoneme in vocab) + _BOUNDARY_IDS_PER_CHUNK
             chunk = result.audio.detach().float().cpu().numpy().reshape(-1)
             samples += chunk.shape[0]
             if samples > max_samples:
                 return None, tokens
             parts.append(chunk)
-        if not parts:
-            return np.zeros(0, dtype=np.float32), tokens
+        if not spoken:
+            raise UnreadableTextError(_ERR_NOTHING_TO_SPEAK)
         return np.concatenate(parts), tokens
 
 

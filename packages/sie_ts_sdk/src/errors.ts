@@ -540,8 +540,7 @@ export class JobFailedError extends SIEError {
   readonly state: string | undefined;
 
   /**
-   * The gateway's terminal outcome (e.g. `reexecution_required`), or
-   * `null`/`undefined` when the status doc carried none.
+   * The gateway's terminal outcome, or `null`/`undefined` when the status doc carried none.
    */
   readonly outcome: string | null | undefined;
 

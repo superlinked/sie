@@ -1259,6 +1259,37 @@ def test_gemma_generate_preserves_reasoning_markers_for_sie_suppression(mock_asy
     assert result.text == "answer"
 
 
+@patch("sie_server.adapters.sglang.generation.httpx.AsyncClient")
+def test_qwen4_generate_keeps_its_special_think_close_for_sie_suppression(mock_async_client: MagicMock) -> None:
+    # Qwen4's template seeds ``<think>`` in the prompt, so the engine text opens
+    # inside the block; ``</think>`` is a special token that would otherwise be dropped.
+    sse_lines = [
+        'data: {"text": "private</think>answer", "meta_info": {"prompt_tokens": 1, "completion_tokens": 3, "finish_reason": {"type": "stop"}}}',
+    ]
+    client_instance = _make_client_with_stream(_FakeStreamingResponse(sse_lines))
+    mock_async_client.return_value = client_instance
+    adapter = SGLangGenerationAdapter(
+        model_name_or_path="Qwen/Qwen4-35B-A3B-FP8",
+        served_model_name="Qwen/Qwen4-35B-A3B-FP8",
+        reasoning_parser="qwen4",
+    )
+    adapter._server_url = "http://localhost:30005"
+
+    result = asyncio.run(
+        collect_generation(
+            suppress_thinking_blocks(
+                adapter.generate(prompt="<|im_start|>assistant\n<think>", max_new_tokens=8),
+                start_inside=True,
+                reasoning_format="qwen4",
+            )
+        )
+    )
+
+    body = client_instance.stream.call_args.kwargs["json"]
+    assert body["sampling_params"]["skip_special_tokens"] is False
+    assert result.text == "answer"
+
+
 def _posted_generate_body(
     mock_async_client: MagicMock,
     prompt: str,

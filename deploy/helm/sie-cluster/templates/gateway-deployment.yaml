@@ -491,8 +491,9 @@ spec:
       affinity:
         # Prefer spreading gateway replicas across nodes, mirroring the worker
         # StatefulSet. Without it two replicas can co-schedule and a single
-        # node drain takes the whole edge out at once. Preferred (not
-        # required) so single-node dev clusters still schedule every replica.
+        # node drain takes the whole edge out at once. Zones come second, so that
+        # one zone does not hold every replica. Preferred (not required) so
+        # single-node dev clusters still schedule every replica.
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
             - weight: 100
@@ -501,6 +502,12 @@ spec:
                   matchLabels:
                     {{- include "sie-cluster.gateway.selectorLabels" . | nindent 20 }}
                 topologyKey: kubernetes.io/hostname
+            - weight: 50
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    {{- include "sie-cluster.gateway.selectorLabels" . | nindent 20 }}
+                topologyKey: topology.kubernetes.io/zone
       {{- end }}
       {{- with .Values.gateway.tolerations }}
       tolerations:

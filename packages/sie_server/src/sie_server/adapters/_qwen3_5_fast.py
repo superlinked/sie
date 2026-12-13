@@ -36,6 +36,8 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
+from sie_server.adapters._cuda_graphs import RECORDING_LOCK
+
 FP8 = torch.float8_e4m3fn
 _FP8_MAX = 448.0
 # Adapter options that change the base model or scale updates in ways a slot does not reproduce.
@@ -51,6 +53,7 @@ _UNSUPPORTED_LORA = (
 FILLER = 16
 GROUPS = (16, 32)
 _CONV_BLOCK = 64
+_READ_BYTES = 64 * 2**20
 
 
 def group_of(length: int) -> int:
@@ -77,6 +80,19 @@ def backbone_name(key: str) -> str | None:
         if key.startswith(prefix) and name.startswith(("embed_tokens.", "layers.", "norm.")):
             return name
     return None
+
+
+def to_device(tensor: torch.Tensor, device: str) -> torch.Tensor:
+    """A checkpoint tensor in bf16 on ``device``, read from disk in parts of about ``_READ_BYTES``.
+
+    ``tensor`` is a file mapping, so a device copy straight from it waits for the disk inside the CUDA call, and CUDA
+    calls of other threads, such as the GPU health probe's, can wait with it. Each part is read into host memory first.
+    """
+    rows = max(1, _READ_BYTES * len(tensor) // tensor.nbytes)
+    out = torch.empty(tensor.shape, dtype=torch.bfloat16, device=device)
+    for part, source in zip(out.split(rows), tensor.split(rows), strict=True):
+        part.copy_(source.clone())
+    return out
 
 
 class Linear:
@@ -145,7 +161,7 @@ class Model:
                     if name is not None:
                         if name in weights:
                             raise ValueError(f"The checkpoint holds the backbone tensor {name} twice")
-                        weights[name] = handle.get_tensor(key).to(device, torch.bfloat16)
+                        weights[name] = to_device(handle.get_tensor(key), device)
                     elif key == "lm_head.weight":
                         head = handle.get_tensor(key)[list(label_ids)]
         if head is None:
@@ -348,10 +364,14 @@ class Engine:
 
     def prime(self, tokens: int) -> None:
         """Tune each linear's GEMM for every autotune row bucket up to ``tokens``, so no forward tunes on the
-        request path.
+        request path. With a kernel cache, a later process reads the tuning results and the compiled kernels.
         """
-        from sie_server.adapters._fp8_triton import m_bucket
+        from sie_server.adapters import _kernel_cache
+        from sie_server.adapters._fp8_triton import _matmul, m_bucket
+        from sie_server.adapters._lora_triton import _matmul_lora
 
+        # Triton's own cache directory does not separate GPU products, whose best tiles differ.
+        _matmul.cache_results = _matmul_lora.cache_results = _kernel_cache.enable()
         buckets = sorted({m_bucket(rows) for rows in range(1, tokens + 1)})
         seen = set()
         for layer in self.m.layers:
@@ -529,13 +549,16 @@ class Engine:
                 full_k.index_copy_(0, b.pre_index, shared_k.repeat(b.slots, 1, 1))
                 full_v.index_copy_(0, b.pre_index, shared_v.repeat(b.slots, 1, 1))
             key, v, max_k = full_k, full_v, b.max_len + b.prefix
+        # Told that no row has more than one query, FlashAttention may split the keys of a call with few rows, which
+        # rounds differently from the same rows in a larger call. It never splits when the limit is two.
+        max_q = 2 if last_only else max(2, b.max_len)
         out = self.attention(
             q,
             key,
             v,
             b.cu_q if last_only else b.cu32,
             b.cu_k32 if getattr(b, "prefix", 0) else b.cu32,
-            1 if last_only else b.max_len,
+            max_q,
             max_k,
             softmax_scale=m.hd**-0.5,
             causal=True,
@@ -680,7 +703,7 @@ class PackedGraphs:
                 self.engine._forward_fused(batch)
             torch.cuda.synchronize()
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=pool):
+            with RECORDING_LOCK, torch.cuda.graph(graph, pool=pool, capture_error_mode="thread_local"):
                 self.outputs[tokens] = self.engine._forward_fused(batch)
             self.engine.lora_rows = None
             self.graphs[tokens] = graph

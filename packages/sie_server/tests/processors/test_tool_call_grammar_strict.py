@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
-import orjson
+import meteorjson
 import pytest
 from sie_server.processors.tool_call_grammar import (
     StrictToolError,
@@ -304,13 +304,13 @@ def test_parser_reads_closing_tags_inside_json_for_container_type_names(kind: st
     tools = [_tool("f", {"type": "object", "properties": {"x": {"type": kind}}}, strict=False)]
     body = f"<function=f>\n<parameter=x>\n{value}\n</parameter>\n</function>"
     _, arguments = parse_xml_tool_call(body, tool_parameter_schemas(tools))
-    assert arguments["x"] == orjson.loads(value)
+    assert arguments["x"] == meteorjson.loads(value)
 
 
 def test_structural_tag_serializes() -> None:
     spec = build_strict_tool_grammar(TOOLS, "auto", "qwen_xml")
     assert spec is not None
-    assert orjson.loads(orjson.dumps(spec.value)) == spec.value
+    assert meteorjson.loads(meteorjson.dumps(spec.value)) == spec.value
 
 
 def test_non_strict_requests_keep_the_forcing_regex() -> None:
@@ -646,7 +646,7 @@ def test_parser_keeps_finite_numbers(text: str, expected: float) -> None:
 def test_parser_reads_many_closing_tags_inside_a_json_string() -> None:
     tools = [_tool("f", {"type": "object", "properties": {"tags": {"type": "array", "items": {"type": "string"}}}})]
     tag = "</parameter>" * 40
-    call = _call("f", [("tags", orjson.dumps([tag, "c"]).decode()), ("tail", "x")])
+    call = _call("f", [("tags", meteorjson.dumps([tag, "c"]).decode()), ("tail", "x")])
     body = call.removeprefix("<tool_call>\n").removesuffix("\n</tool_call>")
     assert parse_xml_tool_call(body, tool_parameter_schemas(tools)) == ("f", {"tags": [tag, "c"], "tail": "x"})
 
@@ -690,7 +690,7 @@ def xgr() -> Any:
 def _accepts(xgr: Any, spec: Any, text: str) -> bool:
     from xgrammar.testing import _is_grammar_accept_string
 
-    grammar = xgr.Grammar.from_structural_tag(orjson.dumps(spec.value).decode())
+    grammar = xgr.Grammar.from_structural_tag(meteorjson.dumps(spec.value).decode())
     return bool(_is_grammar_accept_string(grammar, text))
 
 
@@ -737,7 +737,7 @@ def test_backend_and_parser_round_trip_a_closing_tag_inside_a_json_string(xgr: A
 def test_backend_and_parser_round_trip_many_closing_tags_inside_a_json_string(xgr: Any) -> None:
     tools = [_tool("f", {"type": "object", "properties": {"tags": {"type": "array", "items": {"type": "string"}}}})]
     tags = ["</parameter>" * 20]
-    call = _call("f", [("tags", orjson.dumps(tags).decode())])
+    call = _call("f", [("tags", meteorjson.dumps(tags).decode())])
     assert _accepts(xgr, build_strict_tool_grammar(tools, "required", "qwen_xml"), call)
     body = call.removeprefix("<tool_call>\n").removesuffix("\n</tool_call>")
     assert parse_xml_tool_call(body, tool_parameter_schemas(tools)) == ("f", {"tags": tags})

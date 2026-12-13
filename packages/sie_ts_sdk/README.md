@@ -40,10 +40,7 @@ An omitted `apiKey` selects `SIE_API_KEY` only for a base URL with the same
 origin as `SIE_BASE_URL`, or as SIE Serverless while `SIE_BASE_URL` is unset;
 a client for any other URL, such as `http://localhost:8080`, does not pick it
 up. An explicit value always wins; `apiKey: ""` sends no credential and does
-not select SIE Serverless. The `connections` namespace reuses the client's key
-on requests to an explicitly configured `controlPlaneUrl`, so a client whose
-`controlPlaneUrl` is on another origin must pass `apiKey` explicitly rather
-than rely on `SIE_API_KEY`.
+not select SIE Serverless.
 
 > **Warning:** only pass `apiKey` in server-side code. Shipping it in a
 > browser bundle exposes the bearer key to anyone who loads the page.

@@ -186,7 +186,12 @@ RUN test "$(uv --version)" = "uv 0.9.28" \
 # is no fresh dependency resolution against a moving index during installation.
 # Source builds may still use build-time dependencies; those and the base venv
 # are outside this runtime-overlay inventory contract.
+#
+# SGLANG_BUILD_RUST_EXTS=none applies only to an SGLang source build (the
+# sglang-qwen4 bundle's Git pin): this stage has no Rust toolchain, and SGLang
+# falls back to Python for its optional Rust extensions. Wheel installs ignore it.
 RUN --mount=type=cache,target=/root/.cache/uv \
+    SGLANG_BUILD_RUST_EXTS=none \
     UV_NO_CACHE=0 UV_COMPILE_BYTECODE=0 UV_HTTP_TIMEOUT=600 uv pip sync \
         --no-config --python /app/.venv/bin/python \
         --target /app/bundle-libs \

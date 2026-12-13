@@ -3,6 +3,7 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
@@ -115,6 +116,27 @@ async def test_a_waiting_config_writer_does_not_deadlock_a_reader_lazy_load() ->
         assert not writer.done()
     await asyncio.wait_for(writer, 1)
     assert registry.get_config("test").tasks.encode.dense.dim == 384
+
+
+async def test_a_slow_load_is_logged_with_its_duration_and_no_guessed_cause(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    registry = ModelRegistry()
+    registry.add_config(_make_config())
+    now = [1000.0]
+    monkeypatch.setattr("sie_server.core.registry.time", SimpleNamespace(monotonic=lambda: now[0]))
+    adapter = MagicMock()
+    adapter.memory_footprint.return_value = 1000
+    adapter.load.side_effect = lambda device: now.__setitem__(0, now[0] + 583)
+
+    with (
+        caplog.at_level("WARNING", logger="sie_server.core.registry"),
+        patch("sie_server.core.model_loader.load_adapter", return_value=adapter),
+    ):
+        await registry.load_async("test", "cpu")
+
+    slow = [message for message in caplog.messages if "583s" in message]
+    assert slow == ["Model 'test' loaded, but took 583s (>300s)"]
 
 
 async def test_cancelled_config_writer_reopens_reader_admission() -> None:

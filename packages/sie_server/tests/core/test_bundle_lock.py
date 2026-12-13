@@ -330,6 +330,22 @@ def test_declared_source_cannot_be_substituted_with_same_version(source):
         _check_requirement_source(requirement, package)
 
 
+def test_declared_vcs_subdirectory_must_match_the_lock():
+    commit = "b" * 40
+    requirement = Requirement(f"demo @ git+https://github.com/example/demo@{commit}#subdirectory=python")
+    package = {"vcs": {"url": "https://github.com/example/demo", "commit-id": commit, "subdirectory": "python"}}
+    _check_requirement_source(requirement, package)
+    for vcs in (
+        {"url": "https://github.com/example/demo", "commit-id": commit},
+        {"url": "https://github.com/example/demo", "commit-id": commit, "subdirectory": "other"},
+        {"url": "https://github.com/example/demo", "commit-id": "c" * 40, "subdirectory": "python"},
+    ):
+        with pytest.raises(ValueError, match="declared VCS source"):
+            _check_requirement_source(requirement, {"vcs": vcs})
+    with pytest.raises(ValueError, match="declared VCS source"):
+        _check_requirement_source(Requirement(f"demo @ git+https://github.com/example/demo@{commit}#egg=demo"), package)
+
+
 def test_direct_root_artifact_is_not_silently_omitted(locked):
     locks, _bundles, root_lock = locked
     root_lock.write_text(root_lock.read_text().replace('registry = "https://pypi.org/simple"', f'url = "{WHEEL_URL}"'))

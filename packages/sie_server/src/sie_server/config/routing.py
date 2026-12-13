@@ -94,7 +94,12 @@ def numerical_evidence_refusal(
 
 
 # The adapter classes whose questions are fixed by their weights (sie_server.api.systemone.FIXED_QUESTION_ADAPTERS).
-_FIXED_QUESTION_ADAPTERS = frozenset({"sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter"})
+_FIXED_QUESTION_ADAPTERS = frozenset(
+    {
+        "sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter",
+        "sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter",
+    }
+)
 
 
 def fixed_question_fallback_refusal(config: ModelConfig) -> str | None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import threading
@@ -11,6 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from sie_server.adapters._cuda_graphs import recordings_held_off
+from sie_server.adapters._lora_source import resolve_lora_source
 from sie_server.adapters.base import ModelAdapter
 from sie_server.adapters.lora import LoraRuntimeConfig
 from sie_server.config.model import ModelConfig, ProfileAdaptiveBatching, is_immutable_revision, lora_entry_ref
@@ -403,6 +406,13 @@ class ModelLoader:
             if self._disk_cache is not None:
                 self._touch_disk_locked(dependency)
             logger.debug("Tokenizer dependency %s@%s available at %s", dependency, revision, dependency_path)
+
+        # ``adapter.load()`` attaches these under the post-download timeout, which must not cover their download.
+        loadtime = config.resolve_profile("default").loadtime
+        revisions = config.lora_revisions()
+        for served_name in loadtime.get("preload_loras") or ():
+            source, _ = lora_entry_ref(loadtime["lora_paths"][served_name])
+            resolve_lora_source(source, revisions.get(source))
 
     def _ensure_disk_space_locked(self, model_id: str) -> list[str]:
         assert self._disk_cache is not None
@@ -987,11 +997,18 @@ def _run_load_with_markers(name: str, device: str, adapter: ModelAdapter) -> Non
     time separately. They are emitted unconditionally — adapters whose ``warmup()``
     is a no-op still produce both warmup markers so the parser can attribute
     consistently across adapters (the resulting ``warmup_s`` is just ~0).
+
+    No model records CUDA graphs while ``adapter.load()`` runs, because a load
+    may draw random numbers on the GPU to initialize weights. An adapter
+    records its own graphs in ``warmup()`` or later. An engine that loads in
+    its own process holds nothing off.
     """
+    in_own_process = getattr(adapter, "manages_own_load_timeout", False) is True
     logger.info("Model deserialize start: '%s' on %s", name, device)
     started = time.monotonic()
     try:
-        adapter.load(device)
+        with contextlib.nullcontext() if in_own_process else recordings_held_off():
+            adapter.load(device)
     except RuntimeError as exc:
         _raise_if_adapter_startup_timeout(name, started, exc)
         raise

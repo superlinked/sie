@@ -184,6 +184,13 @@ Request a profile with `gpu="l40s"` or `gpu="rtx-pro-6000"`. Both pools carry
 the `default` and `sglang` bundles and scale to zero; set `minReplicas: 1` on
 a latency-bound lane (see above).
 
+Models that need transformers 5, such as LightOnOCR, GLM-OCR, GLiNER2 and the
+Qwen decision models, run in the `transformers5` bundle. The `l4` pool has that
+lane switched off, because the image pre-pull would download its image to every
+L4 node. Enable it with
+`--set workers.pools.l4.bundles.transformers5.enabled=true`. It scales to zero
+unless you set its `minReplicas`.
+
 ## Cluster model cache
 
 Pre-populate shared object storage with model weights so worker pods don't re-download from HuggingFace on every cold start. The Python SDK pulls from the cache first and falls back to HF on miss.
@@ -265,6 +272,29 @@ For an existing release, enable or disable this setting during a controlled
 recreation of the affected worker StatefulSet; retained cache PVCs are
 disposable acceleration state and may be deleted separately when no longer
 needed.
+
+### In-process Triton kernels
+
+The in-process Qwen3.5 label-token adapter compiles Triton kernels and tunes
+their tile sizes when it loads. It keeps both, so a later load on the same cache
+reads them back:
+
+| Worker | Cache location | Kept across |
+| --- | --- | --- |
+| `kernelCache.enabled: false` (default) | `/models/sie-kernels/<container>`, on the pod's model volume | process and container restarts |
+| `kernelCache.enabled: true` | the replica's claim | pod replacement too, also on another node that can attach the volume |
+| `docker run` | `/app/.cache/sie-kernels`, or the volume mounted there | restarts of the same container, or as long as the volume |
+
+Files are separated by GPU product, driver, Python, torch and Triton version,
+and Triton's own keys cover the kernel source. A missing or damaged file is
+compiled or tuned again. Set `TRITON_CACHE_DIR` to use Triton's own cache
+instead; it does not keep tuning results by default.
+
+The compiled kernels are GPU code that the worker runs, and the checksums detect
+damage, not tampering. Every container gets its own directory. Do not point
+several workers at one cache, and do not fill it from a source you would not run
+code from. Containers that mount the same volume, including your
+`extraInitContainers`, can write to it.
 
 ## Payload store
 
@@ -396,11 +426,8 @@ The chart stores hook-applied ScaledObjects in deterministic Helm-owned
 ConfigMap shards of at most 32 worker lanes. Chart-managed autoscaling admits
 192 physical worker lanes when KEDA and Prometheus are external, or 96 when
 either dependency is installed by this release; the gateway's telemetry
-runtime can still represent 1,024. These chart limits keep the complete Helm
-release record conservative with maximum-length, high-entropy identities. With
-Helm 3.16.4, the external profile encodes 192 lanes to about 840 KiB and the
-worst bundled profile encodes 96 lanes to about 853 KiB, each leaving at least
-64 KiB below the 917,504-byte release budget at this revision.
+runtime can still represent 1,024. These chart limits bound the
+[release record](#release-record-size).
 The ordinary post-install/post-upgrade/post-rollback hook applies the target
 shards and prunes removed release-managed ScaledObjects. It refuses to adopt a
 same-name object unless that object already carries this Helm release's exact
@@ -706,7 +733,7 @@ still read it, so the Secret read limits under [Who holds which
 token](#who-holds-which-token) apply.
 
 The applier reads both token files once, when it starts. After you rotate the
-gateway client token, restart it as step 2 of
+gateway client token, restart it as step 3 of
 [rotating the gateway token](#gateway-token) says. The gateway also reads its
 admin token once, when it starts, and accepts one at a time, so after you
 rotate the gateway admin token, restart the gateway and then the applier:
@@ -758,6 +785,27 @@ alerts use kube-state-metrics, while queue pressure comes from the
 gateway-owned KEDA contract. Runtime pressure still travels in the worker
 heartbeat that feeds the gateway; it is not duplicated as application
 Prometheus instrumentation.
+
+## Release record size
+
+Helm stores every release revision in one Secret: the packaged chart files, the
+values, and the rendered manifests, compressed. Kubernetes refuses a Secret over
+1,048,576 bytes, and the install then fails with `Too long: may not be more than
+1048576 bytes`. `mise run helm -- package` therefore fails when the record for
+the default values or for any shipped `values-*.yaml` is over 917,504 bytes. The
+rest is left for your own values and worker lanes.
+
+With Helm 3.16.4, the record is about 545,000 bytes for the default values and
+780,000 to 787,000 bytes for the cloud values files. At the
+[lane limits](#autoscaling), measured with one pool per lane and random
+12-character pool, profile, queue and bundle names, it is about 752,000 bytes
+for 192 lanes with external KEDA and Prometheus, and 882,000 bytes for 96 lanes
+on `values-gke.yaml`. Random 63-character names bring both close to 1,000,000
+bytes, so use short names near the lane limits.
+
+To keep the record small, the package leaves out this README (`helm show readme`
+prints nothing) and the [vendored cert-manager CRDs](#vendored-crds) have no
+field descriptions.
 
 ## Configuration
 
@@ -1260,6 +1308,41 @@ helm install sie deploy/helm/sie-cluster \
   -f deploy/helm/sie-cluster/values-ha.yaml
 ```
 
+Each NATS member needs its own node, so that losing one node keeps the quorum.
+The cluster needs three nodes that accept the NATS pods, or an autoscaler that
+can add them; until then the remaining members stay `Pending`. Members also
+prefer different zones. On an existing release whose members share a node, the
+upgrade restarts them one at a time, and each needs a free node in the zone of
+its volume. If the volumes share a zone without enough nodes, a member stays
+`Pending`. With streams that have three replicas, give that member a new volume:
+
+1. Check that the other two members are ready and hold a current replica of every
+   stream. Each stream's leader lists its replicas in `/jsz?streams=true` on the
+   monitoring port, `8222`.
+2. Check that the StorageClass of the new claim has
+   `volumeBindingMode: WaitForFirstConsumer`, and that its `allowedTopologies`, if
+   set, include a zone with a free node. That is the class named in
+   `nats.config.jetstream.fileStore.pvc.storageClassName`, or the cluster's current
+   default class, which can differ from the old claim's. The new volume is then
+   created in the zone of a node that can run the member. With `Immediate` it can
+   land in a zone without a free node again.
+3. Delete the `Pending` member's volume claim and then its pod. The member starts
+   with an empty volume and copies the streams.
+4. Wait until its replicas are current before you touch another member. With two
+   members down the queue stops, and deleting the only current volume loses the
+   queued work.
+
+To allow members to share a node, for example on a small test cluster:
+
+```yaml
+nats:
+  podTemplate:
+    topologySpreadConstraints:
+      kubernetes.io/hostname:
+        whenUnsatisfiable: ScheduleAnyway
+        minDomains: null   # valid only with DoNotSchedule
+```
+
 The NATS members authenticate their routes to each other as `sie-route` (see
 "NATS authentication").
 
@@ -1682,7 +1765,8 @@ run time.
   and the tooling that manages pools.
 - **Gateway client token (when set or generated):** API clients, every gateway
   pod, and every worker sidecar, which presents it when it calls the gateway.
-  See [Securing the cluster](#securing-the-cluster).
+  With `workers.common.workerSidecar.gatewayToken` set, the sidecars receive
+  that Secret key instead. See [Securing the cluster](#securing-the-cluster).
 - **Worker token (when `workers.auth.enabled`):** every gateway pod and every
   worker container that serves the worker API, which is the container that
   runs model code. All workers share it.
@@ -1894,8 +1978,10 @@ come from one Secret, generated or managed by the operator:
 While the gateway receives the generated token, `gateway.extraEnv` cannot set
 `SIE_AUTH_TOKEN` or `SIE_AUTH_TOKENS`, which would replace it.
 
-The worker sidecars receive the same Secret as `SIE_GATEWAY_API_KEY` and
-present its first comma-separated token when they call the gateway, so
+By default the worker sidecars receive the same Secret as `SIE_GATEWAY_API_KEY`
+and present its first comma-separated token when they call the gateway. Every
+sidecar then holds every client token in that Secret. To give the sidecars
+their own token, see [below](#separate-worker-sidecar-token).
 `workers.common.workerSidecar.extraEnv` cannot set `SIE_GATEWAY_API_KEY`
 while the chart wires it. The MCP edge does not receive the Secret: set
 `mcpEdge.clusterApiKey.existingSecretName` and `mcpEdge.clusterApiKey.secretKey`
@@ -1905,15 +1991,19 @@ requires a token, `mcpEdge.enabled` is set, `mcpEdge.clusterBaseUrl` is empty
 (the edge calls the in-cluster gateway), and no cluster API key is set. With
 token auth, pool create, renew, and delete also need the
 [gateway admin token](#gateway-admin-token). The render fails when the client
-token, a `gateway.extraEnv` token Secret, or the MCP edge cluster API key is
-the same Secret key as a checked credential: the Hugging Face
-token, a NATS password, the gateway admin token, either sie-config token, an
+token, a `gateway.extraEnv` token Secret, the MCP edge cluster API key, or the
+worker sidecars' own token is the same Secret key as a checked credential: the
+Hugging Face token (the one the workers read and the one `hfToken.create`
+creates), a NATS password, the gateway admin token, either sie-config token, an
 image pull secret, an oauth2-proxy secret, the Better Stack token, a bundled
 Grafana admin username or password, the dependency keys below, the MCP connector
 secrets, or a chart-managed ingress TLS key. Gateway client credentials may
 share a key with each other. Worker tokens, gateway client credentials (including
-`gateway.extraEnv` token refs and MCP edge client keys), and upstream credentials
-all use this same finite inventory.
+`gateway.extraEnv` token refs, MCP edge client keys and the worker sidecars' own
+token), and upstream credentials all use this same finite inventory. The render
+also fails when a Hugging Face token is the same Secret key as the gateway admin
+token or either sie-config token, because the worker containers that run model
+code read it.
 
 Bundled dependency refs are checked only when their actual consumer is enabled
 and its namespace matches the SIE workload namespace. The chart uses the enabled
@@ -1993,19 +2083,176 @@ The second step rolls only the gateway.
 
 **Rotating the gateway token.** Pods read the token at start, and deleting
 the generated Secret replaces every client's token at once. For a rotation
-without a cutover, use an operator-managed Secret:
+without a cutover, use an operator-managed Secret, named in
+`gateway.auth.tokenSecretName`. Prepare it in this order, running `helm upgrade`
+and waiting for the rollout after each change:
 
-1. Put the new token first and keep the old one: `new-token,old-token`. Run
-   `helm upgrade` (with the Secret's name in `gateway.auth.tokenSecretName`)
-   and restart the gateway and the worker StatefulSets. The gateway accepts
-   both tokens, and the worker sidecars present the first one.
-2. Move every client, including the MCP edge's key and the placement
-   applier's `placementApplier.clientToken` key, to the new token, and restart
-   the placement applier, which reads its token at start.
-3. Remove the old token from the Secret and restart the gateway.
+- The MCP edge and the placement applier present the whole value of their key, so
+  `mcpEdge.clusterApiKey` and `placementApplier.clientToken` must each name a key
+  that holds one token. If either names the gateway's own key, give it another
+  key that holds only the current token.
+- `SIE_AUTH_TOKEN` or `SIE_AUTH_TOKENS` in `gateway.extraEnv` replaces the Secret
+  on the gateway. Before you change the Secret key, follow [the steps for leaving
+  extraEnv](#moving-gateway-auth-out-of-extraenv) in their own order. They say
+  which tokens the key must hold.
 
-To leave a generated token, copy it into your own Secret as the old token in
-step 1, then set `gateway.auth.tokenSecretName`.
+Then rotate:
+
+1. Append the new token and keep the old one: `old-token,new-token`. Restart the
+   gateway and wait for the rollout, so that every gateway pod accepts both
+   tokens before a worker sidecar presents the new one.
+2. Once the old gateway pods have exited, move the new token first:
+   `new-token,old-token`. Restart the worker StatefulSets and wait for the
+   rollout: the sidecars present the first token. Skip this step if they have
+   [their own token](#separate-worker-sidecar-token), which must stay listed.
+3. Move every client to the new token, including the MCP edge's
+   `mcpEdge.clusterApiKey` key and the placement applier's
+   `placementApplier.clientToken` key. Both read their token at start: restart
+   both and wait for both rollouts.
+4. Once the old pods of step 3 have exited, remove the old token from the
+   Secret, restart the gateway and wait for the rollout.
+
+A rollout can report done while old pods are still terminating. They can keep
+serving for up to their termination grace period: 135 seconds for the gateway by
+default (`gateway.drain`) and 30 seconds, the Kubernetes default, for the MCP
+edge. Until its old pods have exited, the gateway can still accept a removed
+token or refuse a new one.
+
+To leave a generated token, first copy it into your own Secret as the only
+token, set `gateway.auth.tokenSecretName`, run `helm upgrade` and wait for the
+rollouts. An MCP edge or placement applier key that names the generated Secret
+needs a key of its own too, as above. Then start at step 1.
+
+#### Moving gateway auth out of extraEnv
+
+When `gateway.extraEnv` repeats a variable that the chart also sets, removing the
+entry can make Helm delete both from the live Deployment. Without
+`SIE_AUTH_TOKEN` the gateway refuses every API request. Without `SIE_AUTH_MODE`
+as well, it runs without authentication.
+
+These steps are for a release that already runs chart 0.11.0 or later. Worker
+sidecars of older charts present the whole Secret key, so the gateway refuses their
+calls when the key lists several tokens. Before you start:
+
+- If the sidecars have a token of their own in
+  `workers.common.workerSidecar.extraEnv`, or `gatewayToken` is set, the chart
+  must support [`gatewayToken`](#separate-worker-sidecar-token), which 0.11.7 and
+  earlier ignore. From 0.11.0 to 0.11.7, first upgrade to a published release
+  later than 0.11.7, with the auth values, `gateway.extraEnv` and the sidecar
+  `extraEnv` unchanged, and wait for the rollouts. Otherwise step 3 gives the
+  sidecars every client token.
+- Use exactly the chart that is installed now, after any upgrade above, for every
+  run in step 3. For a published chart, pass the version that `helm list` shows as
+  `--version`. If the installed chart came from a checkout, use the same path at the
+  same commit, because its version can match a different published chart. Do not
+  change the chart between steps 1 and 5: an older one can ignore `gatewayToken`,
+  and a newer one's hooks can wait for a metric that the paused gateway does not
+  send.
+- If `mcpEdge.clusterApiKey`, `placementApplier.clientToken`, the sidecars'
+  `gatewayToken` or their `SIE_GATEWAY_API_KEY` entry in `extraEnv` names the key
+  that the gateway will use, give it another key that holds only its current
+  token, run `helm upgrade` with the same installed chart and wait for its
+  rollout. The first two present the whole value of their key, and the sidecars
+  would receive every client token.
+- Then, in the Secret that `gateway.auth.tokenSecretName` will name, set the key
+  `gateway.auth.tokenSecretKey` (default `SIE_AUTH_TOKEN`) to exactly the tokens
+  the gateway accepts now, separated by commas, or it refuses the missing ones
+  after step 5. A non-empty `SIE_AUTH_TOKENS` is the whole list: the gateway then
+  ignores `SIE_AUTH_TOKEN`. If the worker sidecars already read this key and you
+  changed it, restart the worker StatefulSets and wait for the rollout.
+
+Then keep new gateway pods from starting until the Deployment is right:
+
+1. Pause the gateway's rollout:
+
+   ```bash
+   kubectl rollout pause deployment/<FULLNAME>-gateway -n <NAMESPACE>
+   ```
+
+2. In one values change, set `gateway.auth.mode: token` and
+   `gateway.auth.tokenSecretName`, and remove `SIE_AUTH_MODE`, `SIE_AUTH_TOKEN`
+   and `SIE_AUTH_TOKENS` from `gateway.extraEnv`. Also remove
+   `SIE_GATEWAY_API_KEY` from `workers.common.workerSidecar.extraEnv`, or the
+   render fails. If it held a token of the sidecars' own, store that token in a
+   Secret key and name the key in [`gatewayToken`](#separate-worker-sidecar-token)
+   in the same change. The gateway's Secret must list it too. Without
+   `gatewayToken`, the sidecars receive every client token.
+3. Run the same `helm upgrade` twice. Both runs must succeed: the second one
+   restores what the first one deleted. After a failed run, repeat the upgrade
+   until two runs have succeeded, even if the check in step 4 already passes. Leave
+   out options that roll back on failure, such as `--atomic`, and `--force`, which
+   resumes the rollout. `--wait` does not wait for a paused Deployment.
+4. Check the live Deployment. The command prints no token:
+
+   ```bash
+   kubectl get deployment <FULLNAME>-gateway -n <NAMESPACE> -o jsonpath='{range .spec.template.spec.containers[0].env[?(@.name=="SIE_AUTH_MODE")]}mode={.value}{"\n"}{end}{range .spec.template.spec.containers[0].env[?(@.name=="SIE_AUTH_TOKEN")]}token from {.valueFrom.secretKeyRef.name}/{.valueFrom.secretKeyRef.key}{"\n"}{end}{range .spec.template.spec.containers[0].env[?(@.name=="SIE_AUTH_TOKENS")]}SIE_AUTH_TOKENS still set{"\n"}{end}'
+   ```
+
+   It must print exactly these two lines, with your Secret and key:
+
+   ```text
+   mode=token
+   token from <SECRET>/<KEY>
+   ```
+
+   Anything else means that the Deployment is not ready: do not resume. Repeat the
+   upgrade as in step 3, and if that does not help, correct the values. Until you
+   resume, gateway pods keep the old settings, including pods that are replaced or
+   added.
+5. Only then resume, and wait for the rollout:
+
+   ```bash
+   kubectl rollout resume deployment/<FULLNAME>-gateway -n <NAMESPACE>
+   kubectl rollout status deployment/<FULLNAME>-gateway -n <NAMESPACE>
+   ```
+
+#### Separate worker sidecar token
+
+`workers.common.workerSidecar.gatewayToken` gives the worker sidecars of every
+pool a token from another Secret key:
+
+```yaml
+gateway:
+  auth:
+    mode: token
+    tokenSecretName: sie-gateway-tokens # client tokens and the sidecar token
+workers:
+  common:
+    workerSidecar:
+      gatewayToken:
+        existingSecretName: sie-sidecar-gateway-token
+        secretKey: token # the sidecar token alone
+```
+
+The key must hold one token: every sidecar holds whatever the key lists. The
+gateway's client tokens must list the same token. Otherwise the gateway refuses
+the sidecars' calls, and workers of a named queue pool can stop pulling work. The
+chart cannot check either at render time. The render fails when only one of
+`existingSecretName` and `secretKey` is set, when `gatewayToken` holds any other
+field, and when an enabled pool or bundle sets its own
+`workerSidecar.gatewayToken`. A generated gateway token Secret holds a single
+token, so listing a second one needs an operator-managed
+`gateway.auth.tokenSecretName`.
+
+The separate token is still a gateway client token, with the access of any other
+client token, inference included. It only lets you revoke the sidecars' token
+without changing a client's, and keeps the client tokens out of the sidecars.
+
+To start using a separate token, or to rotate it, without refused calls, first
+prepare the gateway's Secret as for
+[rotating the gateway token](#gateway-token). Then:
+
+1. Append the new token to the gateway's Secret, keeping the old one, restart
+   the gateway and wait for the rollout.
+2. Once the old gateway pods have exited, put the new token in the sidecars'
+   Secret key, or point `gatewayToken` at a key that holds it and run
+   `helm upgrade`.
+3. Roll the worker StatefulSets and wait for the rollout. The sidecars read the
+   token at start: a `helm upgrade` that changes `gatewayToken` rolls them, but a
+   change to the Secret's content alone needs `kubectl rollout restart`.
+4. Remove the old token from the gateway's Secret, unless clients still use it,
+   restart the gateway and wait for the rollout. Old gateway pods can accept the
+   removed token until they exit, up to 135 seconds later by default.
 
 ### Worker token
 
@@ -2534,10 +2781,22 @@ cert-manager and trust-manager CRDs are vendored at `deploy/helm/sie-cluster/crd
 
 The vendored bundles are pinned to the same version as the subchart pins in `Chart.yaml`:
 
-- `crds/cert-manager.crds.yaml` — fetched from the cert-manager release: `curl -fsSL -o crds/cert-manager.crds.yaml https://github.com/cert-manager/cert-manager/releases/download/v<X.Y.Z>/cert-manager.crds.yaml`
+- `crds/cert-manager.crds.yaml` — fetched from the cert-manager release, without the field descriptions. They validate nothing and take about 175,000 bytes of every [release record](#release-record-size); `kubectl explain` shows the fields without them. From the chart directory:
+
+  ```bash
+  curl -fsSL https://github.com/cert-manager/cert-manager/releases/download/v<X.Y.Z>/cert-manager.crds.yaml | awk '
+    BEGIN { print "# Modified by SIE: field descriptions removed."; skip = -1 }
+    { match($0, /^ */) }
+    skip >= 0 && (RLENGTH > skip || NF == 0) { next }
+    { skip = -1 }
+    /^ *description: *[^ ]/ { skip = RLENGTH; next }
+    { print }
+  ' > crds/cert-manager.crds.yaml
+  ```
+
 - `crds/trust-manager.crds.yaml` — extracted from the subchart tarball: `helm template trust-manager charts/trust-manager-v<X.Y.Z>.tgz --show-only templates/crd-trust.cert-manager.io_bundles.yaml > crds/trust-manager.crds.yaml`
 
-When bumping the subchart version pin in `Chart.yaml`, re-vendor both files and re-run the golden-diff tests to surface CRD schema changes.
+When bumping the subchart version pin in `Chart.yaml`, re-vendor both files. `tools/ci/tests/test_helm_render.py` compares the cert-manager file with the CRDs in the locked subchart, descriptions aside.
 
 ### Uninstall caveat
 
@@ -2665,6 +2924,11 @@ API without an admin token. See [sie-config tokens](#sie-config-tokens).
 ## Observability
 
 Observability components (Prometheus, Grafana, Loki, Tempo, DCGM Exporter, Alloy, Event Exporter) are included as optional sub-chart dependencies. Enable them in your values overlay (e.g. `kube-prometheus-stack.install: true`, `observability.logs.install: true`, `observability.tracing.tempo.install: true`, or `kubernetes-event-exporter.install: true`).
+
+The bundled Loki runs as a single binary without the subchart's memcached
+caches, which request about 11 GiB of memory by default. If you need them for
+heavy log queries, set `loki.chunksCache.enabled=true` and
+`loki.resultsCache.enabled=true`, and size each with its `allocatedMemory` (MB).
 
 Every enabled OpenTelemetry producer and every bundled-collector branch uses
 the same canonical resource identity. Local installs may fall back to

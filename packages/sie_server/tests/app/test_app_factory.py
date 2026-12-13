@@ -18,6 +18,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sie_server import main
+from sie_server.api import openai_local
 from sie_server.app.app_factory import AppFactory
 from sie_server.app.app_state_config import AppStateConfig
 from sie_server.config.model import EmbeddingDim, EncodeTask, ModelConfig, ProfileConfig, Tasks
@@ -86,6 +87,38 @@ class TestAppLifespanState:
             assert app.state.registry is registry
             assert app.state.ipc_server is ipc_server
             assert app.state.queue_runtime is ipc_server
+
+    @pytest.mark.asyncio
+    async def test_lifespan_closes_generation_proxy_client_after_drain_before_children_stop(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        events: list[tuple[str, bool]] = []
+        proxy: list[Any] = []
+
+        @asynccontextmanager
+        async def _stage(name: str, value: Any = None) -> AsyncGenerator[Any, None]:
+            try:
+                yield value
+            finally:
+                events.append((name, proxy[0].is_closed))
+
+        monkeypatch.delenv("SIE_DISABLE_CUDNN_SDP", raising=False)
+        monkeypatch.setattr(AppFactory, "_configure_torch_threads", MagicMock())
+        monkeypatch.setattr(AppFactory, "_configure_cuda_defaults", MagicMock())
+        monkeypatch.setattr(AppFactory, "_configure_sdpa_backends", MagicMock())
+        monkeypatch.setattr(AppFactory, "_nvml", MagicMock(return_value=_async_value()))
+        monkeypatch.setattr(AppFactory, "_model_registry", MagicMock(return_value=_stage("registry", MagicMock())))
+        monkeypatch.setattr(AppFactory, "_ipc_server", MagicMock(return_value=_async_value(MagicMock())))
+        monkeypatch.setattr(AppFactory, "_graceful_shutdown", MagicMock(return_value=_stage("drain")))
+        monkeypatch.setattr(AppFactory, "_readiness_handling", MagicMock(return_value=_async_value()))
+
+        app = AppFactory.create_app(AppStateConfig())
+
+        async with app.router.lifespan_context(app):
+            proxy.append(openai_local._proxy_client(app))
+            assert openai_local._proxy_client(app) is proxy[0]
+
+        assert events == [("drain", False), ("registry", True)]
 
 
 class TestAllRoutersAlwaysMounted:

@@ -582,8 +582,8 @@ class JobFailedError(SIEError):
     Attributes:
         job_id: The job that failed.
         state: The terminal state (``failed``, ``suspended``, or ``cancelled``).
-        outcome: The gateway's terminal outcome (e.g. ``reexecution_required``),
-            or ``None`` when the status doc carried none.
+        outcome: The gateway's terminal outcome, or ``None`` when the status doc
+            carried none.
         error_code: The gateway's terminal error code (e.g.
             ``RESULT_HANDLE_EXPIRED``), or ``None`` when absent.
     """

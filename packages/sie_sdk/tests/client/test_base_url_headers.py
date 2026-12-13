@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import json
 from typing import Any, Self
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
 from sie_sdk import SIEAsyncClient, SIEClient
 from sie_sdk.client._shared import modal_continuation_path
-from sie_sdk.client.async_ import _AioResponse
 
 BASE_URL = "https://gateway.example.test"
 EDGE_HEADERS = {"Modal-Key": "wk-test", "Modal-Secret": "ws-test"}
@@ -44,26 +43,6 @@ def test_sync_headers_are_copied_and_attached_only_to_exact_base_origin() -> Non
         assert "Modal-Secret" not in cross_origin.headers
         assert client._websocket_headers("wss://gateway.example.test/ws/status")["Modal-Key"] == "wk-test"
         assert "Modal-Key" not in client._websocket_headers("wss://attacker.example/ws/status")
-        client.close()
-
-
-def test_sync_headers_never_ride_control_plane_even_on_same_origin() -> None:
-    with patch("sie_sdk.client.sync.httpx.Client") as client_cls:
-        client_cls.return_value.request.return_value = _json_response({"connections": []})
-        client = SIEClient(
-            BASE_URL,
-            control_plane_url=f"{BASE_URL}/control-plane",
-            org="acme",
-            base_url_headers=EDGE_HEADERS,
-        )
-        client.connections.list()
-
-        call = client_cls.return_value.request.call_args
-        assert call.kwargs["extensions"] == {"sie_skip_base_url_headers": True}
-        control_plane_request = httpx.Request(call.args[0], call.args[1], extensions=call.kwargs["extensions"])
-        client_cls.call_args.kwargs["event_hooks"]["request"][0](control_plane_request)
-        assert "Modal-Key" not in control_plane_request.headers
-        assert "Modal-Secret" not in control_plane_request.headers
         client.close()
 
 
@@ -144,7 +123,7 @@ def test_sync_rejects_unsafe_base_url_headers(headers: Any, error: type[Exceptio
         SIEClient(BASE_URL, base_url_headers=headers)
 
 
-def test_async_rejects_edge_header_that_would_override_connector_idempotency() -> None:
+def test_async_rejects_edge_header_for_an_sdk_owned_name() -> None:
     with pytest.raises(ValueError, match="SDK-owned header"):
         SIEAsyncClient(BASE_URL, base_url_headers={"idempotency-key": "edge-owned"})
 
@@ -247,23 +226,6 @@ async def test_async_headers_are_exact_origin_and_redirects_are_disabled() -> No
     assert client._headers_for_request("/v1/score", {"Modal-Key": "wk-overridden"})["Modal-Key"] == "wk-test"
     assert client._websocket_headers("wss://gateway.example.test/ws/status")["Modal-Secret"] == "ws-test"
     assert "Modal-Secret" not in client._websocket_headers("wss://attacker.example/ws/status")
-    await client.close()
-
-
-@pytest.mark.asyncio
-async def test_async_headers_never_ride_control_plane_even_on_same_origin() -> None:
-    client = SIEAsyncClient(
-        BASE_URL,
-        control_plane_url=f"{BASE_URL}/control-plane",
-        org="acme",
-        base_url_headers=EDGE_HEADERS,
-    )
-    get = AsyncMock(return_value=_AioResponse(200, b'{"connections": []}', {}))
-
-    with patch.object(client, "_get", get):
-        await client.connections.list()
-
-    assert get.call_args.kwargs["include_base_url_headers"] is False
     await client.close()
 
 

@@ -1855,12 +1855,7 @@ class ModelRegistry:
 
                     load_duration = time.monotonic() - load_start
                     if load_duration > 300:
-                        logger.warning(
-                            "Model '%s' took %.0fs to load (>300s) — may indicate a gated model "
-                            "missing HF_TOKEN or network issues",
-                            name,
-                            load_duration,
-                        )
+                        logger.warning("Model '%s' loaded, but took %.0fs (>300s)", name, load_duration)
 
                     load_outcome = "success"
                     return loaded.adapter

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -143,68 +145,12 @@ def test_submit_inline_maps_items_and_posts_v1_jobs() -> None:
         client.close()
 
 
-def test_submit_connector_job_body() -> None:
-    with patch("sie_sdk.client.sync.httpx.Client") as mock_client:
-        mock_client.return_value.request = MagicMock(return_value=_resp(201, _SUBMIT_RESP))
-        client = SIEClient(GW, api_key=KEY)
-        client.jobs.submit(
-            source="postgres://warehouse?query=x",
-            model="BAAI/bge-m3",
-            sink="s3://out/vecs",
-            execution="plan",
-            idempotency_key="plan-postgres-1",
-        )
-        call = mock_client.return_value.request.call_args
-        body = call.kwargs["json"]
-        assert body["src"] == "postgres://warehouse?query=x"
-        assert body["connection"] == "warehouse"
-        assert body["sink"] == "s3://out/vecs"
-        assert body["sink_connection"] == "out"
-        assert body["execution"] == "plan"
-        assert [(key, value) for key, value in call.kwargs["headers"].items() if key.lower() == "idempotency-key"] == [
-            ("Idempotency-Key", "plan-postgres-1")
-        ]
-        client.close()
-
-
-def test_submit_connector_requires_retry_stable_idempotency_key_before_io() -> None:
+def test_submit_refuses_a_uri_source_before_io() -> None:
     with patch("sie_sdk.client.sync.httpx.Client") as mock_client:
         client = SIEClient(GW, api_key=KEY)
-        with pytest.raises(ValueError, match="idempotency_key"):
-            client.jobs.submit(
-                source="postgres://warehouse?query=x",
-                model="BAAI/bge-m3",
-                execution="plan",
-            )
+        with pytest.raises(ValueError, match="source must be inline items"):
+            client.jobs.submit(source="postgres://warehouse?query=x", model="BAAI/bge-m3")
         mock_client.return_value.request.assert_not_called()
-        client.close()
-
-
-def test_submit_field_map_job_body() -> None:
-    """field_map + output_field ride the wire; upload:// derives no connection."""
-    with patch("sie_sdk.client.sync.httpx.Client") as mock_client:
-        mock_client.return_value.request = MagicMock(return_value=_resp(201, _SUBMIT_RESP))
-        client = SIEClient(GW, api_key=KEY)
-        client.jobs.submit(
-            source="upload://file-abc?format=csv",
-            model="BAAI/bge-m3",
-            sink="upload://file-out",
-            field_map={"id_field": "doc_id", "input_field": "text", "carry": ["source_url"], "input_type": "text"},
-            output_field="embedding",
-            execution="run",
-            idempotency_key="run-upload-1",
-        )
-        body = mock_client.return_value.request.call_args.kwargs["json"]
-        assert body["src"] == "upload://file-abc?format=csv"
-        assert body["sink"] == "upload://file-out"
-        assert "connection" not in body  # internal scheme: OUR store, no org connection
-        assert body["field_map"] == {
-            "id_field": "doc_id",
-            "input_field": "text",
-            "carry": ["source_url"],
-            "input_type": "text",
-        }
-        assert body["output_field"] == "embedding"
         client.close()
 
 
@@ -214,13 +160,10 @@ def test_submit_score_options_query_rides_the_wire() -> None:
         mock_client.return_value.request = MagicMock(return_value=_resp(201, _SUBMIT_RESP))
         client = SIEClient(GW, api_key=KEY)
         client.jobs.submit(
-            source="postgres://warehouse?query=x",
+            source=["a", "b"],
             model="BAAI/bge-m3",
             operation="score",
-            sink="postgres://warehouse?table=scores",
             options={"query": "rank these documents"},
-            execution="run",
-            idempotency_key="run-score-1",
         )
         body = mock_client.return_value.request.call_args.kwargs["json"]
         assert body["operation"] == "score"
@@ -258,52 +201,8 @@ def test_sync_job_id_is_one_percent_encoded_path_segment(job_id: str, encoded_jo
         assert mock_client.return_value.request.call_args.args == ("GET", f"/v1/jobs/{encoded_job_id}")
         client.jobs.cancel(job_id)
         assert mock_client.return_value.request.call_args.args == ("POST", f"/v1/jobs/{encoded_job_id}/cancel")
-        client.jobs.execute(job_id, 3, "execute-plan-3")
-        assert mock_client.return_value.request.call_args.args == ("POST", f"/v1/jobs/{encoded_job_id}/execute")
-        client.jobs.repair(job_id, 3, 2, "repair-plan-3-attempt-2")
-        assert mock_client.return_value.request.call_args.args == ("POST", f"/v1/jobs/{encoded_job_id}/repair")
         client.jobs.results(job_id)
         assert mock_client.return_value.request.call_args.args == ("GET", f"/v1/jobs/{encoded_job_id}")
-        client.close()
-
-
-def test_execute_posts_exact_revision_and_one_idempotency_key() -> None:
-    with patch("sie_sdk.client.sync.httpx.Client") as mock_client:
-        mock_client.return_value.request = MagicMock(return_value=_resp(200, {"id": "job-1", "state": "queued"}))
-        client = SIEClient(GW, api_key=KEY)
-        result = client.jobs.execute("job-1", 3, "execute-plan-3")
-        call = mock_client.return_value.request.call_args
-        assert call.args == ("POST", "/v1/jobs/job-1/execute")
-        assert call.kwargs["json"] == {"plan_revision": 3}
-        assert [(key, value) for key, value in call.kwargs["headers"].items() if key.lower() == "idempotency-key"] == [
-            ("Idempotency-Key", "execute-plan-3")
-        ]
-        assert result["id"] == "job-1"
-        client.close()
-
-
-def test_repair_posts_exact_revision_predecessor_and_one_idempotency_key() -> None:
-    with patch("sie_sdk.client.sync.httpx.Client") as mock_client:
-        mock_client.return_value.request = MagicMock(return_value=_resp(202, {"id": "job-1", "state": "running"}))
-        client = SIEClient(GW, api_key=KEY)
-        result = client.jobs.repair("job-1", 3, 2, "repair-plan-3-attempt-2")
-        call = mock_client.return_value.request.call_args
-        assert call.args == ("POST", "/v1/jobs/job-1/repair")
-        assert call.kwargs["json"] == {"plan_revision": 3, "recovery_attempt_ordinal": 2}
-        assert [(key, value) for key, value in call.kwargs["headers"].items() if key.lower() == "idempotency-key"] == [
-            ("Idempotency-Key", "repair-plan-3-attempt-2")
-        ]
-        assert result["id"] == "job-1"
-        client.close()
-
-
-def test_wait_returns_stable_planned_phase_without_polling() -> None:
-    planned = {"id": "job-plan-1", "state": "queued", "execution": "plan", "phase": "planned"}
-    with patch("sie_sdk.client.sync.httpx.Client") as mock_client:
-        mock_client.return_value.request = MagicMock(return_value=_resp(200, planned))
-        client = SIEClient(GW, api_key=KEY)
-        assert client.jobs.wait("job-plan-1", poll_s=0)["phase"] == "planned"
-        mock_client.return_value.request.assert_called_once()
         client.close()
 
 
@@ -319,55 +218,92 @@ def test_list_returns_data_array() -> None:
         client.close()
 
 
-def test_results_reads_local_refs_and_decodes(tmp_path: Any) -> None:
-    ref = tmp_path / "chunk0.msgpack"
-    ref.write_bytes(
-        msgpack.packb(
-            [
-                {
-                    "success": True,
-                    "id": str(i),
-                    "units": {"input_tokens": 5},
-                    "result_msgpack": msgpack.packb(
-                        {"dense": {"dims": 4, "values": [0.1, 0.2, 0.3, 0.4]}}, use_bin_type=True
-                    ),
-                }
-                for i in range(3)
-            ],
-            use_bin_type=True,
-        )
+def test_results_fetches_refs_and_decodes() -> None:
+    chunk = msgpack.packb(
+        [
+            {
+                "success": True,
+                "id": str(i),
+                "units": {"input_tokens": 5},
+                "result_msgpack": msgpack.packb(
+                    {"dense": {"dims": 4, "values": [0.1, 0.2, 0.3, 0.4]}}, use_bin_type=True
+                ),
+            }
+            for i in range(3)
+        ],
+        use_bin_type=True,
     )
+    ref = "https://gw.test/chunk-0"
     job = {
         "id": "job-1",
         "state": "succeeded",
         "total_items": 3,
         "settled_credits": 15,
-        "output": {"kind": "refs", "chunks": [{"seq": 0, "items": 3, "state": "succeeded", "ref": str(ref)}]},
+        "output": {"kind": "refs", "chunks": [{"seq": 0, "items": 3, "state": "succeeded", "ref": ref}]},
     }
-    with patch("sie_sdk.client.sync.httpx.Client") as mock_client:
+    with (
+        patch("sie_sdk.client.sync.httpx.Client") as mock_client,
+        patch("sie_sdk.client.sync.httpx.get", return_value=MagicMock(status_code=200, content=chunk)) as fetch,
+    ):
         mock_client.return_value.request = MagicMock(return_value=_resp(200, job))
         client = SIEClient(GW, api_key=KEY)
         results = client.jobs.results("job-1")
         assert results["retrieved"] == 3
         assert results["dims"] == 4
         assert results["items"][0]["dense"].shape == (4,)
+        assert fetch.call_args.args == (ref,)
         client.close()
 
 
+def _local_refs(path: Path) -> list[str]:
+    return [str(path), path.as_uri(), os.path.relpath(path)]
+
+
+def test_results_refuse_a_local_file_ref(tmp_path: Path) -> None:
+    path = tmp_path / "chunk0.msgpack"
+    path.write_bytes(_result_chunk("0"))
+    for ref in _local_refs(path):
+        with patch("sie_sdk.client.sync.httpx.Client") as mock_client:
+            mock_client.return_value.request = MagicMock(return_value=_resp(200, _result_job(ref)))
+            client = SIEClient(GW, api_key=KEY)
+            with pytest.raises(RequestError) as exc_info:
+                client.jobs.results("job-1")
+            assert exc_info.value.code == "bad_ref"
+            client.close()
+
+
+@pytest.mark.asyncio
+async def test_async_results_refuse_a_local_file_ref(tmp_path: Path) -> None:
+    path = tmp_path / "chunk0.msgpack"
+    path.write_bytes(_result_chunk("0"))
+    client = SIEAsyncClient(GW, api_key=KEY)
+    for ref in _local_refs(path):
+        with patch.object(client.jobs, "get", new=AsyncMock(return_value=_result_job(ref))):
+            with pytest.raises(RequestError) as exc_info:
+                await client.jobs.results("job-1")
+            assert exc_info.value.code == "bad_ref"
+    await client.close()
+
+
 @pytest.mark.parametrize("settled", ["15.140000", None])
-def test_results_carry_settled_credits_decimal_when_reported(tmp_path: Any, settled: str | None) -> None:
-    ref = tmp_path / "chunk0.msgpack"
-    ref.write_bytes(_result_chunk("0"))
+def test_results_carry_settled_credits_decimal_when_reported(settled: str | None) -> None:
     job: dict[str, Any] = {
         "id": "job-1",
         "state": "succeeded",
         "total_items": 1,
         "settled_credits": 15,
-        "output": {"kind": "refs", "chunks": [{"seq": 0, "items": 1, "state": "succeeded", "ref": str(ref)}]},
+        "output": {
+            "kind": "refs",
+            "chunks": [{"seq": 0, "items": 1, "state": "succeeded", "ref": "https://gw.test/0"}],
+        },
     }
     if settled is not None:
         job["settled_credits_decimal"] = settled
-    with patch("sie_sdk.client.sync.httpx.Client") as mock_client:
+    response = MagicMock(status_code=200, content=_result_chunk("0"))
+    with (
+        patch("sie_sdk.client.sync.httpx.Client") as mock_client,
+        patch("sie_sdk.client.sync.httpx.get", return_value=response),
+    ):
         mock_client.return_value.request = MagicMock(return_value=_resp(200, job))
         client = SIEClient(GW, api_key=KEY)
         results = client.jobs.results("job-1")
@@ -629,17 +565,6 @@ async def test_async_submit_serializes_json_body() -> None:
 
 
 @pytest.mark.asyncio
-async def test_async_wait_returns_stable_planned_phase_without_polling() -> None:
-    client = SIEAsyncClient(GW, api_key=KEY)
-    client._get = AsyncMock(
-        return_value=_FakeAio(200, {"id": "job-plan-1", "state": "queued", "execution": "plan", "phase": "planned"})
-    )
-    assert (await client.jobs.wait("job-plan-1", poll_s=0))["phase"] == "planned"
-    client._get.assert_awaited_once()
-    await client.close()
-
-
-@pytest.mark.asyncio
 async def test_async_submit_floors_long_running_timeout() -> None:
     """jobs.submit floors the per-call timeout to 120s (parity with the sync client)."""
     client = SIEAsyncClient(GW, api_key=KEY)
@@ -650,37 +575,11 @@ async def test_async_submit_floors_long_running_timeout() -> None:
 
 
 @pytest.mark.asyncio
-async def test_async_submit_field_map_body() -> None:
-    client = SIEAsyncClient(GW, api_key=KEY)
-    client._post = AsyncMock(return_value=_FakeAio(201, _SUBMIT_RESP))
-    await client.jobs.submit(
-        source="postgres://wh?query=select id, body, source_url from docs",
-        model="BAAI/bge-m3",
-        sink="postgres://wh?table=doc_vectors",
-        field_map={"id_field": "id", "input_field": "body", "carry": ["source_url"]},
-        output_field="embedding",
-        execution="plan",
-        idempotency_key="async-plan-postgres-1",
-    )
-    body = json.loads(client._post.call_args.kwargs["data"])
-    assert body["field_map"] == {"id_field": "id", "input_field": "body", "carry": ["source_url"]}
-    assert body["output_field"] == "embedding"
-    assert body["connection"] == "wh"
-    assert body["execution"] == "plan"
-    assert client._post.call_args.kwargs["headers"]["Idempotency-Key"] == "async-plan-postgres-1"
-    await client.close()
-
-
-@pytest.mark.asyncio
-async def test_async_submit_connector_requires_retry_stable_idempotency_key_before_io() -> None:
+async def test_async_submit_refuses_a_uri_source_before_io() -> None:
     client = SIEAsyncClient(GW, api_key=KEY)
     client._post = AsyncMock()
-    with pytest.raises(ValueError, match="idempotency_key"):
-        await client.jobs.submit(
-            source="postgres://wh?query=select id, body from docs",
-            model="BAAI/bge-m3",
-            execution="plan",
-        )
+    with pytest.raises(ValueError, match="source must be inline items"):
+        await client.jobs.submit(source="postgres://warehouse?query=x", model="BAAI/bge-m3")
     client._post.assert_not_awaited()
     await client.close()
 
@@ -733,42 +632,8 @@ async def test_async_job_id_is_one_percent_encoded_path_segment(job_id: str, enc
     assert client._get.call_args.args[0] == f"/v1/jobs/{encoded_job_id}"
     await client.jobs.cancel(job_id)
     assert client._post.call_args.args[0] == f"/v1/jobs/{encoded_job_id}/cancel"
-    await client.jobs.execute(job_id, 3, "execute-plan-3")
-    assert client._post.call_args.args[0] == f"/v1/jobs/{encoded_job_id}/execute"
-    await client.jobs.repair(job_id, 3, 2, "repair-plan-3-attempt-2")
-    assert client._post.call_args.args[0] == f"/v1/jobs/{encoded_job_id}/repair"
     await client.jobs.results(job_id)
     assert client._get.call_args.args[0] == f"/v1/jobs/{encoded_job_id}"
-    await client.close()
-
-
-@pytest.mark.asyncio
-async def test_async_execute_posts_exact_revision_and_one_idempotency_key() -> None:
-    client = SIEAsyncClient(GW, api_key=KEY)
-    client._post = AsyncMock(return_value=_FakeAio(200, {"id": "job-9", "state": "queued"}))
-    result = await client.jobs.execute("job-9", 2, "async-execute-plan-2")
-    call = client._post.call_args
-    assert call.args[0] == "/v1/jobs/job-9/execute"
-    assert json.loads(call.kwargs["data"]) == {"plan_revision": 2}
-    assert [(key, value) for key, value in call.kwargs["headers"].items() if key.lower() == "idempotency-key"] == [
-        ("Idempotency-Key", "async-execute-plan-2")
-    ]
-    assert result["id"] == "job-9"
-    await client.close()
-
-
-@pytest.mark.asyncio
-async def test_async_repair_posts_exact_revision_predecessor_and_one_idempotency_key() -> None:
-    client = SIEAsyncClient(GW, api_key=KEY)
-    client._post = AsyncMock(return_value=_FakeAio(202, {"id": "job-9", "state": "running"}))
-    result = await client.jobs.repair("job-9", 2, 1, "async-repair-plan-2-attempt-1")
-    call = client._post.call_args
-    assert call.args[0] == "/v1/jobs/job-9/repair"
-    assert json.loads(call.kwargs["data"]) == {"plan_revision": 2, "recovery_attempt_ordinal": 1}
-    assert [(key, value) for key, value in call.kwargs["headers"].items() if key.lower() == "idempotency-key"] == [
-        ("Idempotency-Key", "async-repair-plan-2-attempt-1")
-    ]
-    assert result["id"] == "job-9"
     await client.close()
 
 

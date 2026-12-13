@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 import torch
 from PIL import Image
+from sie_server.adapters._cuda_graphs import RECORDING_LOCK
 from sie_server.adapters.lighton_ocr.adapter import LightOnOCR3Adapter
 from sie_server.core.prepared import GlmOcrPayload, LightOnOCR3Payload, PreparedItem
 from sie_server.core.preprocessor.vision import LightOnOCR3Preprocessor
@@ -63,6 +64,7 @@ class _Model:
 
     def generate(self, **kwargs: Any) -> torch.Tensor:
         assert torch.is_inference_mode_enabled()
+        assert RECORDING_LOCK.locked(), "sampling draws on the GPU, so no graph may be recorded meanwhile"
         self.calls.append(kwargs)
         ids = kwargs["input_ids"]
         return torch.cat((ids, ids[:, -1:] + 100), dim=1)

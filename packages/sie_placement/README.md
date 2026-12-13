@@ -53,9 +53,9 @@ Receipts and demand name the primitive a lane runs: `encode`, `score`,
 already reports the generation and transcription routes as `generate` and
 `extract`. An adapter folds the remaining route labels the same way:
 `embeddings`, the OpenAI-compatible route that the gateway rewrites into an
-encode request, counts as `encode`; `moderations` answers 501 without serving
-a model, so it carries no demand to place; `other` names no primitive and is
-not assigned to one.
+encode request, counts as `encode`. `moderations`, rewritten into an extract
+request, counts as `extract`. `other` names no primitive and is not assigned to
+one.
 
 ## Service levels
 

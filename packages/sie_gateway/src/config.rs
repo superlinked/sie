@@ -726,7 +726,8 @@ fn env_static_queue_pools(key: &str) -> Vec<PoolSpec> {
 /// because resolution lowercases the lookup.
 ///
 /// A target may be a bare model id (`Org/Model`), a concrete profile variant
-/// (`Org/Model:profile`), or a bundle-qualified spec (`bundle:/Org/Model`).
+/// (`Org/Model:profile`), or a bundle-qualified spec (`bundle:/Org/Model`),
+/// each optionally followed by a LoRA it selects (`Org/Model?lora=name`).
 /// The bundle form lets an operator pin a precision / profile bundle for a job
 /// — e.g. map `sql` to a BF16 bundle that avoids an FP8 accuracy regression
 /// on SQL. `resolve_model_spec_with_aliases` (proxy.rs) applies

@@ -12,6 +12,10 @@ across every runner in the process:
   being recorded, PyTorch's caching allocator will not free cached blocks to
   satisfy another allocation, so another model on the same GPU could run out
   of memory;
+- no recording while a thread loads a model or samples
+  (``recordings_held_off``): recording puts the device's default random
+  generator in capture mode for the whole process, and PyTorch then fails
+  every draw from it on another thread;
 - no recording while less than a tenth of the device's memory is free;
 - a runner's graphs hold at most 4% of the device's memory.
 """
@@ -19,6 +23,8 @@ across every runner in the process:
 from __future__ import annotations
 
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 import torch
@@ -29,6 +35,31 @@ RECORDING_LOCK = threading.Lock()
 RECORDING_HEADROOM = 0.1
 # Device memory a runner's graphs may hold, as a share of the device's memory.
 MEMORY_BUDGET_SHARE = 0.04
+_HOLDS_LOCK = threading.Lock()
+_holds = 0
+
+
+@contextmanager
+def recordings_held_off() -> Iterator[None]:
+    """Keep every runner from recording while the block runs, so that it can draw random numbers on the GPU.
+
+    Waits for a recording in progress. Blocks on different threads overlap:
+    the first takes ``RECORDING_LOCK`` and the last releases it, and a runner
+    that would record meanwhile runs its forward eagerly. A block must not
+    take ``RECORDING_LOCK`` itself.
+    """
+    global _holds
+    with _HOLDS_LOCK:
+        if _holds == 0:
+            RECORDING_LOCK.acquire()
+        _holds += 1
+    try:
+        yield
+    finally:
+        with _HOLDS_LOCK:
+            _holds -= 1
+            if _holds == 0:
+                RECORDING_LOCK.release()
 
 
 @dataclass

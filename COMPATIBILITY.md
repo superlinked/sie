@@ -104,6 +104,49 @@ or undeclared keys.
   An omitted `strict` is not strict on either route, while OpenAI's Responses
   API tries strict mode whenever the schema allows it.
 
+## SDK connector jobs and connections: removed
+
+The Python and TypeScript SDKs no longer submit jobs that read from or write to
+a connector URI (`postgres://`, `s3://`, `upload://`), and no longer manage
+connections. This is a **breaking minor change**. It skips the deprecation
+window below: no server in this repository implements these requests, so the
+methods had nothing to call here.
+
+- `client.connections` is removed, with the client options that only it used:
+  `control_plane_url` and `org` (Python), `controlPlaneUrl` and `org`
+  (TypeScript). Python raises `TypeError` for them; untyped TypeScript code can
+  still pass them, and they are ignored.
+- `client.jobs.execute` and `client.jobs.repair` are removed.
+- `client.jobs.submit` takes inline items only. A URI `source`, or any `sink`
+  other than `"return"` or its alias `"default"`, fails in the client before a
+  request is sent. The connection, field-map, output-field, execution and
+  idempotency-key arguments are removed, and passing one is an error. In
+  TypeScript, a removed option set to `null` or `undefined` is ignored.
+- `client.jobs.wait` no longer returns early for a job that was planned and
+  never executed. It polls until its timeout and then raises
+  `job_wait_timeout`.
+
+`client.jobs.results` decodes dense vectors only, so the steps below replace a
+connector job that stored dense embeddings. For any other output, call the
+matching client method, such as `client.score` or `client.extract`, and write
+what it returns to your store.
+
+To migrate a dense `encode` job:
+
+1. Read the rows in your own code and pass them to `client.jobs.submit` as
+   inline items: `source=[...]` (Python) or `{ source: [...] }` (TypeScript).
+2. Wait for the job to finish with `client.jobs.wait`.
+3. Read the results with `client.jobs.results`.
+4. Before you write them to your store, check that the job's `state` is
+   `succeeded`, that `retrieved` equals `total_items`, and that every item has
+   `success` set to true and a `dense` vector. `client.jobs.wait` also returns
+   for a job that failed, was suspended or was cancelled.
+5. Match results to rows by position: a complete result set is in the order in
+   which you submitted the items. Do not match on a result's `id`, which can be
+   one the server generated.
+
+Inline jobs send the same request as before.
+
 This document defines SIE's compatibility commitments: what constitutes a breaking change, how deprecations are communicated, and what must be true before declaring 1.0.
 
 ---

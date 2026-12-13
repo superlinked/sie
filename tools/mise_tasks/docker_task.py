@@ -9,24 +9,35 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import tomllib
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import yaml
-
-from tools.ci import cuda13_image_smoke, engine_launch_contract, rust_cuda_image_smoke
-from tools.ci.release_artifact import create_manifest, validate_manifest
-from tools.ci.release_guard import api, stable_version
+if __package__:
+    from tools.ci import cuda13_image_smoke, engine_launch_contract, rust_cuda_image_smoke
+    from tools.ci.release_artifact import create_manifest, validate_manifest
+    from tools.ci.release_guard import api, stable_version
+else:
+    # As a script, import from this directory and tools/ci only, never from the repository root.
+    sys.path.insert(1, str(Path(__file__).resolve().parents[1] / "ci"))
+    import cuda13_image_smoke
+    import engine_launch_contract
+    import rust_cuda_image_smoke
+    from release_artifact import create_manifest, validate_manifest
+    from release_guard import api, stable_version
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MATRIX = ROOT / ".github/release-matrix.json"
 DEFAULT_DOCKER_PLATFORM = "linux/amd64"
+PUBLIC_REGISTRY = "ghcr.io/superlinked"
 SOURCE_REVISION = re.compile(r"[0-9a-f]{40}")
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?")
 SERVER_RUST_SUFFIX = "cuda12-sm89"
+PUSH_ATTEMPTS = 3
+PUSH_RETRY_SECONDS = 15
 # Loads the image into Docker like --load. Docker stores layers uncompressed,
 # so gzip only shrinks the tarball in transit: the fastest level is enough.
 # Uncompressed layers do not fit the runner disk for the largest images.
@@ -92,6 +103,9 @@ def validate_release_versions(version: str) -> None:
 
 
 def bundle_platform(bundle: str) -> str:
+    # The publishers run without the project environment and do not read bundles.
+    import yaml  # noqa: PLC0415
+
     if re.fullmatch(r"[a-z0-9][a-z0-9-]*", bundle) is None:
         raise ValueError("invalid release bundle name")
     path = ROOT / "packages/sie_server/bundles" / f"{bundle}.yaml"
@@ -121,7 +135,7 @@ def validate_target(target: ServerTarget) -> None:
         )
 
 
-def load_release_matrix(path: Path = DEFAULT_MATRIX) -> tuple[ServerTarget, ...]:
+def load_release_matrix(path: Path = DEFAULT_MATRIX, *, check_bundles: bool = True) -> tuple[ServerTarget, ...]:
     data: dict[str, Any] = json.loads(path.read_text())
     platforms = data.get("platforms")
     bundles = data.get("bundles")
@@ -143,8 +157,9 @@ def load_release_matrix(path: Path = DEFAULT_MATRIX) -> tuple[ServerTarget, ...]
     identities = [(target.platform, target.bundle) for target in targets]
     if len(identities) != len(set(identities)):
         raise ValueError("release matrix contains duplicate platform/bundle targets")
-    for target in targets:
-        validate_target(target)
+    if check_bundles:
+        for target in targets:
+            validate_target(target)
     return tuple(targets)
 
 
@@ -394,20 +409,29 @@ def remote_image_id(image: str, *, allow_missing: bool = False) -> str | None:
 
 def publish_archive(image: str, directory: Path, *, version: str, source_revision: str, run_id: str) -> None:
     stable_version(version)
-    if not image.startswith("ghcr.io/superlinked/") or f":v{version}" not in image:
-        raise ValueError("publication requires a versioned public image reference")
+    if image not in expected_versioned_images(PUBLIC_REGISTRY, version, load_release_matrix(check_bundles=False)):
+        raise ValueError("publication requires a versioned image of the release matrix")
     manifest = load_image_archive(image, directory, version=version, source_revision=source_revision, run_id=run_id)
     expected = manifest["metadata"]["image_id"]
-    existing = remote_image_id(image, allow_missing=True)
-    if existing is not None and existing != expected:
-        raise ValueError("refusing to overwrite a different versioned image")
-    if existing is None:
-        run(["docker", "push", image])
+    for attempt in range(1, PUSH_ATTEMPTS + 1):
+        existing = remote_image_id(image, allow_missing=True)
+        if existing is not None and existing != expected:
+            raise ValueError("refusing to overwrite a different versioned image")
+        if existing is not None:
+            break
+        try:
+            run(["docker", "push", image])
+            break
+        except subprocess.CalledProcessError:
+            if attempt == PUSH_ATTEMPTS:
+                raise
+            print(f"docker push attempt {attempt} of {PUSH_ATTEMPTS} failed; retrying", file=sys.stderr, flush=True)
+            time.sleep(PUSH_RETRY_SECONDS)
     if remote_image_id(image) != expected:
         raise ValueError("remote image does not match the tested image configuration digest")
 
 
-def verify_release(
+def image_evidence(
     registry: str,
     version: str,
     targets: tuple[ServerTarget, ...],
@@ -415,7 +439,7 @@ def verify_release(
     evidence_dir: Path,
     source_revision: str,
     run_id: str,
-) -> None:
+) -> dict[str, str]:
     images = set(expected_versioned_images(registry, version, targets))
     evidence = {}
     for path in evidence_dir.rglob("*.json"):
@@ -438,7 +462,11 @@ def verify_release(
         evidence[image] = metadata["image_id"]
     if set(evidence) != images:
         raise ValueError("image evidence does not cover the exact complete release set")
-    for image, image_id in evidence.items():
+    return evidence
+
+
+def verify_release(registry: str, version: str, targets: tuple[ServerTarget, ...], **kwargs: Any) -> None:
+    for image, image_id in image_evidence(registry, version, targets, **kwargs).items():
         if remote_image_id(image) != image_id:
             raise ValueError(f"remote image differs from tested source-bound image: {image}")
 
@@ -519,8 +547,9 @@ def parser() -> argparse.ArgumentParser:
     matrix = subparsers.add_parser("matrix")
     matrix.add_argument("--file", type=Path, default=DEFAULT_MATRIX)
     matrix.add_argument("--version")
+    matrix.add_argument("--skip-bundle-check", action="store_true")
 
-    for name in ("expected", "verify", "alias"):
+    for name in ("expected", "evidence", "verify", "alias"):
         command = subparsers.add_parser(name)
         command.add_argument("--registry", required=True)
         command.add_argument("--version", required=True)
@@ -563,7 +592,8 @@ def main() -> int:
         if args.command in {"build-server", "build-service"} and args.archive_dir and not args.run_id:
             raise ValueError("archiving requires the original Actions run ID")
         if args.command == "matrix":
-            print(json.dumps({"include": [item.as_json() for item in load_release_matrix(args.file)]}))
+            targets = load_release_matrix(args.file, check_bundles=not args.skip_bundle_check)
+            print(json.dumps({"include": [item.as_json() for item in targets]}))
             if args.version:
                 validate_release_versions(args.version)
         elif args.command == "expected":
@@ -596,11 +626,12 @@ def main() -> int:
                 source_revision=args.source_revision,
                 run_id=args.run_id,
             )
-        elif args.command == "verify":
-            verify_release(
+        elif args.command in {"evidence", "verify"}:
+            operation = image_evidence if args.command == "evidence" else verify_release
+            operation(
                 args.registry,
                 args.version,
-                load_release_matrix(args.matrix_file),
+                load_release_matrix(args.matrix_file, check_bundles=False),
                 evidence_dir=args.evidence_dir,
                 source_revision=args.source_revision,
                 run_id=args.run_id,
@@ -609,7 +640,7 @@ def main() -> int:
             move_aliases(
                 args.registry,
                 args.version,
-                load_release_matrix(args.matrix_file),
+                load_release_matrix(args.matrix_file, check_bundles=False),
                 evidence_dir=args.evidence_dir,
                 source_revision=args.source_revision,
                 run_id=args.run_id,

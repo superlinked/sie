@@ -21,6 +21,7 @@ from sie_server.api.openai_audio import router as openai_audio_router
 from sie_server.api.openai_compat import router as openai_router
 from sie_server.api.openai_completions import router as openai_completions_router
 from sie_server.api.openai_errors import OpenAIErrorEnvelopeMiddleware
+from sie_server.api.openai_local import close_proxy_client
 from sie_server.api.openai_local import router as openai_local_router
 from sie_server.api.openai_responses import router as openai_responses_router
 from sie_server.api.openai_speech import router as openai_speech_router
@@ -178,6 +179,8 @@ class AppFactory:
                 _timed_stage("telemetry", telemetry_sender()),
                 _timed_stage("model_registry", cls._model_registry(config)) as registry,
                 _timed_stage("ipc_server", cls._ipc_server(registry)) as ipc_server,
+                # Exits after in-flight requests drain and before the children stop.
+                _timed_stage("generation_proxy_client", cls._generation_proxy_client(app)),
                 _timed_stage("graceful_shutdown", cls._graceful_shutdown(shutdown_state)),
                 _timed_stage("readiness", cls._readiness_handling()),
             ):
@@ -279,6 +282,15 @@ class AppFactory:
         finally:
             register_liveness_probe(None)
             await server.stop()
+
+    @classmethod
+    @asynccontextmanager
+    async def _generation_proxy_client(cls, app: FastAPI) -> AsyncGenerator[None, None]:
+        """Close the pooled client the chat routes use to reach generation children."""
+        try:
+            yield
+        finally:
+            await close_proxy_client(app)
 
     @classmethod
     @asynccontextmanager

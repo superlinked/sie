@@ -69,9 +69,6 @@ from sie_sdk.jobs import (
     build_job_body,
     decode_chunk_bytes,
     job_chunks,
-    require_connection_name,
-    require_connection_schema_policy,
-    require_connector_idempotency_key,
 )
 from sie_sdk.systemone import SYSTEM_ONE_OPTIONS, system_one_request, system_one_result
 from sie_sdk.types import (
@@ -81,9 +78,6 @@ from sie_sdk.types import (
     ChatCompletion,
     ChatCompletionChunk,
     ChatMessage,
-    Connection,
-    ConnectionCreated,
-    ConnectionRevoked,
     CostEstimate,
     EncodeResult,
     ExtractResult,
@@ -334,9 +328,7 @@ def _attach_origin_scoped_headers(
     base_url: str,
     headers: Mapping[str, str],
 ) -> None:
-    """Attach edge headers only to a non-control-plane request at the gateway origin."""
-    if request.extensions.get("sie_skip_base_url_headers"):
-        return
+    """Attach edge headers only to a request at the gateway origin."""
     if request_matches_base_url_origin(base_url, str(request.url)):
         request.headers.update(headers)
         traceparent = request.extensions.get("sie_encode_traceparent")
@@ -443,9 +435,8 @@ class SIEClient:
             When omitted, the ``SIE_API_KEY`` environment variable is used only if
             ``base_url`` has the same origin as ``SIE_BASE_URL`` (including when
             ``base_url`` itself comes from ``SIE_BASE_URL``), or the SIE
-            Serverless origin while ``SIE_BASE_URL`` is unset; with a
-            ``control_plane_url`` on another origin the key must be passed
-            explicitly. Pass ``""`` to send no credential.
+            Serverless origin while ``SIE_BASE_URL`` is unset. Pass ``""`` to send
+            no credential.
         gpu: Default GPU/machine profile for requests (e.g., "l4", "l4-spot").
             Can be overridden per-call.
         options: Options dict for requests. Merged with per-call options (per-call wins).
@@ -454,9 +445,9 @@ class SIEClient:
         max_connections: Optional maximum number of HTTP connections. Uses
             httpx defaults when omitted.
         base_url_headers: Optional additional headers for the configured gateway
-            origin. Values are copied at construction and never forwarded to a
-            control-plane URL, external payload-store reference, or redirect
-            target. Same-origin capability refs receive only these edge headers.
+            origin. Values are copied at construction and never forwarded to an
+            external payload-store reference or redirect target. Same-origin
+            capability refs receive only these edge headers.
         connect_timeout_s: Seconds allowed to establish a connection (default:
             10). A connection that cannot be established is retried under
             ``wait_for_capacity``.
@@ -474,8 +465,7 @@ class SIEClient:
             transports, proxy/TLS policy, or dynamic authentication. Its base
             URL must match ``base_url`` exactly and redirects must be disabled.
             SDK headers are added and requests stay confined to the gateway
-            origin; a control plane on another origin is unavailable with this
-            option. Existing hooks, authentication, and transport settings are
+            origin. Existing hooks, authentication, and transport settings are
             preserved. Pass ``api_key=""`` to avoid SDK environment credentials
             when the HTTP client supplies its own authentication. The SDK owns
             and closes this client; do not share it with another owner.
@@ -514,8 +504,6 @@ class SIEClient:
         options: dict[str, Any] | None = None,
         pool: PoolSpec | None = None,
         max_connections: int | None = None,
-        control_plane_url: str | None = None,
-        org: str | None = None,
         base_url_headers: Mapping[str, str] | None = None,
         connect_timeout_s: float | None = None,
         read_timeout_s: float | None = None,
@@ -523,7 +511,7 @@ class SIEClient:
         http_client: httpx.Client | None = None,
     ) -> None:
         base_url = resolve_base_url(base_url, api_key)
-        api_key = resolve_api_key(api_key, base_url, control_plane_url)
+        api_key = resolve_api_key(api_key, base_url)
         # Normalize base_url (remove trailing slash)
         validate_base_url(base_url)
         self._base_url = base_url.rstrip("/")
@@ -535,10 +523,6 @@ class SIEClient:
         self._default_gpu = gpu
         self._default_options = options
         self._api_key = api_key
-        # Control-plane base URL + org for the connections namespace (connector
-        # auth lives on the control plane, not the keyed gateway).
-        self._control_plane_url = control_plane_url.rstrip("/") if control_plane_url else None
-        self._org = org
 
         # Multi-pool state: track created pools and their lease renewal threads
         # Key: pool name, Value: (lease_thread, stop_event)
@@ -605,8 +589,6 @@ class SIEClient:
                 raise ValueError("http_client must be open with redirects disabled")
             if max_connections is not None:
                 raise ValueError("configure connection limits on http_client instead")
-            if self._control_plane_url and not request_matches_base_url_origin(self._base_url, self._control_plane_url):
-                raise ValueError("http_client cannot serve a control plane on another origin")
             http_client.headers.update(headers)
             http_client.event_hooks["request"].append(partial(_confine_injected_client_origin, base_url=self._base_url))
             http_client.event_hooks["request"].extend(client_kwargs.get("event_hooks", {}).get("request", []))
@@ -623,9 +605,8 @@ class SIEClient:
         if pool is not None:
             atexit.register(self._cleanup_pool)
 
-        # First-class batch + connector surface.
+        # First-class batch surface.
         self.jobs = _SyncJobs(self)
-        self.connections = _SyncConnections(self)
         # OpenAI-compatible Files + Batches surface — a
         # `base_url` swap makes an `openai` batch caller work unchanged.
         self.files = _SyncFiles(self)
@@ -4115,14 +4096,13 @@ class SIEClient:
 
 
 # ---------------------------------------------------------------------------
-# Jobs + connections namespaces — reuse the client's transport
-# and bearer auth. Jobs ride the keyed gateway (`/v1/jobs`); connections ride
-# the control plane (`/internal/orgs/{org}/connections`).
+# Jobs namespace — reuses the client's transport and bearer auth on the keyed
+# gateway (`/v1/jobs`).
 # ---------------------------------------------------------------------------
 
 
 class _SyncNamespace:
-    """Shared JSON transport for the sync jobs/connections namespaces."""
+    """Shared JSON transport for the sync namespaces."""
 
     def __init__(self, client: SIEClient) -> None:
         self._c = client
@@ -4133,14 +4113,10 @@ class _SyncNamespace:
         url: str,
         *,
         json_body: Any = None,
-        request_headers: Mapping[str, str] | None = None,
         timeout_s: float | None = None,
-        include_base_url_headers: bool = True,
     ) -> Any:
         """One JSON request over the client's httpx transport (bearer auth reused)."""
         headers = {"Accept": JSON_CONTENT_TYPE, "Content-Type": JSON_CONTENT_TYPE}
-        if request_headers:
-            headers.update(request_headers)
         try:
             response = self._c._client.request(
                 method,
@@ -4148,7 +4124,6 @@ class _SyncNamespace:
                 json=json_body,
                 headers=headers,
                 timeout=timeout_s if timeout_s is not None else self._c._timeout,
-                extensions={"sie_skip_base_url_headers": not include_base_url_headers},
             )
         except httpx.ConnectError as e:
             msg = f"Failed to connect to {url}: {e}"
@@ -4181,64 +4156,35 @@ class _SyncJobs(_SyncNamespace):
         model: str,
         operation: str = "encode",
         sink: Any = None,
-        connection: str | None = None,
-        sink_connection: str | None = None,
-        field_map: Mapping[str, Any] | None = None,
-        output_field: str | None = None,
-        execution: Literal["plan", "run"] | None = None,
         when: Any = None,
         output_types: Sequence[str] | None = None,
         options: Mapping[str, Any] | None = None,
-        idempotency_key: str | None = None,
-    ) -> JobSubmitResult | JobStatus:
+    ) -> JobSubmitResult:
         """Submit a batch job (``POST /v1/jobs``).
 
-        Returns the created-job envelope, or the current :class:`JobStatus`
-        when an exact connector idempotency replay has already progressed.
-
-        ``source`` is either inline items (a list, or a bare string = one text
-        item) or a connector ``scheme://<connection>/…`` URI (incl.
-        the internal ``upload://<file-id>`` push-to-us source); ``sink``
-        is ``"return"`` (default), ``"inplace"``, or a connector URI. Jobs are
-        immediate: omit ``when`` or pass ``"now"``; schedule/watch are not yet
-        part of the public jobs schema.
-        ``field_map`` names the uniform source slots
-        (``{"id_field", "input_field", "carry", "input_type"}``) and
-        ``output_field`` the sink target — connector jobs only; the
-        per-connector URI params keep working as aliases. ``options`` is one
-        job-level operation map applied uniformly to every item (operation matrix:
-        score → ``options["query"]``, extract → ``options["labels"]`` /
-        ``options["output_schema"]``, generate → sampling such as
-        ``max_new_tokens``), forwarded as-is.
-        Connector submissions require a caller-owned, retry-stable
-        ``idempotency_key``; inline submissions remain header-free and must
-        omit it.
+        ``source`` is inline items: a list, or a bare string = one text item. A
+        bare string that contains ``://`` is refused; pass such text in a list.
+        ``sink`` is ``"return"`` (default); read the results with
+        :meth:`results`. Jobs are immediate: omit ``when`` or pass ``"now"``;
+        schedule/watch are not yet part of the public jobs schema.
+        ``options`` is one job-level operation map applied uniformly to every
+        item (operation matrix: score → ``options["query"]``, extract →
+        ``options["labels"]`` / ``options["output_schema"]``, generate →
+        sampling such as ``max_new_tokens``), forwarded as-is.
         """
         body = build_job_body(
             source=source,
             operation=operation,
             model=model,
             sink=sink,
-            connection=connection,
-            sink_connection=sink_connection,
-            field_map=field_map,
-            output_field=output_field,
-            execution=execution,
             when=when,
             output_types=output_types,
             options=options,
         )
-        request_headers = None
-        if "src" in body:
-            request_headers = {"Idempotency-Key": require_connector_idempotency_key(idempotency_key)}
-        elif idempotency_key is not None:
-            msg = "idempotency_key applies only to connector-src jobs; inline items must omit it"
-            raise ValueError(msg)
         return self._request_json(
             "POST",
             "/v1/jobs",
             json_body=body,
-            request_headers=request_headers,
             timeout_s=max(self._c._timeout, 120.0),
         )
 
@@ -4257,38 +4203,11 @@ class _SyncJobs(_SyncNamespace):
         """Cancel a job (``POST /v1/jobs/{id}/cancel``); the hold's remainder releases."""
         return self._request_json("POST", f"/v1/jobs/{quote(job_id, safe='')}/cancel")
 
-    def execute(self, job_id: str, plan_revision: int, idempotency_key: str) -> JobStatus:
-        """Confirm one exact connector plan revision for execution."""
-        return self._request_json(
-            "POST",
-            f"/v1/jobs/{quote(job_id, safe='')}/execute",
-            json_body={"plan_revision": plan_revision},
-            request_headers={"Idempotency-Key": require_connector_idempotency_key(idempotency_key)},
-        )
-
-    def repair(
-        self,
-        job_id: str,
-        plan_revision: int,
-        recovery_attempt_ordinal: int,
-        idempotency_key: str,
-    ) -> JobStatus:
-        """Repair one exact recovery-required connector attempt and cutoff."""
-        return self._request_json(
-            "POST",
-            f"/v1/jobs/{quote(job_id, safe='')}/repair",
-            json_body={
-                "plan_revision": plan_revision,
-                "recovery_attempt_ordinal": recovery_attempt_ordinal,
-            },
-            request_headers={"Idempotency-Key": require_connector_idempotency_key(idempotency_key)},
-        )
-
     def results(self, job_id: str) -> JobResults:
         """Retrieve a terminal job's chunk refs and decode the per-item results.
 
-        Reads every chunk that published a TTL'd payload-store ref (local path
-        or http(s) URL in the POC) and unpacks the msgpack ``WorkResult`` array;
+        Reads every chunk that published a TTL'd payload-store ref (an
+        http(s) URL) and unpacks the msgpack ``WorkResult`` array;
         dense embeddings decode to numpy arrays (like :meth:`encode`). A
         ``failed`` chunk still carries a ref with its SUCCESSFUL siblings (which
         are billed) plus the per-item failures, so those refs are read too — only
@@ -4375,20 +4294,17 @@ class _SyncJobs(_SyncNamespace):
         poll_s: float = 2.0,
         raise_on_failure: bool = False,
     ) -> JobStatus:
-        """Poll until terminal, or return a connector plan at its stable planned phase.
+        """Poll until the job reaches a terminal state.
 
         With ``raise_on_failure=True`` a non-successful terminal
         (``failed``/``suspended``/``cancelled``) raises :class:`JobFailedError`
         carrying the status doc's ``outcome``/``error_code`` so the failure is
         actionable without re-reading the doc. The default is unchanged and
-        back-compatible: every terminal (and the ``planned`` plan phase) is
-        returned as-is.
+        back-compatible: every terminal is returned as-is.
         """
         deadline = time.monotonic() + timeout_s
         while True:
             job = self.get(job_id)
-            if job.get("phase") == "planned":
-                return job
             state = job.get("state")
             if state in TERMINAL_JOB_STATES:
                 if raise_on_failure and state != "succeeded":
@@ -4410,85 +4326,31 @@ class _SyncJobs(_SyncNamespace):
             time.sleep(poll_s)
 
     def _read_ref(self, ref: str) -> bytes:
-        """Retrieve a chunk's payload-store ref (local path or http(s) URL, POC).
+        """Retrieve a chunk's payload-store ref, which must be an http(s) URL.
 
-        http(s) refs are fetched without the client's ``Authorization`` header.
+        The server chooses the ref, so any other value is refused: a path would
+        make the client open a local file of the server's choosing. Refs are
+        fetched without the client's ``Authorization`` header.
         An exact gateway-origin capability ref receives the configured edge
         headers (for example Modal proxy auth); external refs remain bare. Ref
         redirects are never followed, so neither credential can reach a redirect
         target.
         """
-        if ref.startswith(("http://", "https://")):
-            headers = {"Accept": "application/octet-stream"}
-            if self._c._base_url_headers and request_matches_base_url_origin(self._c._base_url, ref):
-                headers.update(self._c._base_url_headers)
-            response = httpx.get(
-                ref,
-                headers=headers,
-                timeout=self._c._client.timeout,
-                follow_redirects=False,
-            )
-            if response.status_code >= HTTP_CLIENT_ERROR:
-                handle_error(response)
-            return response.content
-        path = Path(ref)
-        if path.exists():
-            return path.read_bytes()
-        msg = f"cannot retrieve payload-store ref {ref!r} (POC reads local-path and http(s) refs)"
-        raise RequestError(msg, code="bad_ref", status_code=400)
-
-
-class _SyncConnections(_SyncNamespace):
-    """Org-scoped connections (connector auth by name) on the control plane.
-
-    Requires ``control_plane_url`` + ``org`` on the client; the secret is sent on
-    ``add`` and is never returned by ``list`` (only the job-runner resolve path
-    sees it).
-    """
-
-    def _base(self) -> str:
-        if not self._c._control_plane_url:
-            msg = "connections require control_plane_url on the client: SIEClient(..., control_plane_url=..., org=...)"
-            raise ValueError(msg)
-        if not self._c._org:
-            msg = "connections require org on the client: SIEClient(..., org=...)"
-            raise ValueError(msg)
-        return f"{self._c._control_plane_url}/internal/orgs/{self._c._org}/connections"
-
-    def add(
-        self,
-        name: str,
-        type: str,
-        secret: str,
-        *,
-        source_schema: str | None = None,
-        sink_schema: str | None = None,
-    ) -> ConnectionCreated:
-        """Create an org-scoped connection (connector auth).
-
-        PostgreSQL connections may bind an immutable ``source_schema`` /
-        ``sink_schema`` policy. Both schema names must be supplied together;
-        legacy connections without the policy remain ineligible for the strong
-        incremental planner profile.
-        """
-        require_connection_name(name)
-        body: dict[str, Any] = {"type": type, "name": name, "secret": secret}
-        schema_policy = require_connection_schema_policy(type, source_schema, sink_schema)
-        if schema_policy is not None:
-            body["source_schema"], body["sink_schema"] = schema_policy
-        return self._request_json("POST", self._base(), json_body=body, include_base_url_headers=False)
-
-    def list(self) -> Sequence[Connection]:
-        """List the org's active connections (secrets redacted)."""
-        data = self._request_json("GET", self._base(), include_base_url_headers=False)
-        if isinstance(data, dict):
-            return data.get("connections", [])
-        return data if isinstance(data, list) else []
-
-    def revoke(self, name: str) -> ConnectionRevoked:
-        """Revoke (soft-delete) a connection; frees the name for reuse."""
-        canonical_name = require_connection_name(name)
-        return self._request_json("DELETE", f"{self._base()}/{canonical_name}", include_base_url_headers=False)
+        if not ref.startswith(("http://", "https://")):
+            msg = f"cannot retrieve payload-store ref {ref!r} (the SDK reads http(s) refs)"
+            raise RequestError(msg, code="bad_ref", status_code=400)
+        headers = {"Accept": "application/octet-stream"}
+        if self._c._base_url_headers and request_matches_base_url_origin(self._c._base_url, ref):
+            headers.update(self._c._base_url_headers)
+        response = httpx.get(
+            ref,
+            headers=headers,
+            timeout=self._c._client.timeout,
+            follow_redirects=False,
+        )
+        if response.status_code >= HTTP_CLIENT_ERROR:
+            handle_error(response)
+        return response.content
 
 
 # ---------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #MISE description="Build and verify public SIE release images"
-#USAGE arg "<command>" help="Command: matrix, expected, build-server, build-service, load, publish, verify, alias"
+#USAGE arg "<command>" help="Command: matrix, expected, build-server, build-service, load, publish, evidence, verify, alias"
 #USAGE arg "[args]..." help="Arguments for the selected Docker command"
 
 set -euo pipefail

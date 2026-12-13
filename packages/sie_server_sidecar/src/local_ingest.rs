@@ -34,6 +34,9 @@
 //!   decode slot so it cannot prevent the reader from accepting a reserved
 //!   `cancel` control call. A terminal tombstones its stream. Client EOF signals
 //!   cancellation for every active stream on that connection.
+//! * Client EOF also ends every `publish_work` call on that connection. Work
+//!   already dispatched still runs, but it is not retried and no longer extends
+//!   the wait of a `RunBatch` that has not started.
 //! * `publish_work.body` carries opaque `params`, `items`, and
 //!   `dispatch_context` bytes plus a domain-separated SHA-256
 //!   `payload_digest`. This unkeyed checksum detects field-assembly drift
@@ -1062,13 +1065,20 @@ async fn handle_connection(stream: UnixStream, shared: Arc<IngestShared>) {
         // correlated by `id` (same shape as the Python dispatcher server).
         let shared_op = Arc::clone(&shared);
         let writer_op = writer.clone();
+        let lifecycle_op = Arc::clone(&lifecycle);
         tokio::spawn(async move {
             let _operation_permit = operation_permit;
             let _retained_data_permit = retained_data_permit;
             let _inbound_permit = inbound_permit;
             let _operation_id_guard = operation_id_guard;
             let mut span = tracing::Span::none();
-            let frame = run_op(request, &shared_op, &mut span).await;
+            // A closed connection takes no response. Dropping the op tells its
+            // deliveries that the caller is gone.
+            let frame = tokio::select! {
+                biased;
+                frame = run_op(request, &shared_op, &mut span) => frame,
+                _ = lifecycle_op.wait_closed() => return,
+            };
             write_response(&writer_op, frame).instrument(span).await;
         });
     }
@@ -1687,7 +1697,23 @@ async fn publish_validated_work(
     let mut results: Vec<Option<WorkResult>> = Vec::with_capacity(n);
     results.resize_with(n, || None);
 
+    // A missing or non-positive `timeout_ms` must NOT disable the deadline:
+    // that turns the timeout arm into `pending()` forever, pinning the
+    // connection and leaking the detached dispatch if a slot never settles.
+    // Fall back to a bounded default so every op is guaranteed to settle.
+    let timeout_ms = if body.timeout_ms > 0 {
+        body.timeout_ms as u64
+    } else {
+        DEFAULT_PUBLISH_WORK_TIMEOUT_MS
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+
     let (tx, mut rx) = mpsc::unbounded_channel::<LocalDeliveryEvent>();
+    let delivery = |slot, attempt| {
+        Delivery::Local(
+            LocalDelivery::new(slot, attempt, tx.clone()).with_caller_deadline(deadline),
+        )
+    };
     let meta_pool = normalize_pool(&body.admission_pool);
     let mut dispatchable: Vec<(WorkItem, Delivery)> = Vec::with_capacity(n);
     for (slot, wi) in items.iter().enumerate() {
@@ -1701,10 +1727,7 @@ async fn publish_validated_work(
             ));
             continue;
         }
-        dispatchable.push((
-            wi.clone(),
-            Delivery::Local(LocalDelivery::new(slot, 0, tx.clone())),
-        ));
+        dispatchable.push((wi.clone(), delivery(slot, 0)));
     }
     // `tx` stays alive for the whole collect loop so NAK-triggered
     // re-dispatches can mint fresh senders. Loop termination is driven by
@@ -1723,16 +1746,6 @@ async fn publish_validated_work(
         });
     }
 
-    // A missing or non-positive `timeout_ms` must NOT disable the deadline:
-    // that turns the timeout arm into `pending()` forever, pinning the
-    // connection and leaking the detached dispatch if a slot never settles.
-    // Fall back to a bounded default so every op is guaranteed to settle.
-    let timeout_ms = if body.timeout_ms > 0 {
-        body.timeout_ms as u64
-    } else {
-        DEFAULT_PUBLISH_WORK_TIMEOUT_MS
-    };
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
     while pending > 0 {
         let event = tokio::select! {
             biased;
@@ -1797,7 +1810,7 @@ async fn publish_validated_work(
                 // synchronously waiting).
                 let delay = Duration::from_millis(delay_ms.min(LOCAL_RETRY_MAX_DELAY_MS));
                 let wi = items[slot].clone();
-                let delivery = Delivery::Local(LocalDelivery::new(slot, attempt + 1, tx.clone()));
+                let delivery = delivery(slot, attempt + 1);
                 let dispatcher = Arc::clone(&shared.dispatcher);
                 debug!(
                     work_item_id = %wi.work_item_id,
@@ -1805,8 +1818,13 @@ async fn publish_validated_work(
                     delay_ms = delay.as_millis() as u64,
                     "local-ingest: re-dispatching NAKed item"
                 );
+                let caller = tx.clone();
                 tokio::spawn(async move {
-                    tokio::time::sleep(delay).await;
+                    tokio::select! {
+                        biased;
+                        _ = caller.closed() => return,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
                     dispatcher
                         .dispatch_decoded(vec![(wi, delivery)], 1, Instant::now())
                         .await;
@@ -1838,7 +1856,7 @@ async fn publish_validated_work(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn sample_work_item() -> WorkItem {
@@ -1903,6 +1921,25 @@ mod tests {
         };
         body.payload_digest = serde_bytes::ByteBuf::from(compute_payload_digest(&body).to_vec());
         body
+    }
+
+    /// The wire frame of a `publish_work` call for `items`, all of one request.
+    pub(crate) fn publish_work_frame(items: &[WorkItem], timeout_ms: i64) -> Vec<u8> {
+        let mut body = RequestBody {
+            endpoint: items[0].operation.clone(),
+            model: items[0].model_id.clone(),
+            admission_pool: items[0].admission_pool.clone(),
+            request_id: items[0].request_id.clone(),
+            timeout_ms,
+            ..bound_body(items)
+        };
+        body.payload_digest = serde_bytes::ByteBuf::from(compute_payload_digest(&body).to_vec());
+        let request = RequestEnvelope {
+            id: 1,
+            op: OP_PUBLISH_WORK.into(),
+            body,
+        };
+        frame_payload(rmp_serde::to_vec_named(&request).unwrap())
     }
 
     #[tokio::test]

@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod alias_lora_tests;
 pub mod audio;
 pub mod config_api;
 pub mod decisions;
@@ -5,6 +7,7 @@ pub mod grammar;
 pub mod health;
 pub mod messages;
 pub mod models;
+pub mod moderations;
 pub mod pools;
 pub mod proxy;
 pub mod responses;

@@ -6650,6 +6650,22 @@ adapters:
             registry.model_aliases_hash(),
             "8f148dd94bc17272f5e65f1e3cf576bba154eec674877c518d8170c554973711"
         );
+        registry
+            .replace_authoritative_surface_if_current(
+                &registry.capture_generation(),
+                Vec::new(),
+                Vec::new(),
+                AuthoritativeHashes::default(),
+                HashMap::from([(
+                    "acme/classifier".into(),
+                    "default:/acme/policy?lora=policy-v8".into(),
+                )]),
+            )
+            .unwrap();
+        assert_eq!(
+            registry.model_aliases_hash(),
+            "fc50e0a6ef9a1140d01120f5267c9e04c260efbf51b17c5327f404da0e9997b7"
+        );
     }
 
     #[test]

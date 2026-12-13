@@ -116,7 +116,7 @@ def _check_declared_lora(
         if not isinstance(value, str) or value not in declared:
             raise UndeclaredLoraError(
                 f"'options.{key}' must name a LoRA adapter that profile '{profile_name}' of model "
-                f"'{config.sie_id}' declares; {value!r} is not one of them."
+                f"'{config.sie_id}' declares."
             )
 
 

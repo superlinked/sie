@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 import torch
 from sie_sdk.bundle_utils import match_bundle_models
+from sie_server.adapters._cuda_graphs import RECORDING_LOCK
 from sie_server.adapters.granite_speech import adapter as granite_adapter
 from sie_server.adapters.granite_speech.adapter import (
     DEFAULT_PROMPT,
@@ -288,6 +289,21 @@ def test_positive_temperature_samples() -> None:
 
     assert model.generate_calls[0]["do_sample"] is True
     assert model.generate_calls[0]["temperature"] == 0.4
+
+
+@pytest.mark.parametrize(("options", "held"), [({"temperature": 0.4}, True), ({}, False)])
+def test_only_sampling_holds_graph_recordings_off(options: dict[str, Any], held: bool) -> None:
+    adapter, model, _ = _loaded()
+    seen: list[bool] = []
+    generate = model._generate
+    model.language_model.generate.side_effect = lambda **kwargs: (
+        seen.append(RECORDING_LOCK.locked()) or generate(**kwargs)
+    )
+
+    adapter.extract([Item()], options=options, prepared_items=_prepared(_payload(_speech(1.0))))
+
+    assert seen == [held]
+    assert not RECORDING_LOCK.locked()
 
 
 def test_audio_embeddings_replace_the_placeholder_and_rows_are_left_padded() -> None:

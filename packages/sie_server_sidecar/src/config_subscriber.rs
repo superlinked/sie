@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use async_nats::Client;
 use futures_util::StreamExt;
@@ -50,6 +50,8 @@ pub struct ConfigApplyState {
     unsupported_models: SharedUnsupportedModels,
     loaded_models: SharedLoadedModels,
     loading_models: SharedLoadedModels,
+    /// Signature of the export the backend holds unmodified.
+    applied_export: Mutex<Option<blake3::Hash>>,
     /// Config mutation is exclusive while inference takes a shared guard.
     /// This binds each execution to one stable backend registry revision.
     execution_barrier: AsyncRwLock<()>,
@@ -63,6 +65,7 @@ impl ConfigApplyState {
             unsupported_models: Arc::new(RwLock::new(Vec::new())),
             loaded_models: Arc::new(RwLock::new(Vec::new())),
             loading_models: Arc::new(RwLock::new(Vec::new())),
+            applied_export: Mutex::new(None),
             execution_barrier: AsyncRwLock::new(()),
         }
     }
@@ -124,6 +127,23 @@ impl ConfigApplyState {
         self.execution_barrier.read().await
     }
 
+    /// Must be called with `None` before the backend receives any config, and
+    /// with the signature only once it holds exactly that export.
+    pub(crate) fn set_applied_export(&self, signature: Option<blake3::Hash>) {
+        *self
+            .applied_export
+            .lock()
+            .expect("applied export lock poisoned") = signature;
+    }
+
+    pub(crate) fn holds_export(&self, signature: blake3::Hash) -> bool {
+        *self
+            .applied_export
+            .lock()
+            .expect("applied export lock poisoned")
+            == Some(signature)
+    }
+
     pub fn set_epoch_max(&self, epoch: u64) -> bool {
         let mut current = self.epoch();
         while epoch > current {
@@ -173,22 +193,28 @@ impl ConfigApplyState {
     /// hash, then list, matching the heartbeat encoder, so a heartbeat never
     /// pairs one apply's hash with another apply's list.
     fn set_applied_view(&self, hash: String, unsupported_models: Vec<String>) {
-        let mut unsupported: Vec<String> = unsupported_models
-            .into_iter()
-            .map(|model| model.trim().to_string())
-            .filter(|model| !model.is_empty())
-            .collect();
-        unsupported.sort();
-        unsupported.dedup();
         let mut hash_guard = self
             .bundle_config_hash
             .write()
             .expect("bundle config hash lock poisoned");
+        self.set_unsupported_models(unsupported_models);
+        *hash_guard = hash;
+    }
+
+    /// Replace the unsupported models after a restore, which leaves the hash
+    /// as it is. The caller must exclude config applies.
+    pub fn set_unsupported_models(&self, models: Vec<String>) {
+        let mut models: Vec<String> = models
+            .into_iter()
+            .map(|model| model.trim().to_string())
+            .filter(|model| !model.is_empty())
+            .collect();
+        models.sort();
+        models.dedup();
         *self
             .unsupported_models
             .write()
-            .expect("unsupported models lock poisoned") = unsupported;
-        *hash_guard = hash;
+            .expect("unsupported models lock poisoned") = models;
     }
 
     pub fn set_loaded_models<I>(&self, models: I)
@@ -840,6 +866,7 @@ async fn apply_notification(runtime: &SubscriberRuntime, notification: ConfigNot
             .cloned(),
     };
 
+    state.set_applied_export(None);
     let resp = match apply_via_ipc_with_retry(
         Arc::clone(&runtime.ipc),
         Arc::clone(&runtime.shutdown),
@@ -978,7 +1005,11 @@ mod tests {
         }
     }
 
-    /// Fake backend that records every request body and answers config
+    fn is_ping(raw: &serde_json::Value) -> bool {
+        raw["method"] == crate::ipc_types::METHOD_PING
+    }
+
+    /// Fake backend that records every config request body and answers config
     /// applies with `reply`.
     fn spawn_recording_apply_server(
         listener: UnixListener,
@@ -1004,10 +1035,12 @@ mod tests {
                         }
                         let raw: serde_json::Value =
                             rmp_serde::from_slice(&frame).expect("decode request envelope");
-                        requests
-                            .lock()
-                            .await
-                            .push(raw.get("body").cloned().unwrap_or_default());
+                        if !is_ping(&raw) {
+                            requests
+                                .lock()
+                                .await
+                                .push(raw.get("body").cloned().unwrap_or_default());
+                        }
                         let response = serde_json::json!({
                             "version": crate::ipc_types::IPC_VERSION,
                             "request_id": raw.get("request_id").cloned().unwrap_or_default(),
@@ -1037,6 +1070,8 @@ mod tests {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let server = spawn_recording_apply_server(listener, Arc::clone(&requests), reply);
         let state = Arc::new(ConfigApplyState::new(String::new()));
+        let export = blake3::hash(b"export");
+        state.set_applied_export(Some(export));
         let runtime = SubscriberRuntime {
             bundle: "default".to_string(),
             pool: "default".to_string(),
@@ -1047,6 +1082,10 @@ mod tests {
             shutdown: Arc::new(Shutdown::new()),
         };
         apply_notification(&runtime, notification).await;
+        assert!(
+            !state.holds_export(export),
+            "a delta changes what the backend holds"
+        );
         server.abort();
         let request = requests.lock().await.first().cloned().expect("one apply");
         (state, request)
@@ -1083,9 +1122,11 @@ mod tests {
                             .get("body")
                             .and_then(|body| body.get("model_id"))
                             .and_then(serde_json::Value::as_str)
-                            .expect("model id")
+                            .unwrap_or_default()
                             .to_string();
-                        models.lock().await.push(model_id.clone());
+                        if !is_ping(&raw) {
+                            models.lock().await.push(model_id.clone());
+                        }
 
                         let response = serde_json::json!({
                             "version": crate::ipc_types::IPC_VERSION,
@@ -1581,6 +1622,7 @@ mod tests {
                         methods.lock().await.push(method.clone());
 
                         let body = match method.as_str() {
+                            crate::ipc_types::METHOD_PING => serde_json::json!({}),
                             crate::ipc_types::METHOD_APPLY_MODEL_CONFIG => serde_json::json!({
                                 "applied": true,
                                 "bundle_config_hash": "hash",
@@ -1635,7 +1677,11 @@ mod tests {
         assert!(resp.applied);
         assert_eq!(
             methods.lock().await.as_slice(),
-            [crate::ipc_types::METHOD_APPLY_MODEL_CONFIG],
+            [
+                crate::ipc_types::METHOD_PING,
+                crate::ipc_types::METHOD_APPLY_MODEL_CONFIG,
+                crate::ipc_types::METHOD_PING,
+            ],
             "config apply must not trigger Candle eager model readiness"
         );
         server.abort();

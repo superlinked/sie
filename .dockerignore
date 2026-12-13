@@ -1,0 +1,3 @@
+# Python bytecode records when its source was checked out, so it differs in every CI
+# run, and a COPY that includes it never matches the build cache.
+**/__pycache__

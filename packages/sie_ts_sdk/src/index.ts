@@ -23,30 +23,19 @@
 export { SIEClient } from "./client.js";
 export type {
   JobsNamespace,
-  ConnectionsNamespace,
   FilesNamespace,
   BatchesNamespace,
   FileUploadInput,
 } from "./client.js";
 
 // Jobs surface (client.jobs) — pure helpers + wire types
-export { buildJobBody, connectionName, TERMINAL_JOB_STATES } from "./jobs.js";
+export { buildJobBody, TERMINAL_JOB_STATES } from "./jobs.js";
 export type {
   JobState,
   JobItem,
   JobSource,
-  JobFieldMap,
   SubmitJobOptions,
   JobPreflight,
-  ConnectorJobValidation,
-  ConnectorJobCapabilities,
-  ConnectorPlanOutputShape,
-  ConnectorJobPlan,
-  ConnectorJobCheckpoint,
-  ConnectorJobItemOutcomes,
-  ConnectorJobPublication,
-  ConnectorJobAttempt,
-  ConnectorJobRecovery,
   JobChunk,
   JobSubmitResult,
   JobStatus,
@@ -110,11 +99,6 @@ export type {
   PoolSpec,
   PoolStatus,
   PoolInfo,
-  // Connections (client.connections)
-  AddConnectionOptions,
-  Connection,
-  ConnectionCreated,
-  ConnectionRevoked,
   // Files (client.files) — OpenAI-compatible file objects
   File as SIEFile,
   FileList,

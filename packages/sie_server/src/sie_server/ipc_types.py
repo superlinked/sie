@@ -82,6 +82,9 @@ METHOD_DRAIN = "Drain"
 
 class PingRequest(msgspec.Struct):
     timestamp_ms: float
+    # Answer with the process identity only. Not a heartbeat: readiness, which
+    # can wait for the GPU, is not computed.
+    identity_only: bool = False
 
 
 class PingResponse(msgspec.Struct):
@@ -94,6 +97,9 @@ class PingResponse(msgspec.Struct):
     # field still decodes; Ready, Failed, and Cancelled clear it because the
     # registry drops the id from ``_loading`` in ``finally``.
     loading_models: list[str] = msgspec.field(default_factory=list)
+    # Changes whenever the worker process is replaced. The sidecar re-applies
+    # configs and pins when it does. Empty from a peer that does not report it.
+    runtime_instance_id: str = ""
 
 
 # -----------------------------------------------------------------------------

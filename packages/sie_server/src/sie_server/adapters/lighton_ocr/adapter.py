@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import torch
 import torch.nn.functional as F
 
+from sie_server.adapters._cuda_graphs import recordings_held_off
 from sie_server.adapters._transformers_compat import install_transformers_security_fixes
 from sie_server.adapters._vision_patch_embed import rebind_vision_patch_embed
 from sie_server.adapters.base import ModelAdapter, ModelCapabilities, ModelDims
@@ -664,7 +665,7 @@ class LightOnOCR3Adapter(LightOnOCRAdapter):
             prepared = PreparedItem(payload=payload, cost=1, original_index=0)
             inputs = self._preprocessor.collate([prepared], device=self._device, dtype=self._model.dtype)
             prompt_len = inputs["input_ids"].shape[1]
-            with torch.inference_mode():
+            with torch.inference_mode(), recordings_held_off():  # sampling draws on the GPU
                 output_ids = self._model.generate(**inputs, **generation_options)
             text = self._processor.decode(output_ids[0, prompt_len:], skip_special_tokens=True)
             if self._output_postprocess == "lightonocr3_markdown":

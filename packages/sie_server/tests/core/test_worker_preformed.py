@@ -19,7 +19,7 @@ from sie_server.core.prepared import TextPreparedItem, make_text_item
 from sie_server.core.worker import ModelWorker, WorkerConfig
 from sie_server.core.worker import model_worker as model_worker_module
 from sie_server.core.worker.model_worker import PreformedExtractRequest, PreformedScoreRequest
-from sie_server.types.inputs import Item
+from sie_server.types.inputs import InvalidInputError, Item
 
 
 class RecordingAdapter:
@@ -292,5 +292,24 @@ async def test_normal_submit_still_uses_python_batcher(
 
         assert worker._process_task is not None
         assert adapter.encode_calls == [(2, None)]
+    finally:
+        await worker.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("submit", ["submit", "submit_preformed"])
+async def test_a_lora_is_refused_by_an_adapter_without_lora_support(
+    adapter: RecordingAdapter, prepared_item: TextPreparedItem, submit: str
+) -> None:
+    adapter.supports_lora = lambda: False  # ty: ignore[unresolved-attribute]
+    worker = ModelWorker(adapter, WorkerConfig())  # ty: ignore[invalid-argument-type]
+    await worker.start()
+    try:
+        items = [Item(text="hello")]
+        with pytest.raises(InvalidInputError, match="does not support LoRA"):
+            await getattr(worker, submit)([prepared_item], items, ["dense"], options={"lora": "v8"})
+        assert adapter.encode_calls == []
+        await (await getattr(worker, submit)([prepared_item], items, ["dense"], options={"lora": None}))
+        assert adapter.encode_calls == [(1, None)]
     finally:
         await worker.stop()

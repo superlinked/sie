@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -30,9 +31,10 @@ def complete_source(tmp_path: Path, monkeypatch):
         "transformers5",
         "sglang-vision-extract",
         "sglang-cu130",
+        "sglang-qwen4",
         "tensorrt-llm",
     ):
-        platform = "cuda13" if name in {"sglang-cu130", "tensorrt-llm"} else "cuda12"
+        platform = "cuda13" if name in {"sglang-cu130", "sglang-qwen4", "tensorrt-llm"} else "cuda12"
         (bundles / f"{name}.yaml").write_text(f"name: {name}\nplatform: {platform}\n")
     monkeypatch.setattr(docker_task, "ROOT", tmp_path)
     return docker_task.load_release_matrix(MATRIX)
@@ -55,7 +57,7 @@ def archive(tmp_path: Path, image: str = IMAGE):
     )
 
 
-def test_release_matrix_resolves_exact_twelve_pairs(complete_source):
+def test_release_matrix_resolves_exact_thirteen_pairs(complete_source):
     assert {(target.platform, target.bundle) for target in complete_source} == {
         (platform, bundle)
         for platform in ("cuda12", "cpu")
@@ -64,9 +66,10 @@ def test_release_matrix_resolves_exact_twelve_pairs(complete_source):
         ("cuda12", "sglang-embedding"),
         ("cuda12", "sglang-vision-extract"),
         ("cuda13", "sglang-cu130"),
+        ("cuda13", "sglang-qwen4"),
         ("cuda13", "tensorrt-llm"),
     }
-    assert len(complete_source) == 12
+    assert len(complete_source) == 13
 
 
 def test_release_matrix_fails_closed_for_absent_bundle(complete_source, tmp_path):
@@ -382,9 +385,13 @@ def test_bundle_image_installs_are_constrained_to_the_lock(dockerfile: str) -> N
     assert "-r /tmp/bundle-requirements.txt" not in text
 
 
-def test_expected_release_set_has_seventeen_tags_and_six_names(complete_source):
+def test_image_builds_leave_out_python_bytecode():
+    assert "**/__pycache__" in (docker_task.ROOT / ".dockerignore").read_text().splitlines()
+
+
+def test_expected_release_set_has_eighteen_tags_and_six_names(complete_source):
     images = docker_task.expected_versioned_images("ghcr.io/superlinked", VERSION, complete_source)
-    assert len(images) == len(set(images)) == 17
+    assert len(images) == len(set(images)) == 18
     assert len({image.split(":")[0] for image in images}) == 6
     assert f"ghcr.io/superlinked/sie-server-rust:v{VERSION}-cuda12-sm89" in images
 
@@ -443,6 +450,88 @@ def test_publication_loads_same_archive_and_never_rebuilds_or_clobbers(tmp_path,
     assert (["docker", "push", IMAGE] in commands) == (existing is None)
 
 
+@pytest.mark.parametrize(
+    "image",
+    [
+        f"ghcr.io/superlinked/sie-server:v{VERSION}-cpu-other",
+        f"ghcr.io/superlinked/sie-config:v{VERSION}-cpu",
+        f"ghcr.io/superlinked/sie-other:v{VERSION}",
+        f"ghcr.io/superlinked/sie-server:latest-cpu-default:v{VERSION}",
+    ],
+)
+def test_publication_refuses_an_image_outside_the_release_matrix(tmp_path, monkeypatch, image):
+    archive(tmp_path, image)
+    commands = []
+    monkeypatch.setattr(docker_task, "run", commands.append)
+    with pytest.raises(ValueError, match="release matrix"):
+        docker_task.publish_archive(image, tmp_path, version=VERSION, source_revision=FULL_SHA, run_id="1234")
+    assert commands == []
+
+
+def test_publication_accepts_every_image_of_the_release_matrix(monkeypatch):
+    images = docker_task.expected_versioned_images(
+        docker_task.PUBLIC_REGISTRY, VERSION, docker_task.load_release_matrix(check_bundles=False)
+    )
+    monkeypatch.setattr(
+        docker_task, "load_image_archive", lambda *_args, **_kwargs: {"metadata": {"image_id": IMAGE_ID}}
+    )
+    monkeypatch.setattr(docker_task, "remote_image_id", lambda *_args, **_kwargs: IMAGE_ID)
+    for image in images:
+        docker_task.publish_archive(image, Path(), version=VERSION, source_revision=FULL_SHA, run_id="1234")
+
+
+def test_matrix_can_skip_bundle_checks_for_a_publisher(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(docker_task, "ROOT", tmp_path)
+    monkeypatch.setattr("sys.argv", ["docker_task.py", "matrix", "--file", str(MATRIX), "--skip-bundle-check"])
+    assert docker_task.main() == 0
+    assert {"platform": "cpu", "bundle": "default"} in json.loads(capsys.readouterr().out)["include"]
+    monkeypatch.setattr("sys.argv", ["docker_task.py", "matrix", "--file", str(MATRIX)])
+    assert docker_task.main() == 1
+
+
+class Registry:
+    """A registry that each `docker push` leaves in the next listed state."""
+
+    def __init__(self, *pushes: tuple[bool, str | None]) -> None:
+        self.pushes = list(pushes)
+        self.image_id: str | None = None
+        self.push_count = 0
+
+    def run(self, command: list[str]) -> None:
+        if command[1] != "push":
+            return
+        self.push_count += 1
+        succeeded, self.image_id = self.pushes.pop(0)
+        if not succeeded:
+            raise subprocess.CalledProcessError(1, command)
+
+    def remote_image_id(self, _image: str, *, allow_missing: bool = False) -> str | None:
+        assert self.image_id is not None or allow_missing
+        return self.image_id
+
+
+@pytest.mark.parametrize(
+    ("pushes", "error", "push_count"),
+    [
+        pytest.param([(False, None), (True, IMAGE_ID)], None, 2, id="fails-once"),
+        pytest.param([(False, IMAGE_ID)], None, 1, id="fails-after-the-image-landed"),
+        pytest.param([(False, None)] * 3, subprocess.CalledProcessError, 3, id="keeps-failing"),
+        pytest.param([(False, "sha256:" + "c" * 64)], ValueError, 1, id="other-image-appears"),
+        pytest.param([(False, None), (True, "sha256:" + "c" * 64)], ValueError, 2, id="wrong-image-after-retry"),
+    ],
+)
+def test_push_retries_are_bounded_and_keep_the_image_checks(tmp_path, monkeypatch, pushes, error, push_count):
+    archive(tmp_path)
+    registry = Registry(*pushes)
+    monkeypatch.setattr(docker_task, "run", registry.run)
+    monkeypatch.setattr(docker_task, "remote_image_id", registry.remote_image_id)
+    monkeypatch.setattr(docker_task, "inspect_loaded", lambda *_: metadata())
+    monkeypatch.setattr(docker_task.time, "sleep", lambda _seconds: None)
+    with pytest.raises(error) if error else nullcontext():
+        docker_task.publish_archive(IMAGE, tmp_path, version=VERSION, source_revision=FULL_SHA, run_id="1234")
+    assert registry.push_count == push_count
+
+
 def test_remote_inspection_does_not_treat_authorization_failure_as_absent(monkeypatch):
     monkeypatch.setattr(
         docker_task.subprocess,
@@ -476,7 +565,12 @@ def test_full_set_verifier_rejects_source_or_remote_digest_mismatch(complete_sou
     monkeypatch.setattr(docker_task, "remote_image_id", lambda *_: "sha256:" + "c" * 64)
     with pytest.raises(ValueError, match="differs"):
         docker_task.verify_release("ghcr.io/superlinked", VERSION, complete_source, **kwargs)
+    command = ["docker_task", "evidence", "--registry", "ghcr.io/superlinked", "--version", VERSION]
+    command += ["--source-revision", FULL_SHA, "--run-id", "1234", "--evidence-dir", str(evidence)]
+    monkeypatch.setattr(docker_task.sys, "argv", command)
+    assert docker_task.main() == 0
     (evidence / "0.json").unlink()
+    assert docker_task.main() == 1
     with pytest.raises(ValueError, match="exact complete"):
         docker_task.verify_release("ghcr.io/superlinked", VERSION, complete_source, **kwargs)
 
@@ -530,7 +624,7 @@ def test_failed_old_alias_retry_never_rolls_back_newer_success(complete_source, 
         run_id="1235",
     )
     newer_writes = writes[1:].copy()
-    assert len(newer_writes) == 17
+    assert len(newer_writes) == 18
     assert all(":v0.7.5" in command[-1] for command in newer_writes)
     docker_task.move_aliases("ghcr.io/superlinked", VERSION, complete_source, **kwargs)
     assert writes[1:] == newer_writes
@@ -543,7 +637,7 @@ def test_same_release_alias_retry_is_idempotent(complete_source, public_releases
     docker_task.move_aliases("ghcr.io/superlinked", VERSION, complete_source, **kwargs)
     first = writes.copy()
     docker_task.move_aliases("ghcr.io/superlinked", VERSION, complete_source, **kwargs)
-    assert len(first) == 17
+    assert len(first) == 18
     assert writes == first + first
 
 

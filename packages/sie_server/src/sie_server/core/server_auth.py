@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-import orjson
+import meteorjson
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from sie_server.core.data_dir import (
@@ -530,7 +530,7 @@ def _unauthorized(message: str) -> _Rejection:
 
 
 async def _reject(scope: Scope, receive: Receive, send: Send, rejection: _Rejection) -> None:
-    body = orjson.dumps({"detail": {"code": rejection.code, "message": rejection.message}})
+    body = meteorjson.dumps({"detail": {"code": rejection.code, "message": rejection.message}})
     headers = [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]
     if rejection.status == 401:
         headers.append((b"www-authenticate", b"Bearer"))

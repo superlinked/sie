@@ -35,6 +35,7 @@ jobs:
           sha256: 3aaab5c05a8a94a93b42b4f581779bbd5c44ddb251e7f3639fc671ec5c6aab8a
           # Install everything here; later mise exec would auto-install omitted tools.
           install_args: --jobs=1
+          cache: ${{ github.event_name != 'release' }}
       - name: Validate source and optional release identity
         env:
           GH_TOKEN: ${{ github.token }}

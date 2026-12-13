@@ -6,7 +6,7 @@ import argparse
 import subprocess
 import textwrap
 
-ALLOWED_BUNDLES = ("sglang-cu130", "tensorrt-llm")
+ALLOWED_BUNDLES = ("sglang-cu130", "sglang-qwen4", "tensorrt-llm")
 
 COMMON_CHECKS = """
 import importlib.metadata
@@ -19,17 +19,23 @@ import transformers
 assert torch.version.cuda and torch.version.cuda.startswith("13."), torch.version.cuda
 """
 
+SGLANG_ENGINE_VERSIONS = {
+    "sglang-cu130": "1.0.0",
+    # Temporary Git pin of SGLang's Qwen4 commit; see bundles/sglang-qwen4.yaml.
+    "sglang-qwen4": "0.5.6.post3.dev15657+gb69214f35",
+}
+
 SGLANG_CHECKS = """
 from pathlib import Path
 
 import flashinfer_jit_cache
 import tvm_ffi
 import xgrammar
-from sie_server.adapters.sglang import cuda13, gemma, generation
+from sie_server.adapters.sglang import cuda13, gemma, generation, qwen4
 
 assert torch.__version__.split("+", 1)[0] == "2.14.1", torch.__version__
 expected = {
-    "sglang": "1.0.0",
+    "sglang": "{sglang_version}",
     "transformers": "5.19.0",
     "kernels": "0.14.1",
     "flashinfer-python": "0.7.4",
@@ -102,8 +108,8 @@ compat.verify_exact_transformers_5_sources(tokenization_t5, tokenization_utils_t
 
 
 def validation_script(bundle: str) -> str:
-    if bundle == "sglang-cu130":
-        specific = SGLANG_CHECKS
+    if bundle in SGLANG_ENGINE_VERSIONS:
+        specific = SGLANG_CHECKS.replace("{sglang_version}", SGLANG_ENGINE_VERSIONS[bundle])
     elif bundle == "tensorrt-llm":
         specific = TENSORRT_LLM_CHECKS
     else:

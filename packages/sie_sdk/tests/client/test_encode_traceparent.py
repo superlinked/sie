@@ -210,24 +210,22 @@ async def test_async_concurrent_calls_keep_context_through_retry_and_continuatio
         assert [method for observed, method in calls if observed == context] == ["POST", "POST", "GET"]
 
 
-def test_sync_call_context_is_not_forwarded_to_cross_origin_or_control_plane() -> None:
+def test_sync_call_context_is_not_forwarded_cross_origin() -> None:
     with SIEClient(_BASE, api_key="", base_url_headers=_EDGE) as client:
         hook = client._client.event_hooks["request"][0]
-        for url, skip in [("https://other.example.test/path", False), (f"{_BASE}/control-plane", True)]:
-            request = httpx.Request(
-                "POST", url, extensions={"sie_encode_traceparent": _FIRST, "sie_skip_base_url_headers": skip}
-            )
-            hook(request)
-            assert "traceparent" not in request.headers
-            assert "tracestate" not in request.headers
+        request = httpx.Request(
+            "POST", "https://other.example.test/path", extensions={"sie_encode_traceparent": _FIRST}
+        )
+        hook(request)
+        assert "traceparent" not in request.headers
+        assert "tracestate" not in request.headers
 
 
-async def test_async_call_context_is_not_forwarded_to_cross_origin_or_control_plane() -> None:
+async def test_async_call_context_is_not_forwarded_cross_origin() -> None:
     async with SIEAsyncClient(_BASE, api_key="", base_url_headers=_EDGE) as client:
-        for url, include in [("https://other.example.test/path", True), ("/control-plane", False)]:
-            headers = client._headers_for_request(url, {}, include_base_url_headers=include, traceparent=_FIRST)
-            assert "traceparent" not in {key.lower() for key in headers}
-            assert "tracestate" not in {key.lower() for key in headers}
+        headers = client._headers_for_request("https://other.example.test/path", {}, traceparent=_FIRST)
+        assert "traceparent" not in {key.lower() for key in headers}
+        assert "tracestate" not in {key.lower() for key in headers}
 
 
 def test_sync_cross_origin_continuation_is_not_followed() -> None:

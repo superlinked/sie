@@ -21,6 +21,7 @@ import pytest
 import sentence_transformers
 import torch
 import yaml
+from huggingface_hub import constants
 from packaging.requirements import Requirement
 from sentence_transformers import CrossEncoder, SentenceTransformer, SparseEncoder
 from sentence_transformers.base.modules import Dense, Module, Router
@@ -44,6 +45,29 @@ from transformers import (
 
 class _ControlledAutoImportMarker(BaseException):
     """Survive AutoProcessor's broad Exception fallback to prove code execution."""
+
+
+@pytest.mark.parametrize("model_class", [SentenceTransformer, SparseEncoder, CrossEncoder])
+@pytest.mark.parametrize("offline", [False, True])
+@pytest.mark.parametrize("allowed", [False, True])
+@pytest.mark.parametrize("local_only", ["omitted", False, True])
+def test_offline_policy_propagates_without_changing_online_or_trust_options(
+    tmp_path, monkeypatch, model_class, offline, allowed, local_only
+):
+    seen = []
+
+    def construct(model, path, *, trust_remote_code, **kwargs):
+        seen.append((path, trust_remote_code, kwargs))
+
+    monkeypatch.setattr(constants, "HF_HUB_OFFLINE", offline)
+    monkeypatch.setattr(model_class, "__init__", construct)
+    kwargs = {} if local_only == "omitted" else {"local_files_only": local_only}
+    original = dict(kwargs)
+    loaded = trust.load_sentence_transformer(model_class, str(tmp_path), trust_remote_code=allowed, **kwargs)
+    assert type(loaded) is model_class
+    assert seen == [(str(tmp_path), allowed, {**kwargs, "local_files_only": True} if offline else kwargs)]
+    assert kwargs == original
+    assert trust._RESOLVER not in vars(loaded)
 
 
 def test_dependency_pins_match_supported_loading_boundary() -> None:

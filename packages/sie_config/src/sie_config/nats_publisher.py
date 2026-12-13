@@ -7,8 +7,8 @@ import os
 import socket
 from typing import cast
 
+import meteorjson
 import nats
-import orjson
 
 from sie_config import metrics as sie_metrics
 
@@ -17,6 +17,10 @@ logger = logging.getLogger(__name__)
 # Subject patterns
 _BUNDLE_SUBJECT = "sie.config.models.{bundle_id}"
 _ALL_SUBJECT = "sie.config.models._all"
+
+# nats-py drops the connection at the third interval in a row without a PONG, so
+# a server that vanished without closing the connection is noticed after 6 s.
+_PING_INTERVAL_S = 2
 
 
 class PartialPublishError(RuntimeError):
@@ -139,6 +143,7 @@ class NatsPublisher:
             error_cb=self._handle_error,
             max_reconnect_attempts=-1,
             reconnect_time_wait=2,
+            ping_interval=_PING_INTERVAL_S,
             user=user,
             password=password,
         )
@@ -363,7 +368,7 @@ class NatsPublisher:
                 "bundle_pool_config_hashes": pool_hashes,
                 "bundle_adapters": adapters_by_bundle,
             }
-            encoded = orjson.dumps(payload)
+            encoded = meteorjson.dumps(payload)
 
             bundle_subject = _BUNDLE_SUBJECT.format(bundle_id=bundle_id)
             try:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
 from pathlib import Path
@@ -11,6 +12,7 @@ import numpy as np
 import torch
 
 from sie_server.adapters._base_adapter import BaseAdapter
+from sie_server.adapters._cuda_graphs import recordings_held_off
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._transformers_compat import install_transformers_security_fixes
 from sie_server.adapters._types import ComputePrecision
@@ -196,15 +198,16 @@ class WhisperAdapter(BaseAdapter):
                 timestamp_mode = long_form or "segment" in granularities
             attn_implementation = self._model.config._attn_implementation
             try:
-                group_outputs = self._pipeline(
-                    [pipeline_inputs[index] for index in indices],
-                    # Long-form features keep each recording's full frame count, and
-                    # the pipeline cannot pad different lengths into one batch.
-                    batch_size=1 if long_form else self._pipeline_batch_size,
-                    return_timestamps=timestamp_mode,
-                    return_language=True,
-                    generate_kwargs=generation_kwargs,
-                )
+                with recordings_held_off() if temperature else contextlib.nullcontext():  # sampling draws on the GPU
+                    group_outputs = self._pipeline(
+                        [pipeline_inputs[index] for index in indices],
+                        # Long-form features keep each recording's full frame count, and
+                        # the pipeline cannot pad different lengths into one batch.
+                        batch_size=1 if long_form else self._pipeline_batch_size,
+                        return_timestamps=timestamp_mode,
+                        return_language=True,
+                        generate_kwargs=generation_kwargs,
+                    )
             finally:
                 # Word timestamps make Whisper's generate() switch the shared
                 # model config to eager attention, and it never switches back,

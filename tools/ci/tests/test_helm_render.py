@@ -409,6 +409,40 @@ def rendered_documents(tmp_path: Path, values: dict, overlays: tuple[str, ...] =
     return [doc for doc in yaml.safe_load_all(result.stdout) if doc]
 
 
+def without_descriptions(node: object) -> object:
+    """Drop description texts; a field that is itself named description holds a schema and stays."""
+    if isinstance(node, dict):
+        return {
+            key: without_descriptions(value)
+            for key, value in node.items()
+            if not (key == "description" and isinstance(value, str))
+        }
+    return [without_descriptions(item) for item in node] if isinstance(node, list) else node
+
+
+def test_vendored_cert_manager_crds_match_the_locked_subchart() -> None:
+    (archive,) = (ROOT / helm.CHART_DIR / "charts").glob("cert-manager-*.tgz")
+    result = subprocess.run(
+        ["mise", "exec", "--", "helm", "template", "cert-manager", str(archive), "--set", "crds.enabled=true"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    vendored = (ROOT / helm.CHART_DIR / "crds/cert-manager.crds.yaml").read_text(encoding="utf-8")
+    packaged, locked = (
+        {
+            doc["metadata"]["name"]: without_descriptions(doc["spec"])
+            for doc in yaml.safe_load_all(text)
+            if doc and doc["kind"] == "CustomResourceDefinition"
+        }
+        for text in (vendored, result.stdout)
+    )
+    assert packaged
+    assert packaged == locked
+
+
 def container_env(docs: list[dict], workload: str, container: str) -> dict[str, dict]:
     (doc,) = [
         doc for doc in docs if doc["kind"] in {"Deployment", "StatefulSet"} and doc["metadata"]["name"] == workload
@@ -1418,6 +1452,59 @@ def test_nats_cluster_routes_authenticate(tmp_path: Path) -> None:
         )
         + "]"
     )
+
+
+def nats_spread(docs: list[dict]) -> dict[str, dict]:
+    """Return the NATS pods' spread constraints by topology key, each checked to count those pods."""
+    (nats,) = [doc for doc in docs if doc["kind"] == "StatefulSet" and doc["metadata"]["name"] == "sie-nats"]
+    template = nats["spec"]["template"]
+    constraints = {}
+    for constraint in template["spec"].get("topologySpreadConstraints", []):
+        selector = constraint.pop("labelSelector")["matchLabels"]
+        assert selector
+        assert selector.items() <= template["metadata"]["labels"].items()
+        constraints[constraint.pop("topologyKey")] = constraint
+    return constraints
+
+
+def test_ha_overlay_gives_each_nats_member_its_own_node(tmp_path: Path) -> None:
+    overlay = ("-f", str(ROOT / helm.CHART_DIR / "values-ha.yaml"))
+    zone = {"maxSkew": 1, "whenUnsatisfiable": "ScheduleAnyway"}
+    assert nats_spread(nats_documents(tmp_path, {}, *overlay)) == {
+        "kubernetes.io/hostname": {"maxSkew": 1, "minDomains": 3, "whenUnsatisfiable": "DoNotSchedule"},
+        "topology.kubernetes.io/zone": zone,
+    }
+    # The README's opt-out. The API server refuses minDomains with ScheduleAnyway.
+    readme = (ROOT / helm.CHART_DIR / "README.md").read_text(encoding="utf-8")
+    (opt_out,) = re.findall(r"```yaml\n(nats:\n  podTemplate:\n.*?)```", readme, re.DOTALL)
+    shared = nats_spread(nats_documents(tmp_path, yaml.safe_load(opt_out), *overlay))
+    assert shared["topology.kubernetes.io/zone"] == zone
+    node = shared["kubernetes.io/hostname"]
+    assert node["whenUnsatisfiable"] == "ScheduleAnyway"
+    assert node.get("minDomains") is None
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        ({}, None),
+        ({"configStore": {"enabled": True}}, {"fsGroup": 1000}),
+        (
+            {"configStore": {"enabled": True}, "podSecurityContext": {"runAsNonRoot": True}},
+            {"runAsNonRoot": True, "fsGroup": 1000},
+        ),
+        ({"configStore": {"enabled": True}, "podSecurityContext": {"fsGroup": 2000}}, {"fsGroup": 2000}),
+        ({"configStore": {"enabled": True}, "podSecurityContext": {"fsGroup": None}}, {"fsGroup": None}),
+        ({"podSecurityContext": {"runAsNonRoot": True}}, {"runAsNonRoot": True}),
+    ],
+)
+def test_config_store_volume_is_writable_by_the_config_image(
+    tmp_path: Path, config: dict, expected: dict | None
+) -> None:
+    result = render_template(tmp_path, {"config": config}, "templates/config-deployment.yaml")
+    assert result.returncode == 0, result.stderr
+    (deployment,) = [doc for doc in yaml.safe_load_all(result.stdout) if doc]
+    assert deployment["spec"]["template"]["spec"].get("securityContext") == expected
 
 
 @pytest.mark.parametrize(
@@ -3552,6 +3639,236 @@ def test_the_sidecar_gateway_key_is_reserved_while_the_chart_wires_it(tmp_path: 
     assert env_entries(docs, "SIE_GATEWAY_API_KEY") == {L4_SIDECAR: "override"}
 
 
+GATEWAY_TOKEN_LIST = {"name": "gateway-tokens", "key": "SIE_AUTH_TOKEN"}
+GATEWAY_TOKEN_LIST_AUTH = {"auth": {"mode": "token", "tokenSecretName": "gateway-tokens"}}
+
+
+def sidecar_token_values(token: object, **sidecar: object) -> dict:
+    common = {"workerSidecar": {"gatewayToken": token, **sidecar}}
+    pools = {"l4": {"enabled": True}, "cpu": {"enabled": True}}
+    return {"gateway": GATEWAY_TOKEN_LIST_AUTH, "workers": {"common": common, "pools": pools}}
+
+
+@pytest.mark.parametrize("token", [None, {}], ids=["predating", "default"])
+def test_the_sidecars_present_the_gateway_client_tokens_without_their_own_secret(
+    tmp_path: Path, token: dict | None
+) -> None:
+    docs = rendered_documents(tmp_path, sidecar_token_values(token))
+    assert env_entries(docs, "SIE_GATEWAY_API_KEY") == {
+        L4_SIDECAR: GATEWAY_TOKEN_LIST,
+        "sie-sie-cluster-worker-cpu-default/worker-sidecar": GATEWAY_TOKEN_LIST,
+    }
+
+
+@pytest.mark.parametrize(
+    ("token", "ref"),
+    [
+        ({"existingSecretName": "sidecar", "secretKey": "token"}, {"name": "sidecar", "key": "token"}),
+        ({"existingSecretName": " 123 ", "secretKey": " 456 "}, {"name": "123", "key": "456"}),
+        (
+            {"existingSecretName": "gateway-tokens", "secretKey": "sidecar"},
+            {"name": "gateway-tokens", "key": "sidecar"},
+        ),
+        ({"existingSecretName": "gateway-tokens", "secretKey": "SIE_AUTH_TOKEN"}, GATEWAY_TOKEN_LIST),
+    ],
+    ids=["own-secret", "trimmed-and-quoted", "own-key", "client-key"],
+)
+def test_the_sidecars_of_every_pool_present_their_own_gateway_token(tmp_path: Path, token: dict, ref: dict) -> None:
+    docs = rendered_documents(tmp_path, sidecar_token_values(token))
+    assert env_entries(docs, "SIE_GATEWAY_API_KEY") == {
+        L4_SIDECAR: ref,
+        "sie-sie-cluster-worker-cpu-default/worker-sidecar": ref,
+    }
+    assert env_entries(docs, "SIE_AUTH_TOKEN") == {GATEWAY: GATEWAY_TOKEN_LIST}
+
+
+@pytest.mark.parametrize(
+    ("token", "error"),
+    [
+        (
+            {"existingSecretName": "sidecar"},
+            "workers.common.workerSidecar.gatewayToken.secretKey is empty",
+        ),
+        (
+            {"existingSecretName": "sidecar", "secretKey": " "},
+            "workers.common.workerSidecar.gatewayToken.secretKey is empty",
+        ),
+        (
+            {"secretKey": "token"},
+            "workers.common.workerSidecar.gatewayToken.secretKey is set but existingSecretName is empty",
+        ),
+        (
+            {"existingSecretName": " ", "secretKey": "token"},
+            "workers.common.workerSidecar.gatewayToken.secretKey is set but existingSecretName is empty",
+        ),
+        (
+            {"existingSecretName": "sidecar #x", "secretKey": "token"},
+            "workers.common.workerSidecar.gatewayToken.existingSecretName must name a Kubernetes Secret",
+        ),
+        (
+            {"existingSecretName": "hf", "secretKey": "token"},
+            "The worker sidecar gateway token and the Hugging Face token are the same Secret key (hf/token)",
+        ),
+        (
+            {"existingSecretName": WORKER_TOKEN_SECRET, "secretKey": "SIE_AUTH_TOKEN"},
+            "The worker token and the worker sidecar gateway token are the same Secret key",
+        ),
+    ],
+    ids=["no-key", "blank-key", "no-name", "blank-name", "not-a-secret-name", "hugging-face", "worker-token"],
+)
+def test_an_invalid_sidecar_gateway_token_fails_the_render(tmp_path: Path, token: dict, error: str) -> None:
+    values = sidecar_token_values(token)
+    values["workers"]["common"]["hfCache"] = {"tokenSecret": "hf", "tokenSecretKey": "token"}
+    values["workers"]["auth"] = {"enabled": True}
+    assert error in render_error(tmp_path, values)
+
+
+@pytest.mark.parametrize("gateway", [{}, GATEWAY_TOKEN_LIST_AUTH], ids=["no-client-tokens", "client-tokens"])
+def test_the_sidecar_gateway_key_is_reserved_while_the_sidecars_have_their_own_token(
+    tmp_path: Path, gateway: dict
+) -> None:
+    token = {"existingSecretName": "sidecar", "secretKey": "token"}
+    extra_env = [{"name": "SIE_GATEWAY_API_KEY", "value": "override"}]
+    error = render_error(tmp_path, {**sidecar_token_values(token, extraEnv=extra_env), "gateway": gateway})
+    assert "workers.common.workerSidecar.extraEnv must not override chart-owned variable SIE_GATEWAY_API_KEY" in error
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        {"existingSecret": "sidecar", "key": "token"},
+        {"existingSecretName": "sidecar", "secretKey": "token", "key": "token"},
+        "sidecar",
+        ["sidecar"],
+        [],
+        False,
+    ],
+    ids=["misspelled", "extra-field", "string", "list", "empty-list", "false"],
+)
+def test_a_sidecar_gateway_token_of_another_shape_fails_the_render(tmp_path: Path, token: object) -> None:
+    error = render_error(tmp_path, sidecar_token_values(token))
+    assert "workers.common.workerSidecar.gatewayToken " in error
+    assert "takes only existingSecretName and secretKey" in error or "must be a map with existingSecretName" in error
+
+
+def test_a_null_field_in_the_sidecar_gateway_token_counts_as_absent(tmp_path: Path) -> None:
+    token = {"existingSecretName": None, "secretKey": None, "existingSecret": None}
+    docs = rendered_documents(tmp_path, sidecar_token_values(token))
+    assert env_entries(docs, "SIE_GATEWAY_API_KEY")[L4_SIDECAR] == GATEWAY_TOKEN_LIST
+
+
+@pytest.mark.parametrize("level", ["workers.pools.l4", "workers.pools.l4.bundles.default"])
+def test_a_sidecar_gateway_token_set_on_a_pool_or_bundle_fails_the_render(tmp_path: Path, level: str) -> None:
+    def values(token: object) -> dict:
+        sidecar = {"workerSidecar": {"gatewayToken": token}}
+        pool = {"bundles": {"default": sidecar}} if level.endswith("default") else sidecar
+        return {"gateway": GATEWAY_TOKEN_LIST_AUTH, "workers": {"pools": {"l4": {"enabled": True, **pool}}}}
+
+    for token in ({"existingSecretName": "sidecar", "secretKey": "token"}, {"existingSecret": "sidecar"}, "sidecar"):
+        error = render_error(tmp_path, values(token))
+        assert f"{level}.workerSidecar.gatewayToken is not consumed" in error
+    for token in (
+        None,
+        {},
+        {"existingSecretName": "", "secretKey": ""},
+        {"existingSecretName": None, "secretKey": None},
+    ):
+        rendered_documents(tmp_path, values(token))
+
+
+HF_TOKEN_REF = {"name": "hf-token", "key": "token"}
+HF_TOKEN_KEY = {"existingSecretName": "hf-token", "secretKey": "token"}
+HF_TOKEN_USERS = {
+    "gateway": (
+        {"gateway": {"auth": {"mode": "token", "tokenSecretName": "hf-token", "tokenSecretKey": "token"}}},
+        "The gateway client token and the ",
+    ),
+    "gateway-extra-env": (
+        {
+            "gateway": {
+                "auth": {"mode": "token"},
+                "extraEnv": [{"name": "SIE_AUTH_TOKENS", "valueFrom": {"secretKeyRef": HF_TOKEN_REF}}],
+            }
+        },
+        "The gateway client token from gateway.extraEnv SIE_AUTH_TOKENS and the ",
+    ),
+    "worker": (
+        {"workers": {"auth": {"enabled": True, "tokenSecretName": "hf-token", "tokenSecretKey": "token"}}},
+        "The worker token and the ",
+    ),
+    "mcp-edge": ({"mcpEdge": {"clusterApiKey": HF_TOKEN_KEY}}, "The MCP edge cluster API key and the "),
+    "sidecar": (
+        {"workers": {"common": {"workerSidecar": {"gatewayToken": HF_TOKEN_KEY}}}},
+        "The worker sidecar gateway token and the ",
+    ),
+    "upstream": (
+        {"upstreams": {"team": upstream(api_key_secret=HF_TOKEN_REF)}},
+        "upstreams.team.api_key_secret and hfToken.create name the same Secret key",
+    ),
+}
+
+
+@pytest.mark.parametrize("token_secret", ["", "other-hf-token"], ids=["unread", "another-secret-read"])
+@pytest.mark.parametrize(("values", "error"), HF_TOKEN_USERS.values(), ids=HF_TOKEN_USERS)
+def test_the_created_hugging_face_token_is_not_another_credential(
+    tmp_path: Path, values: dict, error: str, token_secret: str
+) -> None:
+    layers = [values, {"workers": {"common": {"hfCache": {"tokenSecret": token_secret}}}}]
+    created = render_placement(tmp_path, *layers, {"hfToken": {"create": True, "value": "example"}})
+    assert created.returncode != 0
+    assert error in created.stderr
+    assert "hfToken.create" in created.stderr
+    result = render_placement(tmp_path, *layers, {"hfToken": {"create": False}})
+    assert result.returncode == 0, result.stderr
+
+
+CONTROL_TOKENS = {
+    "gateway-admin": ("gateway", "adminToken", "gateway admin token"),
+    "config-admin": ("config", "adminToken", "sie-config admin token"),
+    "config-read": ("config", "readToken", "sie-config read token"),
+}
+
+
+@pytest.mark.parametrize("source", ["created", "read", "created-and-read"])
+@pytest.mark.parametrize(("component", "setting", "name"), CONTROL_TOKENS.values(), ids=CONTROL_TOKENS)
+def test_a_hugging_face_token_is_not_the_gateway_admin_or_a_sie_config_token(
+    tmp_path: Path, component: str, setting: str, name: str, source: str
+) -> None:
+    def values(key: str) -> dict:
+        return {
+            component: {"auth": {f"{setting}SecretName": "hf-token", f"{setting}SecretKey": key}},
+            "hfToken": {"create": "created" in source, "value": "example"},
+            "workers": {
+                "common": {"hfCache": {"tokenSecret": "hf-token" if "read" in source else ""}},
+                **L4_POOL["workers"],
+            },
+        }
+
+    error = render_error(tmp_path, values(" token "))
+    assert f"The {name} and the Hugging Face token" in error
+    assert "are the same Secret key (hf-token/token), so worker containers that run model code" in error
+    rendered_documents(tmp_path, values("separate"))
+
+
+def test_the_created_hugging_face_token_renders_with_operator_admin_and_config_tokens(tmp_path: Path) -> None:
+    gateway = {"auth": {**GATEWAY_TOKEN_LIST_AUTH["auth"], "adminTokenSecretName": "gateway-admin"}}
+    config = {"auth": {"adminTokenSecretName": "config-admin", "readTokenSecretName": "config-read"}}
+    workers = {"common": {"hfCache": {"tokenSecret": "hf-token"}}, **L4_POOL["workers"]}
+    hf_token = {"create": True, "value": "example"}
+    docs = rendered_documents(tmp_path, {"gateway": gateway, "config": config, "workers": workers, "hfToken": hf_token})
+    assert env_entries(docs, "HF_TOKEN") == {L4_WORKER: HF_TOKEN_REF}
+
+
+@pytest.mark.parametrize("token_secret", ["", "hf-token", "other-hf-token"])
+def test_the_created_hugging_face_token_renders(tmp_path: Path, token_secret: str) -> None:
+    workers = {"common": {"hfCache": {"tokenSecret": token_secret}}, **L4_POOL["workers"]}
+    docs = rendered_documents(tmp_path, {"hfToken": {"create": True, "value": "example"}, "workers": workers})
+    (secret,) = [doc for doc in docs if doc["kind"] == "Secret" and doc["metadata"]["name"] == "hf-token"]
+    assert secret["data"] == {"token": base64.b64encode(b"example").decode()}
+    read = {L4_WORKER: {"name": token_secret, "key": "token"}} if token_secret else {}
+    assert env_entries(docs, "HF_TOKEN") == read
+
+
 MCP_TOKEN_AUTH = {"gateway": {"auth": {"mode": "token", "generateToken": True}}, "mcpEdge": {"enabled": True}}
 
 
@@ -3560,6 +3877,13 @@ def test_the_mcp_edge_needs_a_gateway_token_when_the_gateway_requires_one(tmp_pa
     assert "mcpEdge.enabled with gateway token auth" in error
     assert "needs mcpEdge.clusterApiKey.existingSecretName" in error
     assert f"mcpEdge.clusterApiKey.existingSecretName={GATEWAY_TOKEN_SECRET}" in error
+
+
+def test_the_mcp_edge_token_error_does_not_suggest_an_operator_token_list(tmp_path: Path) -> None:
+    error = render_error(tmp_path, {"gateway": GATEWAY_TOKEN_LIST_AUTH, "mcpEdge": {"enabled": True}})
+    assert "needs mcpEdge.clusterApiKey.existingSecretName" in error
+    assert "for example" not in error
+    assert "The MCP edge presents the whole value, so the key must not list several comma-separated tokens" in error
 
 
 RUNTIME_GATEWAY_MODE = {
@@ -4087,6 +4411,41 @@ def test_worker_auth_off_preserves_existing_image_compatibility(tmp_path: Path, 
     assert "SIE_AUTH_TOKEN" not in env
     assert WORKER_AUTH_TEST_JOB not in hook_jobs(docs)
     assert worker_auth_requirements(docs) == {}
+
+
+@pytest.mark.parametrize("claim", [False, True], ids=["model-volume", "claim"])
+def test_in_process_kernels_stay_on_a_volume_that_outlives_the_container(tmp_path: Path, claim: bool) -> None:
+    values = {"workers": {"common": {"kernelCache": {"enabled": claim}}, **L4_POOL["workers"]}}
+    docs = rendered_documents(tmp_path, values)
+    env = container_env(docs, "sie-sie-cluster-worker-l4-default", "worker")
+    name, root = (
+        ("SIE_SGLANG_KERNEL_CACHE_ROOT", "/var/cache/sie-kernels/worker")
+        if claim
+        else ("SIE_KERNEL_CACHE_ROOT", "/models/sie-kernels/worker")
+    )
+    assert env[name]["value"] == root
+    assert len({"SIE_SGLANG_KERNEL_CACHE_ROOT", "SIE_KERNEL_CACHE_ROOT"} & env.keys()) == 1
+    (worker,) = [
+        doc
+        for doc in docs
+        if doc["metadata"]["name"] == "sie-sie-cluster-worker-l4-default" and doc["kind"] == "StatefulSet"
+    ]
+    mounts = {m["mountPath"] for m in worker["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]}
+    assert any(root.startswith(f"{mount}/") for mount in mounts)
+
+
+def test_workers_in_one_pod_keep_separate_kernels(tmp_path: Path) -> None:
+    docs = rendered_documents(tmp_path, {"workers": {"pools": {"l4": {"enabled": True, "gpu": {"count": 2}}}}})
+    roots = [
+        container_env(docs, "sie-sie-cluster-worker-l4-default", name)["SIE_KERNEL_CACHE_ROOT"]["value"]
+        for name in ("worker-0", "worker-1")
+    ]
+    assert roots == ["/models/sie-kernels/worker-0", "/models/sie-kernels/worker-1"]
+
+
+def test_the_remote_lane_has_no_kernel_cache(tmp_path: Path) -> None:
+    env = container_env(rendered_documents(tmp_path, remote_pool_values()), REMOTE_WORKER[1], "worker")
+    assert "SIE_KERNEL_CACHE_ROOT" not in env
 
 
 EXTRA_INIT_CONTAINER = {
@@ -4695,6 +5054,16 @@ def test_the_applier_client_token_is_kept_apart_from_the_admin_token(tmp_path: P
     )
 
 
+@pytest.mark.parametrize("create", [True, False])
+def test_the_applier_client_token_is_kept_apart_from_the_created_hugging_face_token(
+    tmp_path: Path, create: bool
+) -> None:
+    hf_token = {"hfToken": {"create": create, "value": "example"}}
+    result = render_placement(tmp_path, *applier_layers(APPLIER_AUTH, hf_token, clientToken=HF_TOKEN_KEY))
+    assert (result.returncode != 0) is create, result.stderr
+    assert ("The placement applier client token and the Hugging Face token created by" in result.stderr) is create
+
+
 @pytest.mark.parametrize(
     "client",
     [
@@ -5148,7 +5517,7 @@ def sidecar_batcher_env(docs: list[dict], lane: str) -> tuple[str | None, ...]:
 
 def test_worker_sidecar_batcher_defaults_reach_every_lane(tmp_path: Path) -> None:
     docs = rendered_documents(tmp_path, L4_POOL)
-    assert sidecar_batcher_env(docs, "l4-default") == ("5", "12", "true")
+    assert sidecar_batcher_env(docs, "l4-default") == ("5", "32", "true")
     assert not set(LANE_SIDECAR_BATCHER) & set(container_env(docs, "sie-sie-cluster-worker-l4-default", "worker"))
 
 
@@ -5160,7 +5529,7 @@ def test_lane_worker_sidecar_batcher_overrides_only_that_lane(tmp_path: Path) ->
     }
     docs = rendered_documents(tmp_path, values)
     assert sidecar_batcher_env(docs, "l4-default") == ("5", "256", "false")
-    assert sidecar_batcher_env(docs, "l4-sglang") == ("5", "12", "true")
+    assert sidecar_batcher_env(docs, "l4-sglang") == ("5", "32", "true")
 
 
 def lane_batcher_values(batcher: dict) -> dict:
@@ -5171,7 +5540,7 @@ def lane_batcher_values(batcher: dict) -> dict:
 
 def test_lane_worker_sidecar_batcher_renders_a_zero_coalesce_window(tmp_path: Path) -> None:
     docs = rendered_documents(tmp_path, lane_batcher_values({"coalesceMs": 0}))
-    assert sidecar_batcher_env(docs, "l4-default") == ("0", "12", "true")
+    assert sidecar_batcher_env(docs, "l4-default") == ("0", "32", "true")
 
 
 def test_unset_worker_sidecar_batcher_keys_render_nothing(tmp_path: Path) -> None:
@@ -5328,6 +5697,32 @@ def test_aws_gpu_profile_schedules_on_its_terraform_node_group(tmp_path: Path, p
     assert values_aws["workers"]["pools"][profile]["gpu"]["product"] == product
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_aws_transformers5_lane_is_opt_in(tmp_path: Path, enabled: bool) -> None:
+    values = {"workers": {"pools": {"l4": {"bundles": {"transformers5": {"enabled": True}}}}}} if enabled else {}
+    documents = rendered_documents(tmp_path, values, ("values-aws.yaml",))
+    for kind in ("StatefulSet", "DaemonSet"):
+        images = {
+            container["image"]
+            for workload in profile_workloads(documents, kind, "l4")
+            for container in (
+                *workload["spec"]["template"]["spec"].get("initContainers", []),
+                *workload["spec"]["template"]["spec"]["containers"],
+            )
+        }
+        assert any(image.endswith("-default") for image in images)
+        assert any(image.endswith("-transformers5") for image in images) is enabled
+
+
+def test_bundled_loki_runs_without_memcached(tmp_path: Path) -> None:
+    documents = rendered_documents(tmp_path, {"observability": {"logs": {"install": True}}})
+    names = {doc["metadata"]["name"] for doc in documents if doc["kind"] == "StatefulSet"}
+    assert "loki" in names
+    assert not {"loki-chunks-cache", "loki-results-cache"} & names
+    (config,) = [doc for doc in documents if doc["kind"] == "ConfigMap" and doc["metadata"]["name"] == "loki"]
+    assert "memcached" not in config["data"]["config.yaml"]
+
+
 def test_collector_keeps_every_shipped_machine_profile() -> None:
     template = (ROOT / helm.CHART_DIR / "templates/_otel-collector-config.tpl").read_text()
     (allowlist,) = re.findall(r'IsMatch\(attributes\["machine_profile"\], "\^\(([^)]*)\)\$"\)', template)
@@ -5340,3 +5735,23 @@ def test_collector_keeps_every_shipped_machine_profile() -> None:
         shipped |= {pool.get("machineProfile", name) for name, pool in pools.items()}
     assert shipped
     assert shipped <= allowed, sorted(shipped - allowed)
+
+
+def test_gateway_replicas_prefer_other_nodes_and_other_zones(tmp_path: Path) -> None:
+    documents = rendered_documents(tmp_path, {})
+    (deployment,) = [
+        document
+        for document in documents
+        if document["kind"] == "Deployment"
+        and document["spec"]["selector"]["matchLabels"].get("app.kubernetes.io/component") == "gateway"
+    ]
+    (affinity,) = deployment["spec"]["template"]["spec"]["affinity"].values()
+    terms = affinity.pop("preferredDuringSchedulingIgnoredDuringExecution")
+
+    assert affinity == {}
+    assert {term["podAffinityTerm"]["topologyKey"]: term["weight"] for term in terms} == {
+        "kubernetes.io/hostname": 100,
+        "topology.kubernetes.io/zone": 50,
+    }
+    for term in terms:
+        assert term["podAffinityTerm"]["labelSelector"] == deployment["spec"]["selector"]

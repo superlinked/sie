@@ -152,6 +152,21 @@ describe("the final attempt at the end of the provisioning budget", () => {
       expect(mockFetch).toHaveBeenCalledTimes(2);
     },
   );
+
+  it("encode stops retrying a loading LoRA at the provisioning budget", async () => {
+    const start = Date.now();
+    mockFetch.mockImplementation(async () => refusal("LORA_LOADING", "5"));
+    const client = new SIEClient("http://localhost:8080", { provisionTimeout: 12_000 });
+
+    const settled = settle(client.encode("m", { text: "hi" }));
+    await vi.advanceTimersByTimeAsync(12_000);
+    const { error } = await settled;
+
+    expect(error).toBeInstanceOf(ProvisioningError);
+    expect((error as ProvisioningError).request).toEqual(REFUSAL_METADATA);
+    expect(mockFetch).toHaveBeenCalledTimes(4);
+    expect(Date.now() - start).toBe(12_000);
+  });
 });
 
 describe("request metadata on capacity refusals", () => {

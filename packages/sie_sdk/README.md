@@ -311,10 +311,7 @@ base URL with the same origin as `SIE_BASE_URL`, or as SIE Serverless while
 `http://localhost:8080`, does not pick it up. Set both variables to let code
 and integrations that construct a client without credentials use a gateway
 with token auth. An explicit argument always wins; `api_key=""` sends no
-credential and does not select SIE Serverless. The `connections` namespace
-reuses the client's key on requests to an explicitly configured
-`control_plane_url`, so a client whose `control_plane_url` is on another
-origin must pass `api_key` explicitly rather than rely on `SIE_API_KEY`.
+credential and does not select SIE Serverless.
 
 ## Encode timing evidence
 

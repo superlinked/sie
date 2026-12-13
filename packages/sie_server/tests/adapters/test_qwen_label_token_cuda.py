@@ -15,7 +15,7 @@ from torch.nn import functional as F
 qwen = pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5", reason="requires transformers5")
 configs = pytest.importorskip("transformers.models.qwen3_5.configuration_qwen3_5")
 pytest.importorskip("flash_attn")
-pytest.importorskip("triton")
+triton = pytest.importorskip("triton")
 if not torch.cuda.is_available():
     pytest.skip("needs CUDA", allow_module_level=True)
 needs_fp8 = pytest.mark.skipif(
@@ -195,6 +195,53 @@ def test_head_counts_that_are_not_powers_of_two_match_the_reference_model(tmp_pa
     assert (got - expected).norm() / expected.norm() < (0.05 if linear == "bf16" else 0.2)
 
 
+@needs_fp8
+def test_a_later_process_tunes_nothing_and_scores_the_same(checkpoint, monkeypatch, tmp_path):
+    from sie_server.adapters import _fp8_triton, _kernel_cache, _lora_triton
+
+    path, _, label_ids, _ = checkpoint
+    tuned = (_fp8_triton._matmul, _lora_triton._matmul_lora)
+    benches = []
+    for kernel in tuned:
+        bench = kernel._bench
+        monkeypatch.setattr(kernel, "_bench", lambda *a, bench=bench, **k: benches.append(1) or bench(*a, **k))
+        monkeypatch.setattr(kernel, "cache_results", False)
+    for name in ("TRITON_CACHE_DIR", "TRITON_CACHE_MANAGER"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("SIE_KERNEL_CACHE_ROOT", str(tmp_path))
+    monkeypatch.setattr(_kernel_cache.VerifiedCache, "root", "")
+
+    def start():
+        """Load as a new process would: nothing compiled or tuned in memory."""
+        benches.clear()
+        _kernel_cache._namespace.cache_clear()
+        for kernel in tuned:
+            kernel.cache.clear()
+            kernel.fn.device_caches.clear()
+        engine = fast.Engine(fast.Model(path, label_ids, "cuda", "fp8_triton"))
+        engine.m.enable_lora(2, RANK)
+        with torch.inference_mode():
+            engine.prime(64)
+            logits = engine.run_exact(rows_of(LENGTHS[:4]), [0, 1, -1, 0])
+        picks = [{key: str(config) for key, config in kernel.cache.items()} for kernel in tuned]
+        return len(benches), logits, picks
+
+    with triton.knobs.cache.scope():
+        triton.knobs.cache.manager_class = None
+        first, logits, picks = start()
+        again, same_logits, same_picks = start()
+        for result in tmp_path.rglob("*.autotune.json"):
+            result.write_text(result.read_text()[:40])
+        damaged, retuned_logits, _ = start()
+    _kernel_cache._namespace.cache_clear()
+
+    assert first == damaged > 0
+    assert again == 0
+    assert same_picks == picks
+    assert torch.equal(same_logits, logits)
+    assert torch.equal(retuned_logits, logits)
+
+
 def test_a_causal_lm_checkpoint_loads_its_backbone_and_not_a_vision_tower(tmp_path):
     vision = {"model.visual.blocks.0.norm1.weight": torch.ones(512)}
     model = save_checkpoint(tmp_path / "checkpoint", tiny_config(), wrapped=False, extra=vision)
@@ -237,6 +284,7 @@ def adapter(checkpoint):
         lora_rank=RANK,
     )
     loaded.load("cuda")
+    loaded.warmup()
     loaded.load_lora("a")
     loaded.load_lora("b")
     yield loaded
@@ -282,8 +330,9 @@ def test_a_row_scores_the_same_whatever_adapters_share_its_forward(adapter, chec
         together = adapter.label_logits(rows, mixed)
         alone = {s: adapter.label_logits(rows, [s] * len(rows)) for s in (a, b, -1)}
 
-    for index, s in enumerate(mixed):
-        assert torch.equal(together[index], alone[s][index])
+    # Rows sit elsewhere in the two batches, which can change the last digits of the float32 cuBLAS label readout.
+    expected = torch.stack([alone[s][index] for index, s in enumerate(mixed)])
+    torch.testing.assert_close(together, expected, rtol=0, atol=1e-5)
 
 
 def test_a_graph_replay_is_the_same_forward_run_eagerly(adapter, checkpoint):

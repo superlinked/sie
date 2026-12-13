@@ -8,7 +8,7 @@ from tools.ci import cuda13_image_smoke
 
 
 def test_exact_bundle_allowlist():
-    assert cuda13_image_smoke.ALLOWED_BUNDLES == ("sglang-cu130", "tensorrt-llm")
+    assert cuda13_image_smoke.ALLOWED_BUNDLES == ("sglang-cu130", "sglang-qwen4", "tensorrt-llm")
 
 
 @pytest.mark.parametrize("bundle", cuda13_image_smoke.ALLOWED_BUNDLES)
@@ -25,13 +25,24 @@ def test_commands_are_networkless_offline_and_never_publish(bundle):
     assert commands[1][-5:] == ["resolve-deps", "--bundle", bundle, "--models-dir", "/app/models"]
 
 
-def test_sglang_check_uses_safe_distribution_and_adapter_surfaces():
-    script = cuda13_image_smoke.validation_script("sglang-cu130")
+@pytest.mark.parametrize("bundle", ["sglang-cu130", "sglang-qwen4"])
+def test_sglang_check_uses_safe_distribution_and_adapter_surfaces(bundle):
+    script = cuda13_image_smoke.validation_script(bundle)
     assert 'distribution("sglang")' in script
     assert "import tvm_ffi" in script
     assert "import xgrammar" in script
-    assert "from sie_server.adapters.sglang import cuda13, gemma, generation" in script
+    assert "from sie_server.adapters.sglang import cuda13, gemma, generation, qwen4" in script
     assert "import sglang" not in script
+
+
+@pytest.mark.parametrize(
+    ("bundle", "sglang_version"),
+    [("sglang-cu130", "1.0.0"), ("sglang-qwen4", "0.5.6.post3.dev15657+gb69214f35")],
+)
+def test_each_sglang_bundle_pins_its_own_engine(bundle, sglang_version):
+    script = cuda13_image_smoke.validation_script(bundle)
+    assert f'"sglang": "{sglang_version}",' in script
+    assert "{sglang_version}" not in script
 
 
 def test_sglang_native_wheels_require_exact_cu130_local_variants():
@@ -53,7 +64,7 @@ def test_sglang_image_carries_flashinfer_prebuilt_sampling_module():
 
 @pytest.mark.parametrize(
     ("bundle", "torch_version"),
-    [("sglang-cu130", "2.14.1"), ("tensorrt-llm", "2.11.0")],
+    [("sglang-cu130", "2.14.1"), ("sglang-qwen4", "2.14.1"), ("tensorrt-llm", "2.11.0")],
 )
 def test_each_engine_pins_its_own_torch(bundle, torch_version):
     """The two bundles ship different torch builds, so a point version cannot be shared."""

@@ -568,6 +568,7 @@ def _locked_versions(target: str) -> dict[str, str]:
         "cuda12-sglang-embedding-amd64",
         "cuda12-sglang-vision-extract-amd64",
         "cuda13-sglang-cu130-amd64",
+        "cuda13-sglang-qwen4-amd64",
     ],
 )
 def test_sglang_images_ship_the_flashinfer_jit_cache_of_their_flashinfer(target: str) -> None:

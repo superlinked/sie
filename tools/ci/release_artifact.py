@@ -90,6 +90,8 @@ def validate_manifest(
     path = directory / MANIFEST
     if path.is_symlink():
         raise ValueError("artifact provenance must not be a symlink")
+    if not path.is_file():
+        raise ValueError(f"artifact is incomplete: {path} is missing")
     manifest = json.loads(path.read_text())
     for key, value in _identity(version, tag_name, source_revision, run_id).items():
         if manifest.get(key) != value:

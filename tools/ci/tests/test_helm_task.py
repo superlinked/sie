@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import re
 import shutil
@@ -268,7 +269,7 @@ def test_package_retains_catalogs_and_renders_archive_after_cleanup(package_sour
     assert helm.main() == 0
     archive = package_source / "retained/sie-cluster-0.8.1.tgz"
     helm.validate_packaged_configs(archive)
-    assert len(rendered) == 2
+    assert len(rendered) == 3
     assert "gateway.embeddedConfigs.enabled=true" in rendered[1]
     assert "config.enabled=false" in rendered[1]
     assert {doc["metadata"]["name"]: doc["data"] for doc in embedded_configs} == {
@@ -332,3 +333,24 @@ def test_failed_package_checks_clean_staging_and_never_retain_archive(
     assert not (package_source / "retained").exists()
     assert not (package_source / "deploy/helm/sie-cluster/files/bundles").exists()
     assert not (package_source / "deploy/helm/sie-cluster/files/models").exists()
+
+
+def test_release_record_budget_is_the_contract_budget() -> None:
+    contract = yaml.safe_load((helm.resolve_project_root() / "telemetry/contract.yaml").read_text())
+    budgets = re.findall(r"'helm_release_payload_budget_bytes': (\d+)", str(contract))
+    assert budgets == [str(helm.RELEASE_RECORD_BUDGET_BYTES)]
+
+
+def test_package_fails_when_one_values_file_is_over_the_record_budget(package_source: Path, monkeypatch, capfd) -> None:
+    """The record counts what a values file adds, and an archive over the budget is not retained."""
+    noise = "".join(hashlib.sha256(str(index).encode()).hexdigest() for index in range(1_000))
+    (package_source / "deploy/helm/sie-cluster/.helmignore").write_text("values-*.yaml\n")
+    (package_source / "deploy/helm/sie-cluster/values-small.yaml").write_text("noise: small\n")
+    (package_source / "deploy/helm/sie-cluster/values-large.yaml").write_text(f"noise: {noise}\n")
+    monkeypatch.setattr(helm, "RELEASE_RECORD_BUDGET_BYTES", 20_000)
+    assert helm.main() == 1
+    output = capfd.readouterr()
+    failures = [line for line in (output.out + output.err).splitlines() if "Make the packaged chart smaller" in line]
+    assert len(failures) == 1
+    assert "values-large.yaml" in failures[0]
+    assert not (package_source / "retained").exists()

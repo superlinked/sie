@@ -1252,6 +1252,12 @@ class ModelWorker:
             raise InvalidInputError("This adapter does not support LoRA scoring")
         return lora
 
+    def _check_lora_support(self, lora: str | None) -> None:
+        """Refuse a LoRA for an adapter that has none: it would answer with the base weights."""
+        supports_lora = getattr(self._adapter, "supports_lora", None)
+        if lora is not None and callable(supports_lora) and not supports_lora():
+            raise InvalidInputError("This model does not support LoRA adapters")
+
     def _get_batcher(self, lora: str | None) -> BatchFormer[HasCost, RequestMetadata]:
         """Get or create batcher for a LoRA.
 
@@ -1327,6 +1333,7 @@ class ModelWorker:
         Returns:
             The future from metadata that will resolve to WorkerResult.
         """
+        self._check_lora_support(lora)
         batcher = self._get_batcher(lora)
         await batcher.submit_many([(item, metadata) for item in prepared_items])
         self._work_available.set()
@@ -1376,6 +1383,7 @@ class ModelWorker:
         above 1 has no such state and bounds batches in flight with its
         dispatch slots instead.
         """
+        self._check_lora_support(lora)
         items_list: list[HasCost] = []
         metadata_per_item: list[RequestMetadata] = []
         futures: list[asyncio.Future[WorkerResult]] = []

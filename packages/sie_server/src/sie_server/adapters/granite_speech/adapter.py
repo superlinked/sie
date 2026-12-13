@@ -31,6 +31,7 @@ pieces' texts with spaces. The model returns no timestamps.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 from pathlib import Path
@@ -40,6 +41,7 @@ import numpy as np
 import torch
 
 from sie_server.adapters._base_adapter import BaseAdapter
+from sie_server.adapters._cuda_graphs import recordings_held_off
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._transformers_compat import install_transformers_security_fixes
 from sie_server.adapters._types import ComputePrecision
@@ -331,11 +333,12 @@ class GraniteSpeechAdapter(BaseAdapter):
             generation_kwargs.update(do_sample=True, temperature=temperature)
         else:
             generation_kwargs["do_sample"] = False
-        generated = model.language_model.generate(
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-            **generation_kwargs,
-        )
+        with recordings_held_off() if temperature else contextlib.nullcontext():  # sampling draws on the GPU
+            generated = model.language_model.generate(
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                **generation_kwargs,
+            )
         # With only inputs_embeds, generate() returns just the new tokens.
         return [text.strip() for text in self._tokenizer.batch_decode(generated, skip_special_tokens=True)]
 
