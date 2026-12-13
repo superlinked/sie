@@ -385,6 +385,10 @@ def test_bundle_image_installs_are_constrained_to_the_lock(dockerfile: str) -> N
     assert "-r /tmp/bundle-requirements.txt" not in text
 
 
+def test_image_builds_leave_out_python_bytecode():
+    assert "**/__pycache__" in (docker_task.ROOT / ".dockerignore").read_text().splitlines()
+
+
 def test_expected_release_set_has_eighteen_tags_and_six_names(complete_source):
     images = docker_task.expected_versioned_images("ghcr.io/superlinked", VERSION, complete_source)
     assert len(images) == len(set(images)) == 18
