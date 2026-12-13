@@ -3725,7 +3725,7 @@ mod tests {
 
         collector.apply(_delta_chunk(0, "Hello"));
         collector.apply(_delta_chunk(1, " world"));
-        collector.apply(_terminal_chunk(
+        let mut terminal = _terminal_chunk(
             "stop",
             Some(UsageBlock {
                 upstream_usage: None,
@@ -3737,7 +3737,10 @@ mod tests {
                 completion_tokens: 2,
                 total_tokens: 4,
             }),
-        ));
+        );
+        // The terminal follows the deltas: a seq gap before it fails the stream.
+        terminal.seq = 2;
+        collector.apply(terminal);
 
         // First chunk — must carry role.
         let c1 = tap.recv().await.unwrap();
@@ -4257,7 +4260,7 @@ mod tests {
             crate::queue::streaming::StreamCollector::new(tx, "m".to_string(), "p".to_string());
         let mut tap = collector.install_chunk_tap();
         collector.apply(_delta_chunk(0, "Tok-1"));
-        collector.apply(_terminal_chunk(
+        let mut terminal = _terminal_chunk(
             "stop",
             Some(UsageBlock {
                 upstream_usage: None,
@@ -4269,7 +4272,10 @@ mod tests {
                 completion_tokens: 1,
                 total_tokens: 2,
             }),
-        ));
+        );
+        // The terminal follows the delta: a seq gap before it fails the stream.
+        terminal.seq = 1;
+        collector.apply(terminal);
         let c1 = tap.recv().await.unwrap();
         let v1 = build_generate_chunk_event(&c1, &[]);
         assert_eq!(v1["text_delta"], "Tok-1");
@@ -4358,7 +4364,10 @@ mod tests {
         let mut tap = collector.install_chunk_tap();
         collector.apply(_delta_chunk(0, "Hi"));
         let _ = tap.recv().await.expect("delta");
-        collector.apply(_terminal_chunk("stop", None));
+        // The terminal follows the delta: a seq gap before it fails the stream.
+        let mut terminal = _terminal_chunk("stop", None);
+        terminal.seq = 1;
+        collector.apply(terminal);
         let got = tap.recv().await.expect("terminal");
         assert!(got.done);
         assert_eq!(got.finish_reason.as_deref(), Some("stop"));
