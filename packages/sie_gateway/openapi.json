@@ -3886,11 +3886,26 @@
         ],
         "type": "object"
       },
+      "OpenAIModerationInput": {
+        "oneOf": [
+          {
+            "type": "string"
+          },
+          {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 4096,
+            "minItems": 1,
+            "type": "array"
+          }
+        ]
+      },
       "OpenAIModerationRequest": {
         "additionalProperties": false,
         "properties": {
           "input": {
-            "$ref": "#/components/schemas/OpenAIEmbeddingInput",
+            "$ref": "#/components/schemas/OpenAIModerationInput",
             "description": "Text: one string, or 1 to 4,096 strings. Image and multimodal input is\nrefused with 400."
           },
           "model": {

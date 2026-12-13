@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use axum::body::{to_bytes, Body};
 use axum::extract::{Request, State};
-use axum::http::{header, Extensions, HeaderValue, Method, StatusCode};
+use axum::http::{header, Extensions, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
@@ -251,8 +251,9 @@ pub async fn proxy_moderations(State(state): State<Arc<AppState>>, req: Request)
         let message = "the model did not return one score for every input";
         warn!(message);
         let body = embeddings_error(err_code::INTERNAL_ERROR, None, message);
-        return GatewayOwnedFault::new("format_moderations")
+        let fault = GatewayOwnedFault::new("format_moderations")
             .mark((StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response());
+        return forward_headers(&headers, fault);
     };
     let mut body = json!({
         "id": format!("modr-{}", uuid::Uuid::now_v7().simple()),
@@ -262,8 +263,13 @@ pub async fn proxy_moderations(State(state): State<Arc<AppState>>, req: Request)
     if let Some(tokens) = native["usage"]["input_tokens"].as_u64() {
         body["usage"] = json!({"input_tokens": tokens});
     }
-    let mut output = Json(body).into_response();
-    for (name, value) in &headers {
+    forward_headers(&headers, Json(body).into_response())
+}
+
+/// `output` with the native answer's forwarded headers. A failure after routing
+/// discloses who served the request, as a success does.
+fn forward_headers(headers: &HeaderMap, mut output: Response) -> Response {
+    for (name, value) in headers {
         if is_openai_compat_forwarded_header(name.as_str()) {
             output.headers_mut().insert(name.clone(), value.clone());
         }
@@ -488,6 +494,7 @@ mod tests {
             assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{malformed}");
             let fault = response.extensions().get::<GatewayOwnedFault>();
             assert_eq!(fault, Some(&GatewayOwnedFault::new("format_moderations")));
+            assert_eq!(response.headers()["x-sie-served-by"], "local");
         }
     }
 
