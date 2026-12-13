@@ -21,7 +21,9 @@ class ResponseEnvelope(msgspec.Struct, tag_field="kind", tag="response"):
     version: int
     request_id: str
     ok: bool
-    body: dict[str, Any] | None = None
+    # The response Struct itself (encoded directly by ``ipc_server``'s single
+    # msgpack encoder, #1137), a plain dict from legacy callers, or None.
+    body: Any = None
     error: str | None = None
 
 

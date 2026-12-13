@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Mapping
 from importlib import import_module
 from typing import Any
@@ -79,9 +80,43 @@ def _numeric_default(value: object) -> Mapping[bytes, object]:
     raise TypeError(f"cannot MessagePack-encode {type(value).__name__}")
 
 
+# One packer per thread per ``use_bin_type`` (#1137): constructing a packer
+# per call costs ~0.75 µs per item on the extract hot path. A packer whose
+# ``pack`` raised may hold a partial buffer, so it is evicted and recreated
+# instead of being reused. A packer that just produced an oversized result
+# is also evicted: the native Packer resets its buffer length per pack but
+# retains the allocated capacity, so one huge batch would pin that much
+# scratch per long-lived thread forever.
+_PACKER_EVICT_BYTES = 1024 * 1024
+_packers_local = threading.local()
+
+
+def _thread_packer(use_bin_type: bool) -> Any:
+    packers: dict[bool, Any] | None = getattr(_packers_local, "packers", None)
+    if packers is None:
+        packers = {}
+        _packers_local.packers = packers
+    packer = packers.get(use_bin_type)
+    if packer is None:
+        packer = _NativePacker(default=_numeric_default, use_bin_type=use_bin_type)
+        packers[use_bin_type] = packer
+    return packer
+
+
 def packb(value: object, *, use_bin_type: bool = True) -> bytes:
     """Pack one SDK body without installing process-global NumPy hooks."""
-    return _NativePacker(default=_numeric_default, use_bin_type=use_bin_type).pack(value)
+    packer = _thread_packer(use_bin_type)
+    try:
+        packed = packer.pack(value)
+    except BaseException:
+        # Evict on any failure — including KeyboardInterrupt mid-pack, after
+        # which the native buffer may retain an oversized allocation the
+        # next small pack would otherwise inherit (#1199 review).
+        _packers_local.packers.pop(use_bin_type, None)
+        raise
+    if len(packed) > _PACKER_EVICT_BYTES:
+        _packers_local.packers.pop(use_bin_type, None)
+    return packed
 
 
 def _numeric_object_hook(value: dict[object, object]) -> object:
