@@ -37,7 +37,7 @@ tasks:
   generate:
     # Native context is 1,048,576 tokens. The bare and thinking routes keep
     # the established 8K contract; the measured 256K window is exposed through
-    # the h100-256k-batch-no-spec profile below.
+    # the h100-256k-batch-no-spec and h100-256k profiles below.
     context_length: 8192
     max_output_tokens: 4096
     capabilities:
@@ -198,3 +198,122 @@ profiles:
           presence_penalty: 1.5
         stop_tokens:
           - "<|im_end|>"
+
+  # H100-80GB: one native-window admission with in-checkpoint MTP. The
+  # checkpoint ships one MTP layer and SGLang builds the draft model from it.
+  # The name and launch shape match the Qwen3.8-27B-FP8 profile: a
+  # 262,144-token window, one running request, EAGLE with 3 steps, top-k 1
+  # and 4 draft tokens, the extra-buffer Mamba radix cache that speculative V2
+  # needs, and the synchronous scheduler (pinned SGLang speculative V2 has a
+  # request-dependent overlap-path crash on hybrid Mamba, and one admission
+  # leaves no batch to overlap). The matching no-spec profile is the
+  # grammar-safe fallback.
+  # Unlike the other Qwen4 profiles, the linear-attention (GDN) state is
+  # float32, the checkpoint's own setting. On SM90 this engine's FlashInfer
+  # speculative-verify kernel accepts only a float32 state; its bfloat16-state
+  # kernel is used on SM100 and newer only. With a bfloat16 state the launch
+  # fails while capturing the verify CUDA graph ("initial_state must be
+  # float32").
+  # Measured on one H100 80GB: a 261,098-token prompt completed with the
+  # needle answer correct and a 74.6 GB peak (about 7 GB of the card free).
+  # Greedy decode ran at about 262 tok/s against 132 on the no-spec twin, and
+  # on 698 multiple-choice questions a paired run with and without MTP scored
+  # the same (0.0 +/- 2.3 points).
+  h100-256k:
+    grammar_profile: h100-256k-no-spec
+    max_output_tokens: 32768
+    max_batch_tokens: 262144
+    compute_precision: bfloat16
+    adapter_path: sie_server.adapters.sglang.qwen4:SGLangQwen4Adapter
+    kv_budget_tokens: 262144
+    adapter_options:
+      loadtime:
+        max_seq_length: 262144
+        extra_env:
+          SIE_SGLANG_SINGLE_IMAGE_MAX_PIXELS: "3211264"
+        mem_fraction_static: 0.80
+        served_model_name: Qwen/Qwen4-35B-A3B-FP8
+        grammar_backend: xgrammar
+        reasoning_parser: qwen4
+        tool_call_parser: qwen4
+        speculative:
+          enabled: true
+          algorithm: eagle
+          num_steps: 3
+          eagle_topk: 1
+          num_draft_tokens: 4
+        extra_launch_args:
+          - "--mm-process-config"
+          - '{"image":{"min_pixels":65536,"max_pixels":1003520}}'
+          - "--constrained-json-disable-any-whitespace"
+          - "--qsa-indexer-dtype"
+          - "fp8_e4m3"
+          - "--linear-attn-prefill-backend"
+          - "flashinfer"
+          - "--linear-attn-decode-backend"
+          - "flashinfer"
+          - "--mamba-ssm-dtype"
+          - "float32"
+          - "--mamba-radix-cache-strategy"
+          - "extra_buffer"
+          - "--disable-overlap-schedule"
+          - "--page-size"
+          - "64"
+          - "--chunked-prefill-size"
+          - "32768"
+          - "--max-prefill-tokens"
+          - "32768"
+          - "--max-running-requests"
+          - "1"
+          - "--cuda-graph-max-bs-decode"
+          - "1"
+      runtime:
+        first_chunk_timeout_s: 900
+        inter_chunk_timeout_s: 30
+        overall_timeout_s: 1800
+        default_sampling:
+          temperature: 0.7
+          top_p: 0.8
+          top_k: 20
+          presence_penalty: 1.5
+        stop_tokens:
+          - "<|im_end|>"
+  h100-256k-no-spec:
+    extends: h100-256k
+    adapter_options:
+      loadtime:
+        max_seq_length: 262144
+        extra_env:
+          SIE_SGLANG_SINGLE_IMAGE_MAX_PIXELS: "3211264"
+        mem_fraction_static: 0.80
+        served_model_name: Qwen/Qwen4-35B-A3B-FP8
+        grammar_backend: xgrammar
+        reasoning_parser: qwen4
+        tool_call_parser: qwen4
+        speculative:
+          enabled: false
+        extra_launch_args:
+          - "--mm-process-config"
+          - '{"image":{"min_pixels":65536,"max_pixels":1003520}}'
+          - "--constrained-json-disable-any-whitespace"
+          - "--qsa-indexer-dtype"
+          - "fp8_e4m3"
+          - "--linear-attn-prefill-backend"
+          - "flashinfer"
+          - "--linear-attn-decode-backend"
+          - "flashinfer"
+          - "--mamba-ssm-dtype"
+          - "float32"
+          - "--mamba-radix-cache-strategy"
+          - "extra_buffer"
+          - "--disable-overlap-schedule"
+          - "--page-size"
+          - "64"
+          - "--chunked-prefill-size"
+          - "32768"
+          - "--max-prefill-tokens"
+          - "32768"
+          - "--max-running-requests"
+          - "1"
+          - "--cuda-graph-max-bs-decode"
+          - "1"

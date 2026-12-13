@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from itertools import pairwise
 from pathlib import Path
+from typing import Any
 
 from sie_server.adapters._generation_base import resolve_reasoning_format, thinking_blocks_must_be_hidden
+from sie_server.core.grammar_routing import resolve_grammar_serving_model
 from sie_server.core.loader import expand_profile_variants, load_model_config
 from sie_server.core.reasoning_effort import apply_reasoning_effort
 from sie_server.processors.tool_call_parser import tool_call_format_for_parser
@@ -42,7 +44,13 @@ def test_qwen4_uses_the_pinned_official_fp8_checkpoint() -> None:
     assert config.tasks.generate.max_output_tokens == 4096
     assert config.tasks.generate.chat_template_kwargs == {"enable_thinking": False}
     assert config.tasks.generate.capabilities.tools is True
-    assert set(config.profiles) == {"default", "thinking", "h100-256k-batch-no-spec"}
+    assert set(config.profiles) == {
+        "default",
+        "thinking",
+        "h100-256k-batch-no-spec",
+        "h100-256k",
+        "h100-256k-no-spec",
+    }
 
 
 def test_qwen4_default_is_a_non_speculative_route_on_the_upstream_recipe() -> None:
@@ -143,3 +151,89 @@ def test_qwen4_h100_batch_profile_opens_the_256k_window_on_the_bare_launch_shape
         ("--cuda-graph-max-bs-decode", "32"),
     } <= _arg_pairs(args)
     assert profile.runtime["default_sampling"] == config.resolve_profile("default").runtime["default_sampling"]
+
+
+def test_qwen4_h100_mtp_profile_is_the_qwen38_single_admission_shape_with_float32_state() -> None:
+    config = load_model_config(_MODEL_PATH)
+    variants = expand_profile_variants([config])
+    default = config.resolve_profile("default").loadtime
+    profile = config.resolve_profile("h100-256k")
+
+    for name in ("h100-256k", "h100-256k-no-spec"):
+        variant = variants[f"{_MODEL_ID}:{name}"]
+        assert variant.tasks.generate is not None
+        assert variant.tasks.generate.context_length == variant.max_sequence_length == 262144
+        assert variant.tasks.generate.max_output_tokens == 32768
+        assert variant.tasks.generate.chat_template_kwargs == {"enable_thinking": False}
+
+    assert profile.adapter_path == _ADAPTER
+    assert profile.kv_budget_tokens == profile.max_batch_tokens == 262144
+    loadtime = profile.loadtime
+    assert loadtime["max_seq_length"] == 262144
+    assert loadtime["mem_fraction_static"] == 0.80
+    # In-checkpoint MTP, the same draft shape as Qwen3.8-27B-FP8's h100-256k.
+    assert loadtime["speculative"] == {
+        "enabled": True,
+        "algorithm": "eagle",
+        "num_steps": 3,
+        "eagle_topk": 1,
+        "num_draft_tokens": 4,
+    }
+    for key in ("served_model_name", "grammar_backend", "reasoning_parser", "tool_call_parser", "extra_env"):
+        assert loadtime[key] == default[key], key
+    args = loadtime["extra_launch_args"]
+    pairs = _arg_pairs(args)
+    # On SM90 the engine's FlashInfer speculative-verify kernel needs a float32
+    # linear-attention state; bfloat16 fails at startup.
+    assert args.count("--mamba-ssm-dtype") == 1
+    assert ("--mamba-ssm-dtype", "float32") in pairs
+    assert set(_RECIPE_ARGS) - {("--mamba-ssm-dtype", "bfloat16")} <= pairs
+    assert "--disable-overlap-schedule" in args
+    assert {
+        ("--mamba-radix-cache-strategy", "extra_buffer"),
+        ("--page-size", "64"),
+        ("--chunked-prefill-size", "32768"),
+        ("--max-prefill-tokens", "32768"),
+        ("--max-running-requests", "1"),
+        ("--cuda-graph-max-bs-decode", "1"),
+    } <= pairs
+    assert profile.runtime["default_sampling"] == config.resolve_profile("default").runtime["default_sampling"]
+
+
+def test_qwen4_h100_mtp_profile_routes_grammar_to_its_exact_no_spec_twin() -> None:
+    config = load_model_config(_MODEL_PATH)
+    source = config.resolve_profile("h100-256k")
+    fallback = config.resolve_profile("h100-256k-no-spec")
+
+    assert source.grammar_profile == "h100-256k-no-spec"
+    assert fallback.grammar_profile is None
+    assert fallback.loadtime["speculative"] == {"enabled": False}
+    assert source.loadtime | {"speculative": None} == fallback.loadtime | {"speculative": None}
+    assert fallback.runtime == source.runtime
+    assert fallback.adapter_path == source.adapter_path
+    assert fallback.max_batch_tokens == source.max_batch_tokens
+    assert fallback.kv_budget_tokens == source.kv_budget_tokens
+
+    registry = _ConfigRegistry()
+    assert resolve_grammar_serving_model(registry, f"{_MODEL_ID}:h100-256k") == f"{_MODEL_ID}:h100-256k-no-spec"
+    assert resolve_grammar_serving_model(registry, f"{_MODEL_ID}:h100-256k-no-spec") == f"{_MODEL_ID}:h100-256k-no-spec"
+
+
+def test_qwen4_existing_routes_keep_the_bfloat16_state_and_no_speculation() -> None:
+    config = load_model_config(_MODEL_PATH)
+
+    for name in ("default", "thinking", "h100-256k-batch-no-spec"):
+        loadtime = config.resolve_profile(name).loadtime
+        assert loadtime["speculative"] == {"enabled": False}, name
+        assert ("--mamba-ssm-dtype", "bfloat16") in _arg_pairs(loadtime["extra_launch_args"]), name
+
+
+class _ConfigRegistry:
+    def __init__(self) -> None:
+        self._configs = expand_profile_variants([load_model_config(_MODEL_PATH)])
+
+    def has_model(self, name: str) -> bool:
+        return name in self._configs
+
+    def get_config(self, name: str) -> Any:
+        return self._configs[name]
