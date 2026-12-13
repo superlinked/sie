@@ -1672,6 +1672,37 @@ describe("SIEClient.score() - reranking", () => {
     expect(result.usage).toEqual({ inputTokens: 91, images: 2 });
   });
 
+  it.each([
+    { headers: {}, usage: { inputTokens: 42, contentInputTokens: 21 } },
+    {
+      headers: { "x-sie-units-input-tokens": "50", "x-sie-units-content-input-tokens": "25" },
+      usage: { inputTokens: 50, contentInputTokens: 25 },
+    },
+    {
+      headers: { "x-sie-units-input-tokens": "0" },
+      usage: { inputTokens: 0 },
+    },
+  ])(
+    "uses the score body for request token counts only without meter headers (%#)",
+    async ({ headers, usage }) => {
+      mockFetch.mockResolvedValueOnce(
+        createMsgpackResponse(
+          {
+            model: "m",
+            scores: [{ item_id: "doc", score: 0.9, rank: 0 }],
+            usage: { input_tokens: 42, input_tokens_details: { content_tokens: 21 } },
+          },
+          200,
+          { "x-sie-request-id": "score-42", ...headers },
+        ),
+      );
+
+      const result = await client.score("m", { text: "query" }, [{ text: "doc" }]);
+
+      expect(result.request).toEqual({ id: "score-42", usage });
+    },
+  );
+
   it("should expose the content-token breakdown of score usage", async () => {
     mockFetch.mockResolvedValueOnce(
       createMsgpackResponse({
