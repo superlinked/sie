@@ -36,6 +36,16 @@ struct GuardLabels {
     positive: String,
 }
 
+/// The adapter classes whose options [`guard_labels`] reads: the GLiNER2
+/// adapter, which defines `positive_label`, and its classification seam. Its
+/// entity-only LoRA subclass is left out: it refuses classification options.
+/// Another adapter can accept the same options and score each label on its
+/// own, so one label's score would not fix the other's.
+const GUARD_ADAPTERS: [&str; 2] = [
+    "sie_server.adapters.gliner2.adapter:GLiNER2Adapter",
+    "sie_server.adapters.gliner2.classification:GLiNER2ClassificationAdapter",
+];
+
 /// The labels of `entry` when its one answer fixes the score of both, read from
 /// the profile a request to this route runs on, `extends` applied.
 ///
@@ -48,6 +58,9 @@ fn guard_labels(entry: &ModelEntry) -> Option<GuardLabels> {
         .profile_configs
         .get("default")
         .or_else(|| entry.profile_configs.get(&entry.canonical_profile))?;
+    if !GUARD_ADAPTERS.contains(&profile.adapter_path.as_deref()?) {
+        return None;
+    }
     let options = profile.adapter_options.as_ref()?;
     // As in the adapter, a runtime option overrides a load-time one.
     let option = |name: &str| {
@@ -433,6 +446,32 @@ mod tests {
             let response = moderate(&gateway, GUARD_ID, json!("hi")).await;
             let error = error(response, StatusCode::BAD_REQUEST).await;
             assert_eq!(error["param"], "model", "{to}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_gliner2_adapter_classes_are_read() {
+        let shipped = "gliner2.classification:GLiNER2ClassificationAdapter";
+        for (path, read) in [
+            ("gliner2.adapter:GLiNER2Adapter", true),
+            (shipped, true),
+            ("gliner2.entity_lora:GLiNER2EntityLoraAdapter", false),
+            ("gliner2.decide:GLiNER2DecideAdapter", false),
+            // Scores each classification label with its own sigmoid.
+            ("gliformer.adapter:GLiFormerAdapter", false),
+        ] {
+            let gateway = TestGateway::new(&[&GUARD.replace(shipped, path)]).await;
+            let entry = gateway.state.model_registry.get_model_info(GUARD_ID);
+            assert_eq!(guard_labels(&entry.unwrap()).is_some(), read, "{path}");
+        }
+        // The classes keep these names in the server.
+        let sources = [
+            include_str!("../../../sie_server/src/sie_server/adapters/gliner2/adapter.py"),
+            include_str!("../../../sie_server/src/sie_server/adapters/gliner2/classification.py"),
+        ];
+        for (path, source) in GUARD_ADAPTERS.iter().zip(sources) {
+            let class = path.rsplit_once(':').unwrap().1;
+            assert!(source.contains(&format!("\nclass {class}(")), "{path}");
         }
     }
 

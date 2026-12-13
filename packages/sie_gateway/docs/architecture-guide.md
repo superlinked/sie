@@ -113,8 +113,12 @@ worker reports it.
 **Which models are served.** The route never invents a score, so it serves a
 model only when the model's answer fixes the score of every label. The gateway
 reads that from the model config it already holds. There is no list of model
-ids and no new config field. The adapter options of the model's default profile
-must:
+ids and no new config field. The default profile's `adapter_path` must be the
+GLiNER2 adapter, `sie_server.adapters.gliner2.adapter:GLiNER2Adapter`, or its
+classification seam, `GLiNER2ClassificationAdapter` in
+`sie_server.adapters.gliner2.classification`. Another adapter can accept the
+same options and score each label with its own sigmoid, as GLiFormer does. The
+profile's adapter options must:
 
 - name a `classification_task`,
 - list exactly two `default_labels`,
