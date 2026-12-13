@@ -120,11 +120,31 @@ class ModelInfo(BaseModel):
     inputs: list[str]
     outputs: list[str]
     dims: dict[str, int]
-    loaded: bool
-    """Backwards-compatible boolean. Prefer ``state`` for full lifecycle."""
+    loaded: bool = Field(
+        description=(
+            "Whether the model is currently loaded on this worker. Backwards-compatible boolean; "
+            "``state`` carries the full lifecycle. On the gateway, ``loaded`` means resident on "
+            "at least one healthy worker."
+        )
+    )
 
-    state: ModelStateStr = "available"
-    """Lifecycle state including the terminal ``failed`` branch."""
+    state: ModelStateStr = Field(
+        default="available",
+        description=(
+            "Lifecycle state on this server: ``available`` (catalogued but not loaded — a first "
+            "request served locally can start the load and answer 503 ``MODEL_LOADING`` with "
+            "``Retry-After``, or serve once the load completes (502 if it fails); with fallback "
+            "routing and remote serving enabled, ``model_loading`` among its triggers, no "
+            "``X-SIE-Remote: forbid`` header and no explicit profile selection, the load still "
+            "starts but the request may be served through the remote profile instead (a failed "
+            "remote attempt before stream output re-surfaces this 503; a failure after the first "
+            "stream event returns HTTP 200 with an in-band error instead); a remote model may "
+            "wait for the load), "
+            "``loading`` / ``unloading`` (transition "
+            "in progress), ``loaded`` (resident), or ``failed`` (the last load failed; "
+            "see ``last_error``). The gateway collapses these to ``loaded`` / ``available``."
+        ),
+    )
 
     last_error: ModelLoadError | None = None
     """Recorded load failure (when ``state == 'failed'``), else ``None``."""
