@@ -1423,11 +1423,36 @@ class ModelWorker:
                 await self._process_batch(synthetic_batch)
             return futures
 
+        # #1136: group before taking the adapter lock, so a waiting batch's
+        # grouping overlaps the running forward instead of queueing behind
+        # it; complete after releasing the lock, yielding once so a waiting
+        # batch is submitted first. Completion work on the event loop while
+        # the lock is held starves the inference thread of the GIL between
+        # forwards. Grouping first only changes which error a request that
+        # is both ungroupable and unselectable-LoRA sees; either way it
+        # fails without running.
+        config_groups = self._group_by_inference_config(synthetic_batch)
         async with self._adapter_dispatch_lock:
             if not self._select_lora(synthetic_batch, lora):
                 return futures
-            await self._process_batch(synthetic_batch)
+            await self._process_batch(
+                synthetic_batch,
+                precomputed_groups=config_groups,
+                defer_completion=True,
+            )
 
+        # Yield before completing (#1136 review): a batch waiting on the
+        # lock resumes and submits its forward before this batch's
+        # completion work (which can include array concatenation in the
+        # handlers) runs on the event loop and delays it. Only reached
+        # when dispatch succeeded — a cancellation above propagates
+        # without completing, preserving the in-flight registration
+        # handoff in ``_process_batch`` — and completion is preserved if
+        # the yield itself is cancelled (drain/stop) via the finally.
+        try:
+            await asyncio.sleep(0)
+        finally:
+            self._complete_requests(synthetic_batch)
         return futures
 
     # =========================================================================
@@ -1757,6 +1782,12 @@ class ModelWorker:
         batch: FormattedBatch[HasCost, RequestMetadata],
         *,
         engine_queue_owned: bool = False,
+        precomputed_groups: dict[
+            tuple[Any, ...],
+            tuple[list[Item], list[RequestMetadata], list[int], list[HasCost]],
+        ]
+        | None = None,
+        defer_completion: bool = False,
     ) -> None:
         """Process a single batch, tracking it as in flight while it runs.
 
@@ -1791,7 +1822,12 @@ class ModelWorker:
 
         registration = self._register_in_flight(batch)
         try:
-            await self._dispatch_batch(batch, engine_queue_owned=engine_queue_owned)
+            await self._dispatch_batch(
+                batch,
+                engine_queue_owned=engine_queue_owned,
+                precomputed_groups=precomputed_groups,
+                defer_completion=defer_completion,
+            )
         except asyncio.CancelledError:
             registration.orphaned = not self._running
             raise
@@ -1804,6 +1840,12 @@ class ModelWorker:
         batch: FormattedBatch[HasCost, RequestMetadata],
         *,
         engine_queue_owned: bool = False,
+        precomputed_groups: dict[
+            tuple[Any, ...],
+            tuple[list[Item], list[RequestMetadata], list[int], list[HasCost]],
+        ]
+        | None = None,
+        defer_completion: bool = False,
     ) -> None:
         """Run one batch: group, dispatch per config, fan results out.
 
@@ -1813,6 +1855,12 @@ class ModelWorker:
 
         Args:
             batch: Formatted batch ready for inference.
+            precomputed_groups: Groups already computed by the caller (the
+                width-1 pre-formed path groups before taking the adapter
+                lock, #1136); grouped here when ``None``.
+            defer_completion: Skip the final ``_complete_requests`` fan-out;
+                the caller completes the batch after releasing the adapter
+                lock (width-1 pre-formed path only, #1136).
         """
         logger.debug(
             "Processing batch: size=%d, tokens=%d",
@@ -1821,7 +1869,7 @@ class ModelWorker:
         )
 
         # Group items by inference configuration
-        config_groups = self._group_by_inference_config(batch)
+        config_groups = precomputed_groups if precomputed_groups is not None else self._group_by_inference_config(batch)
 
         # Mark inference start for all requests in this batch
         telemetry = worker_telemetry() if engine_queue_owned and worker_telemetry_enabled() else None
@@ -1966,8 +2014,12 @@ class ModelWorker:
             # Count successfully-dispatched items (partial result present).
             self._stats.items_processed += items_with_partial
 
-        # Complete requests that have all their results
-        self._complete_requests(batch)
+        # Complete requests that have all their results (deferred to the
+        # caller on the width-1 pre-formed path, #1136: completion runs
+        # after the adapter lock is released, off the inference thread's
+        # critical path to the next forward).
+        if not defer_completion:
+            self._complete_requests(batch)
 
         # Update batch stats
         self._stats.batches_processed += 1
