@@ -262,6 +262,81 @@ fn compat_translation_fault(
         .mark((status, Json(embeddings_error(code, param, message))).into_response())
 }
 
+/// The code of a slot whose result the gateway received and could not decode.
+const RESULT_DECODE_FAILED_ERROR_CODE: &str = "RESULT_DECODE_FAILED";
+
+/// The first input that the worker failed in a native reply whose items keep
+/// their slots: its index and the item's `error`. A result that the gateway
+/// could not decode is not one, because the worker answered that input.
+pub(crate) fn failed_input(items: &[Value]) -> Option<(usize, &Map<String, Value>)> {
+    items.iter().enumerate().find_map(|(index, item)| {
+        let error = item.get("error")?.as_object()?;
+        let code = error.get("code").and_then(Value::as_str);
+        (code != Some(RESULT_DECODE_FAILED_ERROR_CODE)).then_some((index, error))
+    })
+}
+
+/// The OpenAI error for the input `param` that the worker failed, from the
+/// item's `error`. It never carries [`GatewayOwnedFault`]. The worker produced
+/// no result for this input, so no complete result goes undelivered.
+///
+/// A code that the worker asks to retry keeps its retryable status and
+/// `Retry-After`. Any other failure is a terminal `400 invalid_request_error`,
+/// which OpenAI clients do not retry. The message repeats the worker's own only
+/// for a refused input or a retryable code, and never the input text.
+pub(crate) fn failed_input_response(param: &str, error: &Map<String, Value>) -> Response {
+    let code = error
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let reason = error
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|message| !message.is_empty());
+    let hint = error
+        .get("retry_after_s")
+        .and_then(Value::as_u64)
+        .and_then(|seconds| u16::try_from(seconds).ok());
+    let mut response = match worker_error_retry_after(code, hint) {
+        Some((retry_after, canonical)) => {
+            let reason = reason.unwrap_or("the model cannot serve it now, retry later");
+            let message = format!("{param} was not processed: {reason}");
+            let body = embeddings_error(canonical, Some(param), message);
+            let mut response = (worker_error_http_status(code), Json(body)).into_response();
+            if let Ok(value) = HeaderValue::from_str(&retry_after) {
+                response
+                    .headers_mut()
+                    .insert(HeaderName::from_static("retry-after"), value);
+            }
+            response
+        }
+        None => {
+            let refused = matches!(code, INVALID_INPUT_ERROR_CODE | INPUT_TOO_LONG_ERROR_CODE);
+            let reason = reason
+                .filter(|_| refused)
+                .unwrap_or("the model could not process this input");
+            let message = format!("{param} was not processed: {reason}");
+            let (kind, mapped) = crate::http_error::openai_error_from_detail_code(code);
+            let mapped = if kind == oai_type::INVALID_REQUEST {
+                mapped
+            } else {
+                oai_code::INVALID_REQUEST
+            };
+            let body = json_openai_error(message, oai_type::INVALID_REQUEST, Some(param), mapped);
+            (StatusCode::BAD_REQUEST, Json(body)).into_response()
+        }
+    };
+    if let Some(value) = Some(code)
+        .filter(|code| !code.is_empty())
+        .and_then(|code| HeaderValue::from_str(code).ok())
+    {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static("x-sie-error-code"), value);
+    }
+    response
+}
+
 /// Is this `axum::Error` the length-limit condition rather than a broken stream?
 ///
 /// `to_bytes` boxes `LengthLimitError` behind `axum::Error`, so the discriminator
@@ -5224,7 +5299,14 @@ async fn queue_mode_proxy(
 
     let status: u16 = 200;
 
-    let resp_body = if whole_batch {
+    // A compatibility route renders one answer per input, and a partial result
+    // here has failed items. They answer in their slots, as a whole batch does,
+    // so the route can name the input that failed instead of seeing fewer items.
+    let slotted = whole_batch
+        || (!errors.is_empty()
+            && !use_msgpack
+            && route_kind(request_extensions) == RouteKind::Compatibility);
+    let resp_body = if slotted {
         whole_batch_body(display_model, &results, &successful)
     } else {
         build_queue_success_body(endpoint, display_model, &successful, use_msgpack)
@@ -12498,7 +12580,7 @@ fn result_decode_error_value(r: &publisher::WorkResult, message: String) -> serd
         "item_index": r.item_index,
         "work_item_id": r.work_item_id,
         "error": {
-            "code": "RESULT_DECODE_FAILED",
+            "code": RESULT_DECODE_FAILED_ERROR_CODE,
             "message": message,
         },
     })
@@ -15727,7 +15809,7 @@ fn openai_embedding_items_to_data(
     post,
     path = "/v1/embeddings",
     tag = "inference",
-    description = "OpenAI-compatible embeddings proxy. A 200 response contains one embedding per input; partial or truncated internal encode success is treated as a 500 INTERNAL_ERROR instead of returning a partial 200. Every error path returns the OpenAI `{error:{message,type,param,code}}` envelope (inner SIE-native encode failures are translated), so an `openai`-client error handler works unchanged.",
+    description = "OpenAI-compatible embeddings proxy. A 200 response contains one embedding per input, never a partial 200. When the worker fails some inputs and encodes the others, the request fails as the first failed input: 400 invalid_request_error with `param` naming it (`input` or `input[i]`), or the retryable status with Retry-After when the worker asks for a retry. A reply the gateway cannot read or render is a 500 INTERNAL_ERROR. Every error path returns the OpenAI `{error:{message,type,param,code}}` envelope (inner SIE-native encode failures are translated), so an `openai`-client error handler works unchanged.",
     request_body = crate::openapi::OpenAIEmbeddingRequest,
     params(
         ("X-SIE-MACHINE-PROFILE" = Option<String>, Header, description = "Preferred GPU or machine profile"),
@@ -15736,7 +15818,7 @@ fn openai_embedding_items_to_data(
     ),
     responses(
         (status = 200, description = "OpenAI-compatible embeddings response", body = crate::openapi::OpenAIEmbeddingsListResponse),
-        (status = 400, description = "Invalid request", body = crate::openapi::OpenAIErrorEnvelope),
+        (status = 400, description = "Invalid request, or an input the worker failed while it encoded the others", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 401, description = "Missing or invalid bearer token", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 404, description = "Model not found", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 409, description = "Bundle override conflicts with model routing", body = crate::openapi::OpenAIErrorEnvelope),
@@ -15935,6 +16017,8 @@ pub async fn proxy_openai_embeddings(State(state): State<Arc<AppState>>, req: Re
     // treatment `audio.rs` gives all four of its equivalents. The buffering and
     // translation arms are one class: "the worker delivered, we could not", and
     // marking only the half nearest the read would bill the other half in full.
+    // The one unmarked arm is an input that the worker itself failed. Its item
+    // answers in its slot as its error, and the worker delivered nothing for it.
     let enc_headers = resp.headers().clone();
     // NOT `max_body`. That is the REQUEST cap, and this body is the encode
     // reply — an amplification of the request, not a copy of it. See
@@ -16014,6 +16098,17 @@ pub async fn proxy_openai_embeddings(State(state): State<Arc<AppState>>, req: Re
             "encode response missing items".to_string(),
         );
     };
+    // An input that the worker failed answers in its slot as its error. The
+    // worker ran the other inputs, so the failure is that input's and is not
+    // marked as the gateway's.
+    if let Some((index, error)) = failed_input(items) {
+        let param = if input.is_array() {
+            format!("input[{index}]")
+        } else {
+            "input".to_string()
+        };
+        return failed_input_response(&param, error);
+    }
     let data = match openai_embedding_items_to_data(items, input_count, enc_fmt) {
         Ok(data) => data,
         Err(msg) => {
@@ -32185,20 +32280,24 @@ profiles:
     /// reply is in hand and the success return, and fails on any early return
     /// that is not routed through its marking constructor — which is exactly how
     /// the three embeddings arms and all three rerank arms went unmarked while
-    /// their siblings were fixed.
+    /// their siblings were fixed. The one sanctioned unmarked arm is an input
+    /// that the worker failed, built by `failed_input_response`.
     #[test]
     fn no_post_dispatch_arm_builds_an_unmarked_response() {
         let source = include_str!("proxy.rs");
-        for (marker, end, marked_constructor) in [
+        for (marker, end, constructors) in [
             (
                 "// From here the worker has already run and reported its units, so EVERY",
                 "let usage = embeddings_usage(&enc, token_count);",
-                "return compat_translation_fault(",
+                &[
+                    "return compat_translation_fault(",
+                    "return failed_input_response(",
+                ][..],
             ),
             (
                 "// From here the worker has already run and reported its units, so every",
                 "let mut output = (StatusCode::OK, Json(output)).into_response();",
-                "return rerank_translation_fault(",
+                &["return rerank_translation_fault("][..],
             ),
         ] {
             let start = source
@@ -32211,7 +32310,7 @@ profiles:
             let unmarked: Vec<&str> = region
                 .lines()
                 .filter(|line| line.trim_start().starts_with("return "))
-                .filter(|line| !line.contains(marked_constructor))
+                .filter(|line| !constructors.iter().any(|allowed| line.contains(allowed)))
                 .collect();
             assert!(
                 unmarked.is_empty(),
@@ -32219,6 +32318,54 @@ profiles:
                  bills in full for an undelivered result: {unmarked:?}",
             );
         }
+    }
+
+    /// An input that the worker failed while it encoded the others is refused as
+    /// that input, and the native route keeps its partial answer.
+    #[tokio::test]
+    async fn an_embedding_input_the_worker_failed_is_refused_as_that_input() {
+        let gateway = TestGateway::new(&[crate::handlers::test_support::LOCAL_ENCODE_MODEL]).await;
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &["acme/local"])
+            .await;
+        gateway
+            .dispatcher
+            .fail_encode_item(1, "inference_error", "engine reset in /opt/worker");
+        let request = |uri: &str, body: Value| {
+            Request::post(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let input = json!({"model": "acme/local", "input": ["first", "second", "third"]});
+        let response = proxy_openai_embeddings(
+            State(Arc::clone(&gateway.state)),
+            request("/v1/embeddings", input),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(response.extensions().get::<GatewayOwnedFault>().is_none());
+        assert_eq!(response.headers()["x-sie-error-code"], "inference_error");
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let error = serde_json::from_slice::<Value>(&bytes).unwrap()["error"].take();
+        assert_eq!(error["type"], oai_type::INVALID_REQUEST);
+        assert_eq!(error["code"], oai_code::INVALID_REQUEST);
+        assert_eq!(error["param"], "input[1]");
+        let message = "input[1] was not processed: the model could not process this input";
+        assert_eq!(error["message"], message);
+
+        // The native route answers the items it encoded, as before.
+        let items = json!({"items": [{"text": "a"}, {"text": "b"}, {"text": "c"}]});
+        let native = proxy_request(
+            State(Arc::clone(&gateway.state)),
+            request("/v1/encode/acme/local", items),
+            "encode",
+        )
+        .await;
+        assert_eq!(native.status(), StatusCode::OK);
+        let bytes = to_bytes(native.into_body(), 1 << 20).await.unwrap();
+        let body = serde_json::from_slice::<Value>(&bytes).unwrap();
+        assert_eq!(body["items"].as_array().map(Vec::len), Some(2), "{body}");
     }
 
     /// The over-cap message must name only remedies that actually work.

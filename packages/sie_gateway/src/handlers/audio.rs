@@ -22,9 +22,9 @@ use crate::server::AppState;
 use super::serving_disclosure::{DeferredFallbackFinish, FallbackAttempt};
 
 use super::proxy::{
-    invalid_remote_header_response, is_openai_compat_forwarded_header,
-    is_openai_compat_inner_request_header, is_valid_compat_model_id, proxy_request,
-    translate_inner_compat_error, CompatibilityRoute,
+    failed_input, failed_input_response, invalid_remote_header_response,
+    is_openai_compat_forwarded_header, is_openai_compat_inner_request_header,
+    is_valid_compat_model_id, proxy_request, translate_inner_compat_error, CompatibilityRoute,
 };
 
 const MAX_AUDIO_FILE_BYTES: usize = 24 * 1024 * 1024;
@@ -573,7 +573,7 @@ fn copy_native_response_headers(from: &HeaderMap, to: &mut HeaderMap) {
     ),
     responses(
         (status = 200, description = "OpenAI-compatible transcription response", body = crate::openapi::OpenAITranscriptionResponse),
-        (status = 400, description = "Invalid or unsupported field", body = crate::openapi::OpenAIErrorEnvelope),
+        (status = 400, description = "Invalid or unsupported field, or a file the worker failed", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 401, description = "Missing or invalid bearer token", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 404, description = "Model not found", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 413, description = "Multipart body or audio file too large", body = crate::openapi::OpenAIErrorEnvelope),
@@ -691,7 +691,8 @@ pub async fn proxy_openai_transcription(
         // below is OURS — a successful transcription this handler could not render
         // into the client's requested shape — and the client gets nothing for it.
         // Each is marked so a metered composition releases the hold instead of
-        // charging for an undelivered result (see [`GatewayOwnedFault`]).
+        // charging for an undelivered result (see [`GatewayOwnedFault`]). A file
+        // that the worker itself failed is not one of them.
         let bytes = match to_bytes(native_response.into_body(), MAX_NATIVE_RESPONSE_BYTES).await {
             Ok(bytes) => bytes,
             Err(_) => {
@@ -710,10 +711,18 @@ pub async fn proxy_openai_transcription(
                 );
             }
         };
-        let data = parsed
+        let items = parsed
             .get("items")
             .and_then(Value::as_array)
-            .filter(|items| items.len() == 1)
+            .filter(|items| items.len() == 1);
+        // A worker that fails the file answers it in its slot as its error. The
+        // worker delivered no transcription, so the failure is the file's.
+        if let Some((_, error)) = items.and_then(|items| failed_input(items)) {
+            let mut response = failed_input_response("file", error);
+            response.extensions_mut().insert(OwnRefusal);
+            return response;
+        }
+        let data = items
             .and_then(|items| items[0].get("data"))
             .and_then(Value::as_object);
         let Some(data) = data else {
@@ -730,12 +739,20 @@ pub async fn proxy_openai_transcription(
     .await;
     copy_native_response_headers(&native_headers, response.headers_mut());
     let response = fallback.finish(response);
-    if response.status().is_client_error() || response.status().is_server_error() {
+    // A failed file is already in the OpenAI envelope with its `param`.
+    if response.extensions().get::<OwnRefusal>().is_none()
+        && (response.status().is_client_error() || response.status().is_server_error())
+    {
         translate_inner_compat_error(response).await
     } else {
         response
     }
 }
+
+/// Marks an error this handler built from a worker result, already in the
+/// OpenAI envelope.
+#[derive(Clone, Copy, Debug)]
+struct OwnRefusal;
 
 /// A 500 for a post-dispatch translation failure, marked as gateway-owned.
 ///
@@ -1223,6 +1240,37 @@ mod tests {
         assert_eq!(response.headers()["x-sie-served-by"], "local");
         assert!(!response.headers().contains_key("x-sie-fallback-reason"));
         assert_eq!(gateway.dispatcher.dispatched().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_file_the_worker_failed_is_refused_as_the_file() {
+        let gateway = TestGateway::new(&[HYBRID_EXTRACT_MODEL]).await;
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &["acme/extract"])
+            .await;
+        // An adapter that fails its item answers it in place, with empty data.
+        let failed = json!({"data": {}, "error": {
+            "code": "INVALID_INPUT", "message": "the audio could not be decoded",
+        }});
+        gateway.dispatcher.return_extract_results(vec![failed]);
+        let (content_type, body) =
+            multipart_body(&[("model", "acme/extract")], "clip.wav", b"RIFFtest");
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/audio/transcriptions")
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap();
+        let response = proxy_openai_transcription(State(Arc::clone(&gateway.state)), request).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(response.extensions().get::<GatewayOwnedFault>().is_none());
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let error = serde_json::from_slice::<Value>(&bytes).unwrap()["error"].take();
+        assert_eq!(error["type"], "invalid_request_error");
+        assert_eq!(error["code"], "invalid_request");
+        assert_eq!(error["param"], "file");
+        let message = "file was not processed: the audio could not be decoded";
+        assert_eq!(error["message"], message);
     }
 
     #[tokio::test]

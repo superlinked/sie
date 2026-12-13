@@ -179,6 +179,7 @@ pub(crate) struct RecordingDispatcher {
     extract_item_failures: Mutex<Vec<(u32, &'static str, &'static str)>>,
     extract_undecodable: Mutex<Option<u32>>,
     extract_results: Mutex<Option<Vec<serde_json::Value>>>,
+    encode_item_failures: Mutex<Vec<(u32, &'static str, &'static str)>>,
     stream_error: AtomicBool,
     stream_mid_error: AtomicBool,
     stream_terminal_failure: Mutex<Option<&'static str>>,
@@ -405,6 +406,14 @@ impl RecordingDispatcher {
     /// Also fail the extract item at `index`; items not failed succeed.
     pub(crate) fn fail_extract_item(&self, index: u32, code: &'static str, message: &'static str) {
         self.extract_item_failures
+            .lock()
+            .unwrap()
+            .push((index, code, message));
+    }
+
+    /// Fail the encode item at `index`. The other items succeed.
+    pub(crate) fn fail_encode_item(&self, index: u32, code: &'static str, message: &'static str) {
+        self.encode_item_failures
             .lock()
             .unwrap()
             .push((index, code, message));
@@ -737,8 +746,18 @@ impl WorkDispatcher for RecordingDispatcher {
                 )
                 .collect()
         } else {
+            let item_failures = self.encode_item_failures.lock().unwrap().clone();
             (0..items.len() as u32)
-                .map(|index| successful_result(&request_id, index, json!({"dense": [0.5, 0.25]})))
+                .map(
+                    |index| match item_failures.iter().find(|(failed, _, _)| *failed == index) {
+                        Some((_, code, message)) => {
+                            failed_result(&request_id, index, code, message)
+                        }
+                        None => {
+                            successful_result(&request_id, index, json!({"dense": [0.5, 0.25]}))
+                        }
+                    },
+                )
                 .collect()
         };
         let (tx, rx) = oneshot::channel();
