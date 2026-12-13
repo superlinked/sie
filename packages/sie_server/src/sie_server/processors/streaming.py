@@ -2502,7 +2502,12 @@ class StreamingProcessor:
         # footprint instead of just the short placeholder text.
         image_reserve = _vision_tokens_for_images(adapter, len(request_images) if request_images else 0)
         image_reserve += (len(request_videos) if request_videos else 0) * _VISION_TOKENS_PER_VIDEO_ESTIMATE
-        reserve_tokens = estimate_tokens_from_chars(prompt_str) + params.max_new_tokens + image_reserve
+        # Every sequence the request generates keeps its own KV, and that is
+        # not one: n asks for n completions, and best_of samples that many
+        # candidates before returning one. Counting a single sequence admits a
+        # request whose real footprint is several times what the gate reserved.
+        sequence_count = max(1, params.n or 1, params.best_of or 1)
+        reserve_tokens = estimate_tokens_from_chars(prompt_str) + params.max_new_tokens * sequence_count + image_reserve
         effective_budget = budget_override if budget_override is not None else self._kv_budget_tokens
         admitted = await self._try_reserve(
             model_id,

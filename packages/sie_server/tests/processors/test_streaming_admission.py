@@ -24,6 +24,7 @@ import pytest
 from sie_server.adapters._generation_base import GenerationAdapter, GenerationChunk
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters.base import ModelCapabilities, ModelDims
+from sie_server.core.text_tokens import estimate_tokens_from_chars
 from sie_server.processors.admission import (
     parse_admission_env,
     resolve_admission_enabled,
@@ -573,3 +574,92 @@ async def test_concurrent_attempts_cancel_reaches_both_and_cleanup_is_per_attemp
     # Once the last attempt cleans up, the request_id key is gone.
     proc._unregister_cancel("r-1", "A2")
     assert proc.signal_cancel("r-1") is False
+
+
+# ---------------------------------------------------------------------------
+# Multi choice requests
+# ---------------------------------------------------------------------------
+
+
+def _choice_script() -> list[GenerationChunk]:
+    return [
+        GenerationChunk(text_delta="hi", is_first=True),
+        GenerationChunk(text_delta="", done=True, finish_reason="stop", prompt_tokens=1, completion_tokens=1),
+    ]
+
+
+def _choice_work_item(max_new_tokens: int, choices: int) -> dict[str, Any]:
+    work_item = _make_work_item(max_new_tokens=max_new_tokens)
+    work_item["generate"]["n"] = choices
+    return work_item
+
+
+@pytest.mark.asyncio
+async def test_reservation_counts_each_requested_choice() -> None:
+    """A request for n completions reserves KV for n sequences, not one.
+
+    Each choice is its own sequence with its own KV, so a budget that fits a
+    single completion of the request must not admit the four it asks for.
+    """
+    nc = AsyncMock()
+    max_new_tokens = 64
+    budget = estimate_tokens_from_chars("Hello") + max_new_tokens + 1
+    proc = StreamingProcessor(
+        nc=nc,
+        registry=_make_registry(_ScriptedAdapter(_choice_script())),
+        worker_id="w1",
+        kv_budget_tokens=budget,
+        admission_enabled=True,
+    )
+
+    await proc.process(_make_msg(_choice_work_item(max_new_tokens, choices=4)), MODEL)
+
+    naks = [m for m in _decode(nc) if m.get("kind") == "nak"]
+    assert naks, "a request needing four sequences was admitted on a one sequence budget"
+    assert naks[0]["reason"] == "kv_budget"
+    assert proc.kv_reserved_tokens() == 0
+
+
+@pytest.mark.asyncio
+async def test_reservation_counts_best_of_candidates() -> None:
+    """best_of samples that many sequences, so the gate reserves for all of them."""
+    nc = AsyncMock()
+    max_new_tokens = 64
+    budget = estimate_tokens_from_chars("Hello") + max_new_tokens + 1
+    proc = StreamingProcessor(
+        nc=nc,
+        registry=_make_registry(_ScriptedAdapter(_choice_script())),
+        worker_id="w1",
+        kv_budget_tokens=budget,
+        admission_enabled=True,
+    )
+    work_item = _make_work_item(max_new_tokens=max_new_tokens)
+    work_item["generate"]["best_of"] = 4
+
+    await proc.process(_make_msg(work_item), MODEL)
+
+    naks = [m for m in _decode(nc) if m.get("kind") == "nak"]
+    assert naks, "a request sampling four candidates was admitted on a one sequence budget"
+    assert naks[0]["reason"] == "kv_budget"
+    assert proc.kv_reserved_tokens() == 0
+
+
+@pytest.mark.asyncio
+async def test_reservation_admits_when_budget_covers_every_choice() -> None:
+    """The same request is admitted once the budget covers all its sequences."""
+    nc = AsyncMock()
+    max_new_tokens = 64
+    choices = 4
+    budget = estimate_tokens_from_chars("Hello") + max_new_tokens * choices + 1
+    proc = StreamingProcessor(
+        nc=nc,
+        registry=_make_registry(_ScriptedAdapter(_choice_script())),
+        worker_id="w1",
+        kv_budget_tokens=budget,
+        admission_enabled=True,
+    )
+
+    await proc.process(_make_msg(_choice_work_item(max_new_tokens, choices)), MODEL)
+
+    assert not [m for m in _decode(nc) if m.get("kind") == "nak"]
+    assert proc.kv_reserved_tokens() == 0
