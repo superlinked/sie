@@ -185,7 +185,10 @@ in the YAML instead when the checkpoint has none, and a file without
 input names its kind of content, and a label outside it is answered
 `not_applicable`. With `none_label`, such a label stays in the softmax, so an
 input that matches it matches none of the segment's labels; without
-`none_label`, it is left out of the softmax.
+`none_label`, it is left out of the softmax. With softmax scoring and no
+`none_label`, each segment needs at least two labels, or the checkpoint
+load fails: a segment must leave something for its labels to be scored
+against.
 
 On `/v1/decisions` a question's `name` selects its label and `instructions` are
 optional. `questions` may be omitted, meaning every question that applies;
