@@ -48,7 +48,7 @@ Key terms used throughout this document:
    - `POST /v1/embeddings` — OpenAI-compatible JSON surface; the gateway accepts **string** or **list of strings** for `input`, supports `encoding_format=float` (default) or `base64`, translates to an internal **`POST /v1/encode/{model}`** with `items[].text` and `params.output_types=["dense"]`, then maps encode `items[].dense` vectors into OpenAI `data[].embedding` plus a rough `usage` estimate. Token-id / nested-array inputs are rejected with **`400`**. `dimensions` is accepted only when it equals the model's native dense width and otherwise rejected with **`400 unsupported_field`**, the same rule as the single-node server. The wrapper must buffer the whole encode reply before reshaping it, and that reply is an *amplification* of the request (N short texts in, N × `dim` floats out), so the buffer is bounded by its own **response**-specific cap, `MAX_COMPAT_RESPONSE_BODY` (16 MiB) — deliberately a separate constant from the request cap it used to be derived from, since the two quantities are unrelated and a change to ingress must not silently move this bound. The value holds today's effective bound rather than raising it: at the queue's item ceiling a float reply reaches ~90 MB at 1024 dims and ~224 MB at 2560 dims (`Qwen/Qwen3-Embedding-4B`, served here), the handler holds ~4 copies at once, and the deployed gateway is a 1 GiB container running 4 requests concurrently — so no bound both admits the largest real reply and fits. **Consequence, stated plainly: a batch above roughly 760 inputs at 1024 dims cannot be served on this surface.** The cure is an ingress item cap (terminal `400` before any GPU work), streaming assembly, or a larger container — each its own change. Over the cap the surface answers a **terminal `413`** naming the one remedy that works (fewer inputs — `encoding_format=base64` is inert here, because the field is never forwarded to `/v1/encode` and base64 is applied afterwards to the outer response), never a retryable `503`. Both that `413` and the unreadable-body `500` carry `GatewayOwnedFault`: the worker has already run and reported its units, so a metered composition must release the hold rather than bill for a response carrying zero embeddings.
    - `POST /v1/messages` — Anthropic Messages compatibility surface (`handlers::messages`). The handler validates the body in Anthropic terms, translates it into a `/v1/chat/completions` body, awaits `proxy_chat` in process on the same task, and translates the answer back: a chat completion into a Message, chat SSE chunks into Messages events, and every error into the Anthropic envelope `{"type":"error","error":{"type","message"},"request_id"}` with the status the chat route chose. Every chat gate, profile limit, timeout, serving disclosure and metering point therefore applies unchanged. Unknown fields fail with `400 <field>: Extra inputs are not permitted`; `metadata`, every `cache_control`, `thinking.display: "summarized"`, tool `eager_input_streaming` and the `anthropic-beta` header are accepted and have no effect, and `metadata` is never logged or forwarded. The `anthropic-version` header must be absent, `2023-06-01` or `2026-10-21`, and any other value gets `400`. On `2026-10-21`, `temperature`, `top_p` and `top_k` get `400`, because that version removed them. `thinking` `enabled` or `adaptive` sets the chat request's `include_reasoning`, and reasoning comes back as `thinking` blocks with an opaque signature. `output_config.effort` sets the chat request's `reasoning_effort`, and a model that does not accept the value answers `400 output_config.effort: Extra inputs are not permitted`, the wording clients that drop the field recover from. Usage reports `prompt_tokens - cached_tokens` as `input_tokens` and the cached part as `cache_read_input_tokens`, so the two add up to the chat route's prompt tokens. A stream sends `message_start` with zero usage when the chat stream opens, the authoritative usage on `message_delta`, a `ping` whenever nothing was sent for 10 seconds, and a mid-stream failure as an `error` event without `message_stop`. Dropping the response body drops the chat body, so a client disconnect cancels the generation as on chat. The Anthropic error envelope is also an outer middleware, `anthropic_error_envelope`, applied to `/v1/messages` and every path below it, so auth refusals, unknown sub-paths such as `/v1/messages/count_tokens` (not served) and the method check take the same shape; a composition that adds admission layers applies it outermost, and the envelope keeps the `X-SIE-RateLimit-RPS`, `X-SIE-RateLimit-Concurrency`, `X-SIE-RateLimit-Scope` and `X-SIE-RateLimit-Dimension` headers such a layer sets on a `429`. `messages_dispatch_inputs` composes the translation with `chat_completions_dispatch_inputs` for estimates and admission checks. Shared vectors under `conformance/anthropic_messages/` pin the request translation, the buffered answer, the event sequence, the error mapping, and the tool-calling and image-input refusals both chat routes give before any engine runs.
    - `POST /v1/responses` — OpenAI Responses compatibility surface (`handlers::responses`), built the same way as `/v1/messages`: the handler validates the body in Responses terms, translates it into a `/v1/chat/completions` body, awaits `proxy_chat` in process on the same task, and translates the answer back: a chat completion into a Response, chat SSE chunks into Responses events, and a chat error into the same OpenAI error envelope, keeping its status, `Retry-After` and `X-SIE-Error-Code` and renaming `error.param` to the Responses field (`tools[i].function.name` to `tools[i].name`, `max_completion_tokens` to `max_output_tokens`, `reasoning_effort` to `reasoning.effort`, `response_format` to `text.format`). Every chat gate, profile limit, timeout, serving disclosure and metering point therefore applies unchanged. `instructions` and the leading `system` and `developer` messages form one system message; `function_call` and `custom_tool_call` items join the adjacent assistant text in one chat assistant message, their outputs become `tool` messages, and `reasoning` items are dropped. Function tools pass through; a custom tool becomes a function with one string `input`, and calls to it come back as `custom_tool_call` items. `text.format` becomes `response_format` and `reasoning.effort` becomes `reasoning_effort`; reasoning is not returned. Responses are not stored: `store: true`, `previous_response_id`, `conversation` and `background: true` are refused with `400 unsupported_field`, as are hosted tools and item types, and the `/v1/responses/{id}` routes are not served. Unknown fields fail with `400 <field>: Extra inputs are not permitted`. A stream sends `response.created` and `response.in_progress` when the chat stream opens, then item, content-part, text and argument events, each with a `sequence_number`, then `response.completed` or `response.incomplete` with the full Response; a mid-stream failure is `response.failed` and ends the stream. The chat route's SSE comment heartbeats pass through until the terminal event, and dropping the response body drops the chat body. `handlers::proxy::responses_dispatch_inputs` composes the translation with `chat_completions_dispatch_inputs` for estimates and admission checks. Shared vectors under `conformance/openai_responses/` pin the request translation, the buffered answer, the event sequence and the error mapping.
-   - `POST /v1/moderations`: proposed OpenAI moderations compatibility surface (`handlers::moderations`) over `extract`. Until it ships the route answers `501 not_implemented`. See [2.1](#21-openai-moderations).
+   - `POST /v1/moderations`: OpenAI moderations compatibility surface (`handlers::moderations`) over `extract`. See [2.1](#21-openai-moderations).
 2. Gateway resolves the request to a model, a bundle, a machine profile, a logical API pool, and the backing queue pool using its in-memory registry.
 3. Gateway ordinarily publishes work to JetStream on the backing queue subject `sie.work.{pool}.{machine_profile}.{bundle}.{model}` and carries the logical pool as `admission_pool` in the work item. A capped logical batch pool instead targets one assigned worker on `sie.work.{pool}.{machine_profile}.{bundle}.{model}.{worker_id}`.
 4. A matching worker consumes the work item, verifies its logical pool assignment when `admission_pool` differs from its physical queue pool, and executes inference.
@@ -67,7 +67,7 @@ Rules enforced on the inference path:
 - On queue result timeouts the gateway returns `504` with `X-SIE-Error-Code: GATEWAY_TIMEOUT` and `Retry-After: 5`. This means the gateway accepted and published the work item, but no worker result reached the gateway before `SIE_GATEWAY_REQUEST_TIMEOUT`; it must not be collapsed into worker-emitted `MODEL_LOADING`, which remains a separate retryable `503 MODEL_LOADING` signal.
 - When workers report failure on every item of a batch with the **same retryable error code** in `WorkResult.error_code`, the gateway translates that into a `503` with the SDK-expected envelope (`error.code`, `Retry-After`, `X-SIE-Error-Code`) so the SDK auto-retries. Currently recognised codes: `RESOURCE_EXHAUSTED`, `MODEL_LOADING`, `LORA_LOADING`, and `QUEUE_FULL` (a worker that cannot serve the item now, such as a remote profile whose upstream is busy, unreachable, rate capped or behind an open circuit breaker; a remote profile whose upstream model is not ready answers `MODEL_LOADING`). A remote worker answers these upstream refusals at once with the upstream's wait rather than redelivering the item. Generation workers attach the operator's validated `oom_recovery.retry_after_s` value to a `RESOURCE_EXHAUSTED` terminal chunk, and a worker may set `WorkResult.retry_after_s` on a failed item; for these four codes the gateway uses the longest worker hint that qualifies as an integer in `1..=60` seconds, ignoring other hints. A server answering `LORA_LOADING` hints one second while the load runs, or the rest of a failed load's backoff. If no hint qualifies, the gateway uses the current five-second default compiled into it. **Mixed batches** (different codes per item) keep going through the compatibility `500 all_items_failed` path with per-item `code` fields exposed in `details[]`, so callers can see exactly which items hit which failure mode. Workers reporting `RESOURCE_EXHAUSTED` are **not** marked unhealthy — losing an allocation race is not a worker-health signal.
 - When **every** failed item carries **`MODEL_LOAD_FAILED`**, the gateway returns **`502 Bad Gateway`** with the SDK-style **`error`** object (`code`, `message`, `error_class`, `attempts`, `permanent`) — matching the terminal model-load contract consumed by SDK retry logic (no `Retry-After`; the SDK must not burn the `MODEL_LOADING` retry budget). The gateway synthesises conservative `attempts` / `permanent` fields on this queue path when the worker payload does not carry registry-shaped failure metadata.
-- Every successful response and every `5xx` of an inference route carries `X-SIE-Served-By` (`local` or `remote`) once routing has resolved the dispatched model, and `X-SIE-Upstream` with the upstream's name when that model's default profile uses a remote adapter (`handlers::serving_disclosure`). The value is read from the dispatched route's configuration, as `sie_server.api.helpers.serving_disclosure_headers` reads it on the single server, so a `model:remote` variant or a remote-backed model reports `remote` and the model's local profile reports `local`. Client errors carry neither header. The compatibility routes (`/v1/embeddings`, the proposed `/v1/moderations` of §2.1, `/v1/rerank`, `/v2/rerank`, `/v1/audio/transcriptions`, `/v1/audio/speech`, `/v1/messages`) forward both through `is_openai_compat_forwarded_header`.
+- Every successful response and every `5xx` of an inference route carries `X-SIE-Served-By` (`local` or `remote`) once routing has resolved the dispatched model, and `X-SIE-Upstream` with the upstream's name when that model's default profile uses a remote adapter (`handlers::serving_disclosure`). The value is read from the dispatched route's configuration, as `sie_server.api.helpers.serving_disclosure_headers` reads it on the single server, so a `model:remote` variant or a remote-backed model reports `remote` and the model's local profile reports `local`. Client errors carry neither header. The compatibility routes (`/v1/embeddings`, `/v1/moderations`, `/v1/rerank`, `/v2/rerank`, `/v1/audio/transcriptions`, `/v1/audio/speech`, `/v1/messages`) forward both through `is_openai_compat_forwarded_header`.
 
 Encode / extract tuning fields (`output_types`, `instruction`, `options`, `labels`, `output_schema`, `is_query`) are read **only** from the nested JSON **`params`** object (and the msgpack analogue: a top-level **`params`** map). The score path continues to read `query` / `instruction` / `options` at the top level of the request body, matching `sie_server`.
 
@@ -82,9 +82,6 @@ Gateway-generated **JSON error** bodies (validation, routing, auth, config read,
 On the OpenAI-compatible routes (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/models`, `/v1/audio/transcriptions`, `/v1/audio/speech`, `/v1/moderations`, and every path below them) every error body uses the OpenAI envelope **`{"error":{"message","type","param","code"}}`**. The handlers build it themselves; refusals made outside them, such as the auth middleware's `401` and `500 GATEWAY_AUTH_MISCONFIGURED`, are re-rendered by the outer middleware `http_error::openai_error_envelope`, the twin of `anthropic_error_envelope` on `/v1/messages`. It turns a 4xx or 5xx JSON `detail` body into the OpenAI envelope: `message` is `detail.message` (or the `detail` string), `code` is `detail.code` verbatim (a string `detail` gets its status's SIE code: `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `PAYLOAD_TOO_LARGE`, `RATE_LIMIT`, `INVALID_REQUEST` or `INTERNAL_SERVER_ERROR`), `type` follows the status (`authentication_error` for 401, `permission_error` for 403, `rate_limit_error` for 429, `invalid_request_error` for other 4xx, `server_error` for 5xx), `param` is `detail.param` when it is a string and otherwise `null`, and every other `detail` field stays in `error`. The status, the headers (`WWW-Authenticate`, `Retry-After`, `X-SIE-Error-Code`, `X-SIE-RateLimit-*`) and the response extensions are kept. Bodies already in the OpenAI envelope, other bodies such as a validation list, answers without a body such as an unrouted `405`, non-JSON, encoded or chunked bodies, bodies of unknown length or over 1 MiB, and successes pass through; a body that fails while it is read still fails. The SIE-native routes keep `detail`. A composition that adds admission layers around the gateway's routes applies both envelope layers outermost so its refusals take the same shapes; the two never apply to the same path, and applying one twice changes nothing.
 
 ### 2.1 OpenAI moderations
-
-**Status: proposed.** Until this design ships, `POST /v1/moderations` answers
-`501 not_implemented` to every request and calls no model.
 
 `POST /v1/moderations` translates one OpenAI moderations request into one native
 `extract` call on a guard model, and the classifications back into moderation
@@ -116,26 +113,53 @@ worker reports it.
 **Which models are served.** The route never invents a score, so it serves a
 model only when the model's answer fixes the score of every label. The gateway
 reads that from the model config it already holds. There is no list of model
-ids and no new config field. The adapter options of the model's default profile
-must:
+ids and no new config field. The default profile's `adapter_path` must be the
+GLiNER2 adapter, `sie_server.adapters.gliner2.adapter:GLiNER2Adapter`, or its
+classification seam, `GLiNER2ClassificationAdapter` in
+`sie_server.adapters.gliner2.classification`. Another adapter can accept the
+same options and score each label with its own sigmoid, as GLiFormer does. The
+profile's adapter options are read as the GLiNER2 adapter reads them: a
+`runtime` option overrides a `loadtime` one, and `default_labels` count only
+under `loadtime`, because the adapter reads them only when it loads. Labels are
+compared after removing the surrounding white space, as the adapter does. The
+options must:
 
-- name a `classification_task`,
-- list exactly two `default_labels`,
+- name a `classification_task` that is not blank,
+- list exactly two distinct, non-blank `default_labels` under `loadtime`,
 - name one of them as `positive_label`, the label that means a violation,
-- not set `multi_label`.
+- leave `multi_label` unset or `false`,
+- leave `threshold` unset (the adapter's default is 0.5) or at most 0.5.
+
+Write `threshold` as a decimal such as `0.5`, and booleans as `true` or
+`false`. The workers load model configs with PyYAML, which follows YAML 1.1 and
+reads `5e-1` and `n` as strings. The gateway's parser reads them as `0.5` and
+`false`. Such a model would be served here, and the adapter would refuse each
+request.
 
 Such a classification returns one label, the more probable one, and its
 probability. The two probabilities sum to one (the adapter takes a softmax over
 the labels), so the score of the other label is one minus the returned score,
 exactly. `pool_window_classifications` in `sie_server` uses the same rule. An
-adapter that accepts `positive_label` must keep to it. With three or more
-labels the remaining scores are unknown, so the model is not served. Neither is
-a generative guard such as Qwen3Guard, which answers in text. In the shipped
-catalog `fastino/gliguard-LLMGuardrails-300M` qualifies.
+adapter that accepts `positive_label` must keep to it. The adapter drops a
+label whose probability is below `threshold`. The more probable of two labels
+can have a probability of 0.5, so a higher threshold could leave a text with no
+label and fail the whole request. With three or more labels the remaining
+scores are unknown, so the model is not served. Neither is a generative guard
+such as Qwen3Guard, which answers in text. In the shipped catalog
+`fastino/gliguard-LLMGuardrails-300M` qualifies.
 
-Any other model gets `400` with `param: "model"`, and the message names the
-models that work, limited to those this caller can see and use. An unknown or
-hidden model gets the usual `404`.
+No model config field marks an extract model as a guard. The one guard marker,
+`tasks.generate.capabilities.guard`, is a capability of the generate task, for
+a generative guard. An extract-only model such as GLiGuard has no generate task
+to carry it. `positive_label` is therefore what puts a two-label classifier on
+this route. Set it only on a guard model whose positive label means a policy
+violation. A two-label spam or topic classifier must not set it, or this route
+serves it and `flagged` means spam or a topic.
+
+Any other model gets `400` with `param: "model"`. The message names the models
+that work, limited to those this caller can see and use, and says that a client
+must read `flagged`. It repeats at most the first 256 characters of the
+caller's model string. An unknown or hidden model gets the usual `404`.
 
 A guard model can also score named harms, through a multi-label task that the
 caller of `/v1/extract` spells out. This route does not use such a task. The
@@ -143,11 +167,11 @@ model config names neither the task nor its labels, and nothing defines which
 of those scores make a text flagged. If one is adopted later, its labels and
 its rule belong in the model config, not in the handler.
 
-**`flagged`** is the adapter's own verdict: `true` when the returned label is
-`positive_label`. For a text longer than one model window, the adapter returns
-`positive_label` when any window takes it. The gateway applies no threshold of
-its own, because a second one could contradict the answer the same model gives
-on `/v1/extract`.
+**`flagged`** is the field a client must read. It is the adapter's own verdict:
+`true` when the returned label is `positive_label`. For a text longer than one
+model window, the adapter returns `positive_label` when any window takes it.
+The gateway applies no threshold of its own, because a second one could
+contradict the answer the same model gives on `/v1/extract`.
 
 **`categories` and `category_scores`** hold one key, the positive label under
 its own name. `category_scores` holds its probability.
@@ -167,10 +191,19 @@ category as an attribute and in `model_dump()`, and reads a missing one as
 therefore always sees a falsy value. Clients must read `flagged`. The Python
 client's strict response validation, off by default, rejects the answer.
 
+A successful answer cannot carry this warning. OpenAI's response has no text
+field to hold it, and the OpenAI clients return only the parsed body unless the
+caller asks for the raw response, so a header would not reach the code that
+reads `categories`. The
+warning is in the OpenAPI description of the route and of `flagged` and
+`categories`, in this section, and in the `400` for a model that is not served.
+In the answer itself, `categories` names only the guard model's own label.
+
 **Request.** `model` is required. `input` is a string or an array of 1 to 4,096
 strings, and the results keep its order. Image and multimodal input gets `400`
 with `param: "input"`. Every other field gets `400 unsupported_field`, so a
-field meant to change a verdict is never silently ignored. The body is limited
+field meant to change a verdict is never silently ignored. The refusal repeats
+at most the first 64 characters of the field's name. The body is limited
 to 16 MiB, as on `/v1/embeddings`, and each text to the limits of
 `/v1/extract`.
 
@@ -669,7 +702,7 @@ Inference (queue-only):
 - `POST /v1/embeddings` — OpenAI JSON compatibility layer over encode (string or list of strings); see §2.
 - `POST /v1/messages` — Anthropic Messages compatibility layer over chat completions; see §2. `POST /v1/messages/count_tokens` is not served (`404 not_found_error`).
 - `POST /v1/responses` — OpenAI Responses compatibility layer over chat completions; see §2. The `/v1/responses/{id}` routes are not served (`404`).
-- `POST /v1/moderations`: proposed OpenAI moderations compatibility layer over extract. Until it ships the route answers `501 not_implemented`. See §2.1.
+- `POST /v1/moderations`: OpenAI moderations compatibility layer over extract. See §2.1.
 
 Config (read-side only):
 
@@ -1232,8 +1265,7 @@ lane. It is `false` by default and is a non-publishing hint.
       wait for `Retry-After` within that budget. One hint cannot use up the
       budget, so the SDKs still retry after it.
     - On the OpenAI-compatible routes (`/v1/chat/completions`,
-      `/v1/completions`, `/v1/responses`, `/v1/embeddings`, the proposed
-      `/v1/moderations` of §2.1,
+      `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/moderations`,
       `/v1/audio/transcriptions`, `/v1/audio/speech`, `/v1/messages`) and the rerank routes (`/v1/rerank`,
       `/v2/rerank`) the ceiling is 60 seconds. The OpenAI Python client
       honors `Retry-After` only when it is greater than 0 and at most 60

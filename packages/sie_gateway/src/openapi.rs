@@ -64,7 +64,7 @@ static OPENAPI_JSON: LazyLock<String> = LazyLock::new(|| {
         crate::handlers::proxy::proxy_completions,
         crate::handlers::responses::proxy_responses,
         crate::handlers::messages::proxy_messages,
-        crate::handlers::proxy::proxy_moderations,
+        crate::handlers::moderations::proxy_moderations,
         docs_ui
     ),
     components(schemas(
@@ -128,6 +128,10 @@ static OPENAPI_JSON: LazyLock<String> = LazyLock::new(|| {
         OpenAIEmbeddingUsage,
         OpenAIEmbeddingVector,
         OpenAIEmbeddingsListResponse,
+        OpenAIModerationInput,
+        OpenAIModerationRequest,
+        OpenAIModerationResponse,
+        OpenAIModerationResult,
         OpenAISpeechAudio,
         OpenAISpeechRequest,
         OpenAISpeechResponseFormat,
@@ -573,6 +577,19 @@ fn patch_queue_request_batch_limits(value: &mut Value) {
         for variant in variants {
             if variant.get("type").and_then(Value::as_str) == Some("array") {
                 variant["maxItems"] = json!(crate::handlers::proxy::MAX_EMBEDDING_INPUTS);
+            }
+        }
+    }
+
+    if let Some(variants) = schemas
+        .get_mut("OpenAIModerationInput")
+        .and_then(|schema| schema.get_mut("oneOf"))
+        .and_then(Value::as_array_mut)
+    {
+        for variant in variants {
+            if variant.get("type").and_then(Value::as_str) == Some("array") {
+                variant["minItems"] = json!(1);
+                variant["maxItems"] = queue_maximum.clone();
             }
         }
     }
@@ -1332,6 +1349,7 @@ fn inject_remote_control_header(paths: &mut serde_json::Map<String, Value>) {
         "/v1/responses",
         "/v1/decisions",
         "/v1/messages",
+        "/v1/moderations",
         "/v1/audio/transcriptions",
         "/v1/audio/speech",
     ] {
@@ -1837,6 +1855,49 @@ pub struct OpenAIEmbeddingsListResponse {
     pub data: Vec<OpenAIEmbeddingDataEntry>,
     pub model: String,
     pub usage: OpenAIEmbeddingUsage,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAIModerationRequest {
+    /// A guard model that scores each of its labels. Required: there is no default.
+    pub model: String,
+    /// Text: one string, or 1 to 4,096 strings. Image and multimodal input is
+    /// refused with 400.
+    pub input: OpenAIModerationInput,
+}
+
+// Its own schema, because the array takes the queue's item limit, not the
+// embeddings route's (`patch_queue_request_batch_limits`).
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(untagged)]
+pub enum OpenAIModerationInput {
+    String(String),
+    Strings(Vec<String>),
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct OpenAIModerationResult {
+    /// Whether the guard model gave the text its policy-violation label. This
+    /// is the field a client must read.
+    pub flagged: bool,
+    /// The guard model's policy-violation label, such as `unsafe`, equal to
+    /// `flagged`. OpenAI's own categories are absent, so a check of one of
+    /// them, such as `violence`, never fires.
+    pub categories: std::collections::HashMap<String, bool>,
+    /// The probability of that label, between 0 and 1.
+    pub category_scores: std::collections::HashMap<String, f64>,
+    pub category_applied_input_types: std::collections::HashMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct OpenAIModerationResponse {
+    pub id: String,
+    pub model: String,
+    pub results: Vec<OpenAIModerationResult>,
+    /// SIE extension. Omitted when the serving path could not count.
+    #[serde(default)]
+    pub usage: Option<Usage>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -4680,6 +4741,22 @@ mod tests {
         assert_eq!(
             embedding_array["maxItems"],
             json!(crate::handlers::proxy::MAX_EMBEDDING_INPUTS),
+        );
+        let moderation_request = &spec["components"]["schemas"]["OpenAIModerationRequest"];
+        assert_eq!(
+            moderation_request["properties"]["input"]["$ref"],
+            "#/components/schemas/OpenAIModerationInput"
+        );
+        let moderation_array = spec["components"]["schemas"]["OpenAIModerationInput"]["oneOf"]
+            .as_array()
+            .expect("moderation input must be a union")
+            .iter()
+            .find(|variant| variant["type"] == "array")
+            .expect("moderation input must document the string-array form");
+        assert_eq!(moderation_array["minItems"], json!(1));
+        assert_eq!(
+            moderation_array["maxItems"],
+            json!(crate::queue::publisher::MAX_QUEUE_REQUEST_ITEMS),
         );
 
         for path in ["/v1/encode/{model}", "/v1/score/{model}"] {
