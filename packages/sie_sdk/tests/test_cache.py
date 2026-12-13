@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 from huggingface_hub import try_to_load_from_cache
 from huggingface_hub.errors import (
@@ -25,6 +26,17 @@ from sie_sdk.cache import (
 )
 from sie_sdk.exceptions import GatedModelError
 from sie_sdk.storage import OSSBackend
+
+
+def _hub_error(error_type: type[HfHubHTTPError], message: str, status_code: int) -> HfHubHTTPError:
+    """Build a huggingface_hub HTTP error the way the installed hub requires.
+
+    huggingface_hub 1.x makes ``response`` a required keyword argument of
+    ``HfHubHTTPError`` and its subclasses, so ``HfHubHTTPError("...")`` raises
+    ``TypeError`` before the code under test sees the error.
+    """
+    request = httpx.Request("GET", "https://huggingface.co/api/models/org/model")
+    return error_type(message, response=httpx.Response(status_code, request=request))
 
 
 @pytest.fixture(autouse=True)
@@ -667,7 +679,7 @@ class TestGatedModelErrorHandling:
         config = CacheConfig(local_cache=tmp_path, hf_fallback=True)
 
         with patch("huggingface_hub.snapshot_download") as mock_download:
-            mock_download.side_effect = GatedRepoError("Access denied")
+            mock_download.side_effect = _hub_error(GatedRepoError, "Access denied", 403)
 
             with pytest.raises(GatedModelError) as exc_info:
                 ensure_model_cached("meta-llama/Llama-2-7b", config)
@@ -679,11 +691,7 @@ class TestGatedModelErrorHandling:
         """HTTP 401 errors are converted to GatedModelError."""
         config = CacheConfig(local_cache=tmp_path, hf_fallback=True)
 
-        # Mock HfHubHTTPError with 401 status code
-        mock_response = MagicMock()
-        mock_response.status_code = 401
-        mock_error = HfHubHTTPError("Unauthorized")
-        mock_error.response = mock_response
+        mock_error = _hub_error(HfHubHTTPError, "Unauthorized", 401)
 
         with patch("huggingface_hub.snapshot_download") as mock_download:
             mock_download.side_effect = mock_error
@@ -697,11 +705,7 @@ class TestGatedModelErrorHandling:
         """HTTP 403 errors are converted to GatedModelError."""
         config = CacheConfig(local_cache=tmp_path, hf_fallback=True)
 
-        # Mock HfHubHTTPError with 403 status code
-        mock_response = MagicMock()
-        mock_response.status_code = 403
-        mock_error = HfHubHTTPError("Forbidden")
-        mock_error.response = mock_response
+        mock_error = _hub_error(HfHubHTTPError, "Forbidden", 403)
 
         with patch("huggingface_hub.snapshot_download") as mock_download:
             mock_download.side_effect = mock_error
@@ -716,7 +720,7 @@ class TestGatedModelErrorHandling:
         config = CacheConfig(local_cache=tmp_path, hf_fallback=True)
 
         with patch("huggingface_hub.snapshot_download") as mock_download:
-            mock_download.side_effect = RepositoryNotFoundError("Not found")
+            mock_download.side_effect = _hub_error(RepositoryNotFoundError, "Not found", 404)
 
             with patch("os.environ.get", return_value=None):
                 with pytest.raises(RuntimeError) as exc_info:
@@ -735,7 +739,7 @@ class TestGatedModelErrorHandling:
             patch("huggingface_hub.snapshot_download") as mock_download,
             patch("huggingface_hub.file_exists", return_value=False),
         ):
-            mock_download.side_effect = RepositoryNotFoundError("Not found")
+            mock_download.side_effect = _hub_error(RepositoryNotFoundError, "Not found", 404)
 
             with patch("os.environ.get", return_value="hf_token123"):
                 with pytest.raises(RepositoryNotFoundError):
