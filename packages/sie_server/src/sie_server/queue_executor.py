@@ -23,7 +23,7 @@ from sie_server.api.ws import (
     compute_bundle_config_hash_cached,
     compute_bundle_config_view,
 )
-from sie_server.config.model import ModelConfig
+from sie_server.config.model import ModelConfig, ProfileAdaptiveBatching
 from sie_server.config.routing import validate_model_routing
 from sie_server.config.upstreams import validate_profile_upstreams
 from sie_server.core.encode_pipeline import EncodePipeline, resolve_encode_output_types
@@ -1121,7 +1121,7 @@ class QueueExecutor:
         if worker is None:
             return None
         profile = getattr(getattr(worker, "config", None), "adaptive_batching_profile", None)
-        if profile is None:
+        if not isinstance(profile, ProfileAdaptiveBatching):
             return None
         overrides = AdaptiveBatchingOverrides(
             enabled=profile.enabled,

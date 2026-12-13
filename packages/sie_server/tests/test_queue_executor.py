@@ -613,6 +613,14 @@ class TestGetAdaptiveBatching:
         ex = QueueExecutor(reg)
         assert ex.get_adaptive_batching("test/model") is None
 
+    def test_returns_none_when_worker_config_carries_no_profile_block(self) -> None:
+        # A worker whose config is not a WorkerConfig must not put arbitrary
+        # objects into the EnsureModelReady response, which the IPC encoder rejects.
+        reg = _make_registry()
+        reg.get_worker.return_value = MagicMock()
+        ex = QueueExecutor(reg)
+        assert ex.get_adaptive_batching("test/model") is None
+
     def test_returns_none_when_worker_missing_or_registry_raises(self) -> None:
         reg = _make_registry()
         reg.get_worker.return_value = None
