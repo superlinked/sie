@@ -8773,7 +8773,7 @@
         "operationId": "proxy_messages",
         "parameters": [
           {
-            "description": "Absent or 2023-06-01",
+            "description": "Absent, 2023-06-01 or 2026-10-21. On 2026-10-21, temperature, top_p and top_k are refused with 400",
             "in": "header",
             "name": "anthropic-version",
             "required": false,

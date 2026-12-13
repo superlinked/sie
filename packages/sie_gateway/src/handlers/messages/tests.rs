@@ -45,11 +45,15 @@ fn vectors(name: &str) -> Value {
 }
 
 fn messages_request(body: Value) -> Request {
+    versioned_request(body, "2023-06-01")
+}
+
+fn versioned_request(body: Value, anthropic_version: &str) -> Request {
     Request::builder()
         .method(Method::POST)
         .uri("/v1/messages?beta=true")
         .header("content-type", "application/json")
-        .header("anthropic-version", "2023-06-01")
+        .header("anthropic-version", anthropic_version)
         .header(
             "anthropic-beta",
             "claude-code-20250219,interleaved-thinking-2025-05-14",
@@ -124,11 +128,18 @@ fn request_vectors_translate_onto_the_chat_body() {
 }
 
 #[test]
-fn every_captured_claude_code_request_translates_or_fails_with_the_recovery_wording() {
-    let fixture = vectors("claude_code_requests.json");
-    let cases = fixture["cases"].as_array().unwrap();
-    assert!(!cases.is_empty());
-    for case in cases {
+fn every_captured_client_request_translates_or_fails_with_the_recovery_wording() {
+    let fixtures = [
+        vectors("claude_code_requests.json"),
+        vectors("anthropic_client_requests.json"),
+    ];
+    for fixture in &fixtures {
+        assert!(!fixture["cases"].as_array().unwrap().is_empty());
+    }
+    for case in fixtures
+        .iter()
+        .flat_map(|fixture| fixture["cases"].as_array().unwrap())
+    {
         let name = case["name"].as_str().unwrap();
         let version = case["headers"]["anthropic-version"].as_str();
         let expect = &case["expect"];
@@ -796,6 +807,84 @@ async fn a_streamed_message_is_served_by_the_chat_route() {
     assert_eq!(events[4]["data"]["delta"]["stop_reason"], "end_turn");
 }
 
+/// The test dispatcher answers every request as `request-1`, so no generated
+/// id differs between the two streams and their events are compared whole.
+#[tokio::test]
+async fn a_streamed_message_on_the_current_anthropic_version_is_the_same_stream() {
+    let gateway = chat_gateway(&[HYBRID_GENERATE_MODEL], &["acme/chat"]).await;
+    gateway.dispatcher.stream_reasoning("Answer briefly.");
+    let body = json!({
+        "model": "acme/chat",
+        "max_tokens": 16,
+        "stream": true,
+        "thinking": {"type": "adaptive"},
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let mut streams = Vec::new();
+    for version in ["2023-06-01", "2026-10-21"] {
+        let response = proxy_messages(
+            State(Arc::clone(&gateway.state)),
+            versioned_request(body.clone(), version),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "{version}");
+        assert_eq!(response.headers()["content-type"], "text/event-stream");
+        assert_eq!(response.headers()["request-id"], "request-1", "{version}");
+        streams.push(events_of(response).await);
+    }
+    let dispatched = gateway.dispatcher.dispatched();
+    let params = gateway.dispatcher.generate_params();
+    assert_eq!(dispatched.len(), 2);
+    assert_eq!(dispatched[1], dispatched[0]);
+    assert_eq!(params.len(), 2);
+    assert_eq!(params[1], params[0]);
+    let (pinned, current) = (&streams[0], &streams[1]);
+    assert_eq!(current, pinned);
+    assert_eq!(
+        event_names(current),
+        [
+            "message_start",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_delta",
+            "content_block_stop",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_stop",
+            "message_delta",
+            "message_stop"
+        ]
+    );
+    assert_eq!(
+        current[0]["data"]["message"],
+        json!({
+            "id": "msg_request-1", "type": "message", "role": "assistant", "model": "acme/chat",
+            "content": [], "stop_reason": null, "stop_sequence": null,
+            "usage": {"input_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 0},
+        })
+    );
+    assert_eq!(
+        current[1]["data"]["content_block"],
+        json!({"type": "thinking", "thinking": "", "signature": ""})
+    );
+    assert_eq!(
+        current[2]["data"]["delta"],
+        json!({"type": "thinking_delta", "thinking": "Answer briefly."})
+    );
+    assert_eq!(
+        current[5]["data"]["content_block"],
+        json!({"type": "text", "text": ""})
+    );
+    assert_eq!(
+        current[6]["data"]["delta"],
+        json!({"type": "text_delta", "text": "ok"})
+    );
+    assert_eq!(
+        current[8]["data"]["delta"],
+        json!({"stop_reason": "end_turn", "stop_sequence": null})
+    );
+}
+
 #[tokio::test]
 async fn a_worker_failure_after_output_is_an_error_event() {
     let gateway = chat_gateway(&[HYBRID_GENERATE_MODEL], &["acme/chat"]).await;
@@ -978,6 +1067,44 @@ async fn a_translation_refusal_publishes_nothing() {
         })
     );
     assert!(gateway.dispatcher.dispatched().is_empty());
+}
+
+#[tokio::test]
+async fn the_header_the_current_anthropic_clients_send_is_served() {
+    let gateway = chat_gateway(&[HYBRID_GENERATE_MODEL], &["acme/chat"]).await;
+    let body = json!({"model": "acme/chat", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]});
+    let response = proxy_messages(
+        State(Arc::clone(&gateway.state)),
+        versioned_request(body.clone(), "2026-10-21"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["content"][0]["text"], "ok");
+    assert_eq!(gateway.dispatcher.dispatched().len(), 1);
+
+    for version in ["2027-01-01", ""] {
+        let response = proxy_messages(
+            State(Arc::clone(&gateway.state)),
+            versioned_request(body.clone(), version),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{version}");
+        let answer = json_body(response).await;
+        assert_eq!(
+            answer["error"]["message"],
+            "anthropic-version: only 2023-06-01 and 2026-10-21 are supported",
+            "{version}"
+        );
+    }
+    let mut sampled = body;
+    sampled["temperature"] = json!(0.2);
+    let response = proxy_messages(
+        State(Arc::clone(&gateway.state)),
+        versioned_request(sampled, "2026-10-21"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(gateway.dispatcher.dispatched().len(), 1);
 }
 
 #[tokio::test]

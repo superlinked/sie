@@ -68,7 +68,7 @@ fn stamp_request_id(response: &mut Response, request_id: &str) {
                    are supported. POST /v1/messages/count_tokens is not served.",
     request_body = crate::handlers::messages::schema::MessagesRequest,
     params(
-        ("anthropic-version" = Option<String>, Header, description = "Absent or 2023-06-01"),
+        ("anthropic-version" = Option<String>, Header, description = "Absent, 2023-06-01 or 2026-10-21. On 2026-10-21, temperature, top_p and top_k are refused with 400"),
         ("anthropic-beta" = Option<String>, Header, description = "Accepted and ignored"),
         ("X-SIE-MACHINE-PROFILE" = Option<String>, Header, description = "Preferred GPU or machine profile"),
         ("X-SIE-Pool" = Option<String>, Header, description = "Explicit pool routing override")

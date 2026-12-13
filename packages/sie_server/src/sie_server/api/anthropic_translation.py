@@ -27,7 +27,11 @@ from typing import Any
 
 from sie_server.api.generate import _tool_parameters_rejection
 
-SUPPORTED_ANTHROPIC_VERSION = "2023-06-01"
+SUPPORTED_ANTHROPIC_VERSIONS = ("2023-06-01", "2026-10-21")
+"""``2026-10-21`` changes only what a request may carry, and every other change it makes is a refusal this route
+already gives on ``2023-06-01``. An unknown later version is refused, because a version can also change the answer."""
+_NO_SAMPLING_VERSION = "2026-10-21"
+_SAMPLING_PARAMETERS = ("temperature", "top_p", "top_k")
 MAX_TOOLS = 64
 THINKING_SIGNATURE = "sie-unsigned"
 MAX_RETRY_AFTER_S = 60
@@ -293,14 +297,14 @@ class _Parts:
 def messages_to_chat(body: Any, anthropic_version: str | None) -> ChatTranslation:
     """Translate an Anthropic Messages body into a chat completions body.
 
-    ``anthropic_version`` is the ``anthropic-version`` header, absent or
-    ``2023-06-01``.
+    ``anthropic_version`` is the ``anthropic-version`` header, absent or one
+    of ``SUPPORTED_ANTHROPIC_VERSIONS``.
 
     Raises:
         MessagesError: The request is refused, with the Anthropic wording.
     """
-    if anthropic_version is not None and anthropic_version != SUPPORTED_ANTHROPIC_VERSION:
-        raise _invalid(f"anthropic-version: only {SUPPORTED_ANTHROPIC_VERSION} is supported")
+    if anthropic_version is not None and anthropic_version not in SUPPORTED_ANTHROPIC_VERSIONS:
+        raise _invalid(f"anthropic-version: only {' and '.join(SUPPORTED_ANTHROPIC_VERSIONS)} are supported")
     if not isinstance(body, dict):
         raise _invalid("body: Input should be a valid dictionary")
     effort: str | None = None
@@ -313,6 +317,13 @@ def messages_to_chat(body: Any, anthropic_version: str | None) -> ChatTranslatio
             raise _invalid(CONTEXT_MANAGEMENT_REFUSAL)
         else:
             raise _extra(key)
+    if anthropic_version == _NO_SAMPLING_VERSION:
+        for key in _SAMPLING_PARAMETERS:
+            if body.get(key) is not None:
+                raise _invalid(
+                    f"{key}: Extra inputs are not permitted "
+                    f"(removed in anthropic-version {_NO_SAMPLING_VERSION}, still accepted on 2023-06-01)"
+                )
 
     model = body.get("model")
     if model is None:

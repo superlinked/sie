@@ -182,6 +182,7 @@ pub(crate) struct RecordingDispatcher {
     stream_error: AtomicBool,
     stream_mid_error: AtomicBool,
     stream_terminal_failure: Mutex<Option<&'static str>>,
+    stream_reasoning: Mutex<Option<&'static str>>,
     remote_refusal: Mutex<Option<(&'static str, Option<u32>)>>,
     remote_failure_reason: Mutex<Option<&'static str>>,
     remote_silence: Mutex<Option<bool>>,
@@ -195,6 +196,7 @@ pub(crate) struct RecordingDispatcher {
     numerical_admissions: Mutex<Vec<Option<String>>>,
     work: Mutex<Vec<(Vec<rmpv::Value>, Option<serde_json::Value>)>>,
     generate_loras: Mutex<Vec<Option<String>>>,
+    generate_params: Mutex<Vec<serde_json::Value>>,
     lora_is_version: AtomicBool,
     on_model_load: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     on_remote_work: Mutex<Option<RemoteWorkAction>>,
@@ -321,12 +323,22 @@ impl RecordingDispatcher {
         self.generate_loras.lock().unwrap().clone()
     }
 
-    fn record_generate_lora(&self, params: &WorkParams) {
+    /// The params each published generation carried, as serialized for the
+    /// worker, in order.
+    pub(crate) fn generate_params(&self) -> Vec<serde_json::Value> {
+        self.generate_params.lock().unwrap().clone()
+    }
+
+    fn record_generate(&self, params: &WorkParams) {
         let lora = params
             .generate
             .as_ref()
             .and_then(|generate| generate.lora_adapter.clone());
         self.generate_loras.lock().unwrap().push(lora);
+        self.generate_params
+            .lock()
+            .unwrap()
+            .push(serde_json::to_value(params).unwrap());
     }
 
     /// Answer remote-lane work the way a remote worker whose backend asks for
@@ -405,6 +417,12 @@ impl RecordingDispatcher {
 
     pub(crate) fn fail_stream_terminal(&self, reason: &'static str) {
         *self.stream_terminal_failure.lock().unwrap() = Some(reason);
+    }
+
+    /// Stream `reasoning` as a `reasoning_delta` chunk before the answer, as
+    /// a worker does for a request that sets `include_reasoning`.
+    pub(crate) fn stream_reasoning(&self, reasoning: &'static str) {
+        *self.stream_reasoning.lock().unwrap() = Some(reasoning);
     }
 
     fn record(&self, dispatched: Dispatched) {
@@ -493,7 +511,7 @@ fn terminal_chunk_collector(
     oneshot::Receiver<StreamOutcome>,
     broadcast::Receiver<ChunkEnvelope>,
 ) {
-    stream_chunk_collector(display_model, bundle_config_hash, None, false, None)
+    stream_chunk_collector(display_model, bundle_config_hash, None, false, None, None)
 }
 
 fn stream_chunk_collector(
@@ -502,6 +520,7 @@ fn stream_chunk_collector(
     error: Option<serde_json::Value>,
     after_output: bool,
     terminal_failure: Option<&str>,
+    reasoning: Option<&str>,
 ) -> (
     oneshot::Receiver<StreamOutcome>,
     broadcast::Receiver<ChunkEnvelope>,
@@ -510,17 +529,28 @@ fn stream_chunk_collector(
     let (tx, rx) = oneshot::channel();
     let mut collector = StreamCollector::new(tx, display_model.to_string(), "default".to_string());
     let tap = collector.install_chunk_tap();
-    if fail && after_output {
+    let mut seq = 0_u64;
+    if let Some(reasoning) = reasoning {
         let delta = serde_json::from_value(json!({
             "kind":"chunk", "request_id":"request-1", "attempt_id":"attempt-1",
-            "seq":0, "text_delta":"ok", "done":false, "is_first":true,
+            "seq":seq, "text_delta":"", "reasoning_delta":reasoning, "done":false, "is_first":true,
         }))
         .unwrap();
         assert_eq!(collector.apply(delta), ChunkApplied::Delta);
+        seq += 1;
+    }
+    if fail && after_output {
+        let delta = serde_json::from_value(json!({
+            "kind":"chunk", "request_id":"request-1", "attempt_id":"attempt-1",
+            "seq":seq, "text_delta":"ok", "done":false, "is_first":seq == 0,
+        }))
+        .unwrap();
+        assert_eq!(collector.apply(delta), ChunkApplied::Delta);
+        seq += 1;
     }
     let terminal = serde_json::from_value(json!({
         "kind": "chunk", "request_id": "request-1", "attempt_id": "attempt-1",
-        "seq": u64::from(fail && after_output), "text_delta": if fail || terminal_failure.is_some() {""} else {"ok"}, "done": true, "is_first": !(fail && after_output),
+        "seq": seq, "text_delta": if fail || terminal_failure.is_some() {""} else {"ok"}, "done": true, "is_first": seq == 0,
         "finish_reason": terminal_failure.unwrap_or(if fail {"error"} else {"stop"}),
         "error": error.unwrap_or(serde_json::Value::Null),
         "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
@@ -741,7 +771,7 @@ impl WorkDispatcher for RecordingDispatcher {
         }
         self.record_authority(&target, params);
         self.record(Dispatched::new("generate", &target));
-        self.record_generate_lora(params);
+        self.record_generate(params);
         self.fallback_reasons
             .lock()
             .unwrap()
@@ -753,6 +783,7 @@ impl WorkDispatcher for RecordingDispatcher {
                 bundle_config_hash,
                 Some(self.remote_generation_error(refusal)),
                 false,
+                None,
                 None,
             ),
             RemoteAnswer::Withheld => {
@@ -788,7 +819,7 @@ impl WorkDispatcher for RecordingDispatcher {
     > {
         self.record_authority(&target, params);
         self.record(Dispatched::new("generate", &target));
-        self.record_generate_lora(params);
+        self.record_generate(params);
         self.fallback_reasons
             .lock()
             .unwrap()
@@ -825,6 +856,7 @@ impl WorkDispatcher for RecordingDispatcher {
             error,
             self.stream_mid_error.load(Ordering::SeqCst),
             *self.stream_terminal_failure.lock().unwrap(),
+            *self.stream_reasoning.lock().unwrap(),
         );
         Ok((
             "request-1".to_string(),
