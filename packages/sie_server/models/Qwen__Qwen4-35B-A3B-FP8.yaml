@@ -214,6 +214,11 @@ profiles:
   # kernel is used on SM100 and newer only. With a bfloat16 state the launch
   # fails while capturing the verify CUDA graph ("initial_state must be
   # float32").
+  # Measured on one H100 80GB: a 261,098-token prompt completed with the
+  # needle answer correct and a 74.6 GB peak (about 7 GB of the card free).
+  # Greedy decode ran at about 262 tok/s against 132 on the no-spec twin, and
+  # on 698 multiple-choice questions a paired run with and without MTP scored
+  # the same (0.0 +/- 2.3 points).
   h100-256k:
     grammar_profile: h100-256k-no-spec
     max_output_tokens: 32768
