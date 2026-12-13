@@ -1,6 +1,11 @@
 import pytest
 from sie_mcp.config import (
+    _DEFAULT_BASE_URL,
+    _DEFAULT_ENCODE_MODEL,
+    _DEFAULT_GENERATE_MODEL,
     _DEFAULT_IMAGE_TOP_K,
+    _DEFAULT_MODEL,
+    _DEFAULT_RERANK_MODEL,
     DEFAULT_EXTRACT_MODEL,
     DEFAULT_MAX_DOCUMENT_BYTES,
     DEFAULT_MAX_IMAGE_BYTES,
@@ -106,6 +111,34 @@ def test_blank_gliner_models_fall_back(monkeypatch: pytest.MonkeyPatch, blank: s
     cfg = MCPConfig.from_env()
     assert cfg.extract_model == DEFAULT_EXTRACT_MODEL
     assert cfg.pii_model == DEFAULT_PII_MODEL
+
+
+_BLANK_FALLBACK_FIELDS = (
+    ("SIE_BASE_URL", "sie_base_url", _DEFAULT_BASE_URL),
+    ("SIE_MCP_DOCLING_MODEL", "docling_model", _DEFAULT_MODEL),
+    ("SIE_MCP_GENERATE_MODEL", "generate_model", _DEFAULT_GENERATE_MODEL),
+    ("SIE_MCP_ENCODE_MODEL", "encode_model", _DEFAULT_ENCODE_MODEL),
+    ("SIE_MCP_RERANK_MODEL", "rerank_model", _DEFAULT_RERANK_MODEL),
+)
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+@pytest.mark.parametrize(("env_var", "field", "default"), _BLANK_FALLBACK_FIELDS)
+def test_blank_model_and_base_url_fall_back(
+    monkeypatch: pytest.MonkeyPatch, blank: str, env_var: str, field: str, default: str
+) -> None:
+    # An empty value (e.g. ``SIE_MCP_ENCODE_MODEL=`` in a .env file) must not
+    # replace the default with "" and send an empty model id to the cluster.
+    monkeypatch.setenv(env_var, blank)
+    assert getattr(MCPConfig.from_env(), field) == default
+
+
+@pytest.mark.parametrize(("env_var", "field", "_default"), _BLANK_FALLBACK_FIELDS)
+def test_explicit_model_and_base_url_are_honored(
+    monkeypatch: pytest.MonkeyPatch, env_var: str, field: str, _default: str
+) -> None:
+    monkeypatch.setenv(env_var, "custom-value")
+    assert getattr(MCPConfig.from_env(), field) == "custom-value"
 
 
 _PER_TOOL_GPU_VARS = (
