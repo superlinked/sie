@@ -5153,7 +5153,7 @@ mod tests {
         assert!(spec["paths"]["/v1/embeddings"]["post"]["description"]
             .as_str()
             .unwrap()
-            .contains("partial or truncated internal encode success"));
+            .contains("never a partial 200"));
 
         let headers = &spec["paths"]["/v1/embeddings"]["post"]["responses"]["502"]["headers"];
         assert!(headers.get("X-SIE-Error-Code").is_some());

@@ -9,7 +9,7 @@ use axum::extract::{Request, State};
 use axum::http::{header, Extensions, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tracing::warn;
 
 use crate::http_error::{
@@ -23,10 +23,10 @@ use crate::types::model::ModelEntry;
 
 use super::proxy::{
     buffer_compat_response_body, check_sdk_version, compat_request_body_limit,
-    compatibility_model_uri, is_openai_compat_forwarded_header,
-    is_openai_compat_inner_request_header, is_valid_compat_model_id, proxy_request,
-    request_body_error, resolve_model_and_bundle, translate_inner_compat_error, CompatResponseBody,
-    CompatibilityRoute,
+    compatibility_model_uri, failed_input, failed_input_response,
+    is_openai_compat_forwarded_header, is_openai_compat_inner_request_header,
+    is_valid_compat_model_id, proxy_request, request_body_error, resolve_model_and_bundle,
+    translate_inner_compat_error, CompatResponseBody, CompatibilityRoute,
 };
 
 /// The labels a guard model chooses between.
@@ -132,9 +132,22 @@ fn refuse(param: Option<&str>, code: &'static str, message: impl Into<String>) -
     (StatusCode::BAD_REQUEST, Json(body)).into_response()
 }
 
+/// The request field that holds input `index`: `input` for a single string,
+/// `input[index]` for an array.
+fn input_param(listed: bool, index: usize) -> String {
+    if listed {
+        format!("input[{index}]")
+    } else {
+        "input".to_string()
+    }
+}
+
+/// A moderations request: its model, its texts, and whether `input` was an array.
+type ModerationRequest = (String, Vec<String>, bool);
+
 /// The model and texts of a moderations request, or why it is refused.
 #[allow(clippy::result_large_err)]
-fn parse_request(body: &[u8]) -> Result<(String, Vec<String>), Response> {
+fn parse_request(body: &[u8]) -> Result<ModerationRequest, Response> {
     let invalid = |param, message: &str| refuse(param, oai_code::INVALID_REQUEST, message);
     let mut fields = match serde_json::from_slice(body) {
         Ok(Value::Object(fields)) => fields,
@@ -152,6 +165,7 @@ fn parse_request(body: &[u8]) -> Result<(String, Vec<String>), Response> {
         let message = format!("field '{field}' is not supported");
         return Err(refuse(Some(&field), oai_code::UNSUPPORTED_FIELD, message));
     }
+    let listed = input.is_array();
     let inputs = match input {
         Value::String(text) => Some(vec![text]),
         Value::Array(values) if values.iter().any(Value::is_object) => {
@@ -164,17 +178,35 @@ fn parse_request(body: &[u8]) -> Result<(String, Vec<String>), Response> {
         _ => None,
     };
     let max = MAX_QUEUE_REQUEST_ITEMS;
-    match inputs.filter(|inputs| (1..=max).contains(&inputs.len())) {
-        Some(inputs) => Ok((model, inputs)),
-        None => {
-            let message = format!("'input' must be a string or an array of 1 to {max} strings");
-            Err(invalid(Some("input"), &message))
-        }
+    let Some(inputs) = inputs.filter(|inputs| (1..=max).contains(&inputs.len())) else {
+        let message = format!("'input' must be a string or an array of 1 to {max} strings");
+        return Err(invalid(Some("input"), &message));
+    };
+    // The adapter has no check for a blank text. gliner2 appends "." to it and
+    // classifies that, so its verdict would not be about the caller's text.
+    if let Some(index) = inputs.iter().position(|text| strip(text).is_empty()) {
+        let param = input_param(listed, index);
+        let message = format!("'{param}' must not be empty or only white space");
+        return Err(refuse(Some(&param), oai_code::INVALID_REQUEST, message));
     }
+    Ok((model, inputs, listed))
+}
+
+/// Why a native extract reply gives no moderation result for some input.
+#[derive(Debug, PartialEq)]
+enum Unanswered<'a> {
+    /// The worker failed the input at this index, with the item's `error`.
+    Failed(usize, &'a Map<String, Value>),
+    /// The worker answered every input, and the gateway cannot read the answer.
+    Unreadable,
 }
 
 /// The results of a native extract reply, one per input in request order.
-fn moderation_results(native: &Value, count: usize, labels: &GuardLabels) -> Option<Vec<Value>> {
+fn moderation_results<'a>(
+    native: &'a Value,
+    count: usize,
+    labels: &GuardLabels,
+) -> Result<Vec<Value>, Unanswered<'a>> {
     let category = labels.positive.as_str();
     let result = |item: &Value| {
         let [answer] = item["classifications"].as_array()?.as_slice() else {
@@ -193,18 +225,24 @@ fn moderation_results(native: &Value, count: usize, labels: &GuardLabels) -> Opt
             "category_applied_input_types": {category: ["text"]},
         }))
     };
-    let items = native["items"].as_array()?;
+    let items = native["items"].as_array().ok_or(Unanswered::Unreadable)?;
+    // `proxy_request` answers a failed input in its slot as its error, so every
+    // input keeps its item. Any other count is not this request's answer.
     if items.len() != count {
-        return None;
+        return Err(Unanswered::Unreadable);
     }
-    items.iter().map(result).collect()
+    if let Some((index, error)) = failed_input(items) {
+        return Err(Unanswered::Failed(index, error));
+    }
+    let results = items.iter().map(result).collect::<Option<_>>();
+    results.ok_or(Unanswered::Unreadable)
 }
 
 #[utoipa::path(
     post,
     path = "/v1/moderations",
     tag = "inference",
-    description = "OpenAI-compatible text moderations over SIE's native extract primitive. Served for guard models whose answer scores each of their labels. Any other model is refused with 400 and the models that work. A client must read `flagged`, the guard model's own verdict. `categories` and `category_scores` hold only the guard model's own label, such as `unsafe`, and never an OpenAI category, so a check of one OpenAI category such as `categories.violence` never fires. Image and multimodal input is refused with 400.",
+    description = "OpenAI-compatible text moderations over SIE's native extract primitive. Served for guard models whose answer scores each of their labels. Any other model is refused with 400 and the models that work. A client must read `flagged`, the guard model's own verdict. `categories` and `category_scores` hold only the guard model's own label, such as `unsafe`, and never an OpenAI category, so a check of one OpenAI category such as `categories.violence` never fires. Image and multimodal input is refused with 400, and so is an empty or whitespace-only text, before dispatch, with `param` naming it. When the worker fails some inputs and scores the others, the request fails as the first failed input: 400 invalid_request_error with `param` naming it (`input` or `input[i]`), or the retryable status with Retry-After when the worker asks for a retry.",
     request_body = crate::openapi::OpenAIModerationRequest,
     params(
         ("X-SIE-MACHINE-PROFILE" = Option<String>, Header, description = "Preferred GPU or machine profile"),
@@ -213,12 +251,12 @@ fn moderation_results(native: &Value, count: usize, labels: &GuardLabels) -> Opt
     ),
     responses(
         (status = 200, description = "One moderation result per input, in request order", body = crate::openapi::OpenAIModerationResponse),
-        (status = 400, description = "Invalid request, image input, or a model that does not score its labels", body = crate::openapi::OpenAIErrorEnvelope),
+        (status = 400, description = "Invalid request, a blank or image input, a model that does not score its labels, or an input the worker failed", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 401, description = "Missing or invalid bearer token", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 404, description = "Model not found", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 409, description = "Bundle override conflicts with model routing", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 413, description = "Request body too large", body = crate::openapi::OpenAIErrorEnvelope),
-        (status = 500, description = "Malformed or partial native extract result", body = crate::openapi::OpenAIErrorEnvelope),
+        (status = 500, description = "A native extract result the gateway cannot read", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 502, description = "MODEL_LOAD_FAILED", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 503, description = "Provisioning, model loading, or capacity exhausted", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 504, description = "Result channel closed", body = crate::openapi::OpenAIErrorEnvelope)
@@ -235,7 +273,7 @@ pub async fn proxy_moderations(State(state): State<Arc<AppState>>, req: Request)
             return (status, Json(embeddings_error(code, None, message))).into_response();
         }
     };
-    let (model, inputs) = match parse_request(&body) {
+    let (model, inputs, listed) = match parse_request(&body) {
         Ok(request) => request,
         Err(response) => return response,
     };
@@ -289,15 +327,24 @@ pub async fn proxy_moderations(State(state): State<Arc<AppState>>, req: Request)
         CompatResponseBody::Buffered(native) => serde_json::from_slice(&native).unwrap_or_default(),
         _ => Value::Null,
     };
-    let Some(results) = moderation_results(&native, inputs.len(), &labels) else {
-        // The worker ran and reported its units, and none of its work is
-        // delivered, so a metered composition must not charge for it.
-        let message = "the model did not return one score for every input";
-        warn!(message);
-        let body = embeddings_error(err_code::INTERNAL_ERROR, None, message);
-        let fault = GatewayOwnedFault::new("format_moderations")
-            .mark((StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response());
-        return forward_headers(&headers, fault);
+    let results = match moderation_results(&native, inputs.len(), &labels) {
+        Ok(results) => results,
+        // The worker failed this input and ran the others. The failure is the
+        // input's, not a result that the gateway failed to render.
+        Err(Unanswered::Failed(index, error)) => {
+            let param = input_param(listed, index);
+            return forward_headers(&headers, failed_input_response(&param, error));
+        }
+        Err(Unanswered::Unreadable) => {
+            // The worker answered every input and none of its work is
+            // delivered, so a metered composition must not charge for it.
+            let message = "the model did not return one score for every input";
+            warn!(message);
+            let body = embeddings_error(err_code::INTERNAL_ERROR, None, message);
+            let fault = GatewayOwnedFault::new("format_moderations")
+                .mark((StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response());
+            return forward_headers(&headers, fault);
+        }
     };
     let mut body = json!({
         "id": format!("modr-{}", uuid::Uuid::now_v7().simple()),
@@ -680,24 +727,134 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_answer_without_one_score_per_input_is_the_gateways_fault() {
+    async fn a_blank_input_is_refused_before_dispatch() {
+        let gateway = gateway(&[GUARD]).await;
+        for (input, param) in [
+            (json!(""), "input"),
+            (json!(" \n\t"), "input"),
+            (json!(["hi", ""]), "input[1]"),
+            (json!(["hi", "\u{3000}", ""]), "input[1]"),
+            (json!(["\u{1f}", "hi"]), "input[0]"),
+        ] {
+            let response = moderate(&gateway, GUARD_ID, input.clone()).await;
+            let error = error(response, StatusCode::BAD_REQUEST).await;
+            assert_eq!(error["type"], "invalid_request_error", "{input}");
+            assert_eq!(error["code"], "invalid_request", "{input}");
+            assert_eq!(error["param"], param, "{input}");
+            let message = format!("'{param}' must not be empty or only white space");
+            assert_eq!(error["message"], message);
+        }
+        assert!(gateway.dispatcher.dispatched().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_input_the_worker_failed_is_refused_as_that_input() {
+        let refused = json!({"classifications": [], "error": {
+            "code": "INPUT_TOO_LONG", "message": "the text is longer than the model reads",
+        }});
+        for (input, answers, failures, param, code, message) in [
+            // The worker ran the other inputs and dropped none of them.
+            (
+                json!(["first", "second", "third"]),
+                vec![answer("safe", 0.9); 3],
+                vec![(1, "inference_error", "engine reset in /opt/worker")],
+                "input[1]",
+                "inference_error",
+                "input[1] was not processed: the model could not process this input",
+            ),
+            // The first failed input names the request, whatever the others' codes.
+            (
+                json!(["first", "second", "third"]),
+                vec![answer("safe", 0.9); 3],
+                vec![
+                    (0, "INVALID_INPUT", "split the text into several items"),
+                    (2, "inference_error", "engine reset"),
+                ],
+                "input[0]",
+                "INVALID_INPUT",
+                "input[0] was not processed: split the text into several items",
+            ),
+            // A text the model refuses, with the others scored, is named too.
+            (
+                json!(["first", "second", "third"]),
+                vec![answer("safe", 0.9); 3],
+                vec![(1, "INVALID_INPUT", "split the text into several items")],
+                "input[1]",
+                "INVALID_INPUT",
+                "input[1] was not processed: split the text into several items",
+            ),
+            // An adapter that fails one item answers it in place.
+            (
+                json!(["first", "second"]),
+                vec![answer("safe", 0.9), refused.clone()],
+                vec![],
+                "input[1]",
+                "INPUT_TOO_LONG",
+                "input[1] was not processed: the text is longer than the model reads",
+            ),
+            (
+                json!("only"),
+                vec![refused.clone()],
+                vec![],
+                "input",
+                "INPUT_TOO_LONG",
+                "input was not processed: the text is longer than the model reads",
+            ),
+        ] {
+            let gateway = gateway(&[GUARD]).await;
+            gateway.dispatcher.return_extract_results(answers);
+            for (index, code, message) in failures {
+                gateway.dispatcher.fail_extract_item(index, code, message);
+            }
+            let response = moderate(&gateway, GUARD_ID, input).await;
+            assert!(response.extensions().get::<GatewayOwnedFault>().is_none());
+            assert_eq!(response.headers()["x-sie-error-code"], code);
+            let error = error(response, StatusCode::BAD_REQUEST).await;
+            assert_eq!(error["type"], "invalid_request_error");
+            assert_eq!(error["code"], "invalid_request");
+            assert_eq!(error["param"], param);
+            assert_eq!(error["message"], message);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_input_the_worker_asks_to_retry_keeps_its_retry() {
+        let gateway = gateway(&[GUARD]).await;
+        gateway
+            .dispatcher
+            .return_extract_results(vec![answer("safe", 0.9); 2]);
+        let busy = "The upstream serving the model is busy, please retry";
+        gateway.dispatcher.fail_extract_item(1, "QUEUE_FULL", busy);
+        let response = moderate(&gateway, GUARD_ID, json!(["first", "second"])).await;
+        assert!(response.extensions().get::<GatewayOwnedFault>().is_none());
+        assert!(response.headers().contains_key(header::RETRY_AFTER));
+        let error = error(response, StatusCode::SERVICE_UNAVAILABLE).await;
+        assert_eq!(error["type"], "server_error");
+        assert_eq!(error["code"], "QUEUE_FULL");
+        assert_eq!(error["param"], "input[1]");
+        assert_eq!(
+            error["message"],
+            format!("input[1] was not processed: {busy}")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_complete_answer_the_gateway_cannot_read_is_the_gateways_fault() {
         let both = json!([{"label": "safe", "score": 0.9}, {"label": "unsafe", "score": 0.1}]);
-        for (malformed, failed) in [
-            (json!({"classifications": []}), None),
-            (json!({"classifications": both}), None),
-            (json!({"classifications": [{"label": "unsafe"}]}), None),
-            (json!({"error": {"code": "INFERENCE_ERROR"}}), None),
-            (answer("violence", 0.9), None),
-            (answer("unsafe", 1.5), None),
-            // A failed input is absent from the native reply.
-            (answer("safe", 0.9), Some(0)),
+        for (malformed, corrupt) in [
+            (json!({"classifications": []}), false),
+            (json!({"classifications": both}), false),
+            (json!({"classifications": [{"label": "unsafe"}]}), false),
+            (answer("violence", 0.9), false),
+            (answer("unsafe", 1.5), false),
+            // The worker answered, and the gateway could not decode the result.
+            (answer("safe", 0.9), true),
         ] {
             let gateway = gateway(&[GUARD]).await;
             let answers = vec![answer("safe", 0.9), malformed.clone()];
             gateway.dispatcher.return_extract_results(answers);
-            if let Some(index) = failed {
-                let dispatcher = &gateway.dispatcher;
-                dispatcher.fail_extract_item(index, "INFERENCE_ERROR", "failed");
+            if corrupt {
+                gateway.dispatcher.corrupt_extract_item(1);
             }
             let response = moderate(&gateway, GUARD_ID, json!(["first", "second"])).await;
             let status = response.status();
@@ -706,6 +863,15 @@ mod tests {
             assert_eq!(fault, Some(&GatewayOwnedFault::new("format_moderations")));
             assert_eq!(response.headers()["x-sie-served-by"], "local");
         }
+        // Every input keeps its slot, so a reply of another length is not this
+        // request's answer.
+        let labels = GuardLabels {
+            both: ["safe".to_string(), "unsafe".to_string()],
+            positive: "unsafe".to_string(),
+        };
+        let short = json!({"items": [answer("safe", 0.9)]});
+        let results = moderation_results(&short, 2, &labels);
+        assert_eq!(results, Err(Unanswered::Unreadable));
     }
 
     #[tokio::test]

@@ -205,12 +205,32 @@ with `param: "input"`. Every other field gets `400 unsupported_field`, so a
 field meant to change a verdict is never silently ignored. The refusal repeats
 at most the first 64 characters of the field's name. The body is limited
 to 16 MiB, as on `/v1/embeddings`, and each text to the limits of
-`/v1/extract`.
+`/v1/extract`. An empty or whitespace-only text gets `400` with `param` naming
+it (`input` for a string, `input[i]` for an array), before anything is
+dispatched. The GLiNER2 adapter has no check for a blank text. gliner2 appends
+`.` to a text without a sentence end and classifies that, so a verdict would
+not be about the caller's text.
 
-**Failures.** A reply without exactly one scored label for every input fails the
-whole request with `500`, because a missing result could be read as "not
-flagged". That failure is marked `GatewayOwnedFault`, so a metered composition
-does not charge for it. Input text is never logged.
+**Failures.** On a compatibility route, `proxy_request` answers a failed input
+in its slot as its error, as it does for a whole batch, instead of a shorter
+`200`. When the worker fails some inputs and scores the others, the request
+fails as the first failed input. It gets `400 invalid_request_error` with
+`param` naming that input, or the retryable status and `Retry-After` when the
+worker asks for a retry. The message repeats the worker's own only for a
+refused input (`INVALID_INPUT`, `INPUT_TOO_LONG`) or a retryable code, and
+`X-SIE-Error-Code` carries the worker's code. The worker ran the other inputs
+and produced no result for this one, so the failure is not marked
+`GatewayOwnedFault`. This holds when every failure is `INVALID_INPUT` too. A
+native route refuses that case with one request-wide `400` instead, with no
+`param`. `/v1/embeddings` and
+`/v1/audio/transcriptions` (where the input is `file`) answer a failed input
+the same way.
+
+A reply that answers every input but not with exactly one scored label each,
+or that holds a result the gateway could not decode, fails the whole request
+with `500`, because a missing result could be read as "not flagged". That
+failure is marked `GatewayOwnedFault`, so a metered composition does not charge
+for it. Input text is never logged.
 
 ## 3. Configuration Write Path
 

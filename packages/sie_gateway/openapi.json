@@ -6472,7 +6472,7 @@
                 }
               }
             },
-            "description": "Invalid or unsupported field"
+            "description": "Invalid or unsupported field, or a file the worker failed"
           },
           "401": {
             "content": {
@@ -7752,7 +7752,7 @@
     },
     "/v1/embeddings": {
       "post": {
-        "description": "OpenAI-compatible embeddings proxy. A 200 response contains one embedding per input; partial or truncated internal encode success is treated as a 500 INTERNAL_ERROR instead of returning a partial 200. Every error path returns the OpenAI `{error:{message,type,param,code}}` envelope (inner SIE-native encode failures are translated), so an `openai`-client error handler works unchanged.",
+        "description": "OpenAI-compatible embeddings proxy. A 200 response contains one embedding per input, never a partial 200. When the worker fails some inputs and encodes the others, the request fails as the first failed input: 400 invalid_request_error with `param` naming it (`input` or `input[i]`), or the retryable status with Retry-After when the worker asks for a retry. A reply the gateway cannot read or render is a 500 INTERNAL_ERROR. Every error path returns the OpenAI `{error:{message,type,param,code}}` envelope (inner SIE-native encode failures are translated), so an `openai`-client error handler works unchanged.",
         "operationId": "proxy_openai_embeddings",
         "parameters": [
           {
@@ -7922,7 +7922,7 @@
                 }
               }
             },
-            "description": "Invalid request"
+            "description": "Invalid request, or an input the worker failed while it encoded the others"
           },
           "401": {
             "content": {
@@ -9544,7 +9544,7 @@
     },
     "/v1/moderations": {
       "post": {
-        "description": "OpenAI-compatible text moderations over SIE's native extract primitive. Served for guard models whose answer scores each of their labels. Any other model is refused with 400 and the models that work. A client must read `flagged`, the guard model's own verdict. `categories` and `category_scores` hold only the guard model's own label, such as `unsafe`, and never an OpenAI category, so a check of one OpenAI category such as `categories.violence` never fires. Image and multimodal input is refused with 400.",
+        "description": "OpenAI-compatible text moderations over SIE's native extract primitive. Served for guard models whose answer scores each of their labels. Any other model is refused with 400 and the models that work. A client must read `flagged`, the guard model's own verdict. `categories` and `category_scores` hold only the guard model's own label, such as `unsafe`, and never an OpenAI category, so a check of one OpenAI category such as `categories.violence` never fires. Image and multimodal input is refused with 400, and so is an empty or whitespace-only text, before dispatch, with `param` naming it. When the worker fails some inputs and scores the others, the request fails as the first failed input: 400 invalid_request_error with `param` naming it (`input` or `input[i]`), or the retryable status with Retry-After when the worker asks for a retry.",
         "operationId": "proxy_moderations",
         "parameters": [
           {
@@ -9625,7 +9625,7 @@
                 }
               }
             },
-            "description": "Invalid request, image input, or a model that does not score its labels"
+            "description": "Invalid request, a blank or image input, a model that does not score its labels, or an input the worker failed"
           },
           "401": {
             "content": {
@@ -9675,7 +9675,7 @@
                 }
               }
             },
-            "description": "Malformed or partial native extract result; gateway auth enabled but no tokens configured"
+            "description": "A native extract result the gateway cannot read; gateway auth enabled but no tokens configured"
           },
           "502": {
             "content": {
