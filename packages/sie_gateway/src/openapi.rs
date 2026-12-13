@@ -2773,8 +2773,9 @@ pub struct ModelInfoWire {
     /// profile instead — only for a bare (no `:` selector) default-profile
     /// model whose routing permits the refusal's trigger
     /// (`provisioning`/`model_loading`, or `saturated`/`unhealthy` behind a
-    /// `PROVISIONING` refusal on the cold path or a `QUEUE_UNAVAILABLE`
-    /// refusal on the spill path), when the request neither forbids remote
+    /// `PROVISIONING` refusal on the cold path, or on the spill path a
+    /// `QUEUE_UNAVAILABLE` refusal (`error.code` `transport_failure` for
+    /// `generate` and `chat`), when the request neither forbids remote
     /// (`X-SIE-Remote: forbid`) nor pins a profile, bundle, machine profile,
     /// pool or engine, and only if the remote attempt succeeds (a failed
     /// attempt before stream output re-surfaces the original 503; a failure
