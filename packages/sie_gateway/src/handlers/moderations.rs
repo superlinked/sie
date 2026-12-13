@@ -774,6 +774,15 @@ mod tests {
                 "INVALID_INPUT",
                 "input[0] was not processed: split the text into several items",
             ),
+            // A text the model refuses, with the others scored, is named too.
+            (
+                json!(["first", "second", "third"]),
+                vec![answer("safe", 0.9); 3],
+                vec![(1, "INVALID_INPUT", "split the text into several items")],
+                "input[1]",
+                "INVALID_INPUT",
+                "input[1] was not processed: split the text into several items",
+            ),
             // An adapter that fails one item answers it in place.
             (
                 json!(["first", "second"]),

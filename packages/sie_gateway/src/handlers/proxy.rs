@@ -5162,11 +5162,20 @@ async fn queue_mode_proxy(
 
     // Assemble response matching Python's envelope: {"model": "...", "items": [...]}
     let successful: Vec<&publisher::WorkResult> = results.iter().filter(|r| r.success).collect();
+    // A compatibility route renders one answer per input, and a partial result
+    // here has failed items. They answer in their slots, as a whole batch does,
+    // so the route can name the input that failed instead of seeing fewer items.
+    let compat_partial = !whole_batch
+        && !use_msgpack
+        && !errors.is_empty()
+        && !successful.is_empty()
+        && route_kind(request_extensions) == RouteKind::Compatibility;
 
     // Input validation is request-wide: returning a partial 200 after one
     // malformed item would hide the caller-fixable error and make native and
     // local execution disagree. Only a homogeneous INVALID_INPUT failure set
     // is translated; mixed worker failures retain the existing error handling.
+    // A compatibility route refuses it as the first failed input instead.
     if let Some(message) = (!whole_batch)
         .then(|| unanimous_worker_error_message(&errors, INVALID_INPUT_ERROR_CODE))
         .flatten()
@@ -5176,7 +5185,9 @@ async fn queue_mode_proxy(
             physical_lane,
             "invalid_input",
         );
-        return build_invalid_input_response(&message);
+        if !compat_partial {
+            return build_invalid_input_response(&message);
+        }
     }
 
     if successful.is_empty() && !errors.is_empty() && !whole_batch {
@@ -5299,14 +5310,7 @@ async fn queue_mode_proxy(
 
     let status: u16 = 200;
 
-    // A compatibility route renders one answer per input, and a partial result
-    // here has failed items. They answer in their slots, as a whole batch does,
-    // so the route can name the input that failed instead of seeing fewer items.
-    let slotted = whole_batch
-        || (!errors.is_empty()
-            && !use_msgpack
-            && route_kind(request_extensions) == RouteKind::Compatibility);
-    let resp_body = if slotted {
+    let resp_body = if whole_batch || compat_partial {
         whole_batch_body(display_model, &results, &successful)
     } else {
         build_queue_success_body(endpoint, display_model, &successful, use_msgpack)
@@ -32321,51 +32325,72 @@ profiles:
     }
 
     /// An input that the worker failed while it encoded the others is refused as
-    /// that input, and the native route keeps its partial answer.
+    /// that input. The native route keeps its answer to the same failure.
     #[tokio::test]
     async fn an_embedding_input_the_worker_failed_is_refused_as_that_input() {
-        let gateway = TestGateway::new(&[crate::handlers::test_support::LOCAL_ENCODE_MODEL]).await;
-        gateway
-            .add_verified_worker("local-1", LOCAL_LANE, &["acme/local"])
-            .await;
-        gateway
-            .dispatcher
-            .fail_encode_item(1, "inference_error", "engine reset in /opt/worker");
         let request = |uri: &str, body: Value| {
             Request::post(uri)
                 .header("content-type", "application/json")
                 .body(Body::from(body.to_string()))
                 .unwrap()
         };
-        let input = json!({"model": "acme/local", "input": ["first", "second", "third"]});
-        let response = proxy_openai_embeddings(
-            State(Arc::clone(&gateway.state)),
-            request("/v1/embeddings", input),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert!(response.extensions().get::<GatewayOwnedFault>().is_none());
-        assert_eq!(response.headers()["x-sie-error-code"], "inference_error");
-        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
-        let error = serde_json::from_slice::<Value>(&bytes).unwrap()["error"].take();
-        assert_eq!(error["type"], oai_type::INVALID_REQUEST);
-        assert_eq!(error["code"], oai_code::INVALID_REQUEST);
-        assert_eq!(error["param"], "input[1]");
-        let message = "input[1] was not processed: the model could not process this input";
-        assert_eq!(error["message"], message);
+        for (failed, code, worker_message, message, native_status) in [
+            (
+                1,
+                "inference_error",
+                "engine reset in /opt/worker",
+                "input[1] was not processed: the model could not process this input",
+                StatusCode::OK,
+            ),
+            // An input the model refuses is named too. The native route keeps
+            // its request-wide refusal.
+            (
+                2,
+                "INVALID_INPUT",
+                "the text is empty",
+                "input[2] was not processed: the text is empty",
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let gateway =
+                TestGateway::new(&[crate::handlers::test_support::LOCAL_ENCODE_MODEL]).await;
+            gateway
+                .add_verified_worker("local-1", LOCAL_LANE, &["acme/local"])
+                .await;
+            gateway
+                .dispatcher
+                .fail_encode_item(failed, code, worker_message);
+            let input = json!({"model": "acme/local", "input": ["first", "second", "third"]});
+            let response = proxy_openai_embeddings(
+                State(Arc::clone(&gateway.state)),
+                request("/v1/embeddings", input),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(response.extensions().get::<GatewayOwnedFault>().is_none());
+            assert_eq!(response.headers()["x-sie-error-code"], code);
+            let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            let error = serde_json::from_slice::<Value>(&bytes).unwrap()["error"].take();
+            assert_eq!(error["type"], oai_type::INVALID_REQUEST);
+            assert_eq!(error["code"], oai_code::INVALID_REQUEST);
+            assert_eq!(error["param"], format!("input[{failed}]"));
+            assert_eq!(error["message"], message);
 
-        // The native route answers the items it encoded, as before.
-        let items = json!({"items": [{"text": "a"}, {"text": "b"}, {"text": "c"}]});
-        let native = proxy_request(
-            State(Arc::clone(&gateway.state)),
-            request("/v1/encode/acme/local", items),
-            "encode",
-        )
-        .await;
-        assert_eq!(native.status(), StatusCode::OK);
-        let bytes = to_bytes(native.into_body(), 1 << 20).await.unwrap();
-        let body = serde_json::from_slice::<Value>(&bytes).unwrap();
-        assert_eq!(body["items"].as_array().map(Vec::len), Some(2), "{body}");
+            let items = json!({"items": [{"text": "a"}, {"text": "b"}, {"text": "c"}]});
+            let native = proxy_request(
+                State(Arc::clone(&gateway.state)),
+                request("/v1/encode/acme/local", items),
+                "encode",
+            )
+            .await;
+            assert_eq!(native.status(), native_status);
+            if native_status == StatusCode::OK {
+                // The native route answers only the items it encoded.
+                let bytes = to_bytes(native.into_body(), 1 << 20).await.unwrap();
+                let body = serde_json::from_slice::<Value>(&bytes).unwrap();
+                assert_eq!(body["items"].as_array().map(Vec::len), Some(2), "{body}");
+            }
+        }
     }
 
     /// The over-cap message must name only remedies that actually work.

@@ -220,8 +220,9 @@ worker asks for a retry. The message repeats the worker's own only for a
 refused input (`INVALID_INPUT`, `INPUT_TOO_LONG`) or a retryable code, and
 `X-SIE-Error-Code` carries the worker's code. The worker ran the other inputs
 and produced no result for this one, so the failure is not marked
-`GatewayOwnedFault`. When every failure is `INVALID_INPUT`, the native path
-refuses the whole request with `400` first. `/v1/embeddings` and
+`GatewayOwnedFault`. This holds when every failure is `INVALID_INPUT` too. A
+native route refuses that case with one request-wide `400` instead, with no
+`param`. `/v1/embeddings` and
 `/v1/audio/transcriptions` (where the input is `file`) answer a failed input
 the same way.
 
