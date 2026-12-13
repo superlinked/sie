@@ -2756,7 +2756,8 @@ pub struct ModelInfoWire {
     /// Whether the model is currently loaded on at least one healthy worker.
     /// Residency only, not an inference-readiness guarantee: an id a healthy
     /// worker reports but this gateway's catalog does not know can read
-    /// `loaded: true` while inference returns 404 `MODEL_NOT_FOUND`.
+    /// `loaded: true` while inference returns 404 `MODEL_NOT_FOUND`
+    /// (`error.code` `model_not_found` for `generate` and `chat`).
     /// `false` means catalogued but not resident: the first request may
     /// wait while capacity starts (see `state`).
     pub loaded: bool,
@@ -2765,7 +2766,8 @@ pub struct ModelInfoWire {
     /// first request to an `"available"` model can wait while capacity
     /// starts: with no healthy worker in the resolved lane it is answered
     /// with a retryable 503 `PROVISIONING` and `Retry-After` until a worker
-    /// is ready; when a remote-fallback bridge is planned and a healthy
+    /// is ready (for `generate` and `chat` the body's `error.code` is
+    /// `provisioning` and `x-sie-error-code` carries `PROVISIONING`); when a remote-fallback bridge is planned and a healthy
     /// local worker in the lane has not loaded the model, the bridge's
     /// original refusal is 503 `MODEL_LOADING` with `Retry-After: 5` (a
     /// worker-emitted `MODEL_LOADING` may carry the worker's own hint
