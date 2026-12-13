@@ -7095,6 +7095,7 @@ mod tests {
                 batch_budget: Some(budget),
                 descriptor: None,
                 max_batch_tokens: None,
+                adaptive_batching: None,
             }
         }
 
