@@ -598,12 +598,12 @@ def _choice_work_item(max_new_tokens: int, choices: int) -> dict[str, Any]:
 async def test_reservation_counts_each_requested_choice() -> None:
     """A request for n completions reserves KV for n sequences, not one.
 
-    Each choice is its own sequence with its own KV, so a budget that fits a
-    single completion of the request must not admit the four it asks for.
+    Each choice is its own sequence with its own KV, so a worker with room
+    left for one completion of the request must not admit the four it asks for.
     """
     nc = AsyncMock()
     max_new_tokens = 64
-    budget = estimate_tokens_from_chars("Hello") + max_new_tokens + 1
+    budget = estimate_tokens_from_chars("Hello") + max_new_tokens * 4
     proc = StreamingProcessor(
         nc=nc,
         registry=_make_registry(_ScriptedAdapter(_choice_script())),
@@ -611,13 +611,14 @@ async def test_reservation_counts_each_requested_choice() -> None:
         kv_budget_tokens=budget,
         admission_enabled=True,
     )
+    assert await proc._try_reserve(MODEL, 1, request_id="other")
 
     await proc.process(_make_msg(_choice_work_item(max_new_tokens, choices=4)), MODEL)
 
     naks = [m for m in _decode(nc) if m.get("kind") == "nak"]
-    assert naks, "a request needing four sequences was admitted on a one sequence budget"
+    assert naks, "a request needing four sequences was admitted with room for fewer"
     assert naks[0]["reason"] == "kv_budget"
-    assert proc.kv_reserved_tokens() == 0
+    assert proc.kv_reserved_tokens() == 1
 
 
 @pytest.mark.asyncio
@@ -625,7 +626,7 @@ async def test_reservation_counts_best_of_candidates() -> None:
     """best_of samples that many sequences, so the gate reserves for all of them."""
     nc = AsyncMock()
     max_new_tokens = 64
-    budget = estimate_tokens_from_chars("Hello") + max_new_tokens + 1
+    budget = estimate_tokens_from_chars("Hello") + max_new_tokens * 4
     proc = StreamingProcessor(
         nc=nc,
         registry=_make_registry(_ScriptedAdapter(_choice_script())),
@@ -633,15 +634,16 @@ async def test_reservation_counts_best_of_candidates() -> None:
         kv_budget_tokens=budget,
         admission_enabled=True,
     )
+    assert await proc._try_reserve(MODEL, 1, request_id="other")
     work_item = _make_work_item(max_new_tokens=max_new_tokens)
     work_item["generate"]["best_of"] = 4
 
     await proc.process(_make_msg(work_item), MODEL)
 
     naks = [m for m in _decode(nc) if m.get("kind") == "nak"]
-    assert naks, "a request sampling four candidates was admitted on a one sequence budget"
+    assert naks, "a request sampling four candidates was admitted with room for fewer"
     assert naks[0]["reason"] == "kv_budget"
-    assert proc.kv_reserved_tokens() == 0
+    assert proc.kv_reserved_tokens() == 1
 
 
 @pytest.mark.asyncio
@@ -662,4 +664,52 @@ async def test_reservation_admits_when_budget_covers_every_choice() -> None:
     await proc.process(_make_msg(_choice_work_item(max_new_tokens, choices)), MODEL)
 
     assert not [m for m in _decode(nc) if m.get("kind") == "nak"]
+    assert proc.kv_reserved_tokens() == 0
+
+
+@pytest.mark.asyncio
+async def test_choices_beyond_the_whole_budget_run_alone() -> None:
+    """A request whose sequences together exceed the whole budget still runs.
+
+    Each of its sequences fits, and the engine runs the ones its KV pool cannot
+    take yet as others finish. The request reserves the whole budget, so it is
+    refused while anything else is in flight and admitted on an idle worker,
+    instead of being refused by every worker.
+    """
+    nc = AsyncMock()
+    max_new_tokens = 64
+    budget = estimate_tokens_from_chars("Hello") + max_new_tokens + 1
+    # The stream runs freely until the idle run below holds it mid-stream.
+    hold = asyncio.Event()
+    hold.set()
+    proc = StreamingProcessor(
+        nc=nc,
+        registry=_make_registry(_ScriptedAdapter(_choice_script(), hold=hold)),
+        worker_id="w1",
+        kv_budget_tokens=budget,
+        admission_enabled=True,
+    )
+    assert await proc._try_reserve(MODEL, 1, request_id="other")
+
+    await proc.process(_make_msg(_choice_work_item(max_new_tokens, choices=4)), MODEL)
+
+    naks = [m for m in _decode(nc) if m.get("kind") == "nak"]
+    assert naks, "a request needing the whole budget was admitted next to another reservation"
+    assert naks[0]["reason"] == "kv_budget"
+    await proc._release_reservation(MODEL, 1, request_id="other")
+    nc.publish.reset_mock()
+    hold.clear()
+
+    run = asyncio.create_task(proc.process(_make_msg(_choice_work_item(max_new_tokens, choices=4)), MODEL))
+    for _ in range(50):
+        if proc.kv_reserved_tokens() > 0:
+            break
+        await asyncio.sleep(0.01)
+    reserved_while_running = proc.kv_reserved_tokens()
+    hold.set()
+    await run
+
+    assert reserved_while_running == budget
+    assert not [m for m in _decode(nc) if m.get("kind") == "nak"]
+    assert [m for m in _decode(nc) if m.get("kind") == "chunk" and m.get("done") is True]
     assert proc.kv_reserved_tokens() == 0
