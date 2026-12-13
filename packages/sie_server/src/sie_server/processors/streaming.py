@@ -2502,8 +2502,22 @@ class StreamingProcessor:
         # footprint instead of just the short placeholder text.
         image_reserve = _vision_tokens_for_images(adapter, len(request_images) if request_images else 0)
         image_reserve += (len(request_videos) if request_videos else 0) * _VISION_TOKENS_PER_VIDEO_ESTIMATE
-        reserve_tokens = estimate_tokens_from_chars(prompt_str) + params.max_new_tokens + image_reserve
+        # Every sequence the request generates keeps its own KV, and that is
+        # not one: n asks for n completions, and best_of samples that many
+        # candidates before returning one. Counting a single sequence admits a
+        # request whose real footprint is several times what the gate reserved.
+        sequence_count = max(1, params.n or 1, params.best_of or 1)
+        single_sequence_reserve = estimate_tokens_from_chars(prompt_str) + params.max_new_tokens + image_reserve
+        reserve_tokens = single_sequence_reserve + params.max_new_tokens * (sequence_count - 1)
         effective_budget = budget_override if budget_override is not None else self._kv_budget_tokens
+        if effective_budget is not None:
+            # The engine holds back the sequences its KV pool cannot take yet
+            # and runs them as others finish. A request whose sequences
+            # together exceed the whole budget therefore reserves the whole
+            # budget and runs once the worker has nothing else in flight.
+            # Refusing it would answer a valid request with a retryable 429
+            # that no worker could ever accept.
+            reserve_tokens = min(reserve_tokens, max(single_sequence_reserve, effective_budget))
         admitted = await self._try_reserve(
             model_id,
             reserve_tokens,
