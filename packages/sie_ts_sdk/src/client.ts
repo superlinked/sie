@@ -727,14 +727,17 @@ function urlOriginForLogging(url: string): string {
 
 /**
  * Only the `scheme://host[:port]` of `url`, for a message about a rejected
- * baseUrl, or `""` when it has no host.
+ * baseUrl, or `""` when it may not have one.
  *
  * Userinfo, path, query and fragment never appear, and control characters
- * are removed. A value without `//`, such as `admin:secret@host:8080`, has no
- * host and shows nothing, because its "scheme" may be a user name. A value
- * with `@` after its host, such as `https://admin:12345/x@host` (a password
- * with an unencoded `/`), shows nothing either, because its "host" and "port"
- * may be part of the userinfo.
+ * are removed. A value shows nothing unless it starts with `scheme://` and a
+ * character other than `/` or `\`, and has no tab, CR or LF. The URL parser
+ * reads a host from `admin:secret@host:8080` (scheme "admin"), from
+ * `https:/admin:12345/x@host` and from `https:admin:12345/x@host`, so in
+ * those the "host" may be a user name and password. A value with `@` after
+ * its host, such as `https://admin:12345/x@host` (a password with an
+ * unencoded `/`), shows nothing either, because its "host" and "port" may be
+ * part of the userinfo.
  *
  * The SDK never puts a caught error's own `message` into its messages or
  * warnings. fetch quotes an invalid header value (credential included) and
@@ -749,10 +752,20 @@ function urlOriginForMessage(url: string): string {
   } catch {
     return "";
   }
-  if (!parsed.host || hasAtAfterHost(url)) return "";
+  if (!parsed.host || !hasPlainAuthority(url) || hasAtAfterHost(url)) return "";
   // `parsed.host` is host[:port], IPv6 in brackets. `parsed.origin` is "null"
   // for a scheme other than http(s), so the origin is built explicitly.
   return safeLabel(`${parsed.protocol}//${parsed.host}`);
+}
+
+/**
+ * Whether the raw `url` starts with `scheme://` and an authority character,
+ * with no tab, CR or LF, so the host the parser reads is the one that follows
+ * `//`. The parser accepts any run of `/` and `\` after a special scheme, none
+ * included, and drops tab, CR and LF.
+ */
+function hasPlainAuthority(url: string): boolean {
+  return /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\\]/.test(url) && !/[\t\n\r]/.test(url);
 }
 
 /**
@@ -1034,6 +1047,11 @@ export class SIEClient {
    */
   constructor(baseUrl?: string, options: SIEClientOptions = {}) {
     const url = resolveBaseUrl(baseUrl, options.apiKey);
+    if (typeof url !== "string") {
+      throw new TypeError(
+        `Invalid baseUrl (not shown): must be a string, e.g. "http://localhost:8080", not ${typeof url}.`,
+      );
+    }
     // Validate eagerly: a scheme-less baseUrl ("localhost:8080") would
     // otherwise only surface at request time as a fetch `TypeError`.
     let parsed: URL | undefined;

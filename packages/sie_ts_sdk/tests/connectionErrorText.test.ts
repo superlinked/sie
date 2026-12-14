@@ -125,6 +125,15 @@ describe("connection error text", () => {
     // The parser drops "fake@gateway.test" with the dot segment, so the raw text is checked.
     ["https://admin:12345/fake@gateway.test/..", "Invalid baseUrl (not shown):"],
     ["http://[::1/fake", "Invalid baseUrl (not shown):"],
+    // The parser accepts any run of "/" and "\" after a special scheme, none
+    // included, and drops tab, CR and LF, so "admin:12345" is read as the host.
+    ["https:/admin:12345/fake@gateway.test", "Invalid baseUrl (not shown):"],
+    ["https:\\\\admin:12345/fake@gateway.test", "Invalid baseUrl (not shown):"],
+    ["https:admin:12345/fake@gateway.test", "Invalid baseUrl (not shown):"],
+    ["https:/\t/admin:12345/fake@gateway.test", "Invalid baseUrl (not shown):"],
+    ["https:admin:12345//fake@gateway.test", "Invalid baseUrl (not shown):"],
+    ["https:/admin:12345/fake//y@gateway.test", "Invalid baseUrl (not shown):"],
+    ["https:/admin:/fake@gateway.test", "Invalid baseUrl (not shown):"],
   ])("shows only the scheme, host and port of a rejected baseUrl %s", (baseUrl, shown) => {
     let message = "";
     try {
@@ -141,6 +150,13 @@ describe("connection error text", () => {
   it("explains why a baseUrl with @ after its host is rejected, without quoting it", () => {
     expect(() => new SIEClient("https://gateway.test/fake-tenant@east")).toThrow(
       'Invalid baseUrl (not shown): "@" may appear only in the userinfo before the host. Percent-encode it as %40 in a path, query or fragment.',
+    );
+  });
+
+  it("rejects a baseUrl that is not a string with a type error", () => {
+    const baseUrl = new URL("http://localhost:8080") as unknown as string;
+    expect(() => new SIEClient(baseUrl)).toThrow(
+      'Invalid baseUrl (not shown): must be a string, e.g. "http://localhost:8080", not object.',
     );
   });
 
