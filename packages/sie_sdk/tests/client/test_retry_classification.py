@@ -26,9 +26,13 @@ import numpy as np
 import pytest
 from sie_sdk import (
     IncompleteBatchError,
+    InputTooLongError,
     LoraLoadingError,
+    ModelLoadFailedError,
     ModelLoadingError,
     ProvisioningError,
+    RateLimitError,
+    ResourceExhaustedError,
     ServerError,
     SIEAsyncClient,
     SIEClient,
@@ -566,6 +570,75 @@ async def test_async_retry_count_is_scoped_to_the_calling_task(stub: _StubServer
         assert client.last_retry_count == 0
 
 
+class _WaitInterrupted(BaseException):
+    """Raised from a patched sleep, as a cancellation or Ctrl-C would be."""
+
+
+class _InterruptedSleepTime:
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+    @staticmethod
+    def sleep(_seconds: float) -> None:
+        raise _WaitInterrupted
+
+
+class _InterruptedSleepAsyncio:
+    def __getattr__(self, name: str) -> Any:
+        return getattr(asyncio, name)
+
+    @staticmethod
+    async def sleep(_delay: float, result: Any = None) -> Any:
+        raise _WaitInterrupted
+
+
+# A RESOURCE_EXHAUSTED wait counts as a retry once it has finished. Every other
+# wait counts when it starts.
+_INTERRUPTED_WAIT_RETRY_COUNTS = [("resource_exhausted", 0), ("model_loading", 1)]
+
+
+@pytest.mark.parametrize(("case_name", "retry_count"), _INTERRUPTED_WAIT_RETRY_COUNTS)
+@pytest.mark.parametrize("operation", ["encode", "score", "extract", "generate"])
+def test_sync_interrupted_wait_is_counted_as_before(
+    stub: _StubServer, monkeypatch: pytest.MonkeyPatch, operation: str, case_name: str, retry_count: int
+) -> None:
+    monkeypatch.setattr(sync_module, "time", _InterruptedSleepTime())
+    stub.replies = [_fixture_reply(next(case for case in _RESPONSE_CASES if case["name"] == case_name))]
+    client = SIEClient(stub.url)
+    try:
+        with pytest.raises(_WaitInterrupted):
+            _call_sync(client, operation)
+        assert client.last_retry_count == retry_count
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize(("case_name", "retry_count"), _INTERRUPTED_WAIT_RETRY_COUNTS)
+@pytest.mark.parametrize("operation", ["encode", "score", "extract", "generate"])
+async def test_async_interrupted_wait_is_counted_as_before(
+    stub: _StubServer, monkeypatch: pytest.MonkeyPatch, operation: str, case_name: str, retry_count: int
+) -> None:
+    monkeypatch.setattr(async_module, "asyncio", _InterruptedSleepAsyncio())
+    stub.replies = [_fixture_reply(next(case for case in _RESPONSE_CASES if case["name"] == case_name))]
+    async with SIEAsyncClient(stub.url) as client:
+        with pytest.raises(_WaitInterrupted):
+            await _call_async(client, operation)
+        assert client.last_retry_count == retry_count
+
+
+@pytest.mark.parametrize("operation", ["encode", "score", "extract", "generate"])
+@pytest.mark.usefixtures("no_sleep")
+def test_sync_finished_resource_exhausted_wait_counts_once(stub: _StubServer, operation: str) -> None:
+    exhausted = _fixture_reply(next(case for case in _RESPONSE_CASES if case["name"] == "resource_exhausted"))
+    stub.replies = [exhausted, _success(operation)]
+    client = SIEClient(stub.url)
+    try:
+        _call_sync(client, operation)
+        assert client.last_retry_count == 1
+    finally:
+        client.close()
+
+
 def _sse_reply() -> _Reply:
     chunk = {"request_id": "r", "seq": 0, "text_delta": "ok", "done": True}
     return _Reply(200, f"data: {json.dumps(chunk)}\n\n".encode(), {"Content-Type": "text/event-stream"})
@@ -816,3 +889,117 @@ async def test_async_upstream_rate_cap_is_retried_after_its_wait(
         assert client.last_retry_count == 1
     assert len(stub.paths) == 2
     assert budget_clock.now == _UPSTREAM_RATE_CAP_RETRY_AFTER_S
+
+
+# Every response rung of the idempotent ladder shared by encode, score and
+# extract, with the wait it takes. The budget clock advances only when a
+# client sleeps, so `slept` is the exact total wait.
+_LADDER_OPERATIONS = ("encode", "score", "extract")
+_LADDER_BUDGET_S = 60.0
+
+
+def _coded(status: int, code: str, retry_after: str | None = None) -> _Reply:
+    headers = {**_JSON_HEADERS, **({"Retry-After": retry_after} if retry_after is not None else {})}
+    return _Reply(status, json.dumps({"detail": {"code": code, "message": code}}).encode(), headers)
+
+
+def _fixture_case(name: str) -> _Reply:
+    return _fixture_reply(next(case for case in _RESPONSE_CASES if case["name"] == name))
+
+
+@dataclass(frozen=True)
+class _Rung:
+    replies: tuple[_Reply, ...]
+    raises: type[SIEError] | None
+    requests: int
+    slept: float
+    retries: int
+    kwargs: tuple[tuple[str, Any], ...] = ()
+
+
+_LORA = (("options", {"lora": "adapter-a"}),)
+_LADDER_RUNGS: dict[str, _Rung] = {
+    "provisioning_then_success": _Rung((_coded(503, "PROVISIONING", "7"), None), None, 2, 7.0, 1),
+    "provisioning_without_waiting": _Rung(
+        (_coded(503, "PROVISIONING", "7"),), ProvisioningError, 1, 0.0, 0, (("wait_for_capacity", False),)
+    ),
+    "provisioning_wait_ends_budget": _Rung((_coded(503, "PROVISIONING", "300"),), ProvisioningError, 2, 60.0, 1),
+    "lora_loading_then_success": _Rung((_coded(503, "LORA_LOADING", "2"), None), None, 2, 2.0, 1, _LORA),
+    "lora_loading_default_wait": _Rung((_coded(503, "LORA_LOADING"), None), None, 2, 1.0, 1, _LORA),
+    "lora_loading_wait_ends_budget": _Rung((_coded(503, "LORA_LOADING", "300"),), ProvisioningError, 2, 60.0, 1, _LORA),
+    "model_loading_then_success": _Rung((_coded(503, "MODEL_LOADING", "3"), None), None, 2, 3.0, 1),
+    "model_loading_default_wait": _Rung((_coded(503, "MODEL_LOADING"), None), None, 2, 5.0, 1),
+    "model_loading_without_waiting": _Rung(
+        (_coded(503, "MODEL_LOADING", "3"), None), None, 2, 3.0, 1, (("wait_for_capacity", False),)
+    ),
+    "model_loading_wait_ends_budget": _Rung((_coded(503, "MODEL_LOADING", "300"),), ModelLoadingError, 2, 60.0, 1),
+    "resource_exhausted_then_success": _Rung((_coded(503, "RESOURCE_EXHAUSTED", "2"), None), None, 2, 2.0, 1),
+    "resource_exhausted_retries_spent": _Rung(
+        (_coded(503, "RESOURCE_EXHAUSTED", "2"),), ResourceExhaustedError, 2, 2.0, 1, (("max_oom_retries", 1),)
+    ),
+    "resource_exhausted_wait_ends_budget": _Rung(
+        (_coded(503, "RESOURCE_EXHAUSTED", "90"),), ResourceExhaustedError, 1, 0.0, 0, (("provision_timeout_s", 20.0),)
+    ),
+    "rate_limit_then_success": _Rung((_coded(429, "RATE_LIMIT", "4"), None), None, 2, 4.0, 1),
+    "rate_limit_wait_ends_budget": _Rung((_coded(429, "RATE_LIMIT", "90"),), RateLimitError, 1, 0.0, 0),
+    "queue_full_then_success": _Rung((_coded(503, "QUEUE_FULL", "5"), None), None, 2, 5.0, 1),
+    "gateway_timeout_then_success": _Rung((_coded(504, "GATEWAY_TIMEOUT", "5"), None), None, 2, 5.0, 1),
+    "gateway_timeout_default_wait": _Rung((_coded(504, "GATEWAY_TIMEOUT"), None), None, 2, 5.0, 1),
+    "gateway_timeout_without_waiting": _Rung(
+        (_coded(504, "GATEWAY_TIMEOUT", "5"),), ServerError, 1, 0.0, 0, (("wait_for_capacity", False),)
+    ),
+    "gateway_timeout_wait_ends_budget": _Rung((_coded(504, "GATEWAY_TIMEOUT", "300"),), ProvisioningError, 1, 60.0, 1),
+    "model_load_failed": _Rung((_fixture_case("model_load_failed"),), ModelLoadFailedError, 1, 0.0, 0),
+    "internal_error": _Rung((_fixture_case("internal_error"),), ServerError, 1, 0.0, 0),
+    "input_too_long": _Rung((_fixture_case("input_too_long"),), InputTooLongError, 1, 0.0, 0),
+    "budget_spent_before_send": _Rung((None,), ProvisioningError, 0, 0.0, 0, (("provision_timeout_s", 0.0),)),
+}
+
+
+def _rung_replies(rung: _Rung, operation: str) -> list[_Reply]:
+    return [_success(operation) if reply is None else reply for reply in rung.replies]
+
+
+def _assert_rung(
+    rung: _Rung, stub: _StubServer, clock: _BudgetClock, retries: int, error: BaseException | None
+) -> None:
+    if rung.raises is None:
+        assert error is None
+    else:
+        assert type(error) is rung.raises
+    assert (len(stub.paths), clock.now, retries) == (rung.requests, rung.slept, rung.retries)
+
+
+@pytest.mark.parametrize("operation", _LADDER_OPERATIONS)
+@pytest.mark.parametrize("name", list(_LADDER_RUNGS))
+def test_sync_idempotent_ladder_rungs(stub: _StubServer, budget_clock: _BudgetClock, name: str, operation: str) -> None:
+    rung = _LADDER_RUNGS[name]
+    stub.replies = _rung_replies(rung, operation)
+    kwargs = {"provision_timeout_s": _LADDER_BUDGET_S, **dict(rung.kwargs)}
+    client = SIEClient(stub.url)
+    error: BaseException | None = None
+    try:
+        _call_sync(client, operation, **kwargs)
+    except SIEError as raised:
+        error = raised
+    finally:
+        client.close()
+    _assert_rung(rung, stub, budget_clock, client.last_retry_count, error)
+
+
+@pytest.mark.parametrize("operation", _LADDER_OPERATIONS)
+@pytest.mark.parametrize("name", list(_LADDER_RUNGS))
+async def test_async_idempotent_ladder_rungs(
+    stub: _StubServer, budget_clock: _BudgetClock, name: str, operation: str
+) -> None:
+    rung = _LADDER_RUNGS[name]
+    stub.replies = _rung_replies(rung, operation)
+    kwargs = {"provision_timeout_s": _LADDER_BUDGET_S, **dict(rung.kwargs)}
+    error: BaseException | None = None
+    async with SIEAsyncClient(stub.url) as client:
+        try:
+            await _call_async(client, operation, **kwargs)
+        except SIEError as raised:
+            error = raised
+        retries = client.last_retry_count
+    _assert_rung(rung, stub, budget_clock, retries, error)

@@ -1,29 +1,50 @@
 """Retry decisions and result parsing shared by the sync and async clients.
 
-Nothing here sleeps, reads a clock or does I/O. Each client measures elapsed
-time, sends requests and sleeps with its own transport, so the waits stay
-where callers and tests expect them.
+Nothing here sleeps or does I/O, and nothing here imports a clock. Each client
+sends requests and sleeps with its own transport, and passes in its own
+monotonic clock or the elapsed time, so the waits and clock reads stay where
+callers and tests expect them.
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from sie_sdk.client._lora import LORA_UNSET, lora_selection
 from sie_sdk.types import GenerateResult, GenerationUsage, RequestMetadata, parse_credits_decimal
 
 from . import _shared
 from ._shared import (
+    HTTP_GATEWAY_TIMEOUT,
+    HTTP_SERVICE_UNAVAILABLE,
+    LORA_LOADING_DEFAULT_DELAY_S,
+    LORA_LOADING_ERROR_CODE,
+    LORA_LOADING_MAX_RETRIES,
+    MODEL_LOADING_DEFAULT_DELAY_S,
+    MODEL_LOADING_ERROR_CODE,
+    PROVISIONING_ERROR_CODE,
+    RESOURCE_EXHAUSTED_ERROR_CODE,
     _coerce_token_count,
     _HttpResponse,
     cached_prompt_tokens_from_usage,
+    get_error_code,
     get_error_param,
     get_retry_after,
     parse_request_metadata,
     reasoning_tokens_from_usage,
+    retry_after_or_default,
     settled_charge_from_usage,
 )
-from .errors import RequestError, ResourceExhaustedError
+from .errors import (
+    LoraLoadingError,
+    ModelLoadingError,
+    ProvisioningError,
+    RequestError,
+    ResourceExhaustedError,
+)
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -159,3 +180,137 @@ def next_oom_retry_delay(
         timeout,
     )
     return delay
+
+
+@dataclass
+class IdempotentRetryState:
+    """What an idempotent call carries from one attempt to the next."""
+
+    start_time: float
+    timeout: float
+    lora_retries: int = 0
+    oom_retries: int = 0
+    # The last wait was for capacity and may have used up the budget. The next
+    # attempt is still sent, so that a refusal is raised with its own metadata.
+    after_capacity_wait: bool = False
+    # The wait just decided is a RESOURCE_EXHAUSTED backoff. The caller counts
+    # it as a retry only once the wait has finished, so an interrupted wait
+    # does not count. Every other wait is counted before it starts.
+    count_after_wait: bool = False
+
+
+def next_idempotent_retry_delay(
+    response: _HttpResponse,
+    state: IdempotentRetryState,
+    *,
+    monotonic: Callable[[], float],
+    model: str,
+    gpu: str | None,
+    options: Mapping[str, Any] | None,
+    wait_for_capacity: bool,
+    max_oom_retries: int,
+    now: datetime,
+) -> float | None:
+    """Decide the next step of encode, score or extract after a response.
+
+    Returns the wait before the next attempt, or ``None`` when the response is
+    not retried and the caller raises its error or reads its result. Raises the
+    typed error when a retryable response has used up its budget. ``state`` is
+    updated for the next attempt. ``monotonic`` is the caller's clock and is
+    read only by the rungs that measure elapsed time. ``now`` is the caller's
+    timezone-aware current time, which an HTTP-date ``Retry-After`` is
+    measured against.
+    """
+    timeout = state.timeout
+    state.count_after_wait = False
+    if response.status_code == HTTP_SERVICE_UNAVAILABLE:
+        error_code = get_error_code(response)
+        if error_code == PROVISIONING_ERROR_CODE:
+            delay = _shared.provisioning_retry_delay(
+                response, gpu=gpu, wait_for_capacity=wait_for_capacity, start_time=state.start_time, timeout=timeout
+            )
+            logger.debug("Provisioning in progress, retrying in %.1fs (timeout: %.1fs)", delay, timeout)
+            state.after_capacity_wait = True
+            return delay
+
+        if error_code == LORA_LOADING_ERROR_CODE:
+            elapsed = monotonic() - state.start_time
+            if elapsed >= timeout:
+                msg = f"Provision timeout ({timeout:.1f}s) exceeded while a LoRA for '{model}' was loading"
+                raise ProvisioningError(msg, gpu=gpu, request=parse_request_metadata(response.headers))
+            state.lora_retries += 1
+            if state.lora_retries > LORA_LOADING_MAX_RETRIES:
+                selected_lora = lora_selection(options)
+                lora_name = None if selected_lora is LORA_UNSET else selected_lora
+                msg = f"LoRA loading timeout after {state.lora_retries} retries"
+                raise LoraLoadingError(
+                    msg,
+                    lora=str(lora_name) if lora_name else None,
+                    model=model,
+                    request=parse_request_metadata(response.headers),
+                )
+            retry_after = get_retry_after(response, now=now)
+            delay = min(retry_after_or_default(retry_after, LORA_LOADING_DEFAULT_DELAY_S), timeout - elapsed)
+            logger.debug(
+                "LoRA loading, retrying in %.1fs (attempt %d/%d)", delay, state.lora_retries, LORA_LOADING_MAX_RETRIES
+            )
+            state.after_capacity_wait = True
+            return delay
+
+        if error_code == MODEL_LOADING_ERROR_CODE:
+            elapsed = monotonic() - state.start_time
+            if elapsed >= timeout:
+                msg = f"Model loading timeout after {elapsed:.1f}s for '{model}'"
+                raise ModelLoadingError(msg, model=model, request=parse_request_metadata(response.headers))
+            retry_after = get_retry_after(response, now=now)
+            delay = min(retry_after_or_default(retry_after, MODEL_LOADING_DEFAULT_DELAY_S), timeout - elapsed)
+            logger.info(
+                "Model loading in progress, retrying in %.1fs (elapsed: %.1fs, timeout: %.1fs)",
+                delay,
+                elapsed,
+                timeout,
+            )
+            state.after_capacity_wait = True
+            return delay
+
+        if error_code == RESOURCE_EXHAUSTED_ERROR_CODE:
+            delay = next_oom_retry_delay(
+                response,
+                elapsed=monotonic() - state.start_time,
+                oom_retries=state.oom_retries,
+                max_oom_retries=max_oom_retries,
+                timeout=timeout,
+                model=model,
+                now=now,
+            )
+            state.oom_retries += 1
+            state.count_after_wait = True
+            return delay
+
+    # A rejection before any work was published: 429 RATE_LIMIT or a retryable
+    # 503 the rungs above did not match. 402 and 403 stay terminal.
+    delay = _shared.admission_retry_delay(response, start_time=state.start_time, timeout=timeout)
+    if delay is not None:
+        logger.info(
+            "Admission backpressure (HTTP %d), retrying in %.1fs (timeout: %.1fs)",
+            response.status_code,
+            delay,
+            timeout,
+        )
+        return delay
+
+    # A 504 means the work was published but no result arrived in time. These
+    # calls are idempotent, so a caller that waits for capacity sends it again.
+    if response.status_code == HTTP_GATEWAY_TIMEOUT and wait_for_capacity:
+        elapsed = monotonic() - state.start_time
+        if elapsed < timeout:
+            retry_after = get_retry_after(response, now=now)
+            delay = min(retry_after_or_default(retry_after, MODEL_LOADING_DEFAULT_DELAY_S), timeout - elapsed)
+            logger.info(
+                "Gateway timeout (504), retrying in %.1fs (elapsed: %.1fs, timeout: %.1fs)",
+                delay,
+                elapsed,
+                timeout,
+            )
+            return delay
+    return None
