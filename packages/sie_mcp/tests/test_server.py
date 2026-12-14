@@ -12,7 +12,7 @@ from sie_mcp.config import (
     DEFAULT_VLOCR_MODEL,
     MCPConfig,
 )
-from sie_mcp.server import _resolve_text_input, _transport_security
+from sie_mcp.server import _page_spans, _resolve_text_input, _transport_security
 
 
 def _cfg(**overrides: object) -> MCPConfig:
@@ -105,3 +105,12 @@ async def test_resolve_text_input_counts_plain_content_as_utf8_bytes() -> None:
 
     assert text == "éé"
     assert metadata == {"input_type": "content"}
+
+
+def test_page_spans_come_from_the_converted_document() -> None:
+    spans = [{"page": 1, "start": 0, "end": 10}]
+    metadata = {"input_type": "document_base64", "document_metadata": {"page_spans": spans}}
+
+    assert _page_spans(metadata) == spans
+    assert _page_spans({"input_type": "document_base64", "document_metadata": {}}) is None
+    assert _page_spans({"input_type": "content"}) is None

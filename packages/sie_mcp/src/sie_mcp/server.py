@@ -37,6 +37,11 @@ def _validate_plain_text_size(content: str, max_bytes: int) -> str:
     return content
 
 
+def _page_spans(input_metadata: dict[str, Any]) -> Any:
+    """Return the converted document's ``page_spans``, or ``None`` for plain text."""
+    return input_metadata.get("document_metadata", {}).get("page_spans")
+
+
 async def _resolve_text_input(
     client: Any,
     config: MCPConfig,
@@ -286,6 +291,7 @@ def build_server(config: MCPConfig) -> FastMCP:
             labels=labels,
             model=model or config.extract_model,
             gpu=config.extract_gpu,
+            page_spans=_page_spans(input_metadata),
         )
         result["metadata"] = {**input_metadata, **result["metadata"]}
         return result

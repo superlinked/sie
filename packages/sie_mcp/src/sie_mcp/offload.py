@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import string
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any
@@ -335,8 +336,14 @@ async def extract_entities(
     labels: list[str],
     model: str = EXTRACT_MODEL,
     gpu: str | None = None,
+    page_spans: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Extract zero-shot entities and return a compact table."""
+    """Extract zero-shot entities and return a compact table.
+
+    ``page_spans`` is the ``page_spans`` metadata of the ``docs_to_markdown`` result
+    that ``content`` is the markdown of. With it, each entity with a ``start`` also
+    gets the 1-based ``page`` that offset falls on.
+    """
     if not content.strip():
         raise OffloadError("content contains no text to extract from")
     labels = [label.strip() for label in labels if label.strip()]
@@ -344,6 +351,8 @@ async def extract_entities(
         raise OffloadError("at least one entity label is required")
 
     entities = await _gliner_entities(client, content=content, labels=labels, model=model, gpu=gpu)
+    if page_spans:
+        assign_pages(entities, page_spans)
     table = entities_table(entities, labels)
     return {
         "entities": entities,
@@ -355,6 +364,21 @@ async def extract_entities(
             "token_savings_estimate": estimate_tokens_saved(len(content), len(table)),
         },
     }
+
+
+def assign_pages(entities: Iterable[dict[str, Any]], page_spans: Sequence[Mapping[str, Any]]) -> None:
+    """Set each entity's ``page`` to the span its ``start`` offset falls in.
+
+    ``page_spans`` are ``{page, start, end}`` in page order. An offset in the separator
+    between two pages counts toward the page before it.
+    """
+    starts = [int(span["start"]) for span in page_spans]
+    for entity in entities:
+        start = entity.get("start")
+        if start is None:
+            continue
+        index = max(bisect_right(starts, int(start)) - 1, 0)
+        entity["page"] = int(page_spans[index]["page"])
 
 
 def entities_table(entities: Sequence[Mapping[str, Any]], labels: list[str]) -> str:
