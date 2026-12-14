@@ -7,6 +7,7 @@ client in a temporary directory, each at its newest version on the day of the ru
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -43,10 +44,26 @@ def python_client(url: str) -> list[str]:
     ]
 
 
+def run_in_own_group(command: list[str], cwd: Path | None = None, timeout: float = TIMEOUT_S) -> int:
+    """Run ``command`` in its own process group and return its exit status.
+
+    On a timeout the whole group is killed, then ``TimeoutExpired`` is raised. ``uv run`` starts Python as a child,
+    and killing only ``uv`` would leave that child running.
+    """
+    process = subprocess.Popen(command, cwd=cwd, start_new_session=True)
+    try:
+        return process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+        raise
+
+
 def succeeds(command: list[str], cwd: Path | None = None) -> bool:
     """Run one probe step. A step that runs past ``TIMEOUT_S`` fails, and the next probe still runs."""
     try:
-        return subprocess.run(command, cwd=cwd, check=False, timeout=TIMEOUT_S).returncode == 0
+        return run_in_own_group(command, cwd) == 0
     except subprocess.TimeoutExpired:
         print(f"Timed out after {TIMEOUT_S} s: {' '.join(command)}", file=sys.stderr)
         return False
