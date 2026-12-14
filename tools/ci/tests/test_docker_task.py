@@ -69,7 +69,32 @@ def test_release_matrix_resolves_exact_thirteen_pairs(complete_source):
         ("cuda13", "sglang-qwen4"),
         ("cuda13", "tensorrt-llm"),
     }
-    assert len(complete_source) == 13
+    assert len(complete_source) == 17
+    assert {(target.bundle, target.arch) for target in complete_source if target.platform == "cpu"} == {
+        (bundle, arch)
+        for bundle in ("default", "ctranslate2", "sglang", "transformers5")
+        for arch in ("amd64", "arm64")
+    }
+    assert all(target.arch is None for target in complete_source if target.platform != "cpu")
+
+
+@pytest.mark.parametrize(
+    "architectures",
+    [{"cuda12": ["amd64", "arm64"]}, {"cpu": ["arm64"]}, {"cpu": ["amd64", "arm64", "arm64"]}, {"cpu": "arm64"}, []],
+)
+def test_release_matrix_admits_only_the_architectures_the_dockerfiles_build(tmp_path, architectures):
+    path = tmp_path / "matrix.json"
+    path.write_text(
+        json.dumps({"platforms": ["cuda12", "cpu"], "bundles": ["default"], "architectures": architectures})
+    )
+    with pytest.raises(ValueError, match="architectures"):
+        docker_task.load_release_matrix(path, check_bundles=False)
+
+
+def test_only_cpu_images_build_for_arm64(complete_source):
+    docker_task.validate_target(docker_task.ServerTarget("cpu", "default", arch="arm64"))
+    with pytest.raises(ValueError, match="cuda12 images do not build for arm64"):
+        docker_task.validate_target(docker_task.ServerTarget("cuda12", "default", arch="arm64"))
 
 
 def test_release_matrix_fails_closed_for_absent_bundle(complete_source, tmp_path):
@@ -135,6 +160,23 @@ def test_build_commands_only_load_source_bound_images():
                 "--push",
             ]
         )
+
+
+@pytest.mark.parametrize(
+    ("target", "platform", "tag"),
+    [
+        (docker_task.ServerTarget("cpu", "default", arch="arm64"), "linux/arm64", "cpu-default-arm64"),
+        (docker_task.ServerTarget("cpu", "default", arch="amd64"), "linux/amd64", "cpu-default-amd64"),
+        (docker_task.ServerTarget("cpu", "default"), "linux/amd64", "cpu-default"),
+        (docker_task.ServerTarget("cuda12", "default"), "linux/amd64", "cuda12-default"),
+    ],
+)
+def test_server_build_targets_the_architecture_of_its_image(target, platform, tag):
+    command = docker_task.build_server_command(
+        registry="ghcr.io/superlinked", version=VERSION, target=target, source_revision=FULL_SHA
+    )
+    assert command[command.index("--platform") + 1] == platform
+    assert command[command.index("--tag") + 1] == f"ghcr.io/superlinked/sie-server:v{VERSION}-{tag}"
 
 
 @pytest.mark.parametrize("bundle", ["sglang-cu130", "tensorrt-llm"])
@@ -389,11 +431,32 @@ def test_image_builds_leave_out_python_bytecode():
     assert "**/__pycache__" in (docker_task.ROOT / ".dockerignore").read_text().splitlines()
 
 
-def test_expected_release_set_has_eighteen_tags_and_six_names(complete_source):
+def test_expected_release_set_has_twenty_two_tags_and_six_names(complete_source):
     images = docker_task.expected_versioned_images("ghcr.io/superlinked", VERSION, complete_source)
-    assert len(images) == len(set(images)) == 18
+    assert len(images) == len(set(images)) == 22
     assert len({image.split(":")[0] for image in images}) == 6
     assert f"ghcr.io/superlinked/sie-server-rust:v{VERSION}-cuda12-sm89" in images
+    architectures = docker_task.expected_architectures("ghcr.io/superlinked", VERSION, complete_source)
+    assert architectures[f"ghcr.io/superlinked/sie-server:v{VERSION}-cpu-default-arm64"] == "arm64"
+    assert architectures[f"ghcr.io/superlinked/sie-server:v{VERSION}-cpu-default-amd64"] == "amd64"
+    assert architectures[f"ghcr.io/superlinked/sie-server:v{VERSION}-cuda12-default"] == "amd64"
+    assert f"ghcr.io/superlinked/sie-server:v{VERSION}-cpu-default" not in images
+    assert docker_task.server_indexes("ghcr.io/superlinked", VERSION, complete_source) == {
+        f"ghcr.io/superlinked/sie-server:v{VERSION}-cpu-{bundle}": {
+            arch: f"ghcr.io/superlinked/sie-server:v{VERSION}-cpu-{bundle}-{arch}" for arch in ("amd64", "arm64")
+        }
+        for bundle in ("default", "ctranslate2", "sglang", "transformers5")
+    }
+
+
+def test_each_server_tag_has_one_latest_alias_and_cpu_aliases_move_to_the_index(complete_source):
+    plan = docker_task.alias_plan("ghcr.io/superlinked", VERSION, complete_source)
+    assert len(plan) == len({alias for _source, alias in plan}) == 18
+    assert (
+        f"ghcr.io/superlinked/sie-server:v{VERSION}-cpu-default",
+        "ghcr.io/superlinked/sie-server:latest-cpu-default",
+    ) in plan
+    assert not any(source.endswith(("-amd64", "-arm64")) for source, _alias in plan)
 
 
 def test_export_saves_inspected_image_and_records_same_bytes(tmp_path, monkeypatch):
@@ -472,19 +535,82 @@ def test_publication_accepts_every_image_of_the_release_matrix(monkeypatch):
     images = docker_task.expected_versioned_images(
         docker_task.PUBLIC_REGISTRY, VERSION, docker_task.load_release_matrix(check_bundles=False)
     )
+    architectures = docker_task.expected_architectures(
+        docker_task.PUBLIC_REGISTRY, VERSION, docker_task.load_release_matrix(check_bundles=False)
+    )
     monkeypatch.setattr(
-        docker_task, "load_image_archive", lambda *_args, **_kwargs: {"metadata": {"image_id": IMAGE_ID}}
+        docker_task,
+        "load_image_archive",
+        lambda image, *_args, **_kwargs: {"metadata": {"image_id": IMAGE_ID, "architecture": architectures[image]}},
     )
     monkeypatch.setattr(docker_task, "remote_image_id", lambda *_args, **_kwargs: IMAGE_ID)
     for image in images:
         docker_task.publish_archive(image, Path(), version=VERSION, source_revision=FULL_SHA, run_id="1234")
 
 
+@pytest.mark.parametrize(("suffix", "archived"), [("-cpu-default-arm64", "amd64"), ("-cpu-default-amd64", "arm64")])
+def test_publication_refuses_an_archive_of_another_architecture(tmp_path, monkeypatch, suffix, archived):
+    image = f"ghcr.io/superlinked/sie-server:v{VERSION}{suffix}"
+    (tmp_path / "image.tar").write_bytes(b"same tested image bytes")
+    create_manifest(
+        tmp_path,
+        kind="docker",
+        version=VERSION,
+        tag_name=f"v{VERSION}",
+        source_revision=FULL_SHA,
+        run_id="1234",
+        metadata={**metadata(image), "architecture": archived},
+    )
+    commands = []
+    monkeypatch.setattr(docker_task, "run", commands.append)
+    monkeypatch.setattr(
+        docker_task, "inspect_loaded", lambda image, _revision, arch: {**metadata(image), "architecture": arch}
+    )
+    with pytest.raises(ValueError, match="architecture mismatch"):
+        docker_task.publish_archive(image, tmp_path, version=VERSION, source_revision=FULL_SHA, run_id="1234")
+    assert not any(command[1] == "push" for command in commands)
+
+
+@pytest.mark.parametrize(("expected", "loaded"), [("arm64", "amd64"), ("amd64", "arm64")])
+def test_loaded_image_must_have_the_expected_architecture(monkeypatch, expected, loaded):
+    record = {
+        "Id": IMAGE_ID,
+        "Os": "linux",
+        "Architecture": loaded,
+        "Config": {
+            "Labels": {
+                "org.opencontainers.image.revision": FULL_SHA,
+                "org.opencontainers.image.source": "https://github.com/superlinked/sie",
+            }
+        },
+    }
+    monkeypatch.setattr(docker_task, "capture", lambda _command: json.dumps([record]))
+    assert docker_task.inspect_loaded(IMAGE, FULL_SHA, loaded)["architecture"] == loaded
+    with pytest.raises(ValueError, match=f"must be linux/{expected}"):
+        docker_task.inspect_loaded(IMAGE, FULL_SHA, expected)
+
+
+def test_arm64_server_build_exports_an_arm64_archive(monkeypatch, tmp_path):
+    exports = []
+    monkeypatch.setattr(docker_task, "run", lambda command: None)
+    monkeypatch.setattr(docker_task, "export_image", lambda image, *_args, **kwargs: exports.append((image, kwargs)))
+    monkeypatch.setattr(docker_task.sys, "argv", [*build_server_argv(tmp_path, "cpu", "default"), "--arch", "arm64"])
+
+    assert docker_task.main() == 0
+
+    assert [(image, kwargs["architecture"]) for image, kwargs in exports] == [
+        (f"ghcr.io/superlinked/sie-server:v{VERSION}-cpu-default-arm64", "arm64")
+    ]
+
+
 def test_matrix_can_skip_bundle_checks_for_a_publisher(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(docker_task, "ROOT", tmp_path)
     monkeypatch.setattr("sys.argv", ["docker_task.py", "matrix", "--file", str(MATRIX), "--skip-bundle-check"])
     assert docker_task.main() == 0
-    assert {"platform": "cpu", "bundle": "default"} in json.loads(capsys.readouterr().out)["include"]
+    include = json.loads(capsys.readouterr().out)["include"]
+    assert {"platform": "cpu", "bundle": "default", "arch": "arm64"} in include
+    assert {"platform": "cpu", "bundle": "default", "arch": "amd64"} in include
+    assert {"platform": "cuda12", "bundle": "default"} in include
     monkeypatch.setattr("sys.argv", ["docker_task.py", "matrix", "--file", str(MATRIX)])
     assert docker_task.main() == 1
 
@@ -505,7 +631,7 @@ class Registry:
         if not succeeded:
             raise subprocess.CalledProcessError(1, command)
 
-    def remote_image_id(self, _image: str, *, allow_missing: bool = False) -> str | None:
+    def remote_image_id(self, _image: str, *, allow_missing: bool = False, architecture: str = "amd64") -> str | None:
         assert self.image_id is not None or allow_missing
         return self.image_id
 
@@ -542,12 +668,10 @@ def test_remote_inspection_does_not_treat_authorization_failure_as_absent(monkey
         docker_task.remote_image_id(IMAGE, allow_missing=True)
 
 
-def test_full_set_verifier_rejects_source_or_remote_digest_mismatch(complete_source, tmp_path, monkeypatch):
-    evidence = tmp_path / "evidence"
-    evidence.mkdir()
-    for offset, image in enumerate(
-        docker_task.expected_versioned_images("ghcr.io/superlinked", VERSION, complete_source)
-    ):
+def write_evidence(directory: Path, targets, *, architecture: str | None = None) -> None:
+    directory.mkdir()
+    images = docker_task.expected_architectures("ghcr.io/superlinked", VERSION, targets)
+    for offset, (image, arch) in enumerate(images.items()):
         data = {
             "schema": 1,
             "repository": "superlinked/sie",
@@ -556,13 +680,22 @@ def test_full_set_verifier_rejects_source_or_remote_digest_mismatch(complete_sou
             "tag_name": f"v{VERSION}",
             "source_revision": FULL_SHA,
             "run_id": "1234",
-            "metadata": metadata(image),
+            "metadata": {**metadata(image), "architecture": architecture or arch},
         }
-        (evidence / f"{offset}.json").write_text(json.dumps(data))
-    monkeypatch.setattr(docker_task, "remote_image_id", lambda *_: IMAGE_ID)
+        (directory / f"{offset}.json").write_text(json.dumps(data))
+
+
+def test_full_set_verifier_rejects_source_or_remote_digest_mismatch(complete_source, tmp_path, monkeypatch):
+    evidence = tmp_path / "evidence"
+    write_evidence(evidence, complete_source)
+    monkeypatch.setattr(docker_task, "remote_image_id", lambda *_args, **_kwargs: IMAGE_ID)
+    monkeypatch.setattr(docker_task, "remote_index_ids", lambda *_args: {"amd64": IMAGE_ID, "arm64": IMAGE_ID})
     kwargs = {"evidence_dir": evidence, "source_revision": FULL_SHA, "run_id": "1234"}
     docker_task.verify_release("ghcr.io/superlinked", VERSION, complete_source, **kwargs)
-    monkeypatch.setattr(docker_task, "remote_image_id", lambda *_: "sha256:" + "c" * 64)
+    monkeypatch.setattr(docker_task, "remote_index_ids", lambda *_args: {"amd64": IMAGE_ID})
+    with pytest.raises(ValueError, match="remote index differs"):
+        docker_task.verify_release("ghcr.io/superlinked", VERSION, complete_source, **kwargs)
+    monkeypatch.setattr(docker_task, "remote_image_id", lambda *_args, **_kwargs: "sha256:" + "c" * 64)
     with pytest.raises(ValueError, match="differs"):
         docker_task.verify_release("ghcr.io/superlinked", VERSION, complete_source, **kwargs)
     command = ["docker_task", "evidence", "--registry", "ghcr.io/superlinked", "--version", VERSION]
@@ -573,6 +706,96 @@ def test_full_set_verifier_rejects_source_or_remote_digest_mismatch(complete_sou
     assert docker_task.main() == 1
     with pytest.raises(ValueError, match="exact complete"):
         docker_task.verify_release("ghcr.io/superlinked", VERSION, complete_source, **kwargs)
+
+
+def test_evidence_of_the_wrong_architecture_is_rejected(complete_source, tmp_path):
+    evidence = tmp_path / "evidence"
+    write_evidence(evidence, complete_source, architecture="amd64")
+    kwargs = {"evidence_dir": evidence, "source_revision": FULL_SHA, "run_id": "1234"}
+    with pytest.raises(ValueError, match="wrong-platform"):
+        docker_task.image_evidence("ghcr.io/superlinked", VERSION, complete_source, **kwargs)
+
+
+def raw_index(*platforms: dict[str, str]) -> str:
+    return json.dumps({"manifests": [{"digest": f"sha256:{n}", "platform": p} for n, p in enumerate(platforms)]})
+
+
+def test_remote_index_selects_each_architecture_and_skips_attestations(monkeypatch):
+    raw = {
+        IMAGE: raw_index(
+            {"architecture": "amd64", "os": "linux"},
+            {"architecture": "arm64", "os": "linux", "variant": "v8"},
+            {"architecture": "unknown", "os": "unknown"},
+        ),
+        "ghcr.io/superlinked/sie-config@sha256:0": json.dumps({"config": {"digest": IMAGE_ID}}),
+        "ghcr.io/superlinked/sie-config@sha256:1": json.dumps({"config": {"digest": "sha256:" + "c" * 64}}),
+    }
+    monkeypatch.setattr(
+        docker_task.subprocess, "run", lambda args, **_kwargs: subprocess.CompletedProcess(args, 0, raw[args[-1]], "")
+    )
+    assert docker_task.remote_image_id(IMAGE) == IMAGE_ID
+    assert docker_task.remote_image_id(IMAGE, architecture="arm64") == "sha256:" + "c" * 64
+    assert docker_task.remote_index_ids(IMAGE) == {"amd64": IMAGE_ID, "arm64": "sha256:" + "c" * 64}
+    raw[IMAGE] = raw_index({"architecture": "amd64", "os": "linux"}, {"architecture": "amd64", "os": "linux"})
+    with pytest.raises(ValueError, match="exactly one linux image per architecture"):
+        docker_task.remote_index_ids(IMAGE)
+    raw[IMAGE] = raw_index({"architecture": "amd64", "os": "linux"})
+    with pytest.raises(ValueError, match="exactly one linux/arm64 image"):
+        docker_task.remote_image_id(IMAGE, architecture="arm64")
+    raw[IMAGE] = raw["ghcr.io/superlinked/sie-config@sha256:0"]
+    with pytest.raises(ValueError, match="not a multi-architecture index"):
+        docker_task.remote_index_ids(IMAGE)
+
+
+TESTED_INDEX = {"amd64": IMAGE_ID, "arm64": IMAGE_ID}
+
+
+@pytest.mark.parametrize(
+    ("existing", "pushed", "error", "creates"),
+    [
+        pytest.param(None, IMAGE_ID, None, True, id="absent"),
+        pytest.param(TESTED_INDEX, IMAGE_ID, None, False, id="already-the-tested-index"),
+        pytest.param({"amd64": IMAGE_ID}, IMAGE_ID, "overwrite", False, id="different-index"),
+        pytest.param(None, "sha256:" + "c" * 64, "differs", False, id="untested-arch-image"),
+    ],
+)
+def test_index_publication_joins_only_the_tested_images(
+    complete_source, tmp_path, monkeypatch, existing, pushed, error, creates
+):
+    evidence = tmp_path / "evidence"
+    write_evidence(evidence, complete_source)
+    created = {}
+    commands = []
+
+    def run(command):
+        commands.append(command)
+        created[command[5]] = TESTED_INDEX
+
+    def remote_index_ids(image, *, allow_missing=False):
+        assert created.get(image, existing) is not None or allow_missing
+        return created.get(image, existing)
+
+    monkeypatch.setattr(docker_task, "run", run)
+    monkeypatch.setattr(docker_task, "remote_image_id", lambda *_args, **_kwargs: pushed)
+    monkeypatch.setattr(docker_task, "remote_index_ids", remote_index_ids)
+    kwargs = {"evidence_dir": evidence, "source_revision": FULL_SHA, "run_id": "1234"}
+    with pytest.raises(ValueError, match=error) if error else nullcontext():
+        docker_task.publish_indexes("ghcr.io/superlinked", VERSION, complete_source, **kwargs)
+    if creates:
+        index = f"ghcr.io/superlinked/sie-server:v{VERSION}-cpu-default"
+        assert [
+            "docker",
+            "buildx",
+            "imagetools",
+            "create",
+            "--tag",
+            index,
+            f"{index}-amd64",
+            f"{index}-arm64",
+        ] in commands
+        assert len(commands) == 4
+    else:
+        assert commands == []
 
 
 def published_release(version):

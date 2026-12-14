@@ -39,12 +39,12 @@ PUBLISH_JOB = re.compile(
 )
 
 
-def docker_pairs_at(source_sha: str | None) -> set[tuple[str, str]]:
+def docker_targets_at(source_sha: str | None) -> set[str]:
     """Read data from the original release, without executing its source code."""
     if not isinstance(source_sha, str) or re.fullmatch(r"[0-9a-f]{40}", source_sha) is None:
         raise ValueError("Docker recovery requires the original full source SHA")
     matrix = json.loads(command("git", "show", f"{source_sha}:.github/release-matrix.json"))
-    if not isinstance(matrix, dict) or set(matrix) - {"platforms", "bundles", "include"}:
+    if not isinstance(matrix, dict) or set(matrix) - {"platforms", "bundles", "include", "architectures"}:
         raise ValueError("invalid original release matrix")
     platforms, bundles, includes = (matrix.get(key, []) for key in ("platforms", "bundles", "include"))
     if not all(isinstance(value, list) for value in (platforms, bundles, includes)) or not platforms or not bundles:
@@ -64,15 +64,28 @@ def docker_pairs_at(source_sha: str | None) -> set[tuple[str, str]]:
         raise ValueError("invalid original release platform or bundle name")
     if len(set(pairs)) != len(pairs):
         raise ValueError("original release matrix contains duplicate targets")
-    return set(pairs)
+    # A platform listed here built one archive per architecture.
+    architectures = matrix.get("architectures", {})
+    if not isinstance(architectures, dict) or any(
+        not isinstance(archs, list)
+        or not archs
+        or len(set(archs)) != len(archs)
+        or any(not isinstance(arch, str) or re.fullmatch(r"[a-z0-9]+", arch) is None for arch in archs)
+        for archs in architectures.values()
+    ):
+        raise ValueError("invalid original release matrix architectures")
+    return {
+        f"{platform}-{bundle}{suffix}"
+        for platform, bundle in pairs
+        for suffix in [f"-{arch}" for arch in architectures.get(platform, [])] or [""]
+    }
 
 
 def artifact_names(family: str, version: str, *, source_sha: str | None = None) -> set[str]:
     if family in {"python", "npm"}:
         return {f"{family}-distributions"}
     if family == "docker":
-        pairs = docker_pairs_at(source_sha)
-        return {f"docker-server-{platform}-{bundle}-{version}" for platform, bundle in pairs} | {
+        return {f"docker-server-{target}-{version}" for target in docker_targets_at(source_sha)} | {
             f"docker-service-{service}-{version}"
             for service in ("sie-gateway", "sie-config", "sie-mcp", "sie-server-sidecar", "sie-server-rust")
         }
