@@ -122,12 +122,25 @@ def safe_label(value: str) -> str:
     return _CONTROL_CHARACTERS.sub("", value)
 
 
-def redact_userinfo(url: str) -> str:
-    """``url`` with any ``user:password@`` replaced by ``***@``, for messages."""
-    parts = urlsplit(url)
-    if "@" not in parts.netloc:
-        return url
-    return parts._replace(netloc=f"***@{parts.netloc.rpartition('@')[2]}").geturl()
+def url_origin_for_message(url: str) -> str:
+    """Only the ``scheme://host[:port]`` of ``url``, or ``""`` if it has no host.
+
+    Userinfo, path, query and fragment never appear, and control characters
+    are removed. A value without ``//``, such as ``admin:secret@host:8080``,
+    has no host and shows nothing, because its "scheme" may be a user name.
+    """
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return ""
+    if not parts.scheme or not host:
+        return ""
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = host if port is None else f"{host}:{port}"
+    return safe_label(f"{parts.scheme}://{netloc}")
 
 
 def _http_origin(url: str) -> tuple[str, str, int] | None:
@@ -165,9 +178,10 @@ def validate_base_url(base_url: str) -> None:
     likewise fails here rather than at request time.
     """
     parts = urlsplit(base_url)
+    shown = url_origin_for_message(base_url)
     msg = (
         "base_url must be an absolute http:// or https:// URL with a host "
-        f"(e.g. 'http://localhost:8080'), got {redact_userinfo(base_url)!r}"
+        f"(e.g. 'http://localhost:8080'), got {f'{shown!r}' if shown else 'a value without a host'}"
     )
     if parts.scheme not in {"http", "https"} or not parts.hostname:
         raise ValueError(msg)

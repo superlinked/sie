@@ -170,11 +170,26 @@ def test_an_environment_api_key_with_a_control_character_fails_construction(
     assert "fake-key" not in str(raised.value)
 
 
+@pytest.mark.parametrize(
+    ("base_url", "shown"),
+    [
+        ("ftp://u:p@gateway.test/", "got 'ftp://gateway.test'"),
+        ("htps://gateway.test/v1?token=fake-token-value", "got 'htps://gateway.test'"),
+        ("ftp://gateway.test\r\nforged:21/", "got 'ftp://gateway.testforged:21'"),
+        ("admin:fake-secret@localhost:8080", "got a value without a host"),
+        ("u:p@gateway.test/?token=fake-token-value", "got a value without a host"),
+    ],
+)
 @pytest.mark.parametrize("client_class", [SIEClient, SIEAsyncClient])
-def test_a_rejected_base_url_is_shown_without_its_userinfo(client_class: type[Any]) -> None:
-    with pytest.raises(ValueError, match=r"got 'ftp://\*\*\*@gateway\.test/'") as raised:
-        client_class("ftp://u:p@gateway.test/", api_key="")
-    assert "u:p" not in str(raised.value)
+def test_a_rejected_base_url_shows_only_its_scheme_host_and_port(
+    client_class: type[Any], base_url: str, shown: str
+) -> None:
+    with pytest.raises(ValueError, match="base_url must be an absolute") as raised:
+        client_class(base_url, api_key="")
+    message = str(raised.value)
+    assert message.endswith(shown)
+    for secret in ("u:p", "admin", "fake-secret", "token", "\r", "\n"):
+        assert secret not in message
 
 
 def _assert_credentials_absent(error: BaseException) -> None:
