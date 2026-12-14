@@ -5635,6 +5635,20 @@
             "default": null,
             "description": "Optional scoring instruction",
             "title": "Instruction"
+          },
+          "options": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Runtime options",
+            "title": "Options"
           }
         },
         "required": [

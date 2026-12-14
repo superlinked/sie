@@ -30,6 +30,12 @@ executable.
   `packages/sie_server/tests/api/test_generate_field_contract.py`, the gateway
   test `generate_fields_match_the_shared_fixture` in `openapi.rs` and both SDK
   request tests read it.
+- `score_request.json` and `extract_request.json` — the score and extract
+  requests as the server accepts them at runtime: the body fields, the
+  required ones and, for extract, the `params` fields.
+  `packages/sie_server/tests/test_score_extract_request_contract.py` checks
+  the runtime, both `openapi.json` documents and the matching cases of
+  `sdk_requests.json` against them.
 - `model_info.json` — the field set of one `/v1/models` entry, split into
   `typed` (an SDK `ModelInfo` MUST declare it) and `excluded` (an SDK MUST NOT
   declare it, with the reason recorded per key).

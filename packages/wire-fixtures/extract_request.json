@@ -1,0 +1,17 @@
+{
+  "_comment": [
+    "The extract request (`POST /v1/extract/{model}`) as the server accepts it at",
+    "runtime: the body fields, the required ones and the `params` fields.",
+    "Runtime source: packages/sie_server/src/sie_server/types/requests.py",
+    "(ExtractRequest, ExtractParams).",
+    "packages/sie_server/tests/test_score_extract_request_contract.py checks the",
+    "runtime, both openapi.json documents and the extract cases of",
+    "sdk_requests.json against this file."
+  ],
+  "path": "/v1/extract/{model}",
+  "fields": ["items", "params"],
+  "required": ["items"],
+  "params": {
+    "fields": ["labels", "output_schema", "instruction", "options"]
+  }
+}
