@@ -4355,7 +4355,9 @@
                   "float32",
                   "float16",
                   "int8",
-                  "binary"
+                  "uint8",
+                  "binary",
+                  "ubinary"
                 ],
                 "type": "string"
               },

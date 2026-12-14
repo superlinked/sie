@@ -14,6 +14,12 @@ import type { ImageInput, ImageWireFormat } from "./images.js";
 export type DType = "float32" | "float16" | "bfloat16" | "int8" | "uint8" | "binary" | "ubinary";
 
 /**
+ * The `outputDtype` values an encode request may ask for. Matches Python
+ * `OutputDType`: the server refuses `bfloat16` as an output dtype.
+ */
+export type OutputDType = "float32" | "float16" | "int8" | "uint8" | "binary" | "ubinary";
+
+/**
  * Output type options for encode operation.
  */
 export type OutputType = "dense" | "sparse" | "multivector";
@@ -1068,7 +1074,7 @@ export interface EncodeOptions {
   /** Whether this is a query (for asymmetric models) */
   isQuery?: boolean;
   /** Output dtype for quantization */
-  outputDtype?: DType;
+  outputDtype?: OutputDType;
   /**
    * Runtime options forwarded to the server as `params.options`: `profile` to
    * select a named model profile, or adapter options such as `muvera`, `smve`

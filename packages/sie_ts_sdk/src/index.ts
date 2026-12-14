@@ -109,6 +109,7 @@ export type {
   BatchRequestCounts,
   // Options
   DType,
+  OutputDType,
   OutputType,
   SIEClientOptions,
   EncodeOptions,

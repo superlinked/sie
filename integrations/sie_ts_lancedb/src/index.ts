@@ -26,9 +26,9 @@
  */
 
 import {
-  type DType,
   type EncodeOptions,
   type EncodeResult,
+  type OutputDType,
   SIEClient,
   type SIEClientOptions,
   type ScoreResult,
@@ -143,7 +143,7 @@ export class SIEEmbeddingFunction {
     const options: EncodeOptions = {
       outputTypes: ["dense"],
       instruction: this.instruction,
-      outputDtype: this.outputDtype as DType | undefined,
+      outputDtype: this.outputDtype as OutputDType | undefined,
     };
 
     const results = await this.client.encode(this.model, items, options);
@@ -165,7 +165,7 @@ export class SIEEmbeddingFunction {
     const options: EncodeOptions = {
       outputTypes: ["dense"],
       instruction: this.instruction,
-      outputDtype: this.outputDtype as DType | undefined,
+      outputDtype: this.outputDtype as OutputDType | undefined,
       isQuery: true,
     };
 

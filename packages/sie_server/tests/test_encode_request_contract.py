@@ -47,23 +47,7 @@ _SURFACE_ASPECTS: dict[str, tuple[str, ...]] = {
 }
 
 # (surface, aspect) -> (missing, not declared, reason)
-_KNOWN_DISAGREEMENTS: dict[tuple[str, str], tuple[list[str], list[str], str]] = {
-    ("server document", "output_dtype"): (
-        ["ubinary", "uint8"],
-        [],
-        "server openapi.json leaves out uint8 and ubinary, which the server accepts",
-    ),
-    ("gateway document", "output_dtype"): (
-        ["ubinary"],
-        [],
-        "gateway openapi.json leaves out ubinary, which the server accepts",
-    ),
-    ("TypeScript SDK types", "output_dtype"): (
-        [],
-        ["bfloat16"],
-        "TypeScript outputDtype adds bfloat16, which the server refuses",
-    ),
-}
+_KNOWN_DISAGREEMENTS: dict[tuple[str, str], tuple[list[str], list[str], str]] = {}
 
 
 def _declared(aspect: str) -> list[str]:

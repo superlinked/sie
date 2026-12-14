@@ -1993,6 +1993,18 @@
         "description": "An ``output_config`` with no fields, the only one accepted.",
         "type": "object"
       },
+      "EncodeOutputDtype": {
+        "description": "The `output_dtype` values an encode request may ask for. `ubinary` gives\nthe same packed bits as `binary`.",
+        "enum": [
+          "float32",
+          "float16",
+          "int8",
+          "uint8",
+          "binary",
+          "ubinary"
+        ],
+        "type": "string"
+      },
       "EncodeParams": {
         "properties": {
           "instruction": {
@@ -2008,7 +2020,7 @@
                 "type": "null"
               },
               {
-                "$ref": "#/components/schemas/OutputDtype"
+                "$ref": "#/components/schemas/EncodeOutputDtype"
               }
             ]
           },
