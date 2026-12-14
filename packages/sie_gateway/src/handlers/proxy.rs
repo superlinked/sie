@@ -54,10 +54,10 @@ use super::serving_disclosure::{
     UnansweredBeforeDeadline,
 };
 use super::worker_outcome::{
-    map_chat_finish_reason, COLD_START_RATE_LIMITED_ERROR_CODE, INPUT_TOO_LONG_ERROR_CODE,
-    LORA_LOADING_ERROR_CODE, MODEL_LOADING_ERROR_CODE, MODEL_LOADING_RETRY_AFTER,
-    PAYLOAD_TOO_LARGE_ERROR_CODE, QUEUE_FULL_ERROR_CODE, QUEUE_FULL_RETRY_AFTER,
-    RESOURCE_EXHAUSTED_ERROR_CODE, RESOURCE_EXHAUSTED_RETRY_AFTER,
+    map_chat_finish_reason, unary_client_error_code, unary_retryable_error_code,
+    unary_terminal_client_error, COLD_START_RATE_LIMITED_ERROR_CODE, INPUT_TOO_LONG_ERROR_CODE,
+    INVALID_INPUT_ERROR_CODE, MODEL_LOADING_ERROR_CODE, MODEL_LOADING_RETRY_AFTER,
+    PAYLOAD_TOO_LARGE_ERROR_CODE, QUEUE_FULL_RETRY_AFTER, RESOURCE_EXHAUSTED_RETRY_AFTER,
 };
 // Only the child test modules read these through `use super::*`.
 pub(crate) use super::worker_outcome::{
@@ -65,7 +65,10 @@ pub(crate) use super::worker_outcome::{
     worker_error_openai_type, worker_error_retry_after,
 };
 #[cfg(test)]
-use super::worker_outcome::{LORA_LOADING_RETRY_AFTER, RATE_LIMIT_EXCEEDED_RETRY_AFTER};
+use super::worker_outcome::{
+    LORA_LOADING_ERROR_CODE, LORA_LOADING_RETRY_AFTER, QUEUE_FULL_ERROR_CODE,
+    RATE_LIMIT_EXCEEDED_RETRY_AFTER, RESOURCE_EXHAUSTED_ERROR_CODE,
+};
 
 #[allow(unused_imports)]
 pub use crate::handlers::responses::responses_dispatch_inputs;
@@ -466,7 +469,6 @@ const GATEWAY_TIMEOUT_RETRY_AFTER: &str = RetryAfter::DEFAULT.gateway_timeout;
 /// The code a remote worker answers when its numerical admission check
 /// refuses an admitted item before calling the upstream.
 const INFERENCE_ERROR_ERROR_CODE: &str = "INFERENCE_ERROR";
-const INVALID_INPUT_ERROR_CODE: &str = "INVALID_INPUT";
 
 /// Fallback `max_tokens` applied to a chat-completions request that
 /// omits both `max_completion_tokens` and `max_tokens`.
@@ -5187,7 +5189,7 @@ async fn queue_mode_proxy(
             };
             return endpoint_error_response(
                 endpoint,
-                StatusCode::BAD_REQUEST,
+                worker_error_http_status(code),
                 err_code::INVALID_REQUEST,
                 oai_type::INVALID_REQUEST,
                 openai_code,
@@ -11185,21 +11187,12 @@ fn build_result_transport_failure_response(endpoint: &str) -> Response {
 /// Mixed batches go through the legacy ``all_items_failed`` 500 path so
 /// callers can inspect per-item codes; unanimous retryable batches get
 /// the dedicated 503 + ``Retry-After`` contract that the SDK already
-/// understands. The set of codes that count as retryable here mirrors
-/// the SDK's auto-retry table — see ``sie_sdk.client._shared``.
-fn retryable_error_code(code: &str) -> Option<&'static str> {
-    match code {
-        RESOURCE_EXHAUSTED_ERROR_CODE => Some(RESOURCE_EXHAUSTED_ERROR_CODE),
-        MODEL_LOADING_ERROR_CODE => Some(MODEL_LOADING_ERROR_CODE),
-        LORA_LOADING_ERROR_CODE => Some(LORA_LOADING_ERROR_CODE),
-        QUEUE_FULL_ERROR_CODE => Some(QUEUE_FULL_ERROR_CODE),
-        _ => None,
-    }
-}
-
+/// understands. The retryable codes are [`unary_retryable_error_code`]'s.
+/// The set of codes that count as retryable here mirrors the SDK's
+/// auto-retry table — see ``sie_sdk.client._shared``.
 fn unanimous_retryable_error_code(errors: &[&publisher::WorkResult]) -> Option<&'static str> {
     let first = errors.first()?.error_code.as_deref()?;
-    let canonical = retryable_error_code(first)?;
+    let canonical = unary_retryable_error_code(first)?;
     if errors
         .iter()
         .all(|r| r.error_code.as_deref() == Some(canonical))
@@ -11217,18 +11210,7 @@ fn unanimous_terminal_client_error(
     errors: &[&publisher::WorkResult],
 ) -> Option<(StatusCode, &'static str)> {
     let first = errors.first()?.error_code.as_deref()?;
-    let (status, canonical) = match first {
-        INVALID_INPUT_ERROR_CODE => (StatusCode::BAD_REQUEST, INVALID_INPUT_ERROR_CODE),
-        INPUT_TOO_LONG_ERROR_CODE => (StatusCode::BAD_REQUEST, INPUT_TOO_LONG_ERROR_CODE),
-        PAYLOAD_TOO_LARGE_ERROR_CODE => {
-            (StatusCode::PAYLOAD_TOO_LARGE, PAYLOAD_TOO_LARGE_ERROR_CODE)
-        }
-        COLD_START_RATE_LIMITED_ERROR_CODE => (
-            StatusCode::TOO_MANY_REQUESTS,
-            COLD_START_RATE_LIMITED_ERROR_CODE,
-        ),
-        _ => return None,
-    };
+    let (status, canonical) = unary_terminal_client_error(first)?;
     errors
         .iter()
         .all(|result| result.error_code.as_deref() == Some(canonical))
@@ -11259,11 +11241,7 @@ fn build_invalid_input_response(message: &str) -> Response {
 
 fn unanimous_client_error_code(errors: &[&publisher::WorkResult]) -> Option<&'static str> {
     let first = errors.first()?.error_code.as_deref()?;
-    let canonical = match first {
-        "invalid_request" => "invalid_request",
-        "unsupported_field" => "unsupported_field",
-        _ => return None,
-    };
+    let canonical = unary_client_error_code(first)?;
     if errors
         .iter()
         .all(|result| result.error_code.as_deref() == Some(first))
