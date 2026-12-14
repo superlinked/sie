@@ -81,7 +81,6 @@ from sie_sdk.types import (
     GenerateGrammar,
     GenerateImage,
     GenerateResult,
-    GenerationUsage,
     Item,
     JobResults,
     JobStatus,
@@ -91,7 +90,6 @@ from sie_sdk.types import (
     PoolInfo,
     PoolSpec,
     Recommendation,
-    RequestMetadata,
     ResponseInputItem,
     ResponseReasoning,
     ResponseResult,
@@ -107,6 +105,7 @@ from sie_sdk.types import (
 )
 
 from ._generate_body import build_generate_body
+from ._retry import next_oom_retry_delay, parse_generate_result
 from ._shared import (
     DEFAULT_LEASE_RENEWAL_INTERVAL_S,
     DEFAULT_PROVISION_TIMEOUT_S,
@@ -133,7 +132,6 @@ from ._shared import (
     RESOURCE_EXHAUSTED_MAX_RETRIES,
     SDK_VERSION_HEADER,
     SERVER_VERSION_HEADER,
-    _coerce_token_count,
     admission_retry_delay,
     attach_gateway_timing,
     attach_request_metadata,
@@ -143,9 +141,7 @@ from ._shared import (
     build_estimate_envelope,
     build_recommend_body,
     build_responses_body,
-    cached_prompt_tokens_from_usage,
     check_version_skew,
-    compute_oom_backoff,
     compute_retry_delay,
     convert_score_images_for_wire,
     copy_base_url_headers,
@@ -170,13 +166,11 @@ from ._shared import (
     raise_if_input_too_long,
     raise_if_model_load_failed,
     read_timeout_message,
-    reasoning_tokens_from_usage,
     request_matches_base_url_origin,
     resolve_api_key,
     resolve_base_url,
     resolve_timeouts,
     retry_after_or_default,
-    settled_charge_from_usage,
     sse_chunk_error,
     sse_headers,
     valid_stream_request_id,
@@ -194,7 +188,6 @@ from .errors import (
     PoolError,
     ProvisioningError,
     RequestError,
-    ResourceExhaustedError,
     ServerError,
     SIEConnectionError,
 )
@@ -268,67 +261,6 @@ _LAST_RETRY_COUNTS: contextvars.ContextVar[dict[int, int] | None] = contextvars.
 )
 
 
-def _parse_generate_result_async(
-    data: dict[str, Any],
-    *,
-    request: RequestMetadata | None = None,
-) -> GenerateResult:
-    """Build a :class:`GenerateResult` from the gateway's JSON envelope.
-
-    ``model`` and ``text`` are required strings; missing or null values are
-    surfaced as :class:`RequestError` so silent data loss does not look
-    like an empty completion.
-    """
-    model = data.get("model")
-    if not isinstance(model, str):
-        msg = f"Generate response missing string 'model' field: got {type(model).__name__}"
-        raise RequestError(msg, request=request)
-    text = data.get("text")
-    if not isinstance(text, str):
-        msg = f"Generate response missing string 'text' field: got {type(text).__name__}"
-        raise RequestError(msg, request=request)
-    result: GenerateResult = {
-        "model": model,
-        "text": text,
-    }
-    finish = data.get("finish_reason")
-    if isinstance(finish, str):
-        result["finish_reason"] = finish  # type: ignore[typeddict-item]
-    usage = data.get("usage")
-    if isinstance(usage, dict):
-        parsed_usage: GenerationUsage = {
-            "prompt_tokens": _coerce_token_count(usage.get("prompt_tokens")),
-            "completion_tokens": _coerce_token_count(usage.get("completion_tokens")),
-            "total_tokens": _coerce_token_count(usage.get("total_tokens")),
-        }
-        images = usage.get("images")
-        if isinstance(images, int) and not isinstance(images, bool) and 0 < images <= 2**32 - 1:
-            parsed_usage["images"] = images
-        cached = cached_prompt_tokens_from_usage(usage)
-        if cached is not None:
-            parsed_usage["prompt_tokens_details"] = {"cached_tokens": cached}
-        reasoning = reasoning_tokens_from_usage(usage)
-        if reasoning is not None:
-            parsed_usage["completion_tokens_details"] = {"reasoning_tokens": reasoning}
-        settled = settled_charge_from_usage(usage)
-        if settled is not None:
-            parsed_usage["credits_charged"], parsed_usage["rate_book_version"] = settled
-            credits_decimal = parse_credits_decimal(usage.get("credits_charged_decimal"))
-            if credits_decimal is not None:
-                parsed_usage["credits_charged_decimal"] = credits_decimal
-        result["usage"] = parsed_usage
-    attempt_id = data.get("attempt_id")
-    if isinstance(attempt_id, str):
-        result["attempt_id"] = attempt_id
-    ttft = data.get("ttft_ms")
-    if isinstance(ttft, (int, float)):
-        result["ttft_ms"] = float(ttft)
-    tpot = data.get("tpot_ms")
-    if isinstance(tpot, (int, float)):
-        result["tpot_ms"] = float(tpot)
-    return result
-
-
 async def _handle_oom_retry(
     response: _AioResponse,
     *,
@@ -342,61 +274,16 @@ async def _handle_oom_retry(
 
     Sleeps through one ``RESOURCE_EXHAUSTED`` retry and returns the next
     ``oom_retries`` counter, or raises ``ResourceExhaustedError`` when the
-    retry budget / ``provision_timeout_s`` budget is exhausted, *or* when
-    the next backoff would consume the rest of the budget without
-    leaving room for the retried request to run. The latter guard
-    surfaces sustained OOM as ``ResourceExhaustedError`` rather than
-    letting the outer loop's ``remaining <= 0`` branch raise
-    ``ProvisioningError`` and mask the root cause.
-
-    See ``sync._handle_oom_retry`` for full rationale.
+    retry or ``provision_timeout_s`` budget is exhausted. The decision is
+    :func:`next_oom_retry_delay`.
     """
-    elapsed = time.monotonic() - start_time
-    if oom_retries >= max_oom_retries or elapsed >= timeout:
-        msg = f"Server resource exhausted after {oom_retries} retry attempt(s) for model '{model}'"
-        raise ResourceExhaustedError(
-            msg,
-            model=model,
-            retries=oom_retries,
-            param=get_error_param(response),
-            request=parse_request_metadata(response.headers),
-            retry_after=get_retry_after(response),
-        )
-    retry_after = get_retry_after(response)
-    raw_delay = compute_oom_backoff(retry_after, oom_retries)
-    remaining = timeout - elapsed
-    if raw_delay >= remaining:
-        logger.warning(
-            "Server resource exhausted; remaining budget %.1fs < next backoff %.1fs (attempt %d/%d, elapsed: %.1fs, timeout: %.1fs)",
-            remaining,
-            raw_delay,
-            oom_retries + 1,
-            max_oom_retries,
-            elapsed,
-            timeout,
-        )
-        msg = f"Server resource exhausted after {oom_retries} retry attempt(s) for model '{model}'"
-        raise ResourceExhaustedError(
-            msg,
-            model=model,
-            retries=oom_retries,
-            param=get_error_param(response),
-            request=parse_request_metadata(response.headers),
-            retry_after=get_retry_after(response),
-        )
-    delay = raw_delay
-    # First retry surfaces at WARNING so a user with default log level
-    # can see "the SDK is retrying you" — without this they may spend
-    # hours debugging "slow inference" not realising auto-retry is in
-    # flight. Subsequent retries stay at INFO to avoid log spam at scale.
-    log_fn = logger.warning if oom_retries == 0 else logger.info
-    log_fn(
-        "Server resource exhausted, retrying in %.1fs (attempt %d/%d, elapsed: %.1fs, timeout: %.1fs)",
-        delay,
-        oom_retries + 1,
-        max_oom_retries,
-        elapsed,
-        timeout,
+    delay = next_oom_retry_delay(
+        response,
+        elapsed=time.monotonic() - start_time,
+        oom_retries=oom_retries,
+        max_oom_retries=max_oom_retries,
+        timeout=timeout,
+        model=model,
     )
     await asyncio.sleep(delay)
     return oom_retries + 1
@@ -2552,7 +2439,7 @@ class SIEAsyncClient:
         self._check_server_version(response)
 
         data = parse_terminal_json_object(response, owner="generate")
-        result = _parse_generate_result_async(data, request=parse_request_metadata(response.headers, data))
+        result = parse_generate_result(data, request=parse_request_metadata(response.headers, data))
         attach_request_metadata([result], response.headers, data)
         return result
 
