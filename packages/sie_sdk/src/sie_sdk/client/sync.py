@@ -1405,8 +1405,11 @@ class SIEClient:
                 now=datetime.now(timezone.utc),
             )
             if delay is not None:
-                self._record_retry()
+                if not ladder.count_after_wait:
+                    self._record_retry()
                 time.sleep(delay)
+                if ladder.count_after_wait:
+                    self._record_retry()
                 continue
 
             # Handle errors

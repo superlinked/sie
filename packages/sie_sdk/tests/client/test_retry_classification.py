@@ -570,6 +570,75 @@ async def test_async_retry_count_is_scoped_to_the_calling_task(stub: _StubServer
         assert client.last_retry_count == 0
 
 
+class _WaitInterrupted(BaseException):
+    """Raised from a patched sleep, as a cancellation or Ctrl-C would be."""
+
+
+class _InterruptedSleepTime:
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+    @staticmethod
+    def sleep(_seconds: float) -> None:
+        raise _WaitInterrupted
+
+
+class _InterruptedSleepAsyncio:
+    def __getattr__(self, name: str) -> Any:
+        return getattr(asyncio, name)
+
+    @staticmethod
+    async def sleep(_delay: float, result: Any = None) -> Any:
+        raise _WaitInterrupted
+
+
+# A RESOURCE_EXHAUSTED wait counts as a retry once it has finished. Every other
+# wait counts when it starts.
+_INTERRUPTED_WAIT_RETRY_COUNTS = [("resource_exhausted", 0), ("model_loading", 1)]
+
+
+@pytest.mark.parametrize(("case_name", "retry_count"), _INTERRUPTED_WAIT_RETRY_COUNTS)
+@pytest.mark.parametrize("operation", ["encode", "score", "extract", "generate"])
+def test_sync_interrupted_wait_is_counted_as_before(
+    stub: _StubServer, monkeypatch: pytest.MonkeyPatch, operation: str, case_name: str, retry_count: int
+) -> None:
+    monkeypatch.setattr(sync_module, "time", _InterruptedSleepTime())
+    stub.replies = [_fixture_reply(next(case for case in _RESPONSE_CASES if case["name"] == case_name))]
+    client = SIEClient(stub.url)
+    try:
+        with pytest.raises(_WaitInterrupted):
+            _call_sync(client, operation)
+        assert client.last_retry_count == retry_count
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize(("case_name", "retry_count"), _INTERRUPTED_WAIT_RETRY_COUNTS)
+@pytest.mark.parametrize("operation", ["encode", "score", "extract", "generate"])
+async def test_async_interrupted_wait_is_counted_as_before(
+    stub: _StubServer, monkeypatch: pytest.MonkeyPatch, operation: str, case_name: str, retry_count: int
+) -> None:
+    monkeypatch.setattr(async_module, "asyncio", _InterruptedSleepAsyncio())
+    stub.replies = [_fixture_reply(next(case for case in _RESPONSE_CASES if case["name"] == case_name))]
+    async with SIEAsyncClient(stub.url) as client:
+        with pytest.raises(_WaitInterrupted):
+            await _call_async(client, operation)
+        assert client.last_retry_count == retry_count
+
+
+@pytest.mark.parametrize("operation", ["encode", "score", "extract", "generate"])
+@pytest.mark.usefixtures("no_sleep")
+def test_sync_finished_resource_exhausted_wait_counts_once(stub: _StubServer, operation: str) -> None:
+    exhausted = _fixture_reply(next(case for case in _RESPONSE_CASES if case["name"] == "resource_exhausted"))
+    stub.replies = [exhausted, _success(operation)]
+    client = SIEClient(stub.url)
+    try:
+        _call_sync(client, operation)
+        assert client.last_retry_count == 1
+    finally:
+        client.close()
+
+
 def _sse_reply() -> _Reply:
     chunk = {"request_id": "r", "seq": 0, "text_delta": "ok", "done": True}
     return _Reply(200, f"data: {json.dumps(chunk)}\n\n".encode(), {"Content-Type": "text/event-stream"})

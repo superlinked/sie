@@ -193,6 +193,10 @@ class IdempotentRetryState:
     # The last wait was for capacity and may have used up the budget. The next
     # attempt is still sent, so that a refusal is raised with its own metadata.
     after_capacity_wait: bool = False
+    # The wait just decided is a RESOURCE_EXHAUSTED backoff. The caller counts
+    # it as a retry only once the wait has finished, so an interrupted wait
+    # does not count. Every other wait is counted before it starts.
+    count_after_wait: bool = False
 
 
 def next_idempotent_retry_delay(
@@ -218,6 +222,7 @@ def next_idempotent_retry_delay(
     measured against.
     """
     timeout = state.timeout
+    state.count_after_wait = False
     if response.status_code == HTTP_SERVICE_UNAVAILABLE:
         error_code = get_error_code(response)
         if error_code == PROVISIONING_ERROR_CODE:
@@ -279,6 +284,7 @@ def next_idempotent_retry_delay(
                 now=now,
             )
             state.oom_retries += 1
+            state.count_after_wait = True
             return delay
 
     # A rejection before any work was published: 429 RATE_LIMIT or a retryable
