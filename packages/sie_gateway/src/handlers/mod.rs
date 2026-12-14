@@ -20,3 +20,5 @@ pub(crate) mod test_support;
 
 pub(crate) mod lora;
 pub(crate) mod model_suggestions;
+pub(crate) mod retry_after;
+pub(crate) mod worker_outcome;

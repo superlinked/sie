@@ -48,10 +48,23 @@ use crate::middleware::auth::request_token_id;
 use super::model_suggestions::{
     not_found_hint, unknown_model_extra, unknown_model_message, NotFoundHint,
 };
+use super::retry_after::RetryAfter;
 use super::serving_disclosure::{
     remote_forbidden, DeferredFallbackFinish, FallbackAttempt, ServingDisclosure,
     UnansweredBeforeDeadline,
 };
+use super::worker_outcome::{
+    map_chat_finish_reason, COLD_START_RATE_LIMITED_ERROR_CODE, INPUT_TOO_LONG_ERROR_CODE,
+    LORA_LOADING_ERROR_CODE, MODEL_LOADING_ERROR_CODE, MODEL_LOADING_RETRY_AFTER,
+    PAYLOAD_TOO_LARGE_ERROR_CODE, QUEUE_FULL_ERROR_CODE, QUEUE_FULL_RETRY_AFTER,
+    RESOURCE_EXHAUSTED_ERROR_CODE, RESOURCE_EXHAUSTED_RETRY_AFTER,
+};
+// Only the child test modules read these through `use super::*`.
+pub(crate) use super::worker_outcome::{
+    worker_error_http_status, worker_error_openai_type, worker_error_retry_after,
+};
+#[cfg(test)]
+use super::worker_outcome::{LORA_LOADING_RETRY_AFTER, RATE_LIMIT_EXCEEDED_RETRY_AFTER};
 
 #[allow(unused_imports)]
 pub use crate::handlers::responses::responses_dispatch_inputs;
@@ -426,39 +439,6 @@ pub(crate) fn system_fingerprint(model: &str) -> String {
     format!("fp_{:016x}", xxhash_rust::xxh3::xxh3_64(input.as_bytes()))
 }
 
-/// The `Retry-After` hints (seconds, as the wire strings stamped directly onto
-/// retryable capacity responses) the gateway returns for each cold-load /
-/// provisioning condition. One typed home for what were six loose constants,
-/// and the seam a future PR populates from config to make these an operator
-/// dial without a rebuild (see #1574). The named `*_RETRY_AFTER` constants
-/// below are thin aliases over [`RetryAfter::DEFAULT`], so existing call sites
-/// are unchanged.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RetryAfter {
-    pub provisioning: &'static str,
-    pub backpressure: &'static str,
-    pub gateway_timeout: &'static str,
-    pub model_loading: &'static str,
-    pub resource_exhausted: &'static str,
-    pub lora_loading: &'static str,
-    pub queue_full: &'static str,
-}
-
-impl RetryAfter {
-    /// Compile-time defaults. `provisioning` is the longer pre-execution
-    /// capacity-miss hint (kept within the range common OpenAI SDKs honor);
-    /// the rest are short transient-retry hints.
-    pub const DEFAULT: RetryAfter = RetryAfter {
-        provisioning: "60",
-        backpressure: "5",
-        gateway_timeout: "5",
-        model_loading: "5",
-        resource_exhausted: "5",
-        lora_loading: "5",
-        queue_full: "5",
-    };
-}
-
 /// Provisioning is a retryable pre-execution capacity miss, not an accepted
 /// asynchronous job. Keep the Retry-After hint within the range common OpenAI
 /// SDKs honor directly.
@@ -479,45 +459,10 @@ const NATIVE_PROVISIONING_RETRY_AFTER_MAX_S: u64 = 300;
 const COMPATIBILITY_PROVISIONING_RETRY_AFTER_MAX_S: u64 = 60;
 const BACKPRESSURE_RETRY_AFTER: &str = RetryAfter::DEFAULT.backpressure;
 const GATEWAY_TIMEOUT_RETRY_AFTER: &str = RetryAfter::DEFAULT.gateway_timeout;
-const MODEL_LOADING_RETRY_AFTER: &str = RetryAfter::DEFAULT.model_loading;
-const MODEL_LOADING_ERROR_CODE: &str = "MODEL_LOADING";
-/// Sealed cold-start wake quota refused (#2426): the org exceeded its
-/// cold-starts-per-hour ceiling, so the dispatcher declined to buy a wake.
-/// A deliberate quota refusal, surfaced as 429 — terminal, and deliberately
-/// absent from the retryable lists: an hourly quota must not invite SDK
-/// auto-retry storms the way MODEL_LOADING's short Retry-After does.
-const COLD_START_RATE_LIMITED_ERROR_CODE: &str = "COLD_START_RATE_LIMITED";
-/// Server-side OOM recovery exhausted. Workers stamp this on
-/// ``WorkResult.error_code`` when the per-batch ``cache_clear → evict_lru
-/// → split_batch`` strategy still runs out of GPU memory; the gateway
-/// translates it into HTTP 503 + ``Retry-After`` so the SDK auto-retries
-/// with bounded exponential backoff. The worker is **not** marked
-/// unhealthy — it lost an allocation race, it isn't broken.
-const RESOURCE_EXHAUSTED_ERROR_CODE: &str = "RESOURCE_EXHAUSTED";
-const RESOURCE_EXHAUSTED_RETRY_AFTER: &str = RetryAfter::DEFAULT.resource_exhausted;
-/// Worker is loading a LoRA adapter on demand. The SDK retries this with
-/// the same ``provision_timeout_s`` budget it uses for ``MODEL_LOADING``;
-/// see ``sie_sdk.client._shared.LORA_LOADING_*``.
-const LORA_LOADING_ERROR_CODE: &str = "LORA_LOADING";
-const LORA_LOADING_RETRY_AFTER: &str = RetryAfter::DEFAULT.lora_loading;
-/// A worker could not serve the item now, for example because a remote
-/// profile's upstream is busy, unreachable or rate capped. Retryable, with the
-/// worker's ``retry_after_s`` when it gave one.
-const QUEUE_FULL_ERROR_CODE: &str = "QUEUE_FULL";
-const QUEUE_FULL_RETRY_AFTER: &str = RetryAfter::DEFAULT.queue_full;
-/// `Retry-After` for a `rate_limit_exceeded` worker error without a usable
-/// worker hint. A remote worker whose own rate or concurrency cap for its
-/// upstream is reached sends the limiter's wait instead.
-const RATE_LIMIT_EXCEEDED_RETRY_AFTER: &str = "1";
 /// The code a remote worker answers when its numerical admission check
 /// refuses an admitted item before calling the upstream.
 const INFERENCE_ERROR_ERROR_CODE: &str = "INFERENCE_ERROR";
 const INVALID_INPUT_ERROR_CODE: &str = "INVALID_INPUT";
-/// Worker-side input exceeds the model's context window (for example a label
-/// set that does not fit). Caller-fixable, so it maps to 400 like
-/// ``INVALID_INPUT``; see ``sie_server.adapters.errors.InputTooLongError``.
-const INPUT_TOO_LONG_ERROR_CODE: &str = "INPUT_TOO_LONG";
-const PAYLOAD_TOO_LARGE_ERROR_CODE: &str = err_code::PAYLOAD_TOO_LARGE;
 
 /// Fallback `max_tokens` applied to a chat-completions request that
 /// omits both `max_completion_tokens` and `max_tokens`.
@@ -6378,86 +6323,6 @@ pub(crate) async fn run_streaming_generate(
     })
 }
 
-/// HTTP status mapping for a worker-emitted terminal error code.
-///
-/// Shared between ``/v1/generate/{model}`` and ``/v1/chat/completions``
-/// so the wire status is identical regardless of which entrypoint
-/// surfaced the failure.
-pub(crate) fn worker_error_http_status(code: &str) -> StatusCode {
-    match code {
-        "invalid_request" | "unsupported_field" => StatusCode::BAD_REQUEST,
-        "context_exceeded" | INPUT_TOO_LONG_ERROR_CODE => StatusCode::BAD_REQUEST,
-        PAYLOAD_TOO_LARGE_ERROR_CODE => StatusCode::PAYLOAD_TOO_LARGE,
-        RESOURCE_EXHAUSTED_ERROR_CODE
-        | MODEL_LOADING_ERROR_CODE
-        | LORA_LOADING_ERROR_CODE
-        | QUEUE_FULL_ERROR_CODE => StatusCode::SERVICE_UNAVAILABLE,
-        MODEL_LOAD_FAILED_ERROR_CODE => StatusCode::BAD_GATEWAY,
-        "transport_failure" => StatusCode::SERVICE_UNAVAILABLE,
-        "cancelled" => StatusCode::REQUEST_TIMEOUT,
-        "rate_limit_exceeded" => StatusCode::TOO_MANY_REQUESTS,
-        COLD_START_RATE_LIMITED_ERROR_CODE => StatusCode::TOO_MANY_REQUESTS,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    }
-}
-
-/// OpenAI ``error.type`` mapping for a worker-emitted terminal error
-/// code. Pairs with :func:`worker_error_http_status`.
-pub(crate) fn worker_error_openai_type(code: &str) -> &'static str {
-    match code {
-        "invalid_request" | "unsupported_field" | PAYLOAD_TOO_LARGE_ERROR_CODE => {
-            oai_type::INVALID_REQUEST
-        }
-        "context_exceeded" | INPUT_TOO_LONG_ERROR_CODE => oai_type::CONTEXT_LENGTH_EXCEEDED,
-        "rate_limit_exceeded" => oai_type::RATE_LIMIT,
-        COLD_START_RATE_LIMITED_ERROR_CODE => oai_type::RATE_LIMIT,
-        _ => oai_type::SERVER_ERROR,
-    }
-}
-
-/// Retry semantics for a transient worker-emitted error code: the
-/// `Retry-After` header value (seconds, as a string) paired with the
-/// canonical SIE error code, or `None` when the code is not a known
-/// retryable signal.
-///
-/// Single source of truth shared by the streaming (OpenAI-envelope) and unary
-/// (SIE-native [`build_retryable_error_response`]) paths — the two surfaces
-/// render the error body differently but agree on the retry semantics. Pairs
-/// with [`worker_error_http_status`] / [`worker_error_openai_type`].
-pub(crate) fn worker_error_retry_after(
-    code: &str,
-    worker_retry_after_s: Option<u16>,
-) -> Option<(String, &'static str)> {
-    let worker_hint = || {
-        worker_retry_after_s
-            .filter(|value| (1..=60).contains(value))
-            .map(|value| value.to_string())
-    };
-    match code {
-        RESOURCE_EXHAUSTED_ERROR_CODE => Some((
-            worker_hint().unwrap_or_else(|| RESOURCE_EXHAUSTED_RETRY_AFTER.to_string()),
-            RESOURCE_EXHAUSTED_ERROR_CODE,
-        )),
-        QUEUE_FULL_ERROR_CODE => Some((
-            worker_hint().unwrap_or_else(|| QUEUE_FULL_RETRY_AFTER.to_string()),
-            QUEUE_FULL_ERROR_CODE,
-        )),
-        MODEL_LOADING_ERROR_CODE => Some((
-            worker_hint().unwrap_or_else(|| MODEL_LOADING_RETRY_AFTER.to_string()),
-            MODEL_LOADING_ERROR_CODE,
-        )),
-        LORA_LOADING_ERROR_CODE => Some((
-            worker_hint().unwrap_or_else(|| LORA_LOADING_RETRY_AFTER.to_string()),
-            LORA_LOADING_ERROR_CODE,
-        )),
-        oai_code::RATE_LIMIT_EXCEEDED => Some((
-            worker_hint().unwrap_or_else(|| RATE_LIMIT_EXCEEDED_RETRY_AFTER.to_string()),
-            err_code::RATE_LIMIT,
-        )),
-        _ => None,
-    }
-}
-
 /// Build the OpenAI-envelope error response for one of the
 /// :class:`StreamingDriverErr` variants. Used by both
 /// ``proxy_generate`` (via :func:`queue_mode_streaming_generate`) and
@@ -8943,36 +8808,6 @@ fn build_chat_completion_body(
         "usage": usage
     });
     Ok(serde_json::to_vec(&body).unwrap_or_default())
-}
-
-/// Map a SIE-native ``finish_reason`` onto the OpenAI vocabulary.
-///
-/// SIE-native values include ``stop``, ``length``, ``error``,
-/// ``cancelled``. OpenAI accepts ``stop`` | ``length`` | ``tool_calls``
-/// | ``content_filter`` | ``function_call``. Unknown SIE values map to
-/// ``stop`` so SDKs that strictly validate the enum still parse the
-/// response.
-fn map_chat_finish_reason(sie: &str) -> &'static str {
-    match sie {
-        "length" => "length",
-        // ``tool_calls`` is a first-class OpenAI finish reason emitted
-        // when the model produced a tool-call delta stream; pass it
-        // through unchanged so SDKs route to their function-calling
-        // branch.
-        "tool_calls" => "tool_calls",
-        // ``content_filter`` and ``function_call`` are valid OpenAI
-        // finish reasons the worker can emit (see
-        // ``queue::streaming::is_known_finish_reason``). Pass them
-        // through so a safety-stopped completion is not silently
-        // reported as a clean ``stop``.
-        "content_filter" => "content_filter",
-        "function_call" => "function_call",
-        // ``stop``, ``cancelled``, ``error`` all collapse to ``stop`` —
-        // OpenAI does not have a distinct error/cancelled finish
-        // reason on the success body; non-success outcomes never reach
-        // this branch.
-        _ => "stop",
-    }
 }
 
 /// Resolve a request's ``model`` string into the canonical model id + its
