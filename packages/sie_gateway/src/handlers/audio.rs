@@ -776,7 +776,7 @@ fn translation_fault(stage: &'static str, message: &str) -> Response {
 mod tests {
     use super::*;
     use crate::handlers::test_support::{
-        add_reentry_headers, assert_inner_request_headers, with_proxy_audit, Caller, CallerOnly,
+        add_reentry_headers, assert_inner_request_headers, with_inner_requests, Caller, CallerOnly,
         TestGateway, HYBRID_EXTRACT_MODEL, LOCAL_LANE, REMOTE_LANE,
     };
 
@@ -1380,13 +1380,13 @@ mod tests {
         let gateway = served_transcription_gateway().await;
         let mut request = transcription_request();
         add_reentry_headers(request.headers_mut());
-        let (response, audit) = with_proxy_audit(proxy_openai_transcription(
+        let (response, inner) = with_inner_requests(proxy_openai_transcription(
             State(Arc::clone(&gateway.state)),
             request,
         ))
         .await;
         assert_eq!(response.status(), StatusCode::OK);
-        assert_inner_request_headers(&audit);
+        assert_inner_request_headers(&inner);
     }
 
     #[tokio::test]

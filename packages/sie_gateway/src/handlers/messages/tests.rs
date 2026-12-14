@@ -21,7 +21,7 @@ use super::stream::{stream_body, FrameParser, StreamMachine};
 use super::{messages_dispatch_inputs, proxy_messages};
 use crate::handlers::proxy::{chat_completions_dispatch_inputs, proxy_chat};
 use crate::handlers::test_support::{
-    add_reentry_headers, assert_inner_request_headers, with_proxy_audit, Caller, CallerOnly,
+    add_reentry_headers, assert_inner_request_headers, with_inner_requests, Caller, CallerOnly,
     TestGateway, HYBRID_GENERATE_MODEL, LOCAL_LANE,
 };
 
@@ -1367,10 +1367,10 @@ async fn the_inner_request_carries_only_allowlisted_headers() {
     let gateway = chat_gateway(&[HYBRID_GENERATE_MODEL], &["acme/chat"]).await;
     let mut request = short_message();
     add_reentry_headers(request.headers_mut());
-    let (response, audit) =
-        with_proxy_audit(proxy_messages(State(Arc::clone(&gateway.state)), request)).await;
+    let (response, inner) =
+        with_inner_requests(proxy_messages(State(Arc::clone(&gateway.state)), request)).await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_inner_request_headers(&audit);
+    assert_inner_request_headers(&inner);
 }
 
 #[tokio::test]

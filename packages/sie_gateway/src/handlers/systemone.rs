@@ -1157,7 +1157,7 @@ mod tests {
     }
 
     use crate::handlers::test_support::{
-        add_reentry_headers, assert_inner_request_headers, with_proxy_audit, Caller, CallerOnly,
+        add_reentry_headers, assert_inner_request_headers, with_inner_requests, Caller, CallerOnly,
         TestGateway, LOCAL_DECISION_MODEL, LOCAL_ENCODE_MODEL, LOCAL_LANE,
     };
 
@@ -1527,10 +1527,10 @@ profiles:
         let gateway = served_systemone_gateway().await;
         let mut request = noul_request();
         add_reentry_headers(request.headers_mut());
-        let (response, audit) =
-            with_proxy_audit(proxy_systemone(State(Arc::clone(&gateway.state)), request)).await;
+        let (response, inner) =
+            with_inner_requests(proxy_systemone(State(Arc::clone(&gateway.state)), request)).await;
         assert_eq!(response.status(), StatusCode::OK);
-        assert_inner_request_headers(&audit);
+        assert_inner_request_headers(&inner);
     }
 
     #[tokio::test]

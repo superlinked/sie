@@ -20,7 +20,7 @@ use crate::handlers::proxy::{
     chat_completions_dispatch_inputs, compat_request_body_limit, responses_dispatch_inputs,
 };
 use crate::handlers::test_support::{
-    add_reentry_headers, assert_inner_request_headers, with_proxy_audit, Caller, CallerOnly,
+    add_reentry_headers, assert_inner_request_headers, with_inner_requests, Caller, CallerOnly,
     TestGateway, HYBRID_GENERATE_MODEL, LOCAL_LANE,
 };
 
@@ -1183,10 +1183,10 @@ async fn the_inner_request_carries_only_allowlisted_headers() {
     let gateway = chat_gateway(&[HYBRID_GENERATE_MODEL], &["acme/chat"]).await;
     let mut request = short_response();
     add_reentry_headers(request.headers_mut());
-    let (response, audit) =
-        with_proxy_audit(proxy_responses(State(Arc::clone(&gateway.state)), request)).await;
+    let (response, inner) =
+        with_inner_requests(proxy_responses(State(Arc::clone(&gateway.state)), request)).await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_inner_request_headers(&audit);
+    assert_inner_request_headers(&inner);
 }
 
 #[tokio::test]

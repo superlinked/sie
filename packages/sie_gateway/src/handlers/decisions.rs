@@ -2983,7 +2983,7 @@ profiles:
     #[tokio::test]
     async fn the_inner_request_carries_only_allowlisted_headers() {
         use crate::handlers::test_support::{
-            add_reentry_headers, assert_inner_request_headers, with_proxy_audit,
+            add_reentry_headers, assert_inner_request_headers, with_inner_requests,
         };
         let gateway = TestGateway::new(&[LOCAL_DECISION_MODEL]).await;
         gateway
@@ -2994,9 +2994,9 @@ profiles:
             .return_extract_data(json!({"question_0": {"type": "noul", "noul": 0.5}}));
         let mut call = request(predicate_request());
         add_reentry_headers(call.headers_mut());
-        let (response, audit) =
-            with_proxy_audit(proxy_decisions(State(Arc::clone(&gateway.state)), call)).await;
+        let (response, inner) =
+            with_inner_requests(proxy_decisions(State(Arc::clone(&gateway.state)), call)).await;
         assert_eq!(response.status(), StatusCode::OK);
-        assert_inner_request_headers(&audit);
+        assert_inner_request_headers(&inner);
     }
 }

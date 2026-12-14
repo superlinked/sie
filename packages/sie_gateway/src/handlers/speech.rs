@@ -615,7 +615,7 @@ fn speech_fault(stage: &'static str, message: &str) -> Response {
 mod tests {
     use super::*;
     use crate::handlers::test_support::{
-        add_reentry_headers, assert_inner_request_headers, with_proxy_audit, Caller, CallerOnly,
+        add_reentry_headers, assert_inner_request_headers, with_inner_requests, Caller, CallerOnly,
         TestGateway, LOCAL_LANE,
     };
 
@@ -1106,13 +1106,13 @@ profiles:
         let gateway = served_gateway(speech_data(&wav(&samples(), 16))).await;
         let mut request = speech_request();
         add_reentry_headers(request.headers_mut());
-        let (response, audit) = with_proxy_audit(proxy_openai_speech(
+        let (response, inner) = with_inner_requests(proxy_openai_speech(
             State(Arc::clone(&gateway.state)),
             request,
         ))
         .await;
         assert_eq!(response.status(), StatusCode::OK);
-        assert_inner_request_headers(&audit);
+        assert_inner_request_headers(&inner);
     }
 
     #[tokio::test]
