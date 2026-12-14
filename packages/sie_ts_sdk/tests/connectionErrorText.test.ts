@@ -110,8 +110,19 @@ describe("connection error text", () => {
     ["ftp://u:p@gateway.test/", 'Invalid baseUrl "ftp://gateway.test":'],
     ["htps://gateway.test/v1?token=fake-token-value", 'Invalid baseUrl "htps://gateway.test":'],
     ["ftp://gateway.test:2121/\u001b[2J", 'Invalid baseUrl "ftp://gateway.test:2121":'],
-    ["admin:fake-secret@localhost:8080", "Invalid baseUrl without a host:"],
-    ["u:p@gateway.test/?token=fake-token-value", "Invalid baseUrl without a host:"],
+    ["htps://gateway.test/?api_key=fake-key-value", 'Invalid baseUrl "htps://gateway.test":'],
+    ["ftp://gateway.test/#fake-fragment", 'Invalid baseUrl "ftp://gateway.test":'],
+    ["ftp://u%3Afake:s%40cret@gateway.test/", 'Invalid baseUrl "ftp://gateway.test":'],
+    ["ftp://[::1]:2121/", 'Invalid baseUrl "ftp://[::1]:2121":'],
+    // Characters that NFKC normalization turns into "@" or "/" stay in the userinfo.
+    ["ftp://u:fake\uff20secret@gateway.test/", 'Invalid baseUrl "ftp://gateway.test":'],
+    ["ftp://u:fake\u2100secret@gateway.test/", 'Invalid baseUrl "ftp://gateway.test":'],
+    ["admin:fake-secret@localhost:8080", "Invalid baseUrl (not shown):"],
+    ["u:p@gateway.test/?token=fake-token-value", "Invalid baseUrl (not shown):"],
+    // The host and port are part of a password with an unencoded "/".
+    ["https://admin:12345/fake@gateway.test", "Invalid baseUrl (not shown):"],
+    ["https://u:fake-pa/ss@gateway.test", "Invalid baseUrl (not shown):"],
+    ["http://[::1/fake", "Invalid baseUrl (not shown):"],
   ])("shows only the scheme, host and port of a rejected baseUrl %s", (baseUrl, shown) => {
     let message = "";
     try {
@@ -120,7 +131,7 @@ describe("connection error text", () => {
       message = (caught as TypeError).message;
     }
     expect(message.startsWith(shown)).toBe(true);
-    for (const secret of ["u:p", "admin", "fake-secret", "token", "\u001b"]) {
+    for (const secret of ["u:p", "u%3A", "admin", "12345", "fake", "token", "\u001b"]) {
       expect(message).not.toContain(secret);
     }
   });
@@ -130,7 +141,7 @@ describe("connection error text", () => {
     const client = new SIEClient("http://localhost:8080");
 
     const error = await client
-      .createPool("p\r\nforged", { l4: 1 })
+      .createPool("p\r\n\u0085\u2028forged", { l4: 1 })
       .catch((caught: unknown) => caught);
 
     expect((error as PoolError).message).toBe("Failed to create pool 'pforged' (Error)");
@@ -145,7 +156,7 @@ describe("connection error text", () => {
           status: 200,
           headers: {
             "Content-Type": "application/json",
-            "X-SIE-Server-Version": "99.0.0\u001b[2J",
+            "X-SIE-Server-Version": "99.0.0\u001b[2J\u0085",
           },
         },
       ),
@@ -156,7 +167,10 @@ describe("connection error text", () => {
 
     const lines = warn.mock.calls.map(([line]) => String(line));
     expect(lines.some((line) => line.includes("server 99.0.0[2J."))).toBe(true);
-    for (const line of lines) expect(line).not.toContain("\u001b");
+    for (const line of lines) {
+      expect(line).not.toContain("\u001b");
+      expect(line).not.toContain("\u0085");
+    }
   });
 
   it("strips control characters from a job id in its warnings", async () => {
@@ -175,12 +189,15 @@ describe("connection error text", () => {
       .mockResolvedValueOnce(new Response(new Uint8Array([0xc1]), { status: 200 }));
     const client = new SIEClient("http://localhost:8080");
 
-    await client.jobs.results("job-1\u001b[2J");
+    await client.jobs.results("job-1\u001b[2J\u2029");
 
     const lines = warn.mock.calls.map(([line]) => String(line));
     expect(lines.some((line) => line.includes("job job-1[2J chunk (seq=0)"))).toBe(true);
     expect(lines.some((line) => line.includes("job job-1[2J results are incomplete"))).toBe(true);
-    for (const line of lines) expect(line).not.toContain("\u001b");
+    for (const line of lines) {
+      expect(line).not.toContain("\u001b");
+      expect(line).not.toContain("\u2029");
+    }
   });
 
   it("does not quote a payload-store ref it cannot read", async () => {
@@ -315,6 +332,47 @@ function isErrorValue(node: ts.Expression, depth = 0): boolean {
   return ERROR_NAMES.has(name);
 }
 
+/** The initializer of the variable `node` names, resolved through the enclosing scopes. */
+function initializerOf(node: ts.Identifier): ts.Expression | undefined {
+  for (let scope: ts.Node | undefined = node.parent; scope; scope = scope.parent) {
+    const decl = declarationIn(scope, node.text);
+    if (decl) return ts.isVariableDeclaration(decl) ? decl.initializer : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Whether `node` evaluates to text that holds a raw URL, through a template, a
+ * concatenation, a call on it or a variable assigned from one.
+ */
+function carriesUrl(node: ts.Expression, depth = 0): boolean {
+  const expr = unwrap(node);
+  if (depth > 8) return false;
+  if (isUrlName(expr)) return true;
+  if (ts.isIdentifier(expr)) {
+    const initializer = initializerOf(expr);
+    return initializer !== undefined && carriesUrl(initializer, depth + 1);
+  }
+  if (ts.isTemplateExpression(expr)) {
+    return expr.templateSpans.some((span) => carriesUrl(span.expression, depth + 1));
+  }
+  if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    return carriesUrl(expr.left, depth + 1) || carriesUrl(expr.right, depth + 1);
+  }
+  if (ts.isConditionalExpression(expr)) {
+    return carriesUrl(expr.whenTrue, depth + 1) || carriesUrl(expr.whenFalse, depth + 1);
+  }
+  if (ts.isPropertyAccessExpression(expr)) return carriesUrl(expr.expression, depth + 1);
+  if (ts.isCallExpression(expr)) {
+    if (ts.isIdentifier(expr.expression) && SANITISERS.has(expr.expression.text)) return false;
+    return (
+      carriesUrl(expr.expression, depth + 1) ||
+      expr.arguments.some((arg) => carriesUrl(arg, depth + 1))
+    );
+  }
+  return false;
+}
+
 function isUrlName(node: ts.Expression): boolean {
   const expr = unwrap(node);
   if (ts.isIdentifier(expr)) return URL_NAMES.has(expr.text);
@@ -347,11 +405,14 @@ function isStringConcatenation(node: ts.Node): node is ts.BinaryExpression {
 
 function sinks(node: ts.Node): Array<[ts.Expression, SinkKind, boolean]> {
   if (ts.isTemplateExpression(node)) {
-    // A URL may open a template that builds a request URL, never appear inside text.
+    // A URL may open a template that builds a request URL, whose text has no
+    // whitespace. It never appears inside a message.
+    const buildsUrl =
+      node.head.text === "" && node.templateSpans.every((span) => !/\s/.test(span.literal.text));
     return node.templateSpans.map((span, index) => [
       span.expression,
       "text",
-      index === 0 && node.head.text === "",
+      index === 0 && buildsUrl,
     ]);
   }
   if (isStringConcatenation(node))
@@ -418,6 +479,7 @@ function leaksIn(
     }
     if (ts.isIdentifier(expr)) {
       if (isErrorValue(expr)) found.add(errorRule);
+      else if (!urlAllowed && carriesUrl(expr)) found.add("raw URL");
       return;
     }
     ts.forEachChild(expr, visit);
@@ -495,6 +557,17 @@ describe("source sweep", () => {
     ["ref", "throw new RequestError(`cannot read ${JSON.stringify(ref)}`);", "raw URL"],
     ["url", 'throw new TypeError(`Invalid baseUrl "${url}"`);', "raw URL"],
     ["base URL", "console.warn(`connecting to ${this.baseUrl}`);", "raw URL"],
+    ["URL opening a message", "throw new TypeError(`${url} is not a valid baseUrl`);", "raw URL"],
+    [
+      "URL assigned and thrown later",
+      "const shown = `${baseUrl}`; throw new TypeError(`Invalid baseUrl ${shown}`);",
+      "raw URL",
+    ],
+    [
+      "URL message assigned and thrown later",
+      "const message = `${url}`.trim(); throw new TypeError(message);",
+      "raw URL",
+    ],
     ["console argument", 'console.warn("request failed", error);', "console argument"],
     ["bare console argument", "console.warn(error);", "console argument"],
     ["ex", 'try { run(); } catch (ex) { console.warn("failed", ex); }', "console argument"],
@@ -515,6 +588,7 @@ describe("source sweep", () => {
       'function g(record: R) { const error = record.error; return new SIEStreamError(error?.message ?? "x"); }',
       "function h(value: unknown) { throw new X(`not a number: ${JSON.stringify(value)}`); }",
       'const resolved = new URL(location, `${baseUrl.replace(/\\/$/, "")}/`);',
+      "const target = `${this.baseUrl}${path}`; console.warn(`retrying ${urlOriginForLogging(target)}`);",
     ].join("\n");
     expect(leaks(clean)).toEqual([]);
   });

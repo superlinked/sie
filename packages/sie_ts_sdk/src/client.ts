@@ -722,14 +722,7 @@ function extractResponseEventError(event: ResponseStreamEvent): SIEStreamError |
  * cannot be parsed, so a malformed value never leaks verbatim.
  */
 function urlOriginForLogging(url: string): string {
-  try {
-    const parsed = new URL(url);
-    // `parsed.host` is host[:port]; `parsed.origin` would work for http(s)
-    // but is "null" for opaque origins, so build it explicitly.
-    return `${parsed.protocol}//${parsed.host}`;
-  } catch {
-    return "<redacted-url>";
-  }
+  return urlOriginForMessage(url) || "<redacted-url>";
 }
 
 /**
@@ -738,7 +731,10 @@ function urlOriginForLogging(url: string): string {
  *
  * Userinfo, path, query and fragment never appear, and control characters
  * are removed. A value without `//`, such as `admin:secret@host:8080`, has no
- * host and shows nothing, because its "scheme" may be a user name.
+ * host and shows nothing, because its "scheme" may be a user name. A value
+ * with `@` after its host, such as `https://admin:12345/x@host` (a password
+ * with an unencoded `/`), shows nothing either, because its "host" and "port"
+ * may be part of the userinfo.
  *
  * The SDK never puts a caught error's own `message` into its messages or
  * warnings. fetch quotes an invalid header value (credential included) and
@@ -753,16 +749,26 @@ function urlOriginForMessage(url: string): string {
   } catch {
     return "";
   }
-  if (!parsed.host) return "";
+  if (!parsed.host || hasAtAfterHost(parsed)) return "";
+  // `parsed.host` is host[:port], IPv6 in brackets. `parsed.origin` is "null"
+  // for a scheme other than http(s), so the origin is built explicitly.
   return safeLabel(`${parsed.protocol}//${parsed.host}`);
 }
 
-/** `value` without control characters, for a name or id in a message. */
+/** Whether `@` appears in the path, query or fragment, so the host may be userinfo. */
+function hasAtAfterHost(parsed: URL): boolean {
+  return `${parsed.pathname}${parsed.search}${parsed.hash}`.includes("@");
+}
+
+/**
+ * `value` without C0 and C1 control characters or the Unicode line and
+ * paragraph separators, for a name or id in a message or warning.
+ */
 function safeLabel(value: string): string {
   return [...value]
     .filter((character) => {
       const code = character.charCodeAt(0);
-      return code >= 0x20 && code !== 0x7f;
+      return code >= 0x20 && !(code >= 0x7f && code <= 0x9f) && code !== 0x2028 && code !== 0x2029;
     })
     .join("");
 }
@@ -1034,11 +1040,12 @@ export class SIEClient {
       !parsed ||
       (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
       !parsed.hostname ||
-      !hasRealAuthority
+      !hasRealAuthority ||
+      hasAtAfterHost(parsed)
     ) {
       const shown = urlOriginForMessage(url);
       throw new TypeError(
-        `Invalid baseUrl ${shown ? `"${shown}"` : "without a host"}: must be an absolute http(s) URL with a host, e.g. "http://localhost:8080".`,
+        `Invalid baseUrl ${shown ? `"${shown}"` : "(not shown)"}: must be an absolute http(s) URL with a host, e.g. "http://localhost:8080".`,
       );
     }
     // Remove trailing slashes, without a regex: `/\/+$/` backtracks
