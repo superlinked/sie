@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import importlib
+import inspect
 from pathlib import Path
 
 import pytest
@@ -72,49 +73,144 @@ def test_the_shared_rule_keeps_float32_off_the_declared_devices(
     assert BaseAdapter._resolve_dtype(_probe(cls, device, precision)) == expected
 
 
-# The dtype each adapter served before its own body was removed, on CPU, MPS and CUDA.
-_ON_CUDA_ONLY = ("float32", "float32", "half")
-_OFF_CPU_ONLY = ("float32", "half", "half")
-_EVERYWHERE = ("half", "half", "half")
-_SERVED = {
-    "clip:CLIPAdapter": _ON_CUDA_ONLY,
-    "colbert:ColBERTAdapter": _ON_CUDA_ONLY,
-    "colpali:ColPaliAdapter": _ON_CUDA_ONLY,
-    "colqwen2:ColQwen2Adapter": _ON_CUDA_ONLY,
-    "colqwen3:ColQwen3Adapter": _ON_CUDA_ONLY,
-    "colsmol:ColSmolAdapter": _ON_CUDA_ONLY,
-    "donut:DonutAdapter": _ON_CUDA_ONLY,
-    "florence2:Florence2Adapter": _ON_CUDA_ONLY,
-    "granite_speech.adapter:GraniteSpeechAdapter": _ON_CUDA_ONLY,
-    "grounding_dino.adapter:GroundingDINOAdapter": _ON_CUDA_ONLY,
-    "nemo_colembed:NemoColEmbedAdapter": _ON_CUDA_ONLY,
-    "owlv2.adapter:Owlv2Adapter": _ON_CUDA_ONLY,
-    "parakeet.adapter:ParakeetTDTAdapter": _ON_CUDA_ONLY,
-    "qwen3_vl_embedding:Qwen3VLEmbeddingAdapter": _ON_CUDA_ONLY,
-    "qwen3_vl_reranker.adapter:Qwen3VLRerankerAdapter": _ON_CUDA_ONLY,
-    "sam3.adapter:Sam3Adapter": _ON_CUDA_ONLY,
-    "siglip.adapter:SiglipAdapter": _ON_CUDA_ONLY,
-    "whisper.adapter:WhisperAdapter": _ON_CUDA_ONLY,
-    "gte_sparse_flash:GTESparseFlashAdapter": _OFF_CPU_ONLY,
-    "nli_classification_flash:NLIClassificationFlashAdapter": _OFF_CPU_ONLY,
-    "sequence_classification.adapter:SequenceClassificationAdapter": _OFF_CPU_ONLY,
-    "xlm_roberta_flash:XLMRobertaFlashAdapter": _OFF_CPU_ONLY,
-    "colbert_modernbert_flash.adapter:ColBERTModernBERTFlashAdapter": _EVERYWHERE,
-    "colbert_rotary_flash:ColBERTRotaryFlashAdapter": _EVERYWHERE,
-    "jina_flash_cross_encoder:JinaFlashCrossEncoderAdapter": _EVERYWHERE,
-    "modernbert_flash_cross_encoder:ModernBertFlashCrossEncoderAdapter": _EVERYWHERE,
-    "qwen2_flash:Qwen2FlashAdapter": _EVERYWHERE,
-    "qwen2_flash_cross_encoder.adapter:Qwen2FlashCrossEncoderAdapter": _EVERYWHERE,
-    "splade_flash.adapter:SPLADEFlashAdapter": _EVERYWHERE,
+F16, BF16, F32 = torch.float16, torch.bfloat16, torch.float32
+RAISES = ValueError
+_DEVICES = ("cpu", "mps", "cuda:0")
+_PRECISIONS = ("float16", "bfloat16", "float32")
+
+# What ``_resolve_dtype`` returned on main before the overrides were removed, for every adapter
+# class that has it. Each row is (cpu, mps, cuda:0), each of those is (float16, bfloat16, float32)
+# as the profile's precision. Recorded from the old per-adapter code. Do not regenerate it from
+# the current code: a change here is a change in the precision a model is served in.
+_PINNED = {
+    "_base_adapter:BaseAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "_flash_base:FlashBaseAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "bert_flash:BertFlashAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "bert_flash_cross_encoder:BertFlashCrossEncoderAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "bge_m3:BGEM3Adapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "bge_m3_flag:BGEM3FlagAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "bge_m3_flash:BGEM3FlashAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "clip:CLIPAdapter": ((F32, F32, F32), (F32, F32, F32), (F16, BF16, F32)),
+    "colbert:ColBERTAdapter": ((F32, F32, F32), (F32, F32, F32), (F16, BF16, F32)),
+    "colbert_modernbert_flash.adapter:ColBERTModernBERTFlashAdapter": (
+        (F16, BF16, F32),
+        (F16, BF16, F32),
+        (F16, BF16, F32),
+    ),
+    "colbert_rotary_flash:ColBERTRotaryFlashAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "colpali:ColPaliAdapter": ((F32, F32, F32), (F32, F32, F32), (F16, BF16, F32)),
+    "colqwen2:ColQwen2Adapter": ((F32, F32, F32), (F32, F32, F32), (F16, BF16, F32)),
+    "colqwen3:ColQwen3Adapter": ((F32, F32, F32), (F32, F32, F32), (F16, BF16, F32)),
+    "colsmol:ColSmolAdapter": ((F32, F32, F32), (F32, F32, F32), (F16, BF16, F32)),
+    "cross_encoder.runtime_lora:CrossEncoderLoraAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "cross_encoder:CrossEncoderAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "decision.base:DecisionBatchAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "decision.qwen:QwenDecisionAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "decision.qwen_label_token:QwenLabelTokenAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "decision_lora.adapter:DecisionLoraAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "docling.adapter:DoclingAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "donut:DonutAdapter": ((F32, F32, F32), (F32, F32, F32), (F16, BF16, F32)),
+    "embedding_gemma2.adapter:EmbeddingGemma2Adapter": ((F32, F32, F32), (F32, F32, F32), (BF16, BF16, F32)),
+    "fake.adapter:FakeAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "florence2:Florence2Adapter": ((F32, F32, F32), (F32, F32, F32), (F16, BF16, F32)),
+    "gliclass.runtime_lora:GLiClassLoraAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "gliclass:GLiClassAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "gliformer.adapter:GLiFormerAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "gliner2.adapter:GLiNER2Adapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "gliner2.classification:GLiNER2ClassificationAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "gliner2.decide:GLiNER2DecideAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "gliner2.decide_lora:GLiNER2DecideLoraAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "gliner2.entities:GLiNER2EntitiesAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "gliner2.entity_lora:GLiNER2EntityLoraAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "gliner:GLiNERAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "gliner_bi:GLiNERBiAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "gliner_union.adapter:GLiNERUnionAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "glirel:GLiRELAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "glm_ocr:GlmOcrAdapter": ((F32, F32, F32), (F32, F32, F32), (RAISES, BF16, F32)),
+    "granite_speech.adapter:GraniteSpeechAdapter": ((F32, F32, F32), (F32, F32, F32), (F16, BF16, F32)),
+    "grounding_dino.adapter:GroundingDINOAdapter": ((F32, F32, F32), (F32, F32, F32), (F16, BF16, F32)),
+    "gte_sparse_flash:GTESparseFlashAdapter": ((F32, F32, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "jina_flash_cross_encoder:JinaFlashCrossEncoderAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "kokoro.adapter:KokoroAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "laya.adapter:LayaAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "laya.runtime_lora:LayaLoraAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "lighton_ocr.adapter:LightOnOCR3Adapter": ((F32, F32, F32), (F32, F32, F32), (RAISES, BF16, F32)),
+    "lighton_ocr.adapter:LightOnOCRAdapter": ((F32, F32, F32), (F32, F32, F32), (RAISES, BF16, F32)),
+    "mineru_vl:MinerUVLAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "modernbert_flash:ModernBERTFlashAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "modernbert_flash_cross_encoder:ModernBertFlashCrossEncoderAdapter": (
+        (F16, BF16, F32),
+        (F16, BF16, F32),
+        (F16, BF16, F32),
+    ),
+    "native_causal_cross_encoder.adapter:NativeCausalCrossEncoderAdapter": (
+        (F16, BF16, F32),
+        (F16, BF16, F32),
+        (F16, BF16, F32),
+    ),
+    "nemo_colembed:NemoColEmbedAdapter": ((F32, F32, F32), (F32, F32, F32), (F16, BF16, F32)),
+    "nli_classification:NLIClassificationAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "nli_classification_flash:NLIClassificationFlashAdapter": ((F32, F32, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "nomic_flash:NomicFlashAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "owlv2.adapter:Owlv2Adapter": ((F32, F32, F32), (F32, F32, F32), (F16, BF16, F32)),
+    "paddleocr_vl:PaddleOCRVLAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "parakeet.adapter:ParakeetTDTAdapter": ((F32, F32, F32), (F32, F32, F32), (F16, BF16, F32)),
+    "pplx_decider.adapter:PerplexityDecisionAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "pplx_decider.runtime_lora:PerplexityDecisionLoraAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "privacy_filter.adapter:PrivacyFilterAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "pytorch_embedding:PyTorchEmbeddingAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "qwen2_flash:Qwen2FlashAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "qwen2_flash_cross_encoder.adapter:Qwen2FlashCrossEncoderAdapter": (
+        (F16, BF16, F32),
+        (F16, BF16, F32),
+        (F16, BF16, F32),
+    ),
+    "qwen3_vl_embedding:Qwen3VLEmbeddingAdapter": ((F32, F32, F32), (F32, F32, F32), (F16, BF16, F32)),
+    "qwen3_vl_reranker.adapter:Qwen3VLRerankerAdapter": ((F32, F32, F32), (F32, F32, F32), (F16, BF16, F32)),
+    "remote.openai:OpenAIUpstreamAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "remote.sie:SieUpstreamAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "rope_flash:RoPEFlashAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "sam3.adapter:Sam3Adapter": ((F32, F32, F32), (F32, F32, F32), (F16, BF16, F32)),
+    "sentence_transformer:SentenceTransformerDenseAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "sentence_transformer:SentenceTransformerSparseAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "sentence_transformer_tf5.adapter:SentenceTransformerTF5DenseAdapter": (
+        (F16, BF16, F32),
+        (F16, BF16, F32),
+        (F16, BF16, F32),
+    ),
+    "sequence_classification.adapter:SequenceClassificationAdapter": (
+        (F32, F32, F32),
+        (F16, BF16, F32),
+        (F16, BF16, F32),
+    ),
+    "sglang.decision:SGLangDecisionAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "sglang.embedding:SGLangEmbeddingAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "sglang.label_token:SGLangLabelTokenAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "siglip.adapter:SiglipAdapter": ((F32, F32, F32), (F32, F32, F32), (F16, BF16, F32)),
+    "splade_flash.adapter:SPLADEFlashAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "st_sparse_vision.adapter:SparseEncoderVisionAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "topk_embed.adapter:TopkEmbedAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "whisper.adapter:WhisperAdapter": ((F32, F32, F32), (F32, F32, F32), (F16, BF16, F32)),
+    "xlm_roberta_flash:XLMRobertaFlashAdapter": ((F32, F32, F32), (F16, BF16, F32), (F16, BF16, F32)),
 }
 
 
-@pytest.mark.parametrize(("path", "served"), sorted(_SERVED.items()))
-@pytest.mark.parametrize("precision", ["float16", "bfloat16", "float32"])
-def test_each_adapter_keeps_the_dtype_it_served(path: str, served: tuple[str, ...], precision: str) -> None:
+def _served(cls: type, device: str, precision: str) -> torch.dtype | type[Exception]:
+    abstract = getattr(cls, "__abstractmethods__", frozenset())
+    concrete = (
+        type(f"_{cls.__name__}Probe", (cls,), dict.fromkeys(abstract, lambda *_a, **_k: None)) if abstract else cls
+    )
+    adapter = _probe(concrete, device, precision)
+    takes_device = len(inspect.signature(cls._resolve_dtype).parameters) > 1
+    try:
+        return adapter._resolve_dtype(device) if takes_device else adapter._resolve_dtype()
+    except ValueError:
+        return RAISES
+
+
+@pytest.mark.parametrize(("path", "pinned"), sorted(_PINNED.items()))
+def test_each_adapter_keeps_the_dtype_main_served(path: str, pinned: tuple[tuple[object, ...], ...]) -> None:
     module, name = path.split(":")
     cls = getattr(importlib.import_module(f"sie_server.adapters.{module}"), name)
-    half = getattr(torch, precision)
-    for device, rule in zip(("cpu", "mps", "cuda:0"), served, strict=True):
-        expected = half if rule == "half" else torch.float32
-        assert _probe(cls, device, precision)._resolve_dtype() == expected, f"{path} on {device}"
+    served = tuple(tuple(_served(cls, device, precision) for precision in _PRECISIONS) for device in _DEVICES)
+    assert dict(zip(_DEVICES, served, strict=True)) == dict(zip(_DEVICES, pinned, strict=True))
