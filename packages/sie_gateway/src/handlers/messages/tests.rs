@@ -332,6 +332,114 @@ async fn stream_vectors_survive_the_sse_body_split_at_any_byte() {
     }
 }
 
+/// The Anthropic error type a mid-stream chat error turns into, for every
+/// code the queue admits from a worker and every code the gateway writes on
+/// the stream itself.
+const STREAMED_ERROR_TYPES: &[(&str, &str)] = &[
+    ("inference_error", "api_error"),
+    ("grammar_compile_failed", "api_error"),
+    ("INPUT_TOO_LONG", "invalid_request_error"),
+    ("MODEL_LOADING", "overloaded_error"),
+    ("MODEL_OUTPUT_PARSE_ERROR", "api_error"),
+    ("RESOURCE_EXHAUSTED", "overloaded_error"),
+    ("COLD_START_RATE_LIMITED", "rate_limit_error"),
+    ("LORA_LOADING", "overloaded_error"),
+    ("MODEL_LOAD_FAILED", "api_error"),
+    ("PAYLOAD_TOO_LARGE", "request_too_large"),
+    ("cancelled", "timeout_error"),
+    ("context_exceeded", "invalid_request_error"),
+    ("empty_model_output", "api_error"),
+    ("invalid_guard_verdict", "api_error"),
+    ("grammar_invalid", "invalid_request_error"),
+    ("invalid_request", "invalid_request_error"),
+    ("parallel_tool_calls_violated", "api_error"),
+    ("rate_limit_exceeded", "rate_limit_error"),
+    ("tool_call_parse_error", "api_error"),
+    ("transport_failure", "overloaded_error"),
+    ("unsupported_field", "invalid_request_error"),
+    ("QUEUE_FULL", "overloaded_error"),
+    ("provisioning", "overloaded_error"),
+    ("QUEUE_UNAVAILABLE", "overloaded_error"),
+    ("first_chunk_timeout", "timeout_error"),
+    ("inter_chunk_timeout", "timeout_error"),
+    ("overall_timeout", "timeout_error"),
+    ("GATEWAY_TIMEOUT", "timeout_error"),
+    ("SOMETHING_NEW", "api_error"),
+];
+
+/// Codes whose Messages stream status differs from the buffered chat table
+/// in a way the type comparison below cannot see or would reject.
+/// `grammar_invalid` is 400 here and 500 on chat. `cancelled` is 504 here and
+/// 408 on chat, which both render as `timeout_error`. `MODEL_LOAD_FAILED` is
+/// 500 here and 502 on chat, which both render as `api_error`, so it stays in
+/// the comparison.
+const MESSAGES_ONLY_ROWS: &[&str] = &["cancelled", "grammar_invalid"];
+
+fn streamed_error_event(code: &str) -> Value {
+    let mut machine = StreamMachine::new("msg_1".to_string(), "acme/coder".to_string());
+    machine.start();
+    let chunk = json!({"error": {"message": "the worker failed", "code": code}});
+    let events = machine.on_data(&chunk.to_string());
+    assert!(machine.is_done(), "{code}");
+    let [event] = events.as_slice() else {
+        panic!("{code}: one error event expected, got {}", events.len());
+    };
+    assert_eq!(event.name, "error", "{code}");
+    event.data.clone()
+}
+
+#[test]
+fn a_streamed_chat_error_keeps_its_anthropic_type_for_every_code() {
+    for (code, error_type) in STREAMED_ERROR_TYPES {
+        let data = streamed_error_event(code);
+        assert_eq!(data["error"]["type"], *error_type, "{code}");
+        let message = match *code {
+            "INPUT_TOO_LONG" | "context_exceeded" => "prompt is too long",
+            _ => "the worker failed",
+        };
+        assert_eq!(data["error"]["message"], message, "{code}");
+    }
+}
+
+/// Checks that the pinned Messages types are consistent with the buffered chat
+/// status table. `status_for_code` is private to `stream.rs`, so this does not
+/// call it. The guard for a change to `status_for_code` is
+/// `a_streamed_chat_error_keeps_its_anthropic_type_for_every_code`.
+#[test]
+fn pinned_messages_types_are_consistent_with_the_buffered_chat_status() {
+    for (code, error_type) in STREAMED_ERROR_TYPES {
+        if MESSAGES_ONLY_ROWS.contains(code) {
+            continue;
+        }
+        let buffered = crate::handlers::proxy::worker_error_http_status(code);
+        let gateway_only = matches!(
+            *code,
+            "provisioning"
+                | "QUEUE_UNAVAILABLE"
+                | "first_chunk_timeout"
+                | "inter_chunk_timeout"
+                | "overall_timeout"
+                | "GATEWAY_TIMEOUT"
+        );
+        if gateway_only {
+            // The gateway writes these on the stream. The buffered table has
+            // no row for them and answers 500.
+            assert_eq!(buffered, StatusCode::INTERNAL_SERVER_ERROR, "{code}");
+            continue;
+        }
+        let buffered_type = super::error::error_type_for_status(buffered);
+        assert_eq!(buffered_type, *error_type, "{code}");
+    }
+    assert_eq!(
+        crate::handlers::proxy::worker_error_http_status("grammar_invalid"),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(
+        crate::handlers::proxy::worker_error_http_status("cancelled"),
+        StatusCode::REQUEST_TIMEOUT
+    );
+}
+
 #[test]
 fn frame_parser_joins_multi_line_data_and_skips_comments() {
     let mut parser = FrameParser::default();
