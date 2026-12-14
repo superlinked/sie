@@ -19,7 +19,10 @@ use super::stream::{stream_body, Frame, FrameParser, StreamMachine};
 use crate::handlers::proxy::{
     chat_completions_dispatch_inputs, compat_request_body_limit, responses_dispatch_inputs,
 };
-use crate::handlers::test_support::{TestGateway, HYBRID_GENERATE_MODEL, LOCAL_LANE};
+use crate::handlers::test_support::{
+    add_reentry_headers, assert_inner_request_headers, with_proxy_audit, Caller, CallerOnly,
+    TestGateway, HYBRID_GENERATE_MODEL, LOCAL_LANE,
+};
 
 const CODER_MODEL: &str = "\
 sie_id: acme/coder
@@ -1169,4 +1172,33 @@ async fn unreadable_bodies_are_refused_in_the_openai_envelope() {
         assert_eq!(answer["error"]["code"], "invalid_request");
     }
     assert!(gateway.dispatcher.dispatched().is_empty());
+}
+
+fn short_response() -> Request {
+    responses_request(json!({"model": "acme/chat", "input": "hi", "max_output_tokens": 16}))
+}
+
+#[tokio::test]
+async fn the_inner_request_carries_only_allowlisted_headers() {
+    let gateway = chat_gateway(&[HYBRID_GENERATE_MODEL], &["acme/chat"]).await;
+    let mut request = short_response();
+    add_reentry_headers(request.headers_mut());
+    let (response, audit) =
+        with_proxy_audit(proxy_responses(State(Arc::clone(&gateway.state)), request)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_inner_request_headers(&audit);
+}
+
+#[tokio::test]
+async fn the_callers_extensions_reach_the_model_policy_of_the_inner_request() {
+    let mut gateway = chat_gateway(&[HYBRID_GENERATE_MODEL], &["acme/chat"]).await;
+    gateway.install_policy(Arc::new(CallerOnly));
+    let hidden = proxy_responses(State(Arc::clone(&gateway.state)), short_response()).await;
+    assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+    assert!(gateway.dispatcher.dispatched().is_empty());
+    let mut request = short_response();
+    request.extensions_mut().insert(Caller);
+    let response = proxy_responses(State(Arc::clone(&gateway.state)), request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(gateway.dispatcher.dispatched().len(), 1);
 }

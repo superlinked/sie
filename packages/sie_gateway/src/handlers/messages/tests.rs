@@ -20,7 +20,10 @@ use super::response::chat_completion_to_message;
 use super::stream::{stream_body, FrameParser, StreamMachine};
 use super::{messages_dispatch_inputs, proxy_messages};
 use crate::handlers::proxy::{chat_completions_dispatch_inputs, proxy_chat};
-use crate::handlers::test_support::{TestGateway, HYBRID_GENERATE_MODEL, LOCAL_LANE};
+use crate::handlers::test_support::{
+    add_reentry_headers, assert_inner_request_headers, with_proxy_audit, Caller, CallerOnly,
+    TestGateway, HYBRID_GENERATE_MODEL, LOCAL_LANE,
+};
 
 const CODER_MODEL: &str = "\
 sie_id: acme/coder
@@ -1348,5 +1351,52 @@ async fn an_oversized_body_is_request_too_large() {
     assert_eq!(
         json_body(response).await["error"]["type"],
         "request_too_large"
+    );
+}
+
+fn short_message() -> Request {
+    messages_request(json!({
+        "model": "acme/chat",
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": "hi"}],
+    }))
+}
+
+#[tokio::test]
+async fn the_inner_request_carries_only_allowlisted_headers() {
+    let gateway = chat_gateway(&[HYBRID_GENERATE_MODEL], &["acme/chat"]).await;
+    let mut request = short_message();
+    add_reentry_headers(request.headers_mut());
+    let (response, audit) =
+        with_proxy_audit(proxy_messages(State(Arc::clone(&gateway.state)), request)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_inner_request_headers(&audit);
+}
+
+#[tokio::test]
+async fn the_callers_extensions_reach_the_model_policy_of_the_inner_request() {
+    let mut gateway = chat_gateway(&[HYBRID_GENERATE_MODEL], &["acme/chat"]).await;
+    gateway.install_policy(Arc::new(CallerOnly));
+    let hidden = proxy_messages(State(Arc::clone(&gateway.state)), short_message()).await;
+    assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+    assert!(gateway.dispatcher.dispatched().is_empty());
+    let mut request = short_message();
+    request.extensions_mut().insert(Caller);
+    let response = proxy_messages(State(Arc::clone(&gateway.state)), request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(gateway.dispatcher.dispatched().len(), 1);
+}
+
+#[tokio::test]
+async fn a_translation_fault_is_gateway_owned() {
+    let answer = Response::new(Body::from("not json"));
+    let fault = super::buffered_message(answer, "acme/chat", "request-9").await;
+    assert_eq!(fault.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        fault
+            .extensions()
+            .get::<crate::http_error::GatewayOwnedFault>()
+            .map(|fault| fault.stage),
+        Some("translate_chat_response")
     );
 }

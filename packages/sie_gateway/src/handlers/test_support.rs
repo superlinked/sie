@@ -1447,6 +1447,104 @@ pub(crate) fn schema_with_shared_definition(
     })
 }
 
+/// The caller identity an edge layer attaches to a request before a dialect
+/// handler runs.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Caller;
+
+/// Shows every model only to a request that carries [`Caller`].
+pub(crate) struct CallerOnly;
+
+impl crate::server::ModelAccessPolicy for CallerOnly {
+    fn visible(&self, _: &str, ext: &axum::http::Extensions) -> bool {
+        ext.get::<Caller>().is_some()
+    }
+}
+
+/// The credential a dialect request sends, which its inner request carries.
+pub(crate) const REENTRY_TOKEN: &str = "reentry-token-1234";
+
+/// The `Content-Length` a dialect request claims. Any other value in the
+/// audit record shows that the inner request did not take the caller's.
+const REENTRY_CONTENT_LENGTH: &str = "7";
+
+/// Add the credential and four headers outside the inner-request allowlist.
+/// `Accept` and `Content-Length` change the inner call if they reach it.
+pub(crate) fn add_reentry_headers(headers: &mut axum::http::HeaderMap) {
+    use axum::http::{header, HeaderValue};
+    let bearer = format!("Bearer {REENTRY_TOKEN}");
+    headers.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_str(&bearer).unwrap(),
+    );
+    headers.insert(header::COOKIE, HeaderValue::from_static("session=drop"));
+    headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+    headers.insert(
+        header::ACCEPT,
+        HeaderValue::from_static("application/msgpack"),
+    );
+    headers.insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_static(REENTRY_CONTENT_LENGTH),
+    );
+}
+
+/// Run `call` and return its output with the fields of every audit record
+/// the inner proxy request logged while it ran.
+pub(crate) async fn with_proxy_audit<F: std::future::Future>(
+    call: F,
+) -> (F::Output, Vec<serde_json::Value>) {
+    use tracing::instrument::WithSubscriber;
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Self;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let captured = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(captured.clone())
+        .finish();
+    let output = call.with_subscriber(subscriber).await;
+    let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let records = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .map(|record| record["fields"].clone())
+        .filter(|fields| fields["event"] == "proxy_request")
+        .collect();
+    (output, records)
+}
+
+/// The inner request carried the caller's credential and none of the headers
+/// [`add_reentry_headers`] set outside the allowlist.
+pub(crate) fn assert_inner_request_headers(audit: &[serde_json::Value]) {
+    assert!(!audit.is_empty(), "the inner request must be audited");
+    let token_id = crate::middleware::auth::mask_token(REENTRY_TOKEN);
+    for record in audit {
+        assert_eq!(record["token_id"], token_id.as_str(), "{record}");
+        assert_ne!(
+            record["body_bytes"].to_string(),
+            REENTRY_CONTENT_LENGTH,
+            "{record}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod threshold_broker_tests {
     use super::ThresholdBroker;
