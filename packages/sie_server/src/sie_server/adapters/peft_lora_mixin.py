@@ -312,6 +312,9 @@ class PEFTLoRAMixin:
             self._loaded_loras = set()
         if not hasattr(self, "_lora_adapter_names"):
             self._lora_adapter_names = {}
+        if not hasattr(self, "_lora_fetched"):
+            # Per LoRA, the revision and directory fetch_lora last validated; a load attaches only that one.
+            self._lora_fetched: dict[str, tuple[str | None, str]] = {}
 
     @staticmethod
     def _peft_adapter_name(lora_name: str) -> str:
@@ -380,6 +383,8 @@ class PEFTLoRAMixin:
                 f"{foreign[0]!r}; loading them would overwrite the base model every request shares."
             )
             raise ValueError(msg)
+        self._ensure_lora_tracking()
+        self._lora_fetched[lora_path] = (revision, str(directory))
         return str(directory)
 
     def load_lora(self, lora_path: str, revision: str | None = None, *, source: str | None = None) -> int:
@@ -431,7 +436,10 @@ class PEFTLoRAMixin:
 
         if source is None:
             source = self.fetch_lora(lora_path, revision)
-        self._check_lora_config(lora_path, PeftConfig.from_pretrained(source))
+        elif self._lora_fetched.get(lora_path) != (revision, source):
+            msg = f"LoRA '{lora_path}' source must be the directory fetch_lora returned for this LoRA and revision."
+            raise ValueError(msg)
+        self._check_lora_config(lora_path, PeftConfig.from_pretrained(source, local_files_only=True))
 
         peft_adapter_name = self._peft_adapter_name(lora_path)
 
@@ -443,12 +451,13 @@ class PEFTLoRAMixin:
                     base_model,
                     source,
                     adapter_name=peft_adapter_name,
+                    local_files_only=True,
                 )
             else:
                 # Additional LoRA - add to existing PeftModel
                 logger.debug("Adding adapter to existing PeftModel")
                 peft_model = self._peft_model
-                peft_model.load_adapter(source, adapter_name=peft_adapter_name)
+                peft_model.load_adapter(source, adapter_name=peft_adapter_name, local_files_only=True)
             validate_lora_has_effect(lora_path, peft_model, peft_adapter_name, self.lora_called_module_names)
         except Exception:
             self._detach_failed_lora(base_model, peft_adapter_name)
