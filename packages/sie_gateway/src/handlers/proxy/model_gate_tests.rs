@@ -453,6 +453,9 @@ async fn a_sealed_model_goes_to_its_sealed_lane() {
         )
     };
     assert_eq!(lanes, vec![sealed("encode"), sealed("generate")]);
+    // The engine is the dispatcher's sealed-lane discriminator, so it is
+    // pinned on its own, apart from the lane fields.
+    assert_eq!(gateway.dispatcher.engines(), vec!["sealed", "sealed"]);
     assert_eq!(
         policy.refusal_asked(),
         vec!["org-1/custom".to_string(), "org-1/custom".to_string()]

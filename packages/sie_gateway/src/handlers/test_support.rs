@@ -197,6 +197,7 @@ pub(crate) struct RecordingDispatcher {
     dispatched: Mutex<Vec<Dispatched>>,
     execution_authority: Mutex<Vec<bool>>,
     fallback_reasons: Mutex<Vec<Option<FallbackTrigger>>>,
+    engines: Mutex<Vec<String>>,
     numerical_admissions: Mutex<Vec<Option<String>>>,
     work: Mutex<Vec<(Vec<rmpv::Value>, Option<serde_json::Value>)>>,
     generate_loras: Mutex<Vec<Option<String>>>,
@@ -303,6 +304,11 @@ impl RecordingDispatcher {
     /// The fallback reason each published work request carried, in order.
     pub(crate) fn fallback_reasons(&self) -> Vec<Option<FallbackTrigger>> {
         self.fallback_reasons.lock().unwrap().clone()
+    }
+
+    /// The engine of each published work or generation request, in order.
+    pub(crate) fn engines(&self) -> Vec<String> {
+        self.engines.lock().unwrap().clone()
     }
 
     /// The numerical admission each published work request named, in order.
@@ -632,7 +638,7 @@ impl WorkDispatcher for RecordingDispatcher {
         endpoint: &str,
         _model: &str,
         _display_model: &str,
-        _engine: &str,
+        engine: &str,
         _bundle_config_hash: &str,
         items: Vec<rmpv::Value>,
         params: &WorkParams,
@@ -646,6 +652,7 @@ impl WorkDispatcher for RecordingDispatcher {
     > {
         self.record_authority(&target, params);
         self.record(Dispatched::new(endpoint, &target));
+        self.engines.lock().unwrap().push(engine.to_string());
         self.fallback_reasons
             .lock()
             .unwrap()
@@ -772,7 +779,7 @@ impl WorkDispatcher for RecordingDispatcher {
         &self,
         target: PublishTarget,
         display_model: &str,
-        _engine: &str,
+        engine: &str,
         bundle_config_hash: &str,
         params: &WorkParams,
         _admission_pool: &str,
@@ -793,6 +800,7 @@ impl WorkDispatcher for RecordingDispatcher {
         }
         self.record_authority(&target, params);
         self.record(Dispatched::new("generate", &target));
+        self.engines.lock().unwrap().push(engine.to_string());
         self.record_generate(params);
         self.fallback_reasons
             .lock()
@@ -826,7 +834,7 @@ impl WorkDispatcher for RecordingDispatcher {
         &self,
         target: PublishTarget,
         display_model: &str,
-        _engine: &str,
+        engine: &str,
         bundle_config_hash: &str,
         params: &WorkParams,
         _admission_pool: &str,
@@ -841,6 +849,7 @@ impl WorkDispatcher for RecordingDispatcher {
     > {
         self.record_authority(&target, params);
         self.record(Dispatched::new("generate", &target));
+        self.engines.lock().unwrap().push(engine.to_string());
         self.record_generate(params);
         self.fallback_reasons
             .lock()
