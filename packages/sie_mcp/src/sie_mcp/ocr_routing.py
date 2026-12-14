@@ -3,14 +3,13 @@
 Born-digital documents convert cleanly through Docling, but scanned / image-only
 pages carry no text layer for Docling to read — its built-in OCR is the baseline
 this path improves on. We rasterize such pages and route them to a vision-language
-OCR model (MinerU2.5-Pro, the provisional default pinned in
-:mod:`sie_mcp.config`), then stitch the per-page markdown back together in page
-order.
+OCR model (GLM-OCR, the default pinned in :mod:`sie_mcp.config`), then stitch the
+per-page markdown back together in page order.
 
 Two return shapes have to be reconciled here: Docling fills
-``ExtractResult["data"]["markdown"]``, whereas MinerU returns generated text in
-``ExtractResult["entities"]`` (each ``{text, label: "mineru_…", score}``) — see
-``sie_server.adapters.mineru_vl``. This module owns both the rendering mechanism
+``ExtractResult["data"]["markdown"]``, whereas the VL-OCR models (GLM-OCR,
+LightOnOCR, MinerU) return generated text in ``ExtractResult["entities"]`` (each
+``{text, label, score}``) — see ``sie_server.adapters.glm_ocr``. This module owns both the rendering mechanism
 and the engine-selection policy; orchestration stays client-side in the MCP edge
 so the gateway and workers remain stateless per request.
 """
@@ -109,9 +108,9 @@ class RouteResult:
 
 
 def entities_to_markdown(result: Any) -> str:
-    """Map a MinerU ``ExtractResult``'s ``entities`` to one page's markdown.
+    """Map a VL-OCR ``ExtractResult``'s ``entities`` to one page's markdown.
 
-    The default text-recognition task yields a single ``mineru_text`` entity per
+    The default text-recognition task yields a single text entity per
     page; concatenating every entity's text in order also preserves table/equation
     entities should a layout task be used. Returns ``""`` for a page with no text.
     """

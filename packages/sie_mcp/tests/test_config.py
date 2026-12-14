@@ -20,6 +20,25 @@ def test_vlocr_model_defaults_when_unset(monkeypatch: pytest.MonkeyPatch) -> Non
     assert MCPConfig.from_env().vlocr_model == DEFAULT_VLOCR_MODEL
 
 
+# The defaults a first call on SIE Serverless meets. Each is a model SIE Serverless
+# keeps loaded, so changing one needs the same check, not only a green test.
+_KEPT_LOADED_DEFAULTS = {
+    "SIE_MCP_VLOCR_MODEL": ("vlocr_model", "zai-org/GLM-OCR"),
+    "SIE_MCP_ENCODE_MODEL": ("encode_model", "BAAI/bge-m3"),
+    "SIE_MCP_RERANK_MODEL": ("rerank_model", "Qwen/Qwen3-Reranker-0.6B"),
+    "SIE_MCP_GENERATE_MODEL": ("generate_model", "Qwen/Qwen3.5-4B"),
+}
+
+
+def test_defaults_are_models_kept_loaded(monkeypatch: pytest.MonkeyPatch) -> None:
+    for env_var in _KEPT_LOADED_DEFAULTS:
+        monkeypatch.delenv(env_var, raising=False)
+    cfg = MCPConfig.from_env()
+    assert {env_var: getattr(cfg, field) for env_var, (field, _) in _KEPT_LOADED_DEFAULTS.items()} == {
+        env_var: model for env_var, (_, model) in _KEPT_LOADED_DEFAULTS.items()
+    }
+
+
 @pytest.mark.parametrize("blank", ["", "   ", "\t\n"])
 def test_blank_vlocr_model_falls_back_to_default(monkeypatch: pytest.MonkeyPatch, blank: str) -> None:
     monkeypatch.setenv("SIE_MCP_VLOCR_MODEL", blank)
