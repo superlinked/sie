@@ -14001,7 +14001,7 @@ fn parse_lora_adapter_field(value: Option<&serde_json::Value>) -> Result<Option<
 /// Native generate intentionally remains single-candidate. Compatibility
 /// fields whose output cannot be represented by the native response
 /// (``n`` / ``best_of`` / ``stream_options``) stay on the OpenAI adapters.
-const GENERATE_ACCEPTED_FIELDS: &[&str] = &[
+pub(crate) const GENERATE_ACCEPTED_FIELDS: &[&str] = &[
     "prompt",
     "images",
     "max_new_tokens",

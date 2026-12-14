@@ -23,6 +23,13 @@ executable.
 - `encode_request.json` — the encode request as the server accepts it at
   runtime: the body fields, the required ones, the `params` fields and the
   allowed values of `output_types` and `output_dtype`.
+- `generate_request.json` — the top-level fields of a native generation
+  request that the gateway and the server accept, the ones the server
+  `openapi.json` leaves out, and fields both refuse with
+  `400 unsupported_field`. The server test
+  `packages/sie_server/tests/api/test_generate_field_contract.py`, the gateway
+  test `generate_fields_match_the_shared_fixture` in `openapi.rs` and both SDK
+  request tests read it.
 - `model_info.json` — the field set of one `/v1/models` entry, split into
   `typed` (an SDK `ModelInfo` MUST declare it) and `excluded` (an SDK MUST NOT
   declare it, with the reason recorded per key).

@@ -4427,6 +4427,50 @@ mod tests {
         );
     }
 
+    /// `wire-fixtures/generate_request.json` declares the generation request
+    /// fields. The server checks its accept-list and its document against the
+    /// same file, so the accept-list here, this document and the server agree.
+    #[test]
+    fn generate_fields_match_the_shared_fixture() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../wire-fixtures/generate_request.json"))
+                .unwrap();
+        let declared = |key: &str| -> std::collections::BTreeSet<String> {
+            fixture[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap().to_string())
+                .collect()
+        };
+        let fields = declared("fields");
+
+        let accepted: std::collections::BTreeSet<String> =
+            crate::handlers::proxy::GENERATE_ACCEPTED_FIELDS
+                .iter()
+                .map(|field| field.to_string())
+                .collect();
+        assert_eq!(accepted, fields);
+
+        let spec: serde_json::Value = serde_json::from_str(&OPENAPI_JSON).unwrap();
+        let documented: std::collections::BTreeSet<String> = spec["components"]["schemas"]
+            ["GenerateRequest"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(documented, fields);
+
+        for vector in fixture["reject"].as_array().unwrap() {
+            let field = vector["field"].as_str().unwrap();
+            assert!(
+                !crate::handlers::proxy::GENERATE_ACCEPTED_FIELDS.contains(&field),
+                "{field} must be refused"
+            );
+        }
+    }
+
     #[test]
     fn openapi_json_documents_streaming_model_capability() {
         let spec: serde_json::Value = serde_json::from_str(&OPENAPI_JSON).unwrap();
