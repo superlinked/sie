@@ -322,9 +322,10 @@ def test_load_refuses_a_revision_other_than_the_pin_with_a_prefetched_source(run
         lora.load("a", OTHER_PIN, source=snapshot)
 
 
-def test_construction_refuses_a_pin_that_is_not_an_immutable_commit(runtime, tmp_path):
+@pytest.mark.parametrize("pin", ["main", "A" * 40], ids=["branch", "uppercase"])
+def test_construction_refuses_a_pin_that_is_not_an_immutable_commit(runtime, tmp_path, pin):
     with pytest.raises(ValueError, match="40-hex"):
-        runtime.build({"a": str(tmp_path / "a")}, {str(tmp_path / "a"): "main"}, 1)
+        runtime.build({"a": str(tmp_path / "a")}, {str(tmp_path / "a"): pin}, 1)
 
 
 @pytest.mark.parametrize(

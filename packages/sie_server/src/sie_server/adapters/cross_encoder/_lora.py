@@ -29,6 +29,7 @@ from transformers import BertForSequenceClassification, XLMRobertaForSequenceCla
 from sie_server.adapters._lora_source import resolve_lora_source
 from sie_server.adapters.lora import LoraRuntimeConfig, LoraStateUncertainError, LoraUnavailableError
 from sie_server.adapters.peft_lora_mixin import PEFTLoRAMixin, tolerate_incompatible_torchao
+from sie_server.config.model import is_immutable_revision
 
 tolerate_incompatible_torchao()
 
@@ -87,7 +88,7 @@ class CrossEncoderLora:
             raise ValueError("LoRA served aliases must contain only letters, numbers, underscores, dots and hyphens")
         self._sources = set(aliases.values())
         if any(
-            pin is not None and (not isinstance(pin, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", pin))
+            pin is not None and (not isinstance(pin, str) or not is_immutable_revision(pin))
             for pin in (revisions or {}).values()
         ):
             raise ValueError("LoRA revisions must be immutable 40-hex commits")
