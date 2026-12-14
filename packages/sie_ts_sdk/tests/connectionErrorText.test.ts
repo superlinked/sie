@@ -14,6 +14,7 @@ import ts from "typescript";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SIEClient } from "../src/client.js";
 import { PoolError, RequestError, SIEConnectionError } from "../src/errors.js";
+import { safeLabel } from "../src/internal/text.js";
 
 const mockFetch = vi.fn();
 vi.stubGlobal("fetch", mockFetch);
@@ -206,6 +207,25 @@ describe("connection error text", () => {
       .catch((caught: unknown) => caught);
 
     expect((error as PoolError).message).toBe("Failed to create pool 'pforged' (Error)");
+  });
+
+  it("removes bidi and format characters from a label and caps its length", () => {
+    expect(safeLabel("a\u202Ab\u202Ec\u2066d\u2069e\u200Bf\u200Fg\u061Ch\uFEFFi")).toBe(
+      "abcdefghi",
+    );
+    expect(safeLabel("x".repeat(600))).toBe("x".repeat(512));
+    expect(safeLabel("\u{1F600}".repeat(600))).toBe("\u{1F600}".repeat(512));
+  });
+
+  it("removes bidi characters from a pool name in its error", async () => {
+    mockFetch.mockRejectedValue(new Error("socket closed"));
+    const client = new SIEClient("http://localhost:8080");
+
+    const error = await client
+      .createPool("p\u202Edegrof\u202C", { l4: 1 })
+      .catch((caught: unknown) => caught);
+
+    expect((error as PoolError).message).toBe("Failed to create pool 'pdegrof' (Error)");
   });
 
   it("strips control characters from the server version in its warning", async () => {
