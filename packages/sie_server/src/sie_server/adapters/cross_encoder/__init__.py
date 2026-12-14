@@ -23,6 +23,7 @@ from typing import Any
 
 import torch
 from sentence_transformers import CrossEncoder
+from sentence_transformers.cross_encoder.modules.logit_score import LogitScore
 
 from sie_server.adapters._base_adapter import BaseAdapter
 from sie_server.adapters._sentence_transformer_trust import load_sentence_transformer
@@ -31,6 +32,14 @@ from sie_server.adapters._types import ERR_NOT_LOADED, ERR_REQUIRES_TEXT, AttnIm
 from sie_server.adapters.cross_encoder._cpu_alignment import normalize_bert_cpu_storage
 from sie_server.core.inference_output import ScoreOutput
 from sie_server.types.inputs import Item
+
+# The activation over a causal reranker's ``yes - no`` logit difference that
+# gives the score the flash adapter's ``score_mode`` gives on CUDA.
+# sigmoid(yes - no) is softmax([no, yes])[yes], the ``log_softmax`` score.
+_CAUSAL_SCORE_ACTIVATIONS: dict[str, type[torch.nn.Module]] = {
+    "logit_diff": torch.nn.Identity,
+    "log_softmax": torch.nn.Sigmoid,
+}
 
 
 class CrossEncoderAdapter(BaseAdapter):
@@ -65,6 +74,7 @@ class CrossEncoderAdapter(BaseAdapter):
         compute_precision: ComputePrecision | None = None,
         attn_implementation: AttnImplementation = "sdpa",
         revision: str | None = None,
+        score_mode: str | None = None,
         **kwargs: Any,  # Accept extra args from loader (e.g., pooling)
     ) -> None:
         """Initialize the adapter.
@@ -80,6 +90,11 @@ class CrossEncoderAdapter(BaseAdapter):
             revision: Optional HuggingFace revision/branch/commit SHA to pin when
                 loading the model. If None, the default branch is used. Forwarded
                 to ``CrossEncoder(..., revision=...)``.
+            score_mode: Set when this adapter stands in for a causal yes/no
+                reranker's flash adapter off CUDA: ``"logit_diff"`` scores
+                ``yes - no`` and ``"log_softmax"`` scores P(yes), as that adapter
+                does. The checkpoint must then end in a ``LogitScore`` module
+                that reads both tokens. None keeps the checkpoint's activation.
             **kwargs: Additional arguments (ignored, for compatibility).
         """
         _ = kwargs  # Unused, but accepted for loader compatibility
@@ -89,6 +104,12 @@ class CrossEncoderAdapter(BaseAdapter):
         self._compute_precision = compute_precision
         self._attn_implementation = attn_implementation
         self._revision = revision
+        self._activation_fn: torch.nn.Module | None = None
+        if score_mode is not None:
+            if score_mode not in _CAUSAL_SCORE_ACTIVATIONS:
+                msg = f"CrossEncoderAdapter score_mode must be one of {sorted(_CAUSAL_SCORE_ACTIVATIONS)}, got {score_mode!r}"
+                raise ValueError(msg)
+            self._activation_fn = _CAUSAL_SCORE_ACTIVATIONS[score_mode]()
 
         self._model: CrossEncoder | None = None
         self._device: str | None = None
@@ -135,7 +156,13 @@ class CrossEncoderAdapter(BaseAdapter):
             trust_remote_code=self._trust_remote_code,
             revision=self._revision,
             model_kwargs=model_kwargs or None,
+            **({"activation_fn": self._activation_fn} if self._activation_fn is not None else {}),
         )
+        if self._activation_fn is not None:
+            scorer = model[-1]
+            if not isinstance(scorer, LogitScore) or scorer.false_token_id is None:
+                msg = "A score_mode needs a checkpoint that ends in a LogitScore module over a yes and a no token"
+                raise ValueError(msg)
 
         if sys.platform == "darwin" and device.split(":", 1)[0] == "cpu" and platform.machine() == "arm64":
             # This platform-specific compatibility path must run before a model
