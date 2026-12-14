@@ -14,6 +14,8 @@
         { "type": "toml", "path": "packages/sie_server/pyproject.toml", "jsonpath": "$.project.version" },
         { "type": "toml", "path": "packages/sie_config/pyproject.toml", "jsonpath": "$.project.version" },
         { "type": "toml", "path": "packages/sie_mcp/pyproject.toml", "jsonpath": "$.project.version" },
+        { "type": "json", "path": "packages/sie_mcp/server.json", "jsonpath": "$.version" },
+        { "type": "json", "path": "packages/sie_mcp/server.json", "jsonpath": "$.packages[0].version" },
         { "type": "toml", "path": "integrations/sie_langchain/pyproject.toml", "jsonpath": "$.project.version" },
         { "type": "toml", "path": "integrations/sie_llamaindex/pyproject.toml", "jsonpath": "$.project.version" },
         { "type": "toml", "path": "integrations/sie_haystack/pyproject.toml", "jsonpath": "$.project.version" },

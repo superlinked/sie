@@ -1,5 +1,7 @@
 # sie-mcp: the SIE MCP edge
 
+<!-- mcp-name: io.github.superlinked/sie-mcp -->
+
 Run SIE's document jobs as an MCP server **in your own cloud**. Any Claude surface
 (Claude Code, the desktop app, claude.ai, Cowork) connects to it and offloads heavy,
 private document work to open models on your GPUs, then works from the small artifact it
