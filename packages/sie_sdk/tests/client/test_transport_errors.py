@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import ast
+import asyncio
+import logging
 import socket
+import threading
 from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -12,6 +15,8 @@ import aiohttp
 import httpx
 import pytest
 import sie_sdk.client
+import sie_sdk.client.async_
+import sie_sdk.client.sync
 from sie_sdk import SIEAsyncClient, SIEClient
 from sie_sdk.client._shared import transport_failure_message
 from sie_sdk.client.errors import SIEConnectionError, SIEError
@@ -241,6 +246,62 @@ async def test_async_control_characters_in_a_pool_name_do_not_reach_the_message(
     assert str(raised.value) == (
         "Failed to create pool 'pforged': connection error (ClientConnectionError) for POST http://gateway.test/v1/pools"
     )
+
+
+def _assert_pool_logs_are_clean(caplog: pytest.LogCaptureFixture, *expected: str) -> None:
+    for record in caplog.records:
+        assert not any(char in record.getMessage() for char in "\r\n\x1b"), record.getMessage()
+    for text in expected:
+        assert text in caplog.text
+
+
+def test_sync_control_characters_in_a_pool_name_do_not_reach_a_log_line(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="sie_sdk")
+    monkeypatch.setattr(sie_sdk.client.sync, "DEFAULT_LEASE_RENEWAL_INTERVAL_S", 0)
+    stop = threading.Event()
+
+    def renew(*_args: object, **_kwargs: object) -> httpx.Response:
+        stop.set()
+        return httpx.Response(500)
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connect failed", request=request)
+
+    with httpx.Client(base_url=BASE, transport=httpx.MockTransport(refuse)) as transport:
+        client = SIEClient(BASE, http_client=transport)
+        with pytest.raises(SIEError):
+            client.create_pool("p\r\nforged", {"l4": 1})
+        monkeypatch.setattr(client._client, "post", renew)
+        client._pool_lease_renewal_loop("p\r\nforged", stop)
+    _assert_pool_logs_are_clean(caplog, "Creating/updating pool 'pforged'", "Failed to renew lease for pool 'pforged'")
+
+
+async def test_async_control_characters_in_a_pool_name_do_not_reach_a_log_line(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="sie_sdk")
+    monkeypatch.setattr(sie_sdk.client.async_, "DEFAULT_LEASE_RENEWAL_INTERVAL_S", 0)
+
+    async def refuse(*_args: object, **_kwargs: object) -> None:
+        raise aiohttp.ClientConnectionError("connect failed")
+
+    renewals = iter([httpx.Response(500)])
+
+    async def renew(*_args: object, **_kwargs: object) -> httpx.Response:
+        reply = next(renewals, None)
+        if reply is None:
+            raise asyncio.CancelledError
+        return reply
+
+    monkeypatch.setattr(aiohttp.ClientSession, "_request", refuse)
+    async with SIEAsyncClient(BASE) as client:
+        with pytest.raises(SIEError):
+            await client.create_pool("p\r\nforged", {"l4": 1})
+        monkeypatch.setattr(client, "_post", renew)
+        await client._pool_lease_renewal_loop("p\r\nforged")
+    _assert_pool_logs_are_clean(caplog, "Creating/updating pool 'pforged'", "Failed to renew lease for pool 'pforged'")
 
 
 @pytest.mark.parametrize(

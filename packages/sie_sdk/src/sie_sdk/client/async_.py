@@ -732,7 +732,7 @@ class SIEAsyncClient:
                 return
 
             pool_name = self._pool_spec["name"]
-            logger.info("Creating pool '%s'", pool_name)
+            logger.info("Creating pool '%s'", safe_label(pool_name))
 
             # Build pool creation request
             request_body: dict[str, Any] = {"name": pool_name}
@@ -777,7 +777,7 @@ class SIEAsyncClient:
             # Pool created successfully
             data = response.json()
             state = data.get("status", {}).get("state", "unknown")
-            logger.info("Pool '%s' created with state '%s'", pool_name, state)
+            logger.info("Pool '%s' created with state '%s'", safe_label(pool_name), state)
 
             self._pool_created = True
 
@@ -793,7 +793,7 @@ class SIEAsyncClient:
             self._lease_renewal_loop(),
             name=f"pool-lease-{self._pool_spec['name']}",
         )
-        logger.debug("Started lease renewal task for pool '%s'", self._pool_spec["name"])
+        logger.debug("Started lease renewal task for pool '%s'", safe_label(self._pool_spec["name"]))
 
     async def _lease_renewal_loop(self) -> None:
         """Async task loop to renew pool lease."""
@@ -806,7 +806,7 @@ class SIEAsyncClient:
             try:
                 await asyncio.sleep(DEFAULT_LEASE_RENEWAL_INTERVAL_S)
             except asyncio.CancelledError:
-                logger.debug("Lease renewal task cancelled for pool '%s'", pool_name)
+                logger.debug("Lease renewal task cancelled for pool '%s'", safe_label(pool_name))
                 return
             last_error: Exception | None = None
             for attempt in range(_LEASE_RENEWAL_MAX_RETRIES):
@@ -818,16 +818,16 @@ class SIEAsyncClient:
                     if response.status_code >= HTTP_CLIENT_ERROR:
                         logger.warning(
                             "Failed to renew lease for pool '%s': HTTP %d (attempt %d/%d)",
-                            pool_name,
+                            safe_label(pool_name),
                             response.status_code,
                             attempt + 1,
                             _LEASE_RENEWAL_MAX_RETRIES,
                         )
                     else:
-                        logger.debug("Renewed lease for pool '%s'", pool_name)
+                        logger.debug("Renewed lease for pool '%s'", safe_label(pool_name))
                         break
                 except asyncio.CancelledError:
-                    logger.debug("Lease renewal task cancelled for pool '%s'", pool_name)
+                    logger.debug("Lease renewal task cancelled for pool '%s'", safe_label(pool_name))
                     return
                 except (aiohttp.ClientError, OSError) as e:
                     last_error = e
@@ -929,7 +929,7 @@ class SIEAsyncClient:
         async with self._pools_lock:
             existing_entry = self._pools.get(name)
             if isinstance(existing_entry, _PoolCreationInFlight):
-                logger.debug("Pool '%s' creation already in flight", name)
+                logger.debug("Pool '%s' creation already in flight", safe_label(name))
                 wait_for_creation = existing_entry.future
             else:
                 already_tracking = existing_entry is not None
@@ -946,7 +946,7 @@ class SIEAsyncClient:
 
         logger.info(
             "Creating/updating pool '%s' with gpus=%s, gpu_caps=%s, bundle=%s",
-            name,
+            safe_label(name),
             gpus,
             gpu_caps,
             bundle,
@@ -1012,7 +1012,7 @@ class SIEAsyncClient:
 
         data = response.json()
         state = data.get("status", {}).get("state", "unknown")
-        logger.info("Pool '%s' created/updated with state '%s'", name, state)
+        logger.info("Pool '%s' created/updated with state '%s'", safe_label(name), state)
 
         # Start lease renewal task for this pool if this client is not
         # already tracking it. Repeated create_pool calls intentionally still
@@ -1039,7 +1039,7 @@ class SIEAsyncClient:
                 self._pools[pool_name] = task
             else:
                 return
-        logger.debug("Started lease renewal task for pool '%s'", pool_name)
+        logger.debug("Started lease renewal task for pool '%s'", safe_label(pool_name))
 
     async def _pool_lease_renewal_loop(self, pool_name: str) -> None:
         """Async task loop to renew pool lease."""
@@ -1047,7 +1047,7 @@ class SIEAsyncClient:
             try:
                 await asyncio.sleep(DEFAULT_LEASE_RENEWAL_INTERVAL_S)
             except asyncio.CancelledError:
-                logger.debug("Lease renewal task cancelled for pool '%s'", pool_name)
+                logger.debug("Lease renewal task cancelled for pool '%s'", safe_label(pool_name))
                 return
             last_error: Exception | None = None
             for attempt in range(_LEASE_RENEWAL_MAX_RETRIES):
@@ -1059,16 +1059,16 @@ class SIEAsyncClient:
                     if response.status_code >= HTTP_CLIENT_ERROR:
                         logger.warning(
                             "Failed to renew lease for pool '%s': HTTP %d (attempt %d/%d)",
-                            pool_name,
+                            safe_label(pool_name),
                             response.status_code,
                             attempt + 1,
                             _LEASE_RENEWAL_MAX_RETRIES,
                         )
                     else:
-                        logger.debug("Renewed lease for pool '%s'", pool_name)
+                        logger.debug("Renewed lease for pool '%s'", safe_label(pool_name))
                         break
                 except asyncio.CancelledError:
-                    logger.debug("Lease renewal task cancelled for pool '%s'", pool_name)
+                    logger.debug("Lease renewal task cancelled for pool '%s'", safe_label(pool_name))
                     return
                 except (aiohttp.ClientError, OSError) as e:
                     last_error = e
@@ -1227,7 +1227,7 @@ class SIEAsyncClient:
 
         if self._pool_spec is not None and pool_name == self._pool_spec.get("name"):
             self._pool_created = False
-        logger.info("Deleted pool '%s'", pool_name)
+        logger.info("Deleted pool '%s'", safe_label(pool_name))
         return True
 
     async def close(self) -> None:

@@ -594,7 +594,7 @@ class SIEClient:
                 return
 
             pool_name = self._pool_spec["name"]
-            logger.info("Creating pool '%s'", pool_name)
+            logger.info("Creating pool '%s'", safe_label(pool_name))
 
             # Build pool creation request
             request_body: dict[str, Any] = {"name": pool_name}
@@ -643,7 +643,7 @@ class SIEClient:
             data = response.json()
             # Handle nested structure: data["status"]["state"]
             state = data.get("status", {}).get("state", "unknown")
-            logger.info("Pool '%s' created with state '%s'", pool_name, state)
+            logger.info("Pool '%s' created with state '%s'", safe_label(pool_name), state)
 
             self._pool_created = True
 
@@ -662,7 +662,7 @@ class SIEClient:
             daemon=True,
         )
         self._lease_renewal_thread.start()
-        logger.debug("Started lease renewal thread for pool '%s'", self._pool_spec["name"])
+        logger.debug("Started lease renewal thread for pool '%s'", safe_label(self._pool_spec["name"]))
 
     def _lease_renewal_loop(self) -> None:
         """Background thread loop to renew pool lease."""
@@ -682,13 +682,13 @@ class SIEClient:
                     if response.status_code >= HTTP_CLIENT_ERROR:
                         logger.warning(
                             "Failed to renew lease for pool '%s': HTTP %d (attempt %d/%d)",
-                            pool_name,
+                            safe_label(pool_name),
                             response.status_code,
                             attempt + 1,
                             _LEASE_RENEWAL_MAX_RETRIES,
                         )
                     else:
-                        logger.debug("Renewed lease for pool '%s'", pool_name)
+                        logger.debug("Renewed lease for pool '%s'", safe_label(pool_name))
                         break
                 except (httpx.HTTPError, OSError) as e:
                     last_error = e
@@ -792,7 +792,7 @@ class SIEClient:
 
         logger.info(
             "Creating/updating pool '%s' with gpus=%s, gpu_caps=%s, bundle=%s",
-            name,
+            safe_label(name),
             gpus,
             gpu_caps,
             bundle,
@@ -844,7 +844,7 @@ class SIEClient:
         # Pool created successfully
         data = response.json()
         state = data.get("status", {}).get("state", "unknown")
-        logger.info("Pool '%s' created/updated with state '%s'", name, state)
+        logger.info("Pool '%s' created/updated with state '%s'", safe_label(name), state)
 
         # Start lease renewal thread for this pool if this client is not
         # already tracking it. Repeated create_pool calls intentionally still
@@ -867,7 +867,7 @@ class SIEClient:
             self._pools[pool_name] = (thread, stop_event)
             thread.start()
 
-        logger.debug("Started lease renewal thread for pool '%s'", pool_name)
+        logger.debug("Started lease renewal thread for pool '%s'", safe_label(pool_name))
 
     def _pool_lease_renewal_loop(self, pool_name: str, stop_event: threading.Event) -> None:
         """Background thread loop to renew pool lease."""
@@ -882,13 +882,13 @@ class SIEClient:
                     if response.status_code >= HTTP_CLIENT_ERROR:
                         logger.warning(
                             "Failed to renew lease for pool '%s': HTTP %d (attempt %d/%d)",
-                            pool_name,
+                            safe_label(pool_name),
                             response.status_code,
                             attempt + 1,
                             _LEASE_RENEWAL_MAX_RETRIES,
                         )
                     else:
-                        logger.debug("Renewed lease for pool '%s'", pool_name)
+                        logger.debug("Renewed lease for pool '%s'", safe_label(pool_name))
                         break
                 except (httpx.HTTPError, OSError) as e:
                     last_error = e
@@ -1063,7 +1063,7 @@ class SIEClient:
 
         if self._pool_spec is not None and pool_name == self._pool_spec.get("name"):
             self._pool_created = False
-        logger.info("Deleted pool '%s'", pool_name)
+        logger.info("Deleted pool '%s'", safe_label(pool_name))
         return True
 
     def close(self) -> None:
