@@ -2071,6 +2071,48 @@ fn checked_governed_route(
     Ok(route)
 }
 
+/// Check the bundle side of one exact deployment-owned route.
+///
+/// An explicit bundle override must name the route's bundle: a conflicting
+/// override is a client error, never a reason to pick another bundle. The
+/// route's bundle must also be one the registry resolves for the route's
+/// model. A miss there is deployment drift and fails closed.
+#[allow(clippy::result_large_err)]
+fn check_governed_bundle(
+    state: &AppState,
+    bundle_override: &str,
+    customer_model: &str,
+    intent: GenerationRequestIntent,
+    route: &GovernedGenerationRoute,
+) -> Result<(), Response> {
+    if !bundle_override.is_empty() && bundle_override != route.bundle {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json_openai_error(
+                format!(
+                    "Bundle override '{}' conflicts with the deployment route for this model",
+                    bundle_override
+                ),
+                oai_type::INVALID_REQUEST,
+                Some("model"),
+                oai_code::INVALID_REQUEST,
+            )),
+        )
+            .into_response());
+    }
+    match state
+        .model_registry
+        .resolve_bundle(&route.model, Some(&route.bundle))
+    {
+        Ok(resolved) if resolved == route.bundle => Ok(()),
+        _ => Err(governed_generation_route_failure(
+            customer_model,
+            intent,
+            "compiled bundle is incompatible with the physical model",
+        )),
+    }
+}
+
 /// Validate caller overrides against one exact deployment-owned route.
 ///
 /// An omitted header adopts the governed coordinate. An explicit, conflicting
@@ -2547,36 +2589,14 @@ async fn resolve_routing(
     };
 
     if let Some(route) = governed_route.as_ref() {
-        if !bundle_override.is_empty() && bundle_override != route.bundle {
-            return Err(Box::new(
-                (
-                    StatusCode::BAD_REQUEST,
-                    Json(json_openai_error(
-                        format!(
-                            "Bundle override '{}' conflicts with the deployment route for this model",
-                            bundle_override
-                        ),
-                        oai_type::INVALID_REQUEST,
-                        Some("model"),
-                        oai_code::INVALID_REQUEST,
-                    )),
-                )
-                    .into_response(),
-                ));
-        }
-        match state
-            .model_registry
-            .resolve_bundle(&route.model, Some(&route.bundle))
-        {
-            Ok(resolved) if resolved == route.bundle => {}
-            _ => {
-                return Err(Box::new(governed_generation_route_failure(
-                    &model_name,
-                    generation_intent.expect("governed generation has request intent"),
-                    "compiled bundle is incompatible with the physical model",
-                )));
-            }
-        }
+        check_governed_bundle(
+            state,
+            &bundle_override,
+            &model_name,
+            generation_intent.expect("governed generation has request intent"),
+            route,
+        )
+        .map_err(Box::new)?;
     }
 
     // Try model registry resolution. Three cases:
@@ -9056,34 +9076,13 @@ async fn resolve_generation_route(
         }
     };
     if let Some(route) = governed.as_ref() {
-        if !explicit_bundle_override.is_empty() && explicit_bundle_override != route.bundle {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(json_openai_error(
-                    format!(
-                        "Bundle override '{}' conflicts with the deployment route for this model",
-                        explicit_bundle_override
-                    ),
-                    oai_type::INVALID_REQUEST,
-                    Some("model"),
-                    oai_code::INVALID_REQUEST,
-                )),
-            )
-                .into_response());
-        }
-        match state
-            .model_registry
-            .resolve_bundle(&route.model, Some(&route.bundle))
-        {
-            Ok(resolved) if resolved == route.bundle => {}
-            _ => {
-                return Err(governed_generation_route_failure(
-                    customer_model,
-                    request_intent,
-                    "compiled bundle is incompatible with the physical model",
-                ));
-            }
-        }
+        check_governed_bundle(
+            state,
+            explicit_bundle_override,
+            customer_model,
+            request_intent,
+            route,
+        )?;
     }
     let bundle = governed
         .as_ref()
