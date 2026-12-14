@@ -133,6 +133,7 @@ class TestModelWorkerLoRABatching:
         self, mock_adapter: MagicMock, preformed: bool, width: int
     ) -> None:
         mock_adapter.supports_lora.return_value = True
+        mock_adapter.lora_capability.return_value = mock_adapter
         mock_adapter.max_loras_per_batch.return_value = 4
         mock_adapter.max_concurrent_dispatch.return_value = width
         mock_adapter.encode.side_effect = LoraUnavailableError("The declared LoRA is loading or draining")
@@ -375,3 +376,16 @@ class TestDrainActiveBatcherFairness:
     async def test_drain_noop_when_batcher_absent(self) -> None:
         worker = ModelWorker(MagicMock(), WorkerConfig())
         assert await worker._drain_active_batcher("no-such-lora") is False
+
+
+@pytest.mark.parametrize("supports_lora", [True, False])
+def test_the_worker_reads_the_lora_batch_limit_from_the_capability(supports_lora: bool) -> None:
+    capability = MagicMock()
+    capability.max_loras_per_batch.return_value = 4
+    adapter = MagicMock()
+    adapter.supports_lora.return_value = supports_lora
+    adapter.max_loras_per_batch.return_value = 8 if supports_lora else None
+    adapter.lora_capability.return_value = capability if supports_lora else None
+
+    expected = 4 if supports_lora else None
+    assert ModelWorker(adapter, WorkerConfig()).max_loras_per_batch == expected
