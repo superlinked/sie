@@ -73,6 +73,7 @@ from sie_server.adapters.decision.questions import Question, neutralize
 from sie_server.adapters.errors import InputTooLongError
 from sie_server.adapters.lora import LoraRuntimeConfig, LoraUnavailableError
 from sie_server.adapters.sglang._lora import validate_preload_loras
+from sie_server.config.model import is_immutable_revision
 from sie_server.core.inference_output import ExtractItemError, ExtractOutput
 from sie_server.types.inputs import InvalidInputError, Item
 from sie_server.types.lora import InvalidLoraSelectionError, split_lora_selection
@@ -368,7 +369,14 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         self._reuse_prefix = bool(reuse_prefix)
         self._graph_tokens = tuple(sorted(graph_tokens or ()))
         self._lora_aliases: dict[str, str] = dict(lora_paths or {})
+        if any(
+            pin is not None and (not isinstance(pin, str) or not is_immutable_revision(pin))
+            for pin in (lora_revisions or {}).values()
+        ):
+            raise ValueError("LoRA revisions must be immutable 40-hex commits")
         self._lora_revisions = {source: (lora_revisions or {}).get(source) for source in self._lora_aliases.values()}
+        # The directory each declared source was last fetched to; a load attaches only that one.
+        self._lora_fetched: dict[str, str] = {}
         self._preloaded = preloaded
         self._max_loaded_loras, self._lora_rank = max_loaded_loras, lora_rank
         self._lora_slots: dict[str, int] = {}
@@ -560,6 +568,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         directory = resolve_lora_source(canonical, pinned, optional=_ADAPTER_FILES)
         # The registry may evict an adapter to make room once the files are fetched; a refusal comes before that.
         self._read_adapter_config(directory)
+        self._lora_fetched[canonical] = str(directory)
         return str(directory)
 
     def load_lora(self, lora_path: str, revision: str | None = None, *, source: str | None = None) -> int:
@@ -571,6 +580,10 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         """
         self._check_decision_loaded()
         canonical = self._lora_source(lora_path)
+        if revision is not None and revision != self._lora_revisions[canonical]:
+            raise ValueError("LoRA revision differs from the declared source")
+        if source is not None and source != self._lora_fetched.get(canonical):
+            raise ValueError("LoRA source must be the directory fetched for this declaration")
         directory = Path(source if source is not None else self.fetch_lora(canonical, revision))
         engine = self._engine
         order, inactive, scoring = self._read_adapter_config(directory)
