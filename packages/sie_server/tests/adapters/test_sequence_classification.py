@@ -240,9 +240,26 @@ def test_predicate_questions_are_answered_with_their_class_scores(fixture: str, 
     assert output.data is not None
     for answers, expected in zip(output.data, scores, strict=True):
         assert list(answers) == ["first", names[1], "again"]
+        top = max(expected, key=lambda name: expected[name])
         for qid, name in zip(answers, [names[0], names[1], names[0]], strict=True):
             p = expected[name]
-            assert answers[qid] == {"type": "noul", "noul": p, "answer": p > 0.5, "confidence": max(p, 1.0 - p)}
+            answer = p > 0.5 if fixture == "multi" else name == top
+            assert answers[qid] == {"type": "noul", "noul": p, "answer": answer, "confidence": max(p, 1.0 - p)}
+
+
+def test_a_softmax_head_answers_true_for_its_most_probable_class_only(single: Path, multi: Path) -> None:
+    softmax = _adapter(single)
+    # The top class is below 0.5, and a tie goes to the lower index.
+    assert [softmax._predicate([0.4, 0.35, 0.25], i)["answer"] for i in range(3)] == [True, False, False]
+    assert [softmax._predicate([0.2, 0.4, 0.4], i)["answer"] for i in range(3)] == [False, True, False]
+    sigmoid = _adapter(multi)
+    assert [sigmoid._predicate([0.9, 0.6, 0.5, 0.1], i)["answer"] for i in range(4)] == [True, True, False, False]
+
+
+def test_a_quoted_value_is_bounded_before_its_repr_is_built() -> None:
+    with patch.object(module, "repr", side_effect=AssertionError("unbounded repr"), create=True):
+        assert len(module._quoted(["x" * 100_000] * 1000)) <= 64
+        assert len(module._quoted("x" * 100_000)) <= 64
 
 
 def test_an_unreadable_item_fails_alone_on_the_question_path(single: Path) -> None:
@@ -282,6 +299,9 @@ def test_profile_labels_must_copy_the_checkpoint_classes(single: Path) -> None:
     for labels in ({}, ["positive"], {"positive": True}, {"positive": "0"}, {"": 0}):
         with pytest.raises(ValueError, match="labels must map class names to their integer indices"):
             SequenceClassificationAdapter(single, labels=labels)
+    # YAML reads an unquoted yes or no as a boolean.
+    with pytest.raises(ValueError, match=r"string\. Quote a name such as yes, no"):
+        SequenceClassificationAdapter(single, labels={True: 0, False: 1})
 
 
 def test_long_text_is_truncated_like_the_pipeline(single: Path) -> None:

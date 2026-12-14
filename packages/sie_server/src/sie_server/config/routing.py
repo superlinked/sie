@@ -108,11 +108,14 @@ def fixed_question_fallback_refusal(config: ModelConfig) -> str | None:
 
     Its requests carry the ``default`` profile's labels as their questions, and a remote
     fallback profile cannot declare labels, so nothing shows it answers the same questions.
+    A profile without ``labels`` asks no fixed questions: a sequence classifier without them
+    serves ``extract`` only, and may fall back.
     """
     routing = config.routing
     if routing is None or routing.fallback_profile is None:
         return None
-    if config._resolve_profile_uncached("default").adapter_path not in _FIXED_QUESTION_ADAPTERS:
+    default = config._resolve_profile_uncached("default")
+    if default.adapter_path not in _FIXED_QUESTION_ADAPTERS or default.loadtime.get("labels") is None:
         return None
     return (
         f"Model '{config.sie_id}': a fixed-question model cannot fall back to '{routing.fallback_profile}', "

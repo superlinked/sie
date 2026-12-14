@@ -232,13 +232,16 @@ serves a fine-tuned `AutoModelForSequenceClassification` checkpoint. It is a
 fixed-question model: each class of the checkpoint's `config.id2label` is a
 question, a question's `name` selects it, and the answer is the class's score
 (a softmax over the classes, or a sigmoid per class for a multi-label head).
-`instructions` are not read, and the model has no segments.
+For a softmax head the answer is true for the most probable class only, the
+lowest class index on a tie, so it can be true below 0.5. For a sigmoid head it
+is true above 0.5. `instructions` are not read, and the model has no segments.
 
 The decision routes read the questions from the profile's `labels`, which maps
 every class name to its index in `config.id2label`, so the gateway needs no
 access to the checkpoint. Their order is the order of the answers when
 `questions` is omitted. The load fails when `labels` and `config.id2label`
-disagree:
+disagree. Quote a class name such as `yes` or `no`, which YAML reads as a
+boolean:
 
 ```yaml
 sie_id: acme/clause-classifier
@@ -256,8 +259,8 @@ profiles:
         labels: {unfair: 1, fair: 0}
 ```
 
-Without `labels` the model still serves `extract`, but the decision routes
-know no question to ask it. On `extract`, `output_schema` predicate questions
+Without `labels` the model still serves `extract`, and may fall back to a
+routing profile, but the decision routes know no question to ask it. On `extract`, `output_schema` predicate questions
 get the same answers:
 
 ```python

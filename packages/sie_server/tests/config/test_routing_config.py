@@ -491,3 +491,15 @@ def test_a_fixed_question_model_cannot_fall_back(adapter_path: str) -> None:
     open_question = fixed | {"adapter_path": "sie_server.adapters.sglang.label_token:SGLangDecisionAdapter"}
     config = ModelConfig.model_validate(hybrid(profiles={"default": open_question, "remote": remote_profile()}))
     assert fixed_question_fallback_refusal(config) is None
+
+
+def test_a_classifier_without_labels_asks_no_fixed_questions_and_may_fall_back() -> None:
+    classifier = {
+        "adapter_path": "sie_server.adapters.sequence_classification.adapter:SequenceClassificationAdapter",
+        "max_batch_tokens": 8192,
+    }
+    config = ModelConfig.model_validate(hybrid(profiles={"default": classifier, "remote": remote_profile()}))
+    assert fixed_question_fallback_refusal(config) is None
+    labelled = classifier | {"adapter_options": {"loadtime": {"labels": {"fair": 0, "unfair": 1}}}}
+    config = ModelConfig.model_validate(hybrid(profiles={"default": labelled, "remote": remote_profile()}))
+    assert "cannot fall back" in (fixed_question_fallback_refusal(config) or "")

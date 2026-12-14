@@ -22,6 +22,7 @@ the load fails when the two disagree.
 from __future__ import annotations
 
 import logging
+import reprlib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -53,6 +54,8 @@ _OFFSET_POSITION_MODEL_TYPES = frozenset(
 _NO_LIMIT = 1 << 40
 _MAX_QUOTED_CHARS = 64
 _MAX_LISTED_LABELS = 32
+# Bounds a value's repr while it is built, whatever its size or nesting.
+_REPR = reprlib.Repr(maxstring=_MAX_QUOTED_CHARS, maxother=_MAX_QUOTED_CHARS, maxlong=_MAX_QUOTED_CHARS)
 
 
 class SequenceClassificationAdapter(FlashBaseAdapter):
@@ -90,10 +93,15 @@ class SequenceClassificationAdapter(FlashBaseAdapter):
             raise ValueError("max_seq_length must be an integer of at least 2")
         if isinstance(max_forward_tokens, bool) or not isinstance(max_forward_tokens, int) or max_forward_tokens < 1:
             raise ValueError("max_forward_tokens must be a positive integer")
+        if labels is not None and isinstance(labels, Mapping) and any(not isinstance(name, str) for name in labels):
+            raise ValueError(
+                "labels must name each class with a string. Quote a name such as yes, no, on or off, "
+                "which YAML reads as a boolean"
+            )
         if labels is not None and (
             not isinstance(labels, Mapping)
             or not labels
-            or any(not isinstance(name, str) or not name for name in labels)
+            or any(not name for name in labels)
             or any(isinstance(index, bool) or not isinstance(index, int) for index in labels.values())
         ):
             raise ValueError("labels must map class names to their integer indices in config.id2label")
@@ -382,7 +390,7 @@ class SequenceClassificationAdapter(FlashBaseAdapter):
                 if questions is None:
                     classifications[i] = self._rank(item_scores, selected)
                 else:
-                    data[i] = {qid: _predicate(item_scores[index]) for qid, index in questions}
+                    data[i] = {qid: self._predicate(item_scores, index) for qid, index in questions}
                 counts[i] = len(row["input_ids"])
         for i, answer in refusals.items():
             data[i] = {qid: dict(answer) for qid, _ in questions or ()}
@@ -394,15 +402,23 @@ class SequenceClassificationAdapter(FlashBaseAdapter):
             input_token_counts=counts,
         )
 
+    def _predicate(self, scores: list[float], index: int) -> dict[str, Any]:
+        """A predicate answer for class ``index``.
+
+        A softmax head picks one class, so ``answer`` is true for its most probable class only, the
+        lowest index on a tie. A sigmoid head scores each class on its own, so it is true above 0.5.
+        """
+        p = float(scores[index])
+        if self._sigmoid:
+            answer = p > 0.5
+        else:
+            answer = index == max(range(len(scores)), key=lambda i: (scores[i], -i))
+        return {"type": "noul", "noul": p, "answer": answer, "confidence": max(p, 1.0 - p)}
+
     def _rank(self, scores: list[float], selected: list[int] | None) -> list[Classification]:
         indices = range(len(self._labels)) if selected is None else selected
         ranked = sorted(indices, key=lambda i: (-scores[i], i))
         return [Classification(label=self._labels[i], score=float(scores[i])) for i in ranked]
-
-
-def _predicate(score: float) -> dict[str, Any]:
-    p = float(score)
-    return {"type": "noul", "noul": p, "answer": p > 0.5, "confidence": max(p, 1.0 - p)}
 
 
 def _chunks(lengths: list[int], budget: int) -> list[tuple[int, int]]:
@@ -425,5 +441,5 @@ def _rows(encoding: Any) -> list[dict[str, list[int]]]:
 
 
 def _quoted(value: object) -> str:
-    text = repr(value)
+    text = _REPR.repr(value)
     return text if len(text) <= _MAX_QUOTED_CHARS else f"{text[: _MAX_QUOTED_CHARS - 3]}..."
