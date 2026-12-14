@@ -163,6 +163,8 @@ _MAX_BODY_BYTES = int(os.environ.get("SIE_CHAT_MAX_BODY_BYTES", str(8 * 1024 * 1
 # fence for malformed/non-token responses.
 _MAX_CHAT_RESPONSE_BYTES = int(os.environ.get("SIE_CHAT_MAX_RESPONSE_BYTES", str(32 * 1024 * 1024)))
 _MAX_CHAT_TOOLS = 64
+_MAX_ECHO_CHARS = 64
+"""The most characters of an unknown field's name that a refusal repeats. The caller chooses its length."""
 _TOOL_NAME = re.compile(r"[a-zA-Z0-9_-]{1,64}")
 _MAX_CHAT_MESSAGES = 4096
 _MAX_CHAT_CHOICES = 128
@@ -597,7 +599,7 @@ def _has_image_parts(messages: list[Any]) -> bool:
 def _validate_cuda_chat_body(body: dict[str, Any]) -> None:
     unknown_fields = body.keys() - _CUDA_CHAT_FIELDS
     if unknown_fields:
-        unknown = sorted(unknown_fields)[0]
+        unknown = sorted(unknown_fields)[0][:_MAX_ECHO_CHARS]
         raise _bad_request(f"field '{unknown}' is not supported", param=unknown, code="unsupported_field")
 
     _validate_common_chat_body(body)
@@ -734,7 +736,7 @@ def _reject_strict_tools(body: dict[str, Any]) -> None:
 def _validate_mlx_chat_body(body: dict[str, Any]) -> None:
     unknown_fields = body.keys() - _MLX_CHAT_FIELDS
     if unknown_fields:
-        unknown = sorted(unknown_fields)[0]
+        unknown = sorted(unknown_fields)[0][:_MAX_ECHO_CHARS]
         raise _bad_request(f"field '{unknown}' is not supported", param=unknown, code="unsupported_field")
 
     _validate_common_chat_body(body)
@@ -2178,7 +2180,7 @@ async def _rerank(
     allowed_fields = {"model", "query", "documents", "top_n", "return_documents", "options"}
     unknown_fields = body.keys() - allowed_fields
     if unknown_fields:
-        unknown = sorted(unknown_fields)[0]
+        unknown = sorted(unknown_fields)[0][:_MAX_ECHO_CHARS]
         raise _bad_request(f"field '{unknown}' is not supported", param=unknown)
 
     model = body.get("model")

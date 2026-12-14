@@ -64,6 +64,8 @@ _MAX_PROMPT_BYTES = int(os.environ.get("SIE_GENERATE_MAX_PROMPT_BYTES", str(4 * 
 _MAX_U32 = (1 << 32) - 1
 _MAX_F32 = 3.4028234663852886e38
 _MAX_RETRY_AFTER_S = 60
+_MAX_ECHO_CHARS = 64
+"""The most characters of an unknown field's name that a refusal repeats. The caller chooses its length."""
 _RETRY_HINT_CODES = frozenset({"RESOURCE_EXHAUSTED", "rate_limit_exceeded"})
 _SUPPORTED_FIELDS = frozenset(
     {
@@ -250,7 +252,7 @@ def _parse_params(body: dict[str, Any]) -> _CompletionParams:
             )
     unknown = set(body) - _SUPPORTED_FIELDS
     if unknown:
-        field = sorted(unknown)[0]
+        field = sorted(unknown)[0][:_MAX_ECHO_CHARS]
         raise _CompletionError(
             f"'{field}' is not supported by this endpoint",
             param=field,
