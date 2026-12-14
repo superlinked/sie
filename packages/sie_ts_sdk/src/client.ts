@@ -733,6 +733,20 @@ function urlOriginForLogging(url: string): string {
 }
 
 /**
+ * `url` with any `user:password@` replaced by `***@`, for a message about a
+ * rejected baseUrl.
+ *
+ * The SDK never puts a caught error's own `message` into its messages or
+ * warnings. fetch quotes an invalid header value (credential included) and
+ * an unparsable URL (userinfo and query included). Only `error.name` and the
+ * `cause` error codes are used. `tests/connectionErrorText.test.ts` sweeps
+ * the sources for this.
+ */
+function redactUserinfo(url: string): string {
+  return url.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#]*@/i, "$1***@");
+}
+
+/**
  * Fetch failure codes worth retrying: the connection could not be made, or the
  * peer dropped it before a response arrived. Mirrors the Python SDK's
  * transient connect errnos plus undici's own connect-timeout and socket codes.
@@ -800,14 +814,14 @@ function connectionErrorFromFetchTypeError(error: TypeError): SIEConnectionError
     error.message.includes("Invalid URL")
   ) {
     return new SIEConnectionError(
-      `Invalid request URL (${error.message}). baseUrl must be an absolute http(s) URL, e.g. "http://localhost:8080".`,
+      `Invalid request URL (${error.name}). baseUrl must be an absolute http(s) URL, e.g. "http://localhost:8080".`,
       "other",
     );
   }
   if (codes.length === 0) {
-    return new SIEConnectionError(`Connection failed: ${error.message}`, "connect");
+    return new SIEConnectionError(`Connection failed (${error.name})`, "connect");
   }
-  const detail = `${error.message} (${codes.join(", ")})`;
+  const detail = `${error.name} (${codes.join(", ")})`;
   if (codes.some((code) => SENT_REQUEST_TIMEOUT_CODES.has(code))) {
     return new SIEConnectionError(
       `Request timed out waiting for the response: ${detail}. Not retried because the server may already be processing the request.`,
@@ -1002,7 +1016,7 @@ export class SIEClient {
       !hasRealAuthority
     ) {
       throw new TypeError(
-        `Invalid baseUrl "${url}": must be an absolute http(s) URL with a host, e.g. "http://localhost:8080".`,
+        `Invalid baseUrl "${redactUserinfo(url)}": must be an absolute http(s) URL with a host, e.g. "http://localhost:8080".`,
       );
     }
     // Remove trailing slashes, without a regex: `/\/+$/` backtracks
@@ -2131,7 +2145,7 @@ export class SIEClient {
           chunk = JSON.parse(payload) as T;
         } catch (err) {
           throw new RequestError(
-            `Failed to parse SSE chunk as JSON: ${err instanceof Error ? err.message : String(err)}`,
+            `Failed to parse SSE chunk as JSON (${err instanceof Error ? err.name : typeof err})`,
           );
         }
         const streamErr = extractError(chunk);
@@ -2584,7 +2598,7 @@ export class SIEClient {
         throw new PoolError(`Timeout creating pool '${name}'`, name);
       }
       throw new PoolError(
-        `Failed to create pool '${name}': ${error instanceof Error ? error.message : "Unknown error"}`,
+        `Failed to create pool '${name}' (${error instanceof Error ? error.name : "Unknown error"})`,
         name,
       );
     } finally {
@@ -2893,7 +2907,7 @@ export class SIEClient {
             if (!warnedConnectRetry) {
               warnedConnectRetry = true;
               console.warn(
-                `[SIE SDK] Connection to ${urlOriginForLogging(this.baseUrl)} failed (${err.message}); ` +
+                `[SIE SDK] Connection to ${urlOriginForLogging(this.baseUrl)} failed (${err.name}); ` +
                   `retrying for up to ${this.provisionTimeout}ms`,
               );
             }
@@ -3129,7 +3143,7 @@ export class SIEClient {
         if (error instanceof TypeError) {
           if (followingContinuation) {
             throw new SIEConnectionError(
-              `Failed to retrieve the in-flight request result: ${error.message}`,
+              `Failed to retrieve the in-flight request result (${error.name})`,
               "other",
             );
           }
@@ -3413,7 +3427,7 @@ export class SIEClient {
   private async readRef(ref: string): Promise<Uint8Array> {
     if (!ref.startsWith("http://") && !ref.startsWith("https://")) {
       throw new RequestError(
-        `cannot retrieve payload-store ref ${JSON.stringify(ref)} (the TS SDK reads http(s) refs)`,
+        "cannot retrieve a payload-store ref that is not an http(s) URL",
         "bad_ref",
         400,
       );

@@ -394,7 +394,7 @@ export function decodeChunkBytes(raw: Uint8Array): JobResultItem[] {
   } catch (error) {
     // Normalize any decode failure to one signal.
     throw new MalformedChunkError(
-      `chunk ref bytes are not decodable msgpack: ${error instanceof Error ? error.message : String(error)}`,
+      `chunk ref bytes are not decodable msgpack (${error instanceof Error ? error.name : typeof error})`,
     );
   }
   if (!Array.isArray(results)) {
