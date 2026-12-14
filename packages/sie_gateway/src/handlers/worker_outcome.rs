@@ -76,7 +76,9 @@ pub(crate) fn worker_error_openai_type(code: &str) -> &'static str {
         "invalid_request" | "unsupported_field" | PAYLOAD_TOO_LARGE_ERROR_CODE => {
             oai_type::INVALID_REQUEST
         }
-        "context_exceeded" | INPUT_TOO_LONG_ERROR_CODE => oai_type::CONTEXT_LENGTH_EXCEEDED,
+        // OpenAI types a context-length refusal as an invalid request. The
+        // SIE code stays in `error.code`, where the SDKs look for it.
+        "context_exceeded" | INPUT_TOO_LONG_ERROR_CODE => oai_type::INVALID_REQUEST,
         "rate_limit_exceeded" => oai_type::RATE_LIMIT,
         COLD_START_RATE_LIMITED_ERROR_CODE => oai_type::RATE_LIMIT,
         _ => oai_type::SERVER_ERROR,

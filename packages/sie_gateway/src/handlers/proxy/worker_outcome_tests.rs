@@ -47,7 +47,7 @@ const fn retryable(
 const ROWS: &[Row] = &[
     row("inference_error", 500, "server_error"),
     row("grammar_compile_failed", 500, "server_error"),
-    row("INPUT_TOO_LONG", 400, "context_length_exceeded"),
+    row("INPUT_TOO_LONG", 400, "invalid_request_error"),
     retryable("MODEL_LOADING", 503, "server_error", ("5", "MODEL_LOADING")),
     row("MODEL_OUTPUT_PARSE_ERROR", 500, "server_error"),
     retryable(
@@ -61,7 +61,7 @@ const ROWS: &[Row] = &[
     row("MODEL_LOAD_FAILED", 502, "server_error"),
     row("PAYLOAD_TOO_LARGE", 413, "invalid_request_error"),
     row("cancelled", 408, "server_error"),
-    row("context_exceeded", 400, "context_length_exceeded"),
+    row("context_exceeded", 400, "invalid_request_error"),
     row("empty_model_output", 500, "server_error"),
     row("invalid_guard_verdict", 500, "server_error"),
     row("grammar_invalid", 500, "server_error"),

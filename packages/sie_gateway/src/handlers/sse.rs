@@ -3054,7 +3054,7 @@ mod tests {
         for (code, streamed_type) in [
             ("inference_error", "server_error"),
             ("grammar_compile_failed", "server_error"),
-            ("INPUT_TOO_LONG", "context_length_exceeded"),
+            ("INPUT_TOO_LONG", "invalid_request_error"),
             ("MODEL_LOADING", "server_error"),
             ("MODEL_OUTPUT_PARSE_ERROR", "server_error"),
             ("RESOURCE_EXHAUSTED", "server_error"),
@@ -3063,7 +3063,7 @@ mod tests {
             ("MODEL_LOAD_FAILED", "server_error"),
             ("PAYLOAD_TOO_LARGE", "invalid_request_error"),
             ("cancelled", "server_error"),
-            ("context_exceeded", "context_length_exceeded"),
+            ("context_exceeded", "invalid_request_error"),
             ("empty_model_output", "server_error"),
             ("invalid_guard_verdict", "server_error"),
             ("grammar_invalid", "server_error"),

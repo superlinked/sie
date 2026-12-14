@@ -13772,7 +13772,7 @@ async fn test_an_input_too_long_generation_worker_error_returns_400() {
         .unwrap();
     let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["error"]["code"], INPUT_TOO_LONG_ERROR_CODE);
-    assert_eq!(value["error"]["type"], oai_type::CONTEXT_LENGTH_EXCEEDED);
+    assert_eq!(value["error"]["type"], oai_type::INVALID_REQUEST);
     assert_eq!(
         value["error"]["message"],
         "the rendered prompt exceeds the model's input limit"
