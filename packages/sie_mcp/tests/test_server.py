@@ -6,13 +6,15 @@ import pytest
 # dependency closure — skip these in environments (integration/docker) without it.
 pytest.importorskip("mcp")
 
+from sie_mcp import server as server_module
 from sie_mcp.config import (
     DEFAULT_MAX_DOCUMENT_BYTES,
     DEFAULT_MAX_IMAGE_BYTES,
     DEFAULT_VLOCR_MODEL,
     MCPConfig,
 )
-from sie_mcp.server import _page_spans, _resolve_text_input, _transport_security
+from sie_mcp.server import _client_headers, _lifespan, _page_spans, _resolve_text_input, _transport_security
+from sie_sdk import SIEAsyncClient
 
 
 def _cfg(**overrides: object) -> MCPConfig:
@@ -114,3 +116,37 @@ def test_page_spans_come_from_the_converted_document() -> None:
     assert _page_spans(metadata) == spans
     assert _page_spans({"input_type": "document_base64", "document_metadata": {}}) is None
     assert _page_spans({"input_type": "content"}) is None
+
+
+class _RecordingClient:
+    def __init__(self, base_url: str, **kwargs: object) -> None:
+        self.base_url = base_url
+        self.kwargs = kwargs
+
+    async def close(self) -> None:
+        pass
+
+
+async def test_sie_calls_name_the_client_in_the_user_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SIE_BASE_URL", "https://api.example.com")
+    monkeypatch.setattr(server_module, "SIEAsyncClient", _RecordingClient)
+
+    async with _lifespan(object()) as state:  # type: ignore[arg-type]
+        client = state["client"]
+
+    user_agent = client.kwargs["base_url_headers"]["User-Agent"]
+    assert user_agent.split("/")[0] == "sie-mcp"
+
+
+@pytest.mark.parametrize("base_url", ["http://localhost:8080", "https://user:secret@gateway.example.com"])
+def test_no_user_agent_header_where_the_sdk_refuses_origin_headers(base_url: str) -> None:
+    assert _client_headers(base_url) is None
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    ["https://api.example.com", "HTTPS://api.example.com:8443", "http://localhost:8080", "https://u:p@example.com"],
+)
+async def test_client_headers_are_accepted_by_the_sdk(base_url: str) -> None:
+    client = SIEAsyncClient(base_url, api_key="", base_url_headers=_client_headers(base_url))
+    await client.close()
