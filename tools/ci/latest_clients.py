@@ -43,17 +43,33 @@ def python_client(url: str) -> list[str]:
     ]
 
 
-def run_npm_client(url: str) -> int:
+def succeeds(command: list[str], cwd: Path | None = None) -> bool:
+    """Run one probe step. A step that runs past ``TIMEOUT_S`` fails, and the next probe still runs."""
+    try:
+        return subprocess.run(command, cwd=cwd, check=False, timeout=TIMEOUT_S).returncode == 0
+    except subprocess.TimeoutExpired:
+        print(f"Timed out after {TIMEOUT_S} s: {' '.join(command)}", file=sys.stderr)
+        return False
+
+
+def npm_client_succeeds(url: str) -> bool:
     with tempfile.TemporaryDirectory(prefix="sie-latest-npm-") as directory:
         root = Path(directory)
         (root / "package.json").write_text(json.dumps({"private": True, "type": "module"}))
         shutil.copy(HERE / "latest_anthropic.mjs", root)
         install = ["mise", "exec", "--", "npm", "install", "--ignore-scripts", "--no-audit", "--no-fund"]
-        installed = subprocess.run([*install, "@anthropic-ai/sdk@latest"], cwd=root, check=False, timeout=TIMEOUT_S)
-        if installed.returncode != 0:
-            return installed.returncode
         node = ["mise", "exec", "--", "node", "latest_anthropic.mjs", url, MODEL]
-        return subprocess.run(node, cwd=root, check=False, timeout=TIMEOUT_S).returncode
+        return succeeds([*install, "@anthropic-ai/sdk@latest"], root) and succeeds(node, root)
+
+
+def failed_clients(url: str) -> list[str]:
+    """Run every client probe, each even if another failed, and name the clients that failed."""
+    failed: list[str] = []
+    if not succeeds(python_client(url)):
+        failed.append("Python anthropic")
+    if not npm_client_succeeds(url):
+        failed.append("npm @anthropic-ai/sdk")
+    return failed
 
 
 def main() -> int:
@@ -84,10 +100,7 @@ def main() -> int:
             # The model loads on its first request. The clients run without retries, so load it first.
             with SIEClient(url, timeout_s=300) as client:
                 client.generate(MODEL, "warm up", max_new_tokens=1)
-            if subprocess.run(python_client(url), check=False, timeout=TIMEOUT_S).returncode != 0:
-                failed.append("Python anthropic")
-            if run_npm_client(url) != 0:
-                failed.append("npm @anthropic-ai/sdk")
+            failed = failed_clients(url)
         finally:
             try:
                 os.killpg(process.pid, signal.SIGTERM)

@@ -14,6 +14,8 @@ PROMPT = [{"role": "user", "content": "Say hello."}]
 
 def main() -> None:
     url, model = sys.argv[1:3]
+    # Printed first, so a failure still names the version that failed.
+    print(f"Python anthropic {anthropic.__version__}: replaying a call and a stream.", flush=True)
     client = anthropic.Anthropic(base_url=url, api_key="unused", max_retries=0)
     message = client.messages.create(model=model, max_tokens=16, messages=PROMPT)
     assert message.stop_reason in ("end_turn", "max_tokens"), message

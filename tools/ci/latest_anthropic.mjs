@@ -6,6 +6,8 @@ import Anthropic from "@anthropic-ai/sdk";
 
 const [url, model] = process.argv.slice(2);
 const { version } = createRequire(import.meta.url)("@anthropic-ai/sdk/package.json");
+// Printed first, so a failure still names the version that failed.
+console.log(`npm @anthropic-ai/sdk ${version}: replaying a call and a stream.`);
 const client = new Anthropic({ baseURL: url, apiKey: "unused", maxRetries: 0 });
 const request = { model, max_tokens: 16, messages: [{ role: "user", content: "Say hello." }] };
 
