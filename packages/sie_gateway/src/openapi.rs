@@ -3141,7 +3141,7 @@ pub struct EncodeParams {
     #[serde(default)]
     pub instruction: Option<String>,
     #[serde(default)]
-    pub output_dtype: Option<OutputDtype>,
+    pub output_dtype: Option<EncodeOutputDtype>,
     #[serde(default)]
     pub options: Option<Value>,
 }
@@ -3162,6 +3162,20 @@ pub enum OutputDtype {
     Int8,
     Uint8,
     Binary,
+}
+
+// Response vectors keep `OutputDtype`: a response reports the stored dtype.
+/// The `output_dtype` values an encode request may ask for. `ubinary` gives
+/// the same packed bits as `binary`.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum EncodeOutputDtype {
+    Float32,
+    Float16,
+    Int8,
+    Uint8,
+    Binary,
+    Ubinary,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]

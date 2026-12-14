@@ -4,10 +4,9 @@
 server accepts at runtime. Each case compares one aspect of one surface with it:
 the runtime itself, the server and gateway ``openapi.json`` documents, the
 Python SDK ``types.py`` and the TypeScript SDK ``types.ts``. A surface that
-disagrees today is a strict expected failure naming the disagreement, so the
-suite turns red when the surface is fixed and its mark is not removed. A separate
-unmarked case pins each such disagreement to its recorded values, so the suite
-also turns red when the surface drifts further.
+disagrees for a recorded reason is listed in ``_KNOWN_DISAGREEMENTS`` and runs
+as a strict expected failure naming the disagreement, so the suite turns red when
+the surface is fixed and its mark is not removed. No surface disagrees today.
 """
 
 from __future__ import annotations
@@ -47,23 +46,7 @@ _SURFACE_ASPECTS: dict[str, tuple[str, ...]] = {
 }
 
 # (surface, aspect) -> (missing, not declared, reason)
-_KNOWN_DISAGREEMENTS: dict[tuple[str, str], tuple[list[str], list[str], str]] = {
-    ("server document", "output_dtype"): (
-        ["ubinary", "uint8"],
-        [],
-        "server openapi.json leaves out uint8 and ubinary, which the server accepts",
-    ),
-    ("gateway document", "output_dtype"): (
-        ["ubinary"],
-        [],
-        "gateway openapi.json leaves out ubinary, which the server accepts",
-    ),
-    ("TypeScript SDK types", "output_dtype"): (
-        [],
-        ["bfloat16"],
-        "TypeScript outputDtype adds bfloat16, which the server refuses",
-    ),
-}
+_KNOWN_DISAGREEMENTS: dict[tuple[str, str], tuple[list[str], list[str], str]] = {}
 
 
 def _declared(aspect: str) -> list[str]:
@@ -206,14 +189,6 @@ def _difference(surface: str, aspect: str) -> tuple[list[str], list[str]]:
 def test_surface_agrees_with_declaration(surface: str, aspect: str) -> None:
     missing, extra = _difference(surface, aspect)
     assert (missing, extra) == ([], []), f"{surface} {aspect}: missing {missing}, not declared {extra}"
-
-
-@pytest.mark.parametrize(
-    ("surface", "aspect"), list(_KNOWN_DISAGREEMENTS), ids=[f"{s}-{a}" for s, a in _KNOWN_DISAGREEMENTS]
-)
-def test_known_disagreement_is_the_recorded_one(surface: str, aspect: str) -> None:
-    missing, extra, _ = _KNOWN_DISAGREEMENTS[(surface, aspect)]
-    assert _difference(surface, aspect) == (missing, extra)
 
 
 def test_every_known_disagreement_names_a_case() -> None:

@@ -111,7 +111,7 @@ class EncodeParamsModel(BaseModel):
         default=None, description="Output types to return"
     )
     instruction: str | None = Field(default=None, description="Task instruction for instruction-tuned models")
-    output_dtype: Literal["float32", "float16", "int8", "binary"] | None = Field(
+    output_dtype: Literal["float32", "float16", "int8", "uint8", "binary", "ubinary"] | None = Field(
         default=None, description="Output dtype"
     )
     options: dict[str, Any] | None = Field(default=None, description="Runtime options")

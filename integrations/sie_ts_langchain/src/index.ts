@@ -23,9 +23,9 @@
 
 import { Embeddings, type EmbeddingsParams } from "@langchain/core/embeddings";
 import {
-  type DType,
   type EncodeOptions,
   type EncodeResult,
+  type OutputDType,
   SIEClient,
   type SIEClientOptions,
   denseEmbedding,
@@ -60,9 +60,9 @@ export interface SIEEmbeddingsParams extends EmbeddingsParams {
   instruction?: string;
 
   /**
-   * Output dtype: "float32" (default), "float16", "int8", "binary".
+   * Output dtype: "float32" (default), "float16", "int8", "uint8", "binary", "ubinary".
    */
-  outputDtype?: DType;
+  outputDtype?: OutputDType;
 
   /**
    * Target GPU type for routing (e.g., "l4", "a100-80gb").
@@ -111,7 +111,7 @@ export interface SIEEmbeddingsParams extends EmbeddingsParams {
 export class SIEEmbeddings extends Embeddings {
   private readonly model: string;
   private readonly instruction?: string;
-  private readonly outputDtype?: DType;
+  private readonly outputDtype?: OutputDType;
   private _client: SIEClient | undefined;
   private readonly clientOptions: SIEClientOptions;
 
