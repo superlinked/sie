@@ -1,5 +1,6 @@
 from urllib.parse import urlparse
 
+import aiohttp
 import pytest
 
 # sie_mcp.server pulls in FastMCP (`mcp`), which is intentionally outside the public
@@ -207,3 +208,47 @@ def test_anonymous_edge_without_allowed_hosts_refuses_a_lan_client(monkeypatch: 
 def test_anonymous_edge_with_allowed_hosts_uses_that_list(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _anonymous_edge_status(monkeypatch, {"Host": "mcp.example.com"}, "mcp.example.com") == 200
     assert _anonymous_edge_status(monkeypatch, {}, "mcp.example.com") == 421
+
+
+@pytest.mark.parametrize(
+    ("api_key", "base_url", "expected"),
+    [
+        ("placeholder", None, "https://api.superlinked.com"),
+        (None, None, "http://localhost:8080"),
+        ("placeholder", "https://gateway.example.com", "https://gateway.example.com"),
+    ],
+)
+async def test_lifespan_client_targets(
+    monkeypatch: pytest.MonkeyPatch, api_key: str | None, base_url: str | None, expected: str
+) -> None:
+    for name, value in (("SIE_API_KEY", api_key), ("SIE_BASE_URL", base_url)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+
+    async with _lifespan(object()) as state:  # type: ignore[arg-type]
+        assert state["client"].base_url == expected
+
+
+class _RequestRecordedError(Exception):
+    pass
+
+
+async def test_api_key_goes_only_to_sie_serverless(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[tuple[str, str | None]] = []
+
+    async def _record(_connector: object, request: aiohttp.ClientRequest, *_args: object, **_kwargs: object) -> None:
+        sent.append((str(request.url.origin()), request.headers.get("Authorization")))
+        raise _RequestRecordedError
+
+    monkeypatch.setenv("SIE_API_KEY", "placeholder")
+    monkeypatch.delenv("SIE_BASE_URL", raising=False)
+    monkeypatch.setattr(aiohttp.TCPConnector, "connect", _record)
+
+    async with _lifespan(object()) as state:  # type: ignore[arg-type]
+        with pytest.raises(_RequestRecordedError):
+            await state["client"].encode("BAAI/bge-m3", {"text": "x"})
+
+    assert sent
+    assert set(sent) == {("https://api.superlinked.com", "Bearer placeholder")}
