@@ -2311,6 +2311,12 @@ enum ModelGate {
 ///    route so a refused model cannot reach a lane.
 /// 3. #1841 sealed route. Visibility already proved this caller OWNS the id,
 ///    so the policy's `sealed_route` decides purely on id shape.
+///
+/// Invariant: `ModelAccessPolicy::sealed_route` is only safe to call on an id
+/// that has passed this gate for the same request. It does not check
+/// ownership or the serving refusal itself, so a call on an ungated id could
+/// route a hidden or refused model to a sealed lane. A caller that asks it
+/// again later (as `resolve_generation_route` does) must run behind this gate.
 fn model_gate(state: &AppState, resolved_model: &str, ext: &axum::http::Extensions) -> ModelGate {
     let Some(policy) = state.model_access_policy.as_ref() else {
         return ModelGate::Visible { sealed: None };
@@ -9015,7 +9021,9 @@ async fn resolve_generation_route(
     // would otherwise fall back to DEFAULT_ENGINE and mis-route to the shared
     // catalog lane, a silent isolation failure. Ownership is already proven by the
     // visibility gate in `resolve_model_and_bundle`; re-consulting the same policy
-    // on the same id is a pure, cheap id-shape check.
+    // on the same id is a pure, cheap id-shape check. This relies on every caller
+    // having passed `customer_model` through `model_gate` first: see the
+    // `sealed_route` invariant on [`model_gate`].
     let sealed = state
         .model_access_policy
         .as_ref()
