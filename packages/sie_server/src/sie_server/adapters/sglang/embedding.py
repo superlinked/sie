@@ -69,6 +69,10 @@ A stalled collective produces no bytes and no error, so an unbounded read
 would hold the request, and every accelerator in the group, open forever.
 """
 
+_LOADS_TIMEOUT_S = 5.0
+"""Cap on the ``/v1/loads`` read logged after an embedding POST timed out. A stalled engine may not answer it."""
+_LOADS_MAX_CHARS = 4000
+
 
 def _resolve_embed_concurrency(configured: int | None) -> int:
     """Resolve the embedding POST concurrency (env override wins, then config)."""
@@ -792,7 +796,11 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
         """
         concurrency = self._embed_concurrency
         if concurrency <= 1 or len(texts) <= 1:
-            return self._post_embedding_batch(texts, model_name, session=None)
+            try:
+                return self._post_embedding_batch(texts, model_name, session=None)
+            except requests.ReadTimeout:
+                self._log_read_timeout([texts])
+                raise
 
         n_shards = min(concurrency, len(texts))
         shard_size = math.ceil(len(texts) / n_shards)
@@ -800,16 +808,53 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
 
         executor = self._post_executor
         session = self._session
-        if executor is None or session is None:
-            # Defensive: load() populates both when concurrency > 1. Fall back
-            # to a serial pass rather than fail if they are somehow missing.
-            return np.vstack([self._post_embedding_batch(shard, model_name, session=session) for shard in shards])
+        try:
+            if executor is None or session is None:
+                # Defensive: load() populates both when concurrency > 1. Fall back
+                # to a serial pass rather than fail if they are somehow missing.
+                return np.vstack([self._post_embedding_batch(shard, model_name, session=session) for shard in shards])
 
-        futures = [executor.submit(self._post_embedding_batch, shard, model_name, session) for shard in shards]
-        # Iterating in submission order preserves shard order; ``.result()``
-        # re-raises any shard error just like the single-POST path did.
-        parts = [future.result() for future in futures]
+            futures = [executor.submit(self._post_embedding_batch, shard, model_name, session) for shard in shards]
+            # Iterating in submission order preserves shard order; ``.result()``
+            # re-raises any shard error just like the single-POST path did.
+            parts = [future.result() for future in futures]
+        except requests.ReadTimeout:
+            self._log_read_timeout(shards)
+            raise
         return np.vstack(parts)
+
+    def _log_read_timeout(self, shards: list[list[str]]) -> None:
+        """Log, once per batch, what the engine was sent and its own load when a POST of the batch timed out.
+
+        The token lengths tell one input that wedges the engine from a batch it is too slow for, and ``/v1/loads``
+        tells an engine with queued work from an idle one. Only counts and the engine's own state are logged, never
+        text.
+        """
+        with self._tokenizer_guard():
+            tokenizer = self._get_metering_tokenizer()
+            counts = [
+                None if tokenizer is None else self._token_counts_or_none(tokenizer, shard, expected_len=len(shard))
+                for shard in shards
+            ]
+        sizes = [
+            f"{len(shard)} texts, {sum(lengths)} tokens, longest {max(lengths)}"
+            if lengths
+            else f"{len(shard)} texts, tokens unknown"
+            for shard, lengths in zip(shards, counts, strict=True)
+        ]
+        try:
+            response = requests.get(f"{self._server_url}/v1/loads", timeout=_LOADS_TIMEOUT_S)
+            loads = response.text[:_LOADS_MAX_CHARS] if response.ok else f"HTTP {response.status_code}"
+        except requests.RequestException as exc:
+            loads = f"unavailable ({type(exc).__name__})"
+        logger.warning(
+            "SGLang embedding POST read timed out after %ss for %s; %d shards: [%s]; engine /v1/loads: %s",
+            self._request_read_timeout_s,
+            self._model_name_or_path,
+            len(shards),
+            "; ".join(sizes),
+            loads,
+        )
 
     def _post_embedding_batch(
         self,
