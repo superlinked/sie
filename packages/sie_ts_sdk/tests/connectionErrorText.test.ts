@@ -497,7 +497,11 @@ const URL_NAMES = new Set(["url", "ref", "wsUrl", "location", "baseUrl"]);
 /** Error properties that carry no text quoted from elsewhere. */
 const SAFE_ERROR_PROPERTIES = new Set(["name", "code", "kind", "status", "statusCode"]);
 const TEXT_PROPERTIES = new Set(["message", "stack"]);
-/** Properties of a parsed URL that hold only its origin, without userinfo, path or query. */
+/**
+ * Properties of a parsed URL that hold only what the parser read as its
+ * origin. In `https:/admin:12345/x@host` that is `https://admin:12345`, so they
+ * are allowed only inside the origin formatters, which check the raw text.
+ */
 const URL_ORIGIN_PROPERTIES = new Set(["protocol", "host", "hostname", "port", "origin"]);
 /**
  * Calls whose result is only a URL origin, so a URL given to them is not
@@ -520,6 +524,16 @@ function unwrap(node: ts.Expression): ts.Expression {
     current = current.expression;
   }
   return current;
+}
+
+/** Whether `node` is inside the body of `urlOriginForLogging` or `urlOriginForMessage`. */
+function insideOriginFormatter(node: ts.Node): boolean {
+  for (let scope: ts.Node | undefined = node.parent; scope; scope = scope.parent) {
+    if (ts.isFunctionDeclaration(scope) && scope.name && ORIGIN_FORMATTERS.has(scope.name.text)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** Whether `type` is absent, `unknown` or `any`, as a caught error's type is. */
@@ -709,7 +723,8 @@ function carriesUrl(node: ts.Expression, depth = 0): boolean {
     return carriesUrl(expr.whenTrue, depth + 1) || carriesUrl(expr.whenFalse, depth + 1);
   }
   if (ts.isPropertyAccessExpression(expr)) {
-    return !URL_ORIGIN_PROPERTIES.has(expr.name.text) && carriesUrl(expr.expression, depth + 1);
+    if (URL_ORIGIN_PROPERTIES.has(expr.name.text) && insideOriginFormatter(expr)) return false;
+    return carriesUrl(expr.expression, depth + 1);
   }
   if (ts.isCallExpression(expr)) {
     if (ts.isIdentifier(expr.expression) && ORIGIN_FORMATTERS.has(expr.expression.text))
@@ -913,7 +928,7 @@ function leaksIn(
         if (!SAFE_ERROR_PROPERTIES.has(property)) found.add(errorRule);
         return;
       }
-      if (URL_ORIGIN_PROPERTIES.has(property) && carriesUrl(expr.expression)) return;
+      if (URL_ORIGIN_PROPERTIES.has(property) && insideOriginFormatter(expr)) return;
       visit(expr.expression);
       return;
     }
@@ -951,20 +966,36 @@ const SRC = fileURLToPath(new URL("../src/", import.meta.url));
 
 /**
  * Writes to an error's `message` after it is built, which would skip the
- * cleaning in the `SIEError` constructor: `error.message = ...` or
- * `Object.defineProperty(this, "message", ...)`, on `this` or an error value.
+ * cleaning in the `SIEError` constructor: `error.message = ...`,
+ * `error["message"] = ...`, `Object.defineProperty(error, "message", ...)` or
+ * `Object.assign(error, { message })`. The target is `this`, a caught error, or
+ * a variable that holds a `new ...Error(...)`. `Object.assign` from anything
+ * but an object literal without `message` counts too.
  */
 function messageWrites(source: string): string[] {
   const file = ts.createSourceFile("swept.ts", source, ts.ScriptTarget.Latest, true);
   const found: string[] = [];
-  const isError = (node: ts.Expression | undefined) =>
-    node !== undefined && (node.kind === ts.SyntaxKind.ThisKeyword || isErrorValue(node));
+  const builtError = (node: ts.Expression) =>
+    ts.isNewExpression(node) && node.expression.getText().endsWith("Error");
+  const isError = (node: ts.Expression | undefined) => {
+    if (node === undefined) return false;
+    const expr = unwrap(node);
+    if (expr.kind === ts.SyntaxKind.ThisKeyword || builtError(expr) || isErrorValue(expr)) {
+      return true;
+    }
+    return ts.isIdentifier(expr) && valuesOf(expr).some((value) => builtError(unwrap(value)));
+  };
+  const namesMessage = (node: ts.Node) =>
+    (ts.isPropertyAccessExpression(node) && node.name.text === "message") ||
+    (ts.isElementAccessExpression(node) &&
+      ts.isStringLiteralLike(node.argumentExpression) &&
+      node.argumentExpression.text === "message");
   const visit = (node: ts.Node): void => {
     if (
       ts.isBinaryExpression(node) &&
       ASSIGNMENTS.has(node.operatorToken.kind) &&
-      ts.isPropertyAccessExpression(node.left) &&
-      node.left.name.text === "message" &&
+      (ts.isPropertyAccessExpression(node.left) || ts.isElementAccessExpression(node.left)) &&
+      namesMessage(node.left) &&
       isError(node.left.expression)
     ) {
       found.push(node.getText());
@@ -973,7 +1004,21 @@ function messageWrites(source: string): string[] {
       ts.isCallExpression(node) &&
       node.expression.getText().endsWith("defineProperty") &&
       isError(node.arguments[0]) &&
-      node.arguments.some((arg) => ts.isStringLiteral(arg) && arg.text === "message")
+      node.arguments.some((arg) => ts.isStringLiteralLike(arg) && arg.text === "message")
+    ) {
+      found.push(node.getText());
+    }
+    if (
+      ts.isCallExpression(node) &&
+      node.expression.getText().endsWith("assign") &&
+      isError(node.arguments[0]) &&
+      node.arguments
+        .slice(1)
+        .some(
+          (arg) =>
+            !ts.isObjectLiteralExpression(arg) ||
+            arg.properties.some((property) => property.name?.getText() === "message"),
+        )
     ) {
       found.push(node.getText());
     }
@@ -1139,6 +1184,16 @@ describe("source sweep", () => {
       "console.warn(`failed for ${urlOriginForLogging(error.message)}`);",
       "error message",
     ],
+    [
+      "parsed origin outside an origin formatter",
+      'throw new TypeError(`Invalid baseUrl "${new URL(url).origin}"`);',
+      "raw URL",
+    ],
+    [
+      "parsed host outside an origin formatter",
+      "function o(url: string) { const parsed = new URL(url); return `${parsed.protocol}//${parsed.host}`; }",
+      "raw URL",
+    ],
   ])("flags a planted %s", (_label, planted, rule) => {
     expect(leaks(planted)).toContain(rule);
   });
@@ -1161,6 +1216,22 @@ describe("source sweep", () => {
   it.each([
     ["assignment", "error.message = `${detail}`;"],
     ["defineProperty", 'Object.defineProperty(this, "message", { value: detail });'],
+    [
+      "assignment on a local error",
+      'const e = new SIEStreamError("x"); e.message = chunk.error.message; throw e;',
+    ],
+    [
+      "defineProperty on a local error",
+      'const e = new SIEStreamError("x"); Object.defineProperty(e, "message", { value: text }); throw e;',
+    ],
+    [
+      "Object.assign on a local error",
+      'const e = new SIEStreamError("x"); Object.assign(e, { message }); throw e;',
+    ],
+    [
+      "element assignment on a local error",
+      'const e = new SIEStreamError("x"); e["message"] = text; throw e;',
+    ],
   ])("flags a planted message %s", (_label, planted) => {
     expect(messageWrites(planted)).toHaveLength(1);
   });
@@ -1199,7 +1270,7 @@ describe("source sweep", () => {
       "function h3(error: unknown) { const shape = error instanceof Error ? error.name : typeof error; console.warn(`failed (${shape})`); }",
       "try { run(); } catch (err) { const { name } = err; console.warn(`failed (${name})`); }",
       'let shape = ""; try { run(); } catch (e) { shape = e.name; } console.warn(`failed (${shape})`);',
-      "function o(url: string) { const parsed = new URL(url); return `${parsed.protocol}//${parsed.host}`; }",
+      "function urlOriginForMessage(url: string) { const parsed = new URL(url); return `${parsed.protocol}//${parsed.host}`; }",
     ].join("\n");
     expect(leaks(clean)).toEqual([]);
   });
