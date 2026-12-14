@@ -1,0 +1,215 @@
+"""Turn an order sent over chat (a voice note, a photo or a text) into catalog order lines with SIE.
+
+    uv run --frozen python intake.py --samples    # or --text "...", --voice FILE, --photo FILE
+
+Whisper transcribes a voice note and LightOnOCR reads a photo. GLiNER finds the product and the
+quantity in each segment of the text, bge-m3 picks catalog candidates and Qwen3 Reranker picks one.
+The client reads SIE_BASE_URL, or SIE_API_KEY for SIE Serverless. SIE_OCR_BASE_URL, when set,
+sends the photo step to a second server, as a laptop setup needs (see the README).
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from sie_sdk import SIEClient
+
+DATA = Path(__file__).resolve().parent / "data"
+
+SPEECH = "openai/whisper-large-v3-turbo"
+OCR = "lightonai/LightOnOCR-2-1B"
+NER = "urchade/gliner_multi-v2.1"
+EMBED = "BAAI/bge-m3"
+RERANK = "Qwen/Qwen3-Reranker-0.6B"
+
+LABELS = ["product", "quantity"]
+RERANK_INSTRUCTION = "Given a line from a customer's shop order, find the catalog product it asks for"
+CANDIDATES = 5
+WAIT = {"provision_timeout_s": 600}  # the first call to an idle model can wait for capacity
+
+# Unit words as customers write them, in English, romanised Hindi, Devanagari and Tamil.
+UNITS = {
+    "kg": ("kg", "kgs", "kilo", "kilos", "kilogram", "kilograms", "किलो", "கிலோ"),
+    "g": ("g", "gm", "gms", "gram", "grams", "ग्राम", "கிராம்"),
+    "l": ("l", "ltr", "litre", "litres", "liter", "liters", "लीटर", "லிட்டர்"),
+    "ml": ("ml",),
+    "dozen": ("dozen", "dozens", "darjan", "दर्जन", "டஜன்"),
+    "packet": ("packet", "packets", "pkt", "पैकेट", "பாக்கெட்"),
+    "piece": ("piece", "pieces", "pc", "pcs"),
+}
+UNIT_OF = {word: unit for unit, words in UNITS.items() for word in words}
+SMALLER = {"g": ("kg", 1000), "ml": ("l", 1000)}
+NUMBER_WORDS = {
+    "half": 0.5, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
+    "nine": 9, "ten": 10, "twelve": 12, "ek": 1, "do": 2, "teen": 3, "char": 4, "paanch": 5, "das": 10,
+}  # fmt: skip
+_UNIT = "|".join(sorted(UNIT_OF, key=len, reverse=True))
+# Digits count alone. A number word counts only before a unit, so "bhej do" ("send it") is no quantity.
+QUANTITY = re.compile(
+    rf"(?<!\w)(?:(\d+(?:\.\d+)?)\s*({_UNIT})?|({'|'.join(NUMBER_WORDS)})\s+({_UNIT}))(?!\w)", re.IGNORECASE
+)
+# Commas, colons, line breaks, sentence ends, list markers and the word "and" in three languages.
+SEPARATORS = re.compile(r"[,;:\n]|(?<!\d)\.(?!\d)|\s(?:and|aur|और|மற்றும்|&|\+)\s", re.I)
+
+
+def parse_quantity(text: str) -> tuple[float | None, str | None]:
+    """The first number in the text and the unit written after it, as (value, unit)."""
+    match = QUANTITY.search(text)
+    if not match:
+        return None, None
+    digits, unit, word, word_unit = match.groups()
+    value = float(digits) if digits else NUMBER_WORDS[word.lower()]
+    unit = unit or word_unit
+    return value, UNIT_OF[unit.lower()] if unit else None
+
+
+def segments(text: str) -> list[str]:
+    """Cut a message into the pieces that can each hold one order line."""
+    parts = (part.strip(" \t-*•#|>") for part in SEPARATORS.split(text))
+    return [part for part in parts if part]
+
+
+def load_catalog(path: Path = DATA / "catalog.csv") -> list[dict[str, Any]]:
+    with path.open(encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    for row in rows:
+        row["price"] = float(row["price"])
+        unit = {"l": "litre"}.get(row["unit"], row["unit"])
+        row["document"] = f"{row['name']}, sold by the {unit}. Also called: {row['local_names']}"
+    return rows
+
+
+def read_message(client: SIEClient, ocr_client: SIEClient, kind: str, payload: str, ocr_model: str = OCR) -> str:
+    """The message as text: a transcript, the text of a photo, or the text itself."""
+    if kind == "text":
+        return payload
+    path = Path(payload)
+    media = {"data": path.read_bytes(), "format": path.suffix.lstrip(".").lower().replace("jpg", "jpeg")}
+    if kind == "voice":
+        result = client.extract(SPEECH, {"audio": media}, instruction="Transcribe the audio verbatim.", **WAIT)
+        return (result.get("data") or {}).get("text", "").strip()
+    result = ocr_client.extract(ocr_model, {"images": [media]}, **WAIT)
+    return "\n".join(entity["text"] for entity in result.get("entities", []))
+
+
+def mentions(client: SIEClient, parts: list[str]) -> list[dict[str, Any]]:
+    """One candidate line per product found, with the quantity nearest to it."""
+    if not parts:
+        return []
+    results = client.extract(NER, [{"text": part} for part in parts], labels=LABELS, **WAIT)
+    found = []
+    for part, result in zip(parts, results, strict=True):
+        entities = result.get("entities", [])
+        products = [e for e in entities if e["label"] == "product"]
+        quantities = [e for e in entities if e["label"] == "quantity"]
+        if not products:
+            # GLiNER found no product: a segment with a quantity is still an order line, and the
+            # rest of the segment is the best guess at what it names.
+            value, _ = parse_quantity(part)
+            rest = QUANTITY.sub("", part).strip()
+            if value is None or not rest:
+                continue
+            products = [{"text": rest, "start": 0, "end": len(part)}]
+        for product in products:
+            nearest = min(quantities, key=lambda q: abs(q["start"] - product["start"]), default=None)
+            # Parse from the quantity GLiNER found onwards: its span can stop before the unit.
+            value, unit = parse_quantity(part[nearest["start"] :] if nearest else part)
+            # The reranker reads the whole segment, unless it names more than one product.
+            query = part if len(products) == 1 else product["text"]
+            found.append({"segment": part, "mention": product["text"], "query": query, "quantity": value, "unit": unit})
+    return found
+
+
+def match(client: SIEClient, catalog: list[dict[str, Any]], found: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The catalog product each mention names: embeddings pick candidates, the reranker picks one."""
+    if not found:
+        return []
+    docs = client.encode(EMBED, [{"text": row["document"]} for row in catalog], **WAIT)
+    queries = client.encode(EMBED, [{"text": item["mention"]} for item in found], **WAIT)
+    doc_matrix = np.stack([np.asarray(d["dense"], dtype=np.float32) for d in docs])
+    doc_matrix /= np.linalg.norm(doc_matrix, axis=1, keepdims=True)
+    matched = []
+    for item, query in zip(found, queries, strict=True):
+        vector = np.asarray(query["dense"], dtype=np.float32)
+        top = np.argsort(-(doc_matrix @ (vector / np.linalg.norm(vector))))[:CANDIDATES]
+        candidates = [{"id": catalog[i]["sku"], "text": catalog[i]["document"]} for i in top]
+        ranked = client.score(RERANK, {"text": item["query"]}, candidates, instruction=RERANK_INSTRUCTION, **WAIT)
+        best = ranked["scores"][0]
+        matched.append({**item, "row": next(r for r in catalog if r["sku"] == best["item_id"]), "score": best["score"]})
+    return matched
+
+
+def order_line(item: dict[str, Any], min_score: float) -> dict[str, Any]:
+    """A structured order line, or one marked for review with the reason."""
+    row, quantity, unit = item["row"], item["quantity"], item["unit"]
+    if unit in SMALLER and SMALLER[unit][0] == row["unit"]:
+        quantity, unit = quantity / SMALLER[unit][1], SMALLER[unit][0]
+    line = {
+        "said": item["segment"],
+        "sku": row["sku"],
+        "product": row["name"],
+        "quantity": quantity,
+        "unit": unit or (row["unit"] if quantity is not None else None),  # a bare number is in the catalog unit
+        "score": round(float(item["score"]), 3),
+    }
+    if item["score"] < min_score:
+        line["review"] = "no catalog product is a confident match"
+    elif quantity is None:
+        line["review"] = "no quantity given"
+    elif unit not in (None, row["unit"]):
+        line["review"] = f"ordered in {unit}, sold by {row['unit']}"
+    else:
+        line["amount"] = round(quantity * row["price"], 2)
+    return line
+
+
+def intake(
+    client: SIEClient, ocr_client: SIEClient, kind: str, payload: str, min_score: float, ocr_model: str = OCR
+) -> dict[str, Any]:
+    text = read_message(client, ocr_client, kind, payload, ocr_model)
+    lines = [order_line(item, min_score) for item in match(client, load_catalog(), mentions(client, segments(text)))]
+    total = sum(line.get("amount", 0) for line in lines)
+    return {"kind": kind, "text": text, "lines": lines, "total": round(total, 2)}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--text", help="an order as typed in a chat")
+    source.add_argument("--voice", help="a voice note (wav, mp3, ogg or m4a)")
+    source.add_argument("--photo", help="a photo of a handwritten list or a bill (png or jpeg)")
+    source.add_argument("--samples", action="store_true", help="every sample message in data/")
+    parser.add_argument("--min-score", type=float, default=0.5, help="lowest reranker score accepted")
+    parser.add_argument("--ocr-model", default=OCR, help="OCR model id, with a profile suffix if the server needs one")
+    args = parser.parse_args(argv)
+
+    if args.samples:
+        texts = json.loads((DATA / "messages.json").read_text(encoding="utf-8"))
+        jobs = [("voice", str(DATA / "voice-note.wav")), ("photo", str(DATA / "handwritten-order.png"))]
+        jobs += [("text", message["text"]) for message in texts]
+    else:
+        kind = "text" if args.text is not None else "voice" if args.voice else "photo"
+        jobs = [(kind, args.text if args.text is not None else args.voice or args.photo)]
+    try:
+        client = SIEClient(timeout_s=900)
+        ocr_url = os.environ.get("SIE_OCR_BASE_URL", "").strip()
+        ocr_client = SIEClient(ocr_url, timeout_s=900) if ocr_url else client
+        for kind, payload in jobs:
+            order = intake(client, ocr_client, kind, payload, args.min_score, args.ocr_model)
+            print(json.dumps(order, ensure_ascii=False, indent=2))
+    except Exception as exc:  # noqa: BLE001 - SDK error text can carry request context; print only its kind.
+        print(f"Failed: {type(exc).__name__} {getattr(exc, 'status_code', '')}".rstrip(), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
