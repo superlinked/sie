@@ -13,8 +13,23 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SIEClient } from "../src/client.js";
-import { PoolError, RequestError, SIEConnectionError } from "../src/errors.js";
+import {
+  ModelLoadFailedError,
+  PoolError,
+  RequestError,
+  SIEConnectionError,
+  SIEError,
+  SIEStreamError,
+  ServerError,
+} from "../src/errors.js";
+import {
+  handleError,
+  throwIfEstimateUnroutable,
+  throwIfInputTooLong,
+  throwIfModelLoadFailed,
+} from "../src/internal/parsing.js";
 import { safeLabel } from "../src/internal/text.js";
+import { packMessage, unpackMessage } from "../src/msgpack.js";
 
 const mockFetch = vi.fn();
 vi.stubGlobal("fetch", mockFetch);
@@ -295,6 +310,177 @@ describe("connection error text", () => {
     expect((error as RequestError).message).toBe(
       "cannot retrieve a payload-store ref that is not an http(s) URL",
     );
+  });
+});
+
+// Server text with a line break, a line separator, an escape sequence and a
+// bidi override, and the same text as it may appear in a message.
+const FORGED = "line one\nline\u2028two\u001b[2J\u202Eowt\u0085";
+const CLEANED = "line onelinetwo[2Jowt";
+
+function jsonResponse(body: unknown, status: number, headers: Record<string, string> = {}) {
+  return new Response(JSON.stringify(body), { status, headers });
+}
+
+function sseResponse(payloads: unknown[]): Response {
+  const text = payloads.map((payload) => `data: ${JSON.stringify(payload)}\n\n`).join("");
+  return new Response(`${text}data: [DONE]\n\n`, {
+    status: 200,
+    headers: { "Content-Type": "text/event-stream" },
+  });
+}
+
+async function thrown(run: () => Promise<unknown>): Promise<Error> {
+  try {
+    await run();
+  } catch (caught) {
+    return caught as Error;
+  }
+  throw new Error("nothing was thrown");
+}
+
+async function drain(stream: AsyncIterable<unknown>): Promise<void> {
+  for await (const _ of stream) {
+    // Only the error matters.
+  }
+}
+
+describe("server text in errors", () => {
+  beforeEach(() => {
+    mockFetch.mockReset();
+  });
+
+  it.each([
+    ["SIEError", () => new SIEError(FORGED)],
+    ["RequestError", () => new RequestError(FORGED, "BAD", 400)],
+    ["ServerError", () => new ServerError(FORGED, "BAD", 500)],
+    ["SIEStreamError", () => new SIEStreamError(FORGED)],
+    ["ModelLoadFailedError", () => new ModelLoadFailedError(FORGED, { model: "m" })],
+  ])("removes control and bidi characters from a %s message", (_name, build) => {
+    expect(build().message).toBe(CLEANED);
+  });
+
+  it("removes control and bidi characters from an unsupported dtype in its error", () => {
+    const packed = packMessage({
+      nd: true,
+      type: `<x${FORGED}`,
+      shape: [1],
+      data: new Uint8Array(4),
+    });
+
+    expect(() => unpackMessage(packed)).toThrow(new Error(`Unsupported numpy dtype: <x${CLEANED}`));
+  });
+
+  it("caps an error message", () => {
+    expect(new SIEError("x".repeat(5000)).message).toBe("x".repeat(2048));
+  });
+
+  it.each([
+    [
+      "a model load failure",
+      () =>
+        throwIfModelLoadFailed(
+          jsonResponse({ detail: { code: "MODEL_LOAD_FAILED", message: FORGED } }, 502),
+        ),
+    ],
+    [
+      "an input that is too long",
+      () =>
+        throwIfInputTooLong(
+          jsonResponse({ detail: { code: "INPUT_TOO_LONG", message: FORGED } }, 400),
+        ),
+    ],
+    [
+      "an estimate that cannot be priced",
+      () =>
+        throwIfEstimateUnroutable(
+          jsonResponse({ detail: { code: "QUEUE_UNAVAILABLE", message: FORGED } }, 503),
+        ),
+    ],
+    [
+      "a detail object",
+      () => handleError(jsonResponse({ detail: { code: "BAD", message: FORGED } }, 400)),
+    ],
+    ["a detail string", () => handleError(jsonResponse({ detail: FORGED }, 400))],
+    ["a top-level message", () => handleError(jsonResponse({ message: FORGED }, 500))],
+  ])("removes control and bidi characters from %s", async (_label, run) => {
+    expect((await thrown(run)).message).toBe(CLEANED);
+  });
+
+  it("removes control and bidi characters from a chat stream error", async () => {
+    mockFetch.mockResolvedValueOnce(sseResponse([{ choices: [], error: { message: FORGED } }]));
+    const client = new SIEClient("http://localhost:8080");
+
+    const error = await thrown(() =>
+      drain(client.streamChatCompletions({ model: "m", messages: [] })),
+    );
+
+    expect(error).toBeInstanceOf(SIEStreamError);
+    expect(error.message).toBe(CLEANED);
+  });
+
+  it("removes control and bidi characters from a generate stream error", async () => {
+    mockFetch.mockResolvedValueOnce(sseResponse([{ error: { message: FORGED, code: "x" } }]));
+    const client = new SIEClient("http://localhost:8080");
+
+    const error = await thrown(() => drain(client.streamGenerate("m", "hi", { maxNewTokens: 1 })));
+
+    expect(error).toBeInstanceOf(SIEStreamError);
+    expect(error.message).toBe(CLEANED);
+  });
+
+  it("removes control and bidi characters from a failed response event", async () => {
+    mockFetch.mockResolvedValueOnce(
+      sseResponse([{ type: "response.failed", response: { error: { message: FORGED } } }]),
+    );
+    const client = new SIEClient("http://localhost:8080");
+
+    const error = await thrown(() => drain(client.streamResponses({ model: "m", input: "hi" })));
+
+    expect(error).toBeInstanceOf(SIEStreamError);
+    expect(error.message).toBe(CLEANED);
+  });
+
+  it("uses a default message for a stream error whose message is not text", async () => {
+    mockFetch.mockResolvedValueOnce(sseResponse([{ error: { message: { forged: FORGED } } }]));
+    const client = new SIEClient("http://localhost:8080");
+
+    const error = await thrown(() => drain(client.streamGenerate("m", "hi", { maxNewTokens: 1 })));
+
+    expect(error).toBeInstanceOf(SIEStreamError);
+    expect(error.message).toBe("stream error");
+  });
+
+  it("removes control and line separator characters from a job that is not terminal", async () => {
+    mockFetch.mockResolvedValueOnce(
+      jsonResponse({ id: "job-1", state: "running\u2028\u2029", total_items: 1 }, 200),
+    );
+    const client = new SIEClient("http://localhost:8080");
+
+    const error = await thrown(() => client.jobs.results("job-1\u001b[2J\u202E"));
+
+    expect(error).toBeInstanceOf(RequestError);
+    expect(error.message.startsWith('job job-1[2J is "running", not terminal;')).toBe(true);
+  });
+
+  it("names the status of a pool error whose detail is not text", async () => {
+    mockFetch.mockResolvedValueOnce(jsonResponse({ detail: { message: { forged: true } } }, 400));
+    const client = new SIEClient("http://localhost:8080");
+
+    const error = await thrown(() => client.createPool("p", { l4: 1 }));
+
+    expect(error).toBeInstanceOf(PoolError);
+    expect(error.message).toBe("Failed to create pool 'p': HTTP 400");
+  });
+
+  it("does not quote a pool error body without a detail message", async () => {
+    mockFetch.mockResolvedValueOnce(jsonResponse({ other: "fake-body-secret" }, 409));
+    const client = new SIEClient("http://localhost:8080");
+
+    const error = await thrown(() => client.createPool("p", { l4: 1 }));
+
+    expect(error).toBeInstanceOf(PoolError);
+    expect(error.message).toBe("Failed to create pool 'p': HTTP 409");
   });
 });
 
@@ -759,6 +945,61 @@ function sourceFiles(directory: string): string[] {
 
 const SRC = fileURLToPath(new URL("../src/", import.meta.url));
 
+/**
+ * Writes to an error's `message` after it is built, which would skip the
+ * cleaning in the `SIEError` constructor: `error.message = ...` or
+ * `Object.defineProperty(this, "message", ...)`, on `this` or an error value.
+ */
+function messageWrites(source: string): string[] {
+  const file = ts.createSourceFile("swept.ts", source, ts.ScriptTarget.Latest, true);
+  const found: string[] = [];
+  const isError = (node: ts.Expression | undefined) =>
+    node !== undefined && (node.kind === ts.SyntaxKind.ThisKeyword || isErrorValue(node));
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isBinaryExpression(node) &&
+      ASSIGNMENTS.has(node.operatorToken.kind) &&
+      ts.isPropertyAccessExpression(node.left) &&
+      node.left.name.text === "message" &&
+      isError(node.left.expression)
+    ) {
+      found.push(node.getText());
+    }
+    if (
+      ts.isCallExpression(node) &&
+      node.expression.getText().endsWith("defineProperty") &&
+      isError(node.arguments[0]) &&
+      node.arguments.some((arg) => ts.isStringLiteral(arg) && arg.text === "message")
+    ) {
+      found.push(node.getText());
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  return found;
+}
+
+/** The classes declared in `source` that do not extend `SIEError`, directly or through another. */
+function classesOutsideSIEError(source: string): string[] {
+  const file = ts.createSourceFile("errors.ts", source, ts.ScriptTarget.Latest, true);
+  const bases = new Map<string, string>();
+  for (const statement of file.statements) {
+    if (!ts.isClassDeclaration(statement) || !statement.name) continue;
+    bases.set(
+      statement.name.text,
+      statement.heritageClauses?.[0]?.types[0]?.expression.getText() ?? "",
+    );
+  }
+  return [...bases.keys()].filter((name) => {
+    if (name === "SIEError") return false;
+    let root = name;
+    for (let hops = 0; root !== "SIEError" && bases.has(root) && hops < 20; hops += 1) {
+      root = bases.get(root) ?? "";
+    }
+    return root !== "SIEError";
+  });
+}
+
 describe("source sweep", () => {
   it.each(sourceFiles(SRC).map((path) => [path.slice(SRC.length)]))(
     "%s puts no error text or raw URL into a message or warning",
@@ -891,6 +1132,43 @@ describe("source sweep", () => {
     ],
   ])("flags a planted %s", (_label, planted, rule) => {
     expect(leaks(planted)).toContain(rule);
+  });
+
+  it("cleans every SDK error message once, in the SIEError constructor", () => {
+    const source = readFileSync(join(SRC, "errors.ts"), "utf8");
+    expect(source).toMatch(
+      /class SIEError extends Error \{\s*constructor\(message: string\) \{\s*super\(safeMessage\(message\)\);/,
+    );
+    expect(classesOutsideSIEError(source)).toEqual([]);
+  });
+
+  it.each(sourceFiles(SRC).map((path) => [path.slice(SRC.length)]))(
+    "%s never sets an error message after the error is built",
+    (relative) => {
+      expect(messageWrites(readFileSync(join(SRC, relative), "utf8"))).toEqual([]);
+    },
+  );
+
+  it.each([
+    ["assignment", "error.message = `${detail}`;"],
+    ["defineProperty", 'Object.defineProperty(this, "message", { value: detail });'],
+  ])("flags a planted message %s", (_label, planted) => {
+    expect(messageWrites(planted)).toHaveLength(1);
+  });
+
+  it("accepts a message field on a value that is not an error", () => {
+    expect(messageWrites("const detail: Detail = {}; detail.message = text;")).toEqual([]);
+  });
+
+  it("flags an error class that does not extend SIEError", () => {
+    const planted = [
+      "export class SIEError extends Error {}",
+      "export class RequestError extends SIEError {}",
+      "export class RateError extends RequestError {}",
+      "export class RawError extends Error {}",
+      "export class LooseError {}",
+    ].join("\n");
+    expect(classesOutsideSIEError(planted)).toEqual(["RawError", "LooseError"]);
   });
 
   it("accepts the error name, codes, a request URL and a local text", () => {

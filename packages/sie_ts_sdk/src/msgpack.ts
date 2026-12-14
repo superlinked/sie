@@ -11,6 +11,7 @@
  */
 
 import { ExtensionCodec, decode, encode } from "@msgpack/msgpack";
+import { safeLabel } from "./internal/text.js";
 
 // msgpack-numpy extension type code (ord('N') = 78)
 const EXT_TYPE_NUMPY = 78;
@@ -58,7 +59,7 @@ function parseDtype(dtype: string): {
     case "u1":
       return { size: 1, construct: (buf) => new Uint8Array(buf) };
     default:
-      throw new Error(`Unsupported numpy dtype: ${dtype}`);
+      throw new Error(`Unsupported numpy dtype: ${safeLabel(dtype)}`);
   }
 }
 

@@ -695,7 +695,7 @@ function extractChatChunkError(chunk: ChatCompletionChunk): SIEStreamError | nul
   // — the `chatcmpl-*` id is not the correlation key gateway logs use, and
   // streamed responses have no terminal headers. Forward it for correlation.
   const requestId = validateRequestId(chunk.request_id);
-  return new SIEStreamError(chunk.error.message ?? "stream error", {
+  return new SIEStreamError(streamErrorMessage(chunk.error.message), {
     code: chunk.error.code,
     errorType: chunk.error.type,
     param: validatedStreamErrorParam(chunk.error),
@@ -710,7 +710,12 @@ function extractResponseEventError(event: ResponseStreamEvent): SIEStreamError |
   if (record.type !== "response.failed") return null;
   const response = record.response as Partial<ResponseResult> | undefined;
   const error = response?.error;
-  return new SIEStreamError(error?.message ?? "stream error", { code: error?.code });
+  return new SIEStreamError(streamErrorMessage(error?.message), { code: error?.code });
+}
+
+/** A stream error's message, or `"stream error"` when the server sent no text. */
+function streamErrorMessage(message: unknown): string {
+  return typeof message === "string" ? message : "stream error";
 }
 
 /**
@@ -955,7 +960,7 @@ function extractGenerateChunkError(chunk: GenerateChunk): SIEStreamError | null 
   // The gateway request id rides in-band on the error chunk (streamed
   // responses have no terminal headers), so forward it for correlation (#3136).
   const requestId = validateRequestId(chunk.request_id);
-  return new SIEStreamError(chunk.error.message, {
+  return new SIEStreamError(streamErrorMessage(chunk.error.message), {
     code: chunk.error.code,
     param: validatedStreamErrorParam(chunk.error),
     requestId,
@@ -2558,12 +2563,14 @@ export class SIEClient {
       });
 
       if (response.status >= HTTP_CLIENT_ERROR_MIN) {
-        let errorMsg = response.statusText;
+        // The server's own text when it sent one, never the whole body.
+        let errorMsg = response.statusText || `HTTP ${response.status}`;
         try {
-          const data = (await response.json()) as { detail?: { message?: string } };
-          errorMsg = data.detail?.message ?? JSON.stringify(data);
+          const data = (await response.json()) as { detail?: { message?: unknown } };
+          const detailMessage = data.detail?.message;
+          if (typeof detailMessage === "string") errorMsg = detailMessage;
         } catch {
-          // Use status text
+          // Use the status
         }
         throw new PoolError(
           `Failed to create pool '${safeLabel(name)}': ${safeLabel(errorMsg)}`,

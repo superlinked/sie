@@ -5,6 +5,8 @@
 
 /** The most characters (code points) `safeLabel` keeps. */
 const MAX_LABEL_LENGTH = 512;
+/** The most characters (code points) `safeMessage` keeps. */
+const MAX_MESSAGE_LENGTH = 2048;
 
 /**
  * Whether `code` is a control character, a line or paragraph separator, or a
@@ -30,8 +32,24 @@ function isUnsafe(code: number): boolean {
  * characters long, for a name or id in a message or warning.
  */
 export function safeLabel(value: string): string {
+  return withoutUnsafe(value, MAX_LABEL_LENGTH);
+}
+
+/**
+ * `message` as `safeLabel` cleans a label, at most `MAX_MESSAGE_LENGTH`
+ * characters long. Every SDK error passes its message through this, so text a
+ * server sends cannot add lines to a log or reorder the text around it.
+ */
+export function safeMessage(message: unknown): string {
+  return withoutUnsafe(
+    typeof message === "string" ? message : String(message ?? ""),
+    MAX_MESSAGE_LENGTH,
+  );
+}
+
+function withoutUnsafe(value: string, maxLength: number): string {
   return [...value]
     .filter((character) => !isUnsafe(character.codePointAt(0) ?? 0))
-    .slice(0, MAX_LABEL_LENGTH)
+    .slice(0, maxLength)
     .join("");
 }
