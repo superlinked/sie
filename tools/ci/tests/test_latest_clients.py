@@ -31,6 +31,7 @@ class _Run:
         ("latest_anthropic.py", ["Python anthropic"], True),
         ("@anthropic-ai/sdk@latest", ["npm @anthropic-ai/sdk"], False),
         ("latest_anthropic.mjs", ["npm @anthropic-ai/sdk"], True),
+        ("latest_openai.py", ["Python openai"], True),
     ],
 )
 def test_a_probe_that_times_out_fails_its_client_and_the_others_still_run(
@@ -41,7 +42,9 @@ def test_a_probe_that_times_out_fails_its_client_and_the_others_still_run(
 
     assert latest_clients.failed_clients("http://127.0.0.1:1") == failed
     programs = [command[3] if command[0] == "mise" else command[0] for command in run.commands]
-    assert programs == (["uv", "npm", "node"] if node_ran else ["uv", "npm"])
+    anthropic = ["uv", "npm", "node"] if node_ran else ["uv", "npm"]
+    expected = [*anthropic, "uv", "npm", "node"] if "anthropic" in stall else ["uv", "npm", "node"] * 2
+    assert programs == expected
 
 
 def test_every_probe_passing_fails_no_client(monkeypatch: pytest.MonkeyPatch) -> None:

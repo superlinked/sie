@@ -1,8 +1,9 @@
-"""Replay a call and a stream on /v1/messages with the newest published Anthropic clients against sie-server.
+"""Replay a call and a stream with the newest published Anthropic and OpenAI clients against sie-server.
 
 A client release can change what it sends, for example its ``anthropic-version``, and break every first call. The
-server runs the weightless fake bundle on CPU. The Python client is installed in a fresh environment and the npm
-client in a temporary directory, each at its newest version on the day of the run. Both run even if one fails.
+Anthropic clients use /v1/messages, the OpenAI clients /v1/chat/completions and /v1/responses. The server runs the
+weightless fake bundle on CPU. Each Python client is installed in a fresh environment and each npm client in a
+temporary directory, at its newest version on the day of the run. Every client runs even if another fails.
 """
 
 from __future__ import annotations
@@ -25,20 +26,22 @@ MODEL = "sie-fake"
 HERE = Path(__file__).resolve().parent
 LOGS = Path(".cache/ci-logs")
 TIMEOUT_S = 600
+# (Python package, npm package, script name without its extension)
+CLIENTS = (("anthropic", "@anthropic-ai/sdk", "latest_anthropic"), ("openai", "openai", "latest_openai"))
 
 
-def python_client(url: str) -> list[str]:
+def python_client(url: str, package: str, script: str) -> list[str]:
     return [
         "uv",
         "run",
         "--no-project",
         "--isolated",
         "--refresh-package",
-        "anthropic",
+        package,
         "--with",
-        "anthropic",
+        package,
         "python",
-        str(HERE / "latest_anthropic.py"),
+        str(HERE / f"{script}.py"),
         url,
         MODEL,
     ]
@@ -69,23 +72,24 @@ def succeeds(command: list[str], cwd: Path | None = None) -> bool:
         return False
 
 
-def npm_client_succeeds(url: str) -> bool:
+def npm_client_succeeds(url: str, package: str, script: str) -> bool:
     with tempfile.TemporaryDirectory(prefix="sie-latest-npm-") as directory:
         root = Path(directory)
         (root / "package.json").write_text(json.dumps({"private": True, "type": "module"}))
-        shutil.copy(HERE / "latest_anthropic.mjs", root)
+        shutil.copy(HERE / f"{script}.mjs", root)
         install = ["mise", "exec", "--", "npm", "install", "--ignore-scripts", "--no-audit", "--no-fund"]
-        node = ["mise", "exec", "--", "node", "latest_anthropic.mjs", url, MODEL]
-        return succeeds([*install, "@anthropic-ai/sdk@latest"], root) and succeeds(node, root)
+        node = ["mise", "exec", "--", "node", f"{script}.mjs", url, MODEL]
+        return succeeds([*install, f"{package}@latest"], root) and succeeds(node, root)
 
 
 def failed_clients(url: str) -> list[str]:
     """Run every client probe, each even if another failed, and name the clients that failed."""
     failed: list[str] = []
-    if not succeeds(python_client(url)):
-        failed.append("Python anthropic")
-    if not npm_client_succeeds(url):
-        failed.append("npm @anthropic-ai/sdk")
+    for python_package, npm_package, script in CLIENTS:
+        if not succeeds(python_client(url, python_package, script)):
+            failed.append(f"Python {python_package}")
+        if not npm_client_succeeds(url, npm_package, script):
+            failed.append(f"npm {npm_package}")
     return failed
 
 
@@ -131,7 +135,7 @@ def main() -> int:
         print(f"Failed against the newest clients: {', '.join(failed)}", file=sys.stderr)
         print((LOGS / "latest-clients.log").read_text()[-12000:], file=sys.stderr)
         return 1
-    print("The newest Anthropic clients passed a call and a stream.")
+    print("The newest Anthropic and OpenAI clients passed every call and stream.")
     return 0
 
 

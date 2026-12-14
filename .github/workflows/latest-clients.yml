@@ -1,6 +1,6 @@
 name: Latest clients
 
-# The newest Anthropic clients against sie-server, so a client release that
+# The newest Anthropic and OpenAI clients against sie-server, so a client release that
 # breaks a first call is seen before a user sees it. A failed scheduled run
 # shows as a failed check on the newest commit of main.
 on:
@@ -13,6 +13,8 @@ on:
       - tools/ci/latest_clients.py
       - tools/ci/latest_anthropic.py
       - tools/ci/latest_anthropic.mjs
+      - tools/ci/latest_openai.py
+      - tools/ci/latest_openai.mjs
 
 permissions:
   contents: read
@@ -26,8 +28,8 @@ env:
   SIE_SYNC_NO_EXTRA: flash-attn
 
 jobs:
-  anthropic:
-    name: Latest clients / Anthropic
+  clients:
+    name: Latest clients / Anthropic and OpenAI
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 30
     steps:
