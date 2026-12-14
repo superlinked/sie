@@ -36,6 +36,7 @@ import logging
 import time
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
+from datetime import datetime, timezone
 from inspect import signature
 from pathlib import Path
 from typing import IO, Any, Literal, cast, overload
@@ -284,6 +285,7 @@ async def _handle_oom_retry(
         max_oom_retries=max_oom_retries,
         timeout=timeout,
         model=model,
+        now=datetime.now(timezone.utc),
     )
     await asyncio.sleep(delay)
     return oom_retries + 1

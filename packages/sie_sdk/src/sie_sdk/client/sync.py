@@ -43,6 +43,7 @@ import time
 import warnings
 import weakref
 from collections.abc import Iterator, Mapping, Sequence
+from datetime import datetime, timezone
 from functools import partial
 from inspect import signature
 from pathlib import Path
@@ -289,6 +290,7 @@ def _handle_oom_retry(
         max_oom_retries=max_oom_retries,
         timeout=timeout,
         model=model,
+        now=datetime.now(timezone.utc),
     )
     time.sleep(delay)
     return oom_retries + 1

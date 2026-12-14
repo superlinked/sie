@@ -8,7 +8,7 @@ where callers and tests expect them.
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sie_sdk.types import GenerateResult, GenerationUsage, RequestMetadata, parse_credits_decimal
 
@@ -24,6 +24,9 @@ from ._shared import (
     settled_charge_from_usage,
 )
 from .errors import RequestError, ResourceExhaustedError
+
+if TYPE_CHECKING:
+    from datetime import datetime
 
 logger = logging.getLogger(__name__)
 
@@ -92,7 +95,9 @@ def parse_generate_result(
     return result
 
 
-def _resource_exhausted(response: _HttpResponse, *, oom_retries: int, model: str) -> ResourceExhaustedError:
+def _resource_exhausted(
+    response: _HttpResponse, *, oom_retries: int, model: str, now: datetime
+) -> ResourceExhaustedError:
     msg = f"Server resource exhausted after {oom_retries} retry attempt(s) for model '{model}'"
     return ResourceExhaustedError(
         msg,
@@ -100,7 +105,7 @@ def _resource_exhausted(response: _HttpResponse, *, oom_retries: int, model: str
         retries=oom_retries,
         param=get_error_param(response),
         request=parse_request_metadata(response.headers),
-        retry_after=get_retry_after(response),
+        retry_after=get_retry_after(response, now=now),
     )
 
 
@@ -112,6 +117,7 @@ def next_oom_retry_delay(
     max_oom_retries: int,
     timeout: float,
     model: str,
+    now: datetime,
 ) -> float:
     """Return the wait before the next ``RESOURCE_EXHAUSTED`` retry.
 
@@ -119,12 +125,13 @@ def next_oom_retry_delay(
     budget is spent. ``oom_retries`` counts completed retries, so
     ``compute_oom_backoff(attempt=oom_retries)`` is the delay before the
     next attempt; without ``Retry-After`` the sequence is 5, 10, 20, then
-    30 s capped. Distinct from MODEL_LOADING: the model is already resident,
+    30 s capped. ``now`` is the caller's timezone-aware current time, which
+    an HTTP-date ``Retry-After`` is measured against. Distinct from MODEL_LOADING: the model is already resident,
     the request just lost the race for compute resources.
     """
     if oom_retries >= max_oom_retries or elapsed >= timeout:
-        raise _resource_exhausted(response, oom_retries=oom_retries, model=model)
-    delay = _shared.compute_oom_backoff(get_retry_after(response), oom_retries)
+        raise _resource_exhausted(response, oom_retries=oom_retries, model=model, now=now)
+    delay = _shared.compute_oom_backoff(get_retry_after(response, now=now), oom_retries)
     remaining = timeout - elapsed
     # A backoff that consumes the rest of the budget would leave no room for
     # the retried request and let the caller's loop raise a ProvisioningError
@@ -139,7 +146,7 @@ def next_oom_retry_delay(
             elapsed,
             timeout,
         )
-        raise _resource_exhausted(response, oom_retries=oom_retries, model=model)
+        raise _resource_exhausted(response, oom_retries=oom_retries, model=model, now=now)
     # The first retry logs at WARNING so a caller at the default log level
     # sees that the SDK is retrying. Later retries stay at INFO.
     log_fn = logger.warning if oom_retries == 0 else logger.info

@@ -868,11 +868,13 @@ def compute_retry_delay(
     return actual_delay
 
 
-def get_retry_after(response: _HttpResponse) -> float | None:
+def get_retry_after(response: _HttpResponse, *, now: datetime | None = None) -> float | None:
     """Extract Retry-After header value from response.
 
     Args:
         response: HTTP response that may contain Retry-After header.
+        now: Timezone-aware current time to measure an HTTP-date against.
+            When omitted, the current UTC time is read.
 
     Returns:
         Retry delay in seconds, or None if the header is absent OR carries
@@ -900,13 +902,12 @@ def get_retry_after(response: _HttpResponse) -> float | None:
         if when is None:
             return None
         # RFC 7231 HTTP-dates are GMT, so ``parsedate_to_datetime`` normally
-        # returns an aware datetime; tolerate a naive one (compare against a
-        # naive UTC ``now``) so the subtraction never raises ``TypeError``.
-        if when.tzinfo is not None:
-            now = datetime.now(when.tzinfo)
-        else:
-            now = datetime.now(timezone.utc).replace(tzinfo=None)
-        delta = (when - now).total_seconds()
+        # returns an aware datetime; read a naive one as UTC so the
+        # subtraction never raises ``TypeError``.
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        current = now if now is not None else datetime.now(timezone.utc)
+        delta = (when - current).total_seconds()
         return max(delta, 0.0)
     if not math.isfinite(value) or value < 0:
         return None
