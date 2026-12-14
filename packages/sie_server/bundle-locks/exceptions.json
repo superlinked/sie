@@ -857,11 +857,6 @@
       }
     },
     "cuda13-sglang-cu130-amd64": {
-      "blake3": {
-        "artifacts_sha256": "fc4d5bd1a1fd878f266b5d754f8e49e44b745cd1f360318eb3df26395a73c601",
-        "reason": "The pinned SGLang engine requires blake3>=1.0.0, excluding root0.4.1; 1.0.11 is the newest release before the root cutoff.",
-        "version": "1.0.11"
-      },
       "click": {
         "artifacts_sha256": "fdfbcc702c1754414f909fd05b95ed26339ea1aaac935c60665629acd8bad0cd",
         "reason": "huggingface-hub 1.31, required by the pinned SGLang engine's Transformers 5.19.0, requires click>=8.4.2, excluding root8.1.8.",
@@ -944,11 +939,6 @@
       }
     },
     "cuda13-sglang-qwen4-amd64": {
-      "blake3": {
-        "artifacts_sha256": "fc4d5bd1a1fd878f266b5d754f8e49e44b745cd1f360318eb3df26395a73c601",
-        "reason": "The pinned SGLang engine requires blake3>=1.0.0, excluding root0.4.1; 1.0.11 is the newest release before the root cutoff.",
-        "version": "1.0.11"
-      },
       "click": {
         "artifacts_sha256": "fdfbcc702c1754414f909fd05b95ed26339ea1aaac935c60665629acd8bad0cd",
         "reason": "huggingface-hub 1.31, required by the pinned SGLang engine's Transformers 5.19.0, requires click>=8.4.2, excluding root8.1.8.",
