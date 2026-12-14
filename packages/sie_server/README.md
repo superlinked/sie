@@ -231,15 +231,17 @@ results = client.extract(
 serves a fine-tuned `AutoModelForSequenceClassification` checkpoint. It is a
 fixed-question model: each class of the checkpoint's `config.id2label` is a
 question, a question's `name` selects it, and the answer is the class's score
-(a softmax over the classes, or a sigmoid per class for a multi-label head).
-For a softmax head the answer is true for the most probable class only, the
-lowest class index on a tie, so it can be true below 0.5. For a sigmoid head it
-is true above 0.5. `instructions` are not read, and the model has no segments.
+(a softmax over the classes, or a sigmoid per class for a multi-label head or a
+head with one class). For a softmax head the answer is true for the most
+probable class only, the lowest class index on a tie, so it can be true below
+0.5. For a sigmoid head, a one-class head included, it is true above 0.5, so a
+one-class head can answer false. `instructions` are not read, and the model has no segments.
 
 The decision routes read the questions from the profile's `labels`, which maps
 every class name to its index in `config.id2label`, so the gateway needs no
-access to the checkpoint. Their order is the order of the answers when
-`questions` is omitted. The load fails when `labels` and `config.id2label`
+access to the checkpoint. `/v1/decisions` may omit `questions`, which asks
+every class in that order. `/v1/systemone` requires a non-empty `questions`
+mapping. The load fails when `labels` and `config.id2label`
 disagree. Quote a class name such as `yes` or `no`, which YAML reads as a
 boolean:
 
