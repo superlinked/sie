@@ -18,7 +18,7 @@ from sie_server.adapters._transformers_compat import install_transformers_securi
 from sie_server.adapters._types import ComputePrecision
 from sie_server.core.inference_output import EncodeOutput, ExtractOutput
 from sie_server.core.prepared import AudioPayload
-from sie_server.core.preprocessor.audio import AudioPreprocessor
+from sie_server.core.preprocessor.audio import AudioPreprocessor, audio_payloads, float_waveform
 
 if TYPE_CHECKING:
     from sie_server.types.inputs import Item
@@ -157,7 +157,7 @@ class WhisperAdapter(BaseAdapter):
             msg = "Whisper transcription does not accept output_schema"
             raise ValueError(msg)
 
-        payloads = _audio_payloads(items, prepared_items)
+        payloads = audio_payloads(items, prepared_items, adapter="WhisperAdapter")
         language, temperature, granularities = _parse_options(options)
 
         generation_kwargs: dict[str, Any] = {}
@@ -177,7 +177,7 @@ class WhisperAdapter(BaseAdapter):
 
         pipeline_inputs = [
             {
-                "raw": np.frombuffer(payload.pcm_s16le, dtype="<i2").astype(np.float32) / 32_768.0,
+                "raw": float_waveform(payload),
                 "sampling_rate": payload.sample_rate,
             }
             for payload in payloads
@@ -234,20 +234,6 @@ class WhisperAdapter(BaseAdapter):
             data=data,
             batch_size=len(data),
         )
-
-
-def _audio_payloads(items: list[Item], prepared_items: list[Any] | None) -> list[AudioPayload]:
-    if prepared_items is None or len(prepared_items) != len(items):
-        msg = "WhisperAdapter requires one Rust-prepared audio payload per item"
-        raise ValueError(msg)
-    payloads = []
-    for prepared in prepared_items:
-        payload = getattr(prepared, "payload", None)
-        if not isinstance(payload, AudioPayload):
-            msg = "WhisperAdapter received a non-audio prepared item"
-            raise TypeError(msg)
-        payloads.append(payload)
-    return payloads
 
 
 def _parse_options(

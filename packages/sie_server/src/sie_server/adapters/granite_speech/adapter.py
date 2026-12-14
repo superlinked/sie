@@ -47,7 +47,13 @@ from sie_server.adapters._transformers_compat import install_transformers_securi
 from sie_server.adapters._types import ComputePrecision
 from sie_server.core.inference_output import EncodeOutput, ExtractOutput
 from sie_server.core.prepared import AudioPayload
-from sie_server.core.preprocessor.audio import AudioPreprocessor
+from sie_server.core.preprocessor.audio import (
+    AudioPreprocessor,
+    PauseWindows,
+    audio_payloads,
+    float_waveform,
+    length_chunks,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -82,12 +88,9 @@ _N_MELS = 80
 # audio (16 ms) has no features and transcribes to empty text.
 _MIN_SAMPLES = _N_FFT // 2 + 1
 
-# Audio is decoded in pieces of at most _PIECE_MAX_S seconds, each cut in the
-# middle of the quietest _CUT_FRAME_S frame in the last _CUT_SEARCH_S before
-# its _PIECE_MAX_S mark.
-_PIECE_MAX_S = 120.0
-_CUT_SEARCH_S = 20.0
-_CUT_FRAME_S = 0.1
+# Audio is decoded in pieces of at most two minutes, each cut at the quietest
+# 100 ms frame in the last 20 seconds before its two-minute mark.
+_WINDOWS = PauseWindows(piece_max_s=120.0, cut_search_s=20.0)
 
 # New-token budget per piece: generous for fast speech in any supported
 # language, so greedy decoding normally stops at end-of-text first.
@@ -176,7 +179,7 @@ class GraniteSpeechAdapter(BaseAdapter):
         self._mel_filters = mel_filterbank(_N_FFT // 2 + 1, _N_MELS, _SAMPLE_RATE).to(device)
         # A recording past one piece is split and decoded alone, so short clips
         # never wait behind it.
-        self._preprocessor = AudioPreprocessor(runs_alone_above_samples=round(_PIECE_MAX_S * _SAMPLE_RATE))
+        self._preprocessor = AudioPreprocessor(runs_alone_above_samples=round(_WINDOWS.piece_max_s * _SAMPLE_RATE))
 
     def _resolve_dtype(self) -> torch.dtype:
         if not self._device or not self._device.startswith("cuda"):
@@ -223,7 +226,7 @@ class GraniteSpeechAdapter(BaseAdapter):
             msg = "Granite Speech transcription does not accept output_schema"
             raise ValueError(msg)
 
-        payloads = _audio_payloads(items, prepared_items)
+        payloads = audio_payloads(items, prepared_items, adapter="GraniteSpeechAdapter")
         language, temperature = _parse_options(options)
         prompt = instruction.strip() if instruction and instruction.strip() else self._prompt
         if language is not None:
@@ -236,8 +239,8 @@ class GraniteSpeechAdapter(BaseAdapter):
             if payload.sample_rate != _SAMPLE_RATE:
                 msg = f"Granite Speech expects {_SAMPLE_RATE} Hz audio, got {payload.sample_rate} Hz"
                 raise ValueError(msg)
-            waveform = _waveform(payload)
-            for start, end in _pause_windows(waveform, _SAMPLE_RATE):
+            waveform = float_waveform(payload)
+            for start, end in _WINDOWS.split(waveform, _SAMPLE_RATE):
                 pieces.append(waveform[start:end])
                 owners.append(index)
 
@@ -282,7 +285,7 @@ class GraniteSpeechAdapter(BaseAdapter):
         decodable = [index for index, piece in enumerate(pieces) if piece.shape[0] >= _MIN_SAMPLES]
         max_padded = round(self._max_padded_batch_ms * _SAMPLE_RATE / 1000)
         lengths = [pieces[index].shape[0] for index in decodable]
-        for chunk in _length_chunks(lengths, max_padded):
+        for chunk in length_chunks(lengths, max_padded):
             rows = [decodable[position] for position in chunk]
             outputs = self._generate([pieces[row] for row in rows], prompt_ids, temperature)
             for row, text in zip(rows, outputs, strict=True):
@@ -388,20 +391,6 @@ def log_mel_features(audio: torch.Tensor, window: torch.Tensor, mel_filters: tor
     return logmel.reshape(1, -1, 2 * logmel.shape[-1])
 
 
-def _audio_payloads(items: list[Item], prepared_items: list[Any] | None) -> list[AudioPayload]:
-    if prepared_items is None or len(prepared_items) != len(items):
-        msg = "GraniteSpeechAdapter requires one Rust-prepared audio payload per item"
-        raise ValueError(msg)
-    payloads = []
-    for prepared in prepared_items:
-        payload = getattr(prepared, "payload", None)
-        if not isinstance(payload, AudioPayload):
-            msg = "GraniteSpeechAdapter received a non-audio prepared item"
-            raise TypeError(msg)
-        payloads.append(payload)
-    return payloads
-
-
 def _parse_options(options: dict[str, Any] | None) -> tuple[str | None, float | None]:
     options = options or {}
     unknown = set(options) - _RUNTIME_OPTIONS
@@ -441,53 +430,3 @@ def _parse_options(options: dict[str, Any] | None) -> tuple[str | None, float | 
         msg = "Granite Speech does not return timestamps"
         raise ValueError(msg)
     return normalized_language, temperature
-
-
-def _waveform(payload: AudioPayload) -> np.ndarray:
-    return np.frombuffer(payload.pcm_s16le, dtype="<i2").astype(np.float32) / 32_768.0
-
-
-def _pause_windows(waveform: np.ndarray, sample_rate: int) -> list[tuple[int, int]]:
-    """Split a recording into contiguous, non-overlapping ``(start, end)`` sample spans.
-
-    While more than ``_PIECE_MAX_S`` remains, the next span ends in the middle
-    of the quietest ``_CUT_FRAME_S`` frame (by RMS, the first on ties) among the
-    frames in the last ``_CUT_SEARCH_S`` before the ``_PIECE_MAX_S`` mark. A
-    recording of at most ``_PIECE_MAX_S`` is one span.
-    """
-    total = waveform.shape[0]
-    piece = round(_PIECE_MAX_S * sample_rate)
-    if total <= piece:
-        return [(0, total)]
-    hop = round(_CUT_FRAME_S * sample_rate)
-    search = round(_CUT_SEARCH_S * sample_rate)
-    frames = total // hop
-    scaled = waveform[: frames * hop].reshape(frames, hop) * np.float32(32_768.0)
-    rms = np.sqrt(np.mean(np.square(scaled), axis=1) + 1e-9)
-    windows: list[tuple[int, int]] = []
-    start = 0
-    while total - start > piece:
-        low = (start + piece - search) // hop
-        high = (start + piece) // hop
-        cut = (low + int(np.argmin(rms[low:high]))) * hop + hop // 2
-        windows.append((start, cut))
-        start = cut
-    windows.append((start, total))
-    return windows
-
-
-def _length_chunks(lengths: Sequence[int], max_padded: int) -> list[list[int]]:
-    """Group indices, longest first, so ``rows * longest row`` stays within ``max_padded``.
-
-    A row longer than the budget is decoded on its own.
-    """
-    chunks: list[list[int]] = []
-    current: list[int] = []
-    for index in sorted(range(len(lengths)), key=lambda position: lengths[position], reverse=True):
-        if current and (len(current) + 1) * lengths[current[0]] > max_padded:
-            chunks.append(current)
-            current = []
-        current.append(index)
-    if current:
-        chunks.append(current)
-    return chunks
