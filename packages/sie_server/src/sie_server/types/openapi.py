@@ -306,6 +306,7 @@ class ScoreRequestModel(BaseModel):
     query: ItemModel = Field(..., description="Query item to score against")
     items: list[ItemModel] = Field(..., min_length=1, max_length=MAX_SCORE_ITEMS, description="Items to score")
     instruction: str | None = Field(default=None, description="Optional scoring instruction")
+    options: dict[str, Any] | None = Field(default=None, description="Runtime options")
 
     model_config = {
         "json_schema_extra": {

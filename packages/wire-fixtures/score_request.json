@@ -1,0 +1,13 @@
+{
+  "_comment": [
+    "The score request (`POST /v1/score/{model}`) as the server accepts it at",
+    "runtime: the body fields and the required ones. Runtime source:",
+    "packages/sie_server/src/sie_server/types/requests.py (ScoreRequest).",
+    "packages/sie_server/tests/test_score_extract_request_contract.py checks the",
+    "runtime, both openapi.json documents and the score cases of",
+    "sdk_requests.json against this file."
+  ],
+  "path": "/v1/score/{model}",
+  "fields": ["query", "items", "instruction", "options"],
+  "required": ["query", "items"]
+}
