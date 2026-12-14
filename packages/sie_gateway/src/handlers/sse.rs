@@ -3079,6 +3079,81 @@ mod tests {
         assert_eq!(value["request_id"], "req-test");
     }
 
+    /// Today's streamed `error.type` for every code the queue admits from a
+    /// worker. `PAYLOAD_TOO_LARGE`, `INPUT_TOO_LONG` and
+    /// `COLD_START_RATE_LIMITED` stream as `server_error` although the
+    /// buffered table types them. The pin records the values as they are.
+    #[test]
+    fn test_streamed_worker_error_type_for_every_admitted_code() {
+        for (code, streamed_type) in [
+            ("inference_error", "server_error"),
+            ("grammar_compile_failed", "server_error"),
+            ("INPUT_TOO_LONG", "server_error"),
+            ("MODEL_LOADING", "server_error"),
+            ("MODEL_OUTPUT_PARSE_ERROR", "server_error"),
+            ("RESOURCE_EXHAUSTED", "server_error"),
+            ("COLD_START_RATE_LIMITED", "server_error"),
+            ("LORA_LOADING", "server_error"),
+            ("MODEL_LOAD_FAILED", "server_error"),
+            ("PAYLOAD_TOO_LARGE", "server_error"),
+            ("cancelled", "server_error"),
+            ("context_exceeded", "context_length_exceeded"),
+            ("empty_model_output", "server_error"),
+            ("invalid_guard_verdict", "server_error"),
+            ("grammar_invalid", "server_error"),
+            ("invalid_request", "invalid_request_error"),
+            ("parallel_tool_calls_violated", "server_error"),
+            ("rate_limit_exceeded", "rate_limit_error"),
+            ("tool_call_parse_error", "server_error"),
+            ("transport_failure", "server_error"),
+            ("unsupported_field", "invalid_request_error"),
+        ] {
+            let mut chunk = _terminal_chunk("error", None);
+            chunk.error = Some(ChunkError {
+                code: code.to_string(),
+                message: "the worker failed".to_string(),
+                param: None,
+                retry_after_s: None,
+                reason: None,
+            });
+            assert_eq!(chunk.error.as_ref().unwrap().client_safe_code(), code);
+
+            let chat = build_chat_chunk_event("chatcmpl-1", 0, "m", &chunk, false, false);
+            assert_eq!(chat["error"]["type"], streamed_type, "chat {code}");
+            assert_eq!(chat["error"]["code"], code, "chat {code}");
+            let completion = build_text_completion_chunk_event("cmpl-1", 0, "m", &chunk);
+            assert_eq!(
+                completion["error"]["type"], streamed_type,
+                "completion {code}"
+            );
+            let generate = build_generate_chunk_event(&chunk, &[]);
+            assert!(generate["error"].get("type").is_none(), "generate {code}");
+            assert_eq!(generate["error"]["code"], code, "generate {code}");
+        }
+    }
+
+    #[test]
+    fn test_streamed_finish_reasons_use_the_openai_vocabulary() {
+        for (sie, openai) in [
+            ("stop", "stop"),
+            ("length", "length"),
+            ("tool_calls", "tool_calls"),
+            ("content_filter", "content_filter"),
+            ("function_call", "function_call"),
+            ("cancelled", "stop"),
+            ("something_new", "stop"),
+        ] {
+            let chunk = _terminal_chunk(sie, None);
+            let chat = build_chat_chunk_event("chatcmpl-1", 0, "m", &chunk, false, false);
+            assert_eq!(chat["choices"][0]["finish_reason"], openai, "chat {sie}");
+            let completion = build_text_completion_chunk_event("cmpl-1", 0, "m", &chunk);
+            assert_eq!(
+                completion["choices"][0]["finish_reason"], openai,
+                "completion {sie}"
+            );
+        }
+    }
+
     #[test]
     fn test_sse_chat_subsequent_chunk_omits_role() {
         let chunk = _delta_chunk(1, " world");
