@@ -105,6 +105,7 @@ def test_docling_text_items_returns_each_text_with_its_page() -> None:
             _docling_text("Master Services Agreement", "section_header", 1),
             _docling_text("Term: 24 months", "text", 2),
             _docling_text("continues across the break", "text", 3, 4),
+            _docling_text("provenance out of page order", "text", 4, 3),
             _docling_text("from a DOCX", "text"),
             {"label": "text"},  # no text: skipped
         ],
@@ -115,6 +116,7 @@ def test_docling_text_items_returns_each_text_with_its_page() -> None:
         ocr_routing.DoclingTextItem(text="Master Services Agreement", label="section_header", page=1),
         ocr_routing.DoclingTextItem(text="Term: 24 months", label="text", page=2),
         ocr_routing.DoclingTextItem(text="continues across the break", label="text", page=3),
+        ocr_routing.DoclingTextItem(text="provenance out of page order", label="text", page=4),
         ocr_routing.DoclingTextItem(text="from a DOCX", label="text", page=None),
     ]
 

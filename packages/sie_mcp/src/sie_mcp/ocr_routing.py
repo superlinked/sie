@@ -274,7 +274,7 @@ def docling_text_items(document: Any) -> list[DoclingTextItem]:
             if isinstance(entry, dict) and type(entry.get("page_no")) is int
         ]
         items.append(
-            DoclingTextItem(text=item["text"], label=str(item.get("label", "")), page=min(pages, default=None))
+            DoclingTextItem(text=item["text"], label=str(item.get("label", "")), page=pages[0] if pages else None)
         )
     return items
 
