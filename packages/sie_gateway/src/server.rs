@@ -234,6 +234,32 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// State with no dispatcher, no lane backlog source, no model access
+    /// policy and a fresh config epoch that nothing else shares. A
+    /// composition sets the fields it needs over this with struct update
+    /// syntax, so a new optional field does not break it. A composition that
+    /// runs a config poller passes the poller's epoch the same way.
+    #[allow(dead_code)] // Composition API; unused by the standalone gateway binary.
+    pub fn new(
+        registry: Arc<WorkerRegistry>,
+        config: Arc<Config>,
+        model_registry: Arc<ModelRegistry>,
+        pool_manager: Arc<PoolManager>,
+        demand_tracker: Arc<DemandTracker>,
+    ) -> Self {
+        Self {
+            registry,
+            config,
+            model_registry,
+            pool_manager,
+            work_publisher: None,
+            lane_backlog_source: None,
+            demand_tracker,
+            model_access_policy: None,
+            config_epoch: ConfigEpoch::default(),
+        }
+    }
+
     /// The model aliases a request resolves through: the built-in and
     /// `SIE_GATEWAY_MODEL_ALIASES` aliases, with the control plane's aliases
     /// applied over them. A control-plane alias replaces a same-named one
@@ -1330,7 +1356,7 @@ mod route_fallback_tests {
     use crate::state::pool_manager::PoolManager;
     use crate::state::worker_registry::WorkerRegistry;
 
-    fn test_config(bundles_dir: &str, models_dir: &str) -> Config {
+    pub(super) fn test_config(bundles_dir: &str, models_dir: &str) -> Config {
         Config {
             host: "127.0.0.1".to_string(),
             port: 0,
@@ -1711,6 +1737,56 @@ mod route_fallback_tests {
             Body::from("{\"purpose\":\"batch\"}"),
         )
         .await;
+    }
+}
+
+#[cfg(test)]
+mod app_state_new_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::route_fallback_tests::test_config;
+    use super::AppState;
+    use crate::state::demand_tracker::DemandTracker;
+    use crate::state::model_registry::ModelRegistry;
+    use crate::state::pool_manager::PoolManager;
+    use crate::state::worker_registry::WorkerRegistry;
+
+    #[test]
+    fn new_keeps_the_given_state_and_leaves_the_extensions_unset() {
+        let bundles_dir = tempfile::TempDir::new().unwrap();
+        let models_dir = tempfile::TempDir::new().unwrap();
+        let registry = Arc::new(WorkerRegistry::new(Duration::from_secs(30), None));
+        let config = Arc::new(test_config(
+            bundles_dir.path().to_str().unwrap(),
+            models_dir.path().to_str().unwrap(),
+        ));
+        let model_registry = Arc::new(ModelRegistry::new(
+            bundles_dir.path(),
+            models_dir.path(),
+            false,
+        ));
+        let pool_manager = Arc::new(PoolManager::new(Vec::new()));
+        let demand_tracker = Arc::new(DemandTracker::new(Default::default()));
+
+        let state = AppState::new(
+            Arc::clone(&registry),
+            Arc::clone(&config),
+            Arc::clone(&model_registry),
+            Arc::clone(&pool_manager),
+            Arc::clone(&demand_tracker),
+        );
+
+        assert!(Arc::ptr_eq(&state.registry, &registry));
+        assert!(Arc::ptr_eq(&state.config, &config));
+        assert!(Arc::ptr_eq(&state.model_registry, &model_registry));
+        assert!(Arc::ptr_eq(&state.pool_manager, &pool_manager));
+        assert!(Arc::ptr_eq(&state.demand_tracker, &demand_tracker));
+        assert!(state.work_publisher.is_none());
+        assert!(state.lane_backlog_source.is_none());
+        assert!(state.model_access_policy.is_none());
+        assert_eq!(state.config_epoch.get(), 0);
+        assert!(!state.config_epoch.is_bootstrapped());
     }
 }
 
