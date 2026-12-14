@@ -86,6 +86,11 @@ class CrossEncoderLora:
         if any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", alias) for alias in aliases):
             raise ValueError("LoRA served aliases must contain only letters, numbers, underscores, dots and hyphens")
         self._sources = set(aliases.values())
+        if any(
+            pin is not None and (not isinstance(pin, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", pin))
+            for pin in (revisions or {}).values()
+        ):
+            raise ValueError("LoRA revisions must be immutable 40-hex commits")
         self._revisions = {source: (revisions or {}).get(source) for source in self._sources}
         for source in self._sources:
             if source in aliases and aliases[source] != source:
@@ -310,6 +315,8 @@ class CrossEncoderLora:
     def load(self, name: str, revision: str | None = None, *, source: str | None = None) -> int:
         self._ready()
         canonical = self._source(name)
+        if revision is not None and revision != self._revisions[canonical]:
+            raise ValueError("LoRA revision differs from the declared source revision")
         if canonical in self._loaded:
             return self._loaded[canonical]
         if len(self._loaded) >= self._max_loaded:

@@ -89,12 +89,6 @@ def _shared(directory: Path) -> Runtime:
 
 # Each known difference: the scenario, and the runtime that does not meet the contract yet.
 KNOWN = {
-    ("load_refuses_a_revision_other_than_the_pin_with_a_prefetched_source", "cross_encoder"): (
-        "load() ignores the revision when a prefetched source is passed"
-    ),
-    ("construction_refuses_a_pin_that_is_not_an_immutable_commit", "cross_encoder"): (
-        "revision pins are not validated at construction"
-    ),
     ("an_unknown_active_config_field_is_refused", "cross_encoder"): (
         "PEFT drops unknown adapter_config.json fields and the runtime accepts the adapter"
     ),
