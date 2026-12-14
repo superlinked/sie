@@ -202,9 +202,9 @@ class TestAsyncGenerateMalformedRetryAfter:
 
         async def _recording_sleep(d: float) -> None:
             slept.append(d)
-            # Run a *real* (tiny) sleep so the monotonic budget actually
-            # advances; cap it so the test stays fast.
-            await real_sleep(min(d, 0.01))
+            # Run a *real* sleep so the monotonic budget actually advances.
+            # Every wait is clamped to the 0.3s budget, so the test stays fast.
+            await real_sleep(d)
 
         with patch.object(client, "_ensure_session") as ensure:
             ensure.return_value.post = _make_session_post(client._post)
@@ -218,10 +218,10 @@ class TestAsyncGenerateMalformedRetryAfter:
                     await client.close()
 
         # No busy-loop: the malformed -10 / nan hint was discarded, so the
-        # default 5s delay applies; it exceeds the 0.3s budget, so the SDK
-        # raises the typed ModelLoadingError immediately — no sleeps, single
-        # attempt. (Before the fix the hint was passed through and asyncio
-        # slept instantly, busy-spinning for hundreds of attempts.)
-        assert slept == []
-        assert all(math.isfinite(d) and d >= 0 for d in slept)
-        assert client._post.call_count == 1
+        # default 5s delay applies. It is clamped to the 0.3s budget, one
+        # final attempt follows, and its refusal raises the typed
+        # ModelLoadingError. (Before the fix the hint was passed through and
+        # asyncio slept instantly, busy-spinning for hundreds of attempts.)
+        assert len(slept) == 1
+        assert all(math.isfinite(d) and 0 < d <= 0.3 for d in slept)
+        assert client._post.call_count == 2

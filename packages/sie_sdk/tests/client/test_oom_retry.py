@@ -159,13 +159,13 @@ class TestSyncOomRetry:
         """Sustained OOM near the budget boundary surfaces as
         ``ResourceExhaustedError``, not ``ProvisioningError``.
 
-        Regression: previously the OOM block would clamp ``delay`` to
-        ``min(raw_delay, remaining)`` and sleep through the rest of the
-        budget; the outer loop's ``remaining <= 0`` branch would then
-        raise ``ProvisioningError``, masking the root cause. The new
-        guard raises ``ResourceExhaustedError`` when the next backoff
-        would exhaust the remaining budget, so callers see "the server
-        ran out of capacity" rather than "we timed out provisioning".
+        A backoff longer than the remaining budget is clamped to it, and one
+        final attempt follows, even though the budget is then spent. When
+        that attempt is refused again, no budget is left, and the client
+        raises ``ResourceExhaustedError``. The loop's ``remaining <= 0``
+        check must not turn it into a ``ProvisioningError``, so callers see
+        "the server ran out of capacity" rather than "we timed out
+        provisioning".
         """
         from sie_sdk.client.errors import ProvisioningError
 
@@ -174,12 +174,12 @@ class TestSyncOomRetry:
             patch("sie_sdk.client.sync.time.sleep"),
         ):
             # First OOM at t=0s, then jump to t=8s for the retry decision.
-            # provision_timeout_s=10s leaves 2s remaining, but
-            # compute_oom_backoff(retry_after=None, attempt=0) = 5s, which
-            # exceeds 2s. The new guard must raise ResourceExhaustedError
-            # immediately rather than sleep the budget away.
+            # provision_timeout_s=10s leaves 2s remaining, and
+            # compute_oom_backoff(retry_after=None, attempt=0) = 5s is clamped
+            # to it. The final attempt goes out at t=10s and is refused again,
+            # with no budget left.
             base = 1000.0
-            ticks = iter([base, base, base + 8.0, base + 8.0, base + 8.0])
+            ticks = iter([base, base, base + 8.0])
 
             # Use a response with NO Retry-After so compute_oom_backoff
             # falls back to its default 5s base delay.
@@ -192,7 +192,7 @@ class TestSyncOomRetry:
                 }
                 return resp
 
-            with patch.object(time, "monotonic", side_effect=lambda: next(ticks)):
+            with patch.object(time, "monotonic", side_effect=lambda: next(ticks, base + 10.0)):
                 mock_client.return_value.post = MagicMock(
                     side_effect=[resp_oom_no_retry_after(), resp_oom_no_retry_after()]
                 )
@@ -200,9 +200,9 @@ class TestSyncOomRetry:
 
                 with pytest.raises(ResourceExhaustedError):
                     client.encode("bge-m3", {"text": "hi"}, provision_timeout_s=10.0)
-                # Exactly one post — the second iteration's next_oom_retry_delay
-                # raises before another post happens.
-                assert mock_client.return_value.post.call_count == 1
+                # Two posts: the first, and the final attempt after the
+                # clamped wait. The second refusal raises at once.
+                assert mock_client.return_value.post.call_count == 2
                 # Crucially, NOT ProvisioningError:
                 # (pytest.raises above already enforced ResourceExhaustedError,
                 # but assert it is NOT a ProvisioningError subclass either)

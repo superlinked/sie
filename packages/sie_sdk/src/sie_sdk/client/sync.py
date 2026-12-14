@@ -1166,12 +1166,11 @@ class SIEClient:
                 ``ServerError`` / ``SIEConnectionError``. A read timeout is
                 never retried: the request was sent and the server may still
                 be processing it, so it raises ``SIEConnectionError``.
-                Note: ``503 MODEL_LOADING``, ``503 LORA_LOADING`` and
-                ``503 RESOURCE_EXHAUSTED`` are retried regardless of this
-                flag — the worker has already accepted the request and is
-                loading the target model/adapter or recovering from
-                transient capacity exhaustion. Their budgets are documented
-                under ``ModelLoadingError`` / ``LoraLoadingError`` /
+                Note: ``503 LORA_LOADING`` is retried regardless of this flag —
+                the worker has already accepted the request and is loading the
+                adapter. ``503 MODEL_LOADING`` and ``503 RESOURCE_EXHAUSTED``
+                follow this flag: when False they raise at once. Their budgets
+                are documented under ``ModelLoadingError`` / ``LoraLoadingError`` /
                 ``ResourceExhaustedError`` below; the ``RESOURCE_EXHAUSTED``
                 branch can be disabled by passing ``max_oom_retries=0``.
                 The pre-dispatch admission signals ``429 RATE_LIMIT``,
@@ -1187,10 +1186,10 @@ class SIEClient:
             max_oom_retries: Public retry knob capping the number of
                 ``503 RESOURCE_EXHAUSTED`` (server-side OOM) retries. Each
                 retry uses bounded exponential backoff
-                (``compute_oom_backoff``); the SDK also stops retrying
-                early if the next backoff would exhaust
-                ``provision_timeout_s``. ``RESOURCE_EXHAUSTED`` retries
-                run regardless of ``wait_for_capacity``; set
+                (``compute_oom_backoff``); a backoff longer than the remaining
+                ``provision_timeout_s`` is clamped to it and followed by one
+                final attempt. ``RESOURCE_EXHAUSTED`` retries run only when
+                ``wait_for_capacity`` is True; set
                 ``max_oom_retries=0`` to disable them entirely (the first
                 OOM surfaces immediately as ``ResourceExhaustedError``).
                 Default: ``RESOURCE_EXHAUSTED_MAX_RETRIES`` (3).
@@ -1208,17 +1207,16 @@ class SIEClient:
                 retries exceed ``provision_timeout_s``.
             ModelLoadingError: If ``503`` ``MODEL_LOADING`` retries exceed
                 ``provision_timeout_s`` during worker-side cold-loading of the
-                target model. Note: this branch retries regardless of
-                ``wait_for_capacity``.
+                target model, when the remaining budget is 50 ms or less, or at
+                once when ``wait_for_capacity=False``.
             LoraLoadingError: If ``503`` ``LORA_LOADING`` retries exhaust the
                 (short, fixed) retry budget. The waits stay within
                 ``provision_timeout_s``. Note: this branch retries
                 regardless of ``wait_for_capacity``.
             ResourceExhaustedError: If ``503`` ``RESOURCE_EXHAUSTED``
-                retries exhaust ``max_oom_retries`` or the next backoff
-                would exhaust ``provision_timeout_s``. Note: this branch
-                retries regardless of ``wait_for_capacity`` unless
-                ``max_oom_retries=0``.
+                retries exhaust ``max_oom_retries``, when the remaining
+                ``provision_timeout_s`` is 50 ms or less, or at once when
+                ``wait_for_capacity=False`` or ``max_oom_retries=0``.
 
         Example:
             >>> # Single item
@@ -2091,12 +2089,11 @@ class SIEClient:
                 ``ServerError`` / ``SIEConnectionError``. A read timeout is
                 never retried: the request was sent and the server may still
                 be processing it, so it raises ``SIEConnectionError``.
-                Note: ``503 MODEL_LOADING``, ``503 LORA_LOADING`` and
-                ``503 RESOURCE_EXHAUSTED`` are retried regardless of this
-                flag — the worker has already accepted the request and is
-                loading the target model/adapter or recovering from
-                transient capacity exhaustion. Their budgets are documented
-                under ``ModelLoadingError`` / ``LoraLoadingError`` /
+                Note: ``503 LORA_LOADING`` is retried regardless of this flag —
+                the worker has already accepted the request and is loading the
+                adapter. ``503 MODEL_LOADING`` and ``503 RESOURCE_EXHAUSTED``
+                follow this flag: when False they raise at once. Their budgets
+                are documented under ``ModelLoadingError`` / ``LoraLoadingError`` /
                 ``ResourceExhaustedError`` below; the
                 ``RESOURCE_EXHAUSTED`` branch can be disabled by passing
                 ``max_oom_retries=0``. The pre-dispatch admission signals
@@ -2113,10 +2110,10 @@ class SIEClient:
             max_oom_retries: Public retry knob capping the number of
                 ``503 RESOURCE_EXHAUSTED`` (server-side OOM) retries. Each
                 retry uses bounded exponential backoff
-                (``compute_oom_backoff``); the SDK also stops retrying
-                early if the next backoff would exhaust
-                ``provision_timeout_s``. ``RESOURCE_EXHAUSTED`` retries
-                run regardless of ``wait_for_capacity``; set
+                (``compute_oom_backoff``); a backoff longer than the remaining
+                ``provision_timeout_s`` is clamped to it and followed by one
+                final attempt. ``RESOURCE_EXHAUSTED`` retries run only when
+                ``wait_for_capacity`` is True; set
                 ``max_oom_retries=0`` to disable them entirely.
                 Default: ``RESOURCE_EXHAUSTED_MAX_RETRIES`` (3).
 
@@ -2133,17 +2130,16 @@ class SIEClient:
                 retries exceed ``provision_timeout_s``.
             ModelLoadingError: If ``503`` ``MODEL_LOADING`` retries exceed
                 ``provision_timeout_s`` during worker-side cold-loading of the
-                target model. Note: this branch retries regardless of
-                ``wait_for_capacity``.
+                target model, when the remaining budget is 50 ms or less, or at
+                once when ``wait_for_capacity=False``.
             LoraLoadingError: If ``503`` ``LORA_LOADING`` retries exhaust the
                 (short, fixed) retry budget. The waits stay within
                 ``provision_timeout_s``. Note: this branch retries
                 regardless of ``wait_for_capacity``.
             ResourceExhaustedError: If ``503`` ``RESOURCE_EXHAUSTED``
-                retries exhaust ``max_oom_retries`` or the next backoff
-                would exhaust ``provision_timeout_s``. Note: this branch
-                retries regardless of ``wait_for_capacity`` unless
-                ``max_oom_retries=0``.
+                retries exhaust ``max_oom_retries``, when the remaining
+                ``provision_timeout_s`` is 50 ms or less, or at once when
+                ``wait_for_capacity=False`` or ``max_oom_retries=0``.
 
         Example:
             >>> result = client.score(
@@ -2377,10 +2373,9 @@ class SIEClient:
                 double-bill an inference. A ``504`` is surfaced as a
                 terminal :class:`ServerError`. Pass ``False`` to surface
                 pre-execution provisioning responses without retrying them.
-                ``503 MODEL_LOADING`` is retried regardless of this flag
-                (matching encode/score/extract): the worker has already
-                accepted the request and is loading the target model. The
-                pre-dispatch admission signals ``429 RATE_LIMIT``,
+                ``503 MODEL_LOADING`` and ``503 RESOURCE_EXHAUSTED`` follow this
+                flag too, as in encode/score/extract: when False they raise at
+                once. The pre-dispatch admission signals ``429 RATE_LIMIT``,
                 ``503 BILLING_CAPACITY_UNAVAILABLE``, ``503 QUEUE_FULL``, and
                 ``503 QUEUE_UNAVAILABLE`` or ``503 KEY_STATE_UNAVAILABLE``
                 with ``Retry-After`` are also retried regardless of this
@@ -3353,12 +3348,11 @@ class SIEClient:
                 ``ServerError`` / ``SIEConnectionError``. A read timeout is
                 never retried: the request was sent and the server may still
                 be processing it, so it raises ``SIEConnectionError``.
-                Note: ``503 MODEL_LOADING``, ``503 LORA_LOADING`` and
-                ``503 RESOURCE_EXHAUSTED`` are retried regardless of this
-                flag — the worker has already accepted the request and is
-                loading the target model/adapter or recovering from
-                transient capacity exhaustion. Their budgets are documented
-                under ``ModelLoadingError`` / ``LoraLoadingError`` /
+                Note: ``503 LORA_LOADING`` is retried regardless of this flag —
+                the worker has already accepted the request and is loading the
+                adapter. ``503 MODEL_LOADING`` and ``503 RESOURCE_EXHAUSTED``
+                follow this flag: when False they raise at once. Their budgets
+                are documented under ``ModelLoadingError`` / ``LoraLoadingError`` /
                 ``ResourceExhaustedError`` below; the
                 ``RESOURCE_EXHAUSTED`` branch can be disabled by passing
                 ``max_oom_retries=0``. The pre-dispatch admission signals
@@ -3375,10 +3369,10 @@ class SIEClient:
             max_oom_retries: Public retry knob capping the number of
                 ``503 RESOURCE_EXHAUSTED`` (server-side OOM) retries. Each
                 retry uses bounded exponential backoff
-                (``compute_oom_backoff``); the SDK also stops retrying
-                early if the next backoff would exhaust
-                ``provision_timeout_s``. ``RESOURCE_EXHAUSTED`` retries
-                run regardless of ``wait_for_capacity``; set
+                (``compute_oom_backoff``); a backoff longer than the remaining
+                ``provision_timeout_s`` is clamped to it and followed by one
+                final attempt. ``RESOURCE_EXHAUSTED`` retries run only when
+                ``wait_for_capacity`` is True; set
                 ``max_oom_retries=0`` to disable them entirely.
                 Default: ``RESOURCE_EXHAUSTED_MAX_RETRIES`` (3).
 
@@ -3395,17 +3389,16 @@ class SIEClient:
                 retries exceed ``provision_timeout_s``.
             ModelLoadingError: If ``503`` ``MODEL_LOADING`` retries exceed
                 ``provision_timeout_s`` during worker-side cold-loading of the
-                target model. Note: this branch retries regardless of
-                ``wait_for_capacity``.
+                target model, when the remaining budget is 50 ms or less, or at
+                once when ``wait_for_capacity=False``.
             LoraLoadingError: If ``503`` ``LORA_LOADING`` retries exhaust the
                 (short, fixed) retry budget. The waits stay within
                 ``provision_timeout_s``. Note: this branch retries
                 regardless of ``wait_for_capacity``.
             ResourceExhaustedError: If ``503`` ``RESOURCE_EXHAUSTED``
-                retries exhaust ``max_oom_retries`` or the next backoff
-                would exhaust ``provision_timeout_s``. Note: this branch
-                retries regardless of ``wait_for_capacity`` unless
-                ``max_oom_retries=0``.
+                retries exhaust ``max_oom_retries``, when the remaining
+                ``provision_timeout_s`` is 50 ms or less, or at once when
+                ``wait_for_capacity=False`` or ``max_oom_retries=0``.
 
         Example:
             >>> # Single item

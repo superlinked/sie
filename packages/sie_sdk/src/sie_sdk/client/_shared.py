@@ -643,6 +643,10 @@ RESOURCE_EXHAUSTED_MAX_RETRIES = 3
 RESOURCE_EXHAUSTED_DEFAULT_DELAY_S = 5.0
 RESOURCE_EXHAUSTED_MAX_DELAY_S = 30.0
 RESOURCE_EXHAUSTED_ERROR_CODE = "RESOURCE_EXHAUSTED"
+# A MODEL_LOADING or RESOURCE_EXHAUSTED wait never passes the end of
+# ``provision_timeout_s``: it is clamped, and one final attempt follows. With
+# no more than this left, the SDK raises instead of making that attempt.
+CAPACITY_FINAL_ATTEMPT_MIN_S = 0.05
 
 # ── Pre-execution admission backpressure / billing signals (pass-2 audit) ──
 # All of these are emitted BEFORE any work is published to the queue, so
@@ -1027,6 +1031,23 @@ def get_retry_after(response: _HttpResponse, *, now: datetime | None = None) -> 
 def retry_after_or_default(retry_after: float | None, default: float) -> float:
     """Return a parsed ``Retry-After`` hint, preserving explicit zero."""
     return retry_after if retry_after is not None else default
+
+
+def capacity_retry_delay(delay: float, remaining: float) -> float | None:
+    """Clamp a MODEL_LOADING or RESOURCE_EXHAUSTED wait to the remaining budget.
+
+    One final attempt follows a clamped wait. ``None`` means no more than
+    :data:`CAPACITY_FINAL_ATTEMPT_MIN_S` is left, and the caller raises now.
+    """
+    if remaining <= CAPACITY_FINAL_ATTEMPT_MIN_S:
+        return None
+    return min(delay, remaining)
+
+
+def model_loading_not_waited(response: _HttpResponse, *, model: str) -> ModelLoadingError:
+    """The error for MODEL_LOADING when the caller passed ``wait_for_capacity=False``."""
+    msg = f"Model '{safe_label(model)}' is loading; not waiting because wait_for_capacity is False"
+    return ModelLoadingError(msg, model=model, request=parse_request_metadata(response.headers))
 
 
 def compute_oom_backoff(
@@ -1867,14 +1888,22 @@ def next_stream_retry_delay(
             )
             return delay, oom_retries
         if code == MODEL_LOADING_ERROR_CODE:
-            if elapsed >= timeout:
+            if not wait_for_capacity:
+                raise model_loading_not_waited(response, model=model)
+            retry_after = get_retry_after(response)
+            delay = capacity_retry_delay(
+                retry_after_or_default(retry_after, MODEL_LOADING_DEFAULT_DELAY_S), timeout - elapsed
+            )
+            if delay is None:
                 msg = f"Model loading timeout after {elapsed:.1f}s for '{safe_label(model)}'"
                 raise ModelLoadingError(msg, model=model, request=parse_request_metadata(response.headers))
-            retry_after = get_retry_after(response)
-            delay = retry_after_or_default(retry_after, MODEL_LOADING_DEFAULT_DELAY_S)
-            return min(delay, timeout - elapsed), oom_retries
+            return delay, oom_retries
         if code == RESOURCE_EXHAUSTED_ERROR_CODE:
-            if not wait_for_capacity or oom_retries >= max_oom_retries or elapsed >= timeout:
+            delay: float | None = None
+            if wait_for_capacity and oom_retries < max_oom_retries:
+                backoff = compute_oom_backoff(get_retry_after(response), oom_retries)
+                delay = capacity_retry_delay(backoff, timeout - elapsed)
+            if delay is None:
                 msg = f"Server out of memory after {oom_retries} retries for '{safe_label(model)}'"
                 raise ResourceExhaustedError(
                     msg,
@@ -1884,8 +1913,7 @@ def next_stream_retry_delay(
                     request=parse_request_metadata(response.headers),
                     retry_after=get_retry_after(response),
                 )
-            delay = compute_oom_backoff(get_retry_after(response), oom_retries)
-            return min(delay, timeout - elapsed), oom_retries + 1
+            return delay, oom_retries + 1
 
     admission_delay = admission_retry_delay(response, start_time=start_time, timeout=timeout)
     if admission_delay is not None:

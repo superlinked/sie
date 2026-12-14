@@ -361,11 +361,9 @@ class TestSyncGenerate:
             assert client.last_retry_count == 0
             client.close()
 
-    def test_generate_wait_for_capacity_false_still_retries_model_loading(self) -> None:
-        # 503 MODEL_LOADING is retried regardless of wait_for_capacity,
-        # matching encode/score/extract/chat/responses/streaming: the worker
-        # already accepted the request and is loading the target model, so
-        # this is a pre-execution signal rather than a capacity wait.
+    def test_generate_wait_for_capacity_false_does_not_retry_model_loading(self) -> None:
+        # 503 MODEL_LOADING follows wait_for_capacity, as in every ladder: a
+        # caller that does not wait gets the typed error at once.
         with (
             patch("sie_sdk.client.sync.httpx.Client") as mock_client,
             patch("sie_sdk.client.sync.time.sleep") as mock_sleep,
@@ -375,37 +373,36 @@ class TestSyncGenerate:
                 _ok_response(_ok_envelope()),
             ]
             client = SIEClient("http://localhost:8080")
-            result = client.generate(
-                "m",
-                prompt="hi",
-                max_new_tokens=8,
-                wait_for_capacity=False,
-                provision_timeout_s=10,
-            )
-            assert result["text"] == "ok"
-            assert mock_client.return_value.post.call_count == 2
-            assert client.last_retry_count == 1
-            mock_sleep.assert_called_once()
+            with pytest.raises(ModelLoadingError, match="wait_for_capacity is False") as excinfo:
+                client.generate(
+                    "m",
+                    prompt="hi",
+                    max_new_tokens=8,
+                    wait_for_capacity=False,
+                    provision_timeout_s=10,
+                )
+            assert excinfo.value.model == "m"
+            assert mock_client.return_value.post.call_count == 1
+            assert client.last_retry_count == 0
+            mock_sleep.assert_not_called()
             client.close()
 
-    def test_generate_model_loading_delay_exhausting_budget_raises_typed_error(self) -> None:
-        # When the server's Retry-After delay would consume the remaining
-        # provision budget, generate() must raise the typed ModelLoadingError
-        # immediately instead of sleeping through the budget and letting the
-        # NEXT loop iteration raise a generic ProvisioningError.
+    def test_generate_model_loading_wait_is_clamped_to_the_budget(self) -> None:
+        # A Retry-After longer than the remaining provision budget is clamped
+        # to it, and one final attempt follows the wait.
         loading = _resp_503_model_loading()
         loading.headers = {**loading.headers, "Retry-After": "60"}
         with (
             patch("sie_sdk.client.sync.httpx.Client") as mock_client,
             patch("sie_sdk.client.sync.time.sleep") as mock_sleep,
         ):
-            mock_client.return_value.post.return_value = loading
+            mock_client.return_value.post.side_effect = [loading, _ok_response(_ok_envelope())]
             client = SIEClient("http://localhost:8080")
-            with pytest.raises(ModelLoadingError, match="provision timeout") as excinfo:
-                client.generate("m", prompt="hi", max_new_tokens=8, provision_timeout_s=10)
-            assert excinfo.value.model == "m"
-            assert mock_client.return_value.post.call_count == 1
-            mock_sleep.assert_not_called()
+            result = client.generate("m", prompt="hi", max_new_tokens=8, provision_timeout_s=10)
+            assert result["text"] == "ok"
+            assert mock_client.return_value.post.call_count == 2
+            mock_sleep.assert_called_once()
+            assert 9.0 < mock_sleep.call_args.args[0] <= 10.0
             client.close()
 
     def test_generate_wait_for_capacity_false_does_not_retry_provisioning(self) -> None:
@@ -1000,11 +997,9 @@ class TestAsyncGenerate:
         assert client._post.call_count == 2
 
     @pytest.mark.asyncio
-    async def test_generate_wait_for_capacity_false_still_retries_model_loading(self) -> None:
-        # 503 MODEL_LOADING is retried regardless of wait_for_capacity,
-        # matching encode/score/extract/chat/responses/streaming: the worker
-        # already accepted the request and is loading the target model, so
-        # this is a pre-execution signal rather than a capacity wait.
+    async def test_generate_wait_for_capacity_false_does_not_retry_model_loading(self) -> None:
+        # 503 MODEL_LOADING follows wait_for_capacity, as in every ladder: a
+        # caller that does not wait gets the typed error at once.
         client = SIEAsyncClient("http://localhost:8080")
         client._post = AsyncMock(  # type: ignore[method-assign]
             side_effect=[
@@ -1020,25 +1015,24 @@ class TestAsyncGenerate:
             ensure.return_value.post = _make_session_post(client._post)
             with patch("sie_sdk.client.async_.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
                 try:
-                    result = await client.generate(
-                        "m",
-                        prompt="hi",
-                        max_new_tokens=8,
-                        wait_for_capacity=False,
-                        provision_timeout_s=10,
-                    )
+                    with pytest.raises(ModelLoadingError, match="wait_for_capacity is False") as excinfo:
+                        await client.generate(
+                            "m",
+                            prompt="hi",
+                            max_new_tokens=8,
+                            wait_for_capacity=False,
+                            provision_timeout_s=10,
+                        )
                 finally:
                     await client.close()
-        assert result["text"] == "ok"
-        assert client._post.call_count == 2
-        mock_sleep.assert_awaited_once()
+        assert excinfo.value.model == "m"
+        assert client._post.call_count == 1
+        mock_sleep.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_generate_model_loading_delay_exhausting_budget_raises_typed_error(self) -> None:
-        # When the server's Retry-After delay would consume the remaining
-        # provision budget, generate() must raise the typed ModelLoadingError
-        # immediately instead of sleeping through the budget and letting the
-        # NEXT loop iteration raise a generic ProvisioningError.
+    async def test_generate_model_loading_wait_is_clamped_to_the_budget(self) -> None:
+        # A Retry-After longer than the remaining provision budget is clamped
+        # to it, and one final attempt follows the wait.
         client = SIEAsyncClient("http://localhost:8080")
         client._post = AsyncMock(  # type: ignore[method-assign]
             side_effect=[
@@ -1058,13 +1052,13 @@ class TestAsyncGenerate:
             ensure.return_value.post = _make_session_post(client._post)
             with patch("sie_sdk.client.async_.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
                 try:
-                    with pytest.raises(ModelLoadingError, match="provision timeout") as excinfo:
-                        await client.generate("m", prompt="hi", max_new_tokens=8, provision_timeout_s=10)
+                    result = await client.generate("m", prompt="hi", max_new_tokens=8, provision_timeout_s=10)
                 finally:
                     await client.close()
-        assert excinfo.value.model == "m"
-        assert client._post.call_count == 1
-        mock_sleep.assert_not_awaited()
+        assert result["text"] == "ok"
+        assert client._post.call_count == 2
+        mock_sleep.assert_awaited_once()
+        assert 9.0 < mock_sleep.await_args.args[0] <= 10.0
 
     @pytest.mark.asyncio
     async def test_generate_does_not_retry_mid_flight_transport_error(self) -> None:
