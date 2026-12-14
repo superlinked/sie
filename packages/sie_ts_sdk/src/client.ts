@@ -95,6 +95,7 @@ import {
   withProvisioningRetry,
 } from "./internal/provisioning.js";
 import { applyRetryJitter } from "./internal/retry.js";
+import { safeLabel } from "./internal/text.js";
 import {
   type JobResultItem,
   type JobResults,
@@ -780,19 +781,6 @@ function hasAtAfterHost(url: string): boolean {
   // The authority ends at the first "/", "\", "?" or "#", as an http(s) parser reads it.
   const end = rest.search(/[/\\?#]/);
   return end >= 0 && rest.slice(end).includes("@");
-}
-
-/**
- * `value` without C0 and C1 control characters or the Unicode line and
- * paragraph separators, for a name or id in a message or warning.
- */
-function safeLabel(value: string): string {
-  return [...value]
-    .filter((character) => {
-      const code = character.charCodeAt(0);
-      return code >= 0x20 && !(code >= 0x7f && code <= 0x9f) && code !== 0x2028 && code !== 0x2029;
-    })
-    .join("");
 }
 
 /**
