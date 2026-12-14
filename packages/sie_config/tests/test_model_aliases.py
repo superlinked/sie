@@ -261,17 +261,25 @@ def test_stored_aliases_guard_model_writes_and_reach_the_export(root: Path) -> N
     assert client.get("/v1/configs/export").json()["model_aliases"] == {"acme/classifier": "acme/classifier-v1"}
 
 
-@pytest.mark.parametrize("suffix", ["v1", "default"])
+@pytest.mark.parametrize("suffix", ["v1", "default", "fast"])
 def test_a_model_id_with_a_colon_is_not_a_profile_of_its_prefix(root: Path, suffix: str) -> None:
     client = _client(root)
     target = f"acme/base:{suffix}"
     config = yaml.safe_load(_model_yaml(target))
     config["profiles"]["fast"] = {"extends": "default"}
-    assert client.put("/v1/configs/models/acme/base", content=_model_yaml("acme/base")).status_code == 200
+    base = yaml.safe_dump({**config, "sie_id": "acme/base"})
+    assert client.put("/v1/configs/models/acme/base", content=base).status_code == 200
     assert client.put(f"/v1/configs/models/{target}", content=yaml.safe_dump(config)).status_code == 200
     assert client.put("/v1/configs/aliases/pinned", json={"target": target}).status_code == 200
+    epoch = _epoch(client)
 
-    assert client.put("/v1/configs/models/acme/base", content=_model_yaml("acme/base")).status_code == 200
+    refused = client.delete(f"/v1/configs/models/{target}")
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["error"] == "model_aliased"
+    assert _epoch(client) == epoch
+    models = client.get("/v1/configs/models").json()["models"]
+    assert next(model["profiles"] for model in models if model["model_id"] == target) == ["default", "fast"]
+    assert client.put("/v1/configs/models/acme/base", content=base).status_code == 200
     assert client.delete("/v1/configs/models/acme/base").status_code == 200
     assert client.delete(f"/v1/configs/models/{target}").status_code == 409
 

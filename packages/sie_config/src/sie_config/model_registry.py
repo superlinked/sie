@@ -1152,17 +1152,22 @@ class ModelRegistry:
     def get_catalog_model_name(self, model_name: str) -> str:
         """Return the base catalog config id for a serving route identity."""
         with self._lock:
+            canonical = self._model_names_lower.get(model_name.lower())
+            if canonical is not None:
+                return canonical
             canonical_variant = self._profile_variant_names_lower.get(model_name.lower())
             if canonical_variant is not None:
                 return self._profile_variant_base_models.get(canonical_variant, canonical_variant)
             if model_name in self._profile_variant_models:
                 return self._profile_variant_base_models.get(model_name, model_name)
-            canonical = self._model_names_lower.get(model_name.lower())
-            return canonical or model_name
+            return model_name
 
     def get_route_profile_names(self, model_name: str) -> set[str]:
         """Return profile names represented by a serving route identity."""
         with self._lock:
+            canonical = self._model_names_lower.get(model_name.lower())
+            if canonical is not None:
+                return set(self._model_profiles.get(canonical, set()))
             canonical_variant = self._profile_variant_names_lower.get(model_name.lower())
             if canonical_variant is not None:
                 return {canonical_variant.rsplit(":", maxsplit=1)[1]}
