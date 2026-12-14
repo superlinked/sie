@@ -58,6 +58,10 @@ executable.
   remote upstream's failure on a generation error, the fixed message an
   `inference_error` of each class carries in place of the worker's own text,
   and the terminal error object a worker publishes for one of them.
+- `work_item.json` — the work item the gateway publishes on the work queue
+  and a worker reads, as the JSON form of its named msgpack map: `full` with
+  every field the gateway writes, in its order, and `minimal` with the fields
+  it leaves out when unset absent.
 - `worker_status.json` — the worker heartbeat the sidecar publishes on
   `sie.health.<worker_id>`: the exact `fields` it sends, the
   `omitted_when_empty` fields it leaves out when empty, and a fully populated
@@ -132,6 +136,9 @@ fixture set. Current consumers:
   the server sends are `upstream_failure_reasons.json`), and
   `packages/sie_server/tests/processors/test_remote_chat.py` (a worker whose
   upstream answered 402 publishes its worker terminal error).
+- Gateway — `packages/sie_gateway/src/queue/publisher/work_item_fixture.rs`
+  (the work item `WorkItemRef` encodes is `full` and `minimal` of
+  `work_item.json`, key for key and in order).
 - Worker sidecar — `packages/sie_server_sidecar/src/health_publisher.rs`
   (the published key set equals `fields`, minus `omitted_when_empty` when those
   are empty) and gateway — `packages/sie_gateway/src/types/worker.rs` (the

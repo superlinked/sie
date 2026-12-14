@@ -1,0 +1,88 @@
+{
+  "description": "The work item the gateway publishes on the work queue and a worker reads: a msgpack map with named keys, written here as JSON. `full` carries every field the gateway writes, in the order it writes them. It pins the field set and the value types, not a request the gateway would send: no real item carries both an item and score items. `minimal` is the smallest item the gateway writes: the fields it leaves out when they are unset are absent, and the others are null, false or an empty string. A JSON null is a msgpack nil, a JSON number with a fraction is a msgpack float and any other JSON number is a msgpack integer.",
+  "full": {
+    "work_item_id": "req-1.0",
+    "request_id": "req-1",
+    "item_index": 0,
+    "total_items": 2,
+    "operation": "encode",
+    "model_id": "acme/model:fast",
+    "profile_id": "fast",
+    "display_model": "acme/model",
+    "engine": "pytorch",
+    "pool_name": "default",
+    "admission_pool": "tenant",
+    "machine_profile": "l4",
+    "item": {
+      "text": "hello"
+    },
+    "payload_ref": "payloads/req-1/0",
+    "output_types": ["dense", "sparse"],
+    "instruction": "search_document",
+    "is_query": true,
+    "options": {
+      "truncate": true
+    },
+    "query_item": {
+      "text": "query"
+    },
+    "query_payload_ref": "payloads/req-1/query",
+    "score_items": [
+      {
+        "text": "first"
+      },
+      {
+        "text": "second"
+      }
+    ],
+    "labels": ["person", "place"],
+    "output_schema": {
+      "type": "object"
+    },
+    "generate": {
+      "prompt": "Hello",
+      "max_new_tokens": 16,
+      "temperature": 0.5
+    },
+    "routing_key": "session-1",
+    "prompt_cache_key": "cache-1",
+    "bundle_config_hash": "hash-1",
+    "router_id": "gateway-1",
+    "reply_subject": "_INBOX.gateway-1.req-1",
+    "timestamp": 1700000000.5,
+    "deadline": 1700000120.5,
+    "fallback_reason": "saturated",
+    "numerical_admission_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "accepts_result_chunks": true,
+    "traceparent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+    "tracestate": "vendor=value"
+  },
+  "minimal": {
+    "work_item_id": "req-2.0",
+    "request_id": "req-2",
+    "item_index": 0,
+    "total_items": 1,
+    "operation": "encode",
+    "model_id": "acme/model",
+    "profile_id": "default",
+    "engine": "",
+    "pool_name": "default",
+    "machine_profile": "l4",
+    "item": null,
+    "payload_ref": null,
+    "output_types": null,
+    "instruction": null,
+    "is_query": false,
+    "options": null,
+    "query_item": null,
+    "query_payload_ref": null,
+    "score_items": null,
+    "labels": null,
+    "output_schema": null,
+    "bundle_config_hash": "",
+    "router_id": "gateway-1",
+    "reply_subject": "_INBOX.gateway-1.req-2",
+    "timestamp": 1700000000.5,
+    "accepts_result_chunks": false
+  }
+}

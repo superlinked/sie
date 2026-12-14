@@ -558,7 +558,9 @@ pub struct GenerateParams {
 ///
 /// The field names, order, and serde attributes are guarded by tests
 /// against an owned envelope shape so `rmp_serde::to_vec_named(&WorkItemRef)`
-/// keeps producing the msgpack map the Python worker consumes.
+/// keeps producing the msgpack map the Python worker consumes, and against
+/// `wire-fixtures/work_item.json` (the `work_item_fixture` tests), the
+/// message the worker readers check too.
 /// Deserialization is intentionally not supported; results arrive as
 /// `WorkResult`.
 #[derive(Debug, Serialize)]
@@ -5788,6 +5790,9 @@ pub fn encode_response(
         Ok(("application/json".to_string(), bytes))
     }
 }
+
+#[cfg(test)]
+mod work_item_fixture;
 
 #[cfg(test)]
 mod tests {
