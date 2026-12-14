@@ -5,7 +5,9 @@ repeats the method behind the benchmark numbers published on the SIE website,
 six quality records and six fixed-rate performance records. And it measures a
 model you are adding the same way, against an official number it looks up in
 the public results repository or one you supply, before you open a pull
-request: see [Test a new model](#test-a-new-model). It also times one request
+request: see [Test a new model](#test-a-new-model). It scores a model on your
+own queries and documents, read from a local folder: see
+[Your own data](#your-own-data). It also times one request
 at a time against your own server, beside a per-request time the website
 shows: see [Check a time on the website](#check-a-time-on-the-website).
 
@@ -605,6 +607,48 @@ number for such a pair, so the verdict is `MEASUREMENT` unless you pass
 `--baseline`. `score.py` recomputes the metrics from the predictions file as for
 any other key.
 
+## Your own data
+
+`run.py quality` also takes a local folder as the task key, in the BEIR layout
+that the MTEB retrieval datasets use:
+
+```text
+my-data/
+  corpus.jsonl       one document per line: {"_id": "d1", "title": "...", "text": "..."}
+  queries.jsonl      one query per line: {"_id": "q1", "text": "..."}
+  qrels/test.tsv     query-id, corpus-id and an integer score per line, tab-separated
+```
+
+`title` is optional. The first line of `test.tsv` may be the header, starting
+with `query-id`. A score above 0 marks the document relevant to the
+query, and a higher score more relevant. Queries with no line in `test.tsv` are
+dropped, as for every task.
+
+```sh
+uv run python run.py quality \
+  --model your-org/your-model \
+  --task ./my-data \
+  --output dense \
+  --items-per-request 32
+```
+
+The method is the one in [What is fixed by the method](#what-is-fixed-by-the-method),
+and `main_score` is `ndcg_at_10`. A key that names a task in the table above
+reads that task, so write `./mteb/SciFact` for a folder of that name. The
+folder takes `limit` and the two-stage parameters like any encode task.
+`run.py performance` does not read a folder.
+
+The result records the folder as `task_key` and `dataset.name`, and the SHA-256
+over its three files as `dataset.revision`. `score.py` reads the folder again,
+from the directory you run it in, and stops when the files no longer hash to
+that revision. The results repository has no number for your data, so the
+lookup is skipped and the verdict is `MEASUREMENT` unless you pass
+`--baseline`.
+
+The documents and queries leave your machine only as the text of the encode
+requests. The example uploads no file and creates no dataset or job on the
+endpoint.
+
 ## Check a number on the website
 
 A row on a model page maps to the flags below. Start every command with
@@ -855,8 +899,8 @@ uv run --frozen ruff check .
 uv run --frozen ruff format --check .
 ```
 
-The tests use a fake client, in-memory datasets and the committed
-`validation/` files; they need no key and no network.
+The tests use a fake client, in-memory datasets, the folder in
+`tests/beir-tiny/` and the committed `validation/` files; they need no key and no network.
 
 ## Not in this example
 
@@ -867,7 +911,7 @@ The tests use a fake client, in-memory datasets and the committed
 - no multi-process client, load ladder, Poisson arrivals or clock calibration;
 - no cost, price or accounting fields;
 - no recorded-evidence download beyond what `run.py latency` reads: the
-  quality and performance inputs are the six reference files and the pinned
-  public datasets, and `run.py latency` reads the per-request time studies'
+  quality and performance inputs are the six reference files, the pinned
+  public datasets and a local folder you name, and `run.py latency` reads the per-request time studies'
   inputs and published results at pinned revisions;
 - no PyPI distribution, and the flags are not a compatibility surface.
