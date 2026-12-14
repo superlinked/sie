@@ -7,8 +7,13 @@ import time
 from pathlib import Path
 
 import pytest
+import yaml
 
 from tools.ci import latest_clients
+
+WORKFLOW = Path(__file__).resolve().parents[3] / ".github/workflows/latest-clients.yml"
+# Checkout, toolchain, sync, server start and warm-up, before the first probe.
+SETUP_ALLOWANCE_S = 10 * 60
 
 
 class _Run:
@@ -51,6 +56,15 @@ def test_every_probe_passing_fails_no_client(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(latest_clients, "run_in_own_group", _Run("nothing stalls"))
 
     assert latest_clients.failed_clients("http://127.0.0.1:1") == []
+
+
+def test_every_probe_can_time_out_within_the_job_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    run = _Run("nothing stalls")
+    monkeypatch.setattr(latest_clients, "run_in_own_group", run)
+    latest_clients.failed_clients("http://127.0.0.1:1")
+    job_limit_s = yaml.safe_load(WORKFLOW.read_text())["jobs"]["clients"]["timeout-minutes"] * 60
+
+    assert len(run.commands) * latest_clients.TIMEOUT_S + SETUP_ALLOWANCE_S <= job_limit_s
 
 
 def _alive(pid: int) -> bool:

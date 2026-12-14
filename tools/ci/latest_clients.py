@@ -25,7 +25,7 @@ from tools.ci.live_sdk import free_port, wait_for_api
 MODEL = "sie-fake"
 HERE = Path(__file__).resolve().parent
 LOGS = Path(".cache/ci-logs")
-TIMEOUT_S = 600
+TIMEOUT_S = 300
 # (Python package, npm package, script name without its extension)
 CLIENTS = (("anthropic", "@anthropic-ai/sdk", "latest_anthropic"), ("openai", "openai", "latest_openai"))
 
