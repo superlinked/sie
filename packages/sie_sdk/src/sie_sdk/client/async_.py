@@ -123,6 +123,7 @@ from ._shared import (
     JOB_RESULT_REF_MAX_REFRESHES,
     JSON_CONTENT_TYPE,
     MODAL_CONTINUATION_MAX_HOPS,
+    MODEL_REVISION_HEADER,
     MSGPACK_CONTENT_TYPE,
     RECOMMEND_PATH,
     REMOTE_HEADER,
@@ -248,6 +249,10 @@ _LEASE_RENEWAL_MAX_RETRIES = 5
 # a task spawned from this context never shares counts with its parent.
 _LAST_RETRY_COUNTS: contextvars.ContextVar[dict[int, int] | None] = contextvars.ContextVar(
     "sie_sdk_async_last_retry_counts", default=None
+)
+# Per-task model revisions keyed by client id, stored like the retry counts.
+_LAST_MODEL_REVISIONS: contextvars.ContextVar[dict[int, str | None] | None] = contextvars.ContextVar(
+    "sie_sdk_async_last_model_revisions", default=None
 )
 
 
@@ -487,6 +492,25 @@ class SIEAsyncClient:
         counts = _LAST_RETRY_COUNTS.get()
         return counts.get(id(self), 0) if counts else 0
 
+    @property
+    def last_model_revision(self) -> str | None:
+        """Return the deployed execution revision observed on the latest call awaited in this task.
+
+        Tracked per asyncio context, like :attr:`last_retry_count`. The value
+        is the ``X-SIE-Model-Revision`` header, with the same meaning as the
+        sync client's property: on a gateway buffered response it is the
+        lowercase 64-hex executed bundle/config SHA-256, not the catalog's
+        weights revision. It is ``None`` when the header is absent, including
+        gateway SSE, whose headers precede the terminal execution evidence.
+        """
+        revisions = _LAST_MODEL_REVISIONS.get()
+        return revisions.get(id(self)) if revisions else None
+
+    def _set_model_revision(self, value: str | None) -> None:
+        revisions = dict(_LAST_MODEL_REVISIONS.get() or {})
+        revisions[id(self)] = value
+        _LAST_MODEL_REVISIONS.set(revisions)
+
     def _set_retry_count(self, value: int) -> None:
         counts = dict(_LAST_RETRY_COUNTS.get() or {})
         counts[id(self)] = value
@@ -494,6 +518,7 @@ class SIEAsyncClient:
 
     def _reset_retry_count(self) -> None:
         self._set_retry_count(0)
+        self._set_model_revision(None)
 
     def _record_retry(self) -> None:
         self._set_retry_count(self.last_retry_count + 1)
@@ -603,6 +628,8 @@ class SIEAsyncClient:
         return merged
 
     def _check_server_version(self, response: _AioResponse) -> None:
+        revision = response.headers.get(MODEL_REVISION_HEADER)
+        self._set_model_revision(revision if isinstance(revision, str) and revision else None)
         if SIEAsyncClient._version_warning_logged:
             return
         server_version = response.headers.get(SERVER_VERSION_HEADER)

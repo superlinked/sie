@@ -639,6 +639,82 @@ def test_sync_finished_resource_exhausted_wait_counts_once(stub: _StubServer, op
         client.close()
 
 
+_REVISION = "a" * 64
+_REVISION_OPERATIONS = ("encode", "score", "extract", "generate", "responses", "chat_completions")
+
+
+def _with_revision(reply: _Reply) -> _Reply:
+    return _Reply(reply.status, reply.body, {**reply.headers, "X-SIE-Model-Revision": _REVISION})
+
+
+@pytest.mark.parametrize("operation", _REVISION_OPERATIONS)
+def test_sync_model_revision_follows_the_latest_call(stub: _StubServer, operation: str) -> None:
+    with SIEClient(stub.url) as client:
+        stub.replies = [_with_revision(_success(operation))]
+        _call_sync(client, operation)
+        assert client.last_model_revision == _REVISION
+
+        stub.replies = [_success(operation)]
+        _call_sync(client, operation)
+        assert client.last_model_revision is None
+
+
+@pytest.mark.parametrize("operation", _REVISION_OPERATIONS)
+async def test_async_model_revision_follows_the_latest_call(stub: _StubServer, operation: str) -> None:
+    async with SIEAsyncClient(stub.url) as client:
+        assert client.last_model_revision is None
+        stub.replies = [_with_revision(_success(operation))]
+        await _call_async(client, operation)
+        assert client.last_model_revision == _REVISION
+
+        stub.replies = [_success(operation)]
+        await _call_async(client, operation)
+        assert client.last_model_revision is None
+
+
+def test_sync_failed_call_clears_the_model_revision(stub: _StubServer) -> None:
+    with SIEClient(stub.url) as client:
+        stub.replies = [_with_revision(_encode_ok())]
+        client.encode("m", {"id": "a", "text": "hi"})
+        stub.replies = [_coded(400, "INVALID_INPUT")]
+        with pytest.raises(SIEError):
+            client.encode("m", {"id": "a", "text": "hi"})
+        assert client.last_model_revision is None
+
+
+async def test_async_failed_call_clears_the_model_revision(stub: _StubServer) -> None:
+    async with SIEAsyncClient(stub.url) as client:
+        stub.replies = [_with_revision(_encode_ok())]
+        await client.encode("m", {"id": "a", "text": "hi"})
+        stub.replies = [_coded(400, "INVALID_INPUT")]
+        with pytest.raises(SIEError):
+            await client.encode("m", {"id": "a", "text": "hi"})
+        assert client.last_model_revision is None
+
+
+async def test_async_stream_clears_the_model_revision(stub: _StubServer) -> None:
+    async with SIEAsyncClient(stub.url) as client:
+        stub.replies = [_with_revision(_encode_ok())]
+        await client.encode("m", {"id": "a", "text": "hi"})
+        assert client.last_model_revision == _REVISION
+
+        stub.replies = [_sse_reply()]
+        await _call_async(client, "stream_generate")
+        assert client.last_model_revision is None
+
+
+async def test_async_model_revision_is_scoped_to_the_calling_task(stub: _StubServer) -> None:
+    async with SIEAsyncClient(stub.url) as client:
+
+        async def revision_in_task() -> str | None:
+            await client.encode("m", {"id": "a", "text": "hi"})
+            return client.last_model_revision
+
+        stub.replies = [_with_revision(_encode_ok())]
+        assert await asyncio.create_task(revision_in_task()) == _REVISION
+        assert client.last_model_revision is None
+
+
 def _sse_reply() -> _Reply:
     chunk = {"request_id": "r", "seq": 0, "text_delta": "ok", "done": True}
     return _Reply(200, f"data: {json.dumps(chunk)}\n\n".encode(), {"Content-Type": "text/event-stream"})
