@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+from sie_sdk import ServerError
 from test_quality import clock, parse
 from test_verdict import DenseClient
 
@@ -234,6 +235,30 @@ class MeteredClientTest(unittest.TestCase):
         self.assertEqual(metered.query_ms, [5.0, 8.0])
         self.assertEqual(metered.credits, 4)
         self.assertEqual(metered.last_retry_count, 0)
+
+    def test_a_charge_on_a_failed_call_is_counted_and_the_error_raised(self):
+        class RefusingClient:
+            def encode(self, model, items, **kwargs):
+                raise ServerError("count mismatch", "ENCODE_RESULT_COUNT_MISMATCH", request={"credits_debited": 5})
+
+            def score(self, model, query, items, **kwargs):
+                raise ServerError("count mismatch", request={"credits_debited": 3})
+
+        metered = MeteredClient(RefusingClient())
+        query = [{"id": "q1", "text": "first query"}]
+        with self.assertRaises(ServerError):
+            metered.encode("org/fast", query, output_types=["dense"], is_query=True)
+        with self.assertRaises(ServerError):
+            metered.score("org/rerank", {"text": "first query"}, query)
+        self.assertEqual(metered.credits, 8)
+        self.assertEqual(metered.query_ms, [])
+
+    def test_a_score_response_charge_is_counted(self):
+        client = CompareClient()
+        client.score = lambda *args, **kwargs: {"scores": [], "request": {"credits_debited": 4}}
+        metered = MeteredClient(client)
+        metered.score("org/rerank", {"text": "first query"}, [])
+        self.assertEqual(metered.credits, 4)
 
     def test_no_reported_charge_leaves_credits_unknown(self):
         metered = MeteredClient(CompareClient(credits=False))

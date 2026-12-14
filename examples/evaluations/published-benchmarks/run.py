@@ -1604,17 +1604,32 @@ class MeteredClient:
     def __getattr__(self, name: str) -> Any:
         return getattr(self.client, name)
 
-    def encode(self, *args: Any, **kwargs: Any) -> Any:
-        started = self.clock()
-        results = self.client.encode(*args, **kwargs)
-        if kwargs.get("is_query"):
-            self.query_ms.append((self.clock() - started) / NS_PER_MS)
-        first = results[0] if isinstance(results, list) and results else results
-        # Request-scoped metadata repeats on every item of one response, so the first item carries the charge.
-        charged = first.get("request", {}).get("credits_debited") if isinstance(first, Mapping) else None
+    def _charge(self, request: Any) -> None:
+        charged = request.get("credits_debited") if isinstance(request, Mapping) else None
         if isinstance(charged, int):
             self.credits = (self.credits or 0) + charged
+
+    def _metered(self, method: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        try:
+            results = method(*args, **kwargs)
+        except Exception as exc:
+            # A refused response can still carry a committed charge, on the error's request metadata.
+            self._charge(getattr(exc, "request", None))
+            raise
+        # Request-scoped metadata repeats on every item of one response, so the first item carries the charge.
+        first = results[0] if isinstance(results, list) and results else results
+        self._charge(first.get("request") if isinstance(first, Mapping) else None)
         return results
+
+    def encode(self, *args: Any, **kwargs: Any) -> Any:
+        started = self.clock()
+        results = self._metered(self.client.encode, *args, **kwargs)
+        if kwargs.get("is_query"):
+            self.query_ms.append((self.clock() - started) / NS_PER_MS)
+        return results
+
+    def score(self, *args: Any, **kwargs: Any) -> Any:
+        return self._metered(self.client.score, *args, **kwargs)
 
 
 def compare_plan(args: argparse.Namespace, route: str) -> QualityPlan:
