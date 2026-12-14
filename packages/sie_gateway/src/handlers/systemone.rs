@@ -33,6 +33,7 @@ use tracing::warn;
 use crate::http_error::GatewayOwnedFault;
 use crate::server::AppState;
 
+use super::model_suggestions::{unknown_model_message, NotFoundHint};
 use super::proxy::{
     check_sdk_version, compatibility_model_uri, is_openai_compat_forwarded_header,
     is_openai_compat_inner_request_header, is_valid_compat_model_id, proxy_request,
@@ -676,7 +677,7 @@ pub(crate) async fn dispatch_extract(
             return Err(api_error(
                 StatusCode::NOT_FOUND,
                 Some("MODEL_NOT_FOUND"),
-                format!("Model '{model}' not found"),
+                unknown_model_message(model, &NotFoundHint::Suggestions(Vec::new())),
             ))
         }
         Some(false) => {
@@ -1436,6 +1437,19 @@ mod tests {
             body_json(response).await["detail"]["error_type"],
             "not_found_error"
         );
+    }
+
+    #[tokio::test]
+    async fn a_not_found_model_is_repeated_up_to_64_characters() {
+        // A registry with no models resolves any model string the caller sends.
+        let gateway = TestGateway::new(&[]).await;
+        let request = systemone_request(json!({
+            "model": "a".repeat(300), "state": "hi", "questions": {"q": {"type": "noul"}}
+        }));
+        let response = proxy_systemone(State(Arc::clone(&gateway.state)), request).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let message = format!("Model '{}' not found", "a".repeat(64));
+        assert_eq!(body_json(response).await["detail"]["message"], message);
     }
 
     #[tokio::test]

@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 from sie_server.config.equivalence import remote_profile_contract_digest
 from sie_server.config.model import ModelConfig, RoutingPolicy, is_remote_adapter_path
 from sie_server.config.upstreams import installed_upstreams
-from sie_server.core.model_suggestions import suggestion_suffix
+from sie_server.core.model_suggestions import model_not_found_message
 from sie_server.core.profile_identity import local_profile_identity, runtime_instance_id, serving_code_digest
 from sie_server.types.responses import ErrorCode
 
@@ -371,7 +371,7 @@ async def get_model(model: str, http_request: Request) -> ModelInfo:
             status_code=status.HTTP_404_NOT_FOUND,
             detail={
                 "code": ErrorCode.MODEL_NOT_FOUND.value,
-                "message": f"Model '{model}' not found{suggestion_suffix(model, registry.model_names)}",
+                "message": model_not_found_message(model, registry.model_names),
             },
         )
 

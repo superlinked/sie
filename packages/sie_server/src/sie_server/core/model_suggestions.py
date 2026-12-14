@@ -28,6 +28,8 @@ from collections.abc import Iterable
 _SIMILARITY_CUTOFF = 0.6
 
 MAX_SUGGESTIONS = 3
+MAX_MODEL_ECHO_CHARS = 64
+"""The most characters of the caller's model string that a not-found message repeats. The caller chooses its length."""
 
 
 def _basename(model_id: str) -> str:
@@ -72,6 +74,11 @@ def suggest_models(unknown: str, known: Iterable[str], *, limit: int = MAX_SUGGE
     # Sort by descending score, then by id so equal scores stay deterministic.
     scored.sort(key=lambda pair: (-pair[0], pair[1]))
     return [model_id for _score, model_id in scored[:limit]]
+
+
+def model_not_found_message(unknown: str, known: Iterable[str]) -> str:
+    """The ``MODEL_NOT_FOUND`` message: the requested model, cut to ``MAX_MODEL_ECHO_CHARS``, and any suggestion."""
+    return f"Model '{unknown[:MAX_MODEL_ECHO_CHARS]}' not found{suggestion_suffix(unknown, known)}"
 
 
 def suggestion_suffix(unknown: str, known: Iterable[str], *, limit: int = MAX_SUGGESTIONS) -> str:

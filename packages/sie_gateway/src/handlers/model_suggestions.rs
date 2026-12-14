@@ -30,6 +30,15 @@ const MIN_FUZZY_LEN: usize = 4;
 /// cost.
 const MAX_REQUEST_LEN: usize = 256;
 
+/// The most characters of the caller's model string that a `MODEL_NOT_FOUND`
+/// message repeats. The caller chooses its length.
+pub(crate) const MAX_MODEL_ECHO_CHARS: usize = 64;
+
+/// `requested` as a `MODEL_NOT_FOUND` message repeats it.
+pub(crate) fn shown_model(requested: &str) -> String {
+    requested.chars().take(MAX_MODEL_ECHO_CHARS).collect()
+}
+
 /// Largest edit distance accepted as a typo, whatever the id length.
 const MAX_TYPO_DISTANCE: usize = 3;
 
@@ -49,6 +58,7 @@ pub(crate) enum NotFoundHint {
 ///
 /// `requested` is always the caller's own string.
 pub(crate) fn unknown_model_message(requested: &str, hint: &NotFoundHint) -> String {
+    let requested = shown_model(requested);
     let suggestions = match hint {
         NotFoundHint::Retired { replacement } => {
             return format!("Model '{requested}' was retired. Use '{replacement}'.");
@@ -365,6 +375,36 @@ mod tests {
 
     fn suggest(requested: &str) -> Vec<String> {
         suggest_model_ids(requested, catalog())
+    }
+
+    #[test]
+    fn the_requested_model_is_repeated_up_to_64_characters() {
+        let path = format!(
+            "{}/../../conformance/model_not_found/echo_vectors.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let vectors: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for case in vectors["cases"].as_array().unwrap() {
+            let (model, shown) = (
+                case["model"].as_str().unwrap(),
+                case["shown"].as_str().unwrap(),
+            );
+            let none = NotFoundHint::Suggestions(Vec::new());
+            assert_eq!(
+                unknown_model_message(model, &none),
+                format!("Model '{shown}' not found"),
+                "{}",
+                case["name"]
+            );
+            let one = NotFoundHint::Suggestions(vec!["BAAI/bge-m3".to_string()]);
+            assert_eq!(
+                unknown_model_message(model, &one),
+                format!("Model '{shown}' not found. Did you mean 'BAAI/bge-m3'?"),
+                "{}",
+                case["name"]
+            );
+        }
     }
 
     #[test]

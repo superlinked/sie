@@ -42,7 +42,7 @@ from sie_server.api.options import resolve_runtime_options_with_profile
 from sie_server.api.routing import error_code, fallback_refusal, remote_routing, route_request
 from sie_server.api.validation import validate_machine_profile_header
 from sie_server.core.encode_pipeline import EncodePipeline, resolve_encode_output_types
-from sie_server.core.model_suggestions import suggestion_suffix
+from sie_server.core.model_suggestions import model_not_found_message
 from sie_server.core.oom import is_oom_error
 from sie_server.core.timing import RequestTiming
 from sie_server.core.worker import QueueFullError
@@ -418,7 +418,7 @@ async def _create_embeddings(
                 detail={
                     "error": {
                         "code": "model_not_found",
-                        "message": f"Model '{model}' not found{suggestion_suffix(model, registry.model_names)}",
+                        "message": model_not_found_message(model, registry.model_names),
                         "type": "invalid_request_error",
                     }
                 },
