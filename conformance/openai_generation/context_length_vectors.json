@@ -1,0 +1,40 @@
+{
+  "description": [
+    "An input over the model's context window as the gateway's OpenAI-compatible routes answer it, and how the SIE SDKs classify that answer.",
+    "`source` is `worker` for a worker's terminal error on /v1/chat/completions or /v1/completions (`code` is the worker code), and `item` for one input the worker refused on /v1/embeddings, /v1/moderations or /v1/audio/transcriptions (`code` is the item's code, `param` its input).",
+    "The body has OpenAI's type and code. `X-SIE-Error-Code` has the SIE code, which the SDKs read before the body. `sdk.code` is the code an SDK error carries, and `sdk.input_too_long` says whether it is an InputTooLongError."
+  ],
+  "cases": [
+    {
+      "name": "a worker's INPUT_TOO_LONG",
+      "source": "worker",
+      "code": "INPUT_TOO_LONG",
+      "message": "the rendered prompt exceeds the model's input limit",
+      "status": 400,
+      "headers": {"x-sie-error-code": "INPUT_TOO_LONG"},
+      "body": {"error": {"message": "the rendered prompt exceeds the model's input limit", "type": "invalid_request_error", "param": null, "code": "context_length_exceeded"}},
+      "sdk": {"code": "INPUT_TOO_LONG", "input_too_long": true}
+    },
+    {
+      "name": "a worker's context_exceeded",
+      "source": "worker",
+      "code": "context_exceeded",
+      "message": "prompt_tokens (140000) exceeds context_length (131072) for model 'm'",
+      "status": 400,
+      "headers": {"x-sie-error-code": "context_exceeded"},
+      "body": {"error": {"message": "prompt_tokens (140000) exceeds context_length (131072) for model 'm'", "type": "invalid_request_error", "param": null, "code": "context_length_exceeded"}},
+      "sdk": {"code": "context_exceeded", "input_too_long": false}
+    },
+    {
+      "name": "one input the worker refused as too long",
+      "source": "item",
+      "code": "INPUT_TOO_LONG",
+      "message": "the text is longer than the model reads",
+      "param": "input[1]",
+      "status": 400,
+      "headers": {"x-sie-error-code": "INPUT_TOO_LONG"},
+      "body": {"error": {"message": "input[1] was not processed: the text is longer than the model reads", "type": "invalid_request_error", "param": "input[1]", "code": "context_length_exceeded"}},
+      "sdk": {"code": "INPUT_TOO_LONG", "input_too_long": true}
+    }
+  ]
+}

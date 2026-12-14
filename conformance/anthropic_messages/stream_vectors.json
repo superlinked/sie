@@ -1414,9 +1414,9 @@
           ],
           "error": {
             "message": "prompt_tokens (140000) + max_new_tokens (4096) = 144096 exceeds context_length (131072) for model 'm'",
-            "type": "context_length_exceeded",
+            "type": "invalid_request_error",
             "param": null,
-            "code": "context_exceeded"
+            "code": "context_length_exceeded"
           }
         },
         "[DONE]"

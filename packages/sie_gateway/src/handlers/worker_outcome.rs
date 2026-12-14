@@ -2,7 +2,10 @@
 //!
 //! A buffered response carries an HTTP status, an OpenAI `error.type` and a
 //! retry hint. A streamed chunk carries only the `error.type`, from the same
-//! table as the buffered response.
+//! table as the buffered response. On the OpenAI-compatible routes both carry
+//! OpenAI's `error.code` for an input over the context window
+//! ([`worker_error_openai_code`]). The native generate route keeps its own
+//! body ([`worker_error_native_type`]).
 
 use axum::http::StatusCode;
 
@@ -76,14 +79,40 @@ pub(crate) fn worker_error_openai_type(code: &str) -> &'static str {
         "invalid_request" | "unsupported_field" | PAYLOAD_TOO_LARGE_ERROR_CODE => {
             oai_type::INVALID_REQUEST
         }
-        // OpenAI types a context-length refusal as an invalid request. The
-        // SIE code stays in `error.code`, where the SDKs look for it.
+        // OpenAI types a context-length refusal as an invalid request.
         "context_exceeded" | INPUT_TOO_LONG_ERROR_CODE => oai_type::INVALID_REQUEST,
         "rate_limit_exceeded" => oai_type::RATE_LIMIT,
         COLD_START_RATE_LIMITED_ERROR_CODE => oai_type::RATE_LIMIT,
         _ => oai_type::SERVER_ERROR,
     }
 }
+
+/// The `error.code` an OpenAI-compatible route sends for a worker code.
+///
+/// OpenAI names an input over the context window `context_length_exceeded`,
+/// and OpenAI clients find that name in the error. The SIE code then travels
+/// in `X-SIE-Error-Code`, which the SIE SDKs read before the body. Every other
+/// code is sent as it is.
+pub(crate) fn worker_error_openai_code(code: &str) -> &str {
+    match code {
+        "context_exceeded" | INPUT_TOO_LONG_ERROR_CODE => oai_code::CONTEXT_LENGTH_EXCEEDED,
+        _ => code,
+    }
+}
+
+/// The `error.type` the native generate route sends for a worker code. Its
+/// body keeps the SIE code in `error.code` and, for an input over the context
+/// window, the type `context_length_exceeded` it has always sent.
+pub(crate) fn worker_error_native_type(code: &str) -> &'static str {
+    match code {
+        "context_exceeded" | INPUT_TOO_LONG_ERROR_CODE => NATIVE_CONTEXT_LENGTH_TYPE,
+        _ => worker_error_openai_type(code),
+    }
+}
+
+/// The native generate route's `error.type` for an input over the context
+/// window.
+const NATIVE_CONTEXT_LENGTH_TYPE: &str = "context_length_exceeded";
 
 /// Retry semantics for a transient worker-emitted error code: the
 /// `Retry-After` header value (seconds, as a string) paired with the

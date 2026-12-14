@@ -1,6 +1,8 @@
 //! Pins what a buffered client sees for each worker error code: the HTTP
 //! status, the OpenAI `error.type`, and the `Retry-After` hint. The rows are
 //! today's values, so a refactor of the mapping that changes one fails here.
+//! The rows hold the OpenAI-compatible routes' type. The native generate
+//! route differs only for an input over the context window.
 
 use super::*;
 use axum::body::to_bytes;
@@ -185,16 +187,26 @@ fn a_code_outside_the_tables_is_a_server_error_without_a_retry_hint() {
 
 #[tokio::test]
 async fn buffered_worker_error_response_carries_the_pinned_row() {
-    for row in ROWS.iter().filter(|row| !NOT_ADMITTED.contains(&row.code)) {
-        let response = build_streaming_error_response(&StreamingDriverErr::WorkerError {
-            code: row.code.to_string(),
-            message: "the worker failed".to_string(),
-            param: None,
-            retry_after_s: None,
-            reason: None,
-            request_id: "req-1".to_string(),
-            attempt_id: "attempt-1".to_string(),
-        });
+    let routes = [RouteKind::Compatibility, RouteKind::Native];
+    for (route, row) in routes.into_iter().flat_map(|route| {
+        ROWS.iter()
+            .filter(|row| !NOT_ADMITTED.contains(&row.code))
+            .map(move |row| (route, row))
+    }) {
+        let too_long = matches!(row.code, "INPUT_TOO_LONG" | "context_exceeded");
+        let compatible = route == RouteKind::Compatibility;
+        let response = build_streaming_error_response(
+            &StreamingDriverErr::WorkerError {
+                code: row.code.to_string(),
+                message: "the worker failed".to_string(),
+                param: None,
+                retry_after_s: None,
+                reason: None,
+                request_id: "req-1".to_string(),
+                attempt_id: "attempt-1".to_string(),
+            },
+            route,
+        );
         assert_eq!(response.status().as_u16(), row.status, "{}", row.code);
         let header = |name: &str| {
             response
@@ -206,6 +218,8 @@ async fn buffered_worker_error_response_carries_the_pinned_row() {
         assert_eq!(header("retry-after"), retry_after, "{}", row.code);
         let sie_code = match row.code {
             "PAYLOAD_TOO_LARGE" | "MODEL_LOAD_FAILED" => Some(row.code.to_string()),
+            // The OpenAI code takes the body, so the SIE code takes the header.
+            _ if too_long && compatible => Some(row.code.to_string()),
             _ => row.retry.map(|(_, canonical)| canonical.to_string()),
         };
         assert_eq!(header("x-sie-error-code"), sie_code, "{}", row.code);
@@ -221,9 +235,16 @@ async fn buffered_worker_error_response_carries_the_pinned_row() {
         }
         let wire_code = match row.code {
             "PAYLOAD_TOO_LARGE" => "invalid_request",
+            _ if too_long && compatible => "context_length_exceeded",
             code => code,
         };
-        assert_eq!(body["error"]["type"], row.openai_type, "{}", row.code);
+        // The native generate route keeps the type it has always sent.
+        let wire_type = if too_long && !compatible {
+            "context_length_exceeded"
+        } else {
+            row.openai_type
+        };
+        assert_eq!(body["error"]["type"], wire_type, "{}", row.code);
         assert_eq!(body["error"]["code"], wire_code, "{}", row.code);
     }
 }
@@ -241,5 +262,59 @@ fn buffered_finish_reasons_use_the_openai_vocabulary() {
         ("something_new", "stop"),
     ] {
         assert_eq!(map_chat_finish_reason(sie), openai, "{sie}");
+    }
+}
+
+/// The answers in `conformance/openai_generation/context_length_vectors.json`,
+/// which the SIE SDKs classify from the same file.
+#[tokio::test]
+async fn context_length_vectors_are_what_the_compatible_routes_answer() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../conformance/openai_generation/context_length_vectors.json"
+    ))
+    .unwrap();
+    let cases = vectors["cases"].as_array().unwrap();
+    assert!(!cases.is_empty());
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let code = case["code"].as_str().unwrap();
+        let message = case["message"].as_str().unwrap();
+        let response = match case["source"].as_str().unwrap() {
+            "worker" => build_streaming_error_response(
+                &StreamingDriverErr::WorkerError {
+                    code: code.to_string(),
+                    message: message.to_string(),
+                    param: None,
+                    retry_after_s: None,
+                    reason: None,
+                    request_id: "req-1".to_string(),
+                    attempt_id: "attempt-1".to_string(),
+                },
+                RouteKind::Compatibility,
+            ),
+            "item" => {
+                let error = serde_json::json!({"code": code, "message": message});
+                failed_input_response(case["param"].as_str().unwrap(), error.as_object().unwrap())
+            }
+            other => panic!("{name}: unknown source {other}"),
+        };
+        assert_eq!(
+            u64::from(response.status().as_u16()),
+            case["status"].as_u64().unwrap(),
+            "{name}"
+        );
+        for (header, value) in case["headers"].as_object().unwrap() {
+            assert_eq!(
+                response.headers()[header.as_str()].to_str().unwrap(),
+                value.as_str().unwrap(),
+                "{name}: {header}"
+            );
+        }
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        for (field, value) in case["body"]["error"].as_object().unwrap() {
+            assert_eq!(&body["error"][field.as_str()], value, "{name}: {field}");
+        }
     }
 }

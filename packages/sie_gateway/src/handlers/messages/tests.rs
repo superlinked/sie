@@ -351,6 +351,7 @@ const STREAMED_ERROR_TYPES: &[(&str, &str)] = &[
     ("PAYLOAD_TOO_LARGE", "request_too_large"),
     ("cancelled", "timeout_error"),
     ("context_exceeded", "invalid_request_error"),
+    ("context_length_exceeded", "invalid_request_error"),
     ("empty_model_output", "api_error"),
     ("invalid_guard_verdict", "api_error"),
     ("grammar_invalid", "invalid_request_error"),
@@ -375,8 +376,10 @@ const STREAMED_ERROR_TYPES: &[(&str, &str)] = &[
 /// `grammar_invalid` is 400 here and 500 on chat. `cancelled` is 504 here and
 /// 408 on chat, which both render as `timeout_error`. `MODEL_LOAD_FAILED` is
 /// 500 here and 502 on chat, which both render as `api_error`, so it stays in
-/// the comparison.
-const MESSAGES_ONLY_ROWS: &[&str] = &["cancelled", "grammar_invalid"];
+/// the comparison. `context_length_exceeded` is the chat stream's own code for
+/// `INPUT_TOO_LONG` and `context_exceeded`, which the worker table does not
+/// list.
+const MESSAGES_ONLY_ROWS: &[&str] = &["cancelled", "grammar_invalid", "context_length_exceeded"];
 
 fn streamed_error_event(code: &str) -> Value {
     let mut machine = StreamMachine::new("msg_1".to_string(), "acme/coder".to_string());
@@ -397,7 +400,9 @@ fn a_streamed_chat_error_keeps_its_anthropic_type_for_every_code() {
         let data = streamed_error_event(code);
         assert_eq!(data["error"]["type"], *error_type, "{code}");
         let message = match *code {
-            "INPUT_TOO_LONG" | "context_exceeded" => "prompt is too long",
+            "INPUT_TOO_LONG" | "context_exceeded" | "context_length_exceeded" => {
+                "prompt is too long"
+            }
             _ => "the worker failed",
         };
         assert_eq!(data["error"]["message"], message, "{code}");

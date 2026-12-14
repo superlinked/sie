@@ -16,27 +16,30 @@
     {
       "name": "output cap named by the worker",
       "status": 400,
-      "body": {"error": {"message": "max_new_tokens (40000) exceeds model cap (4096)", "type": "context_length_exceeded", "param": null, "code": "context_exceeded"}},
+      "headers": {"x-sie-error-code": "context_exceeded"},
+      "body": {"error": {"message": "max_new_tokens (40000) exceeds model cap (4096)", "type": "invalid_request_error", "param": null, "code": "context_length_exceeded"}},
       "expect": {"status": 400, "type": "invalid_request_error", "message": "max_tokens: 40000 > 4096, which is the maximum allowed number of output tokens for this model"}
     },
     {
       "name": "prompt over the context window",
       "status": 400,
-      "headers": {"x-sie-request-id": "req-7"},
-      "body": {"error": {"message": "prompt_tokens (130000) + max_new_tokens (32768) = 162768 exceeds context_length (131072) for model 'm'", "type": "context_length_exceeded", "param": null, "code": "context_exceeded"}},
-      "expect": {"status": 400, "type": "invalid_request_error", "message": "prompt is too long: 162768 tokens > 131072 maximum", "request_id": "req-7", "headers": {"request-id": "req-7", "x-sie-request-id": "req-7"}}
+      "headers": {"x-sie-request-id": "req-7", "x-sie-error-code": "context_exceeded"},
+      "body": {"error": {"message": "prompt_tokens (130000) + max_new_tokens (32768) = 162768 exceeds context_length (131072) for model 'm'", "type": "invalid_request_error", "param": null, "code": "context_length_exceeded"}},
+      "expect": {"status": 400, "type": "invalid_request_error", "message": "prompt is too long: 162768 tokens > 131072 maximum", "request_id": "req-7", "headers": {"request-id": "req-7", "x-sie-request-id": "req-7", "x-sie-error-code": "context_exceeded"}}
     },
     {
       "name": "prompt over the context window, independent accounting",
       "status": 400,
-      "body": {"error": {"message": "prompt_tokens (140000) exceeds context_length (131072) for model 'm'", "type": "context_length_exceeded", "param": null, "code": "context_exceeded"}},
+      "headers": {"x-sie-error-code": "context_exceeded"},
+      "body": {"error": {"message": "prompt_tokens (140000) exceeds context_length (131072) for model 'm'", "type": "invalid_request_error", "param": null, "code": "context_length_exceeded"}},
       "expect": {"status": 400, "type": "invalid_request_error", "message": "prompt is too long: 140000 tokens > 131072 maximum"}
     },
     {
       "name": "prompt over the byte limit",
       "status": 400,
-      "body": {"error": {"message": "prompt exceeds the configured UTF-8 size limit", "type": "context_length_exceeded", "param": null, "code": "INPUT_TOO_LONG"}},
-      "expect": {"status": 400, "type": "invalid_request_error", "message": "prompt is too long"}
+      "headers": {"x-sie-error-code": "INPUT_TOO_LONG"},
+      "body": {"error": {"message": "prompt exceeds the configured UTF-8 size limit", "type": "invalid_request_error", "param": null, "code": "context_length_exceeded"}},
+      "expect": {"status": 400, "type": "invalid_request_error", "message": "prompt is too long", "headers": {"x-sie-error-code": "INPUT_TOO_LONG"}}
     },
     {
       "name": "image on a text-only model names the block",
