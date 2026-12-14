@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import run
 import score
-from score import classification_metrics, folder_revision, is_classification, load_classification
+from score import classification_metrics, folder_revision, load_classification, text_kind
 
 FOLDER = Path(__file__).resolve().parent / "classify-tiny"
 LOCAL = "http://localhost:8080"
@@ -115,8 +115,8 @@ class MetricsTest(unittest.TestCase):
 
 class ReadTest(ClassificationCase):
     def test_a_folder_of_labelled_texts_is_read_as_classification(self):
-        self.assertTrue(is_classification(str(self.folder)))
-        self.assertFalse(is_classification(str(Path(__file__).resolve().parent / "beir-tiny")))
+        self.assertEqual(text_kind(str(self.folder)), "own-data-classification")
+        self.assertIsNone(text_kind(str(Path(__file__).resolve().parent / "beir-tiny")))
         rows = load_classification(str(self.folder), folder_revision(str(self.folder)))
         self.assertEqual(rows[0], {"text": "I was charged twice this month", "label": "billing"})
         self.assertEqual(len(rows), 6)
@@ -185,7 +185,9 @@ class CompareTest(ClassificationCase):
         ticks = iter(range(0, 10**9, 1_000_000))
         metered = run.MeteredClient(ExtractClient(), clock=lambda: next(ticks))
         rows = load_classification(str(self.folder), folder_revision(str(self.folder)))
-        predicted, reasons = run.classify_texts(metered, "org/zero", rows, LABELS)
+        predicted, reasons = run.extract_texts(
+            metered, "org/zero", rows, LABELS, run.TEXT_TASKS[score.CLASSIFICATION_KIND]
+        )
         self.assertEqual(reasons, [])
         self.assertEqual(len(predicted), 6)
         self.assertEqual(len(metered.query_ms), 5)

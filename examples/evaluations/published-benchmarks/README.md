@@ -730,6 +730,34 @@ labels, the prediction for every text, `accuracy` and `f1_macro` (the mean F1
 over the labels), the p50 and the credits. `score.py` recomputes both metrics
 from those predictions, with no key and no network.
 
+### Find entities in your texts
+
+A folder with `entities.jsonl` and neither `corpus.jsonl` nor `test.jsonl`
+holds texts with their entities, as character offsets into the text:
+
+```text
+my-entities/
+  entities.jsonl     {"text": "Paris is in France.", "entities": [{"start": 0, "end": 5, "label": "location"}]}
+```
+
+```sh
+uv run python run.py compare --task ./my-entities
+```
+
+Every entity needs `start` below `end`, both inside the text, and a label. A
+text may list no entity, and the file at least one. The labels are the
+distinct entity labels of the file. The shortlist is the recommendation for
+the `named-entities` task, and each text goes in its own `extract` request with
+every label, at the model's own threshold. A returned entity counts when its
+start, end and label all equal those of an entity of the text. An entity with
+no offsets never counts.
+
+The table shows `f1`, the micro F1 over all the entities of the sample. The
+result has `kind` `own-data-extraction`, the expected and returned spans of
+every text, `precision`, `recall` and `f1`, and `score.py` recomputes them.
+Latency, credits and the other rules are those of
+[Classify your texts](#classify-your-texts).
+
 ## Check a number on the website
 
 A row on a model page maps to the flags below. Start every command with
@@ -980,8 +1008,9 @@ uv run --frozen ruff check .
 uv run --frozen ruff format --check .
 ```
 
-The tests use a fake client, in-memory datasets, the folders in
-`tests/beir-tiny/` and `tests/classify-tiny/` and the committed `validation/` files; they need no key and no network.
+The tests use a fake client, in-memory datasets, the folders `tests/beir-tiny/`,
+`tests/classify-tiny/` and `tests/entities-tiny/`, and the committed
+`validation/` files; they need no key and no network.
 
 ## Not in this example
 

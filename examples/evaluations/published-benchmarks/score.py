@@ -83,6 +83,8 @@ LOCAL_FILES = ("corpus.jsonl", "queries.jsonl", "qrels/test.tsv")
 LOCAL_MAIN_SCORE = "ndcg_at_10"
 CLASSIFICATION_FILE = "test.jsonl"
 CLASSIFICATION_KIND = "own-data-classification"
+EXTRACTION_FILE = "entities.jsonl"
+EXTRACTION_KIND = "own-data-extraction"
 QRELS_HEADER = ["query-id", "corpus-id", "score"]
 METRIC_UNIT = "ratio"
 AGGREGATION = "task_native"
@@ -148,15 +150,22 @@ def is_local(task_name: str) -> bool:
     return task_name not in HF_DATASETS
 
 
-def is_classification(task_name: str) -> bool:
-    """A folder with test.jsonl and no corpus.jsonl holds labelled texts, not a retrieval task."""
+def text_kind(task_name: str) -> str | None:
+    """The record kind of a folder of labelled texts, or None for a retrieval folder (one with corpus.jsonl)."""
     folder = Path(task_name)
-    return (folder / CLASSIFICATION_FILE).is_file() and not (folder / LOCAL_FILES[0]).exists()
+    if (folder / LOCAL_FILES[0]).exists():
+        return None
+    if (folder / CLASSIFICATION_FILE).is_file():
+        return CLASSIFICATION_KIND
+    if (folder / EXTRACTION_FILE).is_file():
+        return EXTRACTION_KIND
+    return None
 
 
 def _folder_bytes(task_name: str) -> dict[str, bytes]:
     contents: dict[str, bytes] = {}
-    for name in (CLASSIFICATION_FILE,) if is_classification(task_name) else LOCAL_FILES:
+    files = {CLASSIFICATION_KIND: (CLASSIFICATION_FILE,), EXTRACTION_KIND: (EXTRACTION_FILE,)}
+    for name in files.get(text_kind(task_name) or "", LOCAL_FILES):
         path = Path(task_name) / name
         if not path.is_file():
             raise ValueError(f"{task_name} is not a folder in the BEIR layout: {name} is missing")
@@ -230,6 +239,53 @@ def load_classification(task_name: str, revision: str) -> list[dict[str, str]]:
     if len({row["label"] for row in rows}) < 2:
         raise ValueError(f"{path} needs texts of at least two labels")
     return rows
+
+
+def _span(entity: Any, text: str) -> list[Any] | None:
+    if not isinstance(entity, dict) or not entity.get("label") or not isinstance(entity["label"], str):
+        return None
+    start, end = entity.get("start"), entity.get("end")
+    valid = all(isinstance(value, int) and not isinstance(value, bool) for value in (start, end))
+    return [start, end, entity["label"]] if valid and 0 <= start < end <= len(text) else None
+
+
+def load_extraction(task_name: str, revision: str) -> list[dict[str, Any]]:
+    path, text = _local_file(task_name, revision, EXTRACTION_FILE)
+    rows: list[dict[str, Any]] = []
+    for number, line in enumerate(_records(text), start=1):
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        entities = row.get("entities") if isinstance(row, dict) else None
+        if entities is None or not isinstance(entities, list) or not isinstance(row.get("text"), str):
+            raise ValueError(f"{path} line {number} needs a text string and an entities list")
+        spans = [_span(entity, row["text"]) for entity in entities]
+        if None in spans:
+            raise ValueError(f"{path} line {number} needs start < end inside the text and a label on every entity")
+        rows.append({"text": row["text"], "entities": sorted(spans)})
+    if not any(row["entities"] for row in rows):
+        raise ValueError(f"{path} names no entity")
+    return rows
+
+
+def extraction_metrics(
+    gold: Sequence[Sequence[Sequence[Any]]], predicted: Sequence[Sequence[Sequence[Any]]]
+) -> dict[str, float]:
+    """Micro precision, recall and F1 over exact spans: the same start, end and label."""
+    if not gold or len(gold) != len(predicted):
+        raise ValueError("extraction metrics need one prediction per labelled text")
+    hits = found = expected = 0
+    for spans, guesses in zip(gold, predicted, strict=True):
+        wanted, got = {tuple(span) for span in spans}, {tuple(span) for span in guesses}
+        hits, found, expected = hits + len(wanted & got), found + len(got), expected + len(wanted)
+    precision, recall = hits / found if found else 0.0, hits / expected if expected else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    return {
+        "precision": round(precision, 5),
+        "recall": round(recall, 5),
+        "f1": round(f1, 5),
+        "main_score": round(f1, 5),
+    }
 
 
 def classification_metrics(labels: Sequence[str], predicted: Sequence[str | None]) -> dict[str, float]:
@@ -548,11 +604,11 @@ def _performance_rows(result_path: Path, record: Mapping[str, Any]) -> Rows:
 
 def rescore(result_path: Path) -> tuple[dict[str, Any], Rows, Rows]:
     record = json.loads(result_path.read_text(encoding="utf-8"))
-    if record.get("kind") == CLASSIFICATION_KIND:
-        predictions = record["predictions"]
-        metrics = classification_metrics(
-            [row["label"] for row in predictions], [row["predicted"] for row in predictions]
-        )
+    if record.get("kind") in {CLASSIFICATION_KIND, EXTRACTION_KIND}:
+        classification = record["kind"] == CLASSIFICATION_KIND
+        gold = [row["label" if classification else "entities"] for row in record["predictions"]]
+        guesses = [row["predicted"] for row in record["predictions"]]
+        metrics = classification_metrics(gold, guesses) if classification else extraction_metrics(gold, guesses)
         return record, metric_rows(metrics), []
     if record.get("evaluation_mode") == PERFORMANCE_MODE:
         rows = _performance_rows(result_path, record)

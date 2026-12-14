@@ -42,6 +42,7 @@ from official import (
 from score import (
     BASELINE_METRICS,
     CLASSIFICATION_KIND,
+    EXTRACTION_KIND,
     HF_DATASETS,
     LOCAL_MAIN_SCORE,
     MAIN_SCORE,
@@ -56,13 +57,14 @@ from score import (
     compare,
     compute_verdict,
     eval_split,
+    extraction_metrics,
     folder_revision,
     format_rows,
     format_verdict,
-    is_classification,
     is_local,
     load_classification,
     load_corpus,
+    load_extraction,
     load_qrels,
     load_queries,
     load_top_ranked,
@@ -74,6 +76,7 @@ from score import (
     performance_metrics,
     scorer_version,
     task_metrics,
+    text_kind,
     write_json,
     write_jsonl,
 )
@@ -113,7 +116,6 @@ RETRY_POLICY = {"backoff": "none", "max_attempts": 1, "record_attempts": True}
 ROLES = ("queries", "corpus")
 COMMAND_PREFIX = ("uv", "run", "python", "run.py")
 RECOMMEND_TASK = "search"
-CLASSIFY_TASK = "classify"
 RECOMMEND_TIERS = ("fast", "best")
 COMPARE_ITEMS_PER_REQUEST = 32
 
@@ -561,7 +563,7 @@ def _plan_from_flags(args: argparse.Namespace) -> QualityPlan:
     if args.model is None or args.task is None:
         raise ValueError("--model and --task are required without --reference")
     task_name, params = parse_task_key(args.task)
-    if is_local(task_name) and is_classification(task_name):
+    if is_local(task_name) and text_kind(task_name) is not None:
         raise ValueError("a folder of labelled texts is read by run.py compare only")
     other_params = sorted(set(params) - QUALITY_PARAMETERS)
     if other_params:
@@ -1748,11 +1750,60 @@ def unique_routes(routes: Sequence[str]) -> list[str]:
     return list(seen.values())
 
 
-def classify_texts(
-    client: MeteredClient, route: str, rows: Sequence[Mapping[str, str]], labels: list[str]
-) -> tuple[list[str | None], list[str]]:
-    """One text per extract call with every label of the sample; the top-scored label is the prediction."""
-    predicted: list[str | None] = []
+@dataclass(frozen=True)
+class TextTask:
+    """How compare reads, asks for, predicts and scores one kind of labelled texts."""
+
+    recommend: str
+    metric: str
+    gold: str
+    load: Callable[[str, str], list[dict[str, Any]]]
+    labels: Callable[[Sequence[Mapping[str, Any]]], list[str]]
+    predict: Callable[[Mapping[str, Any]], Any]
+    metrics: Callable[[Sequence[Any], Sequence[Any]], dict[str, float]]
+
+
+def _top_label(result: Mapping[str, Any]) -> str | None:
+    ranked = sorted(result.get("classifications") or [], key=lambda entry: entry["score"], reverse=True)
+    return ranked[0]["label"] if ranked else None
+
+
+def _spans(result: Mapping[str, Any]) -> list[list[Any]]:
+    entities = result.get("entities") or []
+    return sorted(
+        [entity["start"], entity["end"], entity["label"]]
+        for entity in entities
+        if isinstance(entity.get("start"), int) and isinstance(entity.get("end"), int)
+    )
+
+
+TEXT_TASKS = {
+    CLASSIFICATION_KIND: TextTask(
+        recommend="classify",
+        metric="accuracy",
+        gold="label",
+        load=load_classification,
+        labels=lambda rows: sorted({row["label"] for row in rows}),
+        predict=_top_label,
+        metrics=classification_metrics,
+    ),
+    EXTRACTION_KIND: TextTask(
+        recommend="named-entities",
+        metric="f1",
+        gold="entities",
+        load=load_extraction,
+        labels=lambda rows: sorted({span[2] for row in rows for span in row["entities"]}),
+        predict=_spans,
+        metrics=extraction_metrics,
+    ),
+}
+
+
+def extract_texts(
+    client: MeteredClient, route: str, rows: Sequence[Mapping[str, Any]], labels: list[str], task: TextTask
+) -> tuple[list[Any], list[str]]:
+    """One text per extract call with every label of the sample; the task reads the prediction off the result."""
+    predicted: list[Any] = []
     reasons: list[str] = []
     retries = 0
     for index, row in enumerate(rows):
@@ -1776,25 +1827,25 @@ def classify_texts(
         if result.get("error"):
             reasons.append(f"text {index} failed: {result['error'].get('code')}")
             return [], reasons
-        ranked = sorted(result.get("classifications") or [], key=lambda entry: entry["score"], reverse=True)
-        predicted.append(ranked[0]["label"] if ranked else None)
+        predicted.append(task.predict(result))
     if retries:
         reasons.append(f"sdk retries {retries}")
     return predicted, reasons
 
 
-def compare_classification(parser: argparse.ArgumentParser, args: argparse.Namespace, task_name: str) -> None:
+def compare_texts(parser: argparse.ArgumentParser, args: argparse.Namespace, task_name: str, kind: str) -> None:
+    task = TEXT_TASKS[kind]
     try:
         endpoint = normalize_endpoint(args.endpoint)
         revision = folder_revision(task_name)
-        rows = load_classification(task_name, revision)
+        rows = task.load(task_name, revision)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
-    labels = sorted({row["label"] for row in rows})
+    labels = task.labels(rows)
     api_key = _resolve_api_key(parser, endpoint)
     table: list[dict[str, Any]] = []
     with SIEClient(endpoint, api_key=api_key, timeout_s=DEFAULT_TIMEOUT_S) as client:
-        routes, notes = recommended_routes(client, None, CLASSIFY_TASK)
+        routes, notes = recommended_routes(client, None, task.recommend)
         for line in notes:
             print(line, flush=True)
         routes = unique_routes([*routes, *args.model])
@@ -1806,10 +1857,10 @@ def compare_classification(parser: argparse.ArgumentParser, args: argparse.Names
         for route in routes:
             metered = MeteredClient(client)
             started = datetime.now(UTC)
-            predicted, reasons = classify_texts(metered, route, rows, labels)
-            metrics = classification_metrics([row["label"] for row in rows], predicted) if predicted else {}
+            predicted, reasons = extract_texts(metered, route, rows, labels, task)
+            metrics = task.metrics([row[task.gold] for row in rows], predicted) if predicted else {}
             record = {
-                "kind": CLASSIFICATION_KIND,
+                "kind": kind,
                 "schema_version": 1,
                 "model": route,
                 "task_key": args.task,
@@ -1820,7 +1871,7 @@ def compare_classification(parser: argparse.ArgumentParser, args: argparse.Names
                 "latency_p50_ms": nearest_rank(metered.query_ms, 50) if metered.query_ms else None,
                 "credits": metered.credits,
                 "predictions": [
-                    {"id": str(index), "label": row["label"], "predicted": guess}
+                    {"id": str(index), task.gold: row[task.gold], "predicted": guess}
                     for index, (row, guess) in enumerate(zip(rows, predicted, strict=True))
                 ]
                 if predicted
@@ -1836,7 +1887,7 @@ def compare_classification(parser: argparse.ArgumentParser, args: argparse.Names
                 {
                     "model": route,
                     "main_score": metrics.get("main_score"),
-                    "metric": "accuracy",
+                    "metric": task.metric,
                     "p50_ms": record["latency_p50_ms"],
                     "credits": metered.credits,
                 }
@@ -1852,10 +1903,11 @@ def compare_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -
         task_name, params = parse_task_key(args.task)
     except ValueError as exc:
         parser.error(str(exc))
-    if is_local(task_name) and is_classification(task_name):
+    kind = text_kind(task_name) if is_local(task_name) else None
+    if kind is not None:
         if params:
             parser.error("a folder of labelled texts takes no task parameters")
-        compare_classification(parser, args, task_name)
+        compare_texts(parser, args, task_name, kind)
         return
     try:
         named = [compare_plan(args, route) for route in args.model]

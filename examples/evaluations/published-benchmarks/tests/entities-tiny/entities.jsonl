@@ -1,0 +1,3 @@
+{"text": "Ada Lovelace was born in London.", "entities": [{"start": 0, "end": 12, "label": "person"}, {"start": 25, "end": 31, "label": "location"}]}
+{"text": "Paris is in France.", "entities": [{"start": 0, "end": 5, "label": "location"}, {"start": 12, "end": 18, "label": "location"}]}
+{"text": "Alan Turing worked in Manchester.", "entities": [{"start": 0, "end": 11, "label": "person"}, {"start": 22, "end": 32, "label": "location"}]}
