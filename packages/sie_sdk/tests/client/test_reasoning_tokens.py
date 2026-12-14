@@ -8,10 +8,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from sie_sdk import SIEClient
-from sie_sdk.client.async_ import _parse_generate_result_async
-from sie_sdk.client.sync import _parse_generate_result
+from sie_sdk.client._retry import parse_generate_result
 
-_GENERATE_PARSERS = (_parse_generate_result, _parse_generate_result_async)
+_GENERATE_PARSERS = (parse_generate_result,)
 _USAGE = {"prompt_tokens": 9, "completion_tokens": 40, "total_tokens": 49}
 
 

@@ -18,10 +18,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 from sie_sdk import SIEAsyncClient, SIEClient, SIEConnectionError
+from sie_sdk.client._retry import parse_generate_result
 from sie_sdk.client._shared import MODAL_CONTINUATION_MAX_HOPS, validate_generate_grammar
-from sie_sdk.client.async_ import _AioResponse, _parse_generate_result_async
+from sie_sdk.client.async_ import _AioResponse
 from sie_sdk.client.errors import ModelLoadingError, ProvisioningError, RequestError, ServerError
-from sie_sdk.client.sync import _parse_generate_result
 
 
 def _ok_response(payload: dict, headers: dict[str, str] | None = None) -> MagicMock:
@@ -1112,17 +1112,13 @@ class TestParseGenerateResultUsageRobustness:
         ],
     )
     def test_sync_parser_coerces_non_numeric_usage(self, usage: dict, expected: tuple[int, int, int]) -> None:
-        from sie_sdk.client.sync import _parse_generate_result
-
-        result = _parse_generate_result(self._envelope_with_usage(usage))
+        result = parse_generate_result(self._envelope_with_usage(usage))
         assert result["usage"]["prompt_tokens"] == expected[0]
         assert result["usage"]["completion_tokens"] == expected[1]
         assert result["usage"]["total_tokens"] == expected[2]
 
     def test_async_parser_coerces_non_numeric_usage(self) -> None:
-        from sie_sdk.client.async_ import _parse_generate_result_async
-
-        result = _parse_generate_result_async(
+        result = parse_generate_result(
             self._envelope_with_usage({"prompt_tokens": "x", "completion_tokens": object(), "total_tokens": None})
         )
         assert result["usage"] == {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
@@ -1224,10 +1220,8 @@ class TestParseGenerateResultStrictContract:
         ],
     )
     def test_sync_parser_raises_on_missing_or_non_string_required_fields(self, envelope: dict) -> None:
-        from sie_sdk.client.sync import _parse_generate_result
-
         with pytest.raises(RequestError):
-            _parse_generate_result(envelope)
+            parse_generate_result(envelope)
 
     @pytest.mark.parametrize(
         "envelope",
@@ -1238,17 +1232,14 @@ class TestParseGenerateResultStrictContract:
         ],
     )
     def test_async_parser_raises_on_missing_or_non_string_required_fields(self, envelope: dict) -> None:
-        from sie_sdk.client.async_ import _parse_generate_result_async
-
         with pytest.raises(RequestError):
-            _parse_generate_result_async(envelope)
+            parse_generate_result(envelope)
 
 
 @pytest.mark.parametrize("images", [None, 0, -1, True, "1", 1.5, 2**32])
 def test_generate_parsers_omit_invalid_image_usage(images: object) -> None:
-    for parse in (_parse_generate_result, _parse_generate_result_async):
-        result = parse({"model": "test/model", "text": "ok", "usage": {"images": images}})
-        assert "images" not in result["usage"]
+    result = parse_generate_result({"model": "test/model", "text": "ok", "usage": {"images": images}})
+    assert "images" not in result["usage"]
 
 
 @pytest.mark.asyncio
