@@ -20,6 +20,9 @@ executable.
   `optional_settled_charge_fields` lists the settled fields a settled response
   may omit; `credits_charged_decimal` is the charge with up to six decimals as
   a string such as `"0.140000"`, next to the integer `credits_charged`.
+- `encode_request.json` — the encode request as the server accepts it at
+  runtime: the body fields, the required ones, the `params` fields and the
+  allowed values of `output_types` and `output_dtype`.
 - `model_info.json` — the field set of one `/v1/models` entry, split into
   `typed` (an SDK `ModelInfo` MUST declare it) and `excluded` (an SDK MUST NOT
   declare it, with the reason recorded per key).
@@ -113,7 +116,12 @@ fixture set. Current consumers:
   `packages/sie_gateway/src/queue/streaming.rs` (the reasons it admits and
   their messages are `upstream_failure_reasons.json`, and it reads the reason
   of its worker terminal error).
-- Server — `packages/sie_server/tests/adapters/test_remote_fallback.py` (each
+- Server — `packages/sie_server/tests/test_encode_request_contract.py` (checks
+  `encode_request.json` against the server runtime, both `openapi.json`
+  documents, the Python SDK `types.py`, the TypeScript SDK `types.ts` and the
+  encode cases of `sdk_requests.json`. A surface that disagrees today is a
+  strict expected failure that names the disagreement),
+  `packages/sie_server/tests/adapters/test_remote_fallback.py` (each
   disclosure header the single server sends on a response served locally,
   remotely or through a bridge, and on the local refusal that answers a failed
   remote attempt, has a value or pattern `serving_disclosure.json` declares),
