@@ -80,7 +80,7 @@ use crate::observability::metrics::{self as telemetry, ConfigOperation, ConfigOu
 use crate::state::bundle_config_hashes_hash::BundleConfigHashesHash;
 use crate::state::bundles_hash::BundlesHash;
 use crate::state::config_epoch::ConfigEpoch;
-use crate::state::model_registry::{AuthoritativeHashes, ModelRegistry};
+use crate::state::model_registry::{AdapterSurfaces, AuthoritativeHashes, ModelRegistry};
 use crate::types::bundle::{BundleInfo, DEFAULT_ENGINE, KNOWN_ENGINES};
 use crate::types::model::ModelConfig;
 
@@ -131,6 +131,8 @@ struct EpochResponse {
     bundle_config_hashes_hash: String,
     #[serde(default)]
     model_aliases_hash: String,
+    #[serde(default)]
+    adapter_surfaces_hash: String,
 }
 
 /// What `fetch_epoch` returns to the caller. Public so the poller can pass
@@ -144,6 +146,9 @@ pub struct EpochSnapshot {
     /// Fingerprint of `sie-config`'s model aliases; empty from a control
     /// plane that predates aliases or whose registry is unavailable.
     pub model_aliases_hash: String,
+    /// Fingerprint of `sie-config`'s adapter surfaces manifest; empty from a
+    /// control plane that predates it or has no manifest.
+    pub adapter_surfaces_hash: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -157,6 +162,11 @@ struct ExportedModel {
     raw_yaml: Option<String>,
     #[serde(default)]
     model_config: Option<serde_json::Value>,
+    /// Question surfaces of the adapter classes this model's profiles name.
+    /// Absent or `null` from a control plane that predates them or has no
+    /// manifest: the compiled-in manifest then answers for this model.
+    #[serde(default)]
+    surfaces: Option<AdapterSurfaces>,
 }
 
 /// Shape of `GET /v1/configs/bundles`. Only `bundle_id` is consumed — the
@@ -424,6 +434,7 @@ impl BootstrapClient {
             bundles_hash: payload.bundles_hash,
             bundle_config_hashes_hash: payload.bundle_config_hashes_hash,
             model_aliases_hash: payload.model_aliases_hash,
+            adapter_surfaces_hash: payload.adapter_surfaces_hash,
         })
     }
 
@@ -551,9 +562,16 @@ impl BootstrapClient {
 
         let mut failed = 0usize;
         let mut configs = Vec::new();
+        let mut adapter_surfaces = AdapterSurfaces::new();
         for model in snapshot.models {
             match parse_exported_model(&model) {
-                Ok(Some(config)) => configs.push(config),
+                Ok(Some(config)) => {
+                    adapter_surfaces.extend(ModelRegistry::model_adapter_surfaces(
+                        &config,
+                        model.surfaces.as_ref(),
+                    ));
+                    configs.push(config);
+                }
                 Ok(None) => {
                     tracing::debug!(
                         model = %model.model_id,
@@ -607,8 +625,10 @@ impl BootstrapClient {
                 AuthoritativeHashes {
                     bundle: snapshot.bundle_config_hashes,
                     pool: snapshot.bundle_pool_config_hashes,
+                    adapter_surfaces: pre_bootstrap.adapter_surfaces_hash,
                 },
                 snapshot.model_aliases,
+                adapter_surfaces,
             ) {
                 Ok(count) => {
                     applied = count;
@@ -1003,24 +1023,42 @@ mod tests {
                 ("acme/classifier-v2", CLASSIFIER_V2),
             ],
             target,
+            shipped_stamps(),
         )
         .await;
     }
 
+    /// What a control plane says about adapter surfaces: the manifest hash on
+    /// `/v1/configs/epoch` and the `surfaces` of every export row. `None` is a
+    /// `sie-config` that predates them.
+    type Stamps = Option<(&'static str, serde_json::Value)>;
+
+    /// The shipped manifest's entries on every row. `sie-config` stamps only
+    /// the classes a model names, which selects the same answer for it.
+    fn shipped_stamps() -> Stamps {
+        let manifest: serde_json::Value =
+            serde_json::from_str(crate::handlers::test_support::ADAPTER_SURFACES).unwrap();
+        Some(("shipped", manifest["adapters"].clone()))
+    }
+
     /// Serve a control plane whose default bundle holds `adapter`, whose export
-    /// holds `models` and whose alias `acme/classifier` has the target `target`.
+    /// holds `models`, whose alias `acme/classifier` has the target `target`,
+    /// and which publishes `stamps`.
     async fn mount_control_plane(
         server: &MockServer,
         adapter: &str,
         models: &[(&str, &str)],
         target: &str,
+        stamps: Stamps,
     ) {
         server.reset().await;
+        let mut epoch = serde_json::json!({"epoch": 0});
+        if let Some((hash, _)) = &stamps {
+            epoch["adapter_surfaces_hash"] = serde_json::json!(hash);
+        }
         Mock::given(method("GET"))
             .and(path("/v1/configs/epoch"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "epoch": 0,
-            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(epoch))
             .mount(server)
             .await;
         Mock::given(method("GET"))
@@ -1051,7 +1089,13 @@ mod tests {
                 "epoch": 0,
                 "models": models
                     .iter()
-                    .map(|(id, yaml)| serde_json::json!({"model_id": id, "raw_yaml": yaml}))
+                    .map(|(id, yaml)| {
+                        let mut row = serde_json::json!({"model_id": id, "raw_yaml": yaml});
+                        if let Some((_, surfaces)) = &stamps {
+                            row["surfaces"] = surfaces.clone();
+                        }
+                        row
+                    })
                     .collect::<Vec<_>>(),
                 "model_aliases": {"acme/classifier": target},
             })))
@@ -1211,6 +1255,7 @@ mod tests {
                     "sie_server.adapters.decision.qwen_label_token",
                     &[("acme/policy", POLICY)],
                     target,
+                    shipped_stamps(),
                 )
                 .await;
                 bootstrap_once(
@@ -1263,6 +1308,105 @@ mod tests {
             .dispatched()
             .iter()
             .all(|work| work.model == "acme/policy"));
+    }
+
+    /// A gateway that started against a `sie-config` predating `surfaces`
+    /// answers from its compiled-in manifest. When `sie-config` is upgraded,
+    /// and again when only its manifest changes, the epoch poller alone
+    /// re-reads the export on the new `adapter_surfaces_hash`, with the epoch
+    /// and bundles unchanged, and `sie-config`'s stamps win. No restart.
+    #[tokio::test]
+    async fn the_poller_installs_new_adapter_surfaces_without_a_restart() {
+        use crate::handlers::test_support::{TestGateway, LOCAL_LANE};
+        use crate::server::create_router;
+        use axum::body::{to_bytes, Body};
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        async fn decide(state: &Arc<crate::server::AppState>) -> StatusCode {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/v1/decisions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"model":"acme/policy","input":"a","questions":[{"type":"predicate","name":"spam","instructions":"Is it spam?"}]}"#,
+                ))
+                .unwrap();
+            let config = Arc::clone(&state.config);
+            let response = create_router(Arc::clone(state), config)
+                .oneshot(request)
+                .await
+                .unwrap();
+            let status = response.status();
+            let _ = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            status
+        }
+        async fn until(state: &Arc<crate::server::AppState>, expected: StatusCode) {
+            for _ in 0..200 {
+                if decide(state).await == expected {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            panic!("/v1/decisions never answered {expected}");
+        }
+
+        let gateway = TestGateway::new(&[POLICY]).await;
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &["acme/policy"])
+            .await;
+        gateway.dispatcher.answer_lora_versions();
+        let state = Arc::clone(&gateway.state);
+        let server = MockServer::start().await;
+        let mount = |stamps: Stamps| {
+            let server = &server;
+            async move {
+                mount_control_plane(
+                    server,
+                    "sie_server.adapters.decision.qwen_label_token",
+                    &[("acme/policy", POLICY)],
+                    "acme/policy?lora=v7",
+                    stamps,
+                )
+                .await
+            }
+        };
+
+        // Startup against an older sie-config: no hash, no stamps.
+        mount(None).await;
+        let (bundles_hash, config_hashes_hash) =
+            (BundlesHash::new(), BundleConfigHashesHash::new());
+        let client = BootstrapClient::new(server.uri(), None).unwrap();
+        bootstrap_once(
+            &client,
+            &state.model_registry,
+            &state.config_epoch,
+            &bundles_hash,
+            &config_hashes_hash,
+        )
+        .await
+        .unwrap();
+        assert_eq!(decide(&state).await, StatusCode::OK);
+        let poller = crate::state::config_poller::spawn(
+            Some(&server.uri()),
+            None,
+            None,
+            Arc::clone(&state.model_registry),
+            state.config_epoch.clone(),
+            bundles_hash,
+            config_hashes_hash,
+            std::time::Duration::from_millis(20),
+        )
+        .unwrap();
+
+        // An upgraded sie-config whose manifest no longer lists the class.
+        mount(Some(("first", serde_json::json!({})))).await;
+        until(&state, StatusCode::BAD_REQUEST).await;
+        // A redeploy that changes only the manifest.
+        mount(shipped_stamps()).await;
+        until(&state, StatusCode::OK).await;
+        assert_eq!(state.model_registry.adapter_surfaces_hash(), "shipped");
+        poller.abort();
     }
 
     #[tokio::test]
@@ -1958,6 +2102,24 @@ mod tests {
         );
     }
 
+    /// A row from a `sie-config` that predates `surfaces`, or has no
+    /// manifest, carries none: absent or `null`. Only a present map is its
+    /// answer, even an empty one.
+    #[test]
+    fn exported_surfaces_are_missing_when_absent_or_null() {
+        for (row, surfaces) in [
+            (serde_json::json!({"model_id": "m"}), None),
+            (serde_json::json!({"model_id": "m", "surfaces": null}), None),
+            (
+                serde_json::json!({"model_id": "m", "surfaces": {}}),
+                Some(AdapterSurfaces::new()),
+            ),
+        ] {
+            let model: ExportedModel = serde_json::from_value(row).unwrap();
+            assert_eq!(model.surfaces, surfaces);
+        }
+    }
+
     #[test]
     fn parse_exported_model_preserves_pool_from_json_fallback() {
         let model = ExportedModel {
@@ -1972,6 +2134,7 @@ mod tests {
                     }
                 }
             })),
+            surfaces: None,
         };
 
         let config = parse_exported_model(&model).unwrap().unwrap();

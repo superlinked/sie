@@ -439,6 +439,10 @@ gateway:
     # Example:
     #   - key: default.yaml
     #     file: default.yaml
+    #   - key: adapter_surfaces.json
+    #     file: adapter_surfaces.json
+    # adapter_surfaces.json is optional: without it the gateway uses the
+    # adapter surfaces manifest compiled into it.
     # -- Model configs to mount (key: ConfigMap key, mounted as models/<key>.yaml)
     models: []
     # Example:

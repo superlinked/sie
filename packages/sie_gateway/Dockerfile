@@ -22,6 +22,9 @@ COPY packages/sie_audio_prep/ packages/sie_audio_prep/
 COPY packages/sie_gateway/ packages/sie_gateway/
 COPY packages/sie_server_sidecar/ packages/sie_server_sidecar/
 COPY packages/sie_telemetry/ packages/sie_telemetry/
+# Compiled in as the adapter surfaces manifest a control plane without one
+# falls back to (`state::model_registry`).
+COPY packages/sie_server/bundles/adapter_surfaces.json packages/sie_server/bundles/adapter_surfaces.json
 RUN cargo build --release --locked --package sie-gateway --features sie-gateway/cloud-storage
 
 FROM gcr.io/distroless/cc-debian12:nonroot

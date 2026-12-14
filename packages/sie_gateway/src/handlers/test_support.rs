@@ -33,6 +33,9 @@ pub(crate) const LOCAL_LANE: (&str, &str, &str) = ("default", "l4", "default");
 pub(crate) const REMOTE_LANE: (&str, &str, &str) = ("default", "cpu", "remote");
 
 const DEFAULT_BUNDLE: &str = "name: default\ndefault: true\nadapters:\n  - sie_server.adapters.bert_flash\n  - sie_server.adapters.sglang\n  - sie_server.adapters.whisper.adapter\n  - sie_server.adapters.gliner2.classification\n  - sie_server.adapters.gliner2.decide\n  - sie_server.adapters.sglang.label_token\n  - sie_server.adapters.decision.qwen_label_token\n  - sie_server.adapters.sequence_classification.adapter\n  - sie_server.adapters.kokoro.adapter\n  - sie_server.adapters.remote.sie\n";
+/// The adapter surfaces manifest shipped beside the bundles.
+pub(crate) const ADAPTER_SURFACES: &str =
+    include_str!("../../../sie_server/bundles/adapter_surfaces.json");
 const REMOTE_BUNDLE: &str =
     "name: remote\npriority: 1\ndefault: false\nadapters:\n  - sie_server.adapters.remote.sie\n";
 

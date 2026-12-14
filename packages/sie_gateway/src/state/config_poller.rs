@@ -158,6 +158,12 @@ pub fn spawn(
             // epoch for it.
             let model_aliases_drift = !snapshot.model_aliases_hash.is_empty()
                 && snapshot.model_aliases_hash != registry.model_aliases_hash();
+            // Compared with the value installed with the last export, so a
+            // redeploy that changes only the adapter surfaces manifest (no
+            // epoch, bundle or hash change) still reaches the gateway, and so
+            // does the first upgraded `sie-config` after an older one.
+            let adapter_surfaces_drift = !snapshot.adapter_surfaces_hash.is_empty()
+                && snapshot.adapter_surfaces_hash != registry.adapter_surfaces_hash();
 
             // Branch priority matters when multiple axes drift in the same
             // tick (e.g. sie-config restarts with an ephemeral store: the
@@ -202,6 +208,7 @@ pub fn spawn(
                     bundles_hash_drift,
                     bundle_config_hashes_hash_drift,
                     model_aliases_drift,
+                    adapter_surfaces_drift,
                     "local epoch is ahead of sie-config authority; re-fetching export before force-reset"
                 );
                 match bootstrap_once(
@@ -245,6 +252,7 @@ pub fn spawn(
                 || bundles_hash_drift
                 || bundle_config_hashes_hash_drift
                 || model_aliases_drift
+                || adapter_surfaces_drift
             {
                 info!(
                     local_epoch = local_epoch_val,
@@ -252,6 +260,7 @@ pub fn spawn(
                     bundles_hash_drift,
                     bundle_config_hashes_hash_drift,
                     model_aliases_drift,
+                    adapter_surfaces_drift,
                     reason = if retry_bootstrap {
                         "previous bootstrap failed"
                     } else if remote_epoch > local_epoch_val {
@@ -260,8 +269,10 @@ pub fn spawn(
                         "bundle hash changed"
                     } else if bundle_config_hashes_hash_drift {
                         "bundle config hashes changed"
-                    } else {
+                    } else if model_aliases_drift {
                         "model aliases changed"
+                    } else {
+                        "adapter surfaces changed"
                     },
                     "control-plane drift detected; re-running bootstrap"
                 );
