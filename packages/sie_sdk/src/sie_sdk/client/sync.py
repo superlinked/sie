@@ -46,10 +46,11 @@ from collections.abc import Iterator, Mapping, Sequence
 from functools import partial
 from inspect import signature
 from pathlib import Path
-from typing import IO, Any, Literal, Self, cast, overload
+from typing import IO, Any, Literal, cast, overload
 from urllib.parse import quote, urlencode
 
 import httpx
+from typing_extensions import Self
 
 from sie_sdk._msgpack import packb as pack_msgpack
 from sie_sdk.audio import convert_item_audio

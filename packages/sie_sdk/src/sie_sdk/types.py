@@ -11,9 +11,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, Literal, Never, NotRequired, Required, TypedDict
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
+from typing_extensions import Never, NotRequired, Required, TypedDict
 
 if TYPE_CHECKING:
     from pathlib import Path

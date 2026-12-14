@@ -6,7 +6,7 @@ import asyncio
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
-from typing import Any, Self
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -16,6 +16,7 @@ from sie_sdk import SIEAsyncClient, SIEClient
 from sie_sdk._msgpack import packb as pack_msgpack
 from sie_sdk.client._shared import validate_encode_traceparent
 from sie_sdk.client.errors import RequestError
+from typing_extensions import Self
 
 _BASE = "https://gateway.example.test"
 _DEFAULT = "00-11111111111111111111111111111111-1111111111111111-01"

@@ -83,10 +83,10 @@ class TestGetRetryAfterHttpDate:
     """
 
     def test_future_http_date_returns_positive_delta(self) -> None:
-        from datetime import UTC, datetime, timedelta
+        from datetime import datetime, timedelta, timezone
         from email.utils import format_datetime
 
-        when = datetime.now(UTC) + timedelta(seconds=30)
+        when = datetime.now(timezone.utc) + timedelta(seconds=30)
         header = format_datetime(when, usegmt=True)
         delta = get_retry_after(_resp_with_retry_after(header))
         assert delta is not None
@@ -94,10 +94,10 @@ class TestGetRetryAfterHttpDate:
         assert 25.0 <= delta <= 31.0
 
     def test_past_http_date_clamps_to_zero(self) -> None:
-        from datetime import UTC, datetime, timedelta
+        from datetime import datetime, timedelta, timezone
         from email.utils import format_datetime
 
-        when = datetime.now(UTC) - timedelta(seconds=30)
+        when = datetime.now(timezone.utc) - timedelta(seconds=30)
         header = format_datetime(when, usegmt=True)
         assert get_retry_after(_resp_with_retry_after(header)) == 0.0
 
