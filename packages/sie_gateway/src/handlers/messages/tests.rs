@@ -1158,6 +1158,103 @@ async fn capability_vectors_are_refused_by_both_routes_before_dispatch() {
     }
 }
 
+/// A chat model that reads images, an encode-only model that also takes image
+/// input, and a text-only chat model.
+fn image_input_gateway_models() -> [String; 3] {
+    let text = json!({"tools": false, "image": false});
+    let vision = json!({"tools": false, "image": true});
+    [
+        capability_model("acme/text", &text),
+        capability_model("acme/vision", &vision),
+        "sie_id: acme/clip\nhf_id: acme/clip\ninputs:\n  text: true\n  image: true\ntasks:\n  encode:\n    dense:\n      dim: 2\nprofiles:\n  default:\n    adapter_path: sie_server.adapters.bert_flash:BertFlashAdapter\n    max_batch_tokens: 4096\n".to_string(),
+    ]
+}
+
+const ONE_PIXEL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+/// What `/v1/chat/completions` and `/v1/messages` answer for one image sent
+/// to `model`: status, `X-SIE-Error-Code` and body, chat first.
+async fn image_refusals(
+    gateway: &TestGateway,
+    model: &str,
+) -> [(StatusCode, Option<String>, Value); 2] {
+    let chat_body = json!({
+        "model": model,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "what is this?"},
+            {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{ONE_PIXEL_PNG}")}},
+        ]}],
+    });
+    let chat_request = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(chat_body.to_string()))
+        .unwrap();
+    let chat = proxy_chat(State(Arc::clone(&gateway.state)), chat_request).await;
+    let messages = proxy_messages(
+        State(Arc::clone(&gateway.state)),
+        messages_request(json!({
+            "model": model,
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "what is this?"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": ONE_PIXEL_PNG}},
+            ]}],
+        })),
+    )
+    .await;
+    let mut answers = Vec::new();
+    for response in [chat, messages] {
+        let status = response.status();
+        let code = response
+            .headers()
+            .get("x-sie-error-code")
+            .map(|value| value.to_str().unwrap().to_string());
+        answers.push((status, code, json_body(response).await));
+    }
+    assert!(gateway.dispatcher.dispatched().is_empty());
+    answers.try_into().unwrap()
+}
+
+#[tokio::test]
+async fn an_image_for_a_text_only_chat_model_is_refused_on_both_routes() {
+    let models = image_input_gateway_models();
+    let models: Vec<&str> = models.iter().map(String::as_str).collect();
+    let gateway = chat_gateway(&models, &["acme/text", "acme/vision"]).await;
+    let [chat, messages] = image_refusals(&gateway, "acme/text").await;
+    // The chat handler leaves `X-SIE-Error-Code` to the caller's stack, and
+    // the Messages envelope carries the code only in that header.
+    assert_eq!(
+        chat,
+        (
+            StatusCode::BAD_REQUEST,
+            None,
+            json!({"error": {
+                "message": "Model 'acme/text' does not support image input",
+                "type": "invalid_request_error",
+                "param": "messages",
+                "code": "unsupported_field",
+            }}),
+        )
+    );
+    assert_eq!(
+        messages,
+        (
+            StatusCode::BAD_REQUEST,
+            Some("unsupported_field".to_string()),
+            json!({
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "messages.0.content.1.image: Model 'acme/text' does not support image input",
+                },
+                "request_id": null,
+            }),
+        )
+    );
+}
+
 #[tokio::test]
 async fn a_translation_refusal_publishes_nothing() {
     let gateway = chat_gateway(&[HYBRID_GENERATE_MODEL], &["acme/chat"]).await;
