@@ -14812,3 +14812,6 @@ mod model_gate_tests;
 
 #[cfg(test)]
 mod governed_bundle_tests;
+
+#[cfg(test)]
+mod profile_pool_error_tests;
