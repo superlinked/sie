@@ -4,6 +4,7 @@ import errno
 import hashlib
 import json
 import os
+import stat
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -185,6 +186,29 @@ def test_materialization_falls_back_when_noreplace_is_unsupported(
 
     assert first.root == second.root
     assert (first.root / "model.bin").read_bytes() == b"converted model bytes"
+
+
+def test_materialization_publishes_where_a_read_only_directory_cannot_be_renamed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    declaration, repo_root = _stage_artifact(tmp_path / "hub")
+    rename = serving_artifacts.atomic_rename_directory_noreplace
+
+    def owner_writable_rename(source: Path, destination: Path) -> None:
+        # macOS refuses to rename a directory that its owner cannot write.
+        if not source.stat().st_mode & stat.S_IWUSR:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), destination)
+        rename(source, destination)
+
+    monkeypatch.setattr(serving_artifacts, "atomic_rename_directory_noreplace", owner_writable_rename)
+
+    first = _materialize(declaration, repo_root, tmp_path / "materialized")
+    second = _materialize(declaration, repo_root, tmp_path / "materialized")
+
+    assert first.root == second.root
+    assert stat.S_IMODE(first.root.stat().st_mode) == 0o555
+    assert (first.root / "model.bin").read_bytes() == b"converted model bytes"
+    assert [path.name for path in first.root.parent.iterdir()] == [first.root.name]
 
 
 def test_portable_publish_requires_nonempty_source_and_absent_destination(tmp_path: Path) -> None:
