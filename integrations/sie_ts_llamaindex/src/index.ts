@@ -58,7 +58,7 @@ export interface SIEEmbeddingOptions {
   instruction?: string;
 
   /**
-   * Output dtype: "float32" (default), "float16", "int8", "binary".
+   * Output dtype: "float32" (default), "float16", "int8", "uint8", "binary", "ubinary".
    */
   outputDtype?: OutputDType;
 
