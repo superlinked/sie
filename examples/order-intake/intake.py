@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import os
 import re
 import sys
@@ -30,7 +31,7 @@ NER = "urchade/gliner_multi-v2.1"
 EMBED = "BAAI/bge-m3"
 RERANK = "Qwen/Qwen3-Reranker-0.6B"
 
-LABELS = ["product", "quantity"]
+LABELS = ["product"]
 RERANK_INSTRUCTION = "Given a line from a customer's shop order, find the catalog product it asks for"
 CANDIDATES = 5
 WAIT = {"provision_timeout_s": 600}  # the first call to an idle model can wait for capacity
@@ -47,14 +48,18 @@ UNITS = {
 }
 UNIT_OF = {word: unit for unit, words in UNITS.items() for word in words}
 SMALLER = {"g": ("kg", 1000), "ml": ("l", 1000)}
-NUMBER_WORDS = {
+ENGLISH_NUMBERS = {
     "half": 0.5, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
-    "nine": 9, "ten": 10, "twelve": 12, "ek": 1, "do": 2, "teen": 3, "char": 4, "paanch": 5, "das": 10,
+    "nine": 9, "ten": 10, "twelve": 12,
 }  # fmt: skip
+HINDI_NUMBERS = {"ek": 1, "do": 2, "teen": 3, "char": 4, "paanch": 5, "das": 10}
+NUMBER_WORDS = ENGLISH_NUMBERS | HINDI_NUMBERS
 _UNIT = "|".join(sorted(UNIT_OF, key=len, reverse=True))
-# Digits count alone. A number word counts only before a unit, so "bhej do" ("send it") is no quantity.
+# Digits and English number words count alone. A Hindi number word counts only before a unit,
+# because "do" is also "give": "bhej do" ("send it") is no quantity.
 QUANTITY = re.compile(
-    rf"(?<!\w)(?:(\d+(?:\.\d+)?)\s*({_UNIT})?|({'|'.join(NUMBER_WORDS)})\s+({_UNIT}))(?!\w)", re.IGNORECASE
+    rf"(?<!\w)(?:(\d+(?:\.\d+)?|{'|'.join(ENGLISH_NUMBERS)})\s*({_UNIT})?|({'|'.join(HINDI_NUMBERS)})\s+({_UNIT}))(?!\w)",
+    re.IGNORECASE,
 )
 # Commas, colons, line breaks, sentence ends, list markers and the word "and" in three languages.
 SEPARATORS = re.compile(r"[,;:\n]|(?<!\d)\.(?!\d)|\s(?:and|aur|और|மற்றும்|&|\+)\s", re.I)
@@ -65,8 +70,9 @@ def parse_quantity(text: str) -> tuple[float | None, str | None]:
     match = QUANTITY.search(text)
     if not match:
         return None, None
-    digits, unit, word, word_unit = match.groups()
-    value = float(digits) if digits else NUMBER_WORDS[word.lower()]
+    number, unit, word, word_unit = match.groups()
+    number = (number or word).lower()
+    value = NUMBER_WORDS[number] if number in NUMBER_WORDS else float(number)
     unit = unit or word_unit
     return value, UNIT_OF[unit.lower()] if unit else None
 
@@ -111,39 +117,41 @@ def read_message(client: SIEClient, ocr_client: SIEClient, kind: str, payload: s
     return "\n".join(entity["text"] for entity in result.get("entities", []))
 
 
-def pair(products: list[dict[str, Any]], quantities: list[dict[str, Any]]) -> list[dict[str, Any] | None]:
-    """The quantity of each product, each quantity used once.
+def pair(products: list[dict[str, Any]], quantities: list[re.Match]) -> list[re.Match | None]:
+    """The quantity of each product, each used once and never taken across another product.
 
     A quantity inside the product's own span comes first. Otherwise the segment's order decides:
-    in "2 kg sugar 4 kg onions" each product takes the nearest free quantity before it, and in
-    "sugar 2 kg onions 4 kg" the first free one after it.
+    in "2 kg sugar 4 kg onions" a product takes the nearest quantity between it and the product
+    before it, in "sugar 2 kg onions 4 kg" the nearest between it and the product after it. A
+    product with none there gets None, and its line goes to review.
     """
-    free = sorted(quantities, key=lambda q: q["start"])
-    paired: list[dict[str, Any] | None] = [None] * len(products)
+    paired: list[re.Match | None] = [None] * len(products)
+    free = list(quantities)
     for i, product in enumerate(products):
-        inside = [q for q in free if product["start"] <= q["start"] < product["end"]]
+        inside = [q for q in free if product["start"] <= q.start() < product["end"]]
         if inside:
             paired[i] = inside[0]
             free.remove(inside[0])
-    before = bool(free) and free[0]["start"] < min(p["start"] for p in products)
+    if not free:
+        return paired
+    before = free[0].start() < products[0]["start"]
     for i, product in enumerate(products):
-        if paired[i] is not None or not free:
+        if paired[i] is not None:
             continue
-        start = product["start"]
-        side = [q for q in free if (q["start"] < start if before else q["start"] >= start)]
-        # With nothing on the expected side, the nearest free quantity on the other side.
-        chosen = (side[-1] if before else side[0]) if side else min(free, key=lambda q: abs(q["start"] - start))
-        paired[i] = chosen
-        free.remove(chosen)
+        if before:
+            low, high = (products[i - 1]["end"] if i else 0), product["start"]
+        else:
+            low, high = product["end"], (products[i + 1]["start"] if i + 1 < len(products) else math.inf)
+        side = [q for q in free if low <= q.start() < high]
+        if side:
+            paired[i] = side[-1] if before else side[0]
+            free.remove(paired[i])
     return paired
 
 
-def read_quantity(part: str, start: int, products: list[dict[str, Any]]) -> tuple[float | None, str | None]:
-    """The value and unit written at `start`. A word after a bare number that is no product is a unit
+def read_quantity(part: str, match: re.Match, products: list[dict[str, Any]]) -> tuple[float | None, str | None]:
+    """The value and unit of a quantity. A word after a bare number that is no product is a unit
     this example does not know, such as "bags": it is returned as written, never as the catalog's."""
-    match = QUANTITY.search(part, start)
-    if not match:
-        return None, None
     value, unit = parse_quantity(match.group(0))
     if unit is None and (word := re.match(r"\s*([^\W\d]+)", part[match.end() :])):
         at = match.end() + word.start(1)
@@ -165,7 +173,8 @@ def mentions(client: SIEClient, parts: list[str]) -> tuple[list[dict[str, Any]],
             problems.append(str(exc))
             continue
         products = sorted((e for e in entities if e["label"] == "product"), key=lambda e: e["start"])
-        quantities = [e for e in entities if e["label"] == "quantity"]
+        # Quantities come from the parser, not GLiNER, so a number word GLiNER skips is still seen.
+        quantities = list(QUANTITY.finditer(part))
         if not products:
             # GLiNER found no product: a segment with a quantity is still an order line, and the
             # rest of the segment is the best guess at what it names. Its span is empty, so a word
@@ -173,12 +182,16 @@ def mentions(client: SIEClient, parts: list[str]) -> tuple[list[dict[str, Any]],
             rest = QUANTITY.sub("", part).strip()
             if parse_quantity(part)[0] is None or not rest:
                 continue
+            if len(quantities) > 1:
+                # One guessed product cannot hold several quantities: say so rather than drop them.
+                problems.append(f"no product found in {part!r}, which has {len(quantities)} quantities")
             products = [{"text": rest, "start": 0, "end": 0}]
-        for product, quantity in zip(products, pair(products, quantities), strict=True):
-            # Read from the quantity GLiNER found onwards: its span can stop before the unit.
-            value, unit = read_quantity(part, quantity["start"], products) if quantity else (None, None)
-            if not quantities and len(products) == 1:
-                value, unit = read_quantity(part, 0, products)
+        paired = pair(products, quantities)
+        if products[0]["end"]:  # a guessed product was already reported above
+            # A quantity no product took points at a product GLiNER missed: report it, do not drop it.
+            problems += [f"{q.group(0)!r} in {part!r} went to no product" for q in quantities if q not in paired]
+        for product, quantity in zip(products, paired, strict=True):
+            value, unit = read_quantity(part, quantity, products) if quantity else (None, None)
             # The reranker reads the whole segment, unless it names more than one product.
             query = part if len(products) == 1 else product["text"]
             found.append({"segment": part, "mention": product["text"], "query": query, "quantity": value, "unit": unit})

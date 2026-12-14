@@ -84,6 +84,7 @@ class ParsingTests(unittest.TestCase):
             "500 g tea leaves": (500, "g"),
             "Milk 6 L": (6, "l"),
             "ten kilos of wheat flour": (10, "kg"),
+            "one sugar": (1, None),
             "1.5 litre doodh": (1.5, "l"),
             "Also some tomatoes": (None, None),
             "kal subah tak bhej do": (None, None),  # "do" is a number word only before a unit
@@ -113,7 +114,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(client.models("extract"), [intake.NER])
         self.assertEqual(client.models("encode"), [intake.EMBED, intake.EMBED])
         self.assertEqual(client.models("score"), [intake.RERANK] * 3)
-        self.assertEqual(client.calls[0][3]["labels"], ["product", "quantity"])
+        self.assertEqual(client.calls[0][3]["labels"], ["product"])
         for _, _, candidates, kwargs in (call for call in client.calls if call[0] == "score"):
             self.assertEqual(len(candidates), intake.CANDIDATES)
             self.assertEqual(kwargs["instruction"], intake.RERANK_INSTRUCTION)
@@ -198,7 +199,22 @@ class ReviewFixTests(unittest.TestCase):
         expected = [("SUGAR", 2, "kg", None), ("ONION", 4, "kg", None)]
         self.assertEqual(self.lines("sugar 2 kg onions 4 kg", ("sugar", "onions")), expected)
         self.assertEqual(self.lines("2 kg sugar 4 kg onions", ("sugar", "onions")), expected)
-        self.assertEqual(self.lines("sugar 2 kg onions", ("sugar", "onions"))[1][1:3], (None, None))
+        self.assertEqual(
+            self.lines("one sugar 4 kg onions", ("sugar", "onions")), [("SUGAR", 1, "kg", None)] + expected[1:]
+        )
+        self.assertEqual(
+            self.lines("sugar one kg onions 4 kg", ("sugar", "onions")), [("SUGAR", 1, "kg", None)] + expected[1:]
+        )
+        # Without product spans, several quantities in one segment go to review, none is dropped quietly.
+        client = FakeClient()
+        order = intake.intake(client, client, "text", "one sugar 4 kg onions", min_score=0.5)
+        self.assertEqual(order["review"], ["no product found in 'one sugar 4 kg onions', which has 2 quantities"])
+        client = FakeClient(products=("sugar",))
+        order = intake.intake(client, client, "text", "2 kg sugar onions 4 kg", min_score=0.5)
+        self.assertEqual(order["review"], ["'4 kg' in '2 kg sugar onions 4 kg' went to no product"])
+        # A product with no quantity of its own is not filled from a neighbour.
+        for text in ("sugar 2 kg onions", "2 kg sugar onions 4 kg"):
+            self.assertEqual(self.lines(text, ("sugar", "onions"))[1][1:], (None, None, "no quantity given"), text)
 
     def test_an_unknown_unit_is_never_the_catalog_unit(self) -> None:
         review = "unit 'bags' not recognised"

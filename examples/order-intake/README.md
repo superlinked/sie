@@ -10,7 +10,7 @@ a unit and an amount, and marks the lines a person should check.
 |---|---|---|
 | Voice note to text | `openai/whisper-large-v3-turbo` | `extract` |
 | Photo to text | `lightonai/LightOnOCR-2-1B` | `extract` |
-| Product and quantity in each segment | `urchade/gliner_multi-v2.1` | `extract` |
+| Product in each segment | `urchade/gliner_multi-v2.1` | `extract` |
 | Catalog candidates | `BAAI/bge-m3` | `encode` |
 | Pick the product | `Qwen/Qwen3-Reranker-0.6B` | `score` |
 
@@ -19,7 +19,8 @@ All five are in SIE Serverless and in SIE's model configs.
 The text is cut at commas, line breaks, sentence ends and "and" in English,
 Hindi and Tamil. A segment with a number but no product tag still counts, and
 unit words are read in the three languages (`kilo`, `கிலோ`, `டஜன்` and others).
-Each quantity goes to one product only. A line goes to review when its score is
+Quantities are parsed, digits or number words, and each goes to the nearest
+product on its side, never across another product. A line goes to review when its score is
 below `--min-score`, when it has no quantity, when its unit is unknown (such as
 "bags", never read as the catalog's unit), or when its unit is not the one the
 catalog sells by. When SIE reports a failed item, the reason is listed under
@@ -78,12 +79,13 @@ Every item in the samples matched the right product, quantity and unit:
 | Tamil | toor dal 2 kg, groundnut oil 1 l, eggs 3 dozen | 762 |
 | English | tea 0.5 kg, eggs 2 dozen, onions 4 kg | 588 |
 
-Whisper wrote the voice note word for word. Matches scored 3.7 to 9.3. The
-photo's heading "Order list" (-3.4) and "Also some tomatoes if they are fresh"
-(no quantity) went to review. Of items the catalog does not sell, "2 packet
-biscuits" and "3 bars of soap" (-4.2) went to review, but "1 kg chana dal" was
-matched to toor dal at 3.5 and accepted. A near neighbour can pass the
-threshold, so keep a person on orders that matter.
+Whisper wrote the voice note word for word, and "Also some tomatoes if they are
+fresh" went to review with no quantity. An earlier run, when GLiNER was also
+asked for quantities, matched the same lines with scores from 3.7 to 9.3. In that
+run "2 packet biscuits" and "3 bars of soap", which the catalog does not sell,
+scored -4.2 and went to review, but "1 kg chana dal" was matched to toor dal at
+3.5 and accepted. A near neighbour can pass the threshold, so keep a person on
+orders that matter.
 
 An end-to-end run against SIE Serverless has not been recorded yet.
 
