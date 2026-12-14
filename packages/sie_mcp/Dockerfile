@@ -41,8 +41,9 @@ COPY --from=lock /constraints.txt /tmp/constraints.txt
 # the sie-sdk requirement so `pip install -e .` resolves without hitting PyPI.
 COPY packages/sie_sdk /tmp/sie_sdk
 
-# Copy sie-mcp files
-COPY packages/sie_mcp/pyproject.toml ./
+# Copy sie-mcp files. pyproject names README.md as the package description,
+# so the build needs it next to pyproject.toml.
+COPY packages/sie_mcp/pyproject.toml packages/sie_mcp/README.md ./
 COPY packages/sie_mcp/src src/
 
 # Create venv and install sie-sdk + sie-mcp (pulls mcp, starlette, uvicorn,

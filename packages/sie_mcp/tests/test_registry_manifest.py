@@ -84,3 +84,16 @@ def test_manifest_environment_runs_a_local_edge_on_the_api_key(monkeypatch: pyte
     assert cfg.allow_anonymous is True
     assert cfg.allowed_hosts == []
     assert cfg.sie_api_key == "placeholder"
+
+
+def test_image_build_has_the_readme_next_to_pyproject() -> None:
+    # The builder stage installs sie-mcp from its pyproject, which reads the readme.
+    copies = [
+        line.split()[1:-1]
+        for line in (_PACKAGE / "Dockerfile").read_text().splitlines()
+        if line.startswith("COPY ") and "packages/sie_mcp/pyproject.toml" in line and line.split()[-1] == "./"
+    ]
+    assert copies
+    for sources in copies:
+        assert f"packages/sie_mcp/{_PYPROJECT['readme']}" in sources
+
