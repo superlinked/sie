@@ -424,9 +424,9 @@ describe("SIEClient.streamChatCompletions", () => {
       choices: [{ index: 0, delta: {}, finish_reason: "stop" as const, logprobs: null }],
       error: {
         message: "prompt too long",
-        type: "context_length_exceeded",
+        type: "invalid_request_error",
         param: null,
-        code: "context_exceeded",
+        code: "context_length_exceeded",
       },
     };
     mockFetch.mockResolvedValueOnce(
@@ -449,8 +449,10 @@ describe("SIEClient.streamChatCompletions", () => {
     } catch (err) {
       expect(err).toBeInstanceOf(SIEStreamError);
       const streamErr = err as SIEStreamError;
-      expect(streamErr.code).toBe("context_exceeded");
-      expect(streamErr.errorType).toBe("context_length_exceeded");
+      // A chat stream sends OpenAI's type and code for a prompt over the
+      // context window.
+      expect(streamErr.code).toBe("context_length_exceeded");
+      expect(streamErr.errorType).toBe("invalid_request_error");
       expect(streamErr.message).toBe("prompt too long");
       expect(streamErr.param).toBeNull();
       // Pre-#3136 gateways omit request_id on chat error chunks; the SDK

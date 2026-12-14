@@ -338,9 +338,14 @@ export class ResourceExhaustedError extends ServerError {
  * gateway emitted an error envelope partway through generation.
  */
 export class SIEStreamError extends SIEError {
-  /** SIE-native error code (e.g. `context_exceeded`, `empty_model_output`, `cancelled`). */
+  /**
+   * Error code from the chunk. A chat or completion stream sends OpenAI's
+   * `context_length_exceeded` for a prompt over the context window and the SIE
+   * code otherwise (e.g. `empty_model_output`, `cancelled`). A native generate
+   * stream sends the SIE code (e.g. `context_exceeded`).
+   */
   readonly code: string | undefined;
-  /** OpenAI-style error type (e.g. `context_length_exceeded`, `server_error`). */
+  /** OpenAI-style error type (e.g. `invalid_request_error`, `server_error`). */
   readonly errorType: string | undefined;
   /** Offending field name when known. */
   readonly param: string | null | undefined;
