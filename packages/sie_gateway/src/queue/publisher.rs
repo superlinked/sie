@@ -730,7 +730,7 @@ where
     deserializer.deserialize_any(OptBytesVisitor)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkResult {
     #[serde(default)]
     pub work_item_id: String,
@@ -10755,5 +10755,25 @@ mod tests {
             }
         }
         assert_eq!(admitted_c, burst as usize);
+    }
+}
+
+#[cfg(test)]
+mod work_result_default_tests {
+    use super::WorkResult;
+
+    /// A composition builds a result with `..WorkResult::default()`. That
+    /// must be the result the wire decoder makes when a worker sends only
+    /// the one field it has to.
+    #[test]
+    fn the_default_is_what_the_decoder_fills_in() {
+        let decoded: WorkResult =
+            serde_json::from_value(serde_json::json!({ "request_id": "req-1" })).unwrap();
+        let built = WorkResult {
+            request_id: "req-1".to_string(),
+            ..WorkResult::default()
+        };
+        assert_eq!(format!("{built:?}"), format!("{decoded:?}"));
+        assert!(!built.success);
     }
 }
