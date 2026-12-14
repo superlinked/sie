@@ -97,3 +97,10 @@ def test_image_build_has_the_readme_next_to_pyproject() -> None:
     for sources in copies:
         assert f"packages/sie_mcp/{_PYPROJECT['readme']}" in sources
 
+
+def test_pypi_description_links_resolve_off_github() -> None:
+    # PyPI renders the readme without the repository, so a relative link breaks there.
+    readme = (_PACKAGE / _PYPROJECT["readme"]).read_text()
+    targets = re.findall(r"\]\(([^)\s]+)\)", readme)
+    assert targets
+    assert [target for target in targets if not target.startswith(("https://", "#"))] == []

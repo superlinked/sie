@@ -21,9 +21,9 @@ documents stays accurate deeper into a session and hits context compaction later
 effect is strongest for `docs_to_markdown` (near-lossless density win); the summarize
 and extract tools trade some information for even smaller context.
 
-![SIE MCP edge architecture: Claude connects over MCP to the sie-mcp edge in your VPC, which holds the cluster credential and calls the SIE gateway and GPU workers](docs/architecture.png)
+![SIE MCP edge architecture: Claude connects over MCP to the sie-mcp edge in your VPC, which holds the cluster credential and calls the SIE gateway and GPU workers](https://raw.githubusercontent.com/superlinked/sie/main/packages/sie_mcp/docs/architecture.png)
 
-> Editable source: [`docs/architecture.excalidraw`](docs/architecture.excalidraw), open at [excalidraw.com](https://excalidraw.com) or the VS Code / Obsidian Excalidraw plugin.
+> Editable source: [`docs/architecture.excalidraw`](https://github.com/superlinked/sie/blob/main/packages/sie_mcp/docs/architecture.excalidraw), open at [excalidraw.com](https://excalidraw.com) or the VS Code / Obsidian Excalidraw plugin.
 
 The package is two things:
 
