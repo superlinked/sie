@@ -15624,3 +15624,6 @@ mod worker_outcome_tests;
 
 #[cfg(test)]
 mod model_gate_tests;
+
+#[cfg(test)]
+mod governed_bundle_tests;
