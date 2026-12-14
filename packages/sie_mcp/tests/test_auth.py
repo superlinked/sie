@@ -52,7 +52,12 @@ def _cfg(**overrides: Any) -> MCPConfig:
 
 
 async def _run_middleware(
-    cfg: MCPConfig, *, path: str, headers: list[tuple[bytes, bytes]], server: tuple[str, int] | None = None
+    cfg: MCPConfig,
+    *,
+    path: str,
+    headers: list[tuple[bytes, bytes]],
+    server: tuple[str, int] | None = None,
+    client: tuple[str, int] | None = None,
 ):
     """Drive the ASGI auth gate over a stub app, returning (reached_app, start_message)."""
     reached: dict[str, Any] = {"app": False, "user_id": None}
@@ -74,6 +79,8 @@ async def _run_middleware(
     scope: dict[str, Any] = {"type": "http", "scheme": "https", "path": path, "headers": headers}
     if server is not None:
         scope["server"] = server
+    if client is not None:
+        scope["client"] = client
     await ConnectorSecretAuthMiddleware(_app, cfg)(scope, _receive, _send)
     start = next(m for m in sent if m["type"] == "http.response.start")
     return reached, start
@@ -292,14 +299,26 @@ async def test_valid_secret_reaches_app_with_identity() -> None:
 
 
 _BOUND = ("127.0.0.1", 8088)
+_LOCAL_CLIENT = ("127.0.0.1", 50000)
+_LAN_CLIENT = ("192.168.1.20", 50000)
 
 
-async def _anonymous(host: bytes | None, *, origin: bytes | None = None, server: Any = _BOUND, **overrides: Any):
+async def _anonymous(
+    host: bytes | None,
+    *,
+    origin: bytes | None = None,
+    server: Any = _BOUND,
+    client: Any = _LOCAL_CLIENT,
+    authorization: bytes | None = None,
+    **overrides: Any,
+):
     headers = [(b"host", host)] if host is not None else []
     if origin is not None:
         headers.append((b"origin", origin))
+    if authorization is not None:
+        headers.append((b"authorization", authorization))
     cfg = _cfg(allow_anonymous=True, **overrides)
-    return await _run_middleware(cfg, path="/mcp", headers=headers, server=server)
+    return await _run_middleware(cfg, path="/mcp", headers=headers, server=server, client=client)
 
 
 @pytest.mark.parametrize("host", [b"127.0.0.1:8088", b"localhost:8088", b"[::1]:8088", b"LOCALHOST:8088"])
@@ -368,13 +387,61 @@ async def test_explicit_allowed_hosts_win_over_the_loopback_default() -> None:
 async def test_loopback_default_does_not_apply_without_anonymous_access() -> None:
     cfg = _cfg(connector_secrets={"s3cret": "user-1"})
     headers = [(b"host", b"mcp.example.com"), (b"authorization", b"Bearer s3cret")]
-    reached, start = await _run_middleware(cfg, path="/mcp", headers=headers, server=_BOUND)
+    reached, start = await _run_middleware(cfg, path="/mcp", headers=headers, server=_BOUND, client=_LAN_CLIENT)
     assert start["status"] == 200
     assert reached["user_id"] == "user-1"
 
 
-async def test_health_stays_reachable_on_an_anonymous_edge() -> None:
-    cfg = _cfg(allow_anonymous=True)
-    reached, start = await _run_middleware(cfg, path="/healthz", headers=[(b"host", b"sie-mcp:8088")], server=_BOUND)
+async def test_mixed_mode_serves_a_valid_secret_on_a_public_host() -> None:
+    reached, start = await _anonymous(
+        b"mcp.example.com",
+        client=_LAN_CLIENT,
+        authorization=b"Bearer s3cret",
+        connector_secrets={"s3cret": "user-1"},
+    )
     assert start["status"] == 200
-    assert reached["app"] is True
+    assert reached["user_id"] == "user-1"
+
+
+async def test_mixed_mode_limits_the_anonymous_fallback_to_loopback() -> None:
+    reached, start = await _anonymous(b"mcp.example.com", connector_secrets={"s3cret": "user-1"})
+    assert start["status"] == 421
+    assert reached["app"] is False
+
+
+async def test_mixed_mode_rejects_a_wrong_secret_before_the_loopback_check() -> None:
+    reached, start = await _anonymous(
+        b"127.0.0.1:8088", authorization=b"Bearer wrong", connector_secrets={"s3cret": "user-1"}
+    )
+    assert start["status"] == 401
+    assert reached["app"] is False
+
+
+async def test_a_token_on_an_edge_without_secrets_is_still_anonymous() -> None:
+    # Without connector secrets every token authenticates as anonymous, so it must
+    # not lift the loopback limit.
+    reached, start = await _anonymous(b"evil.example", authorization=b"Bearer anything")
+    assert start["status"] == 421
+    assert reached["app"] is False
+
+
+@pytest.mark.parametrize("client", [("127.0.0.1", 1), ("127.8.9.10", 1), ("::1", 1), ("::ffff:127.0.0.1", 1)])
+async def test_anonymous_edge_admits_a_loopback_client(client: tuple[str, int]) -> None:
+    _reached, start = await _anonymous(b"localhost:8088", client=client)
+    assert start["status"] == 200
+
+
+@pytest.mark.parametrize(
+    "client", [_LAN_CLIENT, ("10.0.0.5", 1), ("::ffff:192.168.1.20", 1), ("fe80::1", 1), ("testclient", 1), None]
+)
+async def test_anonymous_edge_refuses_a_client_off_this_machine(client: Any) -> None:
+    # A non-browser client can send any Host, so the peer address decides.
+    reached, start = await _anonymous(b"localhost:8088", client=client)
+    assert start["status"] == 403
+    assert reached["app"] is False
+
+
+async def test_explicit_allowed_hosts_lift_the_client_address_limit() -> None:
+    reached, start = await _anonymous(b"mcp.example.com", client=_LAN_CLIENT, allowed_hosts=["mcp.example.com"])
+    assert start["status"] == 200
+    assert reached["user_id"] == "anonymous"

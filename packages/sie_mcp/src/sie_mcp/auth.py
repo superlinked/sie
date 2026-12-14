@@ -10,7 +10,7 @@ streaming MCP responses.
 """
 
 import re
-from ipaddress import IPv6Address
+from ipaddress import IPv6Address, ip_address
 from typing import Any
 
 from starlette.datastructures import Headers
@@ -103,14 +103,31 @@ def _origin_is_loopback_at(origin: str, bound_port: int) -> bool:
     return _is_loopback_at(hostname, port, default_port=443 if scheme == "https" else 80, bound_port=bound_port)
 
 
-def loopback_rejection(scope: Scope, headers: Headers) -> Response | None:
-    """Keep DNS-rebinding protection on for an anonymous edge with no ``SIE_MCP_ALLOWED_HOSTS``.
+def _client_is_loopback(scope: Scope) -> bool:
+    client = scope.get("client")
+    if not client:
+        return False
+    try:
+        address = ip_address(client[0])
+    except ValueError:
+        return False
+    if isinstance(address, IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return address.is_loopback
 
-    Such an edge spends the server-side ``SIE_API_KEY`` for any caller, so a web page
-    must not reach it by rebinding a hostname to loopback or by posting cross-origin.
-    The ``Host`` (and the ``Origin``, when sent) must name a loopback host at the
-    port the server is bound to. The status codes match FastMCP's own check.
+
+def loopback_rejection(scope: Scope, headers: Headers) -> Response | None:
+    """Serve an anonymous request only to this machine when ``SIE_MCP_ALLOWED_HOSTS`` is empty.
+
+    Such a request spends the server-side ``SIE_API_KEY``, so it must come from a
+    loopback address (``cli serve`` binds every interface by default), and a web page
+    must not reach the edge by rebinding a hostname to loopback or by posting
+    cross-origin. The ``Host`` (and the ``Origin``, when sent) must name a loopback
+    host at the port the server is bound to. Host and Origin failures use FastMCP's
+    status codes.
     """
+    if not _client_is_loopback(scope):
+        return Response("Anonymous access is limited to this machine", status_code=403)
     # ASGI ``server`` is the bound ``(host, port)``. A Unix socket has no port.
     _host, bound_port = scope.get("server") or (None, None)
     parsed = _split_host_port((headers.get("host") or "").lower())
@@ -185,12 +202,6 @@ class ConnectorSecretAuthMiddleware:
             return
 
         headers = Headers(scope=scope)
-        if self._config.allow_anonymous and not self._config.allowed_hosts:
-            rejection = loopback_rejection(scope, headers)
-            if rejection is not None:
-                await rejection(scope, receive, send)
-                return
-
         token = bearer_token(headers.get("authorization"))
         identity = authenticate(self._config, token)
         if identity is None:
@@ -201,6 +212,15 @@ class ConnectorSecretAuthMiddleware:
             )
             await response(scope, receive, send)
             return
+
+        # A valid connector secret is not limited; an anonymous caller is, unless an
+        # explicit SIE_MCP_ALLOWED_HOSTS list makes FastMCP's own check the limit.
+        secret_holder = token is not None and token in self._config.connector_secrets
+        if not secret_holder and not self._config.allowed_hosts:
+            rejection = loopback_rejection(scope, headers)
+            if rejection is not None:
+                await rejection(scope, receive, send)
+                return
 
         state: dict[str, Any] = dict(scope.get("state") or {})
         state["user_id"] = identity
