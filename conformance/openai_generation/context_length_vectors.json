@@ -3,7 +3,7 @@
     "An input over the model's context window as the gateway's OpenAI-compatible routes answer it, and how the SIE SDKs classify that answer.",
     "`source` is `worker` for a worker's terminal error on /v1/chat/completions or /v1/completions (`code` is the worker code, `param` the worker's parameter when it names one), and `item` for one input the worker refused on /v1/embeddings, /v1/moderations or /v1/audio/transcriptions (`code` is the item's code, `param` its input).",
     "A worker's `context_exceeded` that names `max_new_tokens` is the output cap, not an input over the context window, and is answered as an invalid request on `max_tokens`.",
-    "The body has OpenAI's type and code. `X-SIE-Error-Code` has the SIE code, which the SDKs read before the body. `sdk.code` is the code an SDK error carries, and `sdk.input_too_long` says whether it is an InputTooLongError."
+    "The body has OpenAI's type and code. `X-SIE-Error-Code` has the SIE code, which the SDKs read before the body. A streamed chat or completion error has the same type, code and param, with the SIE code as `error.sie_code` when it differs from `code`. `sdk.code` is the code an SDK error carries, and `sdk.input_too_long` says whether it is an InputTooLongError."
   ],
   "cases": [
     {

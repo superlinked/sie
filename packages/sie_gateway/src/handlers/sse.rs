@@ -1695,20 +1695,26 @@ fn build_generate_chunk_event(chunk: &ChunkEnvelope, terminal_extras: &[(String,
 
 /// A worker error as a stream chunk carries it. An OpenAI-compatible chunk
 /// (`include_openai_type`) has OpenAI's type and, for an input over the
-/// context window or the output cap, OpenAI's code and parameter. The
-/// SIE-native chunk keeps the SIE code and the worker's parameter.
+/// context window or the output cap, OpenAI's code and parameter, with the
+/// SIE code as `sie_code`. The SIE-native chunk keeps the SIE code and the
+/// worker's parameter.
 fn worker_error_value(error: &ChunkError, include_openai_type: bool) -> Value {
     let code = error.client_safe_code();
     let mut object = serde_json::Map::new();
     object.insert("message".to_string(), json!(error.client_safe_message()));
-    let (code, param) = if include_openai_type {
+    let (sent_code, param) = if include_openai_type {
         object.insert("type".to_string(), json!(worker_error_openai_type(code)));
         worker_error_openai_code_and_param(code, error.client_safe_param())
     } else {
         (code, error.client_safe_param())
     };
     object.insert("param".to_string(), json!(param));
-    object.insert("code".to_string(), json!(code));
+    object.insert("code".to_string(), json!(sent_code));
+    // A stream has no `X-SIE-Error-Code` header to keep the SIE code when the
+    // OpenAI code replaces it, so it travels in the error object.
+    if sent_code != code {
+        object.insert("sie_code".to_string(), json!(code));
+    }
     if let Some(retry_after_s) = error.validated_retry_after_s() {
         object.insert("retry_after_s".to_string(), json!(retry_after_s));
     }
@@ -3142,6 +3148,56 @@ mod tests {
         let generate = build_generate_chunk_event(&chunk, &[]);
         assert_eq!(generate["error"]["code"], "context_exceeded");
         assert_eq!(generate["error"]["param"], "max_new_tokens");
+    }
+
+    #[test]
+    fn test_streamed_compat_errors_carry_the_sie_code_when_the_code_changes() {
+        // (worker code, worker param, OpenAI `code`, `sie_code` on the
+        // OpenAI-compatible chunks). The native chunk never carries one.
+        let rows: [(&str, Option<&str>, &str, Option<&str>); 5] = [
+            (
+                "context_exceeded",
+                None,
+                "context_length_exceeded",
+                Some("context_exceeded"),
+            ),
+            (
+                "INPUT_TOO_LONG",
+                None,
+                "context_length_exceeded",
+                Some("INPUT_TOO_LONG"),
+            ),
+            (
+                "context_exceeded",
+                Some("max_new_tokens"),
+                "invalid_request",
+                Some("context_exceeded"),
+            ),
+            ("RESOURCE_EXHAUSTED", None, "RESOURCE_EXHAUSTED", None),
+            ("a private worker code", None, "inference_error", None),
+        ];
+        for (code, param, openai_code, sie_code) in rows {
+            let mut chunk = _terminal_chunk("error", None);
+            chunk.error = Some(ChunkError {
+                code: code.to_string(),
+                message: "refused".to_string(),
+                param: param.map(str::to_string),
+                retry_after_s: None,
+                reason: None,
+            });
+            let chat = build_chat_chunk_event("chatcmpl-1", 0, "m", &chunk, false, false);
+            let completion = build_text_completion_chunk_event("cmpl-1", 0, "m", &chunk);
+            for (route, value) in [("chat", &chat), ("completion", &completion)] {
+                assert_eq!(value["error"]["code"], openai_code, "{route} {code}");
+                assert_eq!(
+                    value["error"].get("sie_code").and_then(Value::as_str),
+                    sie_code,
+                    "{route} {code}"
+                );
+            }
+            let generate = build_generate_chunk_event(&chunk, &[]);
+            assert_eq!(generate["error"].get("sie_code"), None, "generate {code}");
+        }
     }
 
     #[test]
