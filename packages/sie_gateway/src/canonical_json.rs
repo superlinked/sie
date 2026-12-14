@@ -43,6 +43,31 @@ pub fn to_sorted_string(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
+
+    /// The bytes every runtime hashes for `bundle_config_hash`. The Python
+    /// encoder (`sie_sdk.canonical_json`) asserts the same vectors.
+    #[test]
+    fn shared_canonical_json_vectors_match_text_and_digest() {
+        let vectors: Value = serde_json::from_str(include_str!(
+            "../../../conformance/bundle_config_hash/canonical_json_vectors.json"
+        ))
+        .expect("valid shared canonical JSON vectors");
+        let cases = vectors["cases"].as_array().expect("cases array");
+        assert!(!cases.is_empty());
+        for case in cases {
+            let name = case["name"].as_str().expect("case name");
+            let canonical = to_sorted_string(&case["items"]);
+            assert_eq!(
+                canonical,
+                case["canonical"].as_str().expect("canonical text"),
+                "{name}"
+            );
+            let digest = Sha256::digest(canonical.as_bytes());
+            let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+            assert_eq!(hex, case["sha256"].as_str().expect("sha256"), "{name}");
+        }
+    }
 
     #[test]
     fn sorted_orders_keys_recursively_and_keeps_array_order() {
