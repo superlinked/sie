@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import math
 import re
 import threading
@@ -7,7 +8,7 @@ from itertools import pairwise
 from typing import Any
 
 import pytest
-from sie_mcp import offload
+from sie_mcp import jobs, offload
 
 # GLiNER's default word splitter (punctuation marks are words too), and how many
 # of those words the default GLiNER models read from each text before silently
@@ -218,6 +219,22 @@ async def test_extract_entities_rejects_bad_input(content: str, labels: list[str
         await offload.extract_entities(_FakeOffloadClient(), content=content, labels=labels)
 
 
+def test_assign_pages_maps_each_start_offset_to_its_page() -> None:
+    spans = [{"page": 1, "start": 0, "end": 5}, {"page": 2, "start": 7, "end": 7}, {"page": 3, "start": 9, "end": 20}]
+    entities: list[dict[str, Any]] = [
+        {"text": "a", "start": 0},
+        {"text": "b", "start": 4},
+        {"text": "gap", "start": 6},
+        {"text": "c", "start": 9},
+        {"text": "d", "start": 19},
+        {"text": "no offset"},
+    ]
+
+    offload.assign_pages(entities, spans)
+
+    assert [entity.get("page") for entity in entities] == [1, 1, 1, 3, 3, None]
+
+
 class _WindowAwareClient:
     """Mimics GLiNER on every text it is sent: returns each known phrase found in the
     first ``_GLINER_MAX_WORDS`` words, with start/end relative to that text. Like the
@@ -289,6 +306,54 @@ async def test_extract_entities_chunks_large_content_and_shifts_offsets() -> Non
     assert len(matches) == 1
     assert matches[0]["start"] == abs_start
     assert matches[0]["end"] == abs_start + len(phrase)
+
+
+class _ScannedDocumentClient(_WindowAwareClient):
+    """VL-OCR returns one page of text per image item; GLiNER behaves as ``_WindowAwareClient``."""
+
+    def __init__(self, pages: list[str], phrases: list[tuple[str, str]]) -> None:
+        super().__init__(phrases)
+        self.pages = pages
+
+    async def extract(self, model: str, items: Any, **kwargs: Any) -> Any:
+        if isinstance(items, list) and items and "images" in items[0]:
+            return [{"entities": [{"text": page, "label": "mineru_text", "score": 1.0}]} for page in self.pages]
+        return await super().extract(model, items, **kwargs)
+
+
+async def test_extract_entities_gives_the_page_of_each_entity_in_a_scanned_pdf(make_pdf: Any) -> None:
+    pages = [
+        _FILLER * 30 + "Acme Corporation signed.",
+        _FILLER * 30 + "Globex Inc paid.",
+        _FILLER * 30 + "Acme Corporation renewed.",
+    ]
+    client = _ScannedDocumentClient(pages, [("Acme Corporation", "organization"), ("Globex Inc", "organization")])
+    document = await jobs.docs_to_markdown(
+        client, document_base64=base64.b64encode(make_pdf(3)).decode(), filename="scan.pdf", engine="vl-ocr"
+    )
+
+    result = await offload.extract_entities(
+        client,
+        content=document["markdown"],
+        labels=["organization"],
+        model="gliner",
+        page_spans=document["metadata"]["page_spans"],
+    )
+
+    assert len(client.windows_seen) > 1  # windowed, so offsets were shifted back
+    assert [(entity["text"], entity["page"]) for entity in result["entities"]] == [
+        ("Acme Corporation", 1),
+        ("Globex Inc", 2),
+        ("Acme Corporation", 3),
+    ]
+
+
+async def test_extract_entities_without_page_spans_adds_no_page() -> None:
+    client = _WindowAwareClient([("Acme Corporation", "organization")])
+
+    result = await offload.extract_entities(client, content="Acme Corporation signed.", labels=["org"], model="gliner")
+
+    assert "page" not in result["entities"][0]
 
 
 async def test_extract_entities_dedupes_phrase_in_window_overlap() -> None:
