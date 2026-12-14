@@ -7,6 +7,7 @@ tests fail rather than skip without it.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import datetime
 import enum
@@ -16,14 +17,15 @@ import math
 import random
 import time
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 
 import meteorjson
 import pytest
 import yaml
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
-from sie_config import json_codec
+from sie_config import config_api, json_codec
 from sie_config.config_api import router as config_router
 from sie_config.config_store import ConfigStore
 from sie_config.model_registry import ModelRegistry
@@ -180,15 +182,29 @@ def test_a_hundred_thousand_deep_document_is_refused_before_parsing(
         json_codec.loads(document)
 
 
+def _escaped_quote_body(size: int) -> bytes:
+    """An unterminated string of escaped quotes, then one bracket past the depth limit."""
+    return b'"' + b'\\"' * ((size - 1 - 1025) // 2) + b"[" * 1025
+
+
+def _fastest_refusal_seconds(document: bytes) -> float:
+    timings = []
+    for _ in range(3):
+        started = time.perf_counter()
+        with pytest.raises(json.JSONDecodeError):
+            json_codec.loads(document)
+        timings.append(time.perf_counter() - started)
+    return min(timings)
+
+
 def test_depth_pre_scan_is_linear_on_an_unterminated_string_of_escaped_quotes() -> None:
-    # A backtracking string pattern takes minutes on this body.
-    document = b'"' + b'\\"' * ((1 << 20) // 2 - 1024) + b"[" * 1025
-    assert len(document) <= 1 << 20
-    _assert_parity(document)
-    started = time.perf_counter()
-    with pytest.raises(json.JSONDecodeError):
-        json_codec.loads(document)
-    assert time.perf_counter() - started < 0.25
+    # A backtracking string pattern is quadratic here: 4x the bytes took about
+    # 10x the time at 16 KB, and minutes at 1 MiB. Linear is 4x.
+    small, large = _escaped_quote_body(256 << 10), _escaped_quote_body(1 << 20)
+    assert len(large) <= 1 << 20
+    _assert_parity(large)
+    ratio = _fastest_refusal_seconds(large) / _fastest_refusal_seconds(small)
+    assert ratio < 8, ratio
 
 
 def test_recursion_error_from_the_parser_becomes_a_decode_error(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -452,15 +468,133 @@ def test_put_replaces_a_stored_config_that_holds_nan(tmp_path: Path) -> None:
     assert response.json()["replaced"] is True
 
 
-def test_export_skips_and_logs_a_model_that_holds_nan(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    client = _client(
-        tmp_path,
-        {"org__bad": _model_yaml("org/bad", ".nan"), "org__good": _model_yaml("org/good", "0.5")},
-    )
+def test_export_writes_null_for_a_filesystem_config_that_holds_nan(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    counted: list[None] = []
+    monkeypatch.setattr(config_api.sie_metrics, "record_export_non_finite", lambda: counted.append(None))
+    bad = _model_yaml("org/bad", ".nan").replace("temperature: .nan", "temperature: .nan\n        scale: -.inf")
+    client = _client(tmp_path, {"org__bad": bad, "org__good": _model_yaml("org/good", "0.5")})
 
-    with caplog.at_level(logging.ERROR, logger="sie_config.config_api"):
+    with caplog.at_level(logging.WARNING, logger="sie_config.config_api"):
         response = client.get("/v1/configs/export")
 
     assert response.status_code == 200
-    assert [model["model_id"] for model in response.json()["models"]] == ["org/good"]
-    assert "Export skips model org/bad: profiles.default.adapter_options.runtime.temperature" in caplog.text
+    models = {model["model_id"]: model for model in response.json()["models"]}
+    assert set(models) == {"org/bad", "org/good"}
+    runtime = models["org/bad"]["model_config"]["profiles"]["default"]["adapter_options"]["runtime"]
+    assert runtime == {"temperature": None, "scale": None}
+    assert b'"temperature":null' in response.content
+    warnings = [record for record in caplog.records if "org/bad" in record.getMessage()]
+    assert len(warnings) == 1
+    assert warnings[0].levelno == logging.WARNING
+    assert len(counted) == 1
+
+
+def test_export_writes_null_for_a_stored_config_that_holds_nan(tmp_path: Path) -> None:
+    client = _client(tmp_path, {"org__model": _model_yaml("org/model", "0.5")})
+    ConfigStore(str(tmp_path / "store")).write_model("org/model", _model_yaml("org/model", ".inf"))
+
+    response = client.get("/v1/configs/export")
+
+    assert response.status_code == 200
+    (model,) = response.json()["models"]
+    assert model["model_config"]["profiles"]["default"]["adapter_options"]["runtime"]["temperature"] is None
+    assert "temperature: .inf" in model["raw_yaml"]
+
+
+@pytest.mark.parametrize(
+    ("key", "path"),
+    [("1", "profiles.default.adapter_options.runtime.1"), ("true", "profiles.default.adapter_options.runtime.True")],
+)
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_write_refuses_a_non_string_yaml_key_with_422_naming_the_path(
+    tmp_path: Path, method: str, key: str, path: str
+) -> None:
+    client = _client(tmp_path)
+    body = _model_yaml("org/model", "0.5").replace("temperature: 0.5", f"{key}: 0.5")
+    if method == "POST":
+        response = client.post("/v1/configs/models", content=body)
+    else:
+        response = client.put("/v1/configs/models/org/model", content=body)
+
+    assert response.status_code == 422
+    assert response.json()["detail"]["details"][0]["field"] == path
+
+
+def test_first_non_str_key_names_the_path() -> None:
+    assert json_codec.first_non_str_key({"a": [{"b": {2: "x"}}]}) == "a[0].b.2"
+    assert json_codec.first_non_str_key({None: 1}) == "None"
+    assert json_codec.first_non_str_key({"a": {"b": 1}}) is None
+
+
+def test_non_finite_as_null_copies_with_none() -> None:
+    value = {"a": [1.0, math.nan, (math.inf,)], "b": "nan"}
+    assert json_codec.non_finite_as_null(value) == {"a": [1.0, None, [None]], "b": "nan"}
+    assert math.isnan(value["a"][1])
+
+
+def _chunks(total: int, size: int = 64 << 10) -> Iterator[bytes]:
+    sent = 0
+    while sent < total:
+        chunk = b"a" * min(size, total - sent)
+        sent += len(chunk)
+        yield chunk
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("POST", "/v1/configs/resolve"),
+        ("POST", "/v1/configs/models"),
+        ("PUT", "/v1/configs/models/org/model"),
+        ("PUT", "/v1/configs/aliases/my-alias"),
+    ],
+)
+def test_a_chunked_body_over_the_limit_gets_413(tmp_path: Path, method: str, path: str) -> None:
+    response = _client(tmp_path).request(method, path, content=_chunks((1 << 20) + 1))
+
+    assert response.status_code == 413
+    assert response.json()["detail"]["error"] == "payload_too_large"
+
+
+def _request(chunks: list[bytes], headers: list[tuple[bytes, bytes]]) -> tuple[Request, list[int]]:
+    """A request whose body arrives in ``chunks``, counting each receive."""
+    received: list[int] = []
+
+    async def receive() -> dict[str, object]:
+        index = len(received)
+        received.append(index)
+        if index < len(chunks):
+            return {"type": "http.request", "body": chunks[index], "more_body": index + 1 < len(chunks)}
+        return {"type": "http.disconnect"}
+
+    scope = {"type": "http", "method": "POST", "path": "/", "headers": headers, "query_string": b""}
+    return Request(scope, receive), received
+
+
+def test_capped_read_refuses_a_declared_length_over_the_limit_before_reading() -> None:
+    request, received = _request([b"x" * 10], [(b"content-length", b"2000000")])
+
+    with pytest.raises(HTTPException) as refused:
+        asyncio.run(config_api._read_capped_body(request, 1 << 20, "too large"))
+
+    assert refused.value.status_code == 413
+    assert received == []
+
+
+def test_capped_read_stops_when_a_body_outgrows_a_false_content_length() -> None:
+    chunks = [b"x" * (256 << 10)] * 8
+    request, received = _request(chunks, [(b"content-length", b"10")])
+
+    with pytest.raises(HTTPException) as refused:
+        asyncio.run(config_api._read_capped_body(request, 1 << 20, "too large"))
+
+    assert refused.value.status_code == 413
+    assert len(received) == 5
+
+
+def test_capped_read_returns_a_body_within_the_limit() -> None:
+    request, _received = _request([b'{"model":', b'"x"}'], [])
+
+    assert asyncio.run(config_api._read_capped_body(request, 1 << 20, "too large")) == b'{"model":"x"}'

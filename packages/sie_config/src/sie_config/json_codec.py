@@ -16,8 +16,10 @@ Every refusal raises ``json.JSONDecodeError``.
 NaN and infinities with ``ValueError``, so a non-finite value fails in
 sie-config instead of in a consumer such as the gateway, and object keys that
 are not ``str`` with ``TypeError``, as meteorjson does, so ``{1: a, "1": b}``
-cannot become two equal keys. ``first_non_finite`` finds the NaN or infinity
-that YAML (``.nan``, ``.inf``) can carry into a config before it gets there. Enums are written by
+cannot become two equal keys. YAML can carry both into a config (``.nan``,
+``.inf``, ``1:``): ``first_non_finite`` and ``first_non_str_key`` find them
+before they get here, and ``non_finite_as_null`` writes NaN and infinities as
+``null``, as meteorjson did, where a stored config must still be served. Enums are written by
 value, dates and times in ISO 8601, UUIDs as strings and dataclasses as
 objects, as meteorjson writes them.
 """
@@ -163,6 +165,36 @@ def first_non_finite(value: object) -> str | None:
             joined = f"{path}{step}" if step.startswith("[") or not path else f"{path}.{step}"
             pending.append((joined, child))
     return None
+
+
+def first_non_str_key(value: object) -> str | None:
+    """The dotted path of the first mapping key that is not a ``str``, or None."""
+    pending: list[tuple[str, object]] = [("", value)]
+    seen: set[int] = set()
+    while pending:
+        path, item = pending.pop()
+        if not isinstance(item, dict | list | tuple) or id(item) in seen:
+            continue
+        seen.add(id(item))
+        if isinstance(item, dict):
+            for key in item:
+                if type(key) is not str:
+                    return f"{path}.{key!r}" if path else repr(key)
+        for step, child in reversed(_children(item)):
+            joined = f"{path}{step}" if step.startswith("[") or not path else f"{path}.{step}"
+            pending.append((joined, child))
+    return None
+
+
+def non_finite_as_null(value: Any) -> Any:
+    """A copy of ``value`` with every NaN and infinity replaced by None."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {key: non_finite_as_null(child) for key, child in value.items()}
+    if isinstance(value, list | tuple):
+        return [non_finite_as_null(child) for child in value]
+    return value
 
 
 def _refuse_non_str_keys(value: object) -> None:

@@ -71,3 +71,8 @@ def update_models_gauge(api_count: int, filesystem_count: int) -> None:
     """Publish the complete model-source snapshot."""
     managed_metrics().set_models(source="api", count=api_count)
     managed_metrics().set_models(source="filesystem", count=filesystem_count)
+
+
+def record_export_non_finite() -> None:
+    """Record one exported model whose non-finite values were written as null."""
+    managed_metrics().record_export_non_finite()

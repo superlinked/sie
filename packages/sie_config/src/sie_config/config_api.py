@@ -378,17 +378,39 @@ def _validate_model_id(model_id: str) -> None:
         )
 
 
-def _reject_non_finite_values(config: dict[str, Any]) -> None:
-    """Reject with 422 a config holding a YAML ``.nan`` or ``.inf``, which JSON cannot carry."""
-    path = json_codec.first_non_finite(config)
-    if path is not None:
-        raise HTTPException(
-            status_code=422,
-            detail={
-                "error": "validation_error",
-                "details": [{"field": path, "message": f"'{path}' is not a finite number"}],
-            },
-        )
+async def _read_capped_body(request: Request, limit: int, message: str) -> bytes:
+    """Read the request body, answering 413 as soon as it is known to exceed ``limit`` bytes.
+
+    A declared ``Content-Length`` over the limit is refused before any read. A
+    chunked body, or one longer than it declared, is refused once the bytes
+    received pass the limit, so the service never buffers more than that.
+    """
+    too_large = HTTPException(status_code=413, detail={"error": "payload_too_large", "message": message})
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > limit:
+        raise too_large
+    received = bytearray()
+    async for chunk in request.stream():
+        received += chunk
+        if len(received) > limit:
+            raise too_large
+    return bytes(received)
+
+
+def _reject_values_json_cannot_carry(config: dict[str, Any]) -> None:
+    """Reject with 422 a config holding a YAML ``.nan``, ``.inf`` or non-string key, naming where."""
+    for path, problem in (
+        (json_codec.first_non_finite(config), "is not a finite number"),
+        (json_codec.first_non_str_key(config), "is a mapping key that is not a string"),
+    ):
+        if path is not None:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "validation_error",
+                    "details": [{"field": path, "message": f"'{path}' {problem}"}],
+                },
+            )
 
 
 def _reject_worker_schema_errors(config: dict[str, Any]) -> None:
@@ -662,15 +684,9 @@ async def add_model(request: Request) -> Response:
         )
 
     # Parse YAML body
-    body = await request.body()
-    if len(body) > _MAX_CONFIG_BODY_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail={
-                "error": "payload_too_large",
-                "message": f"Config body exceeds {_MAX_CONFIG_BODY_BYTES} bytes limit.",
-            },
-        )
+    body = await _read_capped_body(
+        request, _MAX_CONFIG_BODY_BYTES, f"Config body exceeds {_MAX_CONFIG_BODY_BYTES} bytes limit."
+    )
 
     # Idempotency-Key support (checked after body read for payload hash).
     # The wait/replay/claim dance is shared with PUT via _idempotency_claim:
@@ -719,8 +735,8 @@ async def add_model(request: Request) -> Response:
                 status_code=400,
                 detail={"error": "parse_error", "message": "Expected YAML mapping at top level"},
             )
+        _reject_values_json_cannot_carry(config)
         _reject_worker_schema_errors(config)
-        _reject_non_finite_values(config)
 
         # Validate model ID before touching the registry
         model_id = config.get("sie_id", "")
@@ -1121,15 +1137,9 @@ async def replace_model(request: Request, model_id: str) -> Response:
             detail={"error": "nats_unavailable", "message": "NATS not connected -- cannot distribute config changes."},
         )
 
-    body = await request.body()
-    if len(body) > _MAX_CONFIG_BODY_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail={
-                "error": "payload_too_large",
-                "message": f"Config body exceeds {_MAX_CONFIG_BODY_BYTES} bytes limit.",
-            },
-        )
+    body = await _read_capped_body(
+        request, _MAX_CONFIG_BODY_BYTES, f"Config body exceeds {_MAX_CONFIG_BODY_BYTES} bytes limit."
+    )
 
     idempotency_key = request.headers.get("Idempotency-Key")
     # Fold the request TARGET (method + model path) into the fingerprint: the
@@ -1176,8 +1186,8 @@ async def replace_model(request: Request, model_id: str) -> Response:
                 status_code=400,
                 detail={"error": "parse_error", "message": "Expected YAML mapping at top level"},
             )
+        _reject_values_json_cannot_carry(config)
         _reject_worker_schema_errors(config)
-        _reject_non_finite_values(config)
 
         body_sie_id = config.get("sie_id")
         if body_sie_id and body_sie_id != model_id:
@@ -1835,12 +1845,7 @@ async def _audited_alias_write(request: Request, alias: str, event: str, write: 
 
 async def _put_alias(request: Request, alias: str) -> Response:
     normalized = _normalize_alias(alias)
-    body = await request.body()
-    if len(body) > _MAX_ALIAS_BODY_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail={"error": "payload_too_large", "message": f"Alias body exceeds {_MAX_ALIAS_BODY_BYTES} bytes."},
-        )
+    body = await _read_capped_body(request, _MAX_ALIAS_BODY_BYTES, f"Alias body exceeds {_MAX_ALIAS_BODY_BYTES} bytes.")
     try:
         parsed = yaml.safe_load(body.decode()) if body else None
     except (yaml.YAMLError, UnicodeDecodeError) as e:
@@ -1878,15 +1883,9 @@ async def resolve_config(request: Request) -> Response:
     _check_read_auth(request)
     model_registry = _require_model_registry(request)
 
-    body = await request.body()
-    if len(body) > _MAX_CONFIG_BODY_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail={
-                "error": "payload_too_large",
-                "message": f"Resolve body exceeds {_MAX_CONFIG_BODY_BYTES} bytes limit.",
-            },
-        )
+    body = await _read_capped_body(
+        request, _MAX_CONFIG_BODY_BYTES, f"Resolve body exceeds {_MAX_CONFIG_BODY_BYTES} bytes limit."
+    )
     try:
         data = json_codec.loads(body) if body else {}
     except json.JSONDecodeError as e:
@@ -2142,13 +2141,15 @@ async def export_snapshot(request: Request) -> Response:
 
             non_finite = json_codec.first_non_finite(model_config)
             if non_finite is not None:
-                # JSON cannot carry it. Leave this model out rather than fail the export.
-                logger.error(
-                    "Export skips model %s: %s is not a finite number",
+                # Intake refuses these now, but an older stored or filesystem
+                # config may hold one. Export it as null, as meteorjson wrote it.
+                logger.warning(
+                    "Export writes null for non-finite values in model %s, first at %s",
                     model_name,
                     non_finite,
                 )
-                continue
+                sie_metrics.record_export_non_finite()
+                model_config = json_codec.non_finite_as_null(model_config)
             models.append(
                 {
                     "model_id": model_name,
