@@ -76,9 +76,10 @@ DEFAULT_MAX_DOCUMENT_BYTES = 50 * 1024 * 1024
 # rendered to images. Override via SIE_MCP_MAX_IMAGE_BYTES.
 DEFAULT_MAX_IMAGE_BYTES = 20 * 1024 * 1024
 
-# Provisional VL-OCR default for scanned and complex pages. Pin MinerU2.5-Pro
-# here as the demo default; deployments can override it through configuration.
-DEFAULT_VLOCR_MODEL = "opendatalab/MinerU2.5-Pro-2604-1.2B"
+# VL-OCR default for scanned and complex pages. SIE Serverless keeps GLM-OCR
+# loaded, so the first scanned page does not wait for a model to start. A
+# cluster that serves another VL-OCR model sets SIE_MCP_VLOCR_MODEL.
+DEFAULT_VLOCR_MODEL = "zai-org/GLM-OCR"
 
 # GLiNER models for extract_entities / redact_pii. Env-overridable (SIE_MCP_EXTRACT_MODEL
 # / SIE_MCP_PII_MODEL) for parity with the docling/generation model knobs, so a cluster
