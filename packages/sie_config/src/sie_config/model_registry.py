@@ -444,6 +444,38 @@ def _mapping(value: object) -> dict[str, Any]:
     return cast("dict[str, Any]", value) if isinstance(value, dict) else {}
 
 
+def _profile_adapter_options(config: dict[str, Any], profile_name: str) -> dict[str, Any]:
+    resolved = _resolved_profile_hash_config(config.get("profiles") or {}, profile_name)
+    return _mapping(_mapping(resolved).get("adapter_options"))
+
+
+def _lora_source(config: dict[str, Any], profile: str, name: str) -> str | None:
+    options = _profile_adapter_options(config, profile)
+    ref = _mapping(_mapping(options.get("loadtime")).get("lora_paths")).get(name)
+    source = ref.get("id") if isinstance(ref, dict) else ref
+    return source if isinstance(source, str) else None
+
+
+def redirects_generation_lora(current: dict[str, Any], replacement: dict[str, Any], profile: str, name: str) -> bool:
+    """Protect the served name carried by generation requests admitted before replacement."""
+    generate = _mapping(current.get("tasks")).get("generate")
+    if generate is None:
+        return False
+    source = _lora_source(current, profile, name)
+    if source is None:
+        return False
+    if _lora_source(replacement, profile, name) != source:
+        return True
+    profiles = _mapping(current.get("profiles"))
+    if profile != "default" and any(_mapping(item).get("grammar_profile") == profile for item in profiles.values()):
+        return False
+    scoped = _mapping(profiles.get(profile)).get("grammar_profile") if profile != "default" else None
+    grammar = scoped or _mapping(generate).get("grammar_profile")
+    if not isinstance(grammar, str) or grammar == profile or _lora_source(current, grammar, name) != source:
+        return False
+    return _lora_source(replacement, grammar, name) not in (None, source)
+
+
 def selectable_loras(config: dict[str, Any], profile_name: str) -> set[str]:
     """The names by which a request may select a LoRA of one profile, ``extends`` applied.
 
@@ -451,8 +483,7 @@ def selectable_loras(config: dict[str, Any], profile_name: str) -> set[str]:
     operations also take its id, from ``lora_paths`` or ``runtime.lora_id``. The gateway sends them
     the id, so a LoRA whose id is the served name of another one cannot be selected.
     """
-    resolved = _resolved_profile_hash_config(config.get("profiles") or {}, profile_name)
-    options = _mapping(_mapping(resolved).get("adapter_options"))
+    options = _profile_adapter_options(config, profile_name)
     paths = _mapping(options.get("loadtime")).get("lora_paths")
     names: list[object] = list(_mapping(paths))
     if _mapping(config.get("tasks")).get("generate") is not None:

@@ -478,3 +478,39 @@ def test_a_model_keeps_the_lora_an_alias_selects(lora_client: TestClient) -> Non
         assert dropped[lora].json()["detail"]["aliases"] == alias
     assert deleted.status_code == 409
     assert deleted.json()["detail"]["aliases"] == ["a", "b"]
+
+
+@pytest.mark.parametrize(
+    ("target", "changed_profile"),
+    [
+        ("acme/policy?lora=v8", "default"),
+        ("acme/policy:same?lora=v8", "default"),
+        ("acme/policy?lora=v8", "grammar"),
+        ("acme/policy:same?lora=v8", "scoped"),
+    ],
+)
+def test_replacement_cannot_redirect_a_generation_alias(
+    lora_client: TestClient, target: str, changed_profile: str
+) -> None:
+    path = "/v1/configs/models/acme/policy"
+    config = yaml.safe_load(
+        _lora_model(tasks={"generate": {"context_length": 1024, "max_output_tokens": 16, "grammar_profile": "grammar"}})
+    )
+    profiles = config["profiles"]
+    profiles["grammar"] = {"extends": "default"}
+    profiles["same"]["grammar_profile"] = "scoped"
+    profiles["scoped"] = {"extends": "default"}
+    assert lora_client.put(path, content=yaml.safe_dump(config)).status_code == 200
+    assert lora_client.put("/v1/configs/aliases/public", json={"target": target}).status_code == 200
+
+    paths = profiles["default"]["adapter_options"]["loadtime"]["lora_paths"]
+    paths["v7"] = "acme/new-v7"
+    assert lora_client.put(path, content=yaml.safe_dump(config)).status_code == 200
+    before = _epoch(lora_client)
+    profiles[changed_profile]["adapter_options"] = {"loadtime": {"lora_paths": {**paths, "v8": "acme/other"}}}
+    response = lora_client.put(path, content=yaml.safe_dump(config))
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["error"] == "model_aliased"
+    assert response.json()["detail"]["aliases"] == ["public"]
+    assert _epoch(lora_client) == before

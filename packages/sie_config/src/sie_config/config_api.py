@@ -26,6 +26,7 @@ from sie_config.model_registry import (
     ModelRegistry,
     ProfileConflictError,
     parse_model_spec,
+    redirects_generation_lora,
     selectable_loras,
     undeclared_upstreams,
     validate_routing_config,
@@ -1460,7 +1461,10 @@ async def replace_model(request: Request, model_id: str) -> Response:
                 ) from e
             written_profiles = config.get("profiles") or {}
             _reject_undeclared_upstreams(config["sie_id"], written_profiles, written_profiles)
-            broken_aliases = _aliases_broken_by_replacement(model_registry, aliases, model_id, config)
+            existing_full = model_registry.get_full_config(model_id)
+            broken_aliases = _aliases_broken_by_replacement(
+                model_registry, aliases, model_id, existing_full or {}, config
+            )
             if broken_aliases:
                 raise HTTPException(
                     status_code=409,
@@ -1468,14 +1472,13 @@ async def replace_model(request: Request, model_id: str) -> Response:
                         "error": "model_aliased",
                         "model_id": model_id,
                         "aliases": broken_aliases,
-                        "message": "The replacement drops profiles or LoRAs these aliases target; move them first.",
+                        "message": "The replacement removes a targeted profile or changes its LoRA. Move the aliases first.",
                     },
                 )
 
             # Unchanged-content no-op: compare the incoming config against the
             # registry's current merged config. Equal => no epoch bump, no
             # publish (a re-sync of an already-current catalog stays quiet).
-            existing_full = model_registry.get_full_config(model_id)
             changed = existing_full is None or _canonical_config_for_compare(
                 existing_full
             ) != _canonical_config_for_compare(config)
@@ -1899,9 +1902,13 @@ def _aliases_targeting(model_registry: ModelRegistry, aliases: dict[str, str], m
 
 
 def _aliases_broken_by_replacement(
-    model_registry: ModelRegistry, aliases: dict[str, str], model_id: str, config: dict[str, Any]
+    model_registry: ModelRegistry,
+    aliases: dict[str, str],
+    model_id: str,
+    current: dict[str, Any],
+    config: dict[str, Any],
 ) -> list[str]:
-    """Aliases that target a profile of ``model_id``, or a LoRA of it, that ``config`` no longer declares.
+    """Aliases that would lose their profile or LoRA or select a different generation LoRA.
 
     A bare ``model_id`` target routes through the ``default`` profile.
     """
@@ -1916,7 +1923,13 @@ def _aliases_broken_by_replacement(
             profile = "default" if "default" in profile_names else None
         else:
             profile = declared.get(_alias_profile(model_registry, model_id, name) or "")
-        if profile is None or (lora is not None and lora not in selectable_loras(config, profile)):
+        if profile is None or (
+            lora is not None
+            and (
+                lora not in selectable_loras(config, profile)
+                or redirects_generation_lora(current, config, profile, lora)
+            )
+        ):
             broken.append(alias)
     return sorted(broken)
 
