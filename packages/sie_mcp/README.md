@@ -430,6 +430,17 @@ or `421`, so neither another machine nor a web page can use the edge to spend
 `SIE_MCP_ALLOWED_HOSTS` lifts this limit and opens the anonymous edge to whoever
 reaches those hosts, such as clients of a published container port or a proxy.
 
+An anonymous edge refuses with `403` any request that carries `Forwarded`,
+`X-Forwarded-For`, `X-Forwarded-Host` or `X-Real-IP`. A proxy on the same machine
+connects from loopback, so its clients would otherwise count as local, and a proxy
+that sends none of these headers cannot be told apart. An edge behind a proxy
+needs `SIE_MCP_ALLOWED_HOSTS`, and a connector secret if it is reachable beyond
+this machine.
+
+The OAuth and metadata routes (`/.well-known/...`, `/register`, `/authorize`,
+`/token`) and `/healthz` are exempt from these checks. On an anonymous edge they
+grant nothing beyond anonymous access.
+
 `/healthz` works but tools fail usually means the edge cannot call the SIE
 cluster. Check `SIE_BASE_URL`, `SIE_API_KEY`, and cluster worker availability.
 

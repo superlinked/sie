@@ -310,9 +310,11 @@ async def _anonymous(
     server: Any = _BOUND,
     client: Any = _LOCAL_CLIENT,
     authorization: bytes | None = None,
+    extra_headers: tuple[tuple[bytes, bytes], ...] = (),
     **overrides: Any,
 ):
     headers = [(b"host", host)] if host is not None else []
+    headers.extend(extra_headers)
     if origin is not None:
         headers.append((b"origin", origin))
     if authorization is not None:
@@ -445,3 +447,33 @@ async def test_explicit_allowed_hosts_lift_the_client_address_limit() -> None:
     reached, start = await _anonymous(b"mcp.example.com", client=_LAN_CLIENT, allowed_hosts=["mcp.example.com"])
     assert start["status"] == 200
     assert reached["user_id"] == "anonymous"
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        (b"x-forwarded-for", b"127.0.0.1"),
+        (b"x-forwarded-host", b"localhost:8088"),
+        (b"forwarded", b"for=127.0.0.1"),
+        (b"x-real-ip", b"127.0.0.1"),
+        (b"x-forwarded-for", b"203.0.113.9, 127.0.0.1"),
+    ],
+)
+async def test_anonymous_edge_refuses_a_proxied_request(header: tuple[bytes, bytes]) -> None:
+    # A same-host proxy connects from loopback, and uvicorn's proxy headers support
+    # can rewrite the client address, so a forwarded request is not this machine's.
+    reached, start = await _anonymous(b"127.0.0.1:8088", extra_headers=(header,))
+    assert start["status"] == 403
+    assert reached["app"] is False
+
+
+async def test_proxy_headers_do_not_limit_a_valid_secret() -> None:
+    reached, start = await _anonymous(
+        b"mcp.example.com",
+        client=_LAN_CLIENT,
+        authorization=b"Bearer s3cret",
+        extra_headers=((b"x-forwarded-for", b"203.0.113.9"),),
+        connector_secrets={"s3cret": "user-1"},
+    )
+    assert start["status"] == 200
+    assert reached["user_id"] == "user-1"

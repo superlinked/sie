@@ -37,6 +37,11 @@ _EXEMPT_PATHS = frozenset(
 
 _LOOPBACK_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "[::1]"})
 
+# A request a proxy forwarded did not start on this machine, and uvicorn's proxy
+# headers support can rewrite the client address from these, so the anonymous
+# loopback default refuses them outright.
+_PROXY_HEADERS = ("forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip")
+
 _MAX_PORT = 65535
 
 # RFC 9110 s7.2: a Host header is "uri-host [ ':' port ]" and carries no userinfo,
@@ -126,7 +131,7 @@ def loopback_rejection(scope: Scope, headers: Headers) -> Response | None:
     host at the port the server is bound to. Host and Origin failures use FastMCP's
     status codes.
     """
-    if not _client_is_loopback(scope):
+    if not _client_is_loopback(scope) or any(name in headers for name in _PROXY_HEADERS):
         return Response("Anonymous access is limited to this machine", status_code=403)
     # ASGI ``server`` is the bound ``(host, port)``. A Unix socket has no port.
     _host, bound_port = scope.get("server") or (None, None)
@@ -138,6 +143,9 @@ def loopback_rejection(scope: Scope, headers: Headers) -> Response | None:
         or not _is_loopback_at(*parsed, default_port=default_port, bound_port=bound_port)
     ):
         return Response("Invalid Host header", status_code=421)
+    # A no-cors GET from a page sends no Origin and passes here. The stateless FastMCP
+    # transport requires no session id for it and opens an empty SSE stream: no tool
+    # runs, SIE_API_KEY is not used, and the page cannot read the opaque response.
     origin = headers.get("origin")
     if origin is not None and not _origin_is_loopback_at(origin, bound_port):
         return Response("Invalid Origin header", status_code=403)
