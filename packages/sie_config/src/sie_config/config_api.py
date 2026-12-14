@@ -1462,19 +1462,6 @@ async def replace_model(request: Request, model_id: str) -> Response:
             written_profiles = config.get("profiles") or {}
             _reject_undeclared_upstreams(config["sie_id"], written_profiles, written_profiles)
             existing_full = model_registry.get_full_config(model_id)
-            broken_aliases = _aliases_broken_by_replacement(
-                model_registry, aliases, model_id, existing_full or {}, config
-            )
-            if broken_aliases:
-                raise HTTPException(
-                    status_code=409,
-                    detail={
-                        "error": "model_aliased",
-                        "model_id": model_id,
-                        "aliases": broken_aliases,
-                        "message": "The replacement removes a targeted profile or changes its LoRA. Move the aliases first.",
-                    },
-                )
 
             # Unchanged-content no-op: compare the incoming config against the
             # registry's current merged config. Equal => no epoch bump, no
@@ -1487,6 +1474,19 @@ async def replace_model(request: Request, model_id: str) -> Response:
             epoch = 0
             config_yaml = ""
             if changed:
+                broken_aliases = _aliases_broken_by_replacement(
+                    model_registry, aliases, model_id, existing_full or {}, config
+                )
+                if broken_aliases:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "error": "model_aliased",
+                            "model_id": model_id,
+                            "aliases": broken_aliases,
+                            "message": "The replacement may remove or redirect an alias target. Move the aliases first.",
+                        },
+                    )
                 # The registry takes this config as it is, sie_id included.
                 config_yaml = _stored_yaml(config)
                 # Persist FIRST (disk is source of truth on restart), then mutate.
@@ -1684,7 +1684,8 @@ async def delete_model(request: Request, model_id: str) -> Response:
         write_lock = _get_write_lock(request.app.state)
         async with write_lock:
             aliases = await _current_aliases(model_registry, config_store)
-            aliased_by = sorted(_aliases_targeting(model_registry, aliases, model_id))
+            targets = _alias_catalog_models(model_registry, aliases)
+            aliased_by = sorted(alias for alias, owner in targets.items() if owner.lower() == model_id.lower())
             if aliased_by:
                 raise HTTPException(
                     status_code=409,
@@ -1874,16 +1875,15 @@ def _split_alias_target(target: str) -> tuple[str, str | None]:
     return spec, lora if separator else None
 
 
-def _aliases_targeting(model_registry: ModelRegistry, aliases: dict[str, str], model_id: str) -> dict[str, str]:
-    """Aliases whose target names ``model_id`` or one of its profiles."""
+def _alias_catalog_models(model_registry: ModelRegistry, aliases: dict[str, str]) -> dict[str, str]:
+    """Map each alias to the catalog model that owns its serving route."""
     found = {}
     for alias, target in aliases.items():
         try:
             _bundle, model_name = parse_model_spec(_split_alias_target(target)[0])
         except ValueError:
             continue
-        if model_registry.get_catalog_model_name(model_name).lower() == model_id.lower():
-            found[alias] = target
+        found[alias] = model_registry.get_catalog_model_name(model_name)
     return found
 
 
@@ -1894,15 +1894,22 @@ def _aliases_broken_by_replacement(
     current: dict[str, Any],
     config: dict[str, Any],
 ) -> list[str]:
-    """Aliases that would lose their profile or LoRA or select a different generation LoRA.
+    """Aliases that would lose their route or select a different generation LoRA.
 
     A bare ``model_id`` target routes through the ``default`` profile.
+    Gateway deltas rebuild every route under ``model_id:``, including
+    independent catalog entries sharing that prefix.
     """
     profile_names = [str(name) for name in (config.get("profiles") or {})]
     declared = {name.lower(): name for name in profile_names}
     broken = []
-    for alias, target in _aliases_targeting(model_registry, aliases, model_id).items():
-        spec, lora = _split_alias_target(target)
+    for alias, owner in _alias_catalog_models(model_registry, aliases).items():
+        if owner.lower().startswith(f"{model_id.lower()}:"):
+            broken.append(alias)
+            continue
+        if owner.lower() != model_id.lower():
+            continue
+        spec, lora = _split_alias_target(aliases[alias])
         name = parse_model_spec(spec)[1]
         if name.lower() == model_id.lower():
             # The bare id routes only through the profile named exactly `default`.

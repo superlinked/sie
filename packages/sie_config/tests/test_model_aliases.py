@@ -284,6 +284,27 @@ def test_a_model_id_with_a_colon_is_not_a_profile_of_its_prefix(root: Path, suff
     assert client.delete(f"/v1/configs/models/{target}").status_code == 409
 
 
+@pytest.mark.parametrize("suffix", ["fast", "v1"])
+def test_a_parent_delta_cannot_displace_an_independent_alias_route(root: Path, suffix: str) -> None:
+    client = _client(root)
+    parent = yaml.safe_load(_model_yaml("acme/base"))
+    parent["profiles"]["fast"] = {"extends": "default"}
+    target = f"acme/base:{suffix}"
+    assert client.put("/v1/configs/models/acme/base", content=yaml.safe_dump(parent)).status_code == 200
+    assert client.put(f"/v1/configs/models/{target}", content=_model_yaml(target)).status_code == 200
+    assert client.put("/v1/configs/aliases/pinned", json={"target": target}).status_code == 200
+    epoch = _epoch(client)
+
+    refused = client.put("/v1/configs/models/acme/base", content=_model_yaml("acme/base"))
+
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["error"] == "model_aliased"
+    assert refused.json()["detail"]["aliases"] == ["pinned"]
+    assert _epoch(client) == epoch
+    assert client.delete("/v1/configs/aliases/pinned").status_code == 200
+    assert client.put("/v1/configs/models/acme/base", content=_model_yaml("acme/base")).json()["replaced"] is True
+
+
 def test_a_replacement_cannot_drop_the_default_profile_of_a_bare_alias_target(root: Path) -> None:
     client = _client(root)
     client.put("/v1/configs/aliases/acme/classifier", json={"target": "acme/classifier-v2"})
