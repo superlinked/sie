@@ -20,7 +20,13 @@ import sie_sdk.client
 import sie_sdk.client.async_
 import sie_sdk.client.sync
 from sie_sdk import SIEAsyncClient, SIEClient
-from sie_sdk.client._shared import safe_label, transport_failure_message
+from sie_sdk.client._shared import (
+    modal_continuation_path,
+    request_matches_base_url_origin,
+    safe_label,
+    transport_failure_message,
+    websocket_matches_base_url_origin,
+)
 from sie_sdk.client.errors import SIEConnectionError, SIEError
 
 BASE = "http://gateway.test"
@@ -209,6 +215,33 @@ def test_a_rejected_base_url_shows_only_its_scheme_host_and_port(
     assert "\n" not in message
     for secret in ("u:p", "u%3A", "admin", "12345", "fake", "token"):
         assert secret not in printed
+
+
+# Server-supplied URLs that urlsplit refuses with a ValueError quoting the netloc.
+_UNPARSABLE_SERVER_URLS = [
+    "http://u:fake\uff20secret@gateway.test/v1?__modal_attempt_token=t",
+    "http://u:fake\u2100secret@gateway.test/v1?__modal_attempt_token=t",
+    "http://[::1/v1?__modal_attempt_token=t",
+]
+
+
+class _Redirect:
+    status_code = 303
+    content = b""
+    text = ""
+
+    def __init__(self, location: str) -> None:
+        self.headers = {"Location": location}
+
+    def json(self) -> Any:
+        return None
+
+
+@pytest.mark.parametrize("url", _UNPARSABLE_SERVER_URLS)
+def test_an_unparsable_server_url_is_refused_without_raising(url: str) -> None:
+    assert request_matches_base_url_origin(BASE, url) is False
+    assert modal_continuation_path(BASE, _Redirect(url)) is None
+    assert websocket_matches_base_url_origin(BASE, url.replace("http://", "ws://", 1)) is False
 
 
 def test_a_label_loses_c0_c1_and_unicode_line_separators() -> None:

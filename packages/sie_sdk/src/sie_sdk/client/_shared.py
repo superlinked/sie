@@ -296,7 +296,12 @@ def request_matches_base_url_origin(base_url: str, request_url: str) -> bool:
     base_origin = _http_origin(base_url)
     if base_origin is None:
         return False
-    resolved = urljoin(f"{base_url.rstrip('/')}/", request_url)
+    try:
+        resolved = urljoin(f"{base_url.rstrip('/')}/", request_url)
+    except ValueError:
+        # A server-supplied URL whose netloc NFKC normalization changes, or a
+        # malformed IPv6 host. The parser's message quotes the netloc.
+        return False
     return _http_origin(resolved) == base_origin
 
 
@@ -318,7 +323,10 @@ def modal_continuation_path(base_url: str, response: _HttpResponse) -> str | Non
     if any(ord(char) < 0x20 or ord(char) == 0x7F for char in location):
         return None
 
-    resolved = urljoin(f"{base_url.rstrip('/')}/", location)
+    try:
+        resolved = urljoin(f"{base_url.rstrip('/')}/", location)
+    except ValueError:
+        return None
     if not request_matches_base_url_origin(base_url, resolved):
         return None
     try:
@@ -336,7 +344,10 @@ def modal_continuation_path(base_url: str, response: _HttpResponse) -> str | Non
 
 def websocket_matches_base_url_origin(base_url: str, websocket_url: str) -> bool:
     """Whether a ws(s) URL is the WebSocket counterpart of ``base_url``'s origin."""
-    parsed = urlsplit(websocket_url)
+    try:
+        parsed = urlsplit(websocket_url)
+    except ValueError:
+        return False
     if parsed.scheme not in {"ws", "wss"}:
         return False
     http_scheme = "https" if parsed.scheme == "wss" else "http"
