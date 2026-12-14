@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import json
 import logging
 import os
 import re
@@ -11,10 +12,10 @@ from collections import OrderedDict
 from datetime import UTC, datetime
 from typing import Any
 
-import meteorjson
 import yaml
 from fastapi import APIRouter, HTTPException, Request, Response
 
+from sie_config import json_codec
 from sie_config import metrics as sie_metrics
 from sie_config.config_store import ConfigStore
 from sie_config.model_registry import (
@@ -296,7 +297,7 @@ async def _idempotency_claim(
             if waited_in_flight is not None:
                 return (
                     Response(
-                        content=meteorjson.dumps(
+                        content=json_codec.dumps(
                             {
                                 "error": "idempotent_replay_evicted",
                                 "idempotency_key": idempotency_key,
@@ -352,7 +353,7 @@ def _emit_audit_log(
         body_bytes=body_bytes,
         latency_ms=latency_ms,
     )
-    audit_logger.info(meteorjson.dumps(entry.to_dict()).decode())
+    audit_logger.info(json_codec.dumps(entry.to_dict()).decode())
 
 
 def _validate_model_id(model_id: str) -> None:
@@ -1009,7 +1010,7 @@ async def add_model(request: Request) -> Response:
             "router_id": router_id,
         }
 
-        response_json = meteorjson.dumps(response_body).decode()
+        response_json = json_codec.dumps(response_body).decode()
 
         if idempotency_key and idem is not None:
             await _await_committed(idem.lock.acquire())
@@ -1067,7 +1068,7 @@ def _canonical_config_for_compare(config: dict[str, Any]) -> Any:
     order / whitespace compare equal — the PUT no-op gate must not churn the
     epoch just because the serializer reordered a mapping.
     """
-    return meteorjson.dumps(config, option=meteorjson.OPT_SORT_KEYS)
+    return json_codec.dumps(config, sort_keys=True)
 
 
 @router.put("/models/{model_id:path}")
@@ -1301,7 +1302,7 @@ async def replace_model(request: Request, model_id: str) -> Response:
             "warnings": warnings,
             "router_id": router_id,
         }
-        response_json = meteorjson.dumps(response_body).decode()
+        response_json = json_codec.dumps(response_body).decode()
         status_code = 200
 
         if idempotency_key and idem is not None and owner_in_flight is not None:
@@ -1490,7 +1491,7 @@ async def delete_model(request: Request, model_id: str) -> Response:
             "epoch": epoch,
             "distribution": "epoch_export",
         }
-        response_json = meteorjson.dumps(response_body).decode()
+        response_json = json_codec.dumps(response_body).decode()
         status_code = 200
 
         if idempotency_key and idem is not None and owner_in_flight is not None:
@@ -1781,7 +1782,7 @@ async def _write_alias(request: Request, alias: str, target: str | None, *, even
         latency_ms=round((time.monotonic() - start_time) * 1000, 2),
         body_bytes=body_bytes,
     )
-    return Response(content=meteorjson.dumps(response_body), status_code=200, media_type="application/json")
+    return Response(content=json_codec.dumps(response_body), status_code=200, media_type="application/json")
 
 
 @router.put("/aliases/{alias:path}")
@@ -1860,8 +1861,8 @@ async def resolve_config(request: Request) -> Response:
 
     body = await request.body()
     try:
-        data = meteorjson.loads(body) if body else {}
-    except (meteorjson.JSONDecodeError, UnicodeDecodeError) as e:
+        data = json_codec.loads(body) if body else {}
+    except json.JSONDecodeError as e:
         raise HTTPException(
             status_code=400,
             detail={"error": "parse_error", "message": f"Invalid JSON: {e}"},
@@ -1916,7 +1917,7 @@ async def resolve_config(request: Request) -> Response:
     }
 
     return Response(
-        content=meteorjson.dumps(result),
+        content=json_codec.dumps(result),
         status_code=200,
         media_type="application/json",
     )
@@ -2142,4 +2143,4 @@ async def export_snapshot(request: Request) -> Response:
         "models": models,
         "model_aliases": model_aliases,
     }
-    return Response(content=meteorjson.dumps(snapshot), media_type="application/json")
+    return Response(content=json_codec.dumps(snapshot), media_type="application/json")

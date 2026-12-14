@@ -1,0 +1,336 @@
+"""sie-config's stdlib JSON accepts and refuses exactly what meteorjson does.
+
+Every parity test runs both parsers on the same document. meteorjson is a
+dependency of sie-config while its bundle hash writer still uses it, so these
+tests fail rather than skip without it.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import datetime
+import enum
+import json
+import math
+import random
+import uuid
+from pathlib import Path
+
+import meteorjson
+import pytest
+import yaml
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sie_config import json_codec
+from sie_config.config_api import router as config_router
+from sie_config.model_registry import ModelRegistry
+
+_DEPTH_LIMIT = 1024
+
+
+def _outcome(parse: object, document: bytes | str) -> tuple[str, str]:
+    try:
+        value = parse(document)  # type: ignore[operator]
+    except json.JSONDecodeError:
+        return ("refused", "")
+    return ("accepted", repr(value))
+
+
+def _meteorjson_outcome(document: bytes | str) -> tuple[str, str]:
+    try:
+        value = meteorjson.loads(document)
+    except meteorjson.JSONDecodeError:
+        return ("refused", "")
+    return ("accepted", repr(value))
+
+
+def _assert_parity(document: bytes | str) -> None:
+    assert _outcome(json_codec.loads, document) == _meteorjson_outcome(document), document[:80]
+
+
+# Each case pins what meteorjson does today; the comment says which way.
+_PARITY_CASES: list[bytes | str] = [
+    # Integers: 64-bit signed and unsigned stay int, beyond that a float.
+    b"9223372036854775807",
+    b"9223372036854775808",
+    b"18446744073709551615",
+    b"18446744073709551616",
+    b"-9223372036854775808",
+    b"-9223372036854775809",
+    b"99999999999999999999",
+    b"100000000000000000000",
+    b"-0",
+    b"1" + b"0" * 308,
+    # Refused: a number that overflows a double.
+    b"1" + b"0" * 309,
+    b"-1" + b"0" * 309,
+    b"1" + b"0" * 5000,
+    b"1e308",
+    b"1e309",
+    b"-1e400",
+    b"1e-400",
+    b"1E2",
+    b"-0.0",
+    # Refused: non-finite constants.
+    b"NaN",
+    b"Infinity",
+    b"-Infinity",
+    b"[1,NaN]",
+    b'{"a":Infinity}',
+    # Surrogates: an escaped pair is accepted, a lone or reversed one refused.
+    b'"\\ud83d\\ude00"',
+    b'"\\ud800"',
+    b'"\\udc00"',
+    b'"\\ud800\\ud800"',
+    b'"\\ude00\\ud83d"',
+    b'"\\ud83dx"',
+    b'{"\\ud800":1}',
+    b'["ok",["\\udfff"]]',
+    b'"\\\\ud800"',
+    "\ud800",
+    '"\ud800"',
+    '"caf\xe9"',
+    # Byte order mark and invalid UTF-8: refused.
+    b"\xef\xbb\xbf{}",
+    "\ufeff{}",
+    b'"\xc3"',
+    b"\xff",
+    b'"\xed\xa0\x80"',
+    # Refused: UTF-16 and UTF-32, which json.loads detects and decodes.
+    "[1]".encode("utf-16"),
+    "[1]".encode("utf-16-le"),
+    "[1]".encode("utf-32"),
+    # Control characters: refused raw inside a string, DEL accepted.
+    b'"a\x01b"',
+    b'"a\x1fb"',
+    b'"a\x7fb"',
+    b'"\\u0001"',
+    # Grammar.
+    b" \t\n\r1 \t\n\r",
+    b"1\x0c",
+    b"\x00",
+    b"",
+    b" ",
+    b"01",
+    b"1.",
+    b".5",
+    b"+1",
+    b"-",
+    b"1e",
+    b'"\\x"',
+    b'"\\u12"',
+    b"[1 2]",
+    b"[1,]",
+    b'{"a":1,}',
+    b'{"a" 1}',
+    b"{1:2}",
+    b"{'a':1}",
+    b"tru",
+    b"true false",
+    b'{"a":1,"a":2}',
+    b'"\\/"',
+    b'"\xe2\x80\xa8"',
+]
+
+
+@pytest.mark.parametrize("document", _PARITY_CASES)
+def test_accepts_and_refuses_what_meteorjson_does(document: bytes | str) -> None:
+    _assert_parity(document)
+
+
+@pytest.mark.parametrize("container", ["array", "object", "mixed"])
+def test_depth_limit_matches_meteorjson(container: str) -> None:
+    def nested(depth: int) -> bytes:
+        if container == "array":
+            return b"[" * depth + b"]" * depth
+        if container == "object":
+            return b'{"a":' * (depth - 1) + b"{}" + b"}" * (depth - 1)
+        pairs = depth // 2
+        return b'[{"a":' * pairs + (b"[]" if depth % 2 else b"1") + b"}]" * pairs
+
+    for depth in (_DEPTH_LIMIT - 1, _DEPTH_LIMIT, _DEPTH_LIMIT + 1):
+        _assert_parity(nested(depth))
+    assert json_codec.loads(nested(_DEPTH_LIMIT)) is not None
+    with pytest.raises(json.JSONDecodeError):
+        json_codec.loads(nested(_DEPTH_LIMIT + 1))
+
+
+def test_brackets_inside_strings_do_not_count_toward_depth() -> None:
+    document = b'["' + b"[{" * 2000 + b'\\"[",' + b"[" * 3 + b"]" * 3 + b"]"
+    _assert_parity(document)
+    assert json_codec.loads(document)[0].startswith("[{")
+
+
+@pytest.mark.parametrize("opening", [b"[", b'{"a":', b'[{"a":'])
+def test_a_hundred_thousand_deep_document_is_refused_without_recursion(opening: bytes) -> None:
+    document = opening * 100_000
+    _assert_parity(document)
+    with pytest.raises(json.JSONDecodeError, match="depth limit exceeded"):
+        json_codec.loads(document)
+
+
+def test_recursion_error_from_the_parser_becomes_a_decode_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Exploding:
+        def decode(self, _text: str) -> object:
+            raise RecursionError
+
+    monkeypatch.setattr(json_codec, "_DECODER", _Exploding())
+    with pytest.raises(json.JSONDecodeError):
+        json_codec.loads(b"[1]")
+
+
+def test_accepts_bytes_like_and_str_input() -> None:
+    for document in (b'{"a":[1]}', bytearray(b'{"a":[1]}'), memoryview(b'{"a":[1]}'), '{"a":[1]}'):
+        assert json_codec.loads(document) == {"a": [1]}
+
+
+# Fragments that push a valid document toward each refusal and boundary.
+_FRAGMENTS = [
+    "NaN",
+    "Infinity",
+    "-",
+    "1e400",
+    "18446744073709551616",
+    "\\ud800",
+    "\\udc00",
+    "\\ud83d\\ude00",
+    "\\u00e9",
+    "\\",
+    '"',
+    ",",
+    "]",
+    "}",
+    "[",
+    "{",
+    ":",
+    "\x01",
+    "\x7f",
+    "\ufeff",
+    "\u2028",
+    "0",
+    "01",
+    ".",
+    "e",
+    " ",
+]
+
+
+def _random_document(rng: random.Random, depth: int = 0) -> object:
+    kind = rng.randrange(8 if depth < 4 else 5)
+    if kind == 0:
+        return rng.choice((None, True, False))
+    if kind == 1:
+        return rng.choice((rng.randint(-(2**70), 2**70), rng.randint(-1000, 1000)))
+    if kind == 2:
+        return rng.choice((rng.uniform(-1e6, 1e6), 10 ** rng.uniform(-320, 308), -0.0))
+    if kind in (3, 4):
+        return "".join(chr(rng.choice((rng.randrange(0x20, 0x7F), rng.randrange(0xA0, 0xD800)))) for _ in range(5))
+    if kind == 5:
+        return [_random_document(rng, depth + 1) for _ in range(rng.randint(0, 4))]
+    return {str(rng.random())[:5]: _random_document(rng, depth + 1) for _ in range(rng.randint(0, 4))}
+
+
+def test_parity_with_meteorjson_on_seeded_mutated_documents() -> None:
+    rng = random.Random(6819)  # noqa: S311 -- reproducible test data
+    refused = accepted = 0
+    for _ in range(20_000):
+        text = json.dumps(_random_document(rng), ensure_ascii=rng.random() < 0.5)
+        for _ in range(rng.randint(0, 3)):
+            position = rng.randint(0, len(text))
+            action = rng.randrange(3)
+            if action == 0:
+                text = text[:position] + rng.choice(_FRAGMENTS) + text[position:]
+            elif action == 1:
+                text = text[:position] + text[position + 1 :]
+            else:
+                text = text[:position] + rng.choice(_FRAGMENTS) + text[position + 1 :]
+        document = text.encode("utf-8", "surrogatepass") if rng.random() < 0.9 else text
+        outcome = _meteorjson_outcome(document)
+        assert _outcome(json_codec.loads, document) == outcome, document
+        if outcome[0] == "refused":
+            refused += 1
+        else:
+            accepted += 1
+    assert refused > 5_000
+    assert accepted > 5_000
+
+
+class _Kind(enum.Enum):
+    A = "a"
+
+
+@dataclasses.dataclass
+class _Point:
+    x: int
+    label: str
+
+
+def test_dumps_writes_the_same_values_as_meteorjson() -> None:
+    value = {
+        "text": 'caf\xe9 \u65e5\u672c \U0001f389 \u2028 \x01 "quoted" \\',
+        "ints": [0, -1, 2**63 - 1, 2**64 - 1],
+        "floats": [0.1, -0.0, 1e-7, 1e16, 2.5e-5],
+        "nested": {"b": [1, {"c": None}], "a": True},
+        "enum": _Kind.A,
+        "date": datetime.date(2026, 1, 2),
+        "datetime": datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=datetime.UTC),
+        "uuid": uuid.UUID(int=1),
+        "dataclass": _Point(1, "p"),
+    }
+    encoded = json_codec.dumps(value)
+    assert json.loads(encoded) == json.loads(meteorjson.dumps(value))
+    assert "caf\xe9".encode() in encoded
+    assert json_codec.dumps({"b": 1, "a": {"d": 2, "c": 3}}, sort_keys=True) == b'{"a":{"c":3,"d":2},"b":1}'
+
+
+@pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf, {"a": [1, math.nan]}])
+def test_dumps_refuses_non_finite_floats(value: object) -> None:
+    with pytest.raises(ValueError, match="Out of range float values"):
+        json_codec.dumps(value)
+
+
+def test_dumps_uses_the_default_only_for_unknown_types() -> None:
+    assert json_codec.dumps({"a": object.__new__(_Opaque)}, default=str) == b'{"a":"opaque"}'
+    with pytest.raises(TypeError):
+        json_codec.dumps(_Opaque())
+
+
+class _Opaque:
+    def __str__(self) -> str:
+        return "opaque"
+
+
+def _resolve_client(tmp_path: Path) -> TestClient:
+    bundles_dir = tmp_path / "bundles"
+    models_dir = tmp_path / "models"
+    bundles_dir.mkdir()
+    models_dir.mkdir()
+    (bundles_dir / "default.yaml").write_text(
+        yaml.dump({"name": "default", "priority": 10, "adapters": ["sie_server.adapters.bert_flash"]})
+    )
+    app = FastAPI()
+    app.include_router(config_router)
+    app.state.model_registry = ModelRegistry(bundles_dir, models_dir)
+    app.state.nats_publisher = None
+    app.state.config_store = None
+    return TestClient(app)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"[" * 100_000,
+        b'{"model":' * 100_000,
+        b'{"model":NaN}',
+        b'{"model":"\\ud800"}',
+        b'\xef\xbb\xbf{"model":"x"}',
+        b'{"model":1e400}',
+        b'{"model":"\xff"}',
+    ],
+    ids=["deep_array", "deep_object", "nan", "lone_surrogate", "bom", "overflow", "invalid_utf8"],
+)
+def test_resolve_answers_400_for_a_refused_body(tmp_path: Path, body: bytes) -> None:
+    response = _resolve_client(tmp_path).post("/v1/configs/resolve", content=body)
+
+    assert response.status_code == 400
+    assert response.json()["detail"]["error"] == "parse_error"
