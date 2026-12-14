@@ -63,7 +63,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, info, warn};
 
 use crate::handlers::serving_disclosure::UnansweredBeforeDeadline;
-use crate::handlers::worker_outcome::{map_chat_finish_reason, sse_openai_type};
+use crate::handlers::worker_outcome::{map_chat_finish_reason, worker_error_openai_type};
 use crate::observability::metrics as telemetry;
 use crate::queue::dispatch::{PendingDispatchKind, WorkDispatcher};
 use crate::queue::publisher;
@@ -1696,7 +1696,7 @@ fn worker_error_value(error: &ChunkError, include_openai_type: bool) -> Value {
     let mut object = serde_json::Map::new();
     object.insert("message".to_string(), json!(error.client_safe_message()));
     if include_openai_type {
-        object.insert("type".to_string(), json!(sse_openai_type(code)));
+        object.insert("type".to_string(), json!(worker_error_openai_type(code)));
     }
     object.insert("param".to_string(), json!(error.client_safe_param()));
     object.insert("code".to_string(), json!(code));
@@ -3047,23 +3047,21 @@ mod tests {
         assert_eq!(value["request_id"], "req-test");
     }
 
-    /// Today's streamed `error.type` for every code the queue admits from a
-    /// worker. `PAYLOAD_TOO_LARGE`, `INPUT_TOO_LONG` and
-    /// `COLD_START_RATE_LIMITED` stream as `server_error` although the
-    /// buffered table types them. The pin records the values as they are.
+    /// The streamed `error.type` for every code the queue admits from a
+    /// worker. It is the buffered table's type for the same code.
     #[test]
     fn test_streamed_worker_error_type_for_every_admitted_code() {
         for (code, streamed_type) in [
             ("inference_error", "server_error"),
             ("grammar_compile_failed", "server_error"),
-            ("INPUT_TOO_LONG", "server_error"),
+            ("INPUT_TOO_LONG", "context_length_exceeded"),
             ("MODEL_LOADING", "server_error"),
             ("MODEL_OUTPUT_PARSE_ERROR", "server_error"),
             ("RESOURCE_EXHAUSTED", "server_error"),
-            ("COLD_START_RATE_LIMITED", "server_error"),
+            ("COLD_START_RATE_LIMITED", "rate_limit_error"),
             ("LORA_LOADING", "server_error"),
             ("MODEL_LOAD_FAILED", "server_error"),
-            ("PAYLOAD_TOO_LARGE", "server_error"),
+            ("PAYLOAD_TOO_LARGE", "invalid_request_error"),
             ("cancelled", "server_error"),
             ("context_exceeded", "context_length_exceeded"),
             ("empty_model_output", "server_error"),
@@ -3085,6 +3083,7 @@ mod tests {
                 reason: None,
             });
             assert_eq!(chunk.error.as_ref().unwrap().client_safe_code(), code);
+            assert_eq!(worker_error_openai_type(code), streamed_type, "{code}");
 
             let chat = build_chat_chunk_event("chatcmpl-1", 0, "m", &chunk, false, false);
             assert_eq!(chat["error"]["type"], streamed_type, "chat {code}");

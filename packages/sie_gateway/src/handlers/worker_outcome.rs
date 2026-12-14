@@ -1,8 +1,8 @@
 //! What a client sees for a worker's terminal error code, keyed by surface.
 //!
 //! A buffered response carries an HTTP status, an OpenAI `error.type` and a
-//! retry hint. A streamed chunk carries only its own `error.type`, which is a
-//! separate table: the two do not agree on every code.
+//! retry hint. A streamed chunk carries only the `error.type`, from the same
+//! table as the buffered response.
 
 use axum::http::StatusCode;
 
@@ -153,15 +153,5 @@ pub(crate) fn map_chat_finish_reason(sie: &str) -> &'static str {
         // reason on the success body; non-success outcomes never reach
         // this branch.
         _ => "stop",
-    }
-}
-
-/// The OpenAI `error.type` on a streamed chat or completions error chunk.
-pub(crate) fn sse_openai_type(code: &str) -> &'static str {
-    match code {
-        "invalid_request" | "unsupported_field" => "invalid_request_error",
-        "context_exceeded" => "context_length_exceeded",
-        "rate_limit_exceeded" => "rate_limit_error",
-        _ => "server_error",
     }
 }
