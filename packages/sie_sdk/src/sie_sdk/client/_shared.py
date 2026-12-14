@@ -955,12 +955,11 @@ def compute_retry_delay(
     log_fn = _logger.warning if attempt == 0 else _logger.info
     # Log only the origin: drops path/query/fragment and any embedded
     # credentials before the URL reaches the log.
-    safe_target = url_origin_for_logging(target) if target else None
     log_fn(
         "%s (%s)%s, retrying in %.1fs (elapsed: %.1fs, timeout: %.1fs)",
-        error_label,
+        safe_label(error_label),
         type(error).__name__,
-        f" contacting {safe_target}" if safe_target else "",
+        f" contacting {url_origin_for_logging(target)}" if target else "",
         actual_delay,
         elapsed,
         timeout,

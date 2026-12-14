@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import logging
+import re
 import socket
 import threading
 import traceback
@@ -344,6 +345,68 @@ async def test_async_control_characters_in_a_pool_name_do_not_reach_a_log_line(
     _assert_pool_logs_are_clean(caplog, "Creating/updating pool 'pforged'", "Failed to renew lease for pool 'pforged'")
 
 
+_SERVER_STATE = "ready\x1b[2J\u2028\x85forged"
+_POOL_LOG_LINES = ("Pool 'p' created/updated with state 'ready[2Jforged'",)
+
+
+def _assert_server_state_is_clean(caplog: pytest.LogCaptureFixture) -> None:
+    for record in caplog.records:
+        assert not any(char in record.getMessage() for char in "\x1b\u2028\x85"), record.getMessage()
+    for line in _POOL_LOG_LINES:
+        assert line in caplog.text
+
+
+def test_sync_a_server_pool_state_reaches_a_log_line_without_control_characters(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="sie_sdk")
+
+    def created(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"status": {"state": _SERVER_STATE}})
+
+    with httpx.Client(base_url=BASE, transport=httpx.MockTransport(created)) as transport:
+        client = SIEClient(BASE, http_client=transport)
+        client.create_pool("p", {"l4": 1}, bundle="b\u2028x")
+        client.close()
+    _assert_server_state_is_clean(caplog)
+    assert "bundle=bx" in caplog.text
+
+
+async def test_async_a_server_pool_state_reaches_a_log_line_without_control_characters(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="sie_sdk")
+
+    async def created(*_args: object, **_kwargs: object) -> httpx.Response:
+        return httpx.Response(200, json={"status": {"state": _SERVER_STATE}})
+
+    async with SIEAsyncClient(BASE) as client:
+        monkeypatch.setattr(client, "_post", created)
+        await client.create_pool("p", {"l4": 1}, bundle="b\u2028x")
+    _assert_server_state_is_clean(caplog)
+    assert "bundle=bx" in caplog.text
+
+
+@pytest.mark.parametrize("client_class", [SIEClient, SIEAsyncClient])
+async def test_a_server_version_reaches_the_skew_warning_without_control_characters(
+    client_class: type[Any], caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="sie_sdk")
+    monkeypatch.setattr(client_class, "_version_warning_logged", False)
+    # A header value arrives as bytes. These decode as UTF-8 to an escape and U+2028.
+    response = httpx.Response(200, headers=[(b"X-SIE-Server-Version", b"99.0.0\x1b[2J\xe2\x80\xa8forged")])
+    client = client_class(BASE)
+    try:
+        client._check_server_version(response)
+    finally:
+        if isinstance(client, SIEAsyncClient):
+            await client.close()
+        else:
+            client.close()
+    assert "server 99.0.0[2Jforged" in caplog.text
+    assert not any(char in caplog.text for char in "\x1b\u2028")
+
+
 @pytest.mark.parametrize(
     ("base_url", "path", "expected"),
     [
@@ -413,6 +476,46 @@ def _is_url(node: ast.AST) -> bool:
     )
 
 
+_CONVERSION = re.compile(r"%(?:\([^)]*\))?[-#0 +]*(?:\*|\d+)?(?:\.(?:\*|\d+))?([a-zA-Z%])")
+# Calls whose result holds no control character and no credential.
+_SANITISERS = frozenset({"safe_label", "url_origin_for_logging", "url_origin_for_message"})
+
+
+def _shown_safely(node: ast.AST) -> bool:
+    """Whether ``node``, logged through ``%s``, cannot carry a control character or credential."""
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        return node.func.id in _SANITISERS
+    if isinstance(node, ast.Attribute) and node.attr == "__name__":
+        return isinstance(node.value, ast.Call) and ast.unparse(node.value.func) == "type"
+    if isinstance(node, ast.IfExp):
+        return _shown_safely(node.body) and _shown_safely(node.orelse)
+    if isinstance(node, ast.JoinedStr):
+        return all(_shown_safely(value) for value in node.values)
+    if isinstance(node, ast.FormattedValue):
+        return _shown_safely(node.value)
+    return False
+
+
+def _unsanitised_log_text(call: ast.Call) -> bool:
+    """Whether a log call shows a value through ``%s`` that may carry control characters.
+
+    ``%d`` and ``%f`` render numbers only, and ``%r`` escapes control
+    characters. A ``%s`` value, such as a pool state from the server or a
+    name from the caller, must go through ``safe_label`` or another sanitiser.
+    """
+    if not call.args:
+        return False
+    template = call.args[0]
+    if not (isinstance(template, ast.Constant) and isinstance(template.value, str)):
+        return True
+    conversions = [match for match in _CONVERSION.findall(template.value) if match != "%"]
+    if len(conversions) != len(call.args) - 1:
+        return True
+    return any(kind == "s" and not _shown_safely(arg) for kind, arg in zip(conversions, call.args[1:], strict=True))
+
+
 def _formatted_values(node: ast.AST) -> Iterator[ast.AST]:
     """Every value ``node`` formats into text: f-string fields, ``%`` and ``.format`` operands."""
     if isinstance(node, ast.FormattedValue):
@@ -440,6 +543,8 @@ def _leaks(source: str) -> list[tuple[int, str]]:
                 found.add((node.lineno, "logger.exception"))
             if any(keyword.arg == "exc_info" for keyword in node.keywords):
                 found.add((node.lineno, "exc_info"))
+            if _unsanitised_log_text(node):
+                found.add((node.lineno, "unsanitised log text"))
         for value in _formatted_values(node):
             if _is_url(value):
                 found.add((node.lineno, "raw URL"))
@@ -494,6 +599,13 @@ _PLANTED = {
     "ws_url_in_message": ("except OSError:\n        raise X(f'WebSocket error for {ws_url}')", "raw URL"),
     "ws_url_in_log": ("except OSError:\n        logger.debug('connecting to %s', ws_url)", "raw URL"),
     "base_url": ("except OSError:\n        raise X(f'Failed to connect to {self._base_url}')", "raw URL"),
+    "server_state": (
+        "except OSError:\n        logger.info(\"Pool '%s' created with state '%s'\", safe_label(name), state)",
+        "unsanitised log text",
+    ),
+    "caller_value": ("except OSError:\n        logger.info('bundle=%s', bundle)", "unsanitised log text"),
+    "f_string_log": ("except OSError:\n        logger.info(f'state {state}')", "unsanitised log text"),
+    "unmatched_log_arguments": ("except OSError:\n        logger.info('state', state)", "unsanitised log text"),
 }
 
 
@@ -514,6 +626,8 @@ def test_the_sweep_accepts_the_redacting_formatter() -> None:
         "        last_error = e\n"
         "        logger.warning('failed: %s', type(e).__name__)\n"
         "        logger.error('gave up: %s', type(last_error).__name__)\n"
+        "        logger.info(\"Pool '%s' state '%s' after %d tries (%.1fs)\", safe_label(n), safe_label(str(s)), 3, t)\n"
+        "        logger.info('%s%s', safe_label(label), f' contacting {url_origin_for_logging(u)}' if u else '')\n"
         "        raise X(transport_failure_message(e, 'GET', self._base_url, ws_url, summary='WebSocket error')) from e"
     )
     assert _leaks(_planted(handler)) == []

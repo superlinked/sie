@@ -504,7 +504,8 @@ class SIEClient:
         sdk_version = self._headers.get(SDK_VERSION_HEADER, "unknown")
         warning = check_version_skew(sdk_version, server_version)
         if warning:
-            logger.warning(warning)
+            # The warning quotes the server's version header.
+            logger.warning("%s", safe_label(warning))
             SIEClient._version_warning_logged = True
 
     def _follow_modal_continuations(
@@ -643,7 +644,7 @@ class SIEClient:
             data = response.json()
             # Handle nested structure: data["status"]["state"]
             state = data.get("status", {}).get("state", "unknown")
-            logger.info("Pool '%s' created with state '%s'", safe_label(pool_name), state)
+            logger.info("Pool '%s' created with state '%s'", safe_label(pool_name), safe_label(str(state)))
 
             self._pool_created = True
 
@@ -793,9 +794,9 @@ class SIEClient:
         logger.info(
             "Creating/updating pool '%s' with gpus=%s, gpu_caps=%s, bundle=%s",
             safe_label(name),
-            gpus,
-            gpu_caps,
-            bundle,
+            safe_label(str(gpus)),
+            safe_label(str(gpu_caps)),
+            safe_label(str(bundle)),
         )
 
         # Build pool creation request
@@ -844,7 +845,7 @@ class SIEClient:
         # Pool created successfully
         data = response.json()
         state = data.get("status", {}).get("state", "unknown")
-        logger.info("Pool '%s' created/updated with state '%s'", safe_label(name), state)
+        logger.info("Pool '%s' created/updated with state '%s'", safe_label(name), safe_label(str(state)))
 
         # Start lease renewal thread for this pool if this client is not
         # already tracking it. Repeated create_pool calls intentionally still
