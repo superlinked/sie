@@ -77,3 +77,16 @@ def test_retry_module_never_reads_the_wall_clock() -> None:
         node.func.attr for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
     }
     assert called.isdisjoint({"now", "utcnow", "today", "time", "monotonic"})
+
+
+def test_a_control_character_in_the_model_name_does_not_reach_the_message() -> None:
+    with pytest.raises(ResourceExhaustedError, match=r"for model 'mforged'$"):
+        next_oom_retry_delay(
+            _resource_exhausted("1"),
+            elapsed=0.0,
+            oom_retries=3,
+            max_oom_retries=3,
+            timeout=60.0,
+            model="m\r\nforged",
+            now=NOW,
+        )

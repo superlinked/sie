@@ -101,12 +101,33 @@ def copy_base_url_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
         if normalized in _RESERVED_BASE_URL_HEADERS or normalized.startswith("sec-websocket-"):
             msg = f"base_url_headers cannot override SDK-owned header {name!r}"
             raise ValueError(msg)
-        if any(ord(char) < 0x20 and char != "\t" for char in value) or "\x7f" in value:
+        if has_control_character(value):
             msg = f"invalid control character in base_url_headers value for {name!r}"
             raise ValueError(msg)
         normalized_names.add(normalized)
         copied[name] = value
     return copied
+
+
+def has_control_character(value: str) -> bool:
+    """Whether ``value`` holds a character that is illegal in an HTTP header value."""
+    return any(ord(char) < 0x20 and char != "\t" for char in value) or "\x7f" in value
+
+
+_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def safe_label(value: str) -> str:
+    """``value`` without control characters, for a caller-supplied name in a message."""
+    return _CONTROL_CHARACTERS.sub("", value)
+
+
+def redact_userinfo(url: str) -> str:
+    """``url`` with any ``user:password@`` replaced by ``***@``, for messages."""
+    parts = urlsplit(url)
+    if "@" not in parts.netloc:
+        return url
+    return parts._replace(netloc=f"***@{parts.netloc.rpartition('@')[2]}").geturl()
 
 
 def _http_origin(url: str) -> tuple[str, str, int] | None:
@@ -146,7 +167,7 @@ def validate_base_url(base_url: str) -> None:
     parts = urlsplit(base_url)
     msg = (
         "base_url must be an absolute http:// or https:// URL with a host "
-        f"(e.g. 'http://localhost:8080'), got {base_url!r}"
+        f"(e.g. 'http://localhost:8080'), got {redact_userinfo(base_url)!r}"
     )
     if parts.scheme not in {"http", "https"} or not parts.hostname:
         raise ValueError(msg)
@@ -210,12 +231,25 @@ def resolve_api_key(api_key: str | None, base_url: str) -> str | None:
     select it.
     """
     if api_key is not None:
+        _validate_api_key(api_key)
         return api_key
     env_api_key = os.environ.get(SIE_API_KEY_ENV, "").strip()
     env_origin = _url_origin(os.environ.get(SIE_BASE_URL_ENV, "").strip() or SIE_SERVERLESS_BASE_URL)
     if not env_api_key or env_origin is None or _url_origin(base_url) != env_origin:
         return None
+    _validate_api_key(env_api_key)
     return env_api_key
+
+
+def _validate_api_key(api_key: str) -> None:
+    """Reject a key that cannot be sent as a header, without echoing it.
+
+    httpx and aiohttp quote an illegal header value in their own error, so a
+    key with a newline would otherwise reach an exception message.
+    """
+    if has_control_character(api_key):
+        msg = "api_key contains a control character and cannot be sent as a Bearer token"
+        raise ValueError(msg)
 
 
 def url_origin_for_logging(url: str) -> str:
@@ -814,27 +848,53 @@ def is_transient_connect_error(exc: BaseException) -> bool:
     return True
 
 
-def read_timeout_message(error: BaseException) -> str:
+def read_timeout_message(error: BaseException, method: str, base_url: str, path: str) -> str:
     """Message for a timeout after the request was sent, which is never retried."""
-    return (
-        f"Request timed out waiting for the response ({type(error).__name__}). Not retried because the "
-        f"server may already be processing the request; increase the read timeout for slow calls: {error}"
+    return transport_failure_message(
+        error,
+        method,
+        base_url,
+        path,
+        summary="Request timed out waiting for the response",
+        hint="Not retried because the server may already be processing the request. "
+        "Increase the read timeout for slow calls.",
     )
 
 
-def transport_failure_message(error: BaseException, method: str, url: str) -> str:
-    """Describe a failed request by exception type, method and URL path only.
+PAYLOAD_REF_TARGET = "<payload ref>"
 
-    A transport error's own text can quote request headers: an illegal header
-    value is echoed verbatim, credential included. A URL's query string can
-    carry a signature. Neither is copied here. Callers keep the raw exception
-    as ``__cause__``.
+
+def transport_failure_message(
+    error: BaseException,
+    method: str,
+    base_url: str,
+    path: str | None,
+    *,
+    summary: str = "Request failed",
+    hint: str = "",
+) -> str:
+    """Describe a failed request without the exception's own text.
+
+    The one formatter for transport-error messages in both clients. A
+    transport error's own text can quote request headers (an illegal header
+    value is echoed verbatim, credential included) or the full URL. So the
+    message names only the exception type, the method, the ``scheme://host[:port]``
+    of ``base_url`` (or of ``path`` when it is absolute) and the URL path.
+    Userinfo, query and fragment never appear. ``path=None`` marks a
+    payload-ref fetch, whose URL is a caller's signed reference and is shown as
+    ``<payload ref>``. Callers keep the raw exception as ``__cause__``.
     """
-    try:
-        path = urlsplit(url).path or "/"
-    except ValueError:
-        path = "<unparsable URL>"
-    return f"Request failed ({type(error).__name__}) for {method} {path}"
+    if path is None:
+        target = PAYLOAD_REF_TARGET
+    else:
+        try:
+            parts = urlsplit(path)
+            origin = url_origin_for_logging(path if parts.netloc else base_url)
+            target = f"{origin}{safe_label(parts.path) or '/'}"
+        except ValueError:
+            target = "<unparsable URL>"
+    message = f"{summary} ({type(error).__name__}) for {method} {target}"
+    return f"{message}. {hint}" if hint else message
 
 
 def compute_retry_delay(
@@ -871,14 +931,13 @@ def compute_retry_delay(
     # credentials before the URL reaches the log.
     safe_target = url_origin_for_logging(target) if target else None
     log_fn(
-        "%s (%s)%s, retrying in %.1fs (elapsed: %.1fs, timeout: %.1fs): %s",
+        "%s (%s)%s, retrying in %.1fs (elapsed: %.1fs, timeout: %.1fs)",
         error_label,
         type(error).__name__,
         f" contacting {safe_target}" if safe_target else "",
         actual_delay,
         elapsed,
         timeout,
-        error,
     )
     return actual_delay
 
@@ -1449,7 +1508,7 @@ def raise_if_model_load_failed(response: _HttpResponse, model: str | None = None
     except (TypeError, ValueError, OverflowError):
         attempts = 1
     attempts = max(attempts, 1)
-    message = str(detail.get("message") or f"Model '{model}' failed to load")
+    message = str(detail.get("message") or f"Model '{safe_label(str(model))}' failed to load")
     raise ModelLoadFailedError(
         message,
         model=model,
@@ -1773,14 +1832,14 @@ def next_stream_retry_delay(
             return delay, oom_retries
         if code == MODEL_LOADING_ERROR_CODE:
             if elapsed >= timeout:
-                msg = f"Model loading timeout after {elapsed:.1f}s for '{model}'"
+                msg = f"Model loading timeout after {elapsed:.1f}s for '{safe_label(model)}'"
                 raise ModelLoadingError(msg, model=model, request=parse_request_metadata(response.headers))
             retry_after = get_retry_after(response)
             delay = retry_after_or_default(retry_after, MODEL_LOADING_DEFAULT_DELAY_S)
             return min(delay, timeout - elapsed), oom_retries
         if code == RESOURCE_EXHAUSTED_ERROR_CODE:
             if not wait_for_capacity or oom_retries >= max_oom_retries or elapsed >= timeout:
-                msg = f"Server out of memory after {oom_retries} retries for '{model}'"
+                msg = f"Server out of memory after {oom_retries} retries for '{safe_label(model)}'"
                 raise ResourceExhaustedError(
                     msg,
                     model=model,

@@ -496,29 +496,13 @@ def test_an_sdk_client_token_that_a_header_cannot_carry_is_refused(
     assert gateway.requests == []
 
 
-def test_a_transport_failure_is_reported_without_the_header_it_carried(gateway):
-    reader = pools.connect(gateway.url, TWO_LINE_SECRET)
-    try:
-        with pytest.raises(keda.GatewayError) as raised:
-            reader.get_pool("placement-floor-default-l4-default")
-    finally:
-        reader.close()
-    assert str(raised.value) == (
-        "Request failed (LocalProtocolError) for GET /v1/pools/placement-floor-default-l4-default"
-    )
-    writer = pools.connect(gateway.url, TWO_LINE_SECRET)
-    try:
-        with pytest.raises(keda.GatewayError) as raised:
-            writer.create_pool(
-                "placement-floor-default-l4-default",
-                {"l4": 0},
-                bundle="default",
-                minimum_worker_count=1,
-                queue_pool="default",
-            )
-    finally:
-        writer.close()
-    assert str(raised.value) == "Request failed (LocalProtocolError) for POST /v1/pools"
+def test_a_client_token_a_header_cannot_carry_is_refused_before_any_request(gateway):
+    with pytest.raises(ValueError, match="api_key contains a control character") as raised:
+        pools.connect(gateway.url, TWO_LINE_SECRET)
+    for part in (TWO_LINE_SECRET, *TWO_LINE_SECRET.split("\n")):
+        assert part not in str(raised.value)
+        assert part not in repr(raised.value)
+    assert gateway.requests == []
     assert gateway.pools == {}
 
 
