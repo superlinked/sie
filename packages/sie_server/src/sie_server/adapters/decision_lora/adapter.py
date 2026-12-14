@@ -6,14 +6,14 @@ from abc import abstractmethod
 from typing import Any
 
 from sie_server.adapters._base_adapter import BaseAdapter
+from sie_server.adapters._lora_delegation import LoraRuntimeDelegation
 from sie_server.adapters._peft_lora_runtime import DetachedLoraRuntime
-from sie_server.adapters.lora import LoraRuntimeConfig
 from sie_server.core.inference_output import ExtractOutput
 from sie_server.types.inputs import InvalidInputError, Item
 from sie_server.types.lora import InvalidLoraSelectionError, split_lora_selection
 
 
-class DecisionLoraAdapter(BaseAdapter):
+class DecisionLoraAdapter(LoraRuntimeDelegation, BaseAdapter):
     """Cooperative base for opt-in profiles; native adapter classes never import it.
 
     Each concrete class precedes its ordinary adapter in the MRO. The raw model
@@ -126,27 +126,3 @@ class DecisionLoraAdapter(BaseAdapter):
                         primed = getattr(self, "_primed", None)
                         if primed is not None:
                             primed.clear()
-
-    def supports_lora(self) -> bool:
-        return True
-
-    def supports_hot_lora_reload(self) -> bool:
-        return True
-
-    def lora_runtime_config(self) -> LoraRuntimeConfig:
-        return self._lora.runtime_config()
-
-    def fetch_lora(self, lora_path: str, revision: str | None = None) -> str:
-        return self._lora.fetch(lora_path, revision)
-
-    def discard_lora_source(self, lora_path: str) -> None:
-        self._lora.discard(lora_path)
-
-    def load_lora(self, lora_path: str, revision: str | None = None, *, source: str | None = None) -> int:
-        return self._lora.load(lora_path, revision, source=source)
-
-    def unload_lora(self, lora_name: str) -> None:
-        self._lora.unload(lora_name)
-
-    def set_active_lora(self, lora_name: str | None) -> None:
-        self._lora.select(lora_name)

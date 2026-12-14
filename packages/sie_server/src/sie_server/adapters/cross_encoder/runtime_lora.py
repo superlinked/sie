@@ -3,13 +3,13 @@
 from pathlib import Path
 from typing import Any
 
+from sie_server.adapters._lora_delegation import LoraRuntimeDelegation
 from sie_server.adapters._types import AttnImplementation, ComputePrecision
 from sie_server.adapters.cross_encoder import CrossEncoderAdapter
 from sie_server.adapters.cross_encoder._lora import CrossEncoderLora
-from sie_server.adapters.lora import LoraRuntimeConfig
 
 
-class CrossEncoderLoraAdapter(CrossEncoderAdapter):
+class CrossEncoderLoraAdapter(LoraRuntimeDelegation, CrossEncoderAdapter):
     """Opt-in runtime LoRA for a standard, unquantized BERT or XLM-R cross-encoder.
 
     Select ``sie_server.adapters.cross_encoder.runtime_lora:CrossEncoderLoraAdapter``
@@ -27,6 +27,8 @@ class CrossEncoderLoraAdapter(CrossEncoderAdapter):
     retrieval quality. Ordinary ``CrossEncoderAdapter`` profiles do not import
     this module or construct any of its state.
     """
+
+    _lora: CrossEncoderLora
 
     def __init__(
         self,
@@ -65,27 +67,3 @@ class CrossEncoderLoraAdapter(CrossEncoderAdapter):
             self._lora.close()
         finally:
             super().unload()
-
-    def supports_lora(self) -> bool:
-        return True
-
-    def supports_hot_lora_reload(self) -> bool:
-        return True
-
-    def lora_runtime_config(self) -> LoraRuntimeConfig:
-        return self._lora.runtime_config()
-
-    def fetch_lora(self, lora_path: str, revision: str | None = None) -> str:
-        return self._lora.fetch(lora_path, revision)
-
-    def discard_lora_source(self, lora_path: str) -> None:
-        self._lora.discard(lora_path)
-
-    def load_lora(self, lora_path: str, revision: str | None = None, *, source: str | None = None) -> int:
-        return self._lora.load(lora_path, revision, source=source)
-
-    def unload_lora(self, lora_name: str) -> None:
-        self._lora.unload(lora_name)
-
-    def set_active_lora(self, lora_name: str | None) -> None:
-        self._lora.select(lora_name)
