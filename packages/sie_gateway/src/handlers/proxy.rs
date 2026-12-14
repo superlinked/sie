@@ -32,7 +32,7 @@ use crate::queue::streaming::{
 
 use crate::server::{
     AppState, GenerationRequestIntent, GenerationRoutePolicy, GovernedGenerationRoute,
-    ModelAccessPolicy, RemoteRouteReason,
+    ModelAccessPolicy, RemoteRouteReason, SealedRoute,
 };
 use crate::state::demand_tracker::PhysicalLane;
 use crate::state::model_registry::{ModelRegistry, ResolveError};
@@ -2282,6 +2282,56 @@ struct RoutingResult {
     alias_lora: Option<ResolvedModelSpec>,
 }
 
+/// The model gate's verdict on one resolved model id.
+enum ModelGate {
+    /// The caller may use the model. `sealed` is its sealed lane, if any.
+    Visible { sealed: Option<SealedRoute> },
+    /// The caller cannot see the model. Answer it like a model that does not
+    /// exist, so there is no cross-org existence oracle.
+    NotFound,
+    /// The deployment does not serve the model. The policy owns the whole
+    /// response (status, code, envelope).
+    Refused(Response),
+}
+
+/// The model gate every entry point that names a model runs, on the RESOLVED
+/// id (alias/`__`/case already folded), so the gate can never diverge from
+/// the dispatcher. No-op in OSS self-host (policy is None).
+///
+/// The order is the security property:
+///
+/// 1. #1841 org-scoped visibility. A custom model hidden from this caller is
+///    treated as ABSENT, the identical MODEL_NOT_FOUND 404 an unknown model
+///    gets. It runs first so the no-oracle 404 wins over every other answer.
+/// 2. #2542 deployment serving policy: the authoritative "we do not serve
+///    this model here" verdict. It runs here, not only at the edge, because an
+///    edge gate compares the caller's raw string and a registry ALIAS can point
+///    that string at a refused model. Post-resolution is the only place the
+///    refusal sees what will actually dispatch. It runs before the sealed
+///    route so a refused model cannot reach a lane.
+/// 3. #1841 sealed route. Visibility already proved this caller OWNS the id,
+///    so the policy's `sealed_route` decides purely on id shape.
+///
+/// Invariant: `ModelAccessPolicy::sealed_route` is only safe to call on an id
+/// that has passed this gate for the same request. It does not check
+/// ownership or the serving refusal itself, so a call on an ungated id could
+/// route a hidden or refused model to a sealed lane. A caller that asks it
+/// again later (as `resolve_generation_route` does) must run behind this gate.
+fn model_gate(state: &AppState, resolved_model: &str, ext: &axum::http::Extensions) -> ModelGate {
+    let Some(policy) = state.model_access_policy.as_ref() else {
+        return ModelGate::Visible { sealed: None };
+    };
+    if !policy.visible(resolved_model, ext) {
+        return ModelGate::NotFound;
+    }
+    if let Some(refusal) = policy.serving_refusal(resolved_model, ext) {
+        return ModelGate::Refused(refusal);
+    }
+    ModelGate::Visible {
+        sealed: policy.sealed_route(resolved_model, ext),
+    }
+}
+
 /// Resolve a request into its routing decision (model → bundle → engine).
 ///
 /// Extracted from `proxy_request` (#1543) so the routing decision is one unit,
@@ -2342,60 +2392,32 @@ async fn resolve_routing(
     // A remote profile does not serve the LoRA, so such an alias is never bridged.
     let caller_selected_route =
         !bundle_override.is_empty() || model_name.contains(':') || alias_lora.is_some();
-    // #1841 org-scoped visibility: a custom model hidden from this caller is
-    // treated as ABSENT — the identical MODEL_NOT_FOUND 404 the dispatcher emits
-    // for an unknown model — so there is no cross-org existence oracle. Decided on
-    // the RESOLVED id (alias/`__`/case already folded), so the gate can never
-    // diverge from the dispatcher. No-op in OSS self-host (policy is None).
-    //
-    // The body echoes the CALLER's string and uses the unknown-model template
-    // verbatim (#2542). Rendering `model_name` here was a naming oracle: an
-    // operator alias whose target sits in another org's reserved namespace made
-    // `POST /v1/encode/<alias>` answer with that org's custom-model id, to a
-    // caller who owns nothing. It also gave the refusal its own wording, which
-    // by itself distinguished "hidden from you" from "does not exist" — the one
-    // thing this 404 exists to prevent.
-    if state
-        .model_access_policy
-        .as_ref()
-        .is_some_and(|p| !p.visible(&model_name, ext))
-    {
-        return Err(Box::new(unknown_model_response(
-            endpoint,
-            &model,
-            &not_found_hint(state, ext, &model),
-        )));
-    }
-    // #2542 deployment serving policy on the RESOLVED id: the authoritative
-    // "we do not serve this model here" verdict (the managed service's §6.5
-    // licence exclusion). It runs HERE, not only at the edge, because an edge
-    // gate compares the caller's raw string and a registry ALIAS can point that
-    // string at a refused model — post-resolution is the only place the refusal
-    // sees what will actually dispatch. Ordered after the visibility gate so the
-    // no-oracle 404 still wins, and before the sealed branch so a refused model
-    // cannot reach a lane. The policy owns the whole response (status, code,
-    // envelope). No-op in OSS self-host (policy is None / default `None`).
-    if let Some(refusal) = state
-        .model_access_policy
-        .as_ref()
-        .and_then(|p| p.serving_refusal(&model_name, ext))
-    {
-        return Err(Box::new(refusal));
-    }
+    // The body of a hidden model's 404 echoes the CALLER's string and uses the
+    // unknown-model template verbatim (#2542). Rendering `model_name` here was a
+    // naming oracle: an operator alias whose target sits in another org's
+    // reserved namespace made `POST /v1/encode/<alias>` answer with that org's
+    // custom-model id, to a caller who owns nothing. It also gave the refusal its
+    // own wording, which by itself distinguished "hidden from you" from "does not
+    // exist" — the one thing this 404 exists to prevent.
+    let sealed = match model_gate(state, &model_name, ext) {
+        ModelGate::Visible { sealed } => sealed,
+        ModelGate::NotFound => {
+            return Err(Box::new(unknown_model_response(
+                endpoint,
+                &model,
+                &not_found_hint(state, ext, &model),
+            )));
+        }
+        ModelGate::Refused(refusal) => return Err(Box::new(refusal)),
+    };
     // #1841 bundle-less sealed dispatch: an org-registered custom model is served
     // from its own sealed sandbox, not a catalog bundle, so there is no bundle to
-    // resolve — the normal path below would dead-end at MODEL_NOT_FOUND. The
-    // visibility gate above already proved this caller OWNS the id, so the policy's
-    // `sealed_route` decides purely on id shape; we return the synthetic sealed lane
-    // tuple and SKIP bundle + profile resolution. `engine == "sealed"` is the sole
-    // discriminator the dispatcher co-process routes on. A client can never reach
-    // this via the `X-SIE-Engine` pin below — `"sealed"` is server-derived only and
-    // is not in `KNOWN_ENGINES`. No-op in OSS self-host (policy is None).
-    if let Some(route) = state
-        .model_access_policy
-        .as_ref()
-        .and_then(|p| p.sealed_route(&model_name, ext))
-    {
+    // resolve — the normal path below would dead-end at MODEL_NOT_FOUND. We return
+    // the synthetic sealed lane tuple and SKIP bundle + profile resolution.
+    // `engine == "sealed"` is the sole discriminator the dispatcher co-process
+    // routes on. A client can never reach this via the `X-SIE-Engine` pin below —
+    // `"sealed"` is server-derived only and is not in `KNOWN_ENGINES`.
+    if let Some(route) = sealed {
         debug_assert_eq!(route.engine, "sealed");
         return Ok(RoutingResult {
             caller_selected_route,
@@ -8851,50 +8873,31 @@ pub(crate) fn resolve_model_and_bundle_with_aliases(
     } else {
         Some(bundle_override.as_str())
     };
-    // #1841 org-scoped visibility (mirrors resolve_routing for the OpenAI body
-    // routes): a custom model hidden from this caller is treated as absent — the
-    // identical MODEL_NOT_FOUND 404 the block below emits, echoing the CALLER's
-    // string under the same template so neither the id nor the wording can tell
-    // "hidden from you" apart from "does not exist" (#2542). Gates the RESOLVED
-    // id. No-op in OSS (policy None).
-    if state
-        .model_access_policy
-        .as_ref()
-        .is_some_and(|p| !p.visible(&model_name, ext))
-    {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(unknown_model_openai_body(
-                model_spec,
-                &not_found_hint(state, ext, model_spec),
-            )),
-        )
-            .into_response());
-    }
-    // #2542 deployment serving policy on the RESOLVED id (mirrors `resolve_routing`
-    // for the OpenAI body routes): the authoritative refusal for a model this
-    // deployment does not serve. Decided post-alias/`__`/case, so a registry alias
-    // pointing at a refused model cannot slip past an edge gate that only ever saw
-    // the caller's raw string. After `visible` (the no-oracle 404 wins), before the
-    // sealed branch. No-op in OSS (policy None).
-    if let Some(refusal) = state
-        .model_access_policy
-        .as_ref()
-        .and_then(|p| p.serving_refusal(&model_name, ext))
-    {
-        return Err(refusal);
-    }
-    // #1841 sealed dispatch (OpenAI body routes): an org-registered custom model
-    // has no catalog bundle, so short-circuit with the synthetic sealed bundle
-    // rather than dead-ending at MODEL_NOT_FOUND below. The engine/pool override
-    // happens in `resolve_generation_route`, which re-consults the same policy on
-    // the same id. Ownership is already proven by `visible()` above.
-    if let Some(route) = state
-        .model_access_policy
-        .as_ref()
-        .and_then(|p| p.sealed_route(&model_name, ext))
-    {
-        return Ok((resolved, route.bundle));
+    // A hidden model gets the identical MODEL_NOT_FOUND 404 the block below
+    // emits, echoing the CALLER's string under the same template so neither the
+    // id nor the wording can tell "hidden from you" apart from "does not exist"
+    // (#2542).
+    match model_gate(state, &model_name, ext) {
+        ModelGate::Visible { sealed: None } => {}
+        // #1841 sealed dispatch (OpenAI body routes): an org-registered custom
+        // model has no catalog bundle, so short-circuit with the synthetic sealed
+        // bundle rather than dead-ending at MODEL_NOT_FOUND below. The engine/pool
+        // override happens in `resolve_generation_route`, which re-consults the
+        // same policy on the same id.
+        ModelGate::Visible {
+            sealed: Some(route),
+        } => return Ok((resolved, route.bundle)),
+        ModelGate::NotFound => {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(unknown_model_openai_body(
+                    model_spec,
+                    &not_found_hint(state, ext, model_spec),
+                )),
+            )
+                .into_response());
+        }
+        ModelGate::Refused(refusal) => return Err(refusal),
     }
     if !alias_lora_is_declared(state, &resolved) {
         return Err((
@@ -9018,7 +9021,9 @@ async fn resolve_generation_route(
     // would otherwise fall back to DEFAULT_ENGINE and mis-route to the shared
     // catalog lane, a silent isolation failure. Ownership is already proven by the
     // visibility gate in `resolve_model_and_bundle`; re-consulting the same policy
-    // on the same id is a pure, cheap id-shape check.
+    // on the same id is a pure, cheap id-shape check. This relies on every caller
+    // having passed `customer_model` through `model_gate` first: see the
+    // `sealed_route` invariant on [`model_gate`].
     let sealed = state
         .model_access_policy
         .as_ref()
