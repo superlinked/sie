@@ -81,7 +81,7 @@ DEFAULT_QRELS_CONFIG = "default"
 IGNORE_IDENTICAL_IDS = frozenset({"mteb/FiQA2018"})
 LOCAL_FILES = ("corpus.jsonl", "queries.jsonl", "qrels/test.tsv")
 LOCAL_MAIN_SCORE = "ndcg_at_10"
-QRELS_HEADER = "query-id"
+QRELS_HEADER = ["query-id", "corpus-id", "score"]
 METRIC_UNIT = "ratio"
 AGGREGATION = "task_native"
 SCORER_ID = "pytrec-eval"
@@ -146,27 +146,40 @@ def is_local(task_name: str) -> bool:
     return task_name not in HF_DATASETS
 
 
-def folder_revision(task_name: str) -> str:
-    """SHA-256 over the folder's three files, so a result names the exact data it scored."""
-    digest = hashlib.sha256()
+def _folder_bytes(task_name: str) -> dict[str, bytes]:
+    contents: dict[str, bytes] = {}
     for name in LOCAL_FILES:
         path = Path(task_name) / name
         if not path.is_file():
             raise ValueError(f"{task_name} is not a folder in the BEIR layout: {name} is missing")
-        digest.update(f"{name}\n{hashlib.sha256(path.read_bytes()).hexdigest()}\n".encode())
+        contents[name] = path.read_bytes()
+    return contents
+
+
+def _revision(contents: Mapping[str, bytes]) -> str:
+    digest = hashlib.sha256()
+    for name in LOCAL_FILES:
+        digest.update(f"{name}\n{hashlib.sha256(contents[name]).hexdigest()}\n".encode())
     return digest.hexdigest()
 
 
-def _local_folder(task_name: str, revision: str) -> Path:
-    current = folder_revision(task_name)
+def folder_revision(task_name: str) -> str:
+    """SHA-256 over the folder's three files, so a result names the exact data it scored."""
+    return _revision(_folder_bytes(task_name))
+
+
+def _local_file(task_name: str, revision: str, name: str) -> tuple[Path, str]:
+    """Read the folder once, check it against the revision, and return the text of the bytes that were hashed."""
+    contents = _folder_bytes(task_name)
+    current = _revision(contents)
     if current != revision:
         raise ValueError(f"{task_name} changed since the run: its files hash to {current}, the run used {revision}")
-    return Path(task_name)
+    return Path(task_name) / name, contents[name].decode("utf-8")
 
 
-def _jsonl_by_id(path: Path) -> dict[str, dict[str, Any]]:
+def _jsonl_by_id(path: Path, text: str) -> dict[str, dict[str, Any]]:
     rows: dict[str, dict[str, Any]] = {}
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    for number, line in enumerate(text.splitlines(), start=1):
         if not line.strip():
             continue
         row = json.loads(line)
@@ -178,12 +191,12 @@ def _jsonl_by_id(path: Path) -> dict[str, dict[str, Any]]:
     return rows
 
 
-def _local_qrels(path: Path) -> Qrels:
+def _local_qrels(path: Path, text: str) -> Qrels:
     qrels: Qrels = {}
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-        if not line.strip() or (number == 1 and line.startswith(QRELS_HEADER)):
-            continue
+    for number, line in enumerate(text.splitlines(), start=1):
         fields = line.split("\t")
+        if not line.strip() or (number == 1 and [field.strip() for field in fields] == QRELS_HEADER):
+            continue
         if len(fields) != 3 or not fields[2].strip().lstrip("-").isdigit():
             raise ValueError(f"{path} line {number} must be query-id, corpus-id and an integer score, tab-separated")
         qrels.setdefault(fields[0], {})[fields[1]] = int(fields[2])
@@ -203,7 +216,7 @@ def _rows(task_name: str, config: str, split: str, revision: str) -> Dataset:
 
 def load_corpus(task_name: str, revision: str) -> dict[str, dict[str, str]]:
     if is_local(task_name):
-        documents = _jsonl_by_id(_local_folder(task_name, revision) / "corpus.jsonl")
+        documents = _jsonl_by_id(*_local_file(task_name, revision, "corpus.jsonl"))
         return {doc_id: {"title": row.get("title") or "", "text": row["text"]} for doc_id, row in documents.items()}
     rows = _rows(task_name, "corpus", ROLE_SPLITS[task_name]["corpus"], revision)
     titles = rows["title"] if "title" in rows.column_names else [""] * len(rows)
@@ -215,7 +228,7 @@ def load_corpus(task_name: str, revision: str) -> dict[str, dict[str, str]]:
 
 def load_queries(task_name: str, revision: str) -> dict[str, str]:
     if is_local(task_name):
-        queries = _jsonl_by_id(_local_folder(task_name, revision) / "queries.jsonl")
+        queries = _jsonl_by_id(*_local_file(task_name, revision, "queries.jsonl"))
         return {query_id: row["text"] for query_id, row in queries.items()}
     rows = _rows(task_name, "queries", ROLE_SPLITS[task_name]["queries"], revision)
     return {str(query_id): text for query_id, text in zip(rows["_id"], rows["text"], strict=True)}
@@ -223,7 +236,7 @@ def load_queries(task_name: str, revision: str) -> dict[str, str]:
 
 def load_qrels(task_name: str, revision: str, split: str | None = None) -> Qrels:
     if is_local(task_name):
-        return _local_qrels(_local_folder(task_name, revision) / "qrels" / "test.tsv")
+        return _local_qrels(*_local_file(task_name, revision, "qrels/test.tsv"))
     config = QRELS_CONFIGS.get(task_name, DEFAULT_QRELS_CONFIG)
     rows = _rows(task_name, config, split or eval_split(task_name), revision)
     grades = rows["score"] if "score" in rows.column_names else [1] * len(rows)

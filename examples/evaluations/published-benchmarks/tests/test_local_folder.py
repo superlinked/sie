@@ -74,6 +74,42 @@ class ReadTest(FolderCase):
         with self.assertRaisesRegex(ValueError, "changed since the run"):
             load_qrels(str(self.folder), before)
 
+    def test_each_file_is_parsed_from_the_bytes_that_were_hashed(self):
+        revision = folder_revision(str(self.folder))
+        read_bytes = Path.read_bytes
+        reads = []
+
+        def read_then_edit(path):
+            # Edit every file once all three are read for the hash, before anything parses them.
+            content = read_bytes(path)
+            reads.append(path.name)
+            if len(reads) == 3:
+                for name in ("corpus.jsonl", "queries.jsonl", "qrels/test.tsv"):
+                    target = self.folder / name
+                    target.write_text(target.read_text(encoding="utf-8").replace("d2", "dX").replace("q1", "qX"))
+            return content
+
+        loaders = (
+            (load_corpus, lambda loaded: self.assertEqual(loaded["d2"]["text"], "beta body")),
+            (load_queries, lambda loaded: self.assertEqual(loaded["q1"], "first query")),
+            (load_qrels, lambda loaded: self.assertEqual(loaded["q1"], {"d2": 1})),
+        )
+        for loader, check in loaders:
+            with self.subTest(loader=loader.__name__):
+                shutil.rmtree(self.folder)
+                shutil.copytree(FOLDER, self.folder)
+                reads.clear()
+                with patch.object(Path, "read_bytes", read_then_edit):
+                    check(loader(str(self.folder), revision))
+
+    def test_only_the_complete_header_row_is_skipped(self):
+        qrels = self.folder / "qrels" / "test.tsv"
+        qrels.write_text("query-id-7\td1\t1\nq1\td2\t1\n", encoding="utf-8")
+        loaded = load_qrels(str(self.folder), folder_revision(str(self.folder)))
+        self.assertEqual(loaded, {"query-id-7": {"d1": 1}, "q1": {"d2": 1}})
+        qrels.write_text("query-id\tcorpus-id\tscore\nq1\td2\t1\n", encoding="utf-8")
+        self.assertEqual(load_qrels(str(self.folder), folder_revision(str(self.folder))), {"q1": {"d2": 1}})
+
     def test_a_folder_without_the_qrels_file_is_refused_before_any_request(self):
         (self.folder / "qrels" / "test.tsv").unlink()
         code, _, stderr, factory = self.quality()
