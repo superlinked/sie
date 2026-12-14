@@ -4281,6 +4281,107 @@ mod tests {
         );
     }
 
+    /// The `(METHOD, path)` pairs `create_router_core` registers, read from
+    /// `server.rs`, with each `{*name}` wildcard written as `{name}`, and
+    /// whether the route ends in a wildcard.
+    fn registered_routes() -> Vec<(String, String, bool)> {
+        let source = include_str!("server.rs");
+        let start = source.find("pub fn create_router_core(").unwrap();
+        let end = start + source[start..].find("let allow_probe").unwrap();
+        let mut routes = Vec::new();
+        let mut rest = &source[start..end];
+        while let Some(at) = rest.find(".route(") {
+            rest = rest[at + ".route(".len()..].trim_start();
+            let path_end = rest[1..].find('"').unwrap() + 1;
+            let path = &rest[1..path_end];
+            let after = rest[path_end + 1..]
+                .trim_start()
+                .strip_prefix(',')
+                .unwrap()
+                .trim_start();
+            let method = &after[..after.find('(').unwrap()];
+            let wildcard = path.contains("{*");
+            routes.push((
+                method.to_ascii_uppercase(),
+                path.replace("{*", "{"),
+                wildcard,
+            ));
+            rest = after;
+        }
+        routes
+    }
+
+    /// `routes.json` publishes the routes the gateway serves. It must list
+    /// exactly the routes the router registers, and the published document
+    /// must describe each of them unless the table names it as undocumented.
+    #[test]
+    fn served_routes_match_the_route_table() {
+        let table: Value = serde_json::from_str(include_str!("../routes.json")).unwrap();
+        let listed: std::collections::BTreeSet<(String, String)> = table["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|route| {
+                (
+                    route["method"].as_str().unwrap().to_string(),
+                    route["path"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        let registered = registered_routes();
+        let served: std::collections::BTreeSet<(String, String)> = registered
+            .iter()
+            .map(|(method, path, _)| (method.clone(), path.clone()))
+            .collect();
+        assert_eq!(
+            registered.len(),
+            served.len(),
+            "a route is registered twice"
+        );
+        assert_eq!(listed, served, "routes.json differs from the router");
+
+        let spec: Value = serde_json::from_str(&OPENAPI_JSON).unwrap();
+        let undocumented = table["undocumented"].as_object().unwrap();
+        for (method, path) in &served {
+            let key = format!("{method} {path}");
+            let documented = spec["paths"][path.as_str()][method.to_ascii_lowercase()].is_object();
+            if undocumented.contains_key(&key) {
+                assert!(
+                    !documented,
+                    "{key} is documented, so drop it from undocumented"
+                );
+            } else {
+                assert!(documented, "{key} is served but missing from openapi.json");
+            }
+        }
+        for key in undocumented.keys() {
+            let (method, path) = key.split_once(' ').unwrap();
+            assert!(
+                served.contains(&(method.to_string(), path.to_string())),
+                "{key} is not served"
+            );
+        }
+
+        // Every documented operation is served, directly or below a wildcard route.
+        for (path, operations) in spec["paths"].as_object().unwrap() {
+            for method in operations.as_object().unwrap().keys() {
+                let method = method.to_ascii_uppercase();
+                let served_here =
+                    registered
+                        .iter()
+                        .any(|(served_method, served_path, wildcard)| {
+                            *served_method == method
+                                && (served_path == path
+                                    || (*wildcard
+                                        && path.starts_with(
+                                            &served_path[..served_path.rfind('{').unwrap()],
+                                        )))
+                        });
+                assert!(served_here, "{method} {path} is documented but not served");
+            }
+        }
+    }
+
     #[test]
     fn openapi_json_documents_generate_contract() {
         let spec: serde_json::Value = serde_json::from_str(&OPENAPI_JSON).unwrap();
