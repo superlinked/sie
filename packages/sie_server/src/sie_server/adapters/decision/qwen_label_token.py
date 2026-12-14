@@ -295,7 +295,10 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
     """Score every named label of a fine-tuned Qwen3.5 classification head in one in-process forward."""
 
     spec: ClassVar[AdapterSpec] = AdapterSpec(
-        inputs=("text",), outputs=("json",), unload_fields=("_engine", "_graphs", "_tokenizer", "_inactive")
+        inputs=("text",),
+        outputs=("json",),
+        unload_fields=("_engine", "_graphs", "_tokenizer", "_inactive"),
+        surfaces=("decisions", "fixed_questions"),
     )
 
     def __init__(

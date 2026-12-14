@@ -187,6 +187,7 @@ class LayaAdapter(BaseAdapter):
         inputs=("text",),
         outputs=("json",),
         unload_fields=("_model", "_tokenizer", "_graphs"),
+        surfaces=("decisions",),
     )
 
     def __init__(

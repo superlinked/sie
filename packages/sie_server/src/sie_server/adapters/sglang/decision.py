@@ -128,7 +128,9 @@ def _split_lora(options: dict[str, Any] | None) -> tuple[str | None, dict[str, A
 class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
     """Reuse the generation engine lifecycle while exposing only typed extraction."""
 
-    spec: ClassVar[AdapterSpec] = AdapterSpec(inputs=("text",), outputs=("json",), unload_fields=("_tokenizer",))
+    spec: ClassVar[AdapterSpec] = AdapterSpec(
+        inputs=("text",), outputs=("json",), unload_fields=("_tokenizer",), surfaces=("decisions",)
+    )
     requires_main_thread = False
     manages_own_load_timeout = True
     # Checkpoint files beyond the tokenizer that ``load`` reads.
