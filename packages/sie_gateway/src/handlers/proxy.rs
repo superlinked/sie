@@ -61,7 +61,7 @@ use super::worker_outcome::{
 };
 // Only the child test modules read these through `use super::*`.
 pub(crate) use super::worker_outcome::{
-    worker_error_http_status, worker_error_native_type, worker_error_openai_code,
+    worker_error_http_status, worker_error_native_type, worker_error_openai_code_and_param,
     worker_error_openai_type, worker_error_retry_after,
 };
 #[cfg(test)]
@@ -6447,22 +6447,29 @@ fn build_streaming_error_response(err: &StreamingDriverErr, route: RouteKind) ->
             // routes. The SIE code then remains on the response header. This
             // is a compatibility rendering of an already-classified safe
             // code, not a second worker allowlist.
-            let (err_type, openai_code) = match (route, stable_code) {
+            let safe_param = client_safe_worker_error_param(code, param.as_deref());
+            let (err_type, openai_code, param) = match (route, stable_code) {
                 (_, PAYLOAD_TOO_LARGE_ERROR_CODE) => (
                     worker_error_openai_type(stable_code),
                     oai_code::INVALID_REQUEST,
+                    safe_param,
                 ),
-                (RouteKind::Native, _) => (worker_error_native_type(stable_code), stable_code),
-                (RouteKind::Compatibility, _) => (
-                    worker_error_openai_type(stable_code),
-                    worker_error_openai_code(stable_code),
+                (RouteKind::Native, _) => (
+                    worker_error_native_type(stable_code),
+                    stable_code,
+                    safe_param,
                 ),
+                (RouteKind::Compatibility, _) => {
+                    let (openai_code, param) =
+                        worker_error_openai_code_and_param(stable_code, safe_param);
+                    (worker_error_openai_type(stable_code), openai_code, param)
+                }
             };
             let status = worker_error_http_status(stable_code);
             let mut body = json_openai_error(
                 client_safe_worker_error_message(code, message, *reason),
                 err_type,
-                client_safe_worker_error_param(code, param.as_deref()),
+                param,
                 openai_code,
             );
             // Surface the SIE-native ``attempt_id`` alongside the

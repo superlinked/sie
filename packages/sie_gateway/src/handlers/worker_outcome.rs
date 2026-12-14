@@ -4,14 +4,15 @@
 //! retry hint. A streamed chunk carries only the `error.type`, from the same
 //! table as the buffered response. On the OpenAI-compatible routes both carry
 //! OpenAI's `error.code` for an input over the context window
-//! ([`worker_error_openai_code`]). The native generate route keeps its own
-//! body ([`worker_error_native_type`]).
+//! ([`worker_error_openai_code`]), and an output-cap refusal as an invalid
+//! request on `max_tokens` ([`worker_error_openai_code_and_param`]). The
+//! native generate route keeps its own body ([`worker_error_native_type`]).
 
 use axum::http::StatusCode;
 
 use super::retry_after::RetryAfter;
 use crate::http_error::{code as err_code, openai_code as oai_code, openai_type as oai_type};
-use crate::queue::streaming::MODEL_LOAD_FAILED_ERROR_CODE;
+use crate::queue::streaming::{MODEL_LOAD_FAILED_ERROR_CODE, WORKER_OUTPUT_CAP_PARAM};
 
 pub(super) const MODEL_LOADING_RETRY_AFTER: &str = RetryAfter::DEFAULT.model_loading;
 pub(super) const MODEL_LOADING_ERROR_CODE: &str = "MODEL_LOADING";
@@ -98,6 +99,26 @@ pub(crate) fn worker_error_openai_code(code: &str) -> &str {
         "context_exceeded" | INPUT_TOO_LONG_ERROR_CODE => oai_code::CONTEXT_LENGTH_EXCEEDED,
         _ => code,
     }
+}
+
+/// The `error.code` and `param` an OpenAI-compatible route sends for a worker
+/// code and its client-safe parameter.
+///
+/// A worker refuses a request over the model's output cap with
+/// `context_exceeded` and the parameter `max_new_tokens`. That is not an input
+/// over the context window, and a client that trims the prompt on
+/// `context_length_exceeded` would trim it for nothing. It is sent as an
+/// invalid request on `max_tokens`, as the route's own output-cap check sends
+/// it. Every other code takes [`worker_error_openai_code`] and keeps its
+/// parameter.
+pub(crate) fn worker_error_openai_code_and_param<'a>(
+    code: &'static str,
+    param: Option<&'a str>,
+) -> (&'static str, Option<&'a str>) {
+    if code == oai_code::CONTEXT_EXCEEDED && param == Some(WORKER_OUTPUT_CAP_PARAM) {
+        return (oai_code::INVALID_REQUEST, Some("max_tokens"));
+    }
+    (worker_error_openai_code(code), param)
 }
 
 /// The `error.type` the native generate route sends for a worker code. Its

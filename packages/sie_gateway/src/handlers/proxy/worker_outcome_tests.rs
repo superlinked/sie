@@ -249,6 +249,63 @@ async fn buffered_worker_error_response_carries_the_pinned_row() {
     }
 }
 
+/// A worker's output-cap refusal is `context_exceeded` with the parameter
+/// `max_new_tokens`. The OpenAI-compatible routes answer it as an invalid
+/// request on `max_tokens`, so clients that trim the prompt on
+/// `context_length_exceeded` do not. The native route keeps its body and now
+/// names the parameter.
+#[tokio::test]
+async fn buffered_output_cap_is_an_invalid_request_on_max_tokens() {
+    for (route, header, error) in [
+        (
+            RouteKind::Compatibility,
+            Some("context_exceeded"),
+            serde_json::json!({
+                "type": "invalid_request_error",
+                "code": "invalid_request",
+                "param": "max_tokens",
+            }),
+        ),
+        (
+            RouteKind::Native,
+            None,
+            serde_json::json!({
+                "type": "context_length_exceeded",
+                "code": "context_exceeded",
+                "param": "max_new_tokens",
+            }),
+        ),
+    ] {
+        let response = build_streaming_error_response(
+            &StreamingDriverErr::WorkerError {
+                code: "context_exceeded".to_string(),
+                message: "max_new_tokens (9) exceeds model cap (8)".to_string(),
+                param: Some("max_new_tokens".to_string()),
+                retry_after_s: None,
+                reason: None,
+                request_id: "req-1".to_string(),
+                attempt_id: "attempt-1".to_string(),
+            },
+            route,
+        );
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{route:?}");
+        assert_eq!(
+            response
+                .headers()
+                .get("x-sie-error-code")
+                .map(|value| value.to_str().unwrap()),
+            header,
+            "{route:?}"
+        );
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        for (field, value) in error.as_object().unwrap() {
+            assert_eq!(&body["error"][field.as_str()], value, "{route:?} {field}");
+        }
+    }
+}
+
 #[test]
 fn buffered_finish_reasons_use_the_openai_vocabulary() {
     for (sie, openai) in [
@@ -284,7 +341,7 @@ async fn context_length_vectors_are_what_the_compatible_routes_answer() {
                 &StreamingDriverErr::WorkerError {
                     code: code.to_string(),
                     message: message.to_string(),
-                    param: None,
+                    param: case["param"].as_str().map(str::to_string),
                     retry_after_s: None,
                     reason: None,
                     request_id: "req-1".to_string(),

@@ -340,7 +340,8 @@ export class ResourceExhaustedError extends ServerError {
 export class SIEStreamError extends SIEError {
   /**
    * Error code from the chunk. A chat or completion stream sends OpenAI's
-   * `context_length_exceeded` for a prompt over the context window and the SIE
+   * `context_length_exceeded` for a prompt over the context window,
+   * `invalid_request` for a request over the model's output cap, and the SIE
    * code otherwise (e.g. `empty_model_output`, `cancelled`). A native generate
    * stream sends the SIE code (e.g. `context_exceeded`).
    */

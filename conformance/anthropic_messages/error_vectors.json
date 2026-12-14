@@ -17,7 +17,7 @@
       "name": "output cap named by the worker",
       "status": 400,
       "headers": {"x-sie-error-code": "context_exceeded"},
-      "body": {"error": {"message": "max_new_tokens (40000) exceeds model cap (4096)", "type": "invalid_request_error", "param": null, "code": "context_length_exceeded"}},
+      "body": {"error": {"message": "max_new_tokens (40000) exceeds model cap (4096)", "type": "invalid_request_error", "param": "max_tokens", "code": "invalid_request"}},
       "expect": {"status": 400, "type": "invalid_request_error", "message": "max_tokens: 40000 > 4096, which is the maximum allowed number of output tokens for this model"}
     },
     {
