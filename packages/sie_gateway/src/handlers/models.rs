@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::handlers::model_suggestions::shown_model;
 use crate::handlers::proxy::{
     alias_lora_is_declared, parse_model_spec, served_alias_lora, split_alias_target,
     ResolvedModelSpec,
@@ -204,7 +205,7 @@ pub async fn get_model(
             Json(json!({
                 "detail": {
                     "code": "MODEL_NOT_FOUND",
-                    "message": format!("Model '{}' not found", model),
+                    "message": format!("Model '{}' not found", shown_model(&model)),
                 }
             })),
         )
@@ -224,7 +225,7 @@ pub async fn get_model(
             Json(json!({
                 "detail": {
                     "code": "MODEL_NOT_FOUND",
-                    "message": format!("Model '{}' not found", model),
+                    "message": format!("Model '{}' not found", shown_model(&model)),
                 }
             })),
         )

@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse
 from sie_server.adapters.errors import InputTooLongError, UpstreamUnavailableError
 from sie_server.api.openai_errors import openai_type_for_status
 from sie_server.api.serialization import MsgPackResponse, _convert_for_json
-from sie_server.core.model_suggestions import suggestion_suffix
+from sie_server.core.model_suggestions import model_not_found_message
 from sie_server.core.oom import is_oom_error
 from sie_server.core.timing import RequestTiming
 from sie_server.core.worker import QueueFullError
@@ -356,9 +356,7 @@ class ModelStateChecker:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={
                     "code": ErrorCode.MODEL_NOT_FOUND.value,
-                    "message": (
-                        f"Model '{self.model}' not found{suggestion_suffix(self.model, self.registry.model_names)}"
-                    ),
+                    "message": model_not_found_message(self.model, self.registry.model_names),
                 },
             )
 
