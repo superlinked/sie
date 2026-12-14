@@ -58,7 +58,6 @@ from sie_sdk.audio import convert_item_audio
 from sie_sdk.client._lora import (
     LORA_UNSET,
     UnsetLora,
-    lora_selection,
     merge_runtime_lora_options,
 )
 from sie_sdk.documents import convert_item_document
@@ -130,9 +129,6 @@ from ._shared import (
     JOB_RESULT_NOT_FOUND_ERROR_CODE,
     JOB_RESULT_REF_MAX_REFRESHES,
     JSON_CONTENT_TYPE,
-    LORA_LOADING_DEFAULT_DELAY_S,
-    LORA_LOADING_ERROR_CODE,
-    LORA_LOADING_MAX_RETRIES,
     MODAL_CONTINUATION_MAX_HOPS,
     MODEL_LOADING_DEFAULT_DELAY_S,
     MODEL_LOADING_ERROR_CODE,
@@ -197,7 +193,6 @@ from ._shared import (
 from ._sse import SSECompletion, iter_sse_payloads
 from .errors import (
     JobFailedError,
-    LoraLoadingError,
     ModelLoadingError,
     PoolError,
     ProvisioningError,
@@ -3484,12 +3479,8 @@ class SIEClient:
         timeout = provision_timeout_s if provision_timeout_s is not None else DEFAULT_PROVISION_TIMEOUT_S
         start_time = time.monotonic()
 
-        # Local retry counter for LoRA loading (model loading uses time-based timeout only)
-        lora_retries = 0
-        # OOM retry counter (RESOURCE_EXHAUSTED) — bounded with exponential backoff.
-        oom_retries = 0
+        ladder = IdempotentRetryState(start_time=start_time, timeout=timeout)
         connect_retries = 0
-        after_capacity_wait = False
 
         # Retry loop for retryable provisioning/capacity responses.
         while True:
@@ -3497,10 +3488,10 @@ class SIEClient:
             # This ensures a single hanging request can't exceed the overall timeout
             elapsed = time.monotonic() - start_time
             remaining = timeout - elapsed
-            if remaining <= 0 and not after_capacity_wait:
+            if remaining <= 0 and not ladder.after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
-            after_capacity_wait = False
+            ladder.after_capacity_wait = False
             request_timeout = self._attempt_timeout(remaining)
 
             try:
@@ -3560,135 +3551,24 @@ class SIEClient:
             # Short-circuit token-budget overruns (#849).
             raise_if_input_too_long(response, model=model)
 
-            # Handle 503 with LORA_LOADING or MODEL_LOADING - auto-retry
-            if response.status_code == 503:
-                error_code = get_error_code(response)
-                if error_code == PROVISIONING_ERROR_CODE:
-                    actual_delay = provisioning_retry_delay(
-                        response,
-                        gpu=resolved_gpu,
-                        wait_for_capacity=wait_for_capacity,
-                        start_time=start_time,
-                        timeout=timeout,
-                    )
-                    logger.debug(
-                        "Provisioning in progress, retrying in %.1fs (timeout: %.1fs)",
-                        actual_delay,
-                        timeout,
-                    )
+            delay = next_idempotent_retry_delay(
+                response,
+                ladder,
+                monotonic=time.monotonic,
+                model=model,
+                gpu=resolved_gpu,
+                options=resolved_options,
+                wait_for_capacity=wait_for_capacity,
+                max_oom_retries=max_oom_retries,
+                now=datetime.now(timezone.utc),
+            )
+            if delay is not None:
+                if not ladder.count_after_wait:
                     self._record_retry()
-                    time.sleep(actual_delay)
-                    after_capacity_wait = True
-                    continue
-
-                if error_code == LORA_LOADING_ERROR_CODE:
-                    elapsed = time.monotonic() - start_time
-                    if elapsed >= timeout:
-                        msg = f"Provision timeout ({timeout:.1f}s) exceeded while a LoRA for '{model}' was loading"
-                        raise ProvisioningError(msg, gpu=resolved_gpu, request=parse_request_metadata(response.headers))
-
-                    lora_retries += 1
-
-                    if lora_retries > LORA_LOADING_MAX_RETRIES:
-                        # Extract lora from options for error message
-                        selected_lora = lora_selection(resolved_options)
-                        lora_name = None if selected_lora is LORA_UNSET else selected_lora
-                        msg = f"LoRA loading timeout after {lora_retries} retries"
-                        raise LoraLoadingError(
-                            msg,
-                            lora=str(lora_name) if lora_name else None,
-                            model=model,
-                            request=parse_request_metadata(response.headers),
-                        )
-
-                    # Wait and retry
-                    retry_after = get_retry_after(response)
-                    delay = min(retry_after_or_default(retry_after, LORA_LOADING_DEFAULT_DELAY_S), timeout - elapsed)
-                    logger.debug(
-                        "LoRA loading, retrying in %.1fs (attempt %d/%d)",
-                        delay,
-                        lora_retries,
-                        LORA_LOADING_MAX_RETRIES,
-                    )
+                time.sleep(delay)
+                if ladder.count_after_wait:
                     self._record_retry()
-                    time.sleep(delay)
-                    after_capacity_wait = True
-                    continue
-
-                if error_code == MODEL_LOADING_ERROR_CODE:
-                    # Check if we've exceeded the provision timeout
-                    elapsed = time.monotonic() - start_time
-                    if elapsed >= timeout:
-                        msg = f"Model loading timeout after {elapsed:.1f}s for '{model}'"
-                        raise ModelLoadingError(msg, model=model, request=parse_request_metadata(response.headers))
-
-                    # Wait and retry, respecting remaining time
-                    retry_after = get_retry_after(response)
-                    delay = retry_after_or_default(retry_after, MODEL_LOADING_DEFAULT_DELAY_S)
-                    remaining = timeout - elapsed
-                    actual_delay = min(delay, remaining)
-                    logger.info(
-                        "Model loading in progress, retrying in %.1fs (elapsed: %.1fs, timeout: %.1fs)",
-                        actual_delay,
-                        elapsed,
-                        timeout,
-                    )
-                    self._record_retry()
-                    time.sleep(actual_delay)
-                    after_capacity_wait = True
-                    continue
-
-                if error_code == RESOURCE_EXHAUSTED_ERROR_CODE:
-                    oom_retries = _handle_oom_retry(
-                        response,
-                        start_time=start_time,
-                        oom_retries=oom_retries,
-                        max_oom_retries=max_oom_retries,
-                        timeout=timeout,
-                        model=model,
-                    )
-                    self._record_retry()
-                    continue
-
-            # Retryable pre-execution admission backpressure (pass-2 audit
-            # B1/B2/B7): a 429 RATE_LIMIT, or a retryable 503
-            # (BILLING_CAPACITY_UNAVAILABLE / QUEUE_FULL) the ladder above did
-            # not match. No work was published, so retry within the
-            # provision-timeout budget honoring Retry-After; a give-up raises a
-            # typed RateLimitError (429) or the server's terminal 503.
-            # 402/403 credit/account errors are terminal and NOT handled here.
-            admission_delay = admission_retry_delay(response, start_time=start_time, timeout=timeout)
-            if admission_delay is not None:
-                logger.info(
-                    "Admission backpressure (HTTP %d), retrying in %.1fs (timeout: %.1fs)",
-                    response.status_code,
-                    admission_delay,
-                    timeout,
-                )
-                self._record_retry()
-                time.sleep(admission_delay)
                 continue
-
-            # Handle 504 (gateway timeout): queued work was published, but the
-            # gateway did not receive a worker result before its deadline.
-            # Encode/score/extract are idempotent, so callers that opted into
-            # wait_for_capacity can retry within provision_timeout_s.
-            if response.status_code == HTTP_GATEWAY_TIMEOUT and wait_for_capacity:
-                elapsed = time.monotonic() - start_time
-                if elapsed < timeout:
-                    retry_after = get_retry_after(response)
-                    delay = retry_after_or_default(retry_after, MODEL_LOADING_DEFAULT_DELAY_S)
-                    remaining = timeout - elapsed
-                    actual_delay = min(delay, remaining)
-                    logger.info(
-                        "Gateway timeout (504), retrying in %.1fs (elapsed: %.1fs, timeout: %.1fs)",
-                        actual_delay,
-                        elapsed,
-                        timeout,
-                    )
-                    self._record_retry()
-                    time.sleep(actual_delay)
-                    continue
 
             # Handle errors
             if response.status_code >= HTTP_CLIENT_ERROR:
