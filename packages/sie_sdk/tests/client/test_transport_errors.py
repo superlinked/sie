@@ -184,22 +184,25 @@ def _assert_credentials_absent(error: BaseException) -> None:
 
 
 @pytest.mark.parametrize("call", ["list_models", "encode"])
-def test_sync_connect_failure_hides_base_url_credentials(call: str) -> None:
-    def refuse(request: httpx.Request) -> httpx.Response:
+def test_sync_connect_failure_hides_base_url_credentials(call: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    attempts: list[str] = []
+
+    def refuse(_transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        attempts.append(request.url.host)
         raise httpx.ConnectError(f"connect failed for {CREDENTIALED_BASE}", request=request)
 
-    with httpx.Client(base_url=CREDENTIALED_BASE, transport=httpx.MockTransport(refuse)) as transport:
-        client = SIEClient(CREDENTIALED_BASE, api_key="fake-key", http_client=transport)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", refuse)
+    with SIEClient(CREDENTIALED_BASE, api_key="fake-key") as client:
         with pytest.raises(SIEConnectionError) as raised:
             if call == "encode":
                 client.encode("m", {"text": "hi"}, wait_for_capacity=False)
             else:
                 client.list_models()
     method, path, _ = _SITES[call]
-    # A base URL with userinfo fails the origin check before the transport is reached.
-    assert str(raised.value) == f"Request failed (RequestError) for {method} https://gateway.test{path}"
+    assert attempts == ["gateway.test"]
+    assert str(raised.value) == f"Failed to connect (ConnectError) for {method} https://gateway.test{path}"
     _assert_credentials_absent(raised.value)
-    assert isinstance(raised.value.__cause__, httpx.RequestError)
+    assert isinstance(raised.value.__cause__, httpx.ConnectError)
 
 
 @pytest.mark.parametrize("call", ["list_models", "encode"])
