@@ -1056,14 +1056,13 @@ export class SIEClient {
     // `new URL()` normalizes `http:/v1`, `http:///v1`, `https:///v1` to a
     // bogus host `"v1"` (WHATWG slash-coalescing), so those pass a `hostname`
     // check while silently targeting the wrong host. Require a real
-    // `scheme://<authority>`: `https?://` immediately followed by a non-slash
-    // authority character.
-    const hasRealAuthority = /^https?:\/\/[^/]/i.test(url);
+    // `scheme://<authority>`, as `hasPlainAuthority` reads it: `//` followed by
+    // a character other than `/` or `\`, and no tab, CR or LF anywhere.
     if (
       !parsed ||
       (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
       !parsed.hostname ||
-      !hasRealAuthority
+      !hasPlainAuthority(url)
     ) {
       const shown = urlOriginForMessage(url);
       throw new TypeError(

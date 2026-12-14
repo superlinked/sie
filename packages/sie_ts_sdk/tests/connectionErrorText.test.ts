@@ -150,6 +150,9 @@ describe("connection error text", () => {
     ["https:admin:12345//fake@gateway.test", "Invalid baseUrl (not shown):"],
     ["https:/admin:12345/fake//y@gateway.test", "Invalid baseUrl (not shown):"],
     ["https:/admin:/fake@gateway.test", "Invalid baseUrl (not shown):"],
+    // The parser reads "\\" as "/" and drops a tab, so neither may follow "//".
+    ["http://\\fake.gateway.test/", "Invalid baseUrl (not shown):"],
+    ["http://gate\tway.test/fake", "Invalid baseUrl (not shown):"],
   ])("shows only the scheme, host and port of a rejected baseUrl %s", (baseUrl, shown) => {
     let message = "";
     try {
@@ -176,7 +179,7 @@ describe("connection error text", () => {
     );
   });
 
-  it("strips control characters from a server detail echoed in a pool error", async () => {
+  it("cleans control characters in a server detail echoed in a pool error", async () => {
     mockFetch.mockResolvedValue(
       new Response(JSON.stringify({ detail: { message: "pool 'p\nwest' is invalid\u2028" } }), {
         status: 400,
@@ -186,7 +189,9 @@ describe("connection error text", () => {
 
     const error = await client.createPool("p", { l4: 1 }).catch((caught: unknown) => caught);
 
-    expect((error as PoolError).message).toBe("Failed to create pool 'p': pool 'pwest' is invalid");
+    expect((error as PoolError).message).toBe(
+      "Failed to create pool 'p': pool 'p west' is invalid ",
+    );
   });
 
   it("shows only validated numbers in the job result warnings", async () => {
@@ -213,7 +218,7 @@ describe("connection error text", () => {
     for (const line of lines) expect(line).not.toContain("\n");
   });
 
-  it("strips control characters from a pool name in its error", async () => {
+  it("cleans control characters in a pool name in its error", async () => {
     mockFetch.mockRejectedValue(new Error("socket closed"));
     const client = new SIEClient("http://localhost:8080");
 
@@ -221,7 +226,7 @@ describe("connection error text", () => {
       .createPool("p\r\n\u0085\u2028forged", { l4: 1 })
       .catch((caught: unknown) => caught);
 
-    expect((error as PoolError).message).toBe("Failed to create pool 'pforged' (Error)");
+    expect((error as PoolError).message).toBe("Failed to create pool 'p    forged' (Error)");
   });
 
   it("removes bidi and format characters from a label and caps its length", () => {
@@ -243,7 +248,7 @@ describe("connection error text", () => {
     expect((error as PoolError).message).toBe("Failed to create pool 'pdegrof' (Error)");
   });
 
-  it("strips control characters from the server version in its warning", async () => {
+  it("cleans control characters in the server version in its warning", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     mockFetch.mockResolvedValue(
       new Response(
@@ -262,14 +267,14 @@ describe("connection error text", () => {
     await client.chatCompletions({ model: "m", messages: [{ role: "user", content: "hi" }] });
 
     const lines = warn.mock.calls.map(([line]) => String(line));
-    expect(lines.some((line) => line.includes("server 99.0.0[2J."))).toBe(true);
+    expect(lines.some((line) => line.includes("server 99.0.0 [2J ."))).toBe(true);
     for (const line of lines) {
       expect(line).not.toContain("\u001b");
       expect(line).not.toContain("\u0085");
     }
   });
 
-  it("strips control characters from a job id in its warnings", async () => {
+  it("cleans control characters in a job id in its warnings", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const job = {
       id: "job-1",
@@ -288,8 +293,8 @@ describe("connection error text", () => {
     await client.jobs.results("job-1\u001b[2J\u2029");
 
     const lines = warn.mock.calls.map(([line]) => String(line));
-    expect(lines.some((line) => line.includes("job job-1[2J chunk (seq=0)"))).toBe(true);
-    expect(lines.some((line) => line.includes("job job-1[2J results are incomplete"))).toBe(true);
+    expect(lines.some((line) => line.includes("job job-1 [2J  chunk (seq=0)"))).toBe(true);
+    expect(lines.some((line) => line.includes("job job-1 [2J  results are incomplete"))).toBe(true);
     for (const line of lines) {
       expect(line).not.toContain("\u001b");
       expect(line).not.toContain("\u2029");
@@ -313,10 +318,12 @@ describe("connection error text", () => {
   });
 });
 
-// Server text with a line break, a line separator, an escape sequence and a
-// bidi override, and the same text as it may appear in a message.
+// Server text with a line break, a line separator, an escape sequence, a bidi
+// override and a C1 character, and the same text as it may appear in a
+// message: each control or separator character becomes a space, and the bidi
+// override is removed.
 const FORGED = "line one\nline\u2028two\u001b[2J\u202Eowt\u0085";
-const CLEANED = "line onelinetwo[2Jowt";
+const CLEANED = "line one line two [2Jowt ";
 
 function jsonResponse(body: unknown, status: number, headers: Record<string, string> = {}) {
   return new Response(JSON.stringify(body), { status, headers });
@@ -356,11 +363,11 @@ describe("server text in errors", () => {
     ["ServerError", () => new ServerError(FORGED, "BAD", 500)],
     ["SIEStreamError", () => new SIEStreamError(FORGED)],
     ["ModelLoadFailedError", () => new ModelLoadFailedError(FORGED, { model: "m" })],
-  ])("removes control and bidi characters from a %s message", (_name, build) => {
+  ])("cleans control and bidi characters in a %s message", (_name, build) => {
     expect(build().message).toBe(CLEANED);
   });
 
-  it("removes control and bidi characters from an unsupported dtype in its error", () => {
+  it("cleans control and bidi characters in an unsupported dtype in its error", () => {
     const packed = packMessage({
       nd: true,
       type: `<x${FORGED}`,
@@ -369,6 +376,11 @@ describe("server text in errors", () => {
     });
 
     expect(() => unpackMessage(packed)).toThrow(new Error(`Unsupported numpy dtype: <x${CLEANED}`));
+  });
+
+  it("keeps words apart where a control or separator character was", () => {
+    expect(new SIEError("line one\nline two").message).toBe("line one line two");
+    expect(safeLabel("tenant\tone\u2028two")).toBe("tenant one two");
   });
 
   it("caps an error message", () => {
@@ -403,11 +415,11 @@ describe("server text in errors", () => {
     ],
     ["a detail string", () => handleError(jsonResponse({ detail: FORGED }, 400))],
     ["a top-level message", () => handleError(jsonResponse({ message: FORGED }, 500))],
-  ])("removes control and bidi characters from %s", async (_label, run) => {
+  ])("cleans control and bidi characters in %s", async (_label, run) => {
     expect((await thrown(run)).message).toBe(CLEANED);
   });
 
-  it("removes control and bidi characters from a chat stream error", async () => {
+  it("cleans control and bidi characters in a chat stream error", async () => {
     mockFetch.mockResolvedValueOnce(sseResponse([{ choices: [], error: { message: FORGED } }]));
     const client = new SIEClient("http://localhost:8080");
 
@@ -419,7 +431,7 @@ describe("server text in errors", () => {
     expect(error.message).toBe(CLEANED);
   });
 
-  it("removes control and bidi characters from a generate stream error", async () => {
+  it("cleans control and bidi characters in a generate stream error", async () => {
     mockFetch.mockResolvedValueOnce(sseResponse([{ error: { message: FORGED, code: "x" } }]));
     const client = new SIEClient("http://localhost:8080");
 
@@ -429,7 +441,7 @@ describe("server text in errors", () => {
     expect(error.message).toBe(CLEANED);
   });
 
-  it("removes control and bidi characters from a failed response event", async () => {
+  it("cleans control and bidi characters in a failed response event", async () => {
     mockFetch.mockResolvedValueOnce(
       sseResponse([{ type: "response.failed", response: { error: { message: FORGED } } }]),
     );
@@ -451,7 +463,7 @@ describe("server text in errors", () => {
     expect(error.message).toBe("stream error");
   });
 
-  it("removes control and line separator characters from a job that is not terminal", async () => {
+  it("cleans control and line separator characters in a job that is not terminal", async () => {
     mockFetch.mockResolvedValueOnce(
       jsonResponse({ id: "job-1", state: "running\u2028\u2029", total_items: 1 }, 200),
     );
@@ -460,7 +472,7 @@ describe("server text in errors", () => {
     const error = await thrown(() => client.jobs.results("job-1\u001b[2J\u202E"));
 
     expect(error).toBeInstanceOf(RequestError);
-    expect(error.message.startsWith('job job-1[2J is "running", not terminal;')).toBe(true);
+    expect(error.message.startsWith('job job-1 [2J is "running  ", not terminal;')).toBe(true);
   });
 
   it("names the status of a pool error whose detail is not text", async () => {
