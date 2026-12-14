@@ -133,6 +133,15 @@ _PARITY_CASES: list[bytes | str] = [
     b"tru",
     b"true false",
     b'{"a":1,"a":2}',
+    # Duplicate members: an unpaired surrogate escape is refused even in the
+    # member that the last duplicate replaces, valid duplicates are accepted.
+    b'{"a":"\\ud800","a":"x"}',
+    b'{"\\udc00":1,"a":2}',
+    b'{"a":["\\ud800"],"a":1}',
+    b'{"a":{"b":"\\udfff","b":1}}',
+    b'[{"a":"\\ud800","a":1}]',
+    b'{"a":"\\ud83d\\ude00","a":"x"}',
+    b'{"a":"\\u00e9","a":"x"}',
     b'"\\/"',
     b'"\xe2\x80\xa8"',
 ]
@@ -430,6 +439,15 @@ def test_resolve_parses_the_depth_limit_and_refuses_one_more(tmp_path: Path) -> 
     assert accepted.json()["model"] == "org/model"
     assert refused.status_code == 400
     assert refused.json()["detail"]["error"] == "parse_error"
+
+
+def test_resolve_refuses_a_surrogate_in_a_replaced_duplicate_member(tmp_path: Path) -> None:
+    client = _client(tmp_path, {"org__model": _model_yaml("org/model", "0.5")})
+
+    response = client.post("/v1/configs/resolve", content=b'{"model":"\\ud800","model":"org/model"}')
+
+    assert response.status_code == 400
+    assert response.json()["detail"]["error"] == "parse_error"
 
 
 def test_resolve_refuses_a_body_over_the_limit_with_413(tmp_path: Path) -> None:

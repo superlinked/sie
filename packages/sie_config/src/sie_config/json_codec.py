@@ -4,7 +4,8 @@
 used before) accepts, and refuses the rest:
 
 - input is UTF-8 bytes, or a str that encodes to UTF-8. A byte order mark,
-  invalid UTF-8 and unpaired surrogates, raw or escaped, are refused;
+  invalid UTF-8 and unpaired surrogates, raw or escaped, are refused, also in
+  an object member that a later duplicate key replaces;
 - ``NaN``, ``Infinity``, ``-Infinity`` and numbers that overflow a double are
   refused;
 - integers outside the signed and unsigned 64-bit range become floats;
@@ -102,20 +103,37 @@ def _check_depth(raw: bytes) -> None:
             depth -= 1
 
 
-def _check_surrogates(value: object, text: str) -> None:
-    if not _SURROGATE_ESCAPE.search(text):
-        return
+def _holds_surrogate(value: object) -> bool:
+    """Whether a str, or a str in nested arrays, holds a surrogate.
+
+    Objects are not entered: ``_checked_object`` checks each one as it is built.
+    """
     pending = [value]
     while pending:
         item = pending.pop()
         if isinstance(item, str):
             if _SURROGATE.search(item):
-                raise _refuse("unpaired surrogate in string", text)
-        elif isinstance(item, dict):
-            pending.extend(item)
-            pending.extend(item.values())
+                return True
         elif isinstance(item, list):
             pending.extend(item)
+    return False
+
+
+def _checked_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # Every member is checked before dict() keeps only the last of duplicate keys.
+    for key, value in pairs:
+        if _SURROGATE.search(key) or _holds_surrogate(value):
+            raise _refuse("unpaired surrogate in string")
+    return dict(pairs)
+
+
+# Used only for text with a surrogate escape, so other documents skip the hook.
+_CHECKING_DECODER = json.JSONDecoder(
+    parse_float=_parse_float,
+    parse_int=_parse_int,
+    parse_constant=_parse_constant,
+    object_pairs_hook=_checked_object,
+)
 
 
 def loads(data: bytes | bytearray | memoryview | str) -> Any:
@@ -134,11 +152,13 @@ def loads(data: bytes | bytearray | memoryview | str) -> Any:
     except UnicodeDecodeError as error:
         raise _refuse("str is not valid UTF-8", "", error.start) from error
     _check_depth(raw)
+    decoder = _CHECKING_DECODER if _SURROGATE_ESCAPE.search(text) else _DECODER
     try:
-        value = _DECODER.decode(text)
+        value = decoder.decode(text)
     except RecursionError as error:
         raise _refuse("recursion limit reached while parsing", text) from error
-    _check_surrogates(value, text)
+    if decoder is _CHECKING_DECODER and _holds_surrogate(value):
+        raise _refuse("unpaired surrogate in string", text)
     return value
 
 
