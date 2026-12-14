@@ -733,8 +733,12 @@ function urlOriginForLogging(url: string): string {
 }
 
 /**
- * `url` with any `user:password@` replaced by `***@`, for a message about a
- * rejected baseUrl.
+ * Only the `scheme://host[:port]` of `url`, for a message about a rejected
+ * baseUrl, or `""` when it has no host.
+ *
+ * Userinfo, path, query and fragment never appear, and control characters
+ * are removed. A value without `//`, such as `admin:secret@host:8080`, has no
+ * host and shows nothing, because its "scheme" may be a user name.
  *
  * The SDK never puts a caught error's own `message` into its messages or
  * warnings. fetch quotes an invalid header value (credential included) and
@@ -742,8 +746,25 @@ function urlOriginForLogging(url: string): string {
  * `cause` error codes are used. `tests/connectionErrorText.test.ts` sweeps
  * the sources for this.
  */
-function redactUserinfo(url: string): string {
-  return url.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#]*@/i, "$1***@");
+function urlOriginForMessage(url: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return "";
+  }
+  if (!parsed.host) return "";
+  return safeLabel(`${parsed.protocol}//${parsed.host}`);
+}
+
+/** `value` without control characters, for a name or id in a message. */
+function safeLabel(value: string): string {
+  return [...value]
+    .filter((character) => {
+      const code = character.charCodeAt(0);
+      return code >= 0x20 && code !== 0x7f;
+    })
+    .join("");
 }
 
 /**
@@ -1015,8 +1036,9 @@ export class SIEClient {
       !parsed.hostname ||
       !hasRealAuthority
     ) {
+      const shown = urlOriginForMessage(url);
       throw new TypeError(
-        `Invalid baseUrl "${redactUserinfo(url)}": must be an absolute http(s) URL with a host, e.g. "http://localhost:8080".`,
+        `Invalid baseUrl ${shown ? `"${shown}"` : "without a host"}: must be an absolute http(s) URL with a host, e.g. "http://localhost:8080".`,
       );
     }
     // Remove trailing slashes, without a regex: `/\/+$/` backtracks
@@ -2512,7 +2534,7 @@ export class SIEClient {
         } catch {
           // Use status text
         }
-        throw new PoolError(`Failed to create pool '${name}': ${errorMsg}`, name);
+        throw new PoolError(`Failed to create pool '${safeLabel(name)}': ${errorMsg}`, name);
       }
 
       if (alreadyTracking || this.pools.has(name)) {
@@ -2595,10 +2617,10 @@ export class SIEClient {
         throw error;
       }
       if (error instanceof Error && error.name === "AbortError") {
-        throw new PoolError(`Timeout creating pool '${name}'`, name);
+        throw new PoolError(`Timeout creating pool '${safeLabel(name)}'`, name);
       }
       throw new PoolError(
-        `Failed to create pool '${name}' (${error instanceof Error ? error.name : "Unknown error"})`,
+        `Failed to create pool '${safeLabel(name)}' (${error instanceof Error ? error.name : "Unknown error"})`,
         name,
       );
     } finally {
@@ -2728,7 +2750,7 @@ export class SIEClient {
       }
       if (sdkMajor !== serverMajor || Math.abs(sdkMinor - serverMinor) > 1) {
         console.warn(
-          `[SIE SDK] Version skew detected: SDK ${SDK_VERSION}, server ${serverVersion}. Consider upgrading.`,
+          `[SIE SDK] Version skew detected: SDK ${SDK_VERSION}, server ${safeLabel(serverVersion)}. Consider upgrading.`,
         );
         this.versionWarningLogged = true;
       }
@@ -3344,7 +3366,7 @@ export class SIEClient {
             // than folding it into the neutral incompleteness warning below.
             if (!(error instanceof MalformedChunkError)) throw error;
             console.warn(
-              `[SIE SDK] job ${jobId} chunk (seq=${chunk.seq}) ref could not be decoded (malformed bytes); its items are omitted from the results`,
+              `[SIE SDK] job ${safeLabel(jobId)} chunk (seq=${chunk.seq}) ref could not be decoded (malformed bytes); its items are omitted from the results`,
             );
           }
         }
@@ -3368,7 +3390,7 @@ export class SIEClient {
         // unpublished chunk OR an undecodable ref, and this call cannot prove
         // billing from the status doc.
         console.warn(
-          `[SIE SDK] job ${jobId} results are incomplete: retrieved ${retrieved} of ${totalItems} items`,
+          `[SIE SDK] job ${safeLabel(jobId)} results are incomplete: retrieved ${retrieved} of ${totalItems} items`,
         );
       }
       return {

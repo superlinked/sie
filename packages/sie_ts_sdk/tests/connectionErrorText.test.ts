@@ -105,10 +105,81 @@ describe("connection error text", () => {
     expect((error as PoolError).message).toBe("Failed to create pool 'p' (Error)");
   });
 
-  it("shows a rejected baseUrl without its userinfo", () => {
-    expect(() => new SIEClient("ftp://u:p@gateway.test/")).toThrow(
-      'Invalid baseUrl "ftp://***@gateway.test/"',
+  it.each([
+    ["ftp://u:p@gateway.test/", 'Invalid baseUrl "ftp://gateway.test":'],
+    ["htps://gateway.test/v1?token=fake-token-value", 'Invalid baseUrl "htps://gateway.test":'],
+    ["ftp://gateway.test:2121/\u001b[2J", 'Invalid baseUrl "ftp://gateway.test:2121":'],
+    ["admin:fake-secret@localhost:8080", "Invalid baseUrl without a host:"],
+    ["u:p@gateway.test/?token=fake-token-value", "Invalid baseUrl without a host:"],
+  ])("shows only the scheme, host and port of a rejected baseUrl %s", (baseUrl, shown) => {
+    let message = "";
+    try {
+      new SIEClient(baseUrl);
+    } catch (caught) {
+      message = (caught as TypeError).message;
+    }
+    expect(message.startsWith(shown)).toBe(true);
+    for (const secret of ["u:p", "admin", "fake-secret", "token", "\u001b"]) {
+      expect(message).not.toContain(secret);
+    }
+  });
+
+  it("strips control characters from a pool name in its error", async () => {
+    mockFetch.mockRejectedValue(new Error("socket closed"));
+    const client = new SIEClient("http://localhost:8080");
+
+    const error = await client
+      .createPool("p\r\nforged", { l4: 1 })
+      .catch((caught: unknown) => caught);
+
+    expect((error as PoolError).message).toBe("Failed to create pool 'pforged' (Error)");
+  });
+
+  it("strips control characters from the server version in its warning", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mockFetch.mockResolvedValue(
+      new Response(
+        JSON.stringify({ id: "c", object: "chat.completion", model: "m", choices: [] }),
+        {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "X-SIE-Server-Version": "99.0.0\u001b[2J",
+          },
+        },
+      ),
     );
+    const client = new SIEClient("http://localhost:8080");
+
+    await client.chatCompletions({ model: "m", messages: [{ role: "user", content: "hi" }] });
+
+    const lines = warn.mock.calls.map(([line]) => String(line));
+    expect(lines.some((line) => line.includes("server 99.0.0[2J."))).toBe(true);
+    for (const line of lines) expect(line).not.toContain("\u001b");
+  });
+
+  it("strips control characters from a job id in its warnings", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const job = {
+      id: "job-1",
+      state: "succeeded",
+      total_items: 2,
+      output: {
+        kind: "refs",
+        chunks: [{ seq: 0, items: 2, state: "succeeded", ref: "http://refs.local/c0" }],
+      },
+    };
+    mockFetch
+      .mockResolvedValueOnce(new Response(JSON.stringify(job), { status: 200 }))
+      .mockResolvedValueOnce(new Response(new Uint8Array([0xc1]), { status: 200 }));
+    const client = new SIEClient("http://localhost:8080");
+
+    await client.jobs.results("job-1\u001b[2J");
+
+    const lines = warn.mock.calls.map(([line]) => String(line));
+    expect(lines.some((line) => line.includes("job job-1[2J chunk (seq=0)"))).toBe(true);
+    expect(lines.some((line) => line.includes("job job-1[2J results are incomplete"))).toBe(true);
+    for (const line of lines) expect(line).not.toContain("\u001b");
   });
 
   it("does not quote a payload-store ref it cannot read", async () => {
