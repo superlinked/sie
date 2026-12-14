@@ -1737,10 +1737,9 @@ struct ProfilePoolRoute {
 
 /// Failure modes of [`resolve_profile_and_pool`].
 ///
-/// Error *rendering* stays with each caller so the native
-/// (`endpoint_error_response`) and OpenAI (`json_openai_error`) surfaces keep
-/// their exact status / code / param wire shape; this enum only carries the
-/// labels both callers need for the rejection metric.
+/// [`profile_pool_error_response`] renders every variant. Each caller names
+/// its envelope and the `param` of a pool error, so the native and OpenAI
+/// surfaces keep their exact status, code and param.
 enum ProfilePoolError {
     /// A caller-supplied routing header is not valid UTF-8.
     InvalidHeader { header: &'static str },
@@ -1748,6 +1747,61 @@ enum ProfilePoolError {
     InvalidPool,
     /// Model is assigned to a different pool than the request targeted.
     PoolMismatch { message: String },
+}
+
+/// The envelope a caller answers a [`ProfilePoolError`] in.
+#[derive(Clone, Copy)]
+enum ProfilePoolEnvelope<'a> {
+    /// The endpoint's own envelope, per [`endpoint_error_response`]: native
+    /// `detail` or OpenAI.
+    Endpoint(&'a str),
+    /// The OpenAI envelope.
+    OpenAi,
+}
+
+/// The `400` for a rejected machine-profile or pool override.
+///
+/// A header that is not valid UTF-8 names the header as `param`. An invalid
+/// or conflicting pool names `pool_param`, which each caller passes: `pool`
+/// on the native resolver and `X-SIE-Pool` on the compatible and governed
+/// paths. The two values are today's wire answers and are kept apart on
+/// purpose.
+fn profile_pool_error_response(
+    error: ProfilePoolError,
+    envelope: ProfilePoolEnvelope<'_>,
+    pool_param: &'static str,
+) -> Response {
+    let (param, message) = match error {
+        ProfilePoolError::InvalidHeader { header } => {
+            (header, format!("{header} header must be valid UTF-8"))
+        }
+        ProfilePoolError::InvalidPool => (
+            pool_param,
+            "Invalid pool name: only [A-Za-z0-9_-] are allowed (max 128 chars)".to_string(),
+        ),
+        ProfilePoolError::PoolMismatch { message } => (pool_param, message),
+    };
+    match envelope {
+        ProfilePoolEnvelope::Endpoint(endpoint) => endpoint_error_response(
+            endpoint,
+            StatusCode::BAD_REQUEST,
+            err_code::INVALID_REQUEST,
+            oai_type::INVALID_REQUEST,
+            oai_code::INVALID_REQUEST,
+            Some(param),
+            message,
+        ),
+        ProfilePoolEnvelope::OpenAi => (
+            StatusCode::BAD_REQUEST,
+            Json(json_openai_error(
+                message,
+                oai_type::INVALID_REQUEST,
+                Some(param),
+                oai_code::INVALID_REQUEST,
+            )),
+        )
+            .into_response(),
+    }
 }
 
 /// Parse only caller-supplied profile/pool overrides.
@@ -2124,45 +2178,9 @@ fn governed_profile_and_pool(
     headers: &HeaderMap,
     route: &GovernedGenerationRoute,
 ) -> Result<ProfilePoolRoute, Response> {
-    let overrides = match parse_profile_and_pool_overrides(state, headers) {
-        Ok(overrides) => overrides,
-        Err(ProfilePoolError::InvalidHeader { header }) => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(json_openai_error(
-                    format!("{header} header must be valid UTF-8"),
-                    oai_type::INVALID_REQUEST,
-                    Some(header),
-                    oai_code::INVALID_REQUEST,
-                )),
-            )
-                .into_response());
-        }
-        Err(ProfilePoolError::InvalidPool) => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(json_openai_error(
-                    "Invalid pool name: only [A-Za-z0-9_-] are allowed (max 128 chars)".to_string(),
-                    oai_type::INVALID_REQUEST,
-                    Some("X-SIE-Pool"),
-                    oai_code::INVALID_REQUEST,
-                )),
-            )
-                .into_response());
-        }
-        Err(ProfilePoolError::PoolMismatch { message }) => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(json_openai_error(
-                    message,
-                    oai_type::INVALID_REQUEST,
-                    Some("X-SIE-Pool"),
-                    oai_code::INVALID_REQUEST,
-                )),
-            )
-                .into_response());
-        }
-    };
+    let overrides = parse_profile_and_pool_overrides(state, headers).map_err(|error| {
+        profile_pool_error_response(error, ProfilePoolEnvelope::OpenAi, "X-SIE-Pool")
+    })?;
 
     if !overrides.pool_name.is_empty() && !overrides.pool_name.eq_ignore_ascii_case(&route.pool) {
         return Err((
@@ -2633,7 +2651,7 @@ async fn resolve_routing(
         .unwrap_or_else(|| crate::types::bundle::DEFAULT_ENGINE.to_string());
 
     // Machine-profile + pool resolution, shared with the generation path via
-    // `resolve_profile_and_pool`. Errors are rendered here in this endpoint's
+    // `resolve_profile_and_pool`. Errors are answered in this endpoint's
     // envelope (native `detail` or OpenAI, per `endpoint_error_response`).
     let ProfilePoolRoute {
         gpu,
@@ -2645,42 +2663,15 @@ async fn resolve_routing(
             Err(response) => return Err(Box::new(response)),
         }
     } else {
-        match resolve_profile_and_pool(state, headers, &model_name).await {
-            Ok(route) => route,
-            Err(ProfilePoolError::InvalidHeader { header }) => {
-                return Err(Box::new(endpoint_error_response(
-                    endpoint,
-                    StatusCode::BAD_REQUEST,
-                    err_code::INVALID_REQUEST,
-                    oai_type::INVALID_REQUEST,
-                    oai_code::INVALID_REQUEST,
-                    Some(header),
-                    format!("{header} header must be valid UTF-8"),
-                )));
-            }
-            Err(ProfilePoolError::InvalidPool) => {
-                return Err(Box::new(endpoint_error_response(
-                    endpoint,
-                    StatusCode::BAD_REQUEST,
-                    err_code::INVALID_REQUEST,
-                    oai_type::INVALID_REQUEST,
-                    oai_code::INVALID_REQUEST,
-                    Some("pool"),
-                    "Invalid pool name: only [A-Za-z0-9_-] are allowed (max 128 chars)",
-                )));
-            }
-            Err(ProfilePoolError::PoolMismatch { message }) => {
-                return Err(Box::new(endpoint_error_response(
-                    endpoint,
-                    StatusCode::BAD_REQUEST,
-                    err_code::INVALID_REQUEST,
-                    oai_type::INVALID_REQUEST,
-                    oai_code::INVALID_REQUEST,
-                    Some("pool"),
-                    message,
-                )));
-            }
-        }
+        resolve_profile_and_pool(state, headers, &model_name)
+            .await
+            .map_err(|error| {
+                Box::new(profile_pool_error_response(
+                    error,
+                    ProfilePoolEnvelope::Endpoint(endpoint),
+                    "pool",
+                ))
+            })?
     };
 
     Ok(RoutingResult {
@@ -9088,8 +9079,8 @@ async fn resolve_generation_route(
         .as_ref()
         .map_or_else(|| bundle.to_string(), |route| route.bundle.clone());
     // Machine-profile + pool resolution, shared with the primitive path via
-    // `resolve_profile_and_pool`. Errors are rendered here in the OpenAI
-    // envelope (`json_openai_error`), preserving the compat surface.
+    // `resolve_profile_and_pool`. Errors are answered in the OpenAI
+    // envelope, preserving the compat surface.
     // #1841: a sealed custom-model route carries its own machine profile + pool,
     // so it short-circuits catalog profile/pool resolution entirely.
     let (gpu, pool_name, gpu_configured) = if let Some(route) = &sealed {
@@ -9100,50 +9091,12 @@ async fn resolve_generation_route(
     } else if let Some(RemoteFallbackOverride(plan)) = bridge {
         (String::new(), plan.pool.clone(), true)
     } else {
-        match resolve_profile_and_pool(state, hdr, customer_model).await {
-            Ok(ProfilePoolRoute {
-                gpu,
-                pool_name,
-                gpu_configured,
-            }) => (gpu, pool_name, gpu_configured),
-            Err(ProfilePoolError::InvalidHeader { header }) => {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    Json(json_openai_error(
-                        format!("{header} header must be valid UTF-8"),
-                        oai_type::INVALID_REQUEST,
-                        Some(header),
-                        oai_code::INVALID_REQUEST,
-                    )),
-                )
-                    .into_response());
-            }
-            Err(ProfilePoolError::InvalidPool) => {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    Json(json_openai_error(
-                        "Invalid pool name: only [A-Za-z0-9_-] are allowed (max 128 chars)"
-                            .to_string(),
-                        oai_type::INVALID_REQUEST,
-                        Some("X-SIE-Pool"),
-                        oai_code::INVALID_REQUEST,
-                    )),
-                )
-                    .into_response());
-            }
-            Err(ProfilePoolError::PoolMismatch { message }) => {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    Json(json_openai_error(
-                        message,
-                        oai_type::INVALID_REQUEST,
-                        Some("X-SIE-Pool"),
-                        oai_code::INVALID_REQUEST,
-                    )),
-                )
-                    .into_response());
-            }
-        }
+        let route = resolve_profile_and_pool(state, hdr, customer_model)
+            .await
+            .map_err(|error| {
+                profile_pool_error_response(error, ProfilePoolEnvelope::OpenAi, "X-SIE-Pool")
+            })?;
+        (route.gpu, route.pool_name, route.gpu_configured)
     };
 
     if !gpu_configured {
