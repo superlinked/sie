@@ -233,6 +233,9 @@ describe("connection error text", () => {
     expect(safeLabel("a\u202Ab\u202Ec\u2066d\u2069e\u200Bf\u200Fg\u061Ch\uFEFFi")).toBe(
       "abcdefghi",
     );
+    // Every format character goes, the word joiner and soft hyphen included.
+    expect(safeLabel("a\u2060b\u00ADc")).toBe("abc");
+    expect(new SIEError("a\u2060b\u00ADc").message).toBe("abc");
     expect(safeLabel("x".repeat(600))).toBe("x".repeat(512));
     expect(safeLabel("\u{1F600}".repeat(600))).toBe("\u{1F600}".repeat(512));
   });
