@@ -110,6 +110,12 @@ class ReadTest(FolderCase):
         qrels.write_text("query-id\tcorpus-id\tscore\nq1\td2\t1\n", encoding="utf-8")
         self.assertEqual(load_qrels(str(self.folder), folder_revision(str(self.folder))), {"q1": {"d2": 1}})
 
+    def test_a_record_holding_a_line_separator_character_stays_one_record(self):
+        with (self.folder / "corpus.jsonl").open("a", encoding="utf-8") as corpus:
+            corpus.write(json.dumps({"_id": "d6", "text": "one\u2028two\u0085three"}, ensure_ascii=False) + "\r\n")
+        corpus_rows = load_corpus(str(self.folder), folder_revision(str(self.folder)))
+        self.assertEqual(corpus_rows["d6"]["text"], "one\u2028two\u0085three")
+
     def test_a_folder_without_the_qrels_file_is_refused_before_any_request(self):
         (self.folder / "qrels" / "test.tsv").unlink()
         code, _, stderr, factory = self.quality()

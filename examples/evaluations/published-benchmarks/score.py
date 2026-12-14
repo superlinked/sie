@@ -177,9 +177,14 @@ def _local_file(task_name: str, revision: str, name: str) -> tuple[Path, str]:
     return Path(task_name) / name, contents[name].decode("utf-8")
 
 
+def _records(text: str) -> list[str]:
+    """Split at LF or CRLF only: JSON text may hold U+2028 and other characters `splitlines` breaks on."""
+    return [line.removesuffix("\r") for line in text.split("\n")]
+
+
 def _jsonl_by_id(path: Path, text: str) -> dict[str, dict[str, Any]]:
     rows: dict[str, dict[str, Any]] = {}
-    for number, line in enumerate(text.splitlines(), start=1):
+    for number, line in enumerate(_records(text), start=1):
         if not line.strip():
             continue
         row = json.loads(line)
@@ -193,7 +198,7 @@ def _jsonl_by_id(path: Path, text: str) -> dict[str, dict[str, Any]]:
 
 def _local_qrels(path: Path, text: str) -> Qrels:
     qrels: Qrels = {}
-    for number, line in enumerate(text.splitlines(), start=1):
+    for number, line in enumerate(_records(text), start=1):
         fields = line.split("\t")
         if not line.strip() or (number == 1 and [field.strip() for field in fields] == QRELS_HEADER):
             continue
@@ -472,7 +477,7 @@ def write_jsonl(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [json.loads(line) for line in _records(path.read_text(encoding="utf-8")) if line.strip()]
 
 
 def _sibling(result_path: Path, record: Mapping[str, Any], key: str, label: str) -> Path:
