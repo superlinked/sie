@@ -1,5 +1,6 @@
 from urllib.parse import urlparse
 
+import aiohttp
 import pytest
 
 # sie_mcp.server pulls in FastMCP (`mcp`), which is intentionally outside the public
@@ -16,7 +17,6 @@ from sie_mcp.config import (
 )
 from sie_mcp.server import _client_headers, _lifespan, _page_spans, _resolve_text_input, _transport_security
 from sie_sdk import SIEAsyncClient
-from sie_sdk.client._shared import SIE_SERVERLESS_BASE_URL
 from starlette.testclient import TestClient
 
 
@@ -213,7 +213,7 @@ def test_anonymous_edge_with_allowed_hosts_uses_that_list(monkeypatch: pytest.Mo
 @pytest.mark.parametrize(
     ("api_key", "base_url", "expected"),
     [
-        ("placeholder", None, SIE_SERVERLESS_BASE_URL),
+        ("placeholder", None, "https://api.superlinked.com"),
         (None, None, "http://localhost:8080"),
         ("placeholder", "https://gateway.example.com", "https://gateway.example.com"),
     ],
@@ -229,3 +229,26 @@ async def test_lifespan_client_targets(
 
     async with _lifespan(object()) as state:  # type: ignore[arg-type]
         assert state["client"].base_url == expected
+
+
+class _RequestRecordedError(Exception):
+    pass
+
+
+async def test_api_key_goes_only_to_sie_serverless(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[tuple[str, str | None]] = []
+
+    async def _record(_connector: object, request: aiohttp.ClientRequest, *_args: object, **_kwargs: object) -> None:
+        sent.append((str(request.url.origin()), request.headers.get("Authorization")))
+        raise _RequestRecordedError
+
+    monkeypatch.setenv("SIE_API_KEY", "placeholder")
+    monkeypatch.delenv("SIE_BASE_URL", raising=False)
+    monkeypatch.setattr(aiohttp.TCPConnector, "connect", _record)
+
+    async with _lifespan(object()) as state:  # type: ignore[arg-type]
+        with pytest.raises(_RequestRecordedError):
+            await state["client"].encode("BAAI/bge-m3", {"text": "x"})
+
+    assert sent
+    assert set(sent) == {("https://api.superlinked.com", "Bearer placeholder")}

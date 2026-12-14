@@ -13,7 +13,6 @@ from sie_mcp.config import (
     DEFAULT_VLOCR_MODEL,
     MCPConfig,
 )
-from sie_sdk.client._shared import SIE_SERVERLESS_BASE_URL
 
 
 def test_vlocr_model_defaults_when_unset(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -154,14 +153,34 @@ def test_blank_model_and_base_url_fall_back(
     assert getattr(MCPConfig.from_env(), field) == default
 
 
-@pytest.mark.parametrize("base_url", [None, "", "   "])
-def test_api_key_without_base_url_targets_sie_serverless(monkeypatch: pytest.MonkeyPatch, base_url: str | None) -> None:
+def test_api_key_without_base_url_targets_sie_serverless(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SIE_API_KEY", "placeholder")
-    if base_url is None:
-        monkeypatch.delenv("SIE_BASE_URL", raising=False)
-    else:
-        monkeypatch.setenv("SIE_BASE_URL", base_url)
-    assert MCPConfig.from_env().sie_base_url == SIE_SERVERLESS_BASE_URL
+    monkeypatch.delenv("SIE_BASE_URL", raising=False)
+    assert MCPConfig.from_env().sie_base_url == "https://api.superlinked.com"
+
+
+@pytest.mark.parametrize("blank", ["", "   ", "\t\n"])
+def test_blank_base_url_with_an_api_key_is_a_startup_error(monkeypatch: pytest.MonkeyPatch, blank: str) -> None:
+    # ``docker run -e SIE_BASE_URL="$SIE_BASE_URL"`` passes an empty value when the
+    # shell variable is unset. That must not send the key to SIE Serverless.
+    monkeypatch.setenv("SIE_API_KEY", "placeholder")
+    monkeypatch.setenv("SIE_BASE_URL", blank)
+    with pytest.raises(ValueError, match="SIE_BASE_URL"):
+        MCPConfig.from_env()
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_whitespace_api_key_is_no_key(monkeypatch: pytest.MonkeyPatch, blank: str) -> None:
+    monkeypatch.setenv("SIE_API_KEY", blank)
+    monkeypatch.delenv("SIE_BASE_URL", raising=False)
+    cfg = MCPConfig.from_env()
+    assert cfg.sie_api_key is None
+    assert cfg.sie_base_url == "http://localhost:8080"
+
+
+def test_api_key_is_stripped(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SIE_API_KEY", "  placeholder\n")
+    assert MCPConfig.from_env().sie_api_key == "placeholder"
 
 
 def test_explicit_base_url_wins_over_the_api_key_default(monkeypatch: pytest.MonkeyPatch) -> None:

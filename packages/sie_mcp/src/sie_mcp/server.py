@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from sie_sdk import SIEAsyncClient
+from sie_sdk.client._shared import url_origin_for_logging
 
 from sie_mcp import describe, jobs, offload, qa, structured
 from sie_mcp.config import MCPConfig
@@ -106,7 +107,7 @@ async def _lifespan(_server: FastMCP) -> AsyncIterator[dict[str, Any]]:
         timeout_s=config.timeout_s,
         base_url_headers=_client_headers(config.sie_base_url),
     )
-    logger.info("sie-mcp connected to cluster at %s", config.sie_base_url)
+    logger.info("sie-mcp connected to cluster at %s", url_origin_for_logging(config.sie_base_url))
     try:
         yield {"client": client, "config": config}
     finally:

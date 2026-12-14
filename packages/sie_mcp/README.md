@@ -73,9 +73,9 @@ There are two different credentials:
 
 The edge also needs `SIE_BASE_URL`, the gateway URL for the SIE cluster. For an
 in-cluster Helm deployment this can be left unset and the chart points at the
-gateway service. Outside the chart, an unset `SIE_BASE_URL` means SIE Serverless
+gateway service. Outside the chart, an absent `SIE_BASE_URL` means SIE Serverless
 when `SIE_API_KEY` is set, as in the SDK, and `http://localhost:8080` when it is
-not.
+not. A blank `SIE_BASE_URL` with `SIE_API_KEY` set is a startup error.
 
 ## Quick Install For An Existing Hosted Edge
 
@@ -199,8 +199,10 @@ export SIE_MCP_GPU="l4"                            # everything else on l4
 
 ## Running Against SIE Serverless
 
-Set `SIE_BASE_URL=https://api.superlinked.com` and `SIE_API_KEY` to run the
-edge against SIE Serverless. SIE Serverless serves every default above except
+Set `SIE_API_KEY` and leave `SIE_BASE_URL` unset to run the edge against SIE
+Serverless at `https://api.superlinked.com`. A `SIE_BASE_URL` that is set but
+blank, as `docker run -e SIE_BASE_URL="$SIE_BASE_URL"` passes when the shell
+variable is empty, stops the edge at startup instead. SIE Serverless serves every default above except
 the two `describe_image` models. The VL-OCR model, the three `answer_questions`
 models and the generation model are models that SIE Serverless keeps loaded,
 so their first call does not wait for a model to start.
