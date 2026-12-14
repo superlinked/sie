@@ -24,6 +24,9 @@ const MAX_TOOL_NAME_LEN: usize = 64;
 const MAX_USER_ID_CHARS: usize = 512;
 const MIN_THINKING_BUDGET: u64 = 1024;
 const IMAGE_MEDIA_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/gif", "image/webp"];
+/// The most characters of a caller's field name, type or tool name that a
+/// refusal repeats. The caller chooses their length.
+const MAX_ECHO_CHARS: usize = 64;
 
 pub(crate) const SYSTEM_TURN_REFUSAL: &str =
     "role \"system\" is not supported in messages; use the top-level system parameter";
@@ -44,6 +47,11 @@ fn invalid(message: impl Into<String>) -> MessagesError {
     MessagesError::invalid(message)
 }
 
+/// `text` as a refusal repeats it: its first [`MAX_ECHO_CHARS`] characters.
+fn shown(text: &str) -> String {
+    text.chars().take(MAX_ECHO_CHARS).collect()
+}
+
 fn extra(path: &str) -> MessagesError {
     invalid(format!("{path}: Extra inputs are not permitted"))
 }
@@ -60,7 +68,7 @@ fn object<'a>(value: &'a Value, path: &str) -> Result<&'a Map<String, Value>, Me
 
 fn only_keys(map: &Map<String, Value>, allowed: &[&str], path: &str) -> Result<(), MessagesError> {
     match map.keys().find(|key| !allowed.contains(&key.as_str())) {
-        Some(key) => Err(extra(&format!("{path}.{key}"))),
+        Some(key) => Err(extra(&format!("{path}.{}", shown(key)))),
         None => Ok(()),
     }
 }
@@ -182,7 +190,7 @@ pub(crate) fn messages_to_chat(
             | "cache_control" => {}
             "output_config" => effort = output_config(body.get(key).unwrap_or(&Value::Null))?,
             "context_management" => return Err(invalid(CONTEXT_MANAGEMENT_REFUSAL)),
-            other => return Err(extra(other)),
+            other => return Err(extra(&shown(other))),
         }
     }
     if anthropic_version == Some(NO_SAMPLING_VERSION) {
@@ -330,7 +338,7 @@ fn output_config(value: &Value) -> Result<Option<String>, MessagesError> {
     }
     let config = object(value, "output_config")?;
     if let Some(key) = config.keys().find(|key| key.as_str() != "effort") {
-        return Err(extra(&format!("output_config.{key}")));
+        return Err(extra(&format!("output_config.{}", shown(key))));
     }
     match config.get("effort") {
         None | Some(Value::Null) => Ok(None),
@@ -525,7 +533,8 @@ fn tools(body: &Map<String, Value>) -> Result<(Option<Vec<Value>>, Vec<String>),
             Some(Value::String(kind)) if kind == "custom" => {}
             Some(Value::String(kind)) => {
                 return Err(invalid(format!(
-                    "{path}.type: tool type '{kind}' is not supported; only custom tools with an input_schema are"
+                    "{path}.type: tool type '{}' is not supported; only custom tools with an input_schema are",
+                    shown(kind)
                 )))
             }
             Some(_) => return Err(invalid(format!("{path}.type: Input should be a valid string"))),
@@ -637,7 +646,8 @@ fn tool_choice(
             let name = string(choice, "name", &path)?;
             if !tool_names.iter().any(|declared| declared == name) {
                 return Err(invalid(format!(
-                    "{path}.name: tool '{name}' is not declared in tools"
+                    "{path}.name: tool '{}' is not declared in tools",
+                    shown(name)
                 )));
             }
             json!({"type": "function", "function": {"name": name}})
@@ -738,7 +748,8 @@ fn unsupported_block(path: &str, kind: &str) -> MessagesError {
             "{path}.{kind}: content blocks of type '{kind}' are not supported here"
         )),
         _ => invalid(format!(
-            "{path}.type: Input tag '{kind}' found using 'type' does not match any of the expected tags"
+            "{path}.type: Input tag '{}' found using 'type' does not match any of the expected tags",
+            shown(kind)
         )),
     }
 }

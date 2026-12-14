@@ -61,7 +61,9 @@ Accepted with no effect and never logged: `store` false, `background` false,
 ### Refusals
 
 A refusal is a 400 with `type: "invalid_request_error"`, a `param` naming the
-field as the caller sent it, and the message `"<param>: <reason>"`.
+field as the caller sent it, and the message `"<param>: <reason>"`. A field
+name, type, tool name or `include` element that a refusal repeats is cut to its
+first 64 characters.
 
 `code: "unsupported_field"`:
 

@@ -1880,6 +1880,61 @@
         "param": "tool_choice.name",
         "message": "tool_choice.name: tool 'exec_command' is not declared in tools"
       }
+    },
+    {
+      "name": "unknown field name over 64 characters",
+      "body": {"model": "m", "input": "x", "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé": 1},
+      "expect": {
+        "status": 400,
+        "type": "invalid_request_error",
+        "code": "unsupported_field",
+        "param": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+        "message": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé: Extra inputs are not permitted"
+      }
+    },
+    {
+      "name": "unknown message field name over 64 characters",
+      "body": {"model": "m", "input": [{"role": "user", "content": "x", "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk": 1}]},
+      "expect": {
+        "status": 400,
+        "type": "invalid_request_error",
+        "code": "unsupported_field",
+        "param": "input[0].kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+        "message": "input[0].kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk: Extra inputs are not permitted"
+      }
+    },
+    {
+      "name": "include object over 64 characters",
+      "body": {"model": "m", "input": "x", "include": [{"a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}]},
+      "expect": {
+        "status": 400,
+        "type": "invalid_request_error",
+        "code": "unsupported_field",
+        "param": "include[0]",
+        "message": "include[0]: '{\"a\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' is not supported"
+      }
+    },
+    {
+      "name": "item type over 64 characters",
+      "body": {"model": "m", "input": [{"type": "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt"}]},
+      "expect": {
+        "status": 400,
+        "type": "invalid_request_error",
+        "code": "unsupported_field",
+        "param": "input[0].type",
+        "message": "input[0].type: items of type 'tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt' are not supported"
+      }
+    },
+    {
+      "name": "undeclared tool name over 64 characters",
+      "body": {"model": "m", "input": "x", "tool_choice": {"type": "function", "name": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn"}},
+      "expect": {
+        "status": 400,
+        "type": "invalid_request_error",
+        "code": "invalid_request",
+        "param": "tool_choice.name",
+        "message": "tool_choice.name: tool 'nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn' is not declared in tools"
+      }
     }
   ]
 }

@@ -26,6 +26,9 @@ const PASSED_THROUGH: [&str; 5] = [
 const TEXT_PART_KEYS: [&str; 2] = ["type", "text"];
 const OUTPUT_TEXT_PART_KEYS: [&str; 4] = ["type", "text", "annotations", "logprobs"];
 const IMAGE_PART_KEYS: [&str; 4] = ["type", "image_url", "file_id", "detail"];
+/// The most characters of a caller's field name, type, tool name or
+/// `include` entry that a refusal repeats. The caller chooses their length.
+const MAX_ECHO_CHARS: usize = 64;
 
 /// A translated request.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,6 +40,11 @@ pub(crate) struct ChatTranslation {
 
 type Result<T> = std::result::Result<T, ResponsesError>;
 
+/// `text` as a refusal repeats it: its first [`MAX_ECHO_CHARS`] characters.
+fn shown(text: &str) -> String {
+    text.chars().take(MAX_ECHO_CHARS).collect()
+}
+
 fn object<'a>(value: &'a Value, path: &str) -> Result<&'a Map<String, Value>> {
     value
         .as_object()
@@ -45,7 +53,7 @@ fn object<'a>(value: &'a Value, path: &str) -> Result<&'a Map<String, Value>> {
 
 fn only_keys(map: &Map<String, Value>, allowed: &[&str], path: &str) -> Result<()> {
     match map.keys().find(|key| !allowed.contains(&key.as_str())) {
-        Some(key) => Err(ResponsesError::extra(format!("{path}.{key}"))),
+        Some(key) => Err(ResponsesError::extra(format!("{path}.{}", shown(key)))),
         None => Ok(()),
     }
 }
@@ -187,7 +195,7 @@ pub(crate) fn responses_to_chat(body: &Value) -> Result<ChatTranslation> {
                 }
             },
             "include" => include(value)?,
-            other => return Err(ResponsesError::extra(other)),
+            other => return Err(ResponsesError::extra(shown(other))),
         }
     }
 
@@ -318,13 +326,13 @@ fn include(value: &Value) -> Result<()> {
         if entry.as_str() == Some(ENCRYPTED_REASONING) {
             continue;
         }
-        let shown = match entry {
-            Value::String(entry) => entry.clone(),
-            other => other.to_string(),
+        let entry = match entry {
+            Value::String(entry) => shown(entry),
+            other => shown(&other.to_string()),
         };
         return Err(ResponsesError::unsupported(
             format!("include[{index}]"),
-            &format!("'{shown}' is not supported"),
+            &format!("'{entry}' is not supported"),
         ));
     }
     Ok(())
@@ -392,7 +400,7 @@ fn text(value: Option<&Value>) -> Result<Option<Value>> {
         _ => {
             return Err(ResponsesError::unsupported(
                 "text.format.type",
-                &format!("'{kind}' is not supported"),
+                &format!("'{}' is not supported", shown(kind)),
             ))
         }
     };
@@ -439,7 +447,10 @@ fn tools(value: Option<&Value>) -> Result<(Vec<Value>, Vec<String>, Vec<String>)
             Some(Value::String(kind)) => {
                 return Err(ResponsesError::unsupported(
                     format!("{path}.type"),
-                    &format!("'{kind}' tools are not supported; send function or custom tools"),
+                    &format!(
+                        "'{}' tools are not supported; send function or custom tools",
+                        shown(kind)
+                    ),
                 ))
             }
             Some(_) => {
@@ -528,7 +539,7 @@ fn tool_choice(value: Option<&Value>, names: &[String]) -> Result<Option<Value>>
         Some(Value::String(kind)) => {
             return Err(ResponsesError::unsupported(
                 "tool_choice.type",
-                &format!("'{kind}' is not supported"),
+                &format!("'{}' is not supported", shown(kind)),
             ))
         }
         Some(_) => {
@@ -543,7 +554,7 @@ fn tool_choice(value: Option<&Value>, names: &[String]) -> Result<Option<Value>>
     if !names.iter().any(|declared| declared == name) {
         return Err(ResponsesError::invalid(
             "tool_choice.name",
-            &format!("tool '{name}' is not declared in tools"),
+            &format!("tool '{}' is not declared in tools", shown(name)),
         ));
     }
     Ok(Some(
@@ -636,7 +647,7 @@ impl Builder {
             _ => {
                 return Err(ResponsesError::unsupported(
                     format!("{path}.type"),
-                    &format!("items of type '{kind}' are not supported"),
+                    &format!("items of type '{}' are not supported", shown(kind)),
                 ))
             }
         };
@@ -793,7 +804,7 @@ fn image_part(part: &Map<String, Value>, path: &str) -> Result<String> {
 fn unsupported_part(path: &str, kind: &str) -> ResponsesError {
     ResponsesError::unsupported(
         format!("{path}.type"),
-        &format!("parts of type '{kind}' are not supported"),
+        &format!("parts of type '{}' are not supported", shown(kind)),
     )
 }
 
