@@ -1325,3 +1325,106 @@ async def test_async_generate_stop_messages(stub: _StubServer, budget_clock: _Bu
     async with SIEAsyncClient(stub.url) as client:
         with pytest.raises(raises, match=match):
             await _call_async(client, "generate", provision_timeout_s=_LADDER_BUDGET_S)
+
+
+# MODEL_LOADING and RESOURCE_EXHAUSTED through every ladder: without capacity
+# waiting, with a wait longer than the budget, and with a final wait just
+# under and just over 50 ms. Budgets are exact binary fractions so the
+# clock sums are exact.
+_CAPACITY_OPERATIONS = {
+    "encode": "idempotent",
+    "score": "idempotent",
+    "extract": "idempotent",
+    "generate": "generation",
+    "responses": "stream",
+    "chat_completions": "stream",
+    "stream_generate": "stream",
+}
+_NO_WAIT = (("wait_for_capacity", False),)
+_BUDGET_20 = (("provision_timeout_s", 20.0),)
+_BUDGET_31_MS_LEFT = (("provision_timeout_s", 60.03125),)
+_BUDGET_63_MS_LEFT = (("provision_timeout_s", 60.0625),)
+_PROVISION_60 = _coded(503, "PROVISIONING", "60")
+_ML = ModelLoadingError
+_RE = ResourceExhaustedError
+
+
+def _per_ladder(idempotent: _Rung, generation: _Rung, stream: _Rung) -> dict[str, _Rung]:
+    return {"idempotent": idempotent, "generation": generation, "stream": stream}
+
+
+_CAPACITY_RUNGS: dict[str, dict[str, _Rung]] = {
+    "model_loading_without_waiting": _per_ladder(
+        _Rung((_coded(503, "MODEL_LOADING", "3"), None), None, 2, 3.0, 1, _NO_WAIT),
+        _Rung((_coded(503, "MODEL_LOADING", "3"), None), None, 2, 3.0, 1, _NO_WAIT),
+        _Rung((_coded(503, "MODEL_LOADING", "3"), None), None, 2, 3.0, 1, _NO_WAIT),
+    ),
+    "resource_exhausted_without_waiting": _per_ladder(
+        _Rung((_coded(503, "RESOURCE_EXHAUSTED", "2"), None), None, 2, 2.0, 1, _NO_WAIT),
+        _Rung((_coded(503, "RESOURCE_EXHAUSTED", "2"), None), None, 2, 2.0, 1, _NO_WAIT),
+        _Rung((_coded(503, "RESOURCE_EXHAUSTED", "2"), None), _RE, 1, 0.0, 0, _NO_WAIT),
+    ),
+    "model_loading_wait_passes_budget": _per_ladder(
+        _Rung((_coded(503, "MODEL_LOADING", "300"), None), None, 2, 60.0, 1),
+        _Rung((_coded(503, "MODEL_LOADING", "300"), None), _ML, 1, 0.0, 0),
+        _Rung((_coded(503, "MODEL_LOADING", "300"), None), None, 2, 60.0, 1),
+    ),
+    "resource_exhausted_wait_passes_budget": _per_ladder(
+        _Rung((_coded(503, "RESOURCE_EXHAUSTED", "90"), None), _RE, 1, 0.0, 0, _BUDGET_20),
+        _Rung((_coded(503, "RESOURCE_EXHAUSTED", "90"), None), _RE, 1, 0.0, 0, _BUDGET_20),
+        _Rung((_coded(503, "RESOURCE_EXHAUSTED", "90"), None), None, 2, 20.0, 1, _BUDGET_20),
+    ),
+    "model_loading_final_wait_within_50ms": _per_ladder(
+        _Rung((_PROVISION_60, _coded(503, "MODEL_LOADING", "3"), None), None, 3, 60.03125, 2, _BUDGET_31_MS_LEFT),
+        _Rung((_PROVISION_60, _coded(503, "MODEL_LOADING", "3"), None), _ML, 2, 60.0, 1, _BUDGET_31_MS_LEFT),
+        _Rung((_PROVISION_60, _coded(503, "MODEL_LOADING", "3"), None), None, 3, 60.03125, 2, _BUDGET_31_MS_LEFT),
+    ),
+    "model_loading_final_wait_over_50ms": _per_ladder(
+        _Rung((_PROVISION_60, _coded(503, "MODEL_LOADING", "3"), None), None, 3, 60.0625, 2, _BUDGET_63_MS_LEFT),
+        _Rung((_PROVISION_60, _coded(503, "MODEL_LOADING", "3"), None), _ML, 2, 60.0, 1, _BUDGET_63_MS_LEFT),
+        _Rung((_PROVISION_60, _coded(503, "MODEL_LOADING", "3"), None), None, 3, 60.0625, 2, _BUDGET_63_MS_LEFT),
+    ),
+    "resource_exhausted_final_wait_within_50ms": _per_ladder(
+        _Rung((_PROVISION_60, _coded(503, "RESOURCE_EXHAUSTED", "2"), None), _RE, 2, 60.0, 1, _BUDGET_31_MS_LEFT),
+        _Rung((_PROVISION_60, _coded(503, "RESOURCE_EXHAUSTED", "2"), None), _RE, 2, 60.0, 1, _BUDGET_31_MS_LEFT),
+        _Rung((_PROVISION_60, _coded(503, "RESOURCE_EXHAUSTED", "2"), None), None, 3, 60.03125, 2, _BUDGET_31_MS_LEFT),
+    ),
+    "resource_exhausted_final_wait_over_50ms": _per_ladder(
+        _Rung((_PROVISION_60, _coded(503, "RESOURCE_EXHAUSTED", "2"), None), _RE, 2, 60.0, 1, _BUDGET_63_MS_LEFT),
+        _Rung((_PROVISION_60, _coded(503, "RESOURCE_EXHAUSTED", "2"), None), _RE, 2, 60.0, 1, _BUDGET_63_MS_LEFT),
+        _Rung((_PROVISION_60, _coded(503, "RESOURCE_EXHAUSTED", "2"), None), None, 3, 60.0625, 2, _BUDGET_63_MS_LEFT),
+    ),
+}
+
+
+@pytest.mark.parametrize("operation", list(_CAPACITY_OPERATIONS))
+@pytest.mark.parametrize("name", list(_CAPACITY_RUNGS))
+def test_sync_capacity_rule(stub: _StubServer, budget_clock: _BudgetClock, name: str, operation: str) -> None:
+    rung = _CAPACITY_RUNGS[name][_CAPACITY_OPERATIONS[operation]]
+    stub.replies = _rung_replies(rung, operation)
+    kwargs = {"provision_timeout_s": _LADDER_BUDGET_S, **dict(rung.kwargs)}
+    client = SIEClient(stub.url)
+    error: BaseException | None = None
+    try:
+        _call_sync(client, operation, **kwargs)
+    except SIEError as raised:
+        error = raised
+    finally:
+        client.close()
+    _assert_rung(rung, stub, budget_clock, client.last_retry_count, error)
+
+
+@pytest.mark.parametrize("operation", list(_CAPACITY_OPERATIONS))
+@pytest.mark.parametrize("name", list(_CAPACITY_RUNGS))
+async def test_async_capacity_rule(stub: _StubServer, budget_clock: _BudgetClock, name: str, operation: str) -> None:
+    rung = _CAPACITY_RUNGS[name][_CAPACITY_OPERATIONS[operation]]
+    stub.replies = _rung_replies(rung, operation)
+    kwargs = {"provision_timeout_s": _LADDER_BUDGET_S, **dict(rung.kwargs)}
+    error: BaseException | None = None
+    async with SIEAsyncClient(stub.url) as client:
+        try:
+            await _call_async(client, operation, **kwargs)
+        except SIEError as raised:
+            error = raised
+        retries = client.last_retry_count
+    _assert_rung(rung, stub, budget_clock, retries, error)
