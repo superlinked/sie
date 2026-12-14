@@ -185,6 +185,55 @@ fn a_code_outside_the_tables_is_a_server_error_without_a_retry_hint() {
     assert_eq!(worker_error_retry_after("SOMETHING_NEW", Some(12)), None);
 }
 
+/// The buffered answers that are not the row's own type and code, and the
+/// `X-SIE-Error-Code` each sends: (route, worker code, `error.type`,
+/// `error.code`, header). Every other admitted row answers with its own type
+/// and code, and a header only for a retryable code.
+const RENAMED: &[(RouteKind, &str, &str, &str, Option<&str>)] = &[
+    (
+        RouteKind::Compatibility,
+        "INPUT_TOO_LONG",
+        "invalid_request_error",
+        "context_length_exceeded",
+        Some("INPUT_TOO_LONG"),
+    ),
+    (
+        RouteKind::Compatibility,
+        "context_exceeded",
+        "invalid_request_error",
+        "context_length_exceeded",
+        Some("context_exceeded"),
+    ),
+    (
+        RouteKind::Compatibility,
+        "PAYLOAD_TOO_LARGE",
+        "invalid_request_error",
+        "invalid_request",
+        Some("PAYLOAD_TOO_LARGE"),
+    ),
+    (
+        RouteKind::Native,
+        "INPUT_TOO_LONG",
+        "context_length_exceeded",
+        "INPUT_TOO_LONG",
+        None,
+    ),
+    (
+        RouteKind::Native,
+        "context_exceeded",
+        "context_length_exceeded",
+        "context_exceeded",
+        None,
+    ),
+    (
+        RouteKind::Native,
+        "PAYLOAD_TOO_LARGE",
+        "invalid_request_error",
+        "invalid_request",
+        Some("PAYLOAD_TOO_LARGE"),
+    ),
+];
+
 #[tokio::test]
 async fn buffered_worker_error_response_carries_the_pinned_row() {
     let routes = [RouteKind::Compatibility, RouteKind::Native];
@@ -193,8 +242,6 @@ async fn buffered_worker_error_response_carries_the_pinned_row() {
             .filter(|row| !NOT_ADMITTED.contains(&row.code))
             .map(move |row| (route, row))
     }) {
-        let too_long = matches!(row.code, "INPUT_TOO_LONG" | "context_exceeded");
-        let compatible = route == RouteKind::Compatibility;
         let response = build_streaming_error_response(
             &StreamingDriverErr::WorkerError {
                 code: row.code.to_string(),
@@ -216,35 +263,37 @@ async fn buffered_worker_error_response_carries_the_pinned_row() {
         };
         let retry_after = row.retry.map(|(after, _)| after.to_string());
         assert_eq!(header("retry-after"), retry_after, "{}", row.code);
-        let sie_code = match row.code {
-            "PAYLOAD_TOO_LARGE" | "MODEL_LOAD_FAILED" => Some(row.code.to_string()),
-            // The OpenAI code takes the body, so the SIE code takes the header.
-            _ if too_long && compatible => Some(row.code.to_string()),
-            _ => row.retry.map(|(_, canonical)| canonical.to_string()),
+        let renamed = RENAMED
+            .iter()
+            .find(|(on, code, ..)| *on == route && *code == row.code);
+        let (wire_type, wire_code, sie_code) = match (row.code, renamed) {
+            // The permanent load failure keeps its own SIE-native envelope.
+            ("MODEL_LOAD_FAILED", _) => (None, "MODEL_LOAD_FAILED", Some("MODEL_LOAD_FAILED")),
+            (_, Some(&(_, _, wire_type, wire_code, sie_code))) => {
+                (Some(wire_type), wire_code, sie_code)
+            }
+            (code, None) => (
+                Some(row.openai_type),
+                code,
+                row.retry.map(|(_, canonical)| canonical),
+            ),
         };
-        assert_eq!(header("x-sie-error-code"), sie_code, "{}", row.code);
+        assert_eq!(
+            header("x-sie-error-code").as_deref(),
+            sie_code,
+            "{}",
+            row.code
+        );
 
         let body: serde_json::Value =
             serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
                 .unwrap();
-        if row.code == "MODEL_LOAD_FAILED" {
-            // The permanent load failure keeps its own SIE-native envelope.
-            assert_eq!(body["error"]["code"], "MODEL_LOAD_FAILED");
-            assert!(body["error"].get("type").is_none());
-            continue;
-        }
-        let wire_code = match row.code {
-            "PAYLOAD_TOO_LARGE" => "invalid_request",
-            _ if too_long && compatible => "context_length_exceeded",
-            code => code,
-        };
-        // The native generate route keeps the type it has always sent.
-        let wire_type = if too_long && !compatible {
-            "context_length_exceeded"
-        } else {
-            row.openai_type
-        };
-        assert_eq!(body["error"]["type"], wire_type, "{}", row.code);
+        assert_eq!(
+            body["error"].get("type").and_then(|t| t.as_str()),
+            wire_type,
+            "{}",
+            row.code
+        );
         assert_eq!(body["error"]["code"], wire_code, "{}", row.code);
     }
 }
