@@ -378,6 +378,19 @@ def _validate_model_id(model_id: str) -> None:
         )
 
 
+def _reject_non_finite_values(config: dict[str, Any]) -> None:
+    """Reject with 422 a config holding a YAML ``.nan`` or ``.inf``, which JSON cannot carry."""
+    path = json_codec.first_non_finite(config)
+    if path is not None:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "validation_error",
+                "details": [{"field": path, "message": f"'{path}' is not a finite number"}],
+            },
+        )
+
+
 def _reject_worker_schema_errors(config: dict[str, Any]) -> None:
     """Reject a body with 422 when a worker's model-config schema would refuse it."""
     details = model_config_schema_errors(config)
@@ -707,6 +720,7 @@ async def add_model(request: Request) -> Response:
                 detail={"error": "parse_error", "message": "Expected YAML mapping at top level"},
             )
         _reject_worker_schema_errors(config)
+        _reject_non_finite_values(config)
 
         # Validate model ID before touching the registry
         model_id = config.get("sie_id", "")
@@ -1066,8 +1080,12 @@ def _canonical_config_for_compare(config: dict[str, Any]) -> Any:
 
     Sorts keys at every level so two YAML documents that differ only in key
     order / whitespace compare equal — the PUT no-op gate must not churn the
-    epoch just because the serializer reordered a mapping.
+    epoch just because the serializer reordered a mapping. A config holding a
+    NaN or infinity, which intake now refuses but an older stored config may
+    carry, compares unequal to everything, so a PUT can replace it.
     """
+    if json_codec.first_non_finite(config) is not None:
+        return object()
     return json_codec.dumps(config, sort_keys=True)
 
 
@@ -1159,6 +1177,7 @@ async def replace_model(request: Request, model_id: str) -> Response:
                 detail={"error": "parse_error", "message": "Expected YAML mapping at top level"},
             )
         _reject_worker_schema_errors(config)
+        _reject_non_finite_values(config)
 
         body_sie_id = config.get("sie_id")
         if body_sie_id and body_sie_id != model_id:
@@ -1860,6 +1879,14 @@ async def resolve_config(request: Request) -> Response:
     model_registry = _require_model_registry(request)
 
     body = await request.body()
+    if len(body) > _MAX_CONFIG_BODY_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail={
+                "error": "payload_too_large",
+                "message": f"Resolve body exceeds {_MAX_CONFIG_BODY_BYTES} bytes limit.",
+            },
+        )
     try:
         data = json_codec.loads(body) if body else {}
     except json.JSONDecodeError as e:
@@ -2113,6 +2140,15 @@ async def export_snapshot(request: Request) -> Response:
                     elif not model_config:
                         model_config = {"sie_id": model_name}
 
+            non_finite = json_codec.first_non_finite(model_config)
+            if non_finite is not None:
+                # JSON cannot carry it. Leave this model out rather than fail the export.
+                logger.error(
+                    "Export skips model %s: %s is not a finite number",
+                    model_name,
+                    non_finite,
+                )
+                continue
             models.append(
                 {
                     "model_id": model_name,

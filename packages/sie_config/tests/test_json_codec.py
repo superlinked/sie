@@ -11,8 +11,10 @@ import dataclasses
 import datetime
 import enum
 import json
+import logging
 import math
 import random
+import time
 import uuid
 from pathlib import Path
 
@@ -23,6 +25,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sie_config import json_codec
 from sie_config.config_api import router as config_router
+from sie_config.config_store import ConfigStore
 from sie_config.model_registry import ModelRegistry
 
 _DEPTH_LIMIT = 1024
@@ -162,11 +165,30 @@ def test_brackets_inside_strings_do_not_count_toward_depth() -> None:
 
 
 @pytest.mark.parametrize("opening", [b"[", b'{"a":', b'[{"a":'])
-def test_a_hundred_thousand_deep_document_is_refused_without_recursion(opening: bytes) -> None:
+def test_a_hundred_thousand_deep_document_is_refused_before_parsing(
+    monkeypatch: pytest.MonkeyPatch, opening: bytes
+) -> None:
     document = opening * 100_000
     _assert_parity(document)
+
+    class _NeverCalled:
+        def decode(self, _text: str) -> object:
+            raise AssertionError("the depth pre-scan must refuse this before the parser runs")
+
+    monkeypatch.setattr(json_codec, "_DECODER", _NeverCalled())
     with pytest.raises(json.JSONDecodeError, match="depth limit exceeded"):
         json_codec.loads(document)
+
+
+def test_depth_pre_scan_is_linear_on_an_unterminated_string_of_escaped_quotes() -> None:
+    # A backtracking string pattern takes minutes on this body.
+    document = b'"' + b'\\"' * ((1 << 20) // 2 - 1024) + b"[" * 1025
+    assert len(document) <= 1 << 20
+    _assert_parity(document)
+    started = time.perf_counter()
+    with pytest.raises(json.JSONDecodeError):
+        json_codec.loads(document)
+    assert time.perf_counter() - started < 0.25
 
 
 def test_recursion_error_from_the_parser_becomes_a_decode_error(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -175,7 +197,7 @@ def test_recursion_error_from_the_parser_becomes_a_decode_error(monkeypatch: pyt
             raise RecursionError
 
     monkeypatch.setattr(json_codec, "_DECODER", _Exploding())
-    with pytest.raises(json.JSONDecodeError):
+    with pytest.raises(json.JSONDecodeError, match="recursion limit reached while parsing"):
         json_codec.loads(b"[1]")
 
 
@@ -300,7 +322,47 @@ class _Opaque:
         return "opaque"
 
 
-def _resolve_client(tmp_path: Path) -> TestClient:
+@pytest.mark.parametrize("value", [{1: "a", "1": "b"}, {(1,): 1}, [{"ok": {2.5: 1}}], {_Kind.A: 1}])
+def test_dumps_refuses_keys_that_are_not_str(value: object) -> None:
+    with pytest.raises(TypeError, match="Dict key must be str"):
+        json_codec.dumps(value)
+    with pytest.raises(TypeError):
+        meteorjson.dumps(value)
+
+
+def test_dumps_refuses_non_str_keys_inside_converted_values() -> None:
+    @dataclasses.dataclass
+    class _Holder:
+        mapping: dict
+
+    with pytest.raises(TypeError, match="Dict key must be str"):
+        json_codec.dumps(_Holder({1: "a"}))
+
+
+def test_first_non_finite_names_the_path() -> None:
+    config = {"profiles": {"default": {"adapter_options": {"runtime": {"scales": [1.0, math.inf]}}}}}
+    assert json_codec.first_non_finite(config) == "profiles.default.adapter_options.runtime.scales[1]"
+    assert json_codec.first_non_finite(math.nan) == "<root>"
+    assert json_codec.first_non_finite({"a": [1.0, {"b": "nan"}], "c": 1e308}) is None
+
+
+_ADAPTER = "sie_server.adapters.bert_flash:BertFlashAdapter"
+
+
+def _model_yaml(sie_id: str, runtime_value: str) -> str:
+    return (
+        f"sie_id: {sie_id}\n"
+        "profiles:\n"
+        "  default:\n"
+        f"    adapter_path: {_ADAPTER}\n"
+        "    max_batch_tokens: 8192\n"
+        "    adapter_options:\n"
+        "      runtime:\n"
+        f"        temperature: {runtime_value}\n"
+    )
+
+
+def _client(tmp_path: Path, filesystem_models: dict[str, str] | None = None) -> TestClient:
     bundles_dir = tmp_path / "bundles"
     models_dir = tmp_path / "models"
     bundles_dir.mkdir()
@@ -308,11 +370,13 @@ def _resolve_client(tmp_path: Path) -> TestClient:
     (bundles_dir / "default.yaml").write_text(
         yaml.dump({"name": "default", "priority": 10, "adapters": ["sie_server.adapters.bert_flash"]})
     )
+    for name, text in (filesystem_models or {}).items():
+        (models_dir / f"{name}.yaml").write_text(text)
     app = FastAPI()
     app.include_router(config_router)
     app.state.model_registry = ModelRegistry(bundles_dir, models_dir)
     app.state.nats_publisher = None
-    app.state.config_store = None
+    app.state.config_store = ConfigStore(str(tmp_path / "store"))
     return TestClient(app)
 
 
@@ -330,7 +394,73 @@ def _resolve_client(tmp_path: Path) -> TestClient:
     ids=["deep_array", "deep_object", "nan", "lone_surrogate", "bom", "overflow", "invalid_utf8"],
 )
 def test_resolve_answers_400_for_a_refused_body(tmp_path: Path, body: bytes) -> None:
-    response = _resolve_client(tmp_path).post("/v1/configs/resolve", content=body)
+    response = _client(tmp_path).post("/v1/configs/resolve", content=body)
 
     assert response.status_code == 400
     assert response.json()["detail"]["error"] == "parse_error"
+
+
+def test_resolve_parses_the_depth_limit_and_refuses_one_more(tmp_path: Path) -> None:
+    client = _client(tmp_path, {"org__model": _model_yaml("org/model", "0.5")})
+
+    def body(depth: int) -> bytes:
+        # The outer object is one level, the padding array the rest.
+        return b'{"model":"org/model","pad":' + b"[" * (depth - 1) + b"]" * (depth - 1) + b"}"
+
+    accepted = client.post("/v1/configs/resolve", content=body(_DEPTH_LIMIT))
+    refused = client.post("/v1/configs/resolve", content=body(_DEPTH_LIMIT + 1))
+
+    assert accepted.status_code == 200
+    assert accepted.json()["model"] == "org/model"
+    assert refused.status_code == 400
+    assert refused.json()["detail"]["error"] == "parse_error"
+
+
+def test_resolve_refuses_a_body_over_the_limit_with_413(tmp_path: Path) -> None:
+    body = b'{"model":"' + b"a" * (1 << 20) + b'"}'
+
+    response = _client(tmp_path).post("/v1/configs/resolve", content=body)
+
+    assert response.status_code == 413
+    assert response.json()["detail"]["error"] == "payload_too_large"
+
+
+@pytest.mark.parametrize("value", [".nan", ".inf", "-.inf", ".NaN"])
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_write_refuses_a_non_finite_yaml_value_with_422_naming_the_field(
+    tmp_path: Path, method: str, value: str
+) -> None:
+    client = _client(tmp_path)
+    body = _model_yaml("org/model", value)
+    if method == "POST":
+        response = client.post("/v1/configs/models", content=body)
+    else:
+        response = client.put("/v1/configs/models/org/model", content=body)
+
+    assert response.status_code == 422
+    details = response.json()["detail"]["details"]
+    assert details[0]["field"] == "profiles.default.adapter_options.runtime.temperature"
+    assert client.get("/v1/configs/models/org/model").status_code == 404
+
+
+def test_put_replaces_a_stored_config_that_holds_nan(tmp_path: Path) -> None:
+    client = _client(tmp_path, {"org__model": _model_yaml("org/model", ".nan")})
+
+    response = client.put("/v1/configs/models/org/model", content=_model_yaml("org/model", "0.5"))
+
+    assert response.status_code == 200
+    assert response.json()["replaced"] is True
+
+
+def test_export_skips_and_logs_a_model_that_holds_nan(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    client = _client(
+        tmp_path,
+        {"org__bad": _model_yaml("org/bad", ".nan"), "org__good": _model_yaml("org/good", "0.5")},
+    )
+
+    with caplog.at_level(logging.ERROR, logger="sie_config.config_api"):
+        response = client.get("/v1/configs/export")
+
+    assert response.status_code == 200
+    assert [model["model_id"] for model in response.json()["models"]] == ["org/good"]
+    assert "Export skips model org/bad: profiles.default.adapter_options.runtime.temperature" in caplog.text

@@ -14,7 +14,10 @@ Every refusal raises ``json.JSONDecodeError``.
 
 ``dumps`` writes compact UTF-8 JSON with non-ASCII text unescaped. It refuses
 NaN and infinities with ``ValueError``, so a non-finite value fails in
-sie-config instead of in a consumer such as the gateway. Enums are written by
+sie-config instead of in a consumer such as the gateway, and object keys that
+are not ``str`` with ``TypeError``, as meteorjson does, so ``{1: a, "1": b}``
+cannot become two equal keys. ``first_non_finite`` finds the NaN or infinity
+that YAML (``.nan``, ``.inf``) can carry into a config before it gets there. Enums are written by
 value, dates and times in ISO 8601, UUIDs as strings and dataclasses as
 objects, as meteorjson writes them.
 """
@@ -38,7 +41,9 @@ _INT_MAX = 2**64 - 1
 # 2**64 - 1 has 20 digits, so a longer integer is out of range without int().
 _MAX_INT_DIGITS = 20
 _BOM = b"\xef\xbb\xbf"
-_STRING_OR_BRACKET = re.compile(rb'"(?:[^"\\]|\\.)*"|[\[\]{}]', re.DOTALL)
+_QUOTE, _BACKSLASH = 0x22, 0x5C
+_OPENING = frozenset(b"[{")
+_CLOSING = frozenset(b"]}")
 # Text that is valid UTF-8 can only carry a surrogate as a \uD800-\uDFFF escape.
 _SURROGATE_ESCAPE = re.compile(r"\\u[dD][89a-fA-F]")
 _SURROGATE = re.compile("[\ud800-\udfff]")
@@ -73,14 +78,25 @@ _DECODER = json.JSONDecoder(parse_float=_parse_float, parse_int=_parse_int, pars
 def _check_depth(raw: bytes) -> None:
     if raw.count(b"[") + raw.count(b"{") <= _MAX_DEPTH:
         return
+    # One linear pass over the bytes. Brackets inside strings do not count. An
+    # unterminated string ends the count, and the parser then refuses the body.
     depth = 0
-    for match in _STRING_OR_BRACKET.finditer(raw):
-        token = match.group()
-        if token in (b"[", b"{"):
+    in_string = escaped = False
+    for position, byte in enumerate(raw):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif byte == _BACKSLASH:
+                escaped = True
+            elif byte == _QUOTE:
+                in_string = False
+        elif byte == _QUOTE:
+            in_string = True
+        elif byte in _OPENING:
             depth += 1
             if depth > _MAX_DEPTH:
-                raise _refuse("depth limit exceeded", "", match.start())
-        elif token in (b"]", b"}"):
+                raise _refuse("depth limit exceeded", "", position)
+        elif byte in _CLOSING:
             depth -= 1
 
 
@@ -119,9 +135,50 @@ def loads(data: bytes | bytearray | memoryview | str) -> Any:
     try:
         value = _DECODER.decode(text)
     except RecursionError as error:
-        raise _refuse("depth limit exceeded", text) from error
+        raise _refuse("recursion limit reached while parsing", text) from error
     _check_surrogates(value, text)
     return value
+
+
+def _children(value: object) -> list[tuple[str, object]]:
+    if isinstance(value, dict):
+        return [(f"{key}", child) for key, child in value.items()]
+    if isinstance(value, list | tuple):
+        return [(f"[{index}]", child) for index, child in enumerate(value)]
+    return []
+
+
+def first_non_finite(value: object) -> str | None:
+    """The dotted path of the first NaN or infinity in ``value``, or None."""
+    pending: list[tuple[str, object]] = [("", value)]
+    seen: set[int] = set()
+    while pending:
+        path, item = pending.pop()
+        if isinstance(item, float) and not math.isfinite(item):
+            return path or "<root>"
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        for step, child in reversed(_children(item)):
+            joined = f"{path}{step}" if step.startswith("[") or not path else f"{path}.{step}"
+            pending.append((joined, child))
+    return None
+
+
+def _refuse_non_str_keys(value: object) -> None:
+    pending = [value]
+    seen: set[int] = set()
+    while pending:
+        item = pending.pop()
+        if not isinstance(item, dict | list | tuple) or id(item) in seen:
+            continue
+        seen.add(id(item))
+        if isinstance(item, dict):
+            if not all(type(key) is str for key in item):
+                raise TypeError("Dict key must be str")
+            pending.extend(item.values())
+        else:
+            pending.extend(item)
 
 
 def _native(value: object) -> object:
@@ -142,15 +199,19 @@ def dumps(
     sort_keys: bool = False,
     default: Callable[[Any], object] | None = None,
 ) -> bytes:
-    """Serialize ``value`` as compact UTF-8 JSON, refusing NaN and infinities."""
+    """Serialize ``value`` as compact UTF-8 JSON, refusing NaN, infinities and non-str keys."""
 
     def fallback(item: object) -> object:
         try:
-            return _native(item)
+            converted = _native(item)
         except TypeError:
             if default is None:
                 raise
-            return default(item)
+            converted = default(item)
+        _refuse_non_str_keys(converted)
+        return converted
+
+    _refuse_non_str_keys(value)
 
     return json.dumps(
         value,
