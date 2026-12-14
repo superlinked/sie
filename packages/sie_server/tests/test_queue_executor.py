@@ -1396,6 +1396,7 @@ class TestProcessScoreBatch:
         reg.get_config.return_value = ModelConfig.model_validate(config_data)
         adapter = MagicMock()
         adapter.supports_lora.return_value = supports_lora
+        adapter.lora_capability.return_value = adapter if supports_lora else None
         adapter.max_concurrent_dispatch.return_value = 4
         active: list[str | None] = [None]
 

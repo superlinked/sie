@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 from sie_server.adapters.base import released_bytes
-from sie_server.adapters.lora import LoraUnavailableError
+from sie_server.adapters.lora import LoraCapability, LoraUnavailableError
 from sie_server.core.adaptive_batching import (
     AdaptiveBatchController,
     AdaptiveBatchState,
@@ -166,25 +166,29 @@ def _slots_can_acquire_all(slots: asyncio.Semaphore, needed: int) -> bool:
     return isinstance(available, int) and not isinstance(available, bool) and available >= needed
 
 
+def _lora_capability(adapter: object) -> LoraCapability | None:
+    """The adapter's LoRA capability, or ``None`` without LoRA support. See ``ModelAdapter.lora_capability``."""
+    accessor = getattr(adapter, "lora_capability", None)
+    return accessor() if callable(accessor) else None
+
+
 def _per_request_lora_limit(adapter: object) -> int | None:
     """Distinct LoRAs one batch may mix when ``adapter`` selects LoRA per request, else ``None``.
 
     ``None`` also for an adapter without LoRA support. See
-    ``BaseAdapter.max_loras_per_batch``.
+    ``LoraCapability.max_loras_per_batch``.
     """
-    supports_lora = getattr(adapter, "supports_lora", None)
-    declared = getattr(adapter, "max_loras_per_batch", None)
-    if not callable(supports_lora) or not supports_lora() or not callable(declared):
+    capability = _lora_capability(adapter)
+    if capability is None:
         return None
-    limit = declared()
+    limit = capability.max_loras_per_batch()
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
         return None
     return limit
 
 
 def _lora_is_adapter_global(adapter: object) -> bool:
-    supports_lora = getattr(adapter, "supports_lora", None)
-    return callable(supports_lora) and bool(supports_lora()) and _per_request_lora_limit(adapter) is None
+    return _lora_capability(adapter) is not None and _per_request_lora_limit(adapter) is None
 
 
 def _requested_loras(batch: FormattedBatch[HasCost, RequestMetadata]) -> list[str]:

@@ -386,6 +386,7 @@ class TestRegistryIntegration:
         adapter.get_postprocessors.return_value = None
         adapter.memory_footprint.return_value = 0
         adapter.supports_lora.return_value = False
+        adapter.lora_capability.return_value = None
 
         started = time.monotonic()
         load_task = asyncio.create_task(

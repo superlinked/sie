@@ -34,6 +34,9 @@ class _GatedAdapter:
     def supports_lora(self) -> bool:
         return self._lora
 
+    def lora_capability(self):
+        return self if self.supports_lora() else None
+
     def max_loras_per_batch(self) -> int | None:
         return self._loras_per_batch
 

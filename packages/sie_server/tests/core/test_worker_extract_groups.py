@@ -20,6 +20,7 @@ def _adapter(*, primes: bool = True, error: Exception | None = None, width: int 
     adapter.calls = []
     adapter.groups = []
     adapter.supports_lora.return_value = False
+    adapter.lora_capability.return_value = None
     if width is None:
         del adapter.max_concurrent_dispatch
     else:
