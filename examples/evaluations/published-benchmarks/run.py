@@ -42,6 +42,7 @@ from official import (
 from score import (
     BASELINE_METRICS,
     HF_DATASETS,
+    LOCAL_MAIN_SCORE,
     MAIN_SCORE,
     NS_PER_MS,
     NS_PER_S,
@@ -63,6 +64,7 @@ from score import (
     load_top_ranked,
     metric_rows,
     nanoseconds,
+    nearest_rank,
     parse_task_key,
     performance_metric_rows,
     performance_metrics,
@@ -106,6 +108,9 @@ DEFAULT_LAG_TOLERANCE_MS = 20.0
 RETRY_POLICY = {"backoff": "none", "max_attempts": 1, "record_attempts": True}
 ROLES = ("queries", "corpus")
 COMMAND_PREFIX = ("uv", "run", "python", "run.py")
+RECOMMEND_TASK = "search"
+RECOMMEND_TIERS = ("fast", "best")
+COMPARE_ITEMS_PER_REQUEST = 32
 
 Corpus = dict[str, dict[str, str]]
 Queries = dict[str, str]
@@ -139,6 +144,7 @@ class QualityPlan:
     instruction: str | None = None
     candidates_model: str | None = None
     candidates_k: int | None = None
+    query_items_per_request: int | None = None
 
     @property
     def route(self) -> str:
@@ -254,6 +260,21 @@ def build_parser() -> argparse.ArgumentParser:
     performance.add_argument("--rate", type=float, help="Requests per second; the reference's published level")
     performance.add_argument("--duration", type=float, help="Seconds of scheduled arrivals (default 60)")
     performance.add_argument("--warmup", type=float, help="Seconds of unrecorded warmup (default 30; 0 skips it)")
+    compare = commands.add_parser(
+        "compare", help="Score the recommended models and any you name on one task; print one table"
+    )
+    compare.add_argument("--task", required=True, help="A local folder in the BEIR layout, or an encode task key")
+    compare.add_argument(
+        "--model", action="append", default=[], help="A model to add, model[:profile]; repeat it for more"
+    )
+    compare.add_argument("--output", choices=ENCODE_OUTPUTS, default="dense", help="Output contract (default dense)")
+    compare.add_argument(
+        "--items-per-request",
+        type=int,
+        default=COMPARE_ITEMS_PER_REQUEST,
+        help=f"Documents per encode request (default {COMPARE_ITEMS_PER_REQUEST}); queries go one per request",
+    )
+    compare.add_argument("--endpoint", default=DEFAULT_ENDPOINT, help="SIE endpoint URL")
     latency = commands.add_parser("latency", help="Time one request at a time beside a per-request time on the website")
     latency.add_argument("--page", required=True, choices=sorted(latency_mode.PAGES), help="The website page")
     latency.add_argument("--endpoint", required=True, help="Your SIE server, for example http://localhost:8080")
@@ -937,6 +958,8 @@ def encode_texts(
     client: Any, plan: QualityPlan, ids: Sequence[str], texts: Sequence[str], log: CallLog, *, is_query: bool
 ) -> list[Any]:
     size = plan.items_per_request or 0
+    if is_query and plan.query_items_per_request is not None:
+        size = plan.query_items_per_request
     if size < 1:
         raise ValueError("encode tasks need a positive items_per_request")
     instruction = {"instruction": plan.instruction} if is_query and plan.instruction is not None else {}
@@ -1184,6 +1207,8 @@ def _payload_parameters(plan: QualityPlan) -> list[dict[str, Any]]:
     if plan.candidates_model is not None:
         parameters.append({"name": "candidates_model", "value": plan.candidates_model})
         parameters.append({"name": "candidates_k", "value": plan.candidates_k})
+    if plan.query_items_per_request is not None:
+        parameters.append({"name": "query_items_per_request", "value": plan.query_items_per_request})
     return parameters
 
 
@@ -1563,6 +1588,152 @@ def performance_command(parser: argparse.ArgumentParser, args: argparse.Namespac
         raise SystemExit(1)
 
 
+@dataclass
+class MeteredClient:
+    """Wrap an SIEClient to time each query request and add up the credits every response reports."""
+
+    client: Any
+    clock: Callable[[], int] = time.perf_counter_ns
+    query_ms: list[float] = field(default_factory=list)
+    credits: int | None = None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.client, name)
+
+    def encode(self, *args: Any, **kwargs: Any) -> Any:
+        started = self.clock()
+        results = self.client.encode(*args, **kwargs)
+        if kwargs.get("is_query"):
+            self.query_ms.append((self.clock() - started) / NS_PER_MS)
+        first = results[0] if isinstance(results, list) and results else results
+        # Request-scoped metadata repeats on every item of one response, so the first item carries the charge.
+        charged = first.get("request", {}).get("credits_debited") if isinstance(first, Mapping) else None
+        if isinstance(charged, int):
+            self.credits = (self.credits or 0) + charged
+        return results
+
+
+def compare_plan(args: argparse.Namespace, route: str) -> QualityPlan:
+    task_name, params = parse_task_key(args.task)
+    if task_name in SCORE_TASKS or {"candidates_model", "candidates_k"} & set(params):
+        raise ValueError(
+            "run.py compare scores encode tasks: a local folder or an encode task key, not a two-stage key"
+        )
+    flags = argparse.Namespace(
+        model=route,
+        task=args.task,
+        output=args.output,
+        items_per_request=args.items_per_request,
+        baseline=None,
+        baseline_source=None,
+        instruction=None,
+        endpoint=args.endpoint,
+    )
+    return replace(_plan_from_flags(flags), query_items_per_request=1)
+
+
+def recommended_routes(client: Any, output: str) -> tuple[list[str], list[str]]:
+    """The recommended picks that are loaded now and give the output, and one line per pick that says why."""
+    try:
+        answer = client.recommend(RECOMMEND_TASK)
+    except Exception as exc:  # noqa: BLE001
+        return [], [f"recommend: none, {type(exc).__name__}: {exc}"]
+    routes: list[str] = []
+    notes = [f"recommend: {RECOMMEND_TASK}, basis {answer.get('basis')}"]
+    for tier in RECOMMEND_TIERS:
+        choice = answer.get(tier)
+        if not choice:
+            continue
+        route = choice["runtime_id"]
+        try:
+            info = client.get_model(choice["model"])
+        except Exception as exc:  # noqa: BLE001
+            notes.append(f"recommend: {tier} {route} left out, the endpoint did not describe it ({type(exc).__name__})")
+            continue
+        if output not in (info.get("outputs") or []):
+            notes.append(f"recommend: {tier} {route} left out, it gives no {output} output")
+        elif info.get("loaded") is not True:
+            notes.append(f"recommend: {tier} {route} left out, not loaded now; name it with --model to wait for it")
+        else:
+            routes.append(route)
+            notes.append(f"recommend: {tier} {route}")
+    return routes, notes
+
+
+def compare_row(plan: QualityPlan, record: Mapping[str, Any], metered: MeteredClient) -> dict[str, Any]:
+    metrics = {row["name"]: row["value"] for row in record["metrics"]}
+    return {
+        "model": plan.route,
+        "main_score": metrics.get("main_score"),
+        "metric": MAIN_SCORE.get(plan.task_name, LOCAL_MAIN_SCORE),
+        "p50_ms": nearest_rank(metered.query_ms, 50) if metered.query_ms else None,
+        "credits": metered.credits,
+    }
+
+
+def format_compare(rows: Sequence[Mapping[str, Any]]) -> list[str]:
+    metric = rows[0]["metric"]
+    header = ["model", metric, "p50 ms", "credits"]
+    cells = [
+        [
+            row["model"],
+            "-" if row["main_score"] is None else f"{row['main_score']:.5f}",
+            "-" if row["p50_ms"] is None else f"{row['p50_ms']:.1f}",
+            "-" if row["credits"] is None else str(row["credits"]),
+        ]
+        for row in rows
+    ]
+    widths = [max(len(line[column]) for line in [header, *cells]) for column in range(len(header))]
+    return [
+        "  ".join(
+            cell.ljust(width) if column == 0 else cell.rjust(width)
+            for column, (cell, width) in enumerate(zip(line, widths, strict=True))
+        )
+        for line in [header, *cells]
+    ]
+
+
+def compare_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    try:
+        named = [compare_plan(args, route) for route in args.model]
+        # The task's data and the endpoint do not depend on the model, so any plan reads them.
+        task_plan = named[0] if named else compare_plan(args, "")
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+    api_key = _resolve_api_key(parser, task_plan.endpoint)
+    try:
+        data = load_quality_data(task_plan)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+    rows: list[dict[str, Any]] = []
+    with SIEClient(task_plan.endpoint, api_key=api_key, timeout_s=DEFAULT_TIMEOUT_S) as client:
+        routes, notes = recommended_routes(client, args.output)
+        for line in notes:
+            print(line, flush=True)
+        plans = []
+        for route in dict.fromkeys([*routes, *(plan.route for plan in named)]):
+            try:
+                plans.append(compare_plan(args, route))
+            except ValueError as exc:
+                print(f"left out: {route}, {exc}", flush=True)
+        if not plans:
+            print(
+                "no model to compare: the recommendation gave no loaded model; name one with --model", file=sys.stderr
+            )
+            raise SystemExit(1)
+        for plan in plans:
+            metered = MeteredClient(client)
+            record, result_path = run_quality(plan, data, metered)
+            print(result_path, flush=True)
+            for reason in record["validity"]["reasons"]:
+                print(f"invalid: {plan.route}: {reason}", file=sys.stderr)
+            rows.append(compare_row(plan, record, metered))
+    for line in format_compare(rows):
+        print(line)
+    if all(row["main_score"] is None for row in rows):
+        raise SystemExit(1)
+
+
 def latency_fetch(url: str, accept: str | None = None) -> bytes:
     return http_fetch(url, accept, max_bytes=latency_mode.MAX_DOWNLOAD_BYTES)
 
@@ -1600,6 +1771,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         quality_command(parser, args)
     elif args.command == "performance":
         performance_command(parser, args)
+    elif args.command == "compare":
+        compare_command(parser, args)
     elif args.command == "latency":
         latency_command(parser, args)
 
