@@ -1,0 +1,23 @@
+{
+  "_comment": [
+    "The encode request (`POST /v1/encode/{model}`) as the server accepts it at",
+    "runtime: the body fields, the required ones, the `params` fields and the",
+    "allowed values of each enumerated `params` field. Runtime sources:",
+    "packages/sie_server/src/sie_server/types/requests.py (EncodeRequest,",
+    "EncodeParams), core/encode_pipeline.py (output_types) and",
+    "core/postprocessor.py QuantizePostprocessor.quantize (output_dtype), where",
+    "`binary` and `ubinary` give the same packed bits and `bfloat16` is refused.",
+    "packages/sie_server/tests/test_encode_request_contract.py checks the runtime,",
+    "both openapi.json documents and both SDK type files against this file."
+  ],
+  "path": "/v1/encode/{model}",
+  "fields": ["items", "params"],
+  "required": ["items"],
+  "params": {
+    "fields": ["instruction", "options", "output_dtype", "output_types"],
+    "values": {
+      "output_types": ["dense", "sparse", "multivector"],
+      "output_dtype": ["float32", "float16", "int8", "uint8", "binary", "ubinary"]
+    }
+  }
+}
