@@ -1,10 +1,10 @@
 """Canonical JSON bytes for values that are hashed or compared byte for byte.
 
 The bundle configuration hash is computed by the worker, the config service and
-the gateway over these bytes, so they are a wire contract. ``dumps`` reproduces
-the output of ``orjson.dumps(value, option=orjson.OPT_SORT_KEYS)`` (and of its
-maintained fork, meteorjson) for the value types that reach a hash, using only
-the standard library:
+the gateway over these bytes, so they are a wire contract. The shared vectors in
+``conformance/bundle_config_hash/canonical_json_vectors.json`` pin them for this
+encoder and for the gateway's serde_json. The format, using only the standard
+library:
 
 - object keys sorted by code point at every level, no whitespace;
 - strings as UTF-8, escaping only the quote, the backslash and U+0000 to U+001F;
@@ -12,10 +12,13 @@ the standard library:
 - floats as the shortest round-trip digits, in decimal notation for
   ``1e-5 <= |x| < 1e16`` and otherwise as ``<digits>e+<exp>`` or
   ``<digits>e-<exp>`` without exponent padding; NaN and infinities as ``null``;
-- enums by value, and dates, datetimes and times in ISO 8601.
+- enums by value; dates, times and datetimes in ISO 8601, with a UTC offset
+  rounded to the nearest minute.
 
-Any other value raises ``TypeError``. That includes dataclasses and UUIDs,
-which orjson would serialize but which never reach a hash.
+For every value listed above the output is
+``orjson.dumps(value, option=orjson.OPT_SORT_KEYS)``. A value orjson refuses
+raises ``TypeError`` here too. So do dataclasses and UUIDs, which orjson
+serializes but which never reach a hash.
 """
 
 from __future__ import annotations
@@ -86,18 +89,46 @@ def _encode(value: object, parts: list[str], depth: int) -> None:
         _encode_object(value, parts, depth + 1)
     elif isinstance(value, list) or type(value) is tuple:
         _encode_array(value, parts, depth + 1)
-    elif isinstance(value, datetime.datetime | datetime.date | datetime.time):
+    elif type(value) is datetime.datetime:
+        parts.append(f'"{_format_datetime(value)}"')
+    elif type(value) is datetime.date:
+        parts.append(f'"{value.isoformat()}"')
+    elif type(value) is datetime.time:
+        if value.tzinfo is not None:
+            msg = "datetime.time must not have tzinfo set"
+            raise TypeError(msg)
         parts.append(f'"{value.isoformat()}"')
     else:
         msg = f"Type is not JSON serializable: {type(value).__name__}"
         raise TypeError(msg)
 
 
+def _format_datetime(value: datetime.datetime) -> str:
+    local = value.replace(tzinfo=None).isoformat()
+    if value.tzinfo is None:
+        return local
+    offset = value.utcoffset() or datetime.timedelta(0)
+    # Whole seconds of the offset, microseconds dropped, as orjson reads them.
+    seconds = offset.seconds
+    if seconds == 0:
+        return f"{local}+00:00"
+    sign = "+"
+    if offset.days < 0:
+        sign = "-"
+        seconds = 86400 - seconds
+    hours, remainder = divmod(seconds, 3600)
+    minutes, leftover = divmod(remainder, 60)
+    # Round half up to the minute, without carrying into the hour.
+    if leftover >= 30:
+        minutes += 1
+    return f"{local}{sign}{hours:02d}:{minutes:02d}"
+
+
 def _encode_object(value: dict[Any, Any], parts: list[str], depth: int) -> None:
     if depth > _MAX_DEPTH:
         msg = "Recursion limit reached"
         raise TypeError(msg)
-    if not all(isinstance(key, str) for key in value):
+    if not all(type(key) is str for key in value):
         msg = "Dict key must be str"
         raise TypeError(msg)
     parts.append("{")
