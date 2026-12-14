@@ -1269,3 +1269,452 @@ fn work_params_from_rmpv(
         numerical_admission_sha256: None,
     })
 }
+
+#[allow(clippy::result_large_err)]
+pub(super) fn generate_params_from_rmpv(
+    parsed: &[(rmpv::Value, rmpv::Value)],
+) -> Result<Option<publisher::GenerateParams>, Response> {
+    let validation_response = |(message, parameter): (String, String)| {
+        sampler_bad_request(message, &parameter, oai_code::INVALID_REQUEST)
+    };
+    validate_generate_rmpv_map_keys(parsed, "").map_err(validation_response)?;
+    for (key, value) in parsed {
+        let rmpv::Value::String(key) = key else {
+            unreachable!("top-level generate map keys were validated above")
+        };
+        validate_generate_rmpv_json_value(
+            value,
+            key.as_str()
+                .expect("top-level generate key UTF-8 was validated above"),
+        )
+        .map_err(validation_response)?;
+    }
+
+    let prompt = match rmpv_map_get(parsed, "prompt") {
+        None | Some(rmpv::Value::Nil) => return Ok(None),
+        Some(rmpv::Value::String(prompt)) if prompt.as_str().is_some_and(|p| !p.is_empty()) => {
+            prompt.as_str().expect("checked above").to_string()
+        }
+        Some(rmpv::Value::String(_)) => return Ok(None),
+        Some(_) => {
+            return Err(sampler_bad_request(
+                "'prompt' must be a string".to_string(),
+                "prompt",
+                oai_code::INVALID_REQUEST,
+            ))
+        }
+    };
+    let images = parse_native_generate_images(
+        rmpv_map_get(parsed, "images")
+            .map(rmpv_to_json_owned)
+            .as_ref(),
+    )?;
+    // Mirror the JSON path's granular error attribution so SDKs that
+    // branch on `error.param` see the same field name whether the
+    // wire format is JSON or msgpack.
+    let max_new_tokens = match rmpv_map_get(parsed, "max_new_tokens") {
+        None | Some(rmpv::Value::Nil) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json_openai_error(
+                    "'max_new_tokens' is required".to_string(),
+                    oai_type::INVALID_REQUEST,
+                    Some("max_new_tokens"),
+                    oai_code::INVALID_REQUEST,
+                )),
+            )
+                .into_response())
+        }
+        Some(v) => match v {
+            rmpv::Value::Integer(i) => match i.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                Some(n) => n,
+                None => {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        Json(json_openai_error(
+                            "'max_new_tokens' must be a positive integer fitting in u32"
+                                .to_string(),
+                            oai_type::INVALID_REQUEST,
+                            Some("max_new_tokens"),
+                            oai_code::INVALID_REQUEST,
+                        )),
+                    )
+                        .into_response())
+                }
+            },
+            _ => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json_openai_error(
+                        "'max_new_tokens' must be an integer".to_string(),
+                        oai_type::INVALID_REQUEST,
+                        Some("max_new_tokens"),
+                        oai_code::INVALID_REQUEST,
+                    )),
+                )
+                    .into_response())
+            }
+        },
+    };
+    if max_new_tokens == 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json_openai_error(
+                "'max_new_tokens' must be > 0".to_string(),
+                oai_type::INVALID_REQUEST,
+                Some("max_new_tokens"),
+                oai_code::INVALID_REQUEST,
+            )),
+        )
+            .into_response());
+    }
+    let parse_number = |field: &str| -> Result<Option<f64>, Response> {
+        match rmpv_map_get(parsed, field) {
+            None | Some(rmpv::Value::Nil) => Ok(None),
+            Some(rmpv::Value::F32(value)) => Ok(Some(*value as f64)),
+            Some(rmpv::Value::F64(value)) => Ok(Some(*value)),
+            Some(rmpv::Value::Integer(value)) => value.as_f64().map(Some).ok_or_else(|| {
+                sampler_bad_request(
+                    format!("'{field}' must be a number"),
+                    field,
+                    oai_code::INVALID_REQUEST,
+                )
+            }),
+            Some(_) => Err(sampler_bad_request(
+                format!("'{field}' must be a number"),
+                field,
+                oai_code::INVALID_REQUEST,
+            )),
+        }
+    };
+    let temperature = match parse_number("temperature")? {
+        None => None,
+        Some(f) if f.is_finite() && f >= 0.0 && f <= f32::MAX as f64 => Some(f as f32),
+        Some(_) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json_openai_error(
+                    "'temperature' must be a finite number >= 0",
+                    oai_type::INVALID_REQUEST,
+                    Some("temperature"),
+                    oai_code::INVALID_REQUEST,
+                )),
+            )
+                .into_response());
+        }
+    };
+    let top_p = match parse_number("top_p")? {
+        None => None,
+        Some(f) if f.is_finite() && f > 0.0 && f <= 1.0 => Some(f as f32),
+        Some(_) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json_openai_error(
+                    "'top_p' must be in (0, 1]",
+                    oai_type::INVALID_REQUEST,
+                    Some("top_p"),
+                    oai_code::INVALID_REQUEST,
+                )),
+            )
+                .into_response());
+        }
+    };
+    // Accept ``stop`` as a string OR array of strings and reject a
+    // non-string scalar / non-string array entry with the same 400 as
+    // the chat + JSON paths. The prior ``rmpv_string_array`` accepted
+    // arrays only (silently dropping a string ``stop``) and
+    // ``filter_map``-ed non-string entries away silently. Bridge the
+    // rmpv branch to ``serde_json`` once (``stop`` is tiny — a handful
+    // of short strings — so the conversion cost is negligible) and reuse
+    // the shared ``parse_json_stop`` so all three routes stay in
+    // lockstep.
+    let stop = match rmpv_map_get(parsed, "stop") {
+        None | Some(rmpv::Value::Nil) => None,
+        Some(v) => parse_json_stop(Some(&rmpv_to_json_owned(v)))?,
+    };
+    // Penalty parsing mirrors the JSON twin: validate in
+    // ``[-2.0, 2.0]``, absent / nil → ``None`` (worker default). Out-
+    // of-range surfaces the same 400 envelope as the JSON path.
+    #[allow(clippy::result_large_err)]
+    fn rmpv_parse_penalty(
+        parsed: &[(rmpv::Value, rmpv::Value)],
+        field: &'static str,
+    ) -> Result<Option<f64>, Response> {
+        let val = match rmpv_map_get(parsed, field) {
+            None | Some(rmpv::Value::Nil) => return Ok(None),
+            Some(v) => v,
+        };
+        let f = match val {
+            rmpv::Value::F32(f) => Some(*f as f64),
+            rmpv::Value::F64(f) => Some(*f),
+            rmpv::Value::Integer(i) => i.as_f64(),
+            _ => None,
+        };
+        match f {
+            Some(f) if f.is_finite() && (-2.0..=2.0).contains(&f) => Ok(Some(f)),
+            _ => Err((
+                StatusCode::BAD_REQUEST,
+                Json(json_openai_error(
+                    format!("'{field}' must be a number in [-2.0, 2.0]"),
+                    oai_type::INVALID_REQUEST,
+                    Some(field),
+                    oai_code::INVALID_REQUEST,
+                )),
+            )
+                .into_response()),
+        }
+    }
+    let frequency_penalty = rmpv_parse_penalty(parsed, "frequency_penalty")?;
+    let presence_penalty = rmpv_parse_penalty(parsed, "presence_penalty")?;
+    // Msgpack twin of the JSON ``grammar`` field. Convert
+    // the rmpv branch to ``serde_json`` once so we can reuse the
+    // gateway's shared :func:`grammar::parse_grammar` (which is
+    // serde_json-shaped — JSON has no binary/ext types so the
+    // conversion is lossless for grammar payloads).
+    let grammar = match rmpv_map_get(parsed, "grammar") {
+        None | Some(rmpv::Value::Nil) => None,
+        Some(v) => {
+            let as_json = rmpv_to_json_owned(v);
+            match crate::handlers::grammar::parse_grammar(&as_json) {
+                crate::handlers::grammar::GrammarParseResult::Ok(g) => Some(g),
+                crate::handlers::grammar::GrammarParseResult::Err(resp) => return Err(resp),
+            }
+        }
+    };
+    let bridge = |field: &str| rmpv_map_get(parsed, field).map(rmpv_to_json_owned);
+    let routing_key = parse_optional_string_field(bridge("routing_key").as_ref(), "routing_key")?
+        .filter(|value| !value.is_empty());
+    let prompt_cache_key =
+        parse_optional_string_field(bridge("prompt_cache_key").as_ref(), "prompt_cache_key")?
+            .filter(|value| !value.is_empty());
+    // See `generate_params_from_json` — same privacy contract for
+    // msgpack ingress. We intentionally do **not** thread the field
+    // into `WorkParams`/`WorkItem`.
+    let safety_identifier =
+        parse_optional_string_field(bridge("safety_identifier").as_ref(), "safety_identifier")?;
+    if safety_identifier.is_some() {
+        tracing::trace!("safety_identifier acknowledged and dropped (msgpack)");
+    }
+
+    parse_generate_options_field(bridge("options").as_ref())?;
+
+    // Bridge each msgpack sampler field through to JSON once so
+    // we can reuse the pure-function helpers shared with the JSON
+    // parser (no per-format duplication of range / cross-field
+    // checks). Each field is tiny (scalar / short map) so the
+    // conversion cost is negligible.
+    let seed = parse_rmpv_seed_field(rmpv_map_get(parsed, "seed"))?;
+    let logit_bias = parse_logit_bias_field(bridge("logit_bias").as_ref())?;
+    let lora_adapter = parse_lora_adapter_field(bridge("lora_adapter").as_ref())?;
+
+    let stream = match rmpv_map_get(parsed, "stream") {
+        None | Some(rmpv::Value::Nil) => false,
+        Some(rmpv::Value::Boolean(b)) => *b,
+        Some(_) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json_openai_error(
+                    "'stream' must be a boolean".to_string(),
+                    oai_type::INVALID_REQUEST,
+                    Some("stream"),
+                    oai_code::INVALID_REQUEST,
+                )),
+            )
+                .into_response());
+        }
+    };
+    // Strict accept-list — map keys are already proven unique UTF-8 strings.
+    for (k, _) in parsed.iter() {
+        let rmpv::Value::String(key) = k else {
+            unreachable!("generate map keys were validated above")
+        };
+        let key = key
+            .as_str()
+            .expect("generate map key UTF-8 was validated above");
+        if !GENERATE_ACCEPTED_FIELDS.contains(&key) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json_openai_error(
+                    format!("'{key}' is not supported by this endpoint"),
+                    oai_type::INVALID_REQUEST,
+                    Some(key),
+                    oai_code::UNSUPPORTED_FIELD,
+                )),
+            )
+                .into_response());
+        }
+    }
+
+    for field in ["logprobs", "top_logprobs"] {
+        if !stream
+            && rmpv_map_get(parsed, field).is_some_and(|value| !matches!(value, rmpv::Value::Nil))
+        {
+            return Err(sampler_bad_request(
+                format!("'{field}' is supported only with 'stream: true' on the native endpoint"),
+                field,
+                oai_code::UNSUPPORTED_FIELD,
+            ));
+        }
+    }
+    let logprobs = parse_logprobs_field(bridge("logprobs").as_ref())?;
+    let top_logprobs = parse_top_logprobs_field(bridge("top_logprobs").as_ref())?;
+    check_logprobs_consistency(logprobs, top_logprobs)?;
+
+    let input = match images {
+        Some(images) => publisher::GenerateInput::Messages {
+            messages: vec![publisher::ChatMessage {
+                role: "user".to_string(),
+                content: prompt,
+                tool_calls: None,
+                tool_call_id: None,
+                images: Some(images),
+                content_parts: None,
+                videos: None,
+            }],
+        },
+        None => publisher::GenerateInput::Prompt { prompt },
+    };
+    Ok(Some(publisher::GenerateParams {
+        input,
+        max_new_tokens,
+        temperature,
+        top_p,
+        stop,
+        frequency_penalty,
+        presence_penalty,
+        // top_k / repetition_penalty / min_tokens / chat_template_kwargs
+        // are exposed only via the chat route today; SIE-native
+        // /v1/generate stays a thin prompt wrapper and ignores them.
+        top_k: None,
+        repetition_penalty: None,
+        min_tokens: None,
+        chat_template_kwargs: None,
+        grammar,
+        // The native route is a thin wrapper over the caller's prompt: a
+        // grammar constrains decoding but is not written into the prompt.
+        schema_in_prompt: Some(false),
+        routing_key,
+        prompt_cache_key,
+        tools: None,
+        tool_choice: None,
+        parallel_tool_calls: None,
+        seed,
+        logit_bias,
+        logprobs,
+        top_logprobs,
+        n: None,
+        best_of: None,
+        stream,
+        lora_adapter,
+        include_reasoning: None,
+        reasoning_effort: None,
+        native_prompt: Some(true),
+    }))
+}
+
+/// Convert a native JSON item to `rmpv::Value`, preserving the media bytes
+/// contract before the item is published to workers as msgpack.
+fn json_item_to_rmpv(value: serde_json::Value) -> Result<rmpv::Value, String> {
+    let mut value = json_to_rmpv(value);
+    decode_native_media_fields(&mut value)?;
+    Ok(value)
+}
+
+fn decode_native_media_fields(item: &mut rmpv::Value) -> Result<(), String> {
+    let rmpv::Value::Map(entries) = item else {
+        return Ok(());
+    };
+
+    for (key, value) in entries {
+        let Some(key) = rmpv_key_str(key) else {
+            continue;
+        };
+        match key {
+            "images" | "documents" => decode_native_media_array(value, key)?,
+            "audio" | "video" | "document" => decode_native_media_object(value, key)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn decode_native_media_array(value: &mut rmpv::Value, field: &str) -> Result<(), String> {
+    let rmpv::Value::Array(items) = value else {
+        return Ok(());
+    };
+
+    for (index, item) in items.iter_mut().enumerate() {
+        decode_native_media_object_data(item, &format!("{field}[{index}].data"))?;
+    }
+    Ok(())
+}
+
+fn decode_native_media_object(value: &mut rmpv::Value, field: &str) -> Result<(), String> {
+    decode_native_media_object_data(value, &format!("{field}.data"))
+}
+
+fn decode_native_media_object_data(value: &mut rmpv::Value, path: &str) -> Result<(), String> {
+    let rmpv::Value::Map(entries) = value else {
+        return Ok(());
+    };
+
+    let Some((_, data_value)) = entries
+        .iter_mut()
+        .find(|(key, _)| rmpv_key_str(key) == Some("data"))
+    else {
+        return Ok(());
+    };
+
+    let rmpv::Value::String(data) = data_value else {
+        return Ok(());
+    };
+    let data = data
+        .as_str()
+        .ok_or_else(|| format!("{path} must be UTF-8 base64"))?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|e| format!("invalid base64 in {path}: {e}"))?;
+    *data_value = rmpv::Value::Binary(bytes);
+    Ok(())
+}
+
+fn rmpv_key_str(value: &rmpv::Value) -> Option<&str> {
+    match value {
+        rmpv::Value::String(s) => s.as_str(),
+        _ => None,
+    }
+}
+
+/// One-shot generic conversion from `serde_json::Value` to `rmpv::Value`.
+/// Used for the JSON request-body path: workers all speak msgpack, so
+/// we normalize to `rmpv` once at ingress and avoid having two item
+/// representations flowing through the rest of the publisher.
+/// JSON has no binary or ext types, so this generic conversion is lossless and cheap
+/// (no per-byte blow-up like `rmpv_to_json` suffered in the opposite
+/// direction).
+pub(super) fn json_to_rmpv(value: serde_json::Value) -> rmpv::Value {
+    match value {
+        serde_json::Value::Null => rmpv::Value::Nil,
+        serde_json::Value::Bool(b) => rmpv::Value::Boolean(b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                rmpv::Value::Integer(i.into())
+            } else if let Some(u) = n.as_u64() {
+                rmpv::Value::Integer(u.into())
+            } else if let Some(f) = n.as_f64() {
+                rmpv::Value::F64(f)
+            } else {
+                rmpv::Value::Nil
+            }
+        }
+        serde_json::Value::String(s) => rmpv::Value::String(s.into()),
+        serde_json::Value::Array(arr) => {
+            rmpv::Value::Array(arr.into_iter().map(json_to_rmpv).collect())
+        }
+        serde_json::Value::Object(map) => rmpv::Value::Map(
+            map.into_iter()
+                .map(|(k, v)| (rmpv::Value::String(k.into()), json_to_rmpv(v)))
+                .collect(),
+        ),
+    }
+}
