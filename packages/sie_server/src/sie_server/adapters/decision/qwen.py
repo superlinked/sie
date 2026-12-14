@@ -216,6 +216,7 @@ class QwenDecisionAdapter(DecisionBatchAdapter):
         inputs=("text",),
         outputs=("json",),
         unload_fields=("_model", "_tokenizer"),
+        surfaces=("decisions",),
     )
 
     def __init__(

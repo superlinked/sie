@@ -40,11 +40,13 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, ClassVar
 
 import torch
 
+from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters.decision.base import Row
 from sie_server.adapters.decision.label_scoring import (
     SCORING_CONFIG,
@@ -87,6 +89,7 @@ def _logsumexp(values: list[float]) -> float:
 class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
     """Score every named label of a fine-tuned classification head in one engine forward."""
 
+    spec: ClassVar[AdapterSpec] = replace(SGLangDecisionAdapter.spec, surfaces=("decisions", "fixed_questions"))
     max_forward_rows = None
     padded_forward = False
     _checkpoint_files: ClassVar[tuple[str, ...]] = (SCORING_CONFIG,)

@@ -4,16 +4,22 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import torch
 import yaml
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from sie_sdk.bundle_utils import match_bundle_models
 from sie_server.adapters.sequence_classification import adapter as module
 from sie_server.adapters.sequence_classification.adapter import SequenceClassificationAdapter, _chunks
+from sie_server.api import decisions, systemone
 from sie_server.config.model import AdapterOptions, ExtractTask, ModelConfig, ProfileConfig, Tasks
 from sie_server.core.loader import load_adapter
+from sie_server.core.registry import ModelRegistry
+from sie_server.core.timing import RequestTiming
+from sie_server.core.worker import WorkerResult
 from sie_server.types.inputs import InvalidInputError, Item
 from tokenizers import Tokenizer, models, pre_tokenizers, processors
 from transformers import (
@@ -199,10 +205,103 @@ def test_invalid_options_are_refused(single: Path, options: dict) -> None:
         _adapter(single).extract([Item(text="good")], options=options)
 
 
-@pytest.mark.parametrize("request_field", [{"instruction": "Classify."}, {"output_schema": {"type": "object"}}])
-def test_schema_and_instruction_are_refused(single: Path, request_field: dict) -> None:
-    with pytest.raises(InvalidInputError, match="no output_schema or instruction"):
+@pytest.mark.parametrize(
+    ("request_field", "match"),
+    [
+        ({"instruction": "Classify."}, "no instruction"),
+        ({"labels": ["positive"], "output_schema": {"positive": {"type": "noul"}}}, "either labels or output_schema"),
+        ({"output_schema": {"type": "object"}}, "type, name, instructions and criteria"),
+        ({"output_schema": {}}, "1 to 1000"),
+        ({"output_schema": {"q": {"type": "noul", "name": "positive", "extra": 1}}}, "type, name, instructions"),
+        ({"output_schema": {"q": {"type": "choice", "name": "positive"}}}, "predicate questions only"),
+        ({"output_schema": {"q": {"type": "noul", "name": "positive", "criteria": ["a"]}}}, "predicate questions only"),
+        ({"output_schema": {"q": {"type": "noul", "name": "bullish"}}}, "Question name 'bullish' is not one"),
+        ({"output_schema": {"bullish": {"type": "noul"}}}, "Question name 'bullish' is not one"),
+    ],
+)
+def test_invalid_requests_are_refused(single: Path, request_field: dict, match: str) -> None:
+    with pytest.raises(InvalidInputError, match=match):
         _adapter(single).extract([Item(text="good")], **request_field)
+
+
+@pytest.mark.parametrize("fixture", ["single", "multi"])
+def test_predicate_questions_are_answered_with_their_class_scores(fixture: str, request: pytest.FixtureRequest) -> None:
+    adapter = _adapter(request.getfixturevalue(fixture))
+    items = [Item(text=text) for text in TEXTS]
+    scores = [_scores(adapter.extract(items), i) for i in range(len(items))]
+    names = list(scores[0])
+    schema = {
+        "first": {"type": "noul", "name": names[0], "instructions": "not read"},
+        names[1]: {"type": "noul"},
+        "again": {"type": "noul", "name": names[0]},
+    }
+    output = adapter.extract(items, output_schema=schema, options={"overflow_policy": "truncate_text"})
+    assert output.classifications is None
+    assert output.data is not None
+    for answers, expected in zip(output.data, scores, strict=True):
+        assert list(answers) == ["first", names[1], "again"]
+        top = max(expected, key=lambda name: expected[name])
+        for qid, name in zip(answers, [names[0], names[1], names[0]], strict=True):
+            p = expected[name]
+            answer = p > 0.5 if fixture == "multi" else name == top
+            assert answers[qid] == {"type": "noul", "noul": p, "answer": answer, "confidence": max(p, 1.0 - p)}
+
+
+def test_a_softmax_head_answers_true_for_its_most_probable_class_only(single: Path, multi: Path) -> None:
+    softmax = _adapter(single)
+    # The top class is below 0.5, and a tie goes to the lower index.
+    assert [softmax._predicate([0.4, 0.35, 0.25], i)["answer"] for i in range(3)] == [True, False, False]
+    assert [softmax._predicate([0.2, 0.4, 0.4], i)["answer"] for i in range(3)] == [False, True, False]
+    sigmoid = _adapter(multi)
+    assert [sigmoid._predicate([0.9, 0.6, 0.5, 0.1], i)["answer"] for i in range(4)] == [True, True, False, False]
+
+
+def test_a_quoted_value_is_bounded_before_its_repr_is_built() -> None:
+    with patch.object(module, "repr", side_effect=AssertionError("unbounded repr"), create=True):
+        assert len(module._quoted(["x" * 100_000] * 1000)) <= 64
+        assert len(module._quoted("x" * 100_000)) <= 64
+
+
+def test_an_unreadable_item_fails_alone_on_the_question_path(single: Path) -> None:
+    over = " ".join(["good"] * WINDOW)
+    items = [Item(text="good"), Item(text=over), Item(), Item(text="bad", metadata={"segment": "chat"})]
+    schema = {"q": {"type": "noul", "name": "positive"}}
+    output = _adapter(single).extract(items, output_schema=schema, options={"overflow_policy": "error"})
+    assert output.errors is not None
+    assert [error and error.code for error in output.errors] == [
+        None,
+        "INPUT_TOO_LONG",
+        "INVALID_INPUT",
+        "INVALID_INPUT",
+    ]
+    assert output.data is not None
+    assert output.data[0]["q"]["type"] == "noul"
+    assert output.data[1:3] == [{}, {}]
+    refusal = {"type": "input_error", "code": "INVALID_INPUT", "message": "This model has no segments; omit segment"}
+    assert output.data[3] == {"q": refusal | {"param": "segment"}}
+    assert output.input_token_counts == [3, 0, 0, 0]
+
+
+def test_profile_labels_must_copy_the_checkpoint_classes(single: Path) -> None:
+    # Any order: the profile's order is the order of the questions.
+    assert _adapter(single, labels={"neutral": 2, "positive": 0, "negative": 1})._labels == (
+        "positive",
+        "negative",
+        "neutral",
+    )
+    for labels in (
+        {"positive": 0, "negative": 2, "neutral": 1},
+        {"positive": 0, "negative": 1},
+        {"positive": 0, "negative": 1, "neutral": 2, "mixed": 3},
+    ):
+        with pytest.raises(ValueError, match=r"labels must map every class of the checkpoint's config\.id2label"):
+            _adapter(single, labels=labels)
+    for labels in ({}, ["positive"], {"positive": True}, {"positive": "0"}, {"": 0}):
+        with pytest.raises(ValueError, match="labels must map class names to their integer indices"):
+            SequenceClassificationAdapter(single, labels=labels)
+    # YAML reads an unquoted yes or no as a boolean.
+    with pytest.raises(ValueError, match=r"string\. Quote a name such as yes, no"):
+        SequenceClassificationAdapter(single, labels={True: 0, False: 1})
 
 
 def test_long_text_is_truncated_like_the_pipeline(single: Path) -> None:
@@ -295,7 +394,10 @@ def test_load_installs_the_transformers_guard_before_reading_the_checkpoint(sing
 
 
 def test_a_weights_path_config_loads_through_the_default_bundle(single: Path, tmp_path: Path) -> None:
-    profile = ProfileConfig(adapter_path=ADAPTER_PATH, max_batch_tokens=4096, adapter_options=AdapterOptions())
+    loadtime = {"labels": {"positive": 0, "negative": 1, "neutral": 2}}
+    profile = ProfileConfig(
+        adapter_path=ADAPTER_PATH, max_batch_tokens=4096, adapter_options=AdapterOptions(loadtime=loadtime)
+    )
     config = ModelConfig(
         sie_id="acme/tuned-classifier",
         weights_path=single,
@@ -313,3 +415,64 @@ def test_a_weights_path_config_loads_through_the_default_bundle(single: Path, tm
     entry = {"sie_id": "acme/tuned-classifier", "profiles": {"default": {"adapter_path": ADAPTER_PATH}}}
     (models / "acme__tuned-classifier.yaml").write_text(yaml.safe_dump(entry))
     assert match_bundle_models(DEFAULT_BUNDLE, models) == ["acme/tuned-classifier"]
+
+
+def test_a_tuned_classifier_answers_on_the_decision_routes(single: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    adapter = _adapter(single, labels={"negative": 1, "positive": 0, "neutral": 2})
+    loadtime = {"labels": {"negative": 1, "positive": 0, "neutral": 2}}
+    profile = ProfileConfig(
+        adapter_path=ADAPTER_PATH, max_batch_tokens=4096, adapter_options=AdapterOptions(loadtime=loadtime)
+    )
+    config = ModelConfig(
+        sie_id="acme/tuned-classifier",
+        weights_path=single,
+        tasks=Tasks(extract=ExtractTask()),
+        profiles={"default": profile},
+    )
+    registry = MagicMock(spec=ModelRegistry)
+    registry.has_model.return_value = True
+    registry.get_config.return_value = config
+
+    async def worker(_registry, _key, items, *, output_schema, options):
+        output = adapter.extract(items, output_schema=output_schema, options=options)
+        return WorkerResult(output=output, timing=RequestTiming())
+
+    route = SimpleNamespace(key="route", headers=dict)
+    monkeypatch.setattr(systemone, "route_request", AsyncMock(return_value=route))
+    monkeypatch.setattr(systemone, "_extract_via_worker", worker)
+    app = FastAPI()
+    app.include_router(decisions.router)
+    app.include_router(systemone.router)
+    app.state.registry = registry
+    client = TestClient(app)
+    text = "the stock price rose today ."
+    expected = _scores(adapter.extract([Item(text=text)]), 0)
+
+    response = client.post("/v1/decisions", json={"model": "acme/tuned-classifier", "input": text})
+    assert response.status_code == 200, response.text
+    answers = response.json()["answers"]
+    assert [answer["name"] for answer in answers] == ["negative", "positive", "neutral"]
+    for answer in answers:
+        assert answer["type"] == "predicate"
+        assert answer["probability"] == pytest.approx(expected[answer["name"]])
+    assert response.json()["usage"]["input_tokens"] == 8
+
+    question = {"type": "predicate", "name": "positive", "instructions": "Is it positive?"}
+    batch = {
+        "model": "acme/tuned-classifier",
+        "inputs": [{"input": text}, {"input": "x " * 40}],
+        "questions": [question],
+    }
+    results = client.post("/v1/decisions", json=batch).json()["results"]
+    assert results[0]["answers"][0]["probability"] == pytest.approx(expected["positive"])
+    assert results[1]["error"]["code"] == "INPUT_TOO_LONG"
+
+    unknown = client.post("/v1/decisions", json={**batch, "questions": [{"type": "predicate", "name": "bullish"}]})
+    assert (unknown.status_code, unknown.json()["error"]["param"]) == (400, "questions[0].name")
+
+    native = client.post(
+        "/v1/systemone",
+        json={"model": "acme/tuned-classifier", "state": text, "questions": {"positive": {"type": "noul"}}},
+    )
+    assert native.status_code == 200, native.text
+    assert native.json()["answers"]["positive"]["noul"] == pytest.approx(expected["positive"])

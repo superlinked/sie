@@ -380,6 +380,7 @@ class GLiNER2DecideAdapter(BaseAdapter):
             "_prompts",
             "_primed",
         ),
+        surfaces=("decisions",),
     )
 
     def __init__(

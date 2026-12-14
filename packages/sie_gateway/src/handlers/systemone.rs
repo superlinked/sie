@@ -55,7 +55,7 @@ pub(crate) const MAX_RETRY_AFTER_S: u64 = 60;
 /// Adapter modules that answer typed questions: the modules of the single
 /// server's `DECISION_ADAPTERS` (`sie_server.api.systemone`), which names
 /// their classes.
-const DECISION_ADAPTER_MODULES: [&str; 10] = [
+const DECISION_ADAPTER_MODULES: [&str; 11] = [
     "sie_server.adapters.gliner2.decide",
     "sie_server.adapters.gliner2.decide_lora",
     "sie_server.adapters.laya.adapter",
@@ -66,13 +66,15 @@ const DECISION_ADAPTER_MODULES: [&str; 10] = [
     "sie_server.adapters.sglang.decision",
     "sie_server.adapters.sglang.label_token",
     "sie_server.adapters.decision.qwen_label_token",
+    "sie_server.adapters.sequence_classification.adapter",
 ];
 /// Decision adapter modules whose questions are fixed by the weights: the
 /// modules of the single server's `FIXED_QUESTION_ADAPTERS`. A question's
 /// `name` selects what is asked, and its `instructions` are not read.
-const FIXED_QUESTION_ADAPTERS: [&str; 2] = [
+const FIXED_QUESTION_ADAPTERS: [&str; 3] = [
     "sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter",
     "sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter",
+    "sie_server.adapters.sequence_classification.adapter:SequenceClassificationAdapter",
 ];
 /// Request fields for media the decision models cannot read.
 const MEDIA_FIELDS: [&str; 3] = ["images", "audio", "videos"];
@@ -1447,5 +1449,35 @@ mod tests {
         let response = proxy_systemone(State(Arc::clone(&gateway.state)), request).await;
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert!(body_json(response).await["detail"].is_array());
+    }
+
+    #[tokio::test]
+    async fn a_tuned_classifier_asks_the_classes_its_profile_labels_name() {
+        const CLASSIFIER: &str = "\
+sie_id: acme/clauses
+weights_path: /models/clauses
+tasks:
+  extract: {}
+profiles:
+  default:
+    adapter_path: sie_server.adapters.sequence_classification.adapter:SequenceClassificationAdapter
+    max_batch_tokens: 4096
+    adapter_options:
+      loadtime:
+        labels: {unfair: 1, fair: 0}
+";
+        let gateway = TestGateway::new(&[CLASSIFIER]).await;
+        let none = axum::http::Extensions::new();
+        assert_eq!(
+            is_decision_model(&gateway.state, "acme/clauses"),
+            Some(true)
+        );
+        assert_eq!(
+            fixed_question_labels(&gateway.state, "acme/clauses", &none)
+                .ok()
+                .flatten()
+                .map(|(_, labels, _)| labels),
+            Some(vec!["unfair".to_string(), "fair".to_string()])
+        );
     }
 }

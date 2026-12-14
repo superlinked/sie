@@ -69,6 +69,7 @@ class PerplexityDecisionAdapter(DecisionBatchAdapter):
         inputs=("text",),
         outputs=("json",),
         unload_fields=("_model", "_processor", "_tokenizer"),
+        surfaces=("decisions",),
     )
     # The override below prices items from character counts alone.
     extract_item_costs_tokenizes = False

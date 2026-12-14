@@ -225,6 +225,57 @@ results = client.extract(
 )
 ```
 
+### Fine-tuned classifiers on `/v1/decisions`
+
+`sie_server.adapters.sequence_classification.adapter:SequenceClassificationAdapter`
+serves a fine-tuned `AutoModelForSequenceClassification` checkpoint. It is a
+fixed-question model: each class of the checkpoint's `config.id2label` is a
+question, a question's `name` selects it, and the answer is the class's score
+(a softmax over the classes, or a sigmoid per class for a multi-label head or a
+head with one class). For a softmax head the answer is true for the most
+probable class only, the lowest class index on a tie, so it can be true below
+0.5. For a sigmoid head, a one-class head included, it is true above 0.5, so a
+one-class head can answer false. `instructions` are not read, and the model has no segments.
+
+The decision routes read the questions from the profile's `labels`, which maps
+every class name to its index in `config.id2label`, so the gateway needs no
+access to the checkpoint. `/v1/decisions` may omit `questions`, which asks
+every class in that order. `/v1/systemone` requires a non-empty `questions`
+mapping. The load fails when `labels` and `config.id2label`
+disagree. Quote a class name such as `yes` or `no`, which YAML reads as a
+boolean:
+
+```yaml
+sie_id: acme/clause-classifier
+weights_path: /models/clause-classifier
+max_sequence_length: 256
+tasks:
+  extract: {}
+profiles:
+  default:
+    adapter_path: sie_server.adapters.sequence_classification.adapter:SequenceClassificationAdapter
+    max_batch_tokens: 16384
+    compute_precision: float16
+    adapter_options:
+      loadtime:
+        labels: {unfair: 1, fair: 0}
+```
+
+Without `labels` the model still serves `extract`, and may fall back to a
+routing profile, but the decision routes know no question to ask it. On `extract`, `output_schema` predicate questions
+get the same answers:
+
+```python
+from sie_sdk import SIEClient
+
+client = SIEClient("http://localhost:8080")
+result = client.extract(
+    "acme/clause-classifier",
+    {"text": "We may terminate your account at any time."},
+    output_schema={"unfair": {"type": "noul"}},
+)
+```
+
 ### LightOnOCR-3 extraction
 
 `sie_server.adapters.lighton_ocr.adapter:LightOnOCR3Adapter` supports the
