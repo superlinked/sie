@@ -125,7 +125,7 @@ fn served_models(state: &AppState, ext: &Extensions) -> Vec<String> {
 /// The most characters of an unknown field's name that a refusal repeats.
 const MAX_FIELD_ECHO: usize = 64;
 /// The most characters of the caller's model string that a refusal repeats.
-const MAX_MODEL_ECHO: usize = 256;
+const MAX_MODEL_ECHO: usize = 64;
 
 fn refuse(param: Option<&str>, code: &'static str, message: impl Into<String>) -> Response {
     let body = json_openai_error(message, oai_type::INVALID_REQUEST, param, code);
@@ -493,7 +493,7 @@ mod tests {
         let empty = TestGateway::new(&[]).await;
         let response = moderate(&empty, &"a".repeat(1 << 16), json!("hi")).await;
         let error = error(response, StatusCode::BAD_REQUEST).await;
-        let shown = format!("Model '{}' does not", "a".repeat(MAX_MODEL_ECHO));
+        let shown = format!("Model '{}' does not", "a".repeat(64));
         assert!(error["message"].as_str().unwrap().starts_with(&shown));
     }
 

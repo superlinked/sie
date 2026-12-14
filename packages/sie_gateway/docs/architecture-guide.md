@@ -158,7 +158,7 @@ serves it and `flagged` means spam or a topic.
 
 Any other model gets `400` with `param: "model"`. The message names the models
 that work, limited to those this caller can see and use, and says that a client
-must read `flagged`. It repeats at most the first 256 characters of the
+must read `flagged`. It repeats at most the first 64 characters of the
 caller's model string. An unknown or hidden model gets the usual `404`.
 
 A guard model can also score named harms, through a multi-label task that the
