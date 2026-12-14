@@ -1,0 +1,56 @@
+name: Model request
+description: Ask for a model to be served on SIE
+title: "Model request: "
+labels: ["model-request"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check [superlinked.com/models](https://superlinked.com/models) first. One model per request.
+  - type: input
+    id: hf-id
+    attributes:
+      label: Hugging Face id
+      description: The model's id on Hugging Face, as `org/name`.
+      placeholder: org/model-name
+    validations:
+      required: true
+  - type: dropdown
+    id: task
+    attributes:
+      label: Task
+      description: What the model should do on SIE.
+      options:
+        - Embeddings (encode)
+        - Reranking (score)
+        - Entity, relation or field extraction (extract)
+        - OCR or document parsing (extract)
+        - Speech to text (extract)
+        - Text to speech (extract)
+        - Classification (extract)
+        - Chat or text generation (generate)
+        - Other, described below
+    validations:
+      required: true
+  - type: checkboxes
+    id: inputs
+    attributes:
+      label: Inputs
+      description: What the model takes in. Tick every one that applies.
+      options:
+        - label: Text
+        - label: Image
+        - label: Audio
+  - type: textarea
+    id: why
+    attributes:
+      label: Why it is needed
+      description: What you want to build with it, and why the models SIE already serves do not cover it.
+    validations:
+      required: true
+  - type: input
+    id: link
+    attributes:
+      label: Link
+      description: Optional. A paper, a benchmark or a model card section that supports the request.
+      placeholder: https://
