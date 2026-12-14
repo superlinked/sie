@@ -45,6 +45,9 @@ _MAX_TOOL_NAME_LEN = 64
 _MAX_USER_ID_CHARS = 512
 _MIN_THINKING_BUDGET = 1024
 _IMAGE_MEDIA_TYPES = ("image/jpeg", "image/png", "image/gif", "image/webp")
+_MAX_ECHO_CHARS = 64
+"""The most characters of a caller's field name, type or tool name that a refusal repeats. The caller chooses their
+length."""
 _U32_MAX = (1 << 32) - 1
 _U64_MAX = (1 << 64) - 1
 _I64_MIN = -(1 << 63)
@@ -225,6 +228,11 @@ def _invalid(message: str) -> MessagesError:
     return MessagesError(message)
 
 
+def _shown(text: str) -> str:
+    """``text`` as a refusal repeats it: its first ``_MAX_ECHO_CHARS`` characters."""
+    return text[:_MAX_ECHO_CHARS]
+
+
 def _extra(path: str) -> MessagesError:
     return _invalid(f"{path}: Extra inputs are not permitted")
 
@@ -243,7 +251,7 @@ def _only_keys(mapping: dict[str, Any], allowed: Iterable[str], path: str) -> No
     allowed_keys = frozenset(allowed)
     for key in mapping:
         if key not in allowed_keys:
-            raise _extra(f"{path}.{key}")
+            raise _extra(f"{path}.{_shown(key)}")
 
 
 def _string(mapping: dict[str, Any], key: str, path: str) -> str:
@@ -316,7 +324,7 @@ def messages_to_chat(body: Any, anthropic_version: str | None) -> ChatTranslatio
         elif key == "context_management":
             raise _invalid(CONTEXT_MANAGEMENT_REFUSAL)
         else:
-            raise _extra(key)
+            raise _extra(_shown(key))
     if anthropic_version == _NO_SAMPLING_VERSION:
         for key in _SAMPLING_PARAMETERS:
             if body.get(key) is not None:
@@ -406,7 +414,7 @@ def _output_config(value: Any) -> str | None:
     config = _object(value, "output_config")
     for key in config:
         if key != "effort":
-            raise _extra(f"output_config.{key}")
+            raise _extra(f"output_config.{_shown(key)}")
     effort = config.get("effort")
     if effort is None:
         return None
@@ -572,7 +580,7 @@ def _tools(body: dict[str, Any]) -> tuple[list[dict[str, Any]] | None, list[str]
             if not isinstance(kind, str):
                 raise _invalid(f"{path}.type: Input should be a valid string")
             raise _invalid(
-                f"{path}.type: tool type '{kind}' is not supported; only custom tools with an input_schema are"
+                f"{path}.type: tool type '{_shown(kind)}' is not supported; only custom tools with an input_schema are"
             )
         _only_keys(
             tool, ("type", "name", "description", "input_schema", "cache_control", "eager_input_streaming"), path
@@ -626,7 +634,7 @@ def _tool_choice(body: dict[str, Any], tool_names: list[str]) -> tuple[Any, bool
         _only_keys(choice, ("type", "name", "disable_parallel_tool_use"), path)
         name = _string(choice, "name", path)
         if name not in tool_names:
-            raise _invalid(f"{path}.name: tool '{name}' is not declared in tools")
+            raise _invalid(f"{path}.name: tool '{_shown(name)}' is not declared in tools")
         translated = {"type": "function", "function": {"name": name}}
     else:
         raise _invalid("tool_choice.type: Input should be 'auto', 'any', 'tool' or 'none'")
@@ -682,7 +690,9 @@ def _block_type(block: dict[str, Any], path: str) -> str:
 def _unsupported_block(path: str, kind: str) -> MessagesError:
     if kind in _KNOWN_BLOCK_TYPES:
         return _invalid(f"{path}.{kind}: content blocks of type '{kind}' are not supported here")
-    return _invalid(f"{path}.type: Input tag '{kind}' found using 'type' does not match any of the expected tags")
+    return _invalid(
+        f"{path}.type: Input tag '{_shown(kind)}' found using 'type' does not match any of the expected tags"
+    )
 
 
 def _text_block(block: dict[str, Any], path: str) -> str:

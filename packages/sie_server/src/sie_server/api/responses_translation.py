@@ -67,6 +67,9 @@ _TEXT_PART_KEYS = {
     "output_text": ("type", "text", "annotations", "logprobs"),
 }
 _IMAGE_KEYS = ("type", "image_url", "file_id", "detail")
+_MAX_ECHO_CHARS = 64
+"""The most characters of a caller's field name, type, tool name or ``include`` entry that a refusal repeats. The
+caller chooses their length."""
 _FUNCTION_TOOL_KEYS = ("type", "name", "description", "parameters", "strict")
 _CUSTOM_TOOL_KEYS = ("type", "name", "description", "format")
 _FORMAT_KEYS = {
@@ -122,6 +125,11 @@ def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _shown(text: str) -> str:
+    """``text`` as a refusal repeats it: its first ``_MAX_ECHO_CHARS`` characters."""
+    return text[:_MAX_ECHO_CHARS]
+
+
 def _unsupported(param: str, reason: str) -> ResponsesError:
     return ResponsesError(f"{param}: {reason}", param=param, code="unsupported_field")
 
@@ -148,7 +156,7 @@ def _only_keys(mapping: dict[str, Any], allowed: Iterable[str], path: str) -> No
     allowed_keys = frozenset(allowed)
     for key in mapping:
         if key not in allowed_keys:
-            raise _extra(f"{path}.{key}")
+            raise _extra(f"{path}.{_shown(key)}")
 
 
 def _string(mapping: dict[str, Any], key: str, path: str) -> str:
@@ -305,7 +313,7 @@ def _top_level_field(key: str, value: Any) -> None:
     if key == "include":
         _include(value)
         return
-    raise _extra(key)
+    raise _extra(_shown(key))
 
 
 def _include(value: Any) -> None:
@@ -315,7 +323,7 @@ def _include(value: Any) -> None:
         raise _invalid("include", "Input should be a valid list")
     for index, entry in enumerate(value):
         if entry != _ENCRYPTED_REASONING:
-            shown = entry if isinstance(entry, str) else json_text(entry)
+            shown = _shown(entry if isinstance(entry, str) else json_text(entry))
             raise _unsupported(f"include[{index}]", f"'{shown}' is not supported")
 
 
@@ -347,7 +355,7 @@ def _response_format(value: Any) -> dict[str, Any] | None:
     fmt = _object(text["format"], "text.format")
     kind = _type(fmt, "text.format")
     if kind not in _FORMAT_KEYS:
-        raise _unsupported("text.format.type", f"'{kind}' is not supported")
+        raise _unsupported("text.format.type", f"'{_shown(kind)}' is not supported")
     _only_keys(fmt, _FORMAT_KEYS[kind], "text.format")
     if kind == "text":
         return None
@@ -380,7 +388,9 @@ def _tools(value: Any) -> tuple[list[dict[str, Any]], list[str], list[str]]:
         tool = _object(raw, path)
         kind = _type(tool, path)
         if kind not in ("function", "custom"):
-            raise _unsupported(f"{path}.type", f"'{kind}' tools are not supported; send function or custom tools")
+            raise _unsupported(
+                f"{path}.type", f"'{_shown(kind)}' tools are not supported; send function or custom tools"
+            )
         if kind == "function":
             _only_keys(tool, _FUNCTION_TOOL_KEYS, path)
             if tool.get("strict") is not None and not isinstance(tool["strict"], bool):
@@ -417,11 +427,11 @@ def _tool_choice(value: Any, names: list[str]) -> Any:
         raise _invalid("tool_choice", "Input should be a valid string or dictionary")
     kind = _type(value, "tool_choice")
     if kind not in ("function", "custom"):
-        raise _unsupported("tool_choice.type", f"'{kind}' is not supported")
+        raise _unsupported("tool_choice.type", f"'{_shown(kind)}' is not supported")
     _only_keys(value, ("type", "name"), "tool_choice")
     name = _string(value, "name", "tool_choice")
     if name not in names:
-        raise _invalid("tool_choice.name", f"tool '{name}' is not declared in tools")
+        raise _invalid("tool_choice.name", f"tool '{_shown(name)}' is not declared in tools")
     return {"type": "function", "function": {"name": name}}
 
 
@@ -458,7 +468,7 @@ class _Conversation:
         if not isinstance(kind, str):
             raise _invalid(f"{path}.type", "Input should be a valid string")
         if kind not in _ITEM_KEYS:
-            raise _unsupported(f"{path}.type", f"items of type '{kind}' are not supported")
+            raise _unsupported(f"{path}.type", f"items of type '{_shown(kind)}' are not supported")
         _only_keys(item, _ITEM_KEYS[kind], path)
         if kind == "reasoning":
             return
@@ -573,7 +583,7 @@ def _content(item: dict[str, Any], role: str, path: str) -> _Parts:
                 )
             parts.image(_image(part, part_path))
         else:
-            raise _unsupported(f"{part_path}.type", f"parts of type '{kind}' are not supported")
+            raise _unsupported(f"{part_path}.type", f"parts of type '{_shown(kind)}' are not supported")
     return parts
 
 
@@ -610,7 +620,7 @@ def _tool_output(output: Any, path: str) -> tuple[str, list[str]]:
         elif kind == "input_image":
             images.append(_image(part, part_path))
         else:
-            raise _unsupported(f"{part_path}.type", f"parts of type '{kind}' are not supported")
+            raise _unsupported(f"{part_path}.type", f"parts of type '{_shown(kind)}' are not supported")
     return "".join(texts), images
 
 
