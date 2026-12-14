@@ -180,6 +180,11 @@ class SGLangLoraManager:
         if any(alias in self.aliases.values() and alias != source for alias, source in self.aliases.items()):
             raise ValueError("A LoRA served name cannot shadow another declared source id")
         self.revisions = revisions or {}
+        if any(
+            pin is not None and (not isinstance(pin, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", pin))
+            for pin in self.revisions.values()
+        ):
+            raise ValueError("LoRA revisions must be immutable 40-hex commits")
         self.preloaded = frozenset(self.aliases[name] for name in (self.aliases if preload is None else preload))
         self.deferred = set(self.aliases.values()) - self.preloaded
         configured = max_loaded if max_loaded is not None else int(os.environ.get("SIE_MAX_LORAS_PER_MODEL", "10"))
@@ -245,11 +250,15 @@ class SGLangLoraManager:
                 if source in self._loaded and source not in self._draining and source not in self._uncertain
             ]
 
-    def fetch(self, name: str, revision: str | None = None) -> str:
-        source = self.source(name)
+    def _check_revision(self, source: str, revision: str | None) -> str | None:
         declared_revision = self.revisions.get(source)
         if declared_revision is not None and revision not in (None, declared_revision):
             raise ValueError("LoRA revision does not match the declared immutable revision")
+        return declared_revision
+
+    def fetch(self, name: str, revision: str | None = None) -> str:
+        source = self.source(name)
+        declared_revision = self._check_revision(source, revision)
         with self._condition:
             if self._closed:
                 raise RuntimeError("The LoRA engine was unloaded during fetch")
@@ -418,6 +427,7 @@ class SGLangLoraManager:
 
     def load(self, name: str, revision: str | None = None, *, source: str | None = None) -> int:
         declared = self.source(name)
+        self._check_revision(declared, revision)
         directory = source or self.fetch(declared, revision)
         with self._condition:
             if declared in self._uncertain:

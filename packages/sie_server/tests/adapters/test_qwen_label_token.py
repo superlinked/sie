@@ -144,6 +144,7 @@ def loaded(checkpoint, tmp_path, loras=("a", "b", "c"), **options):
     for name in loras:
         sources[name] = tmp_path / name
         sources[name].mkdir(exist_ok=True)
+        with_weights(sources[name])
     adapter = QwenLabelTokenAdapter(
         str(checkpoint),
         prompt_template=TEMPLATE,
@@ -168,7 +169,7 @@ def wait_until(condition, timeout=5.0):
 
 def attach(adapter, sources, *names):
     for name in names:
-        adapter.load_lora(name, source=str(sources[name]))
+        adapter.load_lora(name, source=adapter.fetch_lora(name))
 
 
 def score(adapter, texts, lora=None):
@@ -500,6 +501,51 @@ def test_a_load_during_an_eviction_waits_and_attaches_the_lora_again(cuda_free, 
     assert not loading.is_alive()
     assert str(sources["a"]) in adapter._lora_slots
     assert score(adapter, ["hello"], lora="a")
+
+
+def test_load_refuses_a_revision_other_than_the_pin_with_a_prefetched_source(
+    cuda_free, checkpoint, tmp_path, monkeypatch
+):
+    adapter, _, sources = loaded(checkpoint, tmp_path)
+    monkeypatch.setattr(
+        qwen_label_token, "resolve_lora_source", lambda source, revision=None, *, optional=(): sources["a"]
+    )
+    adapter._lora_revisions[str(sources["a"])] = "a" * 40
+    source = adapter.fetch_lora("a")
+
+    with pytest.raises(ValueError, match="revision differs"):
+        adapter.load_lora("a", "b" * 40, source=source)
+    assert adapter._lora_slots == {}
+    adapter.load_lora("a", "a" * 40, source=source)
+    assert str(sources["a"]) in adapter._lora_slots
+
+
+def test_load_refuses_a_source_that_is_not_the_fetched_directory(cuda_free, checkpoint, tmp_path):
+    adapter, engine, sources = loaded(checkpoint, tmp_path)
+
+    with pytest.raises(ValueError, match="fetched"):
+        adapter.load_lora("a", source=str(sources["a"]))
+    adapter.fetch_lora("b")
+    with pytest.raises(ValueError, match="fetched"):
+        adapter.load_lora("a", source=str(sources["b"]))
+    assert adapter._lora_slots == {}
+    assert engine.m.placed == {}
+    adapter.load_lora("a", source=adapter.fetch_lora("a"))
+    assert str(sources["a"]) in adapter._lora_slots
+
+
+@pytest.mark.parametrize("pin", ["main", "a" * 39, "g" * 40, 7])
+def test_construction_refuses_a_pin_that_is_not_an_immutable_commit(checkpoint, tmp_path, pin):
+    with pytest.raises(ValueError, match="40-hex"):
+        QwenLabelTokenAdapter(
+            str(checkpoint),
+            prompt_template=TEMPLATE,
+            labels=LABELS,
+            none_label=" NONE",
+            linear="fp8_triton",
+            lora_paths={"a": str(tmp_path)},
+            lora_revisions={str(tmp_path): pin},
+        )
 
 
 def test_loading_a_lora_needs_the_model_loaded(checkpoint, tmp_path):

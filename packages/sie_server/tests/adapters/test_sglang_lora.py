@@ -22,7 +22,7 @@ def manager(**kwargs):
     return SGLangLoraManager(
         kwargs.pop("paths", {"a": "org/a", "b": "org/b"}),
         preload=kwargs.pop("preload", []),
-        revisions={"org/a": "a" * 40},
+        revisions=kwargs.pop("revisions", {"org/a": "a" * 40}),
         max_rank=8,
         target_modules=["q_proj"],
         max_per_batch=kwargs.pop("max_per_batch", 2),
@@ -364,6 +364,24 @@ def test_fetch_rejects_shared_base_tensor(tmp_path, monkeypatch):
     monkeypatch.setattr("sie_server.adapters.sglang._lora.resolve_lora_source", lambda *args, **kwargs: tmp_path)
     with pytest.raises(ValueError, match="outside the adapter"):
         manager().fetch("a")
+
+
+def test_load_refuses_a_revision_other_than_the_pin_with_a_prefetched_source(monkeypatch):
+    loras = manager()
+    mutate = Mock()
+    monkeypatch.setattr(loras, "_mutate", mutate)
+
+    with pytest.raises(ValueError, match="revision"):
+        loras.load("a", "b" * 40, source="/cache/a")
+    mutate.assert_not_called()
+    loras.load("a", "a" * 40, source="/cache/a")
+    mutate.assert_called_once()
+
+
+@pytest.mark.parametrize("pin", ["main", "a" * 39, "g" * 40, 7])
+def test_construction_refuses_a_pin_that_is_not_an_immutable_commit(pin):
+    with pytest.raises(ValueError, match="40-hex"):
+        manager(revisions={"org/a": pin})
 
 
 def test_failed_attach_rolls_back_or_keeps_uncertain_reservation(monkeypatch):
