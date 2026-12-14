@@ -5,6 +5,9 @@ import hashlib
 import importlib.metadata
 import json
 import math
+import re
+import unicodedata
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from fractions import Fraction
 from pathlib import Path
@@ -85,6 +88,16 @@ CLASSIFICATION_FILE = "test.jsonl"
 CLASSIFICATION_KIND = "own-data-classification"
 EXTRACTION_FILE = "entities.jsonl"
 EXTRACTION_KIND = "own-data-extraction"
+OCR_FILE = "ocr.jsonl"
+OCR_KIND = "own-data-ocr"
+IMAGE_FORMATS = {
+    ".png": ("png", b"\x89PNG\r\n\x1a\n"),
+    ".jpg": ("jpeg", b"\xff\xd8\xff"),
+    ".jpeg": ("jpeg", b"\xff\xd8\xff"),
+}
+# The word rule of examples/ocr-receipts-handwriting: Markdown and HTML around the words do not count against them.
+OCR_MARKUP = (r"<[^>]+>", r"(?m)^\s*[-:| ]+\s*$", r"[|#*_`]|\$+")
+OCR_WORD_EDGE = "\"'`()[]{}<>,;:!?"
 QRELS_HEADER = ["query-id", "corpus-id", "score"]
 METRIC_UNIT = "ratio"
 AGGREGATION = "task_native"
@@ -159,17 +172,47 @@ def text_kind(task_name: str) -> str | None:
         return CLASSIFICATION_KIND
     if (folder / EXTRACTION_FILE).is_file():
         return EXTRACTION_KIND
+    if (folder / OCR_FILE).is_file():
+        return OCR_KIND
     return None
+
+
+def _ocr_rows(task_name: str, text: str) -> list[dict[str, str]]:
+    folder = Path(task_name).resolve()
+    path = Path(task_name) / OCR_FILE
+    rows: list[dict[str, str]] = []
+    for number, line in enumerate(_records(text), start=1):
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        image, reference = (row.get("image"), row.get("text")) if isinstance(row, dict) else (None, None)
+        if not image or not isinstance(image, str) or not isinstance(reference, str) or not reference.strip():
+            raise ValueError(f"{path} line {number} needs an image path and a non-empty text")
+        if not (folder / image).resolve().is_relative_to(folder):
+            raise ValueError(f"{path} line {number} needs an image inside the folder")
+        if Path(image).suffix.lower() not in IMAGE_FORMATS:
+            raise ValueError(f"{path} line {number} needs a .png, .jpg or .jpeg image")
+        rows.append({"image": image, "text": reference})
+    if not rows:
+        raise ValueError(f"{path} names no image")
+    return rows
 
 
 def _folder_bytes(task_name: str) -> dict[str, bytes]:
     contents: dict[str, bytes] = {}
-    files = {CLASSIFICATION_KIND: (CLASSIFICATION_FILE,), EXTRACTION_KIND: (EXTRACTION_FILE,)}
-    for name in files.get(text_kind(task_name) or "", LOCAL_FILES):
+    files = {CLASSIFICATION_KIND: (CLASSIFICATION_FILE,), EXTRACTION_KIND: (EXTRACTION_FILE,), OCR_KIND: (OCR_FILE,)}
+    kind = text_kind(task_name)
+    for name in files.get(kind or "", LOCAL_FILES):
         path = Path(task_name) / name
         if not path.is_file():
             raise ValueError(f"{task_name} is not a folder in the BEIR layout: {name} is missing")
         contents[name] = path.read_bytes()
+    if kind == OCR_KIND:
+        for row in _ocr_rows(task_name, contents[OCR_FILE].decode("utf-8")):
+            path = Path(task_name) / row["image"]
+            if not path.is_file():
+                raise ValueError(f"{task_name}: the image {row['image']} is missing")
+            contents.setdefault(row["image"], path.read_bytes())
     return contents
 
 
@@ -185,13 +228,17 @@ def folder_revision(task_name: str) -> str:
     return _revision(_folder_bytes(task_name))
 
 
-def _local_file(task_name: str, revision: str, name: str) -> tuple[Path, str]:
-    """Read the folder once, check it against the revision, and return the text of the bytes that were hashed."""
+def _checked_bytes(task_name: str, revision: str) -> dict[str, bytes]:
+    """Read the folder once and check it against the revision, so a loader parses the bytes that were hashed."""
     contents = _folder_bytes(task_name)
     current = _revision(contents)
     if current != revision:
         raise ValueError(f"{task_name} changed since the run: its files hash to {current}, the run used {revision}")
-    return Path(task_name) / name, contents[name].decode("utf-8")
+    return contents
+
+
+def _local_file(task_name: str, revision: str, name: str) -> tuple[Path, str]:
+    return Path(task_name) / name, _checked_bytes(task_name, revision)[name].decode("utf-8")
 
 
 def _records(text: str) -> list[str]:
@@ -286,6 +333,47 @@ def extraction_metrics(
         "f1": round(f1, 5),
         "main_score": round(f1, 5),
     }
+
+
+def load_ocr(task_name: str, revision: str) -> list[dict[str, Any]]:
+    contents = _checked_bytes(task_name, revision)
+    rows: list[dict[str, Any]] = []
+    for row in _ocr_rows(task_name, contents[OCR_FILE].decode("utf-8")):
+        image_format, signature = IMAGE_FORMATS[Path(row["image"]).suffix.lower()]
+        if not contents[row["image"]].startswith(signature):
+            raise ValueError(f"{task_name}: {row['image']} is not a {image_format.upper()} image")
+        rows.append({"image": contents[row["image"]], "format": image_format, "text": row["text"]})
+    return rows
+
+
+def ocr_words(text: str, *, markup: bool) -> list[str]:
+    text = unicodedata.normalize("NFKC", text)
+    for pattern in OCR_MARKUP if markup else ():
+        text = re.sub(pattern, " ", text)
+    words = []
+    for raw in text.split():
+        word = raw.strip(OCR_WORD_EDGE)
+        if word.endswith("."):
+            word = word[:-1].strip(OCR_WORD_EDGE)
+        if word:
+            words.append(word)
+    return words
+
+
+def ocr_metrics(references: Sequence[str], outputs: Sequence[str]) -> dict[str, float]:
+    """Exact-word recall over the sample: each reference word counts once when the output holds it."""
+    if not references or len(references) != len(outputs):
+        raise ValueError("OCR metrics need one output per image")
+    expected = found = read = 0
+    for reference, output in zip(references, outputs, strict=True):
+        wanted, have = ocr_words(reference, markup=False), Counter(ocr_words(output, markup=True))
+        expected, found = expected + len(wanted), found + have.total()
+        for word in wanted:
+            if have[word] > 0:
+                have[word] -= 1
+                read += 1
+    recall, precision = read / expected if expected else 0.0, read / found if found else 0.0
+    return {"word_recall": round(recall, 5), "word_precision": round(precision, 5), "main_score": round(recall, 5)}
 
 
 def classification_metrics(labels: Sequence[str], predicted: Sequence[str | None]) -> dict[str, float]:
@@ -604,12 +692,16 @@ def _performance_rows(result_path: Path, record: Mapping[str, Any]) -> Rows:
 
 def rescore(result_path: Path) -> tuple[dict[str, Any], Rows, Rows]:
     record = json.loads(result_path.read_text(encoding="utf-8"))
-    if record.get("kind") in {CLASSIFICATION_KIND, EXTRACTION_KIND}:
-        classification = record["kind"] == CLASSIFICATION_KIND
-        gold = [row["label" if classification else "entities"] for row in record["predictions"]]
+    own_data = {
+        CLASSIFICATION_KIND: ("label", classification_metrics),
+        EXTRACTION_KIND: ("entities", extraction_metrics),
+        OCR_KIND: ("text", ocr_metrics),
+    }
+    if record.get("kind") in own_data:
+        gold_key, metrics_of = own_data[record["kind"]]
+        gold = [row[gold_key] for row in record["predictions"]]
         guesses = [row["predicted"] for row in record["predictions"]]
-        metrics = classification_metrics(gold, guesses) if classification else extraction_metrics(gold, guesses)
-        return record, metric_rows(metrics), []
+        return record, metric_rows(metrics_of(gold, guesses)), []
     if record.get("evaluation_mode") == PERFORMANCE_MODE:
         rows = _performance_rows(result_path, record)
     else:

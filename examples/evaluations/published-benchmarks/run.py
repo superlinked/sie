@@ -48,6 +48,7 @@ from score import (
     MAIN_SCORE,
     NS_PER_MS,
     NS_PER_S,
+    OCR_KIND,
     PERFORMANCE_MODE,
     PRIMARY_METRIC,
     SCORER_ID,
@@ -65,12 +66,14 @@ from score import (
     load_classification,
     load_corpus,
     load_extraction,
+    load_ocr,
     load_qrels,
     load_queries,
     load_top_ranked,
     metric_rows,
     nanoseconds,
     nearest_rank,
+    ocr_metrics,
     parse_task_key,
     performance_metric_rows,
     performance_metrics,
@@ -1752,12 +1755,13 @@ def unique_routes(routes: Sequence[str]) -> list[str]:
 
 @dataclass(frozen=True)
 class TextTask:
-    """How compare reads, asks for, predicts and scores one kind of labelled texts."""
+    """How compare reads, asks for, predicts and scores one kind of labelled texts or images."""
 
     recommend: str
     metric: str
     gold: str
     load: Callable[[str, str], list[dict[str, Any]]]
+    item: Callable[[int, Mapping[str, Any]], dict[str, Any]]
     labels: Callable[[Sequence[Mapping[str, Any]]], list[str]]
     predict: Callable[[Mapping[str, Any]], Any]
     metrics: Callable[[Sequence[Any], Sequence[Any]], dict[str, float]]
@@ -1777,12 +1781,29 @@ def _spans(result: Mapping[str, Any]) -> list[list[Any]]:
     )
 
 
+def _text_item(index: int, row: Mapping[str, Any]) -> dict[str, Any]:
+    return {"id": str(index), "text": row["text"]}
+
+
+def _image_item(index: int, row: Mapping[str, Any]) -> dict[str, Any]:
+    return {"id": str(index), "images": [{"data": row["image"], "format": row["format"]}]}
+
+
+def _read_text(result: Mapping[str, Any]) -> str:
+    """A document parser answers in data.text; an OCR model answers with its text as entities."""
+    data = result.get("data")
+    if isinstance(data, Mapping) and isinstance(data.get("text"), str):
+        return data["text"]
+    return "\n".join(entity["text"] for entity in result.get("entities") or [] if isinstance(entity.get("text"), str))
+
+
 TEXT_TASKS = {
     CLASSIFICATION_KIND: TextTask(
         recommend="classify",
         metric="accuracy",
         gold="label",
         load=load_classification,
+        item=_text_item,
         labels=lambda rows: sorted({row["label"] for row in rows}),
         predict=_top_label,
         metrics=classification_metrics,
@@ -1792,9 +1813,20 @@ TEXT_TASKS = {
         metric="f1",
         gold="entities",
         load=load_extraction,
+        item=_text_item,
         labels=lambda rows: sorted({span[2] for row in rows for span in row["entities"]}),
         predict=_spans,
         metrics=extraction_metrics,
+    ),
+    OCR_KIND: TextTask(
+        recommend="ocr",
+        metric="word_recall",
+        gold="text",
+        load=load_ocr,
+        item=_image_item,
+        labels=lambda rows: [],
+        predict=_read_text,
+        metrics=ocr_metrics,
     ),
 }
 
@@ -1802,7 +1834,7 @@ TEXT_TASKS = {
 def extract_texts(
     client: MeteredClient, route: str, rows: Sequence[Mapping[str, Any]], labels: list[str], task: TextTask
 ) -> tuple[list[Any], list[str]]:
-    """One text per extract call with every label of the sample; the task reads the prediction off the result."""
+    """One item per extract call with every label of the sample, if any; the task reads the prediction off the result."""
     predicted: list[Any] = []
     reasons: list[str] = []
     retries = 0
@@ -1811,8 +1843,8 @@ def extract_texts(
         try:
             result = client.extract(
                 route,
-                [{"id": str(index), "text": row["text"]}],
-                labels=labels,
+                [task.item(index, row)],
+                labels=labels or None,
                 wait_for_capacity=first,
                 provision_timeout_s=DEFAULT_READINESS_TIMEOUT_S if first else DEFAULT_TIMEOUT_S,
                 max_oom_retries=0,
@@ -1825,7 +1857,7 @@ def extract_texts(
             # The first call may wait for the model to load, so it is not timed with the others.
             client.query_ms.clear()
         if result.get("error"):
-            reasons.append(f"text {index} failed: {result['error'].get('code')}")
+            reasons.append(f"item {index} failed: {result['error'].get('code')}")
             return [], reasons
         predicted.append(task.predict(result))
     if retries:

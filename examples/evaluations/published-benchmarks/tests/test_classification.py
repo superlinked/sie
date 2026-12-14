@@ -209,7 +209,7 @@ class CompareTest(ClassificationCase):
     def test_a_failed_request_or_item_keeps_the_row_and_the_others_run(self):
         for client, reason in (
             (ExtractClient(fail_at=0), "invalid: org/zero: request failed: RuntimeError: boom"),
-            (ExtractClient(item_error=True), "invalid: org/zero: text 0 failed: INPUT_TOO_LONG"),
+            (ExtractClient(item_error=True), "invalid: org/zero: item 0 failed: INPUT_TOO_LONG"),
         ):
             with self.subTest(reason=reason):
                 code, lines, stderr, _ = self.compare(client)

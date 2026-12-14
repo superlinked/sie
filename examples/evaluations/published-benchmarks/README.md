@@ -758,6 +758,38 @@ every text, `precision`, `recall` and `f1`, and `score.py` recomputes them.
 Latency, credits and the other rules are those of
 [Classify your texts](#classify-your-texts).
 
+### Read your images
+
+A folder with `ocr.jsonl` and none of the files above holds images with the
+text a reader should find on them. Each line names a PNG or JPEG file in the
+folder:
+
+```text
+my-images/
+  ocr.jsonl          {"image": "receipt-01.png", "text": "TOTAL 12.50 EUR"}
+  receipt-01.png
+```
+
+```sh
+uv run python run.py compare --task ./my-images
+```
+
+The folder's SHA-256 covers `ocr.jsonl` and every image it names. An image
+outside the folder, a missing one or one whose bytes are not of the type its
+name says is refused before any request. The shortlist is the recommendation
+for the `ocr` task, and each image goes in its own `extract` request with no
+labels. The text read is the `data.text` of a document parser or the text of
+the returned entities, one per line.
+
+The table shows `word_recall`: of the words of the reference texts, the share
+the outputs hold exactly, each word counted once, the rule of
+[`ocr-receipts-handwriting`](../../ocr-receipts-handwriting/). Markdown and
+HTML around the words do not count against them, and case does. The result
+has `kind` `own-data-ocr`, the reference and the text read for every image,
+`word_recall` and `word_precision` (the share of the words read that are in
+the reference), and `score.py` recomputes them. Latency, credits and the other
+rules are those of [Classify your texts](#classify-your-texts).
+
 ## Check a number on the website
 
 A row on a model page maps to the flags below. Start every command with
@@ -1009,7 +1041,7 @@ uv run --frozen ruff format --check .
 ```
 
 The tests use a fake client, in-memory datasets, the folders `tests/beir-tiny/`,
-`tests/classify-tiny/` and `tests/entities-tiny/`, and the committed
+`tests/classify-tiny/`, `tests/entities-tiny/` and `tests/ocr-tiny/`, and the committed
 `validation/` files; they need no key and no network.
 
 ## Not in this example
