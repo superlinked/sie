@@ -63,6 +63,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, info, warn};
 
 use crate::handlers::serving_disclosure::UnansweredBeforeDeadline;
+use crate::handlers::worker_outcome::{map_chat_finish_reason, sse_openai_type};
 use crate::observability::metrics as telemetry;
 use crate::queue::dispatch::{PendingDispatchKind, WorkDispatcher};
 use crate::queue::publisher;
@@ -1695,10 +1696,7 @@ fn worker_error_value(error: &ChunkError, include_openai_type: bool) -> Value {
     let mut object = serde_json::Map::new();
     object.insert("message".to_string(), json!(error.client_safe_message()));
     if include_openai_type {
-        object.insert(
-            "type".to_string(),
-            json!(worker_error_openai_type_for(code)),
-        );
+        object.insert("type".to_string(), json!(sse_openai_type(code)));
     }
     object.insert("param".to_string(), json!(error.client_safe_param()));
     object.insert("code".to_string(), json!(code));
@@ -1872,36 +1870,6 @@ async fn send_done(tx: tokio::sync::mpsc::Sender<Result<Event, Infallible>>) {
     // The literal ``[DONE]`` terminator. axum's Event::data already
     // emits the trailing ``\n\n`` separator.
     let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
-}
-
-/// Local mirror of `proxy::map_chat_finish_reason` — kept private
-/// here to avoid widening that function's visibility just for SSE.
-fn map_chat_finish_reason(sie: &str) -> &'static str {
-    match sie {
-        "length" => "length",
-        "tool_calls" => "tool_calls",
-        // ``content_filter`` / ``function_call`` are valid OpenAI finish
-        // reasons the worker can emit; pass them through rather than
-        // collapse to ``stop``. Kept in lockstep with
-        // ``proxy::map_chat_finish_reason``.
-        "content_filter" => "content_filter",
-        "function_call" => "function_call",
-        _ => "stop",
-    }
-}
-
-/// Map a worker `error.code` onto the OpenAI `error.type`. Inlined
-/// here instead of re-exporting `proxy::worker_error_openai_type`
-/// (which already exists) so this module has zero coupling back to
-/// the giant proxy.rs file beyond the small public surface listed
-/// at the top of the file.
-fn worker_error_openai_type_for(code: &str) -> &'static str {
-    match code {
-        "invalid_request" | "unsupported_field" => "invalid_request_error",
-        "context_exceeded" => "context_length_exceeded",
-        "rate_limit_exceeded" => "rate_limit_error",
-        _ => "server_error",
-    }
 }
 
 // `Sse::new` takes `S: Stream<Item = Result<Event, E>>` — the
@@ -2843,8 +2811,8 @@ mod tests {
 
     /// Streaming path must preserve ``content_filter`` / ``function_call``
     /// (valid OpenAI finish reasons emitted by the worker) rather than
-    /// collapse them to ``stop`` — kept in lockstep with
-    /// ``proxy::map_chat_finish_reason``.
+    /// collapse them to ``stop``. The mapping is
+    /// ``worker_outcome::map_chat_finish_reason``, shared with the buffered path.
     #[test]
     fn test_map_chat_finish_reason_preserves_content_filter() {
         assert_eq!(map_chat_finish_reason("content_filter"), "content_filter");
