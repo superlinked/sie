@@ -9,7 +9,10 @@ import binascii
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _pkg_version
 from typing import Any
+from urllib.parse import urlsplit
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
@@ -75,6 +78,25 @@ async def _resolve_text_input(
     return result["markdown"], {"input_type": "document_base64", "document_metadata": result["metadata"]}
 
 
+def _user_agent() -> str:
+    try:
+        return f"sie-mcp/{_pkg_version('sie-mcp')}"
+    except PackageNotFoundError:
+        return "sie-mcp"
+
+
+def _client_headers(base_url: str) -> dict[str, str] | None:
+    """Name this client in the ``User-Agent`` of its SIE calls.
+
+    The SDK sends extra headers only to an https base URL without userinfo and
+    refuses them otherwise, so a plain-http cluster keeps the SDK's default.
+    """
+    parts = urlsplit(base_url)
+    if parts.scheme.lower() != "https" or parts.username is not None or parts.password is not None:
+        return None
+    return {"User-Agent": _user_agent()}
+
+
 @asynccontextmanager
 async def _lifespan(_server: FastMCP) -> AsyncIterator[dict[str, Any]]:
     config = MCPConfig.from_env()
@@ -82,6 +104,7 @@ async def _lifespan(_server: FastMCP) -> AsyncIterator[dict[str, Any]]:
         config.sie_base_url,
         api_key=config.sie_api_key,
         timeout_s=config.timeout_s,
+        base_url_headers=_client_headers(config.sie_base_url),
     )
     logger.info("sie-mcp connected to cluster at %s", config.sie_base_url)
     try:

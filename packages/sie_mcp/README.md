@@ -134,7 +134,10 @@ By default this writes
 
 Use this when you have a cluster gateway URL and, if required, a cluster API key.
 This starts only the lightweight MCP edge locally; document processing still runs
-on the configured SIE cluster.
+on the configured SIE cluster. When `SIE_BASE_URL` is an https URL without
+userinfo, the edge's calls to it carry `User-Agent: sie-mcp/<version>`, or
+`User-Agent: sie-mcp` when the package version is unknown. Other URLs keep the
+SDK's default user agent.
 
 ```bash
 export SIE_BASE_URL="https://gateway.example.com"
