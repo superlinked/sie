@@ -134,6 +134,15 @@ class TableTest(CompareCase):
         _, lines, _, _ = self.compare(client, "--model", "org/best")
         self.assertEqual([row[0] for row in self.table(lines)[1:]], ["org/fast", "org/best"])
 
+    def test_a_bare_id_and_its_default_profile_are_one_model_in_first_seen_order(self):
+        fast = {**RECOMMENDATION["fast"], "runtime_id": "org/fast:default"}
+        client = CompareClient(recommendation={**RECOMMENDATION, "fast": fast})
+        flags = ("--model", "org/mine", "--model", "org/fast", "--model", "org/best:default")
+        code, lines, _, _ = self.compare(client, *flags)
+        self.assertIsNone(code)
+        self.assertEqual([row[0] for row in self.table(lines)[1:]], ["org/fast", "org/best", "org/mine"])
+        self.assertEqual(len([line for line in lines if line.startswith("results/")]), 3)
+
     def test_no_recommendation_leaves_the_named_models(self):
         client = CompareClient(recommendation=RuntimeError("404 not found"))
         code, lines, _, _ = self.compare(client, "--model", "org/mine")

@@ -1730,9 +1730,13 @@ def compare_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -
         plans = []
         for route in dict.fromkeys([*routes, *(plan.route for plan in named)]):
             try:
-                plans.append(model_plan(task_plan, route))
+                plan = model_plan(task_plan, route)
             except ValueError as exc:
                 print(f"left out: {route}, {exc}", flush=True)
+                continue
+            # org/model and org/model:default are one model; the first spelling seen runs.
+            if all((plan.model, plan.profile) != (kept.model, kept.profile) for kept in plans):
+                plans.append(plan)
         if not plans:
             print(
                 "no model to compare: the recommendation gave no loaded model; name one with --model", file=sys.stderr
