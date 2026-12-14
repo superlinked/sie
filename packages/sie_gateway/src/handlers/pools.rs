@@ -9,6 +9,7 @@ use std::sync::Arc;
 use tracing::info;
 use utoipa::ToSchema;
 
+use crate::handlers::model_suggestions::shown_model;
 use crate::http_error::{code as err_code, json_detail};
 use crate::server::AppState;
 use crate::state::model_registry::ModelRegistry;
@@ -88,11 +89,16 @@ fn canonicalize_pinned_models(
                     continue;
                 }
                 return Err(format!(
-                    "Pinned model '{raw}': profile '{profile}' is not configured for model '{base}'"
+                    "Pinned model '{}': profile '{}' is not configured for model '{base}'",
+                    shown_model(raw),
+                    shown_model(profile)
                 ));
             }
         }
-        return Err(format!("Pinned model '{raw}' is not a tracked model"));
+        return Err(format!(
+            "Pinned model '{}' is not a tracked model",
+            shown_model(raw)
+        ));
     }
     Ok(canonical_models)
 }
@@ -397,6 +403,31 @@ mod tests {
             .expect_err("an untracked model must be rejected");
         assert!(err.contains("does/not-exist"), "{err}");
         assert!(err.contains("not a tracked model"), "{err}");
+    }
+
+    #[test]
+    fn canonicalize_repeats_a_rejected_model_up_to_64_characters() {
+        let (registry, _bundles, _models) = seeded_registry();
+        let err = canonicalize_pinned_models(&registry, &["m".repeat(300)])
+            .expect_err("an untracked model must be rejected");
+        let shown = "m".repeat(64);
+        assert_eq!(
+            err,
+            format!("Pinned model '{shown}' is not a tracked model")
+        );
+
+        let long_profile = format!("test/model:{}", "p".repeat(300));
+        let err = canonicalize_pinned_models(&registry, std::slice::from_ref(&long_profile))
+            .expect_err("an unconfigured profile must be rejected");
+        let shown_raw: String = long_profile.chars().take(64).collect();
+        let shown_profile = "p".repeat(64);
+        assert_eq!(
+            err,
+            format!(
+                "Pinned model '{shown_raw}': profile '{shown_profile}' is not configured for \
+                 model 'test/model'"
+            )
+        );
     }
 
     #[test]

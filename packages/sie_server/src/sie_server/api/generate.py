@@ -86,6 +86,7 @@ from sie_server.api.routing import remote_routing, route_request
 from sie_server.api.streaming_response import prefetched_sse_response
 from sie_server.api.validation import validate_machine_profile_header, validate_signed_i64
 from sie_server.core.grammar_routing import resolve_grammar_serving_model
+from sie_server.core.model_suggestions import MAX_MODEL_ECHO_CHARS
 from sie_server.core.runtime_options import (
     GenerationTimeoutError,
     apply_generation_runtime_options,
@@ -1146,9 +1147,9 @@ async def generate(
     # otherwise happily accept ``Qwen/Qwen3-4B-Instruct``; we require the
     # SIE-safe (``__``) form to keep parity with the gateway path contract.
     if "/" in model:
-        sie_safe = model.replace("/", "__")
+        sie_safe = model.replace("/", "__")[:MAX_MODEL_ECHO_CHARS]
         raise _bad_request(
-            f"model path '{model}' uses HuggingFace-style slashes; "
+            f"model path '{model[:MAX_MODEL_ECHO_CHARS]}' uses HuggingFace-style slashes; "
             f"use the SIE-safe id '{sie_safe}' (double-underscore separator)",
             param="model",
             code=ErrorCode.MODEL_NOT_FOUND.value,
