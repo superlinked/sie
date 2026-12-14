@@ -89,6 +89,14 @@ def test_the_cpu_fallback_scores_yes_and_no_logits_as_the_cuda_path_does(score_m
     torch.testing.assert_close(cpu_scores, cuda_scores)
 
 
+def test_the_cpu_fallback_takes_the_default_score_mode() -> None:
+    # An mxbai profile declares no score_mode, and its checkpoint saves no activation.
+    fallback = Qwen2FlashCrossEncoderAdapter.create_for_device("cpu", model_name_or_path="unused")
+
+    assert isinstance(fallback, CrossEncoderAdapter)
+    assert isinstance(fallback._activation_fn, torch.nn.Identity)
+
+
 def _fake_checkpoint(monkeypatch: pytest.MonkeyPatch, *modules: torch.nn.Module) -> dict[str, Any]:
     loaded: dict[str, Any] = {}
 
