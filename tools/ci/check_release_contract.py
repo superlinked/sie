@@ -60,6 +60,7 @@ EXTRA_VERSION_PATHS = {
     "packages/sie_server/pyproject.toml",
     "packages/sie_config/pyproject.toml",
     "packages/sie_mcp/pyproject.toml",
+    "packages/sie_mcp/server.json",
     "integrations/sie_langchain/pyproject.toml",
     "integrations/sie_llamaindex/pyproject.toml",
     "integrations/sie_haystack/pyproject.toml",
