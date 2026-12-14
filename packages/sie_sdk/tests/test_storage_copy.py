@@ -48,6 +48,19 @@ class TestS3ServerSideCopy:
 
         assert backend.try_server_side_copy("s3://src-bucket/a.bin", "s3://dst-bucket/a.bin") is False
 
+    def test_client_error_text_is_not_logged(self, caplog: Any) -> None:
+        backend = S3Backend()
+
+        class FailingS3Client:
+            def copy(self, copy_source: dict[str, str], bucket: str, key: str, Config: Any = None) -> None:  # noqa: N803
+                raise ClientError({"Error": {"Code": "AccessDenied", "Message": "fake-secret-token"}}, "CopyObject")
+
+        backend._client = FailingS3Client()
+
+        assert backend.try_server_side_copy("s3://src-bucket/a.bin", "s3://dst-bucket/a.bin") is False
+        assert "fake-secret-token" not in caplog.text
+        assert "failed (ClientError)" in caplog.text
+
 
 class FakeGcsBlob:
     def __init__(self, name: str) -> None:
@@ -107,6 +120,20 @@ class TestGcsServerSideCopy:
         client.bucket("dst-bucket").blob("other/a.bin").rewrite = raise_forbidden  # type: ignore[method-assign]
 
         assert backend.try_server_side_copy("gs://src-bucket/path/a.bin", "gs://dst-bucket/other/a.bin") is False
+
+    def test_api_error_text_is_not_logged(self, caplog: Any) -> None:
+        backend = GCSBackend()
+        client = FakeGcsClient()
+        backend._client = client
+
+        def raise_forbidden(source: FakeGcsBlob, token: str | None = None) -> tuple[str | None, int, int]:
+            raise Forbidden("fake-secret-token")
+
+        client.bucket("dst-bucket").blob("other/a.bin").rewrite = raise_forbidden  # type: ignore[method-assign]
+
+        assert backend.try_server_side_copy("gs://src-bucket/path/a.bin", "gs://dst-bucket/other/a.bin") is False
+        assert "fake-secret-token" not in caplog.text
+        assert "failed (Forbidden)" in caplog.text
 
 
 class FakeAzureBlobClient:
@@ -212,6 +239,18 @@ class TestAzureServerSideCopy:
         assert backend.try_server_side_copy(self.SRC, self.DST) is False
         # No copy ever started — nothing to abort.
         assert dst_blob.aborted == []
+
+    def test_http_error_text_is_not_logged(self, caplog: Any) -> None:
+        backend, _, dst_container = _azure_backend_with_fakes()
+
+        def raise_http_error(source_url: str, **kwargs: Any) -> None:
+            raise HttpResponseError(message="fake-secret-token")
+
+        dst_container.get_blob_client("models/a.bin").start_copy_from_url = raise_http_error  # type: ignore[method-assign]
+
+        assert backend.try_server_side_copy(self.SRC, self.DST) is False
+        assert "fake-secret-token" not in caplog.text
+        assert "failed (HttpResponseError)" in caplog.text
 
     def test_http_error_after_copy_started_aborts_pending_copy(self) -> None:
         backend, _, dst_container = _azure_backend_with_fakes()

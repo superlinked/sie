@@ -95,6 +95,7 @@ import {
   withProvisioningRetry,
 } from "./internal/provisioning.js";
 import { applyRetryJitter } from "./internal/retry.js";
+import { safeLabel } from "./internal/text.js";
 import {
   type JobResultItem,
   type JobResults,
@@ -694,7 +695,7 @@ function extractChatChunkError(chunk: ChatCompletionChunk): SIEStreamError | nul
   // — the `chatcmpl-*` id is not the correlation key gateway logs use, and
   // streamed responses have no terminal headers. Forward it for correlation.
   const requestId = validateRequestId(chunk.request_id);
-  return new SIEStreamError(chunk.error.message ?? "stream error", {
+  return new SIEStreamError(streamErrorMessage(chunk.error.message), {
     code: chunk.error.code,
     errorType: chunk.error.type,
     param: validatedStreamErrorParam(chunk.error),
@@ -709,7 +710,12 @@ function extractResponseEventError(event: ResponseStreamEvent): SIEStreamError |
   if (record.type !== "response.failed") return null;
   const response = record.response as Partial<ResponseResult> | undefined;
   const error = response?.error;
-  return new SIEStreamError(error?.message ?? "stream error", { code: error?.code });
+  return new SIEStreamError(streamErrorMessage(error?.message), { code: error?.code });
+}
+
+/** A stream error's message, or `"stream error"` when the server sent no text. */
+function streamErrorMessage(message: unknown): string {
+  return typeof message === "string" ? message : "stream error";
 }
 
 /**
@@ -722,14 +728,64 @@ function extractResponseEventError(event: ResponseStreamEvent): SIEStreamError |
  * cannot be parsed, so a malformed value never leaks verbatim.
  */
 function urlOriginForLogging(url: string): string {
+  return urlOriginForMessage(url) || "<redacted-url>";
+}
+
+/**
+ * Only the `scheme://host[:port]` of `url`, for a message about a rejected
+ * baseUrl, or `""` when it may not have one.
+ *
+ * Userinfo, path, query and fragment never appear, and control characters
+ * are removed. A value shows nothing unless it starts with `scheme://` and a
+ * character other than `/` or `\`, and has no tab, CR or LF. The URL parser
+ * reads a host from `admin:secret@host:8080` (scheme "admin"), from
+ * `https:/admin:12345/x@host` and from `https:admin:12345/x@host`, so in
+ * those the "host" may be a user name and password. A value with `@` after
+ * its host, such as `https://admin:12345/x@host` (a password with an
+ * unencoded `/`), shows nothing either, because its "host" and "port" may be
+ * part of the userinfo.
+ *
+ * The SDK never puts a caught error's own `message` into its messages or
+ * warnings. fetch quotes an invalid header value (credential included) and
+ * an unparsable URL (userinfo and query included). Only `error.name` and the
+ * `cause` error codes are used. `tests/connectionErrorText.test.ts` sweeps
+ * the sources for this.
+ */
+function urlOriginForMessage(url: string): string {
+  let parsed: URL;
   try {
-    const parsed = new URL(url);
-    // `parsed.host` is host[:port]; `parsed.origin` would work for http(s)
-    // but is "null" for opaque origins, so build it explicitly.
-    return `${parsed.protocol}//${parsed.host}`;
+    parsed = new URL(url);
   } catch {
-    return "<redacted-url>";
+    return "";
   }
+  if (!parsed.host || !hasPlainAuthority(url) || hasAtAfterHost(url)) return "";
+  // `parsed.host` is host[:port], IPv6 in brackets. `parsed.origin` is "null"
+  // for a scheme other than http(s), so the origin is built explicitly.
+  return safeLabel(`${parsed.protocol}//${parsed.host}`);
+}
+
+/**
+ * Whether the raw `url` starts with `scheme://` and an authority character,
+ * with no tab, CR or LF, so the host the parser reads is the one that follows
+ * `//`. The parser accepts any run of `/` and `\` after a special scheme, none
+ * included, and drops tab, CR and LF.
+ */
+function hasPlainAuthority(url: string): boolean {
+  return /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\\]/.test(url) && !/[\t\n\r]/.test(url);
+}
+
+/**
+ * Whether `@` appears after the authority of the raw `url`, so its "host" may
+ * be userinfo. The raw text is checked because the parser removes dot
+ * segments: in `https://admin:12345/x@host/..` it drops `x@host`.
+ */
+function hasAtAfterHost(url: string): boolean {
+  const start = url.indexOf("//");
+  if (start < 0) return false;
+  const rest = url.slice(start + 2);
+  // The authority ends at the first "/", "\", "?" or "#", as an http(s) parser reads it.
+  const end = rest.search(/[/\\?#]/);
+  return end >= 0 && rest.slice(end).includes("@");
 }
 
 /**
@@ -800,14 +856,14 @@ function connectionErrorFromFetchTypeError(error: TypeError): SIEConnectionError
     error.message.includes("Invalid URL")
   ) {
     return new SIEConnectionError(
-      `Invalid request URL (${error.message}). baseUrl must be an absolute http(s) URL, e.g. "http://localhost:8080".`,
+      `Invalid request URL (${error.name}). baseUrl must be an absolute http(s) URL, e.g. "http://localhost:8080".`,
       "other",
     );
   }
   if (codes.length === 0) {
-    return new SIEConnectionError(`Connection failed: ${error.message}`, "connect");
+    return new SIEConnectionError(`Connection failed (${error.name})`, "connect");
   }
-  const detail = `${error.message} (${codes.join(", ")})`;
+  const detail = `${error.name} (${codes.join(", ")})`;
   if (codes.some((code) => SENT_REQUEST_TIMEOUT_CODES.has(code))) {
     return new SIEConnectionError(
       `Request timed out waiting for the response: ${detail}. Not retried because the server may already be processing the request.`,
@@ -904,7 +960,7 @@ function extractGenerateChunkError(chunk: GenerateChunk): SIEStreamError | null 
   // The gateway request id rides in-band on the error chunk (streamed
   // responses have no terminal headers), so forward it for correlation (#3136).
   const requestId = validateRequestId(chunk.request_id);
-  return new SIEStreamError(chunk.error.message, {
+  return new SIEStreamError(streamErrorMessage(chunk.error.message), {
     code: chunk.error.code,
     param: validatedStreamErrorParam(chunk.error),
     requestId,
@@ -976,11 +1032,19 @@ export class SIEClient {
    *   When omitted, the `SIE_BASE_URL` environment variable is used; without
    *   it, SIE Serverless (`https://api.superlinked.com`) is used when an API
    *   key is available (`options.apiKey` or `SIE_API_KEY`). With neither a
-   *   base URL nor a key, construction throws a `TypeError`.
+   *   base URL nor a key, construction throws a `TypeError`. An `@` after
+   *   the host, in the path, query or fragment, must be percent-encoded as
+   *   `%40`; otherwise construction throws a `TypeError`, because the host
+   *   could be part of a password with an unencoded `/`.
    * @param options - Client options
    */
   constructor(baseUrl?: string, options: SIEClientOptions = {}) {
     const url = resolveBaseUrl(baseUrl, options.apiKey);
+    if (typeof url !== "string") {
+      throw new TypeError(
+        `Invalid baseUrl (not shown): must be a string, e.g. "http://localhost:8080", not ${typeof url}.`,
+      );
+    }
     // Validate eagerly: a scheme-less baseUrl ("localhost:8080") would
     // otherwise only surface at request time as a fetch `TypeError`.
     let parsed: URL | undefined;
@@ -992,17 +1056,24 @@ export class SIEClient {
     // `new URL()` normalizes `http:/v1`, `http:///v1`, `https:///v1` to a
     // bogus host `"v1"` (WHATWG slash-coalescing), so those pass a `hostname`
     // check while silently targeting the wrong host. Require a real
-    // `scheme://<authority>`: `https?://` immediately followed by a non-slash
-    // authority character.
-    const hasRealAuthority = /^https?:\/\/[^/]/i.test(url);
+    // `scheme://<authority>`, as `hasPlainAuthority` reads it: `//` followed by
+    // a character other than `/` or `\`, and no tab, CR or LF anywhere.
     if (
       !parsed ||
       (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
       !parsed.hostname ||
-      !hasRealAuthority
+      !hasPlainAuthority(url)
     ) {
+      const shown = urlOriginForMessage(url);
       throw new TypeError(
-        `Invalid baseUrl "${url}": must be an absolute http(s) URL with a host, e.g. "http://localhost:8080".`,
+        `Invalid baseUrl ${shown ? `"${shown}"` : "(not shown)"}: must be an absolute http(s) URL with a host, e.g. "http://localhost:8080".`,
+      );
+    }
+    if (hasAtAfterHost(url)) {
+      // In `https://admin:12345/x@host` the "host" and "port" are part of a
+      // password with an unencoded "/", so the value is not shown.
+      throw new TypeError(
+        'Invalid baseUrl (not shown): "@" may appear only in the userinfo before the host. Percent-encode it as %40 in a path, query or fragment.',
       );
     }
     // Remove trailing slashes, without a regex: `/\/+$/` backtracks
@@ -2131,7 +2202,7 @@ export class SIEClient {
           chunk = JSON.parse(payload) as T;
         } catch (err) {
           throw new RequestError(
-            `Failed to parse SSE chunk as JSON: ${err instanceof Error ? err.message : String(err)}`,
+            `Failed to parse SSE chunk as JSON (${err instanceof Error ? err.name : typeof err})`,
           );
         }
         const streamErr = extractError(chunk);
@@ -2491,14 +2562,19 @@ export class SIEClient {
       });
 
       if (response.status >= HTTP_CLIENT_ERROR_MIN) {
-        let errorMsg = response.statusText;
+        // The server's own text when it sent one, never the whole body.
+        let errorMsg = response.statusText || `HTTP ${response.status}`;
         try {
-          const data = (await response.json()) as { detail?: { message?: string } };
-          errorMsg = data.detail?.message ?? JSON.stringify(data);
+          const data = (await response.json()) as { detail?: { message?: unknown } };
+          const detailMessage = data.detail?.message;
+          if (typeof detailMessage === "string") errorMsg = detailMessage;
         } catch {
-          // Use status text
+          // Use the status
         }
-        throw new PoolError(`Failed to create pool '${name}': ${errorMsg}`, name);
+        throw new PoolError(
+          `Failed to create pool '${safeLabel(name)}': ${safeLabel(errorMsg)}`,
+          name,
+        );
       }
 
       if (alreadyTracking || this.pools.has(name)) {
@@ -2581,10 +2657,10 @@ export class SIEClient {
         throw error;
       }
       if (error instanceof Error && error.name === "AbortError") {
-        throw new PoolError(`Timeout creating pool '${name}'`, name);
+        throw new PoolError(`Timeout creating pool '${safeLabel(name)}'`, name);
       }
       throw new PoolError(
-        `Failed to create pool '${name}': ${error instanceof Error ? error.message : "Unknown error"}`,
+        `Failed to create pool '${safeLabel(name)}' (${error instanceof Error ? error.name : "Unknown error"})`,
         name,
       );
     } finally {
@@ -2714,7 +2790,7 @@ export class SIEClient {
       }
       if (sdkMajor !== serverMajor || Math.abs(sdkMinor - serverMinor) > 1) {
         console.warn(
-          `[SIE SDK] Version skew detected: SDK ${SDK_VERSION}, server ${serverVersion}. Consider upgrading.`,
+          `[SIE SDK] Version skew detected: SDK ${SDK_VERSION}, server ${safeLabel(serverVersion)}. Consider upgrading.`,
         );
         this.versionWarningLogged = true;
       }
@@ -2893,7 +2969,7 @@ export class SIEClient {
             if (!warnedConnectRetry) {
               warnedConnectRetry = true;
               console.warn(
-                `[SIE SDK] Connection to ${urlOriginForLogging(this.baseUrl)} failed (${err.message}); ` +
+                `[SIE SDK] Connection to ${urlOriginForLogging(this.baseUrl)} failed (${err.name}); ` +
                   `retrying for up to ${this.provisionTimeout}ms`,
               );
             }
@@ -3129,7 +3205,7 @@ export class SIEClient {
         if (error instanceof TypeError) {
           if (followingContinuation) {
             throw new SIEConnectionError(
-              `Failed to retrieve the in-flight request result: ${error.message}`,
+              `Failed to retrieve the in-flight request result (${error.name})`,
               "other",
             );
           }
@@ -3330,7 +3406,7 @@ export class SIEClient {
             // than folding it into the neutral incompleteness warning below.
             if (!(error instanceof MalformedChunkError)) throw error;
             console.warn(
-              `[SIE SDK] job ${jobId} chunk (seq=${chunk.seq}) ref could not be decoded (malformed bytes); its items are omitted from the results`,
+              `[SIE SDK] job ${safeLabel(jobId)} chunk (seq=${Number.isSafeInteger(chunk.seq) ? chunk.seq : "?"}) ref could not be decoded (malformed bytes); its items are omitted from the results`,
             );
           }
         }
@@ -3348,13 +3424,15 @@ export class SIEClient {
       const withDims = items.find((it) => it.dims != null);
       const retrieved = items.length;
       const totalItems = job.total_items;
-      if (totalItems != null && retrieved < totalItems) {
+      // Only a validated count is compared and shown: the status document is
+      // not validated, and a string such as "\n2" would pass the comparison.
+      if (Number.isSafeInteger(totalItems) && retrieved < (totalItems as number)) {
         // Neutral: state only what is known (fewer items decoded than the job's
         // item count). Do NOT assert a cause — the shortfall may be an
         // unpublished chunk OR an undecodable ref, and this call cannot prove
         // billing from the status doc.
         console.warn(
-          `[SIE SDK] job ${jobId} results are incomplete: retrieved ${retrieved} of ${totalItems} items`,
+          `[SIE SDK] job ${safeLabel(jobId)} results are incomplete: retrieved ${retrieved} of ${totalItems} items`,
         );
       }
       return {
@@ -3413,7 +3491,7 @@ export class SIEClient {
   private async readRef(ref: string): Promise<Uint8Array> {
     if (!ref.startsWith("http://") && !ref.startsWith("https://")) {
       throw new RequestError(
-        `cannot retrieve payload-store ref ${JSON.stringify(ref)} (the TS SDK reads http(s) refs)`,
+        "cannot retrieve a payload-store ref that is not an http(s) URL",
         "bad_ref",
         400,
       );

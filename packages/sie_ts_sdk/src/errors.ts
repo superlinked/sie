@@ -19,6 +19,7 @@
  * }
  */
 
+import { safeMessage } from "./internal/text.js";
 import type { EncodeResult, ExtractResult, RequestMetadata } from "./types.js";
 
 /**
@@ -26,10 +27,13 @@ import type { EncodeResult, ExtractResult, RequestMetadata } from "./types.js";
  *
  * All SIE errors extend this class, so you can catch all SDK errors with:
  * `catch (error) { if (error instanceof SIEError) { ... } }`
+ *
+ * The message has no control, line separator, bidi or format characters and
+ * is at most 2048 characters long, since it may quote text a server sent.
  */
 export class SIEError extends Error {
   constructor(message: string) {
-    super(message);
+    super(safeMessage(message));
     this.name = "SIEError";
     // Maintain proper prototype chain for instanceof checks
     Object.setPrototypeOf(this, new.target.prototype);

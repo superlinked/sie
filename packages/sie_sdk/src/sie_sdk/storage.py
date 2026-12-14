@@ -32,6 +32,19 @@ from typing_extensions import Never
 
 logger = logging.getLogger(__name__)
 
+# C0 and C1 control characters, and the Unicode line and paragraph separators.
+_CONTROL_CHARACTERS = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+def _log_safe(value: object) -> str:
+    """``value`` as text without control characters, for a log line.
+
+    A storage URL or local path comes from the caller, and a newline or an
+    escape sequence in it would forge or hide log lines.
+    """
+    return _CONTROL_CHARACTERS.sub("", str(value))
+
+
 CLOUD_SCHEMES = ("s3://", "gs://", "abfs://", "abfss://", "oss://")
 AZURE_SCHEMES = ("abfs", "abfss")
 OSS_BUCKET_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]")
@@ -462,7 +475,7 @@ class S3Backend(StorageBackend):
         """Parse s3://bucket/key into (bucket, key)."""
         parsed = urlparse(url)
         if parsed.scheme != "s3":
-            msg = f"Not an S3 URL: {url}"
+            msg = f"Not an S3 URL (scheme {parsed.scheme!r})"
             raise ValueError(msg)
         bucket = parsed.netloc
         key = parsed.path.lstrip("/")
@@ -510,7 +523,7 @@ class S3Backend(StorageBackend):
         client = self._get_client()
         bucket, key = self._parse_s3_url(src)
         dst.parent.mkdir(parents=True, exist_ok=True)
-        logger.debug("Downloading s3://%s/%s to %s", bucket, key, dst)
+        logger.debug("Downloading s3://%s/%s to %s", _log_safe(bucket), _log_safe(key), _log_safe(dst))
         client.download_file(bucket, key, str(dst))
 
     def exists(self, path: str) -> bool:
@@ -638,7 +651,13 @@ class S3Backend(StorageBackend):
         client = self._get_client()
         src_bucket, src_key = self._parse_s3_url(src)
         dst_bucket, dst_key = self._parse_s3_url(dst)
-        logger.debug("Server-side copy s3://%s/%s to s3://%s/%s", src_bucket, src_key, dst_bucket, dst_key)
+        logger.debug(
+            "Server-side copy s3://%s/%s to s3://%s/%s",
+            _log_safe(src_bucket),
+            _log_safe(src_key),
+            _log_safe(dst_bucket),
+            _log_safe(dst_key),
+        )
         config = self._get_transfer_config()
         copy_source = {"Bucket": src_bucket, "Key": src_key}
         try:
@@ -649,8 +668,8 @@ class S3Backend(StorageBackend):
         except (BotoCoreError, ClientError) as e:
             logger.warning(
                 "S3 server-side copy of %s failed (%s); falling back to download+upload",
-                src,
-                e,
+                _log_safe(src),
+                type(e).__name__,
             )
             return False
         return True
@@ -659,7 +678,7 @@ class S3Backend(StorageBackend):
         """Upload file to S3 with multipart for large files."""
         client = self._get_client()
         bucket, key = self._parse_s3_url(dst)
-        logger.debug("Uploading %s to s3://%s/%s", src, bucket, key)
+        logger.debug("Uploading %s to s3://%s/%s", _log_safe(src), _log_safe(bucket), _log_safe(key))
         config = self._get_transfer_config()
         if config:
             client.upload_file(str(src), bucket, key, Config=config)
@@ -685,7 +704,7 @@ class S3Backend(StorageBackend):
 
         def upload_one(item: tuple[Path, str]) -> bool:
             file_path, key = item
-            logger.debug("Uploading %s to s3://%s/%s", file_path, bucket, key)
+            logger.debug("Uploading %s to s3://%s/%s", _log_safe(file_path), _log_safe(bucket), _log_safe(key))
             try:
                 if config:
                     client.upload_file(str(file_path), bucket, key, Config=config)
@@ -693,7 +712,7 @@ class S3Backend(StorageBackend):
                     client.upload_file(str(file_path), bucket, key)
                 return True
             except OSError as e:
-                logger.error("Failed to upload %s: %s", file_path, e)
+                logger.error("Failed to upload %s: %s", _log_safe(file_path), type(e).__name__)
                 return False
 
         # Upload files in parallel
@@ -732,7 +751,7 @@ class GCSBackend(StorageBackend):
         """Parse gs://bucket/path into (bucket, path)."""
         parsed = urlparse(url)
         if parsed.scheme != "gs":
-            msg = f"Not a GCS URL: {url}"
+            msg = f"Not a GCS URL (scheme {parsed.scheme!r})"
             raise ValueError(msg)
         bucket = parsed.netloc
         path = parsed.path.lstrip("/")
@@ -782,7 +801,7 @@ class GCSBackend(StorageBackend):
         client = self._get_client()
         bucket_name, blob_path = self._parse_gcs_url(src)
         dst.parent.mkdir(parents=True, exist_ok=True)
-        logger.debug("Downloading gs://%s/%s to %s", bucket_name, blob_path, dst)
+        logger.debug("Downloading gs://%s/%s to %s", _log_safe(bucket_name), _log_safe(blob_path), _log_safe(dst))
         bucket = client.bucket(bucket_name)
         blob = bucket.blob(blob_path)
         blob.download_to_filename(str(dst))
@@ -912,10 +931,10 @@ class GCSBackend(StorageBackend):
         dst_bucket_name, dst_path = self._parse_gcs_url(dst)
         logger.debug(
             "Server-side copy gs://%s/%s to gs://%s/%s",
-            src_bucket_name,
-            src_path,
-            dst_bucket_name,
-            dst_path,
+            _log_safe(src_bucket_name),
+            _log_safe(src_path),
+            _log_safe(dst_bucket_name),
+            _log_safe(dst_path),
         )
         src_blob = client.bucket(src_bucket_name).blob(src_path)
         dst_blob = client.bucket(dst_bucket_name).blob(dst_path)
@@ -928,8 +947,8 @@ class GCSBackend(StorageBackend):
         except GoogleAPICallError as e:
             logger.warning(
                 "GCS server-side copy of %s failed (%s); falling back to download+upload",
-                src,
-                e,
+                _log_safe(src),
+                type(e).__name__,
             )
             return False
 
@@ -937,7 +956,7 @@ class GCSBackend(StorageBackend):
         """Upload file to GCS."""
         client = self._get_client()
         bucket_name, blob_path = self._parse_gcs_url(dst)
-        logger.debug("Uploading %s to gs://%s/%s", src, bucket_name, blob_path)
+        logger.debug("Uploading %s to gs://%s/%s", _log_safe(src), _log_safe(bucket_name), _log_safe(blob_path))
         bucket = client.bucket(bucket_name)
         blob = bucket.blob(blob_path)
         blob.upload_from_filename(str(src))
@@ -961,13 +980,15 @@ class GCSBackend(StorageBackend):
 
         def upload_one(item: tuple[Path, str]) -> bool:
             file_path, blob_path = item
-            logger.debug("Uploading %s to gs://%s/%s", file_path, bucket_name, blob_path)
+            logger.debug(
+                "Uploading %s to gs://%s/%s", _log_safe(file_path), _log_safe(bucket_name), _log_safe(blob_path)
+            )
             try:
                 blob = bucket.blob(blob_path)
                 blob.upload_from_filename(str(file_path))
                 return True
             except OSError as e:
-                logger.error("Failed to upload %s: %s", file_path, e)
+                logger.error("Failed to upload %s: %s", _log_safe(file_path), type(e).__name__)
                 return False
 
         # Upload files in parallel
@@ -1007,7 +1028,7 @@ class AzureBlobBackend(StorageBackend):
         """
         parsed = urlparse(url)
         if parsed.scheme not in AZURE_SCHEMES:
-            msg = f"Not an Azure Blob URL: {url}"
+            msg = f"Not an Azure Blob URL (scheme {parsed.scheme!r})"
             raise ValueError(msg)
 
         authority = parsed.netloc
@@ -1146,7 +1167,13 @@ class AzureBlobBackend(StorageBackend):
         """Download a file from Azure Blob storage."""
         container_client, container, account, blob_path = self._get_container_client(src)
         dst.parent.mkdir(parents=True, exist_ok=True)
-        logger.debug("Downloading abfs://%s@%s/%s to %s", container, account, blob_path, dst)
+        logger.debug(
+            "Downloading abfs://%s@%s/%s to %s",
+            _log_safe(container),
+            _log_safe(account),
+            _log_safe(blob_path),
+            _log_safe(dst),
+        )
         blob_client = container_client.get_blob_client(blob_path)
         with dst.open("wb") as file:
             blob_client.download_blob().readinto(file)
@@ -1274,12 +1301,12 @@ class AzureBlobBackend(StorageBackend):
 
         logger.debug(
             "Server-side copy abfs://%s@%s/%s to abfs://%s@%s/%s",
-            src_container,
-            src_account,
-            src_path,
-            dst_container,
-            dst_account,
-            dst_path,
+            _log_safe(src_container),
+            _log_safe(src_account),
+            _log_safe(src_path),
+            _log_safe(dst_container),
+            _log_safe(dst_account),
+            _log_safe(dst_path),
         )
         copy_started: Any = None
         try:
@@ -1292,15 +1319,15 @@ class AzureBlobBackend(StorageBackend):
                 if copy_props.status != "pending":
                     logger.warning(
                         "Azure server-side copy of %s ended with status %r; falling back to download+upload",
-                        src,
-                        copy_props.status,
+                        _log_safe(src),
+                        _log_safe(copy_props.status),
                     )
                     return False
                 if time.monotonic() >= deadline:
                     dst_blob.abort_copy(copy_props.id)
                     logger.warning(
                         "Azure server-side copy of %s timed out after %.0fs; falling back to download+upload",
-                        src,
+                        _log_safe(src),
                         self.SERVER_COPY_TIMEOUT_S,
                     )
                     return False
@@ -1314,15 +1341,21 @@ class AzureBlobBackend(StorageBackend):
                     dst_blob.abort_copy(copy_id)
             logger.warning(
                 "Azure server-side copy of %s failed (%s); falling back to download+upload",
-                src,
-                e,
+                _log_safe(src),
+                type(e).__name__,
             )
             return False
 
     def upload_file(self, src: Path, dst: str) -> None:
         """Upload file to Azure Blob storage."""
         container_client, container, account, blob_path = self._get_container_client(dst)
-        logger.debug("Uploading %s to abfs://%s@%s/%s", src, container, account, blob_path)
+        logger.debug(
+            "Uploading %s to abfs://%s@%s/%s",
+            _log_safe(src),
+            _log_safe(container),
+            _log_safe(account),
+            _log_safe(blob_path),
+        )
         with src.open("rb") as file:
             container_client.get_blob_client(blob_path).upload_blob(file, overwrite=True)
 
@@ -1342,13 +1375,19 @@ class AzureBlobBackend(StorageBackend):
 
         def upload_one(item: tuple[Path, str]) -> bool:
             file_path, blob_path = item
-            logger.debug("Uploading %s to abfs://%s@%s/%s", file_path, container, account, blob_path)
+            logger.debug(
+                "Uploading %s to abfs://%s@%s/%s",
+                _log_safe(file_path),
+                _log_safe(container),
+                _log_safe(account),
+                _log_safe(blob_path),
+            )
             try:
                 with file_path.open("rb") as file:
                     container_client.get_blob_client(blob_path).upload_blob(file, overwrite=True)
                 return True
             except OSError as e:
-                logger.error("Failed to upload %s: %s", file_path, e)
+                logger.error("Failed to upload %s: %s", _log_safe(file_path), type(e).__name__)
                 return False
 
         count = 0
