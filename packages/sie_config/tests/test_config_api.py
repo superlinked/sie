@@ -790,6 +790,31 @@ class TestConfigAPIExport:
         assert data["models"][0]["model_id"] == "test/model"
         assert data["models"][0]["affected_bundles"] == ["default"]
         assert data["models"][0]["pool"] == "default"
+        # No manifest beside these bundles: null, so gateways use their compiled-in one.
+        assert data["models"][0]["surfaces"] is None
+
+    def test_export_and_deltas_stamp_each_model_with_its_adapter_surfaces(self) -> None:
+        decider = "sie_server.adapters.gliner2.decide:GLiNER2DecideAdapter"
+        (self._bundles / "adapter_surfaces.json").write_text(f'{{"adapters": {{"{decider}": ["decisions"]}}}}')
+        _write_bundle(
+            self._bundles, "default", ["sie_server.adapters.bert_flash", "sie_server.adapters.gliner2.decide"]
+        )
+        self.app.state.model_registry.reload()
+        mock_nats = MagicMock(spec=NatsPublisher)
+        mock_nats.connected = True
+        mock_nats.router_id = "test-publisher"
+        mock_nats.publish_config_notification = AsyncMock()
+        self.app.state.nats_publisher = mock_nats
+
+        body = f"sie_id: acme/decider\nprofiles:\n  default:\n    adapter_path: {decider}\n    max_batch_tokens: 1\n"
+        assert self.client.post("/v1/configs/models", content=body).status_code == 201
+
+        assert mock_nats.publish_config_notification.await_args.kwargs["surfaces"] == {decider: ["decisions"]}
+        surfaces = {m["model_id"]: m["surfaces"] for m in self.client.get("/v1/configs/export").json()["models"]}
+        assert surfaces == {"acme/decider": {decider: ["decisions"]}, "test/model": {}}
+        epoch = self.client.get("/v1/configs/epoch").json()
+        # sha256 of the compact, key-sorted `adapters` object.
+        assert epoch["adapter_surfaces_hash"] == "46c82438723f8084d39a9802dd73df322d478c786a37d68c0127d9b75a55666c"
 
     def test_export_includes_api_added_models(self) -> None:
         yaml_body = "sie_id: api/model\nprofiles:\n  default:\n    adapter_path: sie_server.adapters.bert_flash:Bert\n    max_batch_tokens: 8192\n"
@@ -2455,6 +2480,7 @@ class TestMissingRegistryReturns503:
             "bundles_hash": "",
             "bundle_config_hashes_hash": "",
             "model_aliases_hash": "",
+            "adapter_surfaces_hash": "",
         }
 
     def test_export_returns_503_when_registry_none(self) -> None:

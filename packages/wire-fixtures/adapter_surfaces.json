@@ -1,0 +1,67 @@
+{
+  "_comment": [
+    "Per-model `surfaces` stamps on the config wire. sie-config stamps each exported model",
+    "and live delta with the adapter surfaces manifest entries of exactly the classes its",
+    "profiles name (packages/sie_config/src/sie_config/model_registry.py::get_model_surfaces).",
+    "The gateway selects the same entries from its compiled-in manifest when a model carries",
+    "no stamps (packages/sie_gateway/src/state/model_registry.rs::model_adapter_surfaces).",
+    "Both load this file in tests: `manifest` is the manifest, `models` the expected stamps."
+  ],
+  "manifest": {
+    "adapters": {
+      "sie_server.adapters.gliner2.decide:GLiNER2DecideAdapter": ["decisions"],
+      "sie_server.adapters.sglang.decision:SGLangDecisionAdapter": ["decisions"],
+      "sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter": ["decisions", "fixed_questions"]
+    }
+  },
+  "models": [
+    {
+      "name": "a fixed-question class and a profile extending it",
+      "model_config": {
+        "sie_id": "acme/policy",
+        "profiles": {
+          "default": {"adapter_path": "sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter"},
+          "longer": {"extends": "default", "max_batch_tokens": 8192}
+        }
+      },
+      "surfaces": {
+        "sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter": ["decisions", "fixed_questions"]
+      }
+    },
+    {
+      "name": "one class of a package, not its sibling",
+      "model_config": {
+        "sie_id": "acme/decider",
+        "profiles": {"default": {"adapter_path": "sie_server.adapters.sglang.decision:SGLangDecisionAdapter"}}
+      },
+      "surfaces": {"sie_server.adapters.sglang.decision:SGLangDecisionAdapter": ["decisions"]}
+    },
+    {
+      "name": "a decision class beside a class without surfaces",
+      "model_config": {
+        "sie_id": "acme/hybrid",
+        "profiles": {
+          "default": {"adapter_path": "sie_server.adapters.bert_flash:BertFlashAdapter"},
+          "decide": {"adapter_path": "sie_server.adapters.gliner2.decide:GLiNER2DecideAdapter"}
+        }
+      },
+      "surfaces": {"sie_server.adapters.gliner2.decide:GLiNER2DecideAdapter": ["decisions"]}
+    },
+    {
+      "name": "a custom class in a decision module",
+      "model_config": {
+        "sie_id": "acme/custom",
+        "profiles": {"default": {"adapter_path": "sie_server.adapters.gliner2.decide:CustomDecider"}}
+      },
+      "surfaces": {}
+    },
+    {
+      "name": "no class with surfaces",
+      "model_config": {
+        "sie_id": "acme/embedder",
+        "profiles": {"default": {"adapter_path": "sie_server.adapters.bert_flash:BertFlashAdapter"}}
+      },
+      "surfaces": {}
+    }
+  ]
+}
