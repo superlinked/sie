@@ -55,9 +55,13 @@ def _alive(pid: int) -> bool:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    stat = Path(f"/proc/{pid}/stat")
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except FileNotFoundError:
+        # Reaped since kill() answered, unless the system has no /proc to read.
+        return not Path("/proc").is_dir()
     # A killed process stays a zombie until its new parent reaps it.
-    return not (stat.exists() and stat.read_text().rsplit(")", 1)[1].split()[0] == "Z")
+    return stat.rsplit(")", 1)[1].split()[0] != "Z"
 
 
 def test_a_timeout_kills_the_probe_and_every_process_it_started(tmp_path: Path) -> None:
