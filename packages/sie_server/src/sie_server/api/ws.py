@@ -11,9 +11,9 @@ from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast
 
-import meteorjson
 import yaml
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from sie_sdk import canonical_json
 from sie_sdk.types import (
     GPUMetrics,
     ModelState,
@@ -416,8 +416,7 @@ def _serialize_hash_entries(entries: Mapping[str, _HashEntry]) -> str:
     ]
     if not items:
         return ""
-    serialized = meteorjson.dumps(items, option=meteorjson.OPT_SORT_KEYS)
-    return hashlib.sha256(serialized).hexdigest()
+    return hashlib.sha256(canonical_json.dumps(items)).hexdigest()
 
 
 def compute_bundle_config_view(

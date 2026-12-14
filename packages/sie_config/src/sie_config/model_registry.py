@@ -13,8 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
-import meteorjson
 import yaml
+from sie_sdk import canonical_json
 
 logger = logging.getLogger(__name__)
 
@@ -1962,8 +1962,7 @@ class ModelRegistry:
         if not items:
             return ""
 
-        serialized = meteorjson.dumps(items, option=meteorjson.OPT_SORT_KEYS)
-        return hashlib.sha256(serialized).hexdigest()
+        return hashlib.sha256(canonical_json.dumps(items)).hexdigest()
 
 
 def parse_model_spec(model_spec: str) -> tuple[str | None, str]:
