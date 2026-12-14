@@ -1935,6 +1935,39 @@
         "param": "tool_choice.name",
         "message": "tool_choice.name: tool 'nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn' is not declared in tools"
       }
+    },
+    {
+      "name": "unknown field name of exactly 64 characters",
+      "body": {"model": "m", "input": "x", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": 1},
+      "expect": {
+        "status": 400,
+        "type": "invalid_request_error",
+        "code": "unsupported_field",
+        "param": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "message": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: Extra inputs are not permitted"
+      }
+    },
+    {
+      "name": "unknown field name of 65 characters",
+      "body": {"model": "m", "input": "x", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": 1},
+      "expect": {
+        "status": 400,
+        "type": "invalid_request_error",
+        "code": "unsupported_field",
+        "param": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "message": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: Extra inputs are not permitted"
+      }
+    },
+    {
+      "name": "unknown field name of 4-byte characters",
+      "body": {"model": "m", "input": "x", "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀": 1},
+      "expect": {
+        "status": 400,
+        "type": "invalid_request_error",
+        "code": "unsupported_field",
+        "param": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+        "message": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀: Extra inputs are not permitted"
+      }
     }
   ]
 }
