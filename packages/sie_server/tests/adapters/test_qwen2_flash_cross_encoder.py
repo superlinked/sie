@@ -1,8 +1,12 @@
+from typing import Any
 from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 import torch
+from sentence_transformers.cross_encoder.modules.logit_score import LogitScore
+from sie_server.adapters import cross_encoder
+from sie_server.adapters.cross_encoder import CrossEncoderAdapter
 from sie_server.adapters.qwen2_flash_cross_encoder.adapter import (
     QWEN3_CHAT_PREFIX,
     Qwen2FlashCrossEncoderAdapter,
@@ -62,6 +66,73 @@ def test_bfloat16_logits_near_certainty_still_rank_apart() -> None:
 
     assert scores.dtype == torch.float32
     assert scores[0] < scores[1] < scores[2]
+
+
+@pytest.mark.parametrize("score_mode", ["logit_diff", "log_softmax"])
+def test_the_cpu_fallback_scores_yes_and_no_logits_as_the_cuda_path_does(score_mode: str) -> None:
+    # [no, yes] logits, from a tie to near certainty either way.
+    logits = torch.tensor([[0.0, 0.0], [-3.5, 4.25], [12.0, -9.0], [-40.0, 40.0], [2.0, 2.5]])
+    cuda_scores = Qwen2FlashCrossEncoderAdapter("unused", score_mode=score_mode)._compute_scores(logits)
+
+    fallback = Qwen2FlashCrossEncoderAdapter.create_for_device(
+        "cpu", model_name_or_path="unused", score_mode=score_mode
+    )
+    assert isinstance(fallback, CrossEncoderAdapter)
+    # The checkpoint's LogitScore reads the last position of a three-token vocabulary: no=0, yes=2.
+    causal_logits = torch.zeros(len(logits), 2, 3)
+    causal_logits[:, -1, 0] = logits[:, 0]
+    causal_logits[:, -1, 2] = logits[:, 1]
+    yes_minus_no = LogitScore(true_token_id=2, false_token_id=0)({"causal_logits": causal_logits})["scores"]
+    assert fallback._activation_fn is not None
+    cpu_scores = fallback._activation_fn(yes_minus_no).squeeze(1)
+
+    torch.testing.assert_close(cpu_scores, cuda_scores)
+
+
+def test_the_cpu_fallback_takes_the_default_score_mode() -> None:
+    # An mxbai profile declares no score_mode, and its checkpoint saves no activation.
+    fallback = Qwen2FlashCrossEncoderAdapter.create_for_device("cpu", model_name_or_path="unused")
+
+    assert isinstance(fallback, CrossEncoderAdapter)
+    assert isinstance(fallback._activation_fn, torch.nn.Identity)
+
+
+def _fake_checkpoint(monkeypatch: pytest.MonkeyPatch, *modules: torch.nn.Module) -> dict[str, Any]:
+    loaded: dict[str, Any] = {}
+
+    def load(_model_class: Any, _path: str, **kwargs: Any) -> torch.nn.Sequential:
+        loaded.update(kwargs)
+        model = torch.nn.Sequential(*modules)
+        model.model = None  # The wrapped transformers model, which these tests do not run.
+        return model
+
+    monkeypatch.setattr(cross_encoder, "load_sentence_transformer", load)
+    return loaded
+
+
+def test_a_score_mode_sets_the_checkpoint_activation(monkeypatch: pytest.MonkeyPatch) -> None:
+    loaded = _fake_checkpoint(monkeypatch, torch.nn.Identity(), LogitScore(true_token_id=2, false_token_id=0))
+    adapter = CrossEncoderAdapter("unused", score_mode="log_softmax")
+
+    adapter.load("cpu")
+
+    assert isinstance(loaded["activation_fn"], torch.nn.Sigmoid)
+
+
+def test_a_score_mode_needs_a_yes_and_no_logit_score(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_checkpoint(monkeypatch, torch.nn.Identity(), LogitScore(true_token_id=2))
+    adapter = CrossEncoderAdapter("unused", score_mode="logit_diff")
+
+    with pytest.raises(ValueError, match="LogitScore"):
+        adapter.load("cpu")
+
+
+def test_without_a_score_mode_the_checkpoint_keeps_its_activation(monkeypatch: pytest.MonkeyPatch) -> None:
+    loaded = _fake_checkpoint(monkeypatch, torch.nn.Identity())
+
+    CrossEncoderAdapter("unused").load("cpu")
+
+    assert "activation_fn" not in loaded
 
 
 def test_score_projection_runs_in_float32_for_bfloat16_states() -> None:
