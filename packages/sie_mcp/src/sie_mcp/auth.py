@@ -10,11 +10,11 @@ streaming MCP responses.
 """
 
 import re
-from ipaddress import IPv6Address
+from ipaddress import IPv6Address, ip_address
 from typing import Any
 
 from starlette.datastructures import Headers
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from sie_mcp.config import MCPConfig
@@ -36,6 +36,11 @@ _EXEMPT_PATHS = frozenset(
 
 
 _LOOPBACK_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "[::1]"})
+
+# A request a proxy forwarded did not start on this machine, and uvicorn's proxy
+# headers support can rewrite the client address from these, so the anonymous
+# loopback default refuses them outright.
+_PROXY_HEADERS = ("forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip")
 
 _MAX_PORT = 65535
 
@@ -86,6 +91,65 @@ def _host_trusted(config: MCPConfig, host: str) -> bool:
         if allowed.endswith(":*") and port is not None and hostname == allowed[:-2]:
             return True
     return False
+
+
+def _is_loopback_at(hostname: str, port: str | None, *, default_port: int, bound_port: int) -> bool:
+    return hostname in _LOOPBACK_HOSTNAMES and (int(port) if port is not None else default_port) == bound_port
+
+
+def _origin_is_loopback_at(origin: str, bound_port: int) -> bool:
+    scheme, sep, authority = origin.lower().partition("://")
+    if not sep or scheme not in {"http", "https"}:
+        return False
+    parsed = _split_host_port(authority)
+    if parsed is None:
+        return False
+    hostname, port = parsed
+    return _is_loopback_at(hostname, port, default_port=443 if scheme == "https" else 80, bound_port=bound_port)
+
+
+def _client_is_loopback(scope: Scope) -> bool:
+    client = scope.get("client")
+    if not client:
+        return False
+    try:
+        address = ip_address(client[0])
+    except ValueError:
+        return False
+    if isinstance(address, IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return address.is_loopback
+
+
+def loopback_rejection(scope: Scope, headers: Headers) -> Response | None:
+    """Serve an anonymous request only to this machine when ``SIE_MCP_ALLOWED_HOSTS`` is empty.
+
+    Such a request spends the server-side ``SIE_API_KEY``, so it must come from a
+    loopback address (``cli serve`` binds every interface by default), and a web page
+    must not reach the edge by rebinding a hostname to loopback or by posting
+    cross-origin. The ``Host`` (and the ``Origin``, when sent) must name a loopback
+    host at the port the server is bound to. Host and Origin failures use FastMCP's
+    status codes.
+    """
+    if not _client_is_loopback(scope) or any(name in headers for name in _PROXY_HEADERS):
+        return Response("Anonymous access is limited to this machine", status_code=403)
+    # ASGI ``server`` is the bound ``(host, port)``. A Unix socket has no port.
+    _host, bound_port = scope.get("server") or (None, None)
+    parsed = _split_host_port((headers.get("host") or "").lower())
+    default_port = 443 if scope.get("scheme") == "https" else 80
+    if (
+        not isinstance(bound_port, int)
+        or parsed is None
+        or not _is_loopback_at(*parsed, default_port=default_port, bound_port=bound_port)
+    ):
+        return Response("Invalid Host header", status_code=421)
+    # A no-cors GET from a page sends no Origin and passes here. The stateless FastMCP
+    # transport requires no session id for it and opens an empty SSE stream: no tool
+    # runs, SIE_API_KEY is not used, and the page cannot read the opaque response.
+    origin = headers.get("origin")
+    if origin is not None and not _origin_is_loopback_at(origin, bound_port):
+        return Response("Invalid Origin header", status_code=403)
+    return None
 
 
 def base_url(config: MCPConfig, *, scheme: str, headers: Headers) -> str | None:
@@ -156,6 +220,15 @@ class ConnectorSecretAuthMiddleware:
             )
             await response(scope, receive, send)
             return
+
+        # A valid connector secret is not limited; an anonymous caller is, unless an
+        # explicit SIE_MCP_ALLOWED_HOSTS list makes FastMCP's own check the limit.
+        secret_holder = token is not None and token in self._config.connector_secrets
+        if not secret_holder and not self._config.allowed_hosts:
+            rejection = loopback_rejection(scope, headers)
+            if rejection is not None:
+                await rejection(scope, receive, send)
+                return
 
         state: dict[str, Any] = dict(scope.get("state") or {})
         state["user_id"] = identity

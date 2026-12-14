@@ -122,7 +122,8 @@ def _transport_security(config: MCPConfig) -> TransportSecuritySettings:
     ingress and guarded by its own connector-secret auth, so:
 
     - With ``SIE_MCP_ALLOWED_HOSTS`` set, keep protection on, scoped to those hosts.
-    - Without it, disable Host validation here (auth is the access control).
+    - Without it, disable Host validation here (auth is the access control). An
+      anonymous edge has no auth, so ``sie_mcp.auth`` then admits loopback only.
     """
     if config.allowed_hosts:
         origins = [origin for host in config.allowed_hosts for origin in (f"https://{host}", f"http://{host}")]
