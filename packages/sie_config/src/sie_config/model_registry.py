@@ -8,15 +8,35 @@ import math
 import os
 import re
 import threading
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
+import meteorjson
 import yaml
-from sie_sdk import canonical_json
 
 logger = logging.getLogger(__name__)
+
+
+def _canonical_json_dumps_or_fallback() -> Callable[[object], bytes]:
+    """The canonical JSON writer for the bundle config hash.
+
+    ``sie_sdk.canonical_json`` first ships in sie-sdk 0.12.1, and the
+    ``sie-sdk>=0.12`` floor still admits 0.12.0. Its bytes equal the meteorjson
+    ``OPT_SORT_KEYS`` output this falls back to.
+
+    TODO(sie-sdk 0.12.1): drop this fallback, and import
+    ``sie_sdk.canonical_json`` directly, once the sie-sdk floor is 0.12.1 or later.
+    """
+    try:
+        from sie_sdk.canonical_json import dumps  # absent from sie-sdk 0.12.0
+    except ImportError:
+        return lambda value: meteorjson.dumps(value, option=meteorjson.OPT_SORT_KEYS)
+    return dumps
+
+
+_canonical_json_dumps = _canonical_json_dumps_or_fallback()
 
 # Routable profile fields included in bundle_config_hash.
 # Both config service (model_registry) and server (ws.py) must use the same set.
@@ -1962,7 +1982,7 @@ class ModelRegistry:
         if not items:
             return ""
 
-        return hashlib.sha256(canonical_json.dumps(items)).hexdigest()
+        return hashlib.sha256(_canonical_json_dumps(items)).hexdigest()
 
 
 def parse_model_spec(model_spec: str) -> tuple[str | None, str]:

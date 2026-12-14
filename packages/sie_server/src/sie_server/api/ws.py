@@ -7,13 +7,13 @@ import logging
 import os
 import time
 import weakref
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast
 
+import meteorjson
 import yaml
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-from sie_sdk import canonical_json
 from sie_sdk.types import (
     GPUMetrics,
     ModelState,
@@ -399,6 +399,26 @@ def _received_hash_entry(
     return entry, routes
 
 
+def _canonical_json_dumps_or_fallback() -> Callable[[object], bytes]:
+    """The canonical JSON writer for the bundle config hash.
+
+    ``sie_sdk.canonical_json`` first ships in sie-sdk 0.12.1, and the
+    ``sie-sdk>=0.12`` floor still admits 0.12.0. Its bytes equal the meteorjson
+    ``OPT_SORT_KEYS`` output this falls back to.
+
+    TODO(sie-sdk 0.12.1): drop this fallback, and import
+    ``sie_sdk.canonical_json`` directly, once the sie-sdk floor is 0.12.1 or later.
+    """
+    try:
+        from sie_sdk.canonical_json import dumps  # absent from sie-sdk 0.12.0
+    except ImportError:
+        return lambda value: meteorjson.dumps(value, option=meteorjson.OPT_SORT_KEYS)
+    return dumps
+
+
+_canonical_json_dumps = _canonical_json_dumps_or_fallback()
+
+
 def _serialize_hash_entries(entries: Mapping[str, _HashEntry]) -> str:
     # Deterministic serialization matching gateway's compute_bundle_config_hash:
     # both sides hash [{"sie_id": name, "profiles": [{name, config}]}]
@@ -416,7 +436,7 @@ def _serialize_hash_entries(entries: Mapping[str, _HashEntry]) -> str:
     ]
     if not items:
         return ""
-    return hashlib.sha256(canonical_json.dumps(items)).hexdigest()
+    return hashlib.sha256(_canonical_json_dumps(items)).hexdigest()
 
 
 def compute_bundle_config_view(
