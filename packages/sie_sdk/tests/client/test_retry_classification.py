@@ -53,6 +53,9 @@ _FIXTURE: dict[str, Any] = json.loads(
 _RESPONSE_CASES: list[dict[str, Any]] = _FIXTURE["responses"]
 _RETRY_AFTER_CASES: list[dict[str, Any]] = _FIXTURE["retry_after"]
 _OPERATIONS = ("encode", "generate", "chat_completions")
+_INFERENCE_OPERATIONS = ("encode", "score", "extract", "generate", "chat_completions", "responses", "stream_generate")
+# The calls that may be resent after the server has seen them.
+_IDEMPOTENT_OPERATIONS = ("encode", "score", "extract")
 # The calls whose servers answer a cold LoRA with 503 LORA_LOADING.
 _LORA_OPERATIONS = ("encode", "score", "extract")
 _MSGPACK_HEADERS = {"Content-Type": "application/msgpack"}
@@ -189,7 +192,7 @@ def _fixture_reply(case: dict[str, Any]) -> _Reply:
 
 
 def _operation_class(operation: str) -> str:
-    return "idempotent" if operation == "encode" else "generation"
+    return "idempotent" if operation in _IDEMPOTENT_OPERATIONS else "generation"
 
 
 def _call_sync(client: SIEClient, operation: str, **kwargs: Any) -> Any:
@@ -225,7 +228,7 @@ async def _call_async(client: SIEAsyncClient, operation: str, **kwargs: Any) -> 
 
 
 @pytest.mark.usefixtures("no_sleep")
-@pytest.mark.parametrize("operation", _OPERATIONS)
+@pytest.mark.parametrize("operation", _INFERENCE_OPERATIONS)
 @pytest.mark.parametrize("case", _RESPONSE_CASES, ids=[case["name"] for case in _RESPONSE_CASES])
 def test_sync_client_follows_shared_retry_table(stub: _StubServer, case: dict[str, Any], operation: str) -> None:
     stub.replies = [_fixture_reply(case), _success(operation)]
@@ -245,7 +248,7 @@ def test_sync_client_follows_shared_retry_table(stub: _StubServer, case: dict[st
 
 
 @pytest.mark.usefixtures("no_sleep")
-@pytest.mark.parametrize("operation", _OPERATIONS)
+@pytest.mark.parametrize("operation", _INFERENCE_OPERATIONS)
 @pytest.mark.parametrize("case", _RESPONSE_CASES, ids=[case["name"] for case in _RESPONSE_CASES])
 async def test_async_client_follows_shared_retry_table(stub: _StubServer, case: dict[str, Any], operation: str) -> None:
     stub.replies = [_fixture_reply(case), _success(operation)]
@@ -721,7 +724,6 @@ async def test_async_refusal_of_the_final_attempt_is_raised_with_its_metadata(
 _FRESH_KEY = "sk-sie-just-created"
 _KEY_STATE_UNAVAILABLE = next(case for case in _RESPONSE_CASES if case["name"] == "key_state_unavailable")
 _KEY_STATE_RETRY_AFTER_S = float(_KEY_STATE_UNAVAILABLE["headers"]["Retry-After"])
-_INFERENCE_OPERATIONS = ("encode", "score", "extract", "generate", "chat_completions", "responses", "stream_generate")
 
 
 @pytest.mark.parametrize("operation", _INFERENCE_OPERATIONS)
