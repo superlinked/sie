@@ -152,6 +152,10 @@ fixture set. Current consumers:
 - Gateway — `packages/sie_gateway/src/queue/publisher/tests/work_item_fixture.rs`
   (the work item `WorkItemRef` encodes is `full` and `minimal` of
   `work_item.json`, key for key and in order).
+- Worker sidecar — `packages/sie_server_sidecar/src/work_types/tests/work_item_fixture.rs`
+  (`WorkItem` decodes both cases of `work_item.json` and reads every field of
+  them but the ones its `NOT_READ` list names with a reason; a minimal item
+  reads the missing fields as their defaults).
 - Worker sidecar — `packages/sie_server_sidecar/src/health_publisher.rs`
   (the published key set equals `fields`, minus `omitted_when_empty` when those
   are empty) and gateway — `packages/sie_gateway/src/types/worker.rs` (the
