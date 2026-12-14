@@ -81,6 +81,8 @@ DEFAULT_QRELS_CONFIG = "default"
 IGNORE_IDENTICAL_IDS = frozenset({"mteb/FiQA2018"})
 LOCAL_FILES = ("corpus.jsonl", "queries.jsonl", "qrels/test.tsv")
 LOCAL_MAIN_SCORE = "ndcg_at_10"
+CLASSIFICATION_FILE = "test.jsonl"
+CLASSIFICATION_KIND = "own-data-classification"
 QRELS_HEADER = ["query-id", "corpus-id", "score"]
 METRIC_UNIT = "ratio"
 AGGREGATION = "task_native"
@@ -146,9 +148,15 @@ def is_local(task_name: str) -> bool:
     return task_name not in HF_DATASETS
 
 
+def is_classification(task_name: str) -> bool:
+    """A folder with test.jsonl and no corpus.jsonl holds labelled texts, not a retrieval task."""
+    folder = Path(task_name)
+    return (folder / CLASSIFICATION_FILE).is_file() and not (folder / LOCAL_FILES[0]).exists()
+
+
 def _folder_bytes(task_name: str) -> dict[str, bytes]:
     contents: dict[str, bytes] = {}
-    for name in LOCAL_FILES:
+    for name in (CLASSIFICATION_FILE,) if is_classification(task_name) else LOCAL_FILES:
         path = Path(task_name) / name
         if not path.is_file():
             raise ValueError(f"{task_name} is not a folder in the BEIR layout: {name} is missing")
@@ -158,13 +166,13 @@ def _folder_bytes(task_name: str) -> dict[str, bytes]:
 
 def _revision(contents: Mapping[str, bytes]) -> str:
     digest = hashlib.sha256()
-    for name in LOCAL_FILES:
-        digest.update(f"{name}\n{hashlib.sha256(contents[name]).hexdigest()}\n".encode())
+    for name, content in contents.items():
+        digest.update(f"{name}\n{hashlib.sha256(content).hexdigest()}\n".encode())
     return digest.hexdigest()
 
 
 def folder_revision(task_name: str) -> str:
-    """SHA-256 over the folder's three files, so a result names the exact data it scored."""
+    """SHA-256 over the folder's files, so a result names the exact data it scored."""
     return _revision(_folder_bytes(task_name))
 
 
@@ -206,6 +214,35 @@ def _local_qrels(path: Path, text: str) -> Qrels:
             raise ValueError(f"{path} line {number} must be query-id, corpus-id and an integer score, tab-separated")
         qrels.setdefault(fields[0], {})[fields[1]] = int(fields[2])
     return qrels
+
+
+def load_classification(task_name: str, revision: str) -> list[dict[str, str]]:
+    path, text = _local_file(task_name, revision, CLASSIFICATION_FILE)
+    rows: list[dict[str, str]] = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        label = row.get("label") if isinstance(row, dict) else None
+        if not label or not isinstance(label, str) or not isinstance(row.get("text"), str):
+            raise ValueError(f"{path} line {number} needs a text and a non-empty label string")
+        rows.append({"text": row["text"], "label": label})
+    if len({row["label"] for row in rows}) < 2:
+        raise ValueError(f"{path} needs texts of at least two labels")
+    return rows
+
+
+def classification_metrics(labels: Sequence[str], predicted: Sequence[str | None]) -> dict[str, float]:
+    """Accuracy and the macro F1 over the labels of the sample; no prediction counts as wrong."""
+    if not labels or len(labels) != len(predicted):
+        raise ValueError("classification metrics need one prediction per labelled text")
+    f1s = []
+    for label in sorted(set(labels)):
+        hits = sum(gold == label and guess == label for gold, guess in zip(labels, predicted, strict=True))
+        guessed, actual = sum(guess == label for guess in predicted), sum(gold == label for gold in labels)
+        f1s.append(2 * hits / (guessed + actual) if guessed + actual else 0.0)
+    accuracy = sum(gold == guess for gold, guess in zip(labels, predicted, strict=True)) / len(labels)
+    return {"accuracy": round(accuracy, 5), "f1_macro": round(sum(f1s) / len(f1s), 5), "main_score": round(accuracy, 5)}
 
 
 def scorer_version() -> str:
@@ -511,6 +548,12 @@ def _performance_rows(result_path: Path, record: Mapping[str, Any]) -> Rows:
 
 def rescore(result_path: Path) -> tuple[dict[str, Any], Rows, Rows]:
     record = json.loads(result_path.read_text(encoding="utf-8"))
+    if record.get("kind") == CLASSIFICATION_KIND:
+        predictions = record["predictions"]
+        metrics = classification_metrics(
+            [row["label"] for row in predictions], [row["predicted"] for row in predictions]
+        )
+        return record, metric_rows(metrics), []
     if record.get("evaluation_mode") == PERFORMANCE_MODE:
         rows = _performance_rows(result_path, record)
     else:

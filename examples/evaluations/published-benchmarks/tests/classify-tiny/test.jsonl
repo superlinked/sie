@@ -1,0 +1,6 @@
+{"text": "I was charged twice this month", "label": "billing"}
+{"text": "Where is my parcel", "label": "shipping"}
+{"text": "Please send my money back", "label": "refund"}
+{"text": "The invoice shows the wrong amount", "label": "billing"}
+{"text": "The courier has not arrived", "label": "shipping"}
+{"text": "I want a refund for the broken mug", "label": "refund"}
