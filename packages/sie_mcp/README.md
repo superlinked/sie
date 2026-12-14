@@ -421,6 +421,13 @@ The skill instructions tell Claude Code to:
 secret into `SIE_MCP_CONNECTOR_SECRET`, then re-run the placeholder-based
 `claude mcp add ...` command from `INSTALL.md`.
 
+`421` or `403` from `/mcp` on an edge started with `SIE_MCP_ALLOW_ANONYMOUS=true`
+means the request's `Host` or `Origin` is not a loopback host at the port the edge
+listens on. Without `SIE_MCP_ALLOWED_HOSTS`, an anonymous edge answers only
+`127.0.0.1`, `localhost` and `[::1]` at that port, so a web page cannot use it
+to spend `SIE_API_KEY`. Behind a published container port or a proxy, list the
+hosts the clients use in `SIE_MCP_ALLOWED_HOSTS`.
+
 `/healthz` works but tools fail usually means the edge cannot call the SIE
 cluster. Check `SIE_BASE_URL`, `SIE_API_KEY`, and cluster worker availability.
 

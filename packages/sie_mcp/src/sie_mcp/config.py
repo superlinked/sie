@@ -232,7 +232,8 @@ class MCPConfig:
             # env var must not silently expose the server-side cluster credential.
             allow_anonymous=_env_flag("SIE_MCP_ALLOW_ANONYMOUS", default=False),
             # Host header allow-list for DNS-rebinding protection; empty disables it
-            # (remote edge behind TLS ingress + connector-secret auth). See server.py.
+            # (remote edge behind TLS ingress + connector-secret auth), except that an
+            # anonymous edge then admits loopback only. See server.py and auth.py.
             allowed_hosts=_parse_csv(os.getenv("SIE_MCP_ALLOWED_HOSTS", "")),
             max_document_bytes=_env_int("SIE_MCP_MAX_DOCUMENT_BYTES", default=DEFAULT_MAX_DOCUMENT_BYTES),
             max_image_bytes=_env_int("SIE_MCP_MAX_IMAGE_BYTES", default=DEFAULT_MAX_IMAGE_BYTES),

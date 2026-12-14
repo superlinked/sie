@@ -14,7 +14,7 @@ from ipaddress import IPv6Address
 from typing import Any
 
 from starlette.datastructures import Headers
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from sie_mcp.config import MCPConfig
@@ -88,6 +88,45 @@ def _host_trusted(config: MCPConfig, host: str) -> bool:
     return False
 
 
+def _is_loopback_at(hostname: str, port: str | None, *, default_port: int, bound_port: int) -> bool:
+    return hostname in _LOOPBACK_HOSTNAMES and (int(port) if port is not None else default_port) == bound_port
+
+
+def _origin_is_loopback_at(origin: str, bound_port: int) -> bool:
+    scheme, sep, authority = origin.lower().partition("://")
+    if not sep or scheme not in {"http", "https"}:
+        return False
+    parsed = _split_host_port(authority)
+    if parsed is None:
+        return False
+    hostname, port = parsed
+    return _is_loopback_at(hostname, port, default_port=443 if scheme == "https" else 80, bound_port=bound_port)
+
+
+def loopback_rejection(scope: Scope, headers: Headers) -> Response | None:
+    """Keep DNS-rebinding protection on for an anonymous edge with no ``SIE_MCP_ALLOWED_HOSTS``.
+
+    Such an edge spends the server-side ``SIE_API_KEY`` for any caller, so a web page
+    must not reach it by rebinding a hostname to loopback or by posting cross-origin.
+    The ``Host`` (and the ``Origin``, when sent) must name a loopback host at the
+    port the server is bound to. The status codes match FastMCP's own check.
+    """
+    # ASGI ``server`` is the bound ``(host, port)``. A Unix socket has no port.
+    _host, bound_port = scope.get("server") or (None, None)
+    parsed = _split_host_port((headers.get("host") or "").lower())
+    default_port = 443 if scope.get("scheme") == "https" else 80
+    if (
+        not isinstance(bound_port, int)
+        or parsed is None
+        or not _is_loopback_at(*parsed, default_port=default_port, bound_port=bound_port)
+    ):
+        return Response("Invalid Host header", status_code=421)
+    origin = headers.get("origin")
+    if origin is not None and not _origin_is_loopback_at(origin, bound_port):
+        return Response("Invalid Origin header", status_code=403)
+    return None
+
+
 def base_url(config: MCPConfig, *, scheme: str, headers: Headers) -> str | None:
     """Resolve the externally reachable origin for OAuth metadata URLs.
 
@@ -146,6 +185,12 @@ class ConnectorSecretAuthMiddleware:
             return
 
         headers = Headers(scope=scope)
+        if self._config.allow_anonymous and not self._config.allowed_hosts:
+            rejection = loopback_rejection(scope, headers)
+            if rejection is not None:
+                await rejection(scope, receive, send)
+                return
+
         token = bearer_token(headers.get("authorization"))
         identity = authenticate(self._config, token)
         if identity is None:

@@ -7,6 +7,7 @@ import pytest
 pytest.importorskip("mcp")
 
 from sie_mcp import server as server_module
+from sie_mcp.app import build_app
 from sie_mcp.config import (
     DEFAULT_MAX_DOCUMENT_BYTES,
     DEFAULT_MAX_IMAGE_BYTES,
@@ -15,6 +16,7 @@ from sie_mcp.config import (
 )
 from sie_mcp.server import _client_headers, _lifespan, _page_spans, _resolve_text_input, _transport_security
 from sie_sdk import SIEAsyncClient
+from starlette.testclient import TestClient
 
 
 def _cfg(**overrides: object) -> MCPConfig:
@@ -150,3 +152,49 @@ def test_no_user_agent_header_where_the_sdk_refuses_origin_headers(base_url: str
 async def test_client_headers_are_accepted_by_the_sdk(base_url: str) -> None:
     client = SIEAsyncClient(base_url, api_key="", base_url_headers=_client_headers(base_url))
     await client.close()
+
+
+_INITIALIZE = {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}},
+}
+
+
+def _anonymous_edge_status(monkeypatch: pytest.MonkeyPatch, headers: dict[str, str], allowed_hosts: str = "") -> int:
+    for name in ("SIE_MCP_CONNECTOR_SECRETS", "SIE_MCP_PUBLIC_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("SIE_API_KEY", "placeholder")
+    monkeypatch.setenv("SIE_BASE_URL", "https://sie.example.invalid")
+    monkeypatch.setenv("SIE_MCP_ALLOW_ANONYMOUS", "true")
+    monkeypatch.setenv("SIE_MCP_ALLOWED_HOSTS", allowed_hosts)
+    # The test client reports this origin as the bound address and the Host.
+    with TestClient(build_app(), base_url="http://127.0.0.1:8088") as client:
+        response = client.post(
+            "/mcp",
+            json=_INITIALIZE,
+            headers={"Accept": "application/json, text/event-stream", **headers},
+        )
+    return response.status_code
+
+
+@pytest.mark.parametrize(
+    ("headers", "status"),
+    [
+        ({}, 200),
+        ({"Origin": "http://localhost:8088"}, 200),
+        ({"Host": "evil.example"}, 421),
+        ({"Host": "evil.example:8088"}, 421),
+        ({"Origin": "https://evil.example"}, 403),
+    ],
+)
+def test_anonymous_edge_without_allowed_hosts_serves_loopback_only(
+    monkeypatch: pytest.MonkeyPatch, headers: dict[str, str], status: int
+) -> None:
+    assert _anonymous_edge_status(monkeypatch, headers) == status
+
+
+def test_anonymous_edge_with_allowed_hosts_uses_that_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _anonymous_edge_status(monkeypatch, {"Host": "mcp.example.com"}, "mcp.example.com") == 200
+    assert _anonymous_edge_status(monkeypatch, {}, "mcp.example.com") == 421
