@@ -32,6 +32,7 @@ use tracing::warn;
 
 use crate::http_error::GatewayOwnedFault;
 use crate::server::AppState;
+use crate::state::model_registry::{SURFACE_DECISIONS, SURFACE_FIXED_QUESTIONS};
 
 use super::model_suggestions::{unknown_model_message, NotFoundHint};
 use super::proxy::{
@@ -53,30 +54,6 @@ pub(crate) const MAX_SCORE_LEVELS: usize = 10;
 /// Longest `Retry-After` the route sends. System One clients (and LiteLLM)
 /// wait at most 60 seconds before falling back.
 pub(crate) const MAX_RETRY_AFTER_S: u64 = 60;
-/// Adapter modules that answer typed questions: the modules of the single
-/// server's `DECISION_ADAPTERS` (`sie_server.api.systemone`), which names
-/// their classes.
-const DECISION_ADAPTER_MODULES: [&str; 11] = [
-    "sie_server.adapters.gliner2.decide",
-    "sie_server.adapters.gliner2.decide_lora",
-    "sie_server.adapters.laya.adapter",
-    "sie_server.adapters.laya.runtime_lora",
-    "sie_server.adapters.pplx_decider.adapter",
-    "sie_server.adapters.pplx_decider.runtime_lora",
-    "sie_server.adapters.decision.qwen",
-    "sie_server.adapters.sglang.decision",
-    "sie_server.adapters.sglang.label_token",
-    "sie_server.adapters.decision.qwen_label_token",
-    "sie_server.adapters.sequence_classification.adapter",
-];
-/// Decision adapter modules whose questions are fixed by the weights: the
-/// modules of the single server's `FIXED_QUESTION_ADAPTERS`. A question's
-/// `name` selects what is asked, and its `instructions` are not read.
-const FIXED_QUESTION_ADAPTERS: [&str; 3] = [
-    "sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter",
-    "sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter",
-    "sie_server.adapters.sequence_classification.adapter:SequenceClassificationAdapter",
-];
 /// Request fields for media the decision models cannot read.
 const MEDIA_FIELDS: [&str; 3] = ["images", "audio", "videos"];
 
@@ -537,14 +514,18 @@ fn translation_fault(model: &str, stage: &'static str, message: impl Into<String
     ))
 }
 
+/// Whether `model` answers typed questions: one of its profiles runs on an
+/// adapter class with the `decisions` surface. A control plane that sends no
+/// surfaces leaves every model `false` (see `AdapterSurfaces`).
 fn is_decision_model(state: &AppState, model: &str) -> Option<bool> {
     let entry = state.model_registry.get_model_info(model)?;
-    Some(
-        entry
-            .adapter_modules
-            .iter()
-            .any(|module| DECISION_ADAPTER_MODULES.contains(&module.as_str())),
-    )
+    Some(entry.profile_configs.values().any(|profile| {
+        profile.adapter_path.as_deref().is_some_and(|path| {
+            state
+                .model_registry
+                .adapter_answers(path, SURFACE_DECISIONS)
+        })
+    }))
 }
 
 /// The model `model` resolves to for this caller and its question names, when
@@ -596,7 +577,10 @@ fn fixed_labels(state: &AppState, resolved: &str) -> Option<Vec<String>> {
         .get("default")
         .or_else(|| entry.profile_configs.get(&entry.canonical_profile))?;
     // The class decides: an open-question adapter can share the module.
-    if !FIXED_QUESTION_ADAPTERS.contains(&profile.adapter_path.as_deref()?) {
+    if !state
+        .model_registry
+        .adapter_answers(profile.adapter_path.as_deref()?, SURFACE_FIXED_QUESTIONS)
+    {
         return None;
     }
     let labels = profile
@@ -847,43 +831,40 @@ pub async fn proxy_systemone(State(state): State<Arc<AppState>>, req: Request) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handlers::test_support::ADAPTER_SURFACES;
 
     fn fixture() -> Value {
         serde_json::from_str(include_str!("../../../wire-fixtures/systemone.json"))
             .expect("systemone fixture")
     }
 
+    /// The manifest the gateway routes by names exactly the classes of the
+    /// single server's lists.
     #[test]
-    fn decision_adapter_modules_match_the_python_contract() {
+    fn the_shipped_surfaces_manifest_names_the_python_contract_classes() {
+        let manifest: Value = serde_json::from_str(ADAPTER_SURFACES).unwrap();
         let document = fixture();
-        let mut expected: Vec<_> = document["decision_adapters"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|adapter| adapter.as_str().unwrap().split(':').next().unwrap())
-            .collect();
-        let mut actual = DECISION_ADAPTER_MODULES.to_vec();
-        expected.sort_unstable();
-        actual.sort_unstable();
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn fixed_question_adapter_modules_match_the_python_contract() {
-        let document = fixture();
-        let mut expected: Vec<_> = document["fixed_question_adapters"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|adapter| adapter.as_str().unwrap())
-            .collect();
-        let mut actual = FIXED_QUESTION_ADAPTERS.to_vec();
-        expected.sort_unstable();
-        actual.sort_unstable();
-        assert_eq!(actual, expected);
-        assert!(actual.iter().all(|adapter| {
-            DECISION_ADAPTER_MODULES.contains(&adapter.split(':').next().unwrap())
-        }));
+        for (surface, key) in [
+            (SURFACE_DECISIONS, "decision_adapters"),
+            (SURFACE_FIXED_QUESTIONS, "fixed_question_adapters"),
+        ] {
+            let mut expected: Vec<&str> = document[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|adapter| adapter.as_str().unwrap())
+                .collect();
+            let mut actual: Vec<&str> = manifest["adapters"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter(|(_, surfaces)| surfaces.as_array().unwrap().contains(&json!(surface)))
+                .map(|(adapter, _)| adapter.as_str())
+                .collect();
+            expected.sort_unstable();
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "{surface}");
+        }
     }
 
     #[test]
@@ -1493,5 +1474,33 @@ profiles:
                 .map(|(_, labels, _)| labels),
             Some(vec!["unfair".to_string(), "fair".to_string()])
         );
+    }
+
+    /// The manifest names classes, not modules: a custom class in a decision
+    /// adapter's module answers no question surface.
+    #[tokio::test]
+    async fn a_custom_adapter_class_answers_no_decisions() {
+        const CUSTOM: &str = "\
+sie_id: acme/custom
+tasks:
+  extract: {}
+profiles:
+  default:
+    adapter_path: sie_server.adapters.sequence_classification.adapter:CustomClassifier
+    max_batch_tokens: 4096
+    adapter_options:
+      loadtime:
+        labels: {unfair: 1, fair: 0}
+";
+        let gateway = TestGateway::new(&[CUSTOM]).await;
+        let none = axum::http::Extensions::new();
+        assert_eq!(
+            is_decision_model(&gateway.state, "acme/custom"),
+            Some(false)
+        );
+        assert!(matches!(
+            fixed_question_labels(&gateway.state, "acme/custom", &none),
+            Ok(None)
+        ));
     }
 }
