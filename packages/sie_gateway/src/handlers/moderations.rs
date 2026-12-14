@@ -372,6 +372,7 @@ fn forward_headers(headers: &HeaderMap, mut output: Response) -> Response {
 mod tests {
     use super::*;
     use crate::handlers::test_support::{
+        add_reentry_headers, assert_inner_request_headers, with_inner_requests, Caller, CallerOnly,
         TestGateway, HYBRID_GENERATE_MODEL, LOCAL_ENCODE_MODEL, LOCAL_LANE,
     };
 
@@ -884,5 +885,48 @@ mod tests {
         let error = error(response, StatusCode::SERVICE_UNAVAILABLE).await;
         assert_eq!(error["code"], "MODEL_LOADING");
         assert_eq!(error["type"], "server_error");
+    }
+
+    fn moderation_request() -> Request {
+        let body = json!({"model": GUARD_ID, "input": "hi"});
+        Request::post("/v1/moderations")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_inner_request_carries_only_allowlisted_headers() {
+        let gateway = gateway(&[GUARD]).await;
+        gateway
+            .dispatcher
+            .return_extract_results(vec![answer("safe", 0.875)]);
+        let mut request = moderation_request();
+        add_reentry_headers(request.headers_mut());
+        let (response, inner) = with_inner_requests(proxy_moderations(
+            State(Arc::clone(&gateway.state)),
+            request,
+        ))
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_inner_request_headers(&inner);
+    }
+
+    #[tokio::test]
+    async fn the_callers_extensions_reach_the_model_policy_of_the_inner_request() {
+        let mut gateway = gateway(&[GUARD]).await;
+        gateway.install_policy(Arc::new(CallerOnly));
+        gateway
+            .dispatcher
+            .return_extract_results(vec![answer("safe", 0.875)]);
+        let hidden =
+            proxy_moderations(State(Arc::clone(&gateway.state)), moderation_request()).await;
+        assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+        assert!(gateway.dispatcher.dispatched().is_empty());
+        let mut request = moderation_request();
+        request.extensions_mut().insert(Caller);
+        let response = proxy_moderations(State(Arc::clone(&gateway.state)), request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(gateway.dispatcher.dispatched().len(), 1);
     }
 }

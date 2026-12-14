@@ -776,6 +776,7 @@ fn translation_fault(stage: &'static str, message: &str) -> Response {
 mod tests {
     use super::*;
     use crate::handlers::test_support::{
+        add_reentry_headers, assert_inner_request_headers, with_inner_requests, Caller, CallerOnly,
         TestGateway, HYBRID_EXTRACT_MODEL, LOCAL_LANE, REMOTE_LANE,
     };
 
@@ -1350,5 +1351,57 @@ mod tests {
         assert_eq!(work[0].model, "acme/extract:remote");
         assert_eq!(work[0].bundle, "remote");
         assert_eq!(gateway.dispatcher.execution_authority(), vec![true]);
+    }
+
+    async fn served_transcription_gateway() -> TestGateway {
+        let gateway = TestGateway::new(&[HYBRID_EXTRACT_MODEL]).await;
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &["acme/extract"])
+            .await;
+        gateway
+            .dispatcher
+            .return_extract_data(json!({"text": "hello", "duration_ms": 1000}));
+        gateway
+    }
+
+    fn transcription_request() -> Request {
+        let (content_type, body) =
+            multipart_body(&[("model", "acme/extract")], "clip.wav", b"RIFFtest");
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/audio/transcriptions")
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_inner_request_carries_only_allowlisted_headers() {
+        let gateway = served_transcription_gateway().await;
+        let mut request = transcription_request();
+        add_reentry_headers(request.headers_mut());
+        let (response, inner) = with_inner_requests(proxy_openai_transcription(
+            State(Arc::clone(&gateway.state)),
+            request,
+        ))
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_inner_request_headers(&inner);
+    }
+
+    #[tokio::test]
+    async fn the_callers_extensions_reach_the_model_policy_of_the_inner_request() {
+        let mut gateway = served_transcription_gateway().await;
+        gateway.install_policy(Arc::new(CallerOnly));
+        let hidden =
+            proxy_openai_transcription(State(Arc::clone(&gateway.state)), transcription_request())
+                .await;
+        assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+        assert!(gateway.dispatcher.dispatched().is_empty());
+        let mut request = transcription_request();
+        request.extensions_mut().insert(Caller);
+        let response = proxy_openai_transcription(State(Arc::clone(&gateway.state)), request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(gateway.dispatcher.dispatched().len(), 1);
     }
 }

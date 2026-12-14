@@ -614,7 +614,10 @@ fn speech_fault(stage: &'static str, message: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::handlers::test_support::{TestGateway, LOCAL_LANE};
+    use crate::handlers::test_support::{
+        add_reentry_headers, assert_inner_request_headers, with_inner_requests, Caller, CallerOnly,
+        TestGateway, LOCAL_LANE,
+    };
 
     /// A local text-to-speech model on the native extract primitive.
     const SPEECH_MODEL: &str = "\
@@ -1086,5 +1089,43 @@ profiles:
         assert_eq!(inner[header::ACCEPT], "application/json");
         assert_eq!(inner[header::AUTHORIZATION], "Bearer test");
         assert!(!inner.contains_key(header::COOKIE));
+    }
+
+    fn speech_request() -> Request {
+        let body = json!({"model": "acme/speech", "input": "Hello.", "voice": "af_heart"});
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/audio/speech")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_inner_request_carries_only_allowlisted_headers() {
+        let gateway = served_gateway(speech_data(&wav(&samples(), 16))).await;
+        let mut request = speech_request();
+        add_reentry_headers(request.headers_mut());
+        let (response, inner) = with_inner_requests(proxy_openai_speech(
+            State(Arc::clone(&gateway.state)),
+            request,
+        ))
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_inner_request_headers(&inner);
+    }
+
+    #[tokio::test]
+    async fn the_callers_extensions_reach_the_model_policy_of_the_inner_request() {
+        let mut gateway = served_gateway(speech_data(&wav(&samples(), 16))).await;
+        gateway.install_policy(Arc::new(CallerOnly));
+        let hidden = proxy_openai_speech(State(Arc::clone(&gateway.state)), speech_request()).await;
+        assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+        assert!(gateway.dispatcher.dispatched().is_empty());
+        let mut request = speech_request();
+        request.extensions_mut().insert(Caller);
+        let response = proxy_openai_speech(State(Arc::clone(&gateway.state)), request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(gateway.dispatcher.dispatched().len(), 1);
     }
 }

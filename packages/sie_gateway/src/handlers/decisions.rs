@@ -2979,4 +2979,24 @@ profiles:
             assert_eq!(body_json(response).await["error"]["code"], "INTERNAL_ERROR");
         }
     }
+
+    #[tokio::test]
+    async fn the_inner_request_carries_only_allowlisted_headers() {
+        use crate::handlers::test_support::{
+            add_reentry_headers, assert_inner_request_headers, with_inner_requests,
+        };
+        let gateway = TestGateway::new(&[LOCAL_DECISION_MODEL]).await;
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &["acme/decide"])
+            .await;
+        gateway
+            .dispatcher
+            .return_extract_data(json!({"question_0": {"type": "noul", "noul": 0.5}}));
+        let mut call = request(predicate_request());
+        add_reentry_headers(call.headers_mut());
+        let (response, inner) =
+            with_inner_requests(proxy_decisions(State(Arc::clone(&gateway.state)), call)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_inner_request_headers(&inner);
+    }
 }

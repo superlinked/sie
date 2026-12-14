@@ -3306,6 +3306,8 @@ pub(crate) async fn proxy_request(
     mut req: Request,
     endpoint: &str,
 ) -> Response {
+    #[cfg(test)]
+    super::test_support::record_inner_request(req.headers());
     // SDK version skew detection
     check_sdk_version(req.headers());
     if let Some(response) = invalid_remote_header_response(endpoint, req.headers()) {
@@ -9730,6 +9732,8 @@ impl GrammarProfileUnavailable {
     )
 )]
 pub async fn proxy_chat(State(state): State<Arc<AppState>>, mut req: Request) -> Response {
+    #[cfg(test)]
+    super::test_support::record_inner_request(req.headers());
     if let Some(response) = invalid_remote_header_response("generate", req.headers()) {
         return response;
     }

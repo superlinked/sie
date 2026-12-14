@@ -1157,6 +1157,7 @@ mod tests {
     }
 
     use crate::handlers::test_support::{
+        add_reentry_headers, assert_inner_request_headers, with_inner_requests, Caller, CallerOnly,
         TestGateway, LOCAL_DECISION_MODEL, LOCAL_ENCODE_MODEL, LOCAL_LANE,
     };
 
@@ -1502,5 +1503,47 @@ profiles:
             fixed_question_labels(&gateway.state, "acme/custom", &none),
             Ok(None)
         ));
+    }
+
+    async fn served_systemone_gateway() -> TestGateway {
+        let gateway = TestGateway::new(&[LOCAL_DECISION_MODEL]).await;
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &["acme/decide"])
+            .await;
+        gateway
+            .dispatcher
+            .return_extract_data(json!({"q": {"type": "noul", "noul": 0.5}}));
+        gateway
+    }
+
+    fn noul_request() -> Request {
+        systemone_request(json!({
+            "model": "acme/decide", "state": "hi", "questions": {"q": {"type": "noul"}}
+        }))
+    }
+
+    #[tokio::test]
+    async fn the_inner_request_carries_only_allowlisted_headers() {
+        let gateway = served_systemone_gateway().await;
+        let mut request = noul_request();
+        add_reentry_headers(request.headers_mut());
+        let (response, inner) =
+            with_inner_requests(proxy_systemone(State(Arc::clone(&gateway.state)), request)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_inner_request_headers(&inner);
+    }
+
+    #[tokio::test]
+    async fn the_callers_extensions_reach_the_model_policy_of_the_inner_request() {
+        let mut gateway = served_systemone_gateway().await;
+        gateway.install_policy(Arc::new(CallerOnly));
+        let hidden = proxy_systemone(State(Arc::clone(&gateway.state)), noul_request()).await;
+        assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+        assert!(gateway.dispatcher.dispatched().is_empty());
+        let mut request = noul_request();
+        request.extensions_mut().insert(Caller);
+        let response = proxy_systemone(State(Arc::clone(&gateway.state)), request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(gateway.dispatcher.dispatched().len(), 1);
     }
 }
