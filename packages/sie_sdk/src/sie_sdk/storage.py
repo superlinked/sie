@@ -462,7 +462,7 @@ class S3Backend(StorageBackend):
         """Parse s3://bucket/key into (bucket, key)."""
         parsed = urlparse(url)
         if parsed.scheme != "s3":
-            msg = f"Not an S3 URL: {url}"
+            msg = f"Not an S3 URL (scheme {parsed.scheme!r})"
             raise ValueError(msg)
         bucket = parsed.netloc
         key = parsed.path.lstrip("/")
@@ -650,7 +650,7 @@ class S3Backend(StorageBackend):
             logger.warning(
                 "S3 server-side copy of %s failed (%s); falling back to download+upload",
                 src,
-                e,
+                type(e).__name__,
             )
             return False
         return True
@@ -693,7 +693,7 @@ class S3Backend(StorageBackend):
                     client.upload_file(str(file_path), bucket, key)
                 return True
             except OSError as e:
-                logger.error("Failed to upload %s: %s", file_path, e)
+                logger.error("Failed to upload %s: %s", file_path, type(e).__name__)
                 return False
 
         # Upload files in parallel
@@ -732,7 +732,7 @@ class GCSBackend(StorageBackend):
         """Parse gs://bucket/path into (bucket, path)."""
         parsed = urlparse(url)
         if parsed.scheme != "gs":
-            msg = f"Not a GCS URL: {url}"
+            msg = f"Not a GCS URL (scheme {parsed.scheme!r})"
             raise ValueError(msg)
         bucket = parsed.netloc
         path = parsed.path.lstrip("/")
@@ -929,7 +929,7 @@ class GCSBackend(StorageBackend):
             logger.warning(
                 "GCS server-side copy of %s failed (%s); falling back to download+upload",
                 src,
-                e,
+                type(e).__name__,
             )
             return False
 
@@ -967,7 +967,7 @@ class GCSBackend(StorageBackend):
                 blob.upload_from_filename(str(file_path))
                 return True
             except OSError as e:
-                logger.error("Failed to upload %s: %s", file_path, e)
+                logger.error("Failed to upload %s: %s", file_path, type(e).__name__)
                 return False
 
         # Upload files in parallel
@@ -1007,7 +1007,7 @@ class AzureBlobBackend(StorageBackend):
         """
         parsed = urlparse(url)
         if parsed.scheme not in AZURE_SCHEMES:
-            msg = f"Not an Azure Blob URL: {url}"
+            msg = f"Not an Azure Blob URL (scheme {parsed.scheme!r})"
             raise ValueError(msg)
 
         authority = parsed.netloc
@@ -1315,7 +1315,7 @@ class AzureBlobBackend(StorageBackend):
             logger.warning(
                 "Azure server-side copy of %s failed (%s); falling back to download+upload",
                 src,
-                e,
+                type(e).__name__,
             )
             return False
 
@@ -1348,7 +1348,7 @@ class AzureBlobBackend(StorageBackend):
                     container_client.get_blob_client(blob_path).upload_blob(file, overwrite=True)
                 return True
             except OSError as e:
-                logger.error("Failed to upload %s: %s", file_path, e)
+                logger.error("Failed to upload %s: %s", file_path, type(e).__name__)
                 return False
 
         count = 0
