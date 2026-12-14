@@ -10,6 +10,7 @@ import re
 import time
 import unicodedata
 from collections import OrderedDict
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -980,7 +981,8 @@ async def add_model(request: Request) -> Response:
         # -------------------------------------------------------------
         write_lock = _get_write_lock(request.app.state)
         async with write_lock:
-            _reject_alias_shadowing(await _current_aliases(model_registry, config_store), model_id)
+            aliases = await _current_aliases(model_registry, config_store)
+            _reject_alias_shadowing(aliases, model_id)
             # 1. Validate without mutating the registry so a 422 (invalid
             #    YAML shape, unroutable adapter, append-only conflict)
             #    never leaves the registry inconsistent with disk.
@@ -1001,6 +1003,19 @@ async def add_model(request: Request) -> Response:
                     status_code=422,
                     detail={"error": "validation_error", "details": [{"message": str(e)}]},
                 ) from e
+
+            if created_profiles:
+                broken_aliases = _aliases_displaced_by_routes(model_registry, aliases, model_id, created_profiles)
+                if broken_aliases:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "error": "model_aliased",
+                            "model_id": model_id,
+                            "aliases": broken_aliases,
+                            "message": "The new routes may take over an alias target. Move the aliases first.",
+                        },
+                    )
 
             existing_config = model_registry.get_full_config(model_id)
             written_profiles = config.get("profiles") or {}
@@ -1887,6 +1902,21 @@ def _alias_catalog_models(model_registry: ModelRegistry, aliases: dict[str, str]
     return found
 
 
+def _aliases_displaced_by_routes(
+    model_registry: ModelRegistry, aliases: dict[str, str], model_id: str, profile_names: Iterable[str]
+) -> list[str]:
+    """Aliases whose current profile route would resolve to model_id after it gains these routes."""
+    routes = {model_id.lower()} | {f"{model_id}:{name}".lower() for name in profile_names if name != "default"}
+    displaced = []
+    for alias, owner in _alias_catalog_models(model_registry, aliases).items():
+        if owner.lower() == model_id.lower():
+            continue
+        target_name = parse_model_spec(_split_alias_target(aliases[alias])[0])[1]
+        if target_name.lower() in routes and owner.lower() != target_name.lower():
+            displaced.append(alias)
+    return sorted(displaced)
+
+
 def _aliases_broken_by_replacement(
     model_registry: ModelRegistry,
     aliases: dict[str, str],
@@ -1902,9 +1932,10 @@ def _aliases_broken_by_replacement(
     """
     profile_names = [str(name) for name in (config.get("profiles") or {})]
     declared = {name.lower(): name for name in profile_names}
+    displaced = set(_aliases_displaced_by_routes(model_registry, aliases, model_id, profile_names))
     broken = []
     for alias, owner in _alias_catalog_models(model_registry, aliases).items():
-        if owner.lower().startswith(f"{model_id.lower()}:"):
+        if alias in displaced or owner.lower().startswith(f"{model_id.lower()}:"):
             broken.append(alias)
             continue
         if owner.lower() != model_id.lower():

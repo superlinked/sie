@@ -513,6 +513,38 @@ def test_a_model_keeps_the_lora_an_alias_selects(lora_client: TestClient) -> Non
     assert deleted.json()["detail"]["aliases"] == ["a", "b"]
 
 
+@pytest.mark.parametrize("target", ["acme/policy:fast?lora=v9", "acme/policy:fast"])
+def test_an_independent_model_cannot_take_over_an_aliased_profile_route(lora_client: TestClient, target: str) -> None:
+    assert lora_client.put("/v1/configs/aliases/public", json={"target": target}).status_code == 200
+    before = _epoch(lora_client)
+
+    refused = lora_client.put("/v1/configs/models/acme/policy:fast", content=_model_yaml("acme/policy:fast"))
+
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["error"] == "model_aliased"
+    assert refused.json()["detail"]["aliases"] == ["public"]
+    assert _epoch(lora_client) == before
+    unrelated = lora_client.put("/v1/configs/models/acme/policy:other", content=_model_yaml("acme/policy:other"))
+    assert unrelated.status_code == 200
+
+
+@pytest.mark.parametrize("target", ["acme/policy:fast?lora=v9", "acme/policy:fast"])
+def test_adding_an_independent_model_cannot_take_over_an_aliased_profile_route(
+    lora_client: TestClient, target: str
+) -> None:
+    assert lora_client.put("/v1/configs/aliases/public", json={"target": target}).status_code == 200
+    before = _epoch(lora_client)
+
+    refused = lora_client.post("/v1/configs/models", content=_model_yaml("acme/policy:fast"))
+
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["error"] == "model_aliased"
+    assert refused.json()["detail"]["aliases"] == ["public"]
+    assert _epoch(lora_client) == before
+    unrelated = lora_client.post("/v1/configs/models", content=_model_yaml("acme/policy:other"))
+    assert unrelated.status_code == 201
+
+
 @pytest.mark.parametrize(
     ("target", "changed_profile", "original_profile"),
     [
