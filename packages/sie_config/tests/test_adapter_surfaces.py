@@ -83,6 +83,34 @@ def test_without_a_readable_manifest_models_carry_no_surfaces(tmp_path: Path, ma
     assert registry.compute_adapter_surfaces_hash() == "compiled-fallback"
 
 
+def test_a_manifest_the_process_cannot_reach_falls_back_without_failing_the_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundles, models = tmp_path / "bundles", tmp_path / "models"
+    bundles.mkdir()
+    models.mkdir()
+    (bundles / "default.yaml").write_text("name: default\nadapters:\n  - sie_server.adapters.gliner2.decide\n")
+    (bundles / "adapter_surfaces.json").write_text(json.dumps({"adapters": {DECIDER: ["decisions"]}}))
+    _model(models, "acme/decider", {"default": {"adapter_path": DECIDER}})
+
+    def denied(original):  # Every call on the manifest path fails as EACCES would.
+        def call(self: Path, *args, **kwargs):
+            if self.name == "adapter_surfaces.json":
+                raise PermissionError(13, "Permission denied", str(self))
+            return original(self, *args, **kwargs)
+
+        return call
+
+    for method in ("exists", "read_text"):
+        monkeypatch.setattr(Path, method, denied(getattr(Path, method)))
+
+    registry = ModelRegistry(bundles, models)
+
+    assert registry.list_bundles() == ["default"]
+    assert registry.get_model_surfaces("acme/decider") is None
+    assert registry.compute_adapter_surfaces_hash() == "compiled-fallback"
+
+
 def test_the_manifest_hash_follows_its_content(tmp_path: Path) -> None:
     bundles = tmp_path / "bundles"
     bundles.mkdir()

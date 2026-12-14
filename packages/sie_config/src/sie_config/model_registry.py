@@ -520,23 +520,24 @@ COMPILED_FALLBACK_ADAPTER_SURFACES_HASH = "compiled-fallback"
 def _load_adapter_surfaces(bundles_dir: Path) -> dict[str, list[str]] | None:
     """Read the adapter surfaces manifest beside the bundles: adapter class path to surfaces.
 
-    ``None`` for a missing or malformed manifest. Models are then exported and
-    published with ``surfaces: null``, and each gateway uses the manifest
-    compiled into it rather than an empty answer from this service.
+    ``None`` for a missing, unreadable or malformed manifest. Models are then
+    exported and published with ``surfaces: null``, and each gateway uses the
+    manifest compiled into it rather than an empty answer from this service.
     """
     path = bundles_dir / ADAPTER_SURFACES_MANIFEST
-    if not path.exists():
-        logger.warning("No %s beside the bundles at %s; models carry no surfaces", path.name, bundles_dir)
-        return None
     try:
+        # Read without a prior existence check: ``Path.exists`` raises on errors such as EACCES.
         adapters = json.loads(path.read_text(encoding="utf-8"))["adapters"]
         if not isinstance(adapters, dict) or not all(
             isinstance(surfaces, list) and all(isinstance(surface, str) for surface in surfaces)
             for surfaces in adapters.values()
         ):
             raise TypeError("adapters must map class paths to lists of surface names")
+    except FileNotFoundError:
+        logger.warning("No %s beside the bundles at %s; models carry no surfaces", path.name, bundles_dir)
+        return None
     except (OSError, ValueError, KeyError, TypeError) as error:
-        logger.error("Ignoring malformed %s: %s; models carry no surfaces", path, error)
+        logger.error("Ignoring unreadable or malformed %s: %s; models carry no surfaces", path, error)
         return None
     return {str(adapter): list(surfaces) for adapter, surfaces in adapters.items()}
 
