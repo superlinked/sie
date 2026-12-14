@@ -132,9 +132,12 @@ def pair(products: list[dict[str, Any]], quantities: list[re.Match]) -> list[re.
         if inside:
             paired[i] = inside[0]
             free.remove(inside[0])
-    if not free:
+    if not free or all(paired):
         return paired
-    before = free[0].start() < products[0]["start"]
+    # The order is read against the first product still without a quantity: a quantity inside an
+    # earlier product's span says nothing about where the others write theirs.
+    first = next(product for i, product in enumerate(products) if paired[i] is None)
+    before = free[0].start() < first["start"]
     for i, product in enumerate(products):
         if paired[i] is not None:
             continue

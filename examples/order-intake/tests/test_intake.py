@@ -212,6 +212,9 @@ class ReviewFixTests(unittest.TestCase):
         client = FakeClient(products=("sugar",))
         order = intake.intake(client, client, "text", "2 kg sugar onions 4 kg", min_score=0.5)
         self.assertEqual(order["review"], ["'4 kg' in '2 kg sugar onions 4 kg' went to no product"])
+        # A quantity inside the first product's span does not decide the order for the rest.
+        lines = self.lines("2 kg sugar 4 kg onions 6 kg salt", ("2 kg sugar", "onions", "salt"))
+        self.assertEqual([line[:2] for line in lines], [("SUGAR", 2), ("ONION", 4), ("SALT", 6)])
         # A product with no quantity of its own is not filled from a neighbour.
         for text in ("sugar 2 kg onions", "2 kg sugar onions 4 kg"):
             self.assertEqual(self.lines(text, ("sugar", "onions"))[1][1:], (None, None, "no quantity given"), text)
