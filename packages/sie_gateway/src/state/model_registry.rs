@@ -3278,6 +3278,12 @@ impl ModelRegistry {
             "added model config"
         );
 
+        // Changed surfaces no longer match the export the recorded hash names.
+        // Clearing it makes the poller re-read the export, so a delta that was
+        // published before a manifest change cannot keep stale surfaces.
+        if surfaces != *snap.adapter_surfaces {
+            snap.adapter_surfaces_hash.clear();
+        }
         snap.adapter_surfaces = Arc::new(surfaces);
         self.snapshot.store(Arc::new(snap));
 
@@ -6779,6 +6785,52 @@ adapters:
         assert!(registry.get_model_info("test/model").is_some());
         assert!(registry.get_model_info("test/other").is_none());
         assert_eq!(registry.model_aliases().len(), 1);
+    }
+
+    /// A delta whose surfaces differ from the installed ones clears the hash
+    /// recorded with the last export, so the poller re-reads the export.
+    #[test]
+    fn a_delta_that_changes_the_installed_surfaces_clears_the_export_hash() {
+        let decider = "sie_server.adapters.gliner2.decide:GLiNER2DecideAdapter";
+        let temp = TempDir::new().unwrap();
+        let registry = ModelRegistry::new(temp.path(), temp.path(), false);
+        let stamps = AdapterSurfaces::from([(decider.to_string(), vec!["decisions".to_string()])]);
+        registry
+            .replace_authoritative_surface_if_current(
+                &registry.capture_generation(),
+                vec![BundleInfo {
+                    name: "default".into(),
+                    priority: 10,
+                    adapters: vec!["sie_server.adapters.gliner2.decide".into()],
+                    engine: DEFAULT_ENGINE.into(),
+                }],
+                vec![ModelConfig {
+                    name: "test/decider".to_string(),
+                    ..cfg_for_test_model(decider, 4096)
+                }],
+                AuthoritativeHashes {
+                    adapter_surfaces: "export-hash".into(),
+                    ..AuthoritativeHashes::default()
+                },
+                HashMap::new(),
+                stamps.clone(),
+            )
+            .unwrap();
+        let delta = |name: &str| ModelConfig {
+            name: name.to_string(),
+            ..cfg_for_test_model(decider, 4096)
+        };
+
+        registry
+            .add_model_config_with_surfaces(delta("test/same"), Some(stamps))
+            .unwrap();
+        assert_eq!(registry.adapter_surfaces_hash(), "export-hash");
+
+        registry
+            .add_model_config_with_surfaces(delta("test/stale"), Some(AdapterSurfaces::new()))
+            .unwrap();
+        assert!(!registry.adapter_answers(decider, SURFACE_DECISIONS));
+        assert_eq!(registry.adapter_surfaces_hash(), "");
     }
 
     /// A standalone gateway reads the adapter surfaces manifest beside the
