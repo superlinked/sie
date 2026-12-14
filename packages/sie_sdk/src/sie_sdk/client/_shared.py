@@ -15,7 +15,7 @@ from email.utils import parsedate_to_datetime
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from typing import Any, NoReturn, Protocol, cast
-from urllib.parse import parse_qsl, urljoin, urlsplit
+from urllib.parse import SplitResult, parse_qsl, urljoin, urlsplit
 
 import numpy as np
 from msgpack.exceptions import UnpackException
@@ -114,11 +114,13 @@ def has_control_character(value: str) -> bool:
     return any(ord(char) < 0x20 and char != "\t" for char in value) or "\x7f" in value
 
 
-_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
+# C0 and C1 control characters, and the Unicode line and paragraph separators,
+# which some log viewers and terminals also treat as a line break.
+_CONTROL_CHARACTERS = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 
 def safe_label(value: str) -> str:
-    """``value`` without control characters, for a caller-supplied name in a message."""
+    """``value`` without control characters, for a caller- or server-supplied name in a message or log line."""
     return _CONTROL_CHARACTERS.sub("", value)
 
 
@@ -128,6 +130,9 @@ def url_origin_for_message(url: str) -> str:
     Userinfo, path, query and fragment never appear, and control characters
     are removed. A value without ``//``, such as ``admin:secret@host:8080``,
     has no host and shows nothing, because its "scheme" may be a user name.
+    A value with ``@`` after its host, such as ``https://admin:12345/x@host``
+    (a password with an unencoded ``/``), shows nothing either, because its
+    "host" and "port" may be part of the userinfo.
     """
     try:
         parts = urlsplit(url)
@@ -135,12 +140,17 @@ def url_origin_for_message(url: str) -> str:
         port = parts.port
     except ValueError:
         return ""
-    if not parts.scheme or not host:
+    if not parts.scheme or not host or _has_at_after_host(parts):
         return ""
     if ":" in host:
         host = f"[{host}]"
     netloc = host if port is None else f"{host}:{port}"
     return safe_label(f"{parts.scheme}://{netloc}")
+
+
+def _has_at_after_host(parts: SplitResult) -> bool:
+    """Whether ``@`` appears in the path, query or fragment, so the host may be userinfo."""
+    return "@" in parts.path or "@" in parts.query or "@" in parts.fragment
 
 
 def _http_origin(url: str) -> tuple[str, str, int] | None:
@@ -177,19 +187,21 @@ def validate_base_url(base_url: str) -> None:
     out-of-range port (``"http://host:notaport"``, ``"http://host:99999"``)
     likewise fails here rather than at request time.
     """
-    parts = urlsplit(base_url)
     shown = url_origin_for_message(base_url)
     msg = (
         "base_url must be an absolute http:// or https:// URL with a host "
-        f"(e.g. 'http://localhost:8080'), got {f'{shown!r}' if shown else 'a value without a host'}"
+        f"(e.g. 'http://localhost:8080'), got {f'{shown!r}' if shown else 'a value that is not shown'}"
     )
-    if parts.scheme not in {"http", "https"} or not parts.hostname:
-        raise ValueError(msg)
     try:
+        parts = urlsplit(base_url)
         # ``urlsplit`` validates the port lazily, on access.
         _ = parts.port
-    except ValueError as exc:
-        raise ValueError(msg) from exc
+    except ValueError:
+        # The parser's own message quotes the netloc, userinfo included, so it
+        # is neither shown nor chained.
+        raise ValueError(msg) from None
+    if parts.scheme not in {"http", "https"} or not parts.hostname or _has_at_after_host(parts):
+        raise ValueError(msg)
 
 
 SIE_BASE_URL_ENV = "SIE_BASE_URL"
@@ -273,11 +285,10 @@ def url_origin_for_logging(url: str) -> str:
     a ``base_url`` carrying embedded credentials or a token query parameter
     never reaches a log line. The value is
     for logging only — callers still issue requests against the real URL.
+    See :func:`url_origin_for_message`. A value without a host that can be
+    shown is logged as ``<URL not shown>``.
     """
-    parts = urlsplit(url)
-    host = parts.hostname or ""
-    netloc = f"{host}:{parts.port}" if parts.port is not None else host
-    return f"{parts.scheme}://{netloc}" if parts.scheme else netloc
+    return url_origin_for_message(url) or URL_NOT_SHOWN
 
 
 def request_matches_base_url_origin(base_url: str, request_url: str) -> bool:
@@ -876,6 +887,7 @@ def read_timeout_message(error: BaseException, method: str, base_url: str, path:
 
 
 PAYLOAD_REF_TARGET = "<payload ref>"
+URL_NOT_SHOWN = "<URL not shown>"
 
 
 def transport_failure_message(

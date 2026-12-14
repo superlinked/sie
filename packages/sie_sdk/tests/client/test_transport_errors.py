@@ -7,6 +7,7 @@ import asyncio
 import logging
 import socket
 import threading
+import traceback
 from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,7 @@ import sie_sdk.client
 import sie_sdk.client.async_
 import sie_sdk.client.sync
 from sie_sdk import SIEAsyncClient, SIEClient
-from sie_sdk.client._shared import transport_failure_message
+from sie_sdk.client._shared import safe_label, transport_failure_message
 from sie_sdk.client.errors import SIEConnectionError, SIEError
 
 BASE = "http://gateway.test"
@@ -175,9 +176,20 @@ def test_an_environment_api_key_with_a_control_character_fails_construction(
     [
         ("ftp://u:p@gateway.test/", "got 'ftp://gateway.test'"),
         ("htps://gateway.test/v1?token=fake-token-value", "got 'htps://gateway.test'"),
+        ("htps://gateway.test/?api_key=fake-key-value", "got 'htps://gateway.test'"),
+        ("ftp://gateway.test/#fake-fragment", "got 'ftp://gateway.test'"),
+        ("ftp://u%3Afake:s%40cret@gateway.test/", "got 'ftp://gateway.test'"),
+        ("ftp://[::1]:2121/", "got 'ftp://[::1]:2121'"),
         ("ftp://gateway.test\r\nforged:21/", "got 'ftp://gateway.testforged:21'"),
-        ("admin:fake-secret@localhost:8080", "got a value without a host"),
-        ("u:p@gateway.test/?token=fake-token-value", "got a value without a host"),
+        ("admin:fake-secret@localhost:8080", "got a value that is not shown"),
+        ("u:p@gateway.test/?token=fake-token-value", "got a value that is not shown"),
+        # The host and port are part of a password with an unencoded "/".
+        ("https://admin:12345/fake@gateway.test", "got a value that is not shown"),
+        ("https://u:fake-pa/ss@gateway.test", "got a value that is not shown"),
+        # urlsplit refuses a netloc that NFKC normalization changes, and quotes it.
+        ("https://u:fake\uff20secret@gateway.test/", "got a value that is not shown"),
+        ("https://u:fake\u2100secret@gateway.test/", "got a value that is not shown"),
+        ("http://[::1/fake", "got a value that is not shown"),
     ],
 )
 @pytest.mark.parametrize("client_class", [SIEClient, SIEAsyncClient])
@@ -188,8 +200,18 @@ def test_a_rejected_base_url_shows_only_its_scheme_host_and_port(
         client_class(base_url, api_key="")
     message = str(raised.value)
     assert message.endswith(shown)
-    for secret in ("u:p", "admin", "fake-secret", "token", "\r", "\n"):
-        assert secret not in message
+    # Nothing is chained, so a printed traceback shows no parser text either.
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None or raised.value.__suppress_context__
+    printed = "".join(traceback.format_exception(raised.value))
+    assert "\r" not in message
+    assert "\n" not in message
+    for secret in ("u:p", "u%3A", "admin", "12345", "fake", "token"):
+        assert secret not in printed
+
+
+def test_a_label_loses_c0_c1_and_unicode_line_separators() -> None:
+    assert safe_label("p\r\n\x1b\x7f\x85\x9b\u2028\u2029forged") == "pforged"
 
 
 def _assert_credentials_absent(error: BaseException) -> None:
@@ -328,6 +350,8 @@ async def test_async_control_characters_in_a_pool_name_do_not_reach_a_log_line(
         (CREDENTIALED_BASE, "/v1/models/m\x1b[2J", "GET https://gateway.test/v1/models/m[2J"),
         (BASE, "/v1/files?purpose=batch", "GET http://gateway.test/v1/files"),
         (BASE, "wss://u:p@other.test:8443/v1/ws?token=x", "GET wss://other.test:8443/v1/ws"),
+        (BASE, "wss://[::1]:8443/v1/ws#fragment", "GET wss://[::1]:8443/v1/ws"),
+        (BASE, "wss://other\x1b.test/v1/ws", "GET wss://other.test/v1/ws"),
         (BASE, None, "GET <payload ref>"),
     ],
 )
