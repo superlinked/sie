@@ -23,23 +23,15 @@ from typing import Any
 
 import torch
 from sentence_transformers import CrossEncoder
-from sentence_transformers.cross_encoder.modules.logit_score import LogitScore
 
 from sie_server.adapters._base_adapter import BaseAdapter
 from sie_server.adapters._sentence_transformer_trust import load_sentence_transformer
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._types import ERR_NOT_LOADED, ERR_REQUIRES_TEXT, AttnImplementation, ComputePrecision
 from sie_server.adapters.cross_encoder._cpu_alignment import normalize_bert_cpu_storage
+from sie_server.adapters.cross_encoder.scoring import causal_score_activation, check_causal_scorer
 from sie_server.core.inference_output import ScoreOutput
 from sie_server.types.inputs import Item
-
-# The activation over a causal reranker's ``yes - no`` logit difference that
-# gives the score the flash adapter's ``score_mode`` gives on CUDA.
-# sigmoid(yes - no) is softmax([no, yes])[yes], the ``log_softmax`` score.
-_CAUSAL_SCORE_ACTIVATIONS: dict[str, type[torch.nn.Module]] = {
-    "logit_diff": torch.nn.Identity,
-    "log_softmax": torch.nn.Sigmoid,
-}
 
 
 class CrossEncoderAdapter(BaseAdapter):
@@ -104,12 +96,7 @@ class CrossEncoderAdapter(BaseAdapter):
         self._compute_precision = compute_precision
         self._attn_implementation = attn_implementation
         self._revision = revision
-        self._activation_fn: torch.nn.Module | None = None
-        if score_mode is not None:
-            if score_mode not in _CAUSAL_SCORE_ACTIVATIONS:
-                msg = f"CrossEncoderAdapter score_mode must be one of {sorted(_CAUSAL_SCORE_ACTIVATIONS)}, got {score_mode!r}"
-                raise ValueError(msg)
-            self._activation_fn = _CAUSAL_SCORE_ACTIVATIONS[score_mode]()
+        self._activation_fn = causal_score_activation(score_mode) if score_mode is not None else None
 
         self._model: CrossEncoder | None = None
         self._device: str | None = None
@@ -159,10 +146,7 @@ class CrossEncoderAdapter(BaseAdapter):
             **({"activation_fn": self._activation_fn} if self._activation_fn is not None else {}),
         )
         if self._activation_fn is not None:
-            scorer = model[-1]
-            if not isinstance(scorer, LogitScore) or scorer.false_token_id is None:
-                msg = "A score_mode needs a checkpoint that ends in a LogitScore module over a yes and a no token"
-                raise ValueError(msg)
+            check_causal_scorer(model)
 
         if sys.platform == "darwin" and device.split(":", 1)[0] == "cpu" and platform.machine() == "arm64":
             # This platform-specific compatibility path must run before a model
