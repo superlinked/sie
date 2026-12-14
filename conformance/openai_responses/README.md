@@ -225,7 +225,8 @@ carries `type`, equal to the event name, and `sequence_number`, counting from
 6. A chat error chunk after the stream opened becomes `response.failed` with
    `status: "failed"`, `error: {"code", "message"}` from the chat error, the
    items completed so far as `output` (an item still open is left out) and
-   `usage: null`, and the stream ends.
+   `usage: null`, and the stream ends. A chat error that carries `sie_code`
+   keeps it on the error.
 7. A chat stream that ends without a finish reason fails the same way with
    `error: {"code": "server_error", "message": "the generation stream ended without a finish reason"}`,
    and one that breaks with

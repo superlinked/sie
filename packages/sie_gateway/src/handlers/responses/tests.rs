@@ -716,6 +716,40 @@ fn tool_call_deltas_the_translation_cannot_place_fail_the_response() {
 }
 
 #[test]
+fn a_streamed_chat_error_fails_the_response_with_its_codes() {
+    // The chat error chunks the chat stream sends for a worker refusal: an
+    // input over the context window, an output over the cap, and a code the
+    // compatible route keeps (no `sie_code`).
+    let cases = [
+        (
+            json!({"message": "prompt too long", "type": "invalid_request_error", "param": null, "code": "context_length_exceeded", "sie_code": "context_exceeded"}),
+            json!({"code": "context_length_exceeded", "message": "prompt too long", "sie_code": "context_exceeded"}),
+        ),
+        (
+            json!({"message": "max_new_tokens (9) exceeds model cap (8)", "type": "invalid_request_error", "param": "max_tokens", "code": "invalid_request", "sie_code": "context_exceeded"}),
+            json!({"code": "invalid_request", "message": "max_new_tokens (9) exceeds model cap (8)", "sie_code": "context_exceeded"}),
+        ),
+        (
+            json!({"message": "busy", "type": "server_error", "param": null, "code": "RESOURCE_EXHAUSTED"}),
+            json!({"code": "RESOURCE_EXHAUSTED", "message": "busy"}),
+        ),
+    ];
+    for (error, expected) in cases {
+        let mut machine = StreamMachine::new(plain_shell());
+        let mut events = machine.start();
+        let chunk = json!({
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": null}],
+            "error": error,
+        });
+        events.extend(machine.on_data(&chunk.to_string()));
+        let terminal = events.last().unwrap();
+        assert_eq!(terminal.name, "response.failed", "{expected}");
+        assert_eq!(terminal.data["response"]["error"], expected);
+    }
+}
+
+#[test]
 fn a_closed_call_delta_without_arguments_is_ignored() {
     let events = run_steps(&[
         Step::ToolStart(0, "f"),

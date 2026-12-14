@@ -730,13 +730,15 @@ class _MessagesInput:
 class _ValidationError:
     """Validation outcome for a generate work item.
 
-    Carries a wire-stable terminal-chunk ``code`` and the human-readable
-    message that the caller propagates to the gateway via
+    Carries a wire-stable terminal-chunk ``code``, the human-readable
+    message and, when the refusal is about one request field, that field's
+    name. The caller propagates all three to the gateway via
     :meth:`_publish_terminal_error`.
     """
 
     code: str
     message: str
+    param: str | None = None
 
 
 @dataclass
@@ -1963,6 +1965,7 @@ class StreamingProcessor:
                 seq=0,
                 code=validation.code,
                 message=validation.message,
+                param=validation.param,
                 msg=msg,
             )
             return
@@ -2165,6 +2168,7 @@ class StreamingProcessor:
                     seq=0,
                     code=rendered_for_count.code,
                     message=rendered_for_count.message,
+                    param=rendered_for_count.param,
                     msg=msg,
                 )
                 return
@@ -2185,6 +2189,7 @@ class StreamingProcessor:
                         seq=0,
                         code=imageless.code,
                         message=imageless.message,
+                        param=imageless.param,
                         msg=msg,
                     )
                     return
@@ -2218,6 +2223,7 @@ class StreamingProcessor:
                         seq=0,
                         code=video_error.code,
                         message=video_error.message,
+                        param=video_error.param,
                         msg=msg,
                     )
                     return
@@ -2259,6 +2265,7 @@ class StreamingProcessor:
                     seq=0,
                     code=rendered.code,
                     message=rendered.message,
+                    param=rendered.param,
                     msg=msg,
                 )
                 return
@@ -2309,6 +2316,7 @@ class StreamingProcessor:
                 seq=0,
                 code=ctx_error.code,
                 message=ctx_error.message,
+                param=ctx_error.param,
                 msg=msg,
             )
             return
@@ -2342,6 +2350,7 @@ class StreamingProcessor:
                     seq=0,
                     code=counted.code,
                     message=counted.message,
+                    param=counted.param,
                     msg=msg,
                 )
                 return
@@ -3451,9 +3460,13 @@ class StreamingProcessor:
         generate_task = config.tasks.generate if config is not None else None
         max_output_tokens = getattr(generate_task, "max_output_tokens", None)
         if isinstance(max_output_tokens, int) and max_new_tokens > max_output_tokens:
+            # The parameter tells the output cap apart from an input over the
+            # context window, which shares the code. The HTTP route names it
+            # the same way.
             return _ValidationError(
                 code="context_exceeded",
                 message=f"max_new_tokens ({max_new_tokens}) exceeds model cap ({max_output_tokens})",
+                param="max_new_tokens",
             )
 
         has_prompt = "prompt" in params

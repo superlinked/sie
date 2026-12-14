@@ -550,9 +550,17 @@ pub(crate) fn client_safe_worker_error_param<'a>(
         {
             Some(param)
         }
+        (openai_code::CONTEXT_EXCEEDED, Some(WORKER_OUTPUT_CAP_PARAM)) => {
+            Some(WORKER_OUTPUT_CAP_PARAM)
+        }
         _ => None,
     }
 }
+
+/// The parameter a worker names with `context_exceeded` when the requested
+/// output is over the model's output cap. Without it, `context_exceeded` is
+/// an input over the context window.
+pub(crate) const WORKER_OUTPUT_CAP_PARAM: &str = "max_new_tokens";
 
 /// Public generation fields that an adapter may reject through
 /// `GenerationUnsupportedFieldError`, plus the response-mode `stream` flag
@@ -1751,6 +1759,13 @@ mod tests {
             ("unsupported_field", "top_k", public_message, Some("top_k")),
             ("unsupported_field", secret_param, public_message, None),
             ("invalid_request", "top_k", public_message, None),
+            (
+                "context_exceeded",
+                "max_new_tokens",
+                public_message,
+                Some("max_new_tokens"),
+            ),
+            ("context_exceeded", secret_param, public_message, None),
             (
                 "inference_error",
                 secret_param,

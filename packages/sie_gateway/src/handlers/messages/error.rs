@@ -140,9 +140,6 @@ pub(crate) fn translate_error_body(
         .and_then(|value| value.get("code"))
         .and_then(Value::as_str)
         .map(str::to_string);
-    let inner_type = inner
-        .and_then(|value| value.get("type"))
-        .and_then(Value::as_str);
     let param = inner
         .and_then(|value| value.get("param"))
         .and_then(Value::as_str);
@@ -175,8 +172,13 @@ pub(crate) fn translate_error_body(
             code,
         );
     }
-    let too_long = matches!(code.as_deref(), Some("context_exceeded" | "INPUT_TOO_LONG"))
-        || inner_type == Some("context_length_exceeded");
+    // The chat route sends OpenAI's code for a prompt over the context window
+    // and keeps the SIE code in `X-SIE-Error-Code`. A native answer has the
+    // SIE code in its body.
+    let too_long = matches!(
+        code.as_deref(),
+        Some("context_length_exceeded" | "context_exceeded" | "INPUT_TOO_LONG")
+    );
     if too_long {
         let message = match prompt_size(&message) {
             Some((tokens, limit)) => {

@@ -956,7 +956,14 @@ PING = Event("ping", {"type": "ping"})
 
 def _status_for_code(code: str) -> int:
     """The HTTP status a mid-stream chat error code stands for, which decides the Anthropic error type."""
-    if code in ("invalid_request", "unsupported_field", "context_exceeded", "INPUT_TOO_LONG", "grammar_invalid"):
+    if code in (
+        "invalid_request",
+        "unsupported_field",
+        "context_length_exceeded",
+        "context_exceeded",
+        "INPUT_TOO_LONG",
+        "grammar_invalid",
+    ):
         return 400
     if code == "PAYLOAD_TOO_LARGE":
         return 413
@@ -1313,7 +1320,6 @@ def translate_error_body(status: int, body: Any, context: ErrorContext) -> tuple
     if inner is None and isinstance(body.get("detail"), dict):
         inner = body["detail"]
     code = inner.get("code") if inner is not None and isinstance(inner.get("code"), str) else None
-    inner_type = inner.get("type") if inner is not None else None
     param = inner.get("param") if inner is not None and isinstance(inner.get("param"), str) else None
     message: str | None = None
     if inner is not None and isinstance(inner.get("message"), str):
@@ -1336,7 +1342,8 @@ def translate_error_body(status: int, body: Any, context: ErrorContext) -> tuple
             f"max_tokens: {requested} > {limit}, which is the maximum allowed number of output tokens for this model",
             code,
         )
-    if code in ("context_exceeded", "INPUT_TOO_LONG") or inner_type == "context_length_exceeded":
+    # OpenAI's code for a prompt over the context window, as the gateway's chat route sends it, or a SIE code.
+    if code in ("context_length_exceeded", "context_exceeded", "INPUT_TOO_LONG"):
         size = _prompt_size(message)
         if size is None:
             return error_type, "prompt is too long", code

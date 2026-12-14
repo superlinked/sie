@@ -812,7 +812,11 @@ mod tests {
             assert_eq!(response.headers()["x-sie-error-code"], code);
             let error = error(response, StatusCode::BAD_REQUEST).await;
             assert_eq!(error["type"], "invalid_request_error");
-            assert_eq!(error["code"], "invalid_request");
+            let openai_code = match code {
+                "INPUT_TOO_LONG" => "context_length_exceeded",
+                _ => "invalid_request",
+            };
+            assert_eq!(error["code"], openai_code);
             assert_eq!(error["param"], param);
             assert_eq!(error["message"], message);
         }

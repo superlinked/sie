@@ -1494,9 +1494,12 @@ mod tests {
                 "INVALID_INPUT",
             ),
             (
-                json(
-                    StatusCode::BAD_REQUEST,
-                    json!({"error": {"code": "INPUT_TOO_LONG", "type": "context_length_exceeded"}}),
+                with_header(
+                    json(
+                        StatusCode::BAD_REQUEST,
+                        json!({"error": {"code": "context_length_exceeded", "type": "invalid_request_error"}}),
+                    ),
+                    "INPUT_TOO_LONG",
                 ),
                 "INPUT_TOO_LONG",
             ),

@@ -84,7 +84,9 @@ fn zero_usage() -> Value {
 /// gateway itself writes on the stream.
 fn status_for_code(code: &str) -> u16 {
     match code {
-        "grammar_invalid" => 400,
+        // OpenAI's code for a prompt over the context window, as the chat
+        // stream sends it.
+        "grammar_invalid" | "context_length_exceeded" => 400,
         "provisioning" | "QUEUE_UNAVAILABLE" => 503,
         "first_chunk_timeout"
         | "inter_chunk_timeout"

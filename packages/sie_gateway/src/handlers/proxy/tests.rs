@@ -13606,7 +13606,7 @@ async fn test_build_streaming_error_response_provisioning_is_provisioning() {
         requested_model: "acme/m".to_string(),
         estimate: provisioning_estimate_of(280),
     };
-    let resp = build_streaming_error_response(&err);
+    let resp = build_streaming_error_response(&err, RouteKind::Compatibility);
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(resp.headers().get("retry-after").unwrap(), "280");
     assert_eq!(
@@ -13664,7 +13664,7 @@ async fn test_build_streaming_error_response_rate_limit_returns_429() {
         attempt_id: "att-rl-1".to_string(),
         reason: None,
     };
-    let resp = build_streaming_error_response(&err);
+    let resp = build_streaming_error_response(&err, RouteKind::Compatibility);
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
     // Retry-After header is mandatory on 429 per the OpenAI contract.
     let retry = resp
@@ -13705,7 +13705,7 @@ async fn test_upstream_cap_refusal_returns_429_with_the_workers_wait() {
         attempt_id: "att-cap-1".to_string(),
         reason: Some(UpstreamFailureReason::Busy),
     };
-    let resp = build_streaming_error_response(&err);
+    let resp = build_streaming_error_response(&err, RouteKind::Compatibility);
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(resp.headers().get("retry-after").unwrap(), "9");
     assert_eq!(
@@ -13736,7 +13736,7 @@ async fn test_oversized_generate_payload_worker_error_returns_413() {
         attempt_id: "att-large-1".to_string(),
         reason: None,
     };
-    let response = build_streaming_error_response(&err);
+    let response = build_streaming_error_response(&err, RouteKind::Compatibility);
 
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(
@@ -13763,16 +13763,18 @@ async fn test_an_input_too_long_generation_worker_error_returns_400() {
         attempt_id: "att-too-long-1".to_string(),
         reason: None,
     };
-    let response = build_streaming_error_response(&err);
+    // The native generate route keeps the body it has always sent.
+    let response = build_streaming_error_response(&err, RouteKind::Native);
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert!(response.headers().get("retry-after").is_none());
+    assert!(response.headers().get("x-sie-error-code").is_none());
     let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
         .await
         .unwrap();
     let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["error"]["code"], INPUT_TOO_LONG_ERROR_CODE);
-    assert_eq!(value["error"]["type"], oai_type::CONTEXT_LENGTH_EXCEEDED);
+    assert_eq!(value["error"]["type"], "context_length_exceeded");
     assert_eq!(
         value["error"]["message"],
         "the rendered prompt exceeds the model's input limit"
@@ -13791,7 +13793,7 @@ async fn test_streaming_unsupported_field_preserves_exact_parameter() {
         attempt_id: "att-unsupported-1".to_string(),
         reason: None,
     };
-    let response = build_streaming_error_response(&err);
+    let response = build_streaming_error_response(&err, RouteKind::Compatibility);
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert!(response.headers().get("retry-after").is_none());
@@ -13820,7 +13822,7 @@ async fn test_streaming_cold_start_refusal_is_429_without_retry_after() {
         attempt_id: "att-cold-1".to_string(),
         reason: None,
     };
-    let resp = build_streaming_error_response(&err);
+    let resp = build_streaming_error_response(&err, RouteKind::Compatibility);
 
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(resp.headers().get("retry-after").is_none());
@@ -13848,7 +13850,7 @@ async fn test_streaming_empty_model_output_code_preserved_on_buffered_path() {
         attempt_id: "att-empty-1".to_string(),
         reason: None,
     };
-    let resp = build_streaming_error_response(&err);
+    let resp = build_streaming_error_response(&err, RouteKind::Compatibility);
 
     assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     // Terminal code: never a retry hint.
@@ -13882,7 +13884,7 @@ async fn test_streaming_model_load_failed_uses_terminal_sdk_contract() {
         attempt_id: "att-load-failed-1".to_string(),
         reason: None,
     };
-    let resp = build_streaming_error_response(&err);
+    let resp = build_streaming_error_response(&err, RouteKind::Compatibility);
 
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
     assert_eq!(
@@ -13918,7 +13920,7 @@ async fn test_streaming_unknown_worker_error_fails_closed() {
         attempt_id: "att-unknown-1".to_string(),
         reason: None,
     };
-    let resp = build_streaming_error_response(&err);
+    let resp = build_streaming_error_response(&err, RouteKind::Compatibility);
 
     assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert!(resp.headers().get("retry-after").is_none());
@@ -13949,7 +13951,7 @@ async fn test_buffered_worker_inference_error_sanitizes_untrusted_message() {
         reason: None,
     };
 
-    let response = build_streaming_error_response(&err);
+    let response = build_streaming_error_response(&err, RouteKind::Compatibility);
 
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
@@ -13977,7 +13979,7 @@ async fn test_buffered_unknown_worker_error_sanitizes_untrusted_message() {
         reason: None,
     };
 
-    let response = build_streaming_error_response(&err);
+    let response = build_streaming_error_response(&err, RouteKind::Compatibility);
 
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
@@ -14003,7 +14005,7 @@ async fn assert_streaming_worker_error_is_retryable(code: &'static str, retry_af
         attempt_id: "att-retry-1".to_string(),
         reason: None,
     };
-    let resp = build_streaming_error_response(&err);
+    let resp = build_streaming_error_response(&err, RouteKind::Compatibility);
 
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(resp.headers().get("retry-after").unwrap(), retry_after);
@@ -14043,7 +14045,7 @@ async fn test_resource_exhausted_uses_worker_configured_retry_hint() {
         reason: None,
     };
 
-    let response = build_streaming_error_response(&err);
+    let response = build_streaming_error_response(&err, RouteKind::Compatibility);
 
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(response.headers().get("retry-after").unwrap(), "12");
@@ -14071,7 +14073,7 @@ async fn test_model_loading_uses_the_workers_retry_hint() {
             reason: None,
         };
 
-        let response = build_streaming_error_response(&err);
+        let response = build_streaming_error_response(&err, RouteKind::Compatibility);
 
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.headers().get("retry-after").unwrap(), retry_after);

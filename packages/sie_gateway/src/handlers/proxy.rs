@@ -61,7 +61,8 @@ use super::worker_outcome::{
 };
 // Only the child test modules read these through `use super::*`.
 pub(crate) use super::worker_outcome::{
-    worker_error_http_status, worker_error_openai_type, worker_error_retry_after,
+    worker_error_http_status, worker_error_native_type, worker_error_openai_code_and_param,
+    worker_error_openai_type, worker_error_retry_after,
 };
 #[cfg(test)]
 use super::worker_outcome::{LORA_LOADING_RETRY_AFTER, RATE_LIMIT_EXCEEDED_RETRY_AFTER};
@@ -6358,7 +6359,7 @@ pub(crate) async fn run_streaming_generate(
 /// Metrics for these failure paths are emitted inside
 /// :func:`run_streaming_generate` before the typed error returns —
 /// this helper is purely body+headers composition.
-fn build_streaming_error_response(err: &StreamingDriverErr) -> Response {
+fn build_streaming_error_response(err: &StreamingDriverErr, route: RouteKind) -> Response {
     match err {
         StreamingDriverErr::PublishFailed {
             message,
@@ -6441,19 +6442,34 @@ fn build_streaming_error_response(err: &StreamingDriverErr) -> Response {
             }
             let stable_code = client_safe_worker_error_code(code);
             // OpenAI represents oversized request payloads as the canonical
-            // invalid-request discriminator while the SIE code remains on the
-            // response header. This is a compatibility rendering of an
-            // already-classified safe code, not a second worker allowlist.
-            let openai_code = match stable_code {
-                PAYLOAD_TOO_LARGE_ERROR_CODE => oai_code::INVALID_REQUEST,
-                _ => stable_code,
+            // invalid-request discriminator, and an input over the context
+            // window as `context_length_exceeded` on the OpenAI-compatible
+            // routes. The SIE code then remains on the response header. This
+            // is a compatibility rendering of an already-classified safe
+            // code, not a second worker allowlist.
+            let safe_param = client_safe_worker_error_param(code, param.as_deref());
+            let (err_type, openai_code, param) = match (route, stable_code) {
+                (_, PAYLOAD_TOO_LARGE_ERROR_CODE) => (
+                    worker_error_openai_type(stable_code),
+                    oai_code::INVALID_REQUEST,
+                    safe_param,
+                ),
+                (RouteKind::Native, _) => (
+                    worker_error_native_type(stable_code),
+                    stable_code,
+                    safe_param,
+                ),
+                (RouteKind::Compatibility, _) => {
+                    let (openai_code, param) =
+                        worker_error_openai_code_and_param(stable_code, safe_param);
+                    (worker_error_openai_type(stable_code), openai_code, param)
+                }
             };
             let status = worker_error_http_status(stable_code);
-            let err_type = worker_error_openai_type(stable_code);
             let mut body = json_openai_error(
                 client_safe_worker_error_message(code, message, *reason),
                 err_type,
-                client_safe_worker_error_param(code, param.as_deref()),
+                param,
                 openai_code,
             );
             // Surface the SIE-native ``attempt_id`` alongside the
@@ -6500,10 +6516,10 @@ fn build_streaming_error_response(err: &StreamingDriverErr) -> Response {
                     HeaderName::from_static("x-sie-error-code"),
                     HeaderValue::from_static(error_code),
                 );
-            } else if stable_code == PAYLOAD_TOO_LARGE_ERROR_CODE {
+            } else if openai_code != stable_code {
                 resp.headers_mut().insert(
                     HeaderName::from_static("x-sie-error-code"),
-                    HeaderValue::from_static(PAYLOAD_TOO_LARGE_ERROR_CODE),
+                    HeaderValue::from_static(stable_code),
                 );
             }
             resp
@@ -6600,7 +6616,7 @@ async fn queue_mode_streaming_generate(
         wait_elapsed,
     } = match driver {
         Ok(ok) => ok,
-        Err(err) => return build_streaming_error_response(&err),
+        Err(err) => return build_streaming_error_response(&err, route),
     };
     let elapsed = start.elapsed();
 
@@ -10210,7 +10226,7 @@ async fn proxy_chat_inner(
         wait_elapsed,
     } = match driver {
         Ok(ok) => ok,
-        Err(err) => return build_streaming_error_response(&err),
+        Err(err) => return build_streaming_error_response(&err, RouteKind::Compatibility),
     };
     let elapsed = start.elapsed();
 
@@ -10896,7 +10912,7 @@ async fn proxy_completions_inner(state: Arc<AppState>, req: Request) -> Response
         wait_elapsed,
     } = match driver {
         Ok(ok) => ok,
-        Err(err) => return build_streaming_error_response(&err),
+        Err(err) => return build_streaming_error_response(&err, RouteKind::Compatibility),
     };
     let elapsed = start.elapsed();
 

@@ -77,6 +77,9 @@ struct SpeechError {
     message: String,
     param: Option<String>,
     code: &'static str,
+    /// The SIE code for `X-SIE-Error-Code`, when the body carries an OpenAI
+    /// code instead.
+    sie_code: Option<&'static str>,
 }
 
 impl SpeechError {
@@ -86,6 +89,7 @@ impl SpeechError {
             message: message.into(),
             param: param.map(str::to_string),
             code: oai_code::INVALID_REQUEST,
+            sie_code: None,
         }
     }
 
@@ -95,6 +99,7 @@ impl SpeechError {
             message: message.into(),
             param: Some(param.to_string()),
             code: oai_code::UNSUPPORTED_FIELD,
+            sie_code: None,
         }
     }
 
@@ -104,11 +109,24 @@ impl SpeechError {
             message: format!("request body exceeds {MAX_SPEECH_REQUEST_BYTES} bytes"),
             param: None,
             code: oai_code::PAYLOAD_TOO_LARGE,
+            sie_code: None,
+        }
+    }
+
+    /// The model refused the text as longer than its limit. The body has
+    /// OpenAI's code, and `X-SIE-Error-Code` the SIE one.
+    fn too_long(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: message.into(),
+            param: Some("input".to_string()),
+            code: oai_code::CONTEXT_LENGTH_EXCEEDED,
+            sie_code: Some("INPUT_TOO_LONG"),
         }
     }
 
     fn into_response(self) -> Response {
-        (
+        let mut response = (
             self.status,
             Json(json_openai_error(
                 self.message,
@@ -117,7 +135,14 @@ impl SpeechError {
                 self.code,
             )),
         )
-            .into_response()
+            .into_response();
+        if let Some(code) = self.sie_code {
+            response.headers_mut().insert(
+                axum::http::HeaderName::from_static("x-sie-error-code"),
+                HeaderValue::from_static(code),
+            );
+        }
+        response
     }
 }
 
@@ -374,11 +399,10 @@ fn format_speech_response(
             .and_then(Value::as_str)
             .unwrap_or("the model could not synthesize this input");
         // A length refusal is about the input even when its message names an option.
-        let param = if error.get("code").and_then(Value::as_str) == Some("INPUT_TOO_LONG") {
-            "input"
-        } else {
-            refused_option(message, request).unwrap_or("input")
-        };
+        if error.get("code").and_then(Value::as_str) == Some("INPUT_TOO_LONG") {
+            return Err(SpeechOutcome::Refused(SpeechError::too_long(message)));
+        }
+        let param = refused_option(message, request).unwrap_or("input");
         return Err(SpeechOutcome::Refused(SpeechError::invalid(
             Some(param),
             message,
@@ -914,7 +938,11 @@ profiles:
             };
             assert_eq!(error.status, StatusCode::BAD_REQUEST);
             assert_eq!(error.param.as_deref(), Some("input"), "{body}");
+            assert_eq!(error.code, "context_length_exceeded", "{body}");
+            assert_eq!(error.sie_code, Some("INPUT_TOO_LONG"), "{body}");
             assert!(error.message.contains("3000"));
+            let response = error.into_response();
+            assert_eq!(response.headers()["x-sie-error-code"], "INPUT_TOO_LONG");
         }
     }
 
@@ -1013,9 +1041,17 @@ profiles:
                 .extend(fields.as_object().unwrap().clone());
             let response = post(&gateway, body).await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{message}");
+            // A length refusal has OpenAI's code in the body. The SIE code is
+            // in the header.
+            let openai_code = match code {
+                "INPUT_TOO_LONG" => "context_length_exceeded",
+                _ => "invalid_request",
+            };
+            assert_eq!(response.headers()["x-sie-error-code"], code, "{message}");
             let body = to_bytes(response.into_body(), 8192).await.unwrap();
             let body: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(body["error"]["type"], "invalid_request_error", "{message}");
+            assert_eq!(body["error"]["code"], openai_code, "{message}");
             assert_eq!(body["error"]["message"], message);
             assert_eq!(body["error"]["param"].as_str(), param, "{message}");
             assert_eq!(gateway.dispatcher.dispatched().len(), 1);

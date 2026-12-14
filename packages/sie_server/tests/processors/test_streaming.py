@@ -1448,9 +1448,12 @@ async def test_worker_enforces_resolved_output_cap_before_context_check(
 
     terminal = _decode_chunks(nc)[-1]
     if should_reject:
+        # The parameter tells the output cap apart from an input over the
+        # context window, which shares the code.
         assert terminal["error"] == {
             "code": "context_exceeded",
             "message": "max_new_tokens (9) exceeds model cap (8)",
+            "param": "max_new_tokens",
         }
         assert adapter.close_calls == 0
         get_tokenizer.assert_not_awaited()

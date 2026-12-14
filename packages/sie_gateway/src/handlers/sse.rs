@@ -63,7 +63,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, info, warn};
 
 use crate::handlers::serving_disclosure::UnansweredBeforeDeadline;
-use crate::handlers::worker_outcome::{map_chat_finish_reason, worker_error_openai_type};
+use crate::handlers::worker_outcome::{
+    map_chat_finish_reason, worker_error_openai_code_and_param, worker_error_openai_type,
+};
 use crate::observability::metrics as telemetry;
 use crate::queue::dispatch::{PendingDispatchKind, WorkDispatcher};
 use crate::queue::publisher;
@@ -1691,15 +1693,28 @@ fn build_generate_chunk_event(chunk: &ChunkEnvelope, terminal_extras: &[(String,
     body
 }
 
+/// A worker error as a stream chunk carries it. An OpenAI-compatible chunk
+/// (`include_openai_type`) has OpenAI's type and, for an input over the
+/// context window or the output cap, OpenAI's code and parameter, with the
+/// SIE code as `sie_code`. The SIE-native chunk keeps the SIE code and the
+/// worker's parameter.
 fn worker_error_value(error: &ChunkError, include_openai_type: bool) -> Value {
     let code = error.client_safe_code();
     let mut object = serde_json::Map::new();
     object.insert("message".to_string(), json!(error.client_safe_message()));
-    if include_openai_type {
+    let (sent_code, param) = if include_openai_type {
         object.insert("type".to_string(), json!(worker_error_openai_type(code)));
+        worker_error_openai_code_and_param(code, error.client_safe_param())
+    } else {
+        (code, error.client_safe_param())
+    };
+    object.insert("param".to_string(), json!(param));
+    object.insert("code".to_string(), json!(sent_code));
+    // A stream has no `X-SIE-Error-Code` header to keep the SIE code when the
+    // OpenAI code replaces it, so it travels in the error object.
+    if sent_code != code {
+        object.insert("sie_code".to_string(), json!(code));
     }
-    object.insert("param".to_string(), json!(error.client_safe_param()));
-    object.insert("code".to_string(), json!(code));
     if let Some(retry_after_s) = error.validated_retry_after_s() {
         object.insert("retry_after_s".to_string(), json!(retry_after_s));
     }
@@ -3054,7 +3069,7 @@ mod tests {
         for (code, streamed_type) in [
             ("inference_error", "server_error"),
             ("grammar_compile_failed", "server_error"),
-            ("INPUT_TOO_LONG", "context_length_exceeded"),
+            ("INPUT_TOO_LONG", "invalid_request_error"),
             ("MODEL_LOADING", "server_error"),
             ("MODEL_OUTPUT_PARSE_ERROR", "server_error"),
             ("RESOURCE_EXHAUSTED", "server_error"),
@@ -3063,7 +3078,7 @@ mod tests {
             ("MODEL_LOAD_FAILED", "server_error"),
             ("PAYLOAD_TOO_LARGE", "invalid_request_error"),
             ("cancelled", "server_error"),
-            ("context_exceeded", "context_length_exceeded"),
+            ("context_exceeded", "invalid_request_error"),
             ("empty_model_output", "server_error"),
             ("invalid_guard_verdict", "server_error"),
             ("grammar_invalid", "server_error"),
@@ -3085,17 +3100,103 @@ mod tests {
             assert_eq!(chunk.error.as_ref().unwrap().client_safe_code(), code);
             assert_eq!(worker_error_openai_type(code), streamed_type, "{code}");
 
+            // The OpenAI-compatible chunks send OpenAI's code for an input
+            // over the context window. The native chunk keeps the SIE code.
+            let streamed_code = match code {
+                "INPUT_TOO_LONG" | "context_exceeded" => "context_length_exceeded",
+                code => code,
+            };
             let chat = build_chat_chunk_event("chatcmpl-1", 0, "m", &chunk, false, false);
             assert_eq!(chat["error"]["type"], streamed_type, "chat {code}");
-            assert_eq!(chat["error"]["code"], code, "chat {code}");
+            assert_eq!(chat["error"]["code"], streamed_code, "chat {code}");
             let completion = build_text_completion_chunk_event("cmpl-1", 0, "m", &chunk);
             assert_eq!(
                 completion["error"]["type"], streamed_type,
                 "completion {code}"
             );
+            assert_eq!(
+                completion["error"]["code"], streamed_code,
+                "completion {code}"
+            );
             let generate = build_generate_chunk_event(&chunk, &[]);
             assert!(generate["error"].get("type").is_none(), "generate {code}");
             assert_eq!(generate["error"]["code"], code, "generate {code}");
+        }
+    }
+
+    /// A worker's output-cap refusal is `context_exceeded` with the parameter
+    /// `max_new_tokens`. The OpenAI-compatible chunks send it as an invalid
+    /// request on `max_tokens`, not as an input over the context window. The
+    /// native chunk keeps the SIE code and the worker's parameter.
+    #[test]
+    fn test_streamed_output_cap_is_an_invalid_request_on_max_tokens() {
+        let mut chunk = _terminal_chunk("error", None);
+        chunk.error = Some(ChunkError {
+            code: "context_exceeded".to_string(),
+            message: "max_new_tokens (9) exceeds model cap (8)".to_string(),
+            param: Some("max_new_tokens".to_string()),
+            retry_after_s: None,
+            reason: None,
+        });
+        let chat = build_chat_chunk_event("chatcmpl-1", 0, "m", &chunk, false, false);
+        let completion = build_text_completion_chunk_event("cmpl-1", 0, "m", &chunk);
+        for (route, value) in [("chat", &chat), ("completion", &completion)] {
+            assert_eq!(value["error"]["type"], "invalid_request_error", "{route}");
+            assert_eq!(value["error"]["code"], "invalid_request", "{route}");
+            assert_eq!(value["error"]["param"], "max_tokens", "{route}");
+        }
+        let generate = build_generate_chunk_event(&chunk, &[]);
+        assert_eq!(generate["error"]["code"], "context_exceeded");
+        assert_eq!(generate["error"]["param"], "max_new_tokens");
+    }
+
+    #[test]
+    fn test_streamed_compat_errors_carry_the_sie_code_when_the_code_changes() {
+        // (worker code, worker param, OpenAI `code`, `sie_code` on the
+        // OpenAI-compatible chunks). The native chunk never carries one.
+        let rows: [(&str, Option<&str>, &str, Option<&str>); 5] = [
+            (
+                "context_exceeded",
+                None,
+                "context_length_exceeded",
+                Some("context_exceeded"),
+            ),
+            (
+                "INPUT_TOO_LONG",
+                None,
+                "context_length_exceeded",
+                Some("INPUT_TOO_LONG"),
+            ),
+            (
+                "context_exceeded",
+                Some("max_new_tokens"),
+                "invalid_request",
+                Some("context_exceeded"),
+            ),
+            ("RESOURCE_EXHAUSTED", None, "RESOURCE_EXHAUSTED", None),
+            ("a private worker code", None, "inference_error", None),
+        ];
+        for (code, param, openai_code, sie_code) in rows {
+            let mut chunk = _terminal_chunk("error", None);
+            chunk.error = Some(ChunkError {
+                code: code.to_string(),
+                message: "refused".to_string(),
+                param: param.map(str::to_string),
+                retry_after_s: None,
+                reason: None,
+            });
+            let chat = build_chat_chunk_event("chatcmpl-1", 0, "m", &chunk, false, false);
+            let completion = build_text_completion_chunk_event("cmpl-1", 0, "m", &chunk);
+            for (route, value) in [("chat", &chat), ("completion", &completion)] {
+                assert_eq!(value["error"]["code"], openai_code, "{route} {code}");
+                assert_eq!(
+                    value["error"].get("sie_code").and_then(Value::as_str),
+                    sie_code,
+                    "{route} {code}"
+                );
+            }
+            let generate = build_generate_chunk_event(&chunk, &[]);
+            assert_eq!(generate["error"].get("sie_code"), None, "generate {code}");
         }
     }
 

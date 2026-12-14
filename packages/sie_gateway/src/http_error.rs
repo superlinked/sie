@@ -164,7 +164,6 @@ pub fn json_detail_merge(
 pub mod openai_type {
     pub const INVALID_REQUEST: &str = "invalid_request_error";
     pub const MODEL_NOT_FOUND: &str = "model_not_found";
-    pub const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
     /// OpenAI's rate-limit type. Surfaced by the chat handler when the
     /// gateway returns 429 — currently emitted when a NAKed request
     /// also fails to republish to the pool (KV budget exhausted across
@@ -183,6 +182,8 @@ pub mod openai_code {
     pub const PAYLOAD_TOO_LARGE: &str = "payload_too_large";
     pub const MODEL_NOT_FOUND: &str = "model_not_found";
     pub const CONTEXT_EXCEEDED: &str = "context_exceeded";
+    /// OpenAI's code for an input over the model's context window.
+    pub const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
     pub const TRANSPORT_FAILURE: &str = "transport_failure";
     pub const CANCELLED: &str = "cancelled";
     pub const INVALID_REQUEST: &str = "invalid_request";
@@ -248,9 +249,13 @@ pub fn json_openai_error(
 pub fn openai_error_from_detail_code(code: &str) -> (&'static str, &'static str) {
     match code {
         // 400 / 413 — caller-fixable input problems.
-        "INVALID_REQUEST" | "INVALID_INPUT" | "INPUT_TOO_LONG" => {
+        "INVALID_REQUEST" | "INVALID_INPUT" => {
             (openai_type::INVALID_REQUEST, openai_code::INVALID_REQUEST)
         }
+        "INPUT_TOO_LONG" => (
+            openai_type::INVALID_REQUEST,
+            openai_code::CONTEXT_LENGTH_EXCEEDED,
+        ),
         "PAYLOAD_TOO_LARGE" => (openai_type::INVALID_REQUEST, openai_code::PAYLOAD_TOO_LARGE),
         // 404 — model id not routable.
         "MODEL_NOT_FOUND" => (openai_type::INVALID_REQUEST, openai_code::MODEL_NOT_FOUND),
@@ -559,7 +564,11 @@ mod tests {
                 "invalid_request",
             ),
             ("INVALID_INPUT", "invalid_request_error", "invalid_request"),
-            ("INPUT_TOO_LONG", "invalid_request_error", "invalid_request"),
+            (
+                "INPUT_TOO_LONG",
+                "invalid_request_error",
+                "context_length_exceeded",
+            ),
             (
                 code::PAYLOAD_TOO_LARGE,
                 "invalid_request_error",
