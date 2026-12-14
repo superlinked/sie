@@ -548,3 +548,20 @@ describe("base URL", () => {
     expect(new SIEClient("http://localhost:8080//").getBaseUrl()).toBe("http://localhost:8080");
   });
 });
+
+describe("generate fields", () => {
+  it("together, the generate cases send exactly the fields the gateway and the server accept", () => {
+    const declared = JSON.parse(
+      readFileSync(
+        fileURLToPath(new URL("../../wire-fixtures/generate_request.json", import.meta.url)),
+        "utf8",
+      ),
+    ) as { fields: string[] };
+    const sent = new Set(
+      fixture.cases
+        .filter((testCase) => testCase.request.path.startsWith("/v1/generate/"))
+        .flatMap((testCase) => Object.keys(testCase.request.body as Record<string, unknown>)),
+    );
+    expect([...sent].sort()).toEqual([...declared.fields].sort());
+  });
+});

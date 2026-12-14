@@ -362,3 +362,13 @@ async def test_async_client_sends_the_fixture_request(server: _RecordingServer, 
         else:
             await getattr(client, method)(*args, **kwargs)
     _assert_matches_fixture(case, server.requests)
+
+
+def test_generate_cases_send_exactly_the_accepted_fields() -> None:
+    # generate_request.json declares the fields the gateway and the server accept.
+    # Together the generate cases send each of them, and nothing they refuse.
+    declared = json.loads((Path(__file__).parents[3] / "wire-fixtures" / "generate_request.json").read_text())
+    sent = {
+        key for case in _CASES if case["request"]["path"].startswith("/v1/generate/") for key in case["request"]["body"]
+    }
+    assert sent == set(declared["fields"])
