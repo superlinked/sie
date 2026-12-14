@@ -500,9 +500,10 @@ const TEXT_PROPERTIES = new Set(["message", "stack"]);
 /** Properties of a parsed URL that hold only its origin, without userinfo, path or query. */
 const URL_ORIGIN_PROPERTIES = new Set(["protocol", "host", "hostname", "port", "origin"]);
 /**
- * Calls whose result is only a URL origin, whatever they are given. `safeLabel`
- * is not one: it removes control characters but keeps printable userinfo, a
- * query or an error's text.
+ * Calls whose result is only a URL origin, so a URL given to them is not
+ * flagged. A caught error's text given to them still is. `safeLabel` is not
+ * one: it removes control characters but keeps printable userinfo, a query or
+ * an error's text.
  */
 const ORIGIN_FORMATTERS = new Set(["urlOriginForLogging", "urlOriginForMessage"]);
 
@@ -890,6 +891,9 @@ function leaksIn(
       ts.isIdentifier(expr.expression) &&
       ORIGIN_FORMATTERS.has(expr.expression.text)
     ) {
+      // An origin formatter hides a URL's userinfo, path and query, but a
+      // caught error's text given to it could still come back as a "host".
+      if (expr.arguments.some((arg) => carriesErrorText(arg))) found.add("error message");
       return;
     }
     if (ts.isTypeOfExpression(expr)) return;
@@ -1129,6 +1133,11 @@ describe("source sweep", () => {
       "URL assigned after the declaration",
       'let target = ""; target = `${baseUrl}/v1`; console.warn(target);',
       "raw URL",
+    ],
+    [
+      "origin of a message",
+      "console.warn(`failed for ${urlOriginForLogging(error.message)}`);",
+      "error message",
     ],
   ])("flags a planted %s", (_label, planted, rule) => {
     expect(leaks(planted)).toContain(rule);
