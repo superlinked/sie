@@ -8,6 +8,8 @@ can integrate at that boundary later.
 import os
 from dataclasses import dataclass
 
+from sie_sdk.client._shared import SIE_SERVERLESS_BASE_URL
+
 _DEFAULT_BASE_URL = "http://localhost:8080"
 _DEFAULT_MODEL = "docling"
 # answer_questions model ids: dense encoder and cross-encoder reranker.
@@ -223,10 +225,14 @@ class MCPConfig:
         # to it, so a single-knob setup keeps working while a multi-lane cluster can
         # route each tool to its own lane (docling on l4, generation on rtx6000, ...).
         gpu = os.getenv("SIE_MCP_GPU") or None
+        sie_api_key = os.getenv("SIE_API_KEY") or None
         return cls(
-            # Treat an empty/whitespace override as unset so the client keeps a real URL.
-            sie_base_url=(os.getenv("SIE_BASE_URL") or "").strip() or _DEFAULT_BASE_URL,
-            sie_api_key=os.getenv("SIE_API_KEY") or None,
+            # Treat an empty/whitespace override as unset. Unset, an API key alone
+            # targets SIE Serverless, as the SDK does for a key, and no key keeps the
+            # local cluster default.
+            sie_base_url=(os.getenv("SIE_BASE_URL") or "").strip()
+            or (SIE_SERVERLESS_BASE_URL if sie_api_key else _DEFAULT_BASE_URL),
+            sie_api_key=sie_api_key,
             connector_secrets=secrets,
             # Fail closed: anonymous access is opt-in only. A missing/misnamed secret
             # env var must not silently expose the server-side cluster credential.

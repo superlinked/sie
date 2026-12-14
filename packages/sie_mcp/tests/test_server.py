@@ -16,6 +16,7 @@ from sie_mcp.config import (
 )
 from sie_mcp.server import _client_headers, _lifespan, _page_spans, _resolve_text_input, _transport_security
 from sie_sdk import SIEAsyncClient
+from sie_sdk.client._shared import SIE_SERVERLESS_BASE_URL
 from starlette.testclient import TestClient
 
 
@@ -207,3 +208,24 @@ def test_anonymous_edge_without_allowed_hosts_refuses_a_lan_client(monkeypatch: 
 def test_anonymous_edge_with_allowed_hosts_uses_that_list(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _anonymous_edge_status(monkeypatch, {"Host": "mcp.example.com"}, "mcp.example.com") == 200
     assert _anonymous_edge_status(monkeypatch, {}, "mcp.example.com") == 421
+
+
+@pytest.mark.parametrize(
+    ("api_key", "base_url", "expected"),
+    [
+        ("placeholder", None, SIE_SERVERLESS_BASE_URL),
+        (None, None, "http://localhost:8080"),
+        ("placeholder", "https://gateway.example.com", "https://gateway.example.com"),
+    ],
+)
+async def test_lifespan_client_targets(
+    monkeypatch: pytest.MonkeyPatch, api_key: str | None, base_url: str | None, expected: str
+) -> None:
+    for name, value in (("SIE_API_KEY", api_key), ("SIE_BASE_URL", base_url)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+
+    async with _lifespan(object()) as state:  # type: ignore[arg-type]
+        assert state["client"].base_url == expected

@@ -13,6 +13,7 @@ from sie_mcp.config import (
     DEFAULT_VLOCR_MODEL,
     MCPConfig,
 )
+from sie_sdk.client._shared import SIE_SERVERLESS_BASE_URL
 
 
 def test_vlocr_model_defaults_when_unset(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -148,8 +149,25 @@ def test_blank_model_and_base_url_fall_back(
 ) -> None:
     # An empty value (e.g. ``SIE_MCP_ENCODE_MODEL=`` in a .env file) must not
     # replace the default with "" and send an empty model id to the cluster.
+    monkeypatch.delenv("SIE_API_KEY", raising=False)
     monkeypatch.setenv(env_var, blank)
     assert getattr(MCPConfig.from_env(), field) == default
+
+
+@pytest.mark.parametrize("base_url", [None, "", "   "])
+def test_api_key_without_base_url_targets_sie_serverless(monkeypatch: pytest.MonkeyPatch, base_url: str | None) -> None:
+    monkeypatch.setenv("SIE_API_KEY", "placeholder")
+    if base_url is None:
+        monkeypatch.delenv("SIE_BASE_URL", raising=False)
+    else:
+        monkeypatch.setenv("SIE_BASE_URL", base_url)
+    assert MCPConfig.from_env().sie_base_url == SIE_SERVERLESS_BASE_URL
+
+
+def test_explicit_base_url_wins_over_the_api_key_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SIE_API_KEY", "placeholder")
+    monkeypatch.setenv("SIE_BASE_URL", "https://gateway.example.com")
+    assert MCPConfig.from_env().sie_base_url == "https://gateway.example.com"
 
 
 @pytest.mark.parametrize(("env_var", "field", "_default"), _BLANK_FALLBACK_FIELDS)

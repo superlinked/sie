@@ -73,7 +73,9 @@ There are two different credentials:
 
 The edge also needs `SIE_BASE_URL`, the gateway URL for the SIE cluster. For an
 in-cluster Helm deployment this can be left unset and the chart points at the
-gateway service.
+gateway service. Outside the chart, an unset `SIE_BASE_URL` means SIE Serverless
+when `SIE_API_KEY` is set, as in the SDK, and `http://localhost:8080` when it is
+not.
 
 ## Quick Install For An Existing Hosted Edge
 
