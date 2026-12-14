@@ -14,6 +14,7 @@ from test_verdict import DenseClient
 
 import run
 from run import MeteredClient, load_quality_data, plan_quality, quality_command_line, run_quality
+from score import folder_revision
 
 FOLDER = Path(__file__).resolve().parent / "beir-tiny"
 LOCAL = "http://localhost:8080"
@@ -157,6 +158,35 @@ class TableTest(CompareCase):
         self.assertEqual(table[1], ["org/fast", "-", "-", "-"])
         self.assertNotEqual(table[2][1], "-")
         self.assertIn("invalid: org/fast: readiness request failed", stderr)
+
+    def test_a_pick_without_a_runtime_id_or_model_is_left_out_with_the_reason(self):
+        for missing in ("runtime_id", "model"):
+            fast = {key: value for key, value in RECOMMENDATION["fast"].items() if key != missing}
+            client = CompareClient(recommendation={**RECOMMENDATION, "fast": fast})
+            with self.subTest(missing=missing):
+                code, lines, _, _ = self.compare(client)
+                self.assertIsNone(code)
+                self.assertIn("recommend: fast left out, the answer names no runtime_id or model for it", lines)
+                self.assertEqual([row[0] for row in self.table(lines)[1:]], ["org/best"])
+
+    def test_every_model_records_the_data_loaded_before_the_recommendation(self):
+        client = CompareClient(loaded=("org/fast",))
+        recommend = client.recommend
+
+        def recommend_while_the_folder_changes(task):
+            with (self.folder / "corpus.jsonl").open("a", encoding="utf-8") as corpus:
+                corpus.write('{"_id": "d6", "text": "zeta body"}\n')
+            return recommend(task)
+
+        client.recommend = recommend_while_the_folder_changes
+        code, lines, _, _ = self.compare(client, "--model", "org/mine")
+        self.assertIsNone(code)
+        results = [line for line in lines if line.startswith("results/")]
+        self.assertEqual(len(results), 2)
+        for result in results:
+            record = json.loads((self.directory / result).read_text(encoding="utf-8"))
+            self.assertEqual(record["dataset"]["revision"], folder_revision(str(FOLDER)))
+        self.assertEqual([row[-1] for row in self.table(lines)[1:]], ["10", "10"])
 
     def test_a_score_task_or_a_two_stage_key_is_refused_before_any_request(self):
         for task in ("mteb/AskUbuntuDupQuestions", f"{self.folder}?candidates_model=org/e&candidates_k=2"):

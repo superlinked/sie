@@ -544,6 +544,14 @@ def _plan_from_reference(args: argparse.Namespace, reference: Mapping[str, Any])
     )
 
 
+def _refuse_muvera_dense(output: str | None, profile: str) -> None:
+    if output == "dense" and profile.casefold() == MUVERA_PROFILE:
+        raise ValueError(
+            "--output dense is refused for a muvera profile: the published method scores these vectors by the "
+            "similarity the profile declares, usually the raw dot product, and this example scores dense only by cosine"
+        )
+
+
 def _plan_from_flags(args: argparse.Namespace) -> QualityPlan:
     if args.model is None or args.task is None:
         raise ValueError("--model and --task are required without --reference")
@@ -559,11 +567,7 @@ def _plan_from_flags(args: argparse.Namespace) -> QualityPlan:
     model, _, profile = args.model.partition(":")
     operation = "score" if task_name in SCORE_TASKS or candidates_model is not None else "encode"
     _check_output_flags(args, operation)
-    if args.output == "dense" and profile.casefold() == MUVERA_PROFILE:
-        raise ValueError(
-            "--output dense is refused for a muvera profile: the published method scores these vectors by the "
-            "similarity the profile declares, usually the raw dot product, and this example scores dense only by cosine"
-        )
+    _refuse_muvera_dense(args.output, profile)
     baseline = _supplied_baseline(args)
     instruction = _checked_instruction(args, operation)
     reasons = ["no reference"]
@@ -1632,6 +1636,13 @@ def compare_plan(args: argparse.Namespace, route: str) -> QualityPlan:
     return replace(_plan_from_flags(flags), query_items_per_request=1)
 
 
+def model_plan(task_plan: QualityPlan, route: str) -> QualityPlan:
+    """The task plan for another model, so every model records the revision of the data that was loaded."""
+    model, _, profile = route.partition(":")
+    _refuse_muvera_dense(task_plan.output_contract, profile)
+    return replace(task_plan, model=model, profile=profile or "default")
+
+
 def recommended_routes(client: Any, output: str) -> tuple[list[str], list[str]]:
     """The recommended picks that are loaded now and give the output, and one line per pick that says why."""
     try:
@@ -1644,9 +1655,15 @@ def recommended_routes(client: Any, output: str) -> tuple[list[str], list[str]]:
         choice = answer.get(tier)
         if not choice:
             continue
-        route = choice["runtime_id"]
+        route, model = choice.get("runtime_id"), choice.get("model")
+        if not isinstance(route, str) or not route or not isinstance(model, str) or not model:
+            notes.append(f"recommend: {tier} left out, the answer names no runtime_id or model for it")
+            continue
+        if choice.get("available") is False:
+            notes.append(f"recommend: {tier} {route} left out, the answer says it is not available")
+            continue
         try:
-            info = client.get_model(choice["model"])
+            info = client.get_model(model)
         except Exception as exc:  # noqa: BLE001
             notes.append(f"recommend: {tier} {route} left out, the endpoint did not describe it ({type(exc).__name__})")
             continue
@@ -1713,7 +1730,7 @@ def compare_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -
         plans = []
         for route in dict.fromkeys([*routes, *(plan.route for plan in named)]):
             try:
-                plans.append(compare_plan(args, route))
+                plans.append(model_plan(task_plan, route))
             except ValueError as exc:
                 print(f"left out: {route}, {exc}", flush=True)
         if not plans:
