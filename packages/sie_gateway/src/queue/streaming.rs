@@ -146,7 +146,13 @@ pub(crate) fn is_lower_sha256(value: &str) -> bool {
 
 /// One candidate of a multi-candidate (`n > 1`) generation, produced
 /// server-side by the worker and surfaced as one OpenAI `choices[]` entry.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+///
+/// `Default` is the shape the decoder makes from an empty candidate, as a
+/// legacy worker may send. It is not a valid candidate: the text is empty
+/// and there is no finish reason. Code outside this crate that builds one
+/// with `..CandidateData::default()` silently gets `None` for any field
+/// added later, so it must set each one it has.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct CandidateData {
     #[serde(default)]
     pub text: String,
@@ -216,7 +222,12 @@ fn is_known_finish_reason(reason: &str) -> bool {
     )
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// `Default` is the shape the decoder makes when a worker reports no usage
+/// fields, as a legacy worker may. It is not a valid usage report: every
+/// count is zero. Code outside this crate that builds one with
+/// `..UsageBlock::default()` silently gets `None` for any evidence field
+/// added later, such as `gpu_second`, so it must set each one it has.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(from = "WorkerUsageBlock")]
 pub struct UsageBlock {
     #[serde(default)]
@@ -340,7 +351,12 @@ pub struct CompletionTokensDetails {
     pub reasoning_tokens: u32,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// `Default` is the shape the decoder makes from an empty error object, as
+/// a legacy worker may send. It is not a valid error: the code and message
+/// are empty. Code outside this crate that builds one with
+/// `..ChunkError::default()` silently gets `None` for any field added
+/// later, so it must set each one it has.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ChunkError {
     #[serde(default)]
     pub code: String,
@@ -607,6 +623,37 @@ pub struct StreamOutcome {
     /// carried ``reasoning_delta``. Empty unless the request set
     /// ``include_reasoning`` and the model produced any.
     pub reasoning: BTreeMap<u32, String>,
+}
+
+impl StreamOutcome {
+    /// An outcome with the given origin and finish reason and every other
+    /// field empty. The origin decides who owns the terminal, so it has no
+    /// default. A composition sets the rest with struct update syntax.
+    #[allow(dead_code)] // Composition API; unused by the standalone gateway binary.
+    pub fn new(origin: StreamOutcomeOrigin, finish_reason: impl Into<String>) -> Self {
+        let finish_reason = finish_reason.into();
+        debug_assert!(
+            is_known_finish_reason(&finish_reason),
+            "unknown finish reason {finish_reason:?}"
+        );
+        Self {
+            text: String::new(),
+            finish_reason,
+            usage: None,
+            attempt_id: String::new(),
+            ttft_ms: None,
+            tpot_ms: None,
+            error: None,
+            origin,
+            tool_calls: None,
+            logprobs: None,
+            candidates: Vec::new(),
+            executed_bundle_config_hash: None,
+            execution_identity_sha256: None,
+            execution_binding_sha256: None,
+            reasoning: BTreeMap::new(),
+        }
+    }
 }
 
 /// Fully-assembled tool call ready to surface on the non-streaming
@@ -2679,5 +2726,86 @@ mod tests {
         );
         let outcome = c.build_outcome().expect("terminal");
         assert_eq!(outcome.text, "hi");
+    }
+}
+
+#[cfg(test)]
+mod result_default_tests {
+    use super::{CandidateData, ChunkError, StreamOutcome, StreamOutcomeOrigin, UsageBlock};
+
+    /// Assert that `T::default()` is what the decoder makes from an empty
+    /// map, on the msgpack wire and in JSON.
+    fn assert_default_is_decoded_empty<T>()
+    where
+        T: Default + std::fmt::Debug + serde::de::DeserializeOwned,
+    {
+        let mut bytes = Vec::new();
+        rmpv::encode::write_value(&mut bytes, &rmpv::Value::Map(Vec::new())).unwrap();
+        let from_msgpack: T = rmp_serde::from_slice(&bytes).unwrap();
+        let from_json: T = serde_json::from_value(serde_json::json!({})).unwrap();
+        let built = format!("{:?}", T::default());
+        assert_eq!(built, format!("{from_msgpack:?}"));
+        assert_eq!(built, format!("{from_json:?}"));
+    }
+
+    /// A composition builds these with `..Default::default()`. Each default
+    /// must be what the decoder makes from an empty object.
+    #[test]
+    fn each_default_is_what_the_decoder_makes_from_an_empty_object() {
+        assert_default_is_decoded_empty::<UsageBlock>();
+        assert_default_is_decoded_empty::<ChunkError>();
+        assert_default_is_decoded_empty::<CandidateData>();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "unknown finish reason")]
+    fn a_new_outcome_refuses_an_unknown_finish_reason_in_debug_builds() {
+        let _ = StreamOutcome::new(StreamOutcomeOrigin::WorkerTerminal, "done");
+    }
+
+    /// The origin decides who owns a terminal outcome, so the constructor
+    /// takes it, and the finish reason, from the caller and leaves the rest
+    /// empty.
+    #[test]
+    fn a_new_outcome_carries_only_its_origin_and_finish_reason() {
+        for origin in [
+            StreamOutcomeOrigin::WorkerTerminal,
+            StreamOutcomeOrigin::GatewaySynthetic,
+        ] {
+            let outcome = StreamOutcome::new(origin, "stop");
+            let StreamOutcome {
+                text,
+                finish_reason,
+                usage,
+                attempt_id,
+                ttft_ms,
+                tpot_ms,
+                error,
+                origin: built_origin,
+                tool_calls,
+                logprobs,
+                candidates,
+                executed_bundle_config_hash,
+                execution_identity_sha256,
+                execution_binding_sha256,
+                reasoning,
+            } = outcome;
+            assert_eq!(built_origin, origin);
+            assert_eq!(finish_reason, "stop");
+            assert_eq!(text, "");
+            assert!(usage.is_none());
+            assert_eq!(attempt_id, "");
+            assert!(ttft_ms.is_none());
+            assert!(tpot_ms.is_none());
+            assert!(error.is_none());
+            assert!(tool_calls.is_none());
+            assert!(logprobs.is_none());
+            assert!(candidates.is_empty());
+            assert!(executed_bundle_config_hash.is_none());
+            assert!(execution_identity_sha256.is_none());
+            assert!(execution_binding_sha256.is_none());
+            assert!(reasoning.is_empty());
+        }
     }
 }
