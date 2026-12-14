@@ -5,13 +5,18 @@ server accepts at runtime. Each case compares one aspect of one surface with it:
 the runtime itself, the server and gateway ``openapi.json`` documents, the
 Python SDK ``types.py`` and the TypeScript SDK ``types.ts``. A surface that
 disagrees today is a strict expected failure naming the disagreement, so the
-suite turns red when the surface is fixed and its mark is not removed.
+suite turns red when the surface is fixed and its mark is not removed. A separate
+unmarked case pins each such disagreement to its recorded values, so the suite
+also turns red when the surface drifts further.
 """
 
 from __future__ import annotations
 
+import ast
+import inspect
 import json
 import re
+import textwrap
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, get_args
@@ -41,10 +46,23 @@ _SURFACE_ASPECTS: dict[str, tuple[str, ...]] = {
     "SDK requests fixture": ("params",),
 }
 
-_KNOWN_DISAGREEMENTS: dict[tuple[str, str], str] = {
-    ("server document", "output_dtype"): "server openapi.json leaves out uint8 and ubinary, which the server accepts",
-    ("gateway document", "output_dtype"): "gateway openapi.json leaves out ubinary, which the server accepts",
-    ("TypeScript SDK types", "output_dtype"): "TypeScript outputDtype adds bfloat16, which the server refuses",
+# (surface, aspect) -> (missing, not declared, reason)
+_KNOWN_DISAGREEMENTS: dict[tuple[str, str], tuple[list[str], list[str], str]] = {
+    ("server document", "output_dtype"): (
+        ["ubinary", "uint8"],
+        [],
+        "server openapi.json leaves out uint8 and ubinary, which the server accepts",
+    ),
+    ("gateway document", "output_dtype"): (
+        ["ubinary"],
+        [],
+        "gateway openapi.json leaves out ubinary, which the server accepts",
+    ),
+    ("TypeScript SDK types", "output_dtype"): (
+        [],
+        ["bfloat16"],
+        "TypeScript outputDtype adds bfloat16, which the server refuses",
+    ),
 }
 
 
@@ -127,10 +145,26 @@ def _quantizes(output_dtype: str) -> bool:
     return True
 
 
+def _quantize_literals() -> set[str]:
+    """Every string ``quantize`` compares ``output_dtype`` with, read from its source."""
+    tree = ast.parse(textwrap.dedent(inspect.getsource(QuantizePostprocessor.quantize)))
+    return {
+        constant.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Compare) and isinstance(node.left, ast.Name) and node.left.id == "output_dtype"
+        for comparator in node.comparators
+        for constant in ast.walk(comparator)
+        if isinstance(constant, ast.Constant) and isinstance(constant.value, str)
+    }
+
+
 def _runtime() -> dict[str, list[str]]:
     # The server parses output_dtype as any string and quantize decides, so the
-    # accepted set is probed with every value any surface names.
-    candidates = set(_declared("output_dtype"))
+    # accepted set is probed with every value quantize itself names and every
+    # value any surface names.
+    literals = _quantize_literals()
+    assert literals, "quantize compares output_dtype with no string literal"
+    candidates = literals | set(_declared("output_dtype"))
     for reader in (lambda: _document("sie_server"), lambda: _document("sie_gateway"), _python_sdk, _typescript_sdk):
         candidates.update(reader()["output_dtype"])
     return {
@@ -156,19 +190,30 @@ def _cases() -> list[Any]:
     cases = []
     for surface, aspects in _SURFACE_ASPECTS.items():
         for aspect in aspects:
-            reason = _KNOWN_DISAGREEMENTS.get((surface, aspect))
-            marks = [pytest.mark.xfail(strict=True, reason=reason)] if reason else []
+            known = _KNOWN_DISAGREEMENTS.get((surface, aspect))
+            marks = [pytest.mark.xfail(strict=True, reason=known[2])] if known else []
             cases.append(pytest.param(surface, aspect, marks=marks, id=f"{surface}-{aspect}"))
     return cases
 
 
-@pytest.mark.parametrize(("surface", "aspect"), _cases())
-def test_surface_agrees_with_declaration(surface: str, aspect: str) -> None:
+def _difference(surface: str, aspect: str) -> tuple[list[str], list[str]]:
     declared = set(_declared(aspect))
     actual = set(_READERS[surface]()[aspect])
-    assert actual == declared, (
-        f"{surface} {aspect}: missing {sorted(declared - actual)}, not declared {sorted(actual - declared)}"
-    )
+    return sorted(declared - actual), sorted(actual - declared)
+
+
+@pytest.mark.parametrize(("surface", "aspect"), _cases())
+def test_surface_agrees_with_declaration(surface: str, aspect: str) -> None:
+    missing, extra = _difference(surface, aspect)
+    assert (missing, extra) == ([], []), f"{surface} {aspect}: missing {missing}, not declared {extra}"
+
+
+@pytest.mark.parametrize(
+    ("surface", "aspect"), list(_KNOWN_DISAGREEMENTS), ids=[f"{s}-{a}" for s, a in _KNOWN_DISAGREEMENTS]
+)
+def test_known_disagreement_is_the_recorded_one(surface: str, aspect: str) -> None:
+    missing, extra, _ = _KNOWN_DISAGREEMENTS[(surface, aspect)]
+    assert _difference(surface, aspect) == (missing, extra)
 
 
 def test_every_known_disagreement_names_a_case() -> None:
