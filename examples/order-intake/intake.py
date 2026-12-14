@@ -87,6 +87,17 @@ def load_catalog(path: Path = DATA / "catalog.csv") -> list[dict[str, Any]]:
     return rows
 
 
+class ReadError(Exception):
+    """A step that SIE reported as failed for this message, as a reason a person can act on."""
+
+
+def check(result: dict[str, Any], step: str) -> dict[str, Any]:
+    """The result, or ReadError when the SDK reports a per-item error instead of raising."""
+    if error := result.get("error"):
+        raise ReadError(f"{step} failed: {error.get('code', 'error')}")
+    return result
+
+
 def read_message(client: SIEClient, ocr_client: SIEClient, kind: str, payload: str, ocr_model: str = OCR) -> str:
     """The message as text: a transcript, the text of a photo, or the text itself."""
     if kind == "text":
@@ -95,45 +106,93 @@ def read_message(client: SIEClient, ocr_client: SIEClient, kind: str, payload: s
     media = {"data": path.read_bytes(), "format": path.suffix.lstrip(".").lower().replace("jpg", "jpeg")}
     if kind == "voice":
         result = client.extract(SPEECH, {"audio": media}, instruction="Transcribe the audio verbatim.", **WAIT)
-        return (result.get("data") or {}).get("text", "").strip()
-    result = ocr_client.extract(ocr_model, {"images": [media]}, **WAIT)
+        return (check(result, "transcription").get("data") or {}).get("text", "").strip()
+    result = check(ocr_client.extract(ocr_model, {"images": [media]}, **WAIT), "OCR")
     return "\n".join(entity["text"] for entity in result.get("entities", []))
 
 
-def mentions(client: SIEClient, parts: list[str]) -> list[dict[str, Any]]:
-    """One candidate line per product found, with the quantity nearest to it."""
+def pair(products: list[dict[str, Any]], quantities: list[dict[str, Any]]) -> list[dict[str, Any] | None]:
+    """The quantity of each product, each quantity used once.
+
+    A quantity inside the product's own span comes first. Otherwise the segment's order decides:
+    in "2 kg sugar 4 kg onions" each product takes the nearest free quantity before it, and in
+    "sugar 2 kg onions 4 kg" the first free one after it.
+    """
+    free = sorted(quantities, key=lambda q: q["start"])
+    paired: list[dict[str, Any] | None] = [None] * len(products)
+    for i, product in enumerate(products):
+        inside = [q for q in free if product["start"] <= q["start"] < product["end"]]
+        if inside:
+            paired[i] = inside[0]
+            free.remove(inside[0])
+    before = bool(free) and free[0]["start"] < min(p["start"] for p in products)
+    for i, product in enumerate(products):
+        if paired[i] is not None or not free:
+            continue
+        start = product["start"]
+        side = [q for q in free if (q["start"] < start if before else q["start"] >= start)]
+        # With nothing on the expected side, the nearest free quantity on the other side.
+        chosen = (side[-1] if before else side[0]) if side else min(free, key=lambda q: abs(q["start"] - start))
+        paired[i] = chosen
+        free.remove(chosen)
+    return paired
+
+
+def read_quantity(part: str, start: int, products: list[dict[str, Any]]) -> tuple[float | None, str | None]:
+    """The value and unit written at `start`. A word after a bare number that is no product is a unit
+    this example does not know, such as "bags": it is returned as written, never as the catalog's."""
+    match = QUANTITY.search(part, start)
+    if not match:
+        return None, None
+    value, unit = parse_quantity(match.group(0))
+    if unit is None and (word := re.match(r"\s*([^\W\d]+)", part[match.end() :])):
+        at = match.end() + word.start(1)
+        if not any(p["start"] <= at < p["end"] for p in products):
+            unit = word.group(1)
+    return value, unit
+
+
+def mentions(client: SIEClient, parts: list[str]) -> tuple[list[dict[str, Any]], list[str]]:
+    """One candidate line per product found, and the segments that could not be read."""
     if not parts:
-        return []
+        return [], []
     results = client.extract(NER, [{"text": part} for part in parts], labels=LABELS, **WAIT)
-    found = []
+    found, problems = [], []
     for part, result in zip(parts, results, strict=True):
-        entities = result.get("entities", [])
-        products = [e for e in entities if e["label"] == "product"]
+        try:
+            entities = check(result, f"entity extraction of {part!r}").get("entities", [])
+        except ReadError as exc:
+            problems.append(str(exc))
+            continue
+        products = sorted((e for e in entities if e["label"] == "product"), key=lambda e: e["start"])
         quantities = [e for e in entities if e["label"] == "quantity"]
         if not products:
             # GLiNER found no product: a segment with a quantity is still an order line, and the
-            # rest of the segment is the best guess at what it names.
-            value, _ = parse_quantity(part)
+            # rest of the segment is the best guess at what it names. Its span is empty, so a word
+            # after a bare number cannot pass as part of the product: "2 bags rice" goes to review.
             rest = QUANTITY.sub("", part).strip()
-            if value is None or not rest:
+            if parse_quantity(part)[0] is None or not rest:
                 continue
-            products = [{"text": rest, "start": 0, "end": len(part)}]
-        for product in products:
-            nearest = min(quantities, key=lambda q: abs(q["start"] - product["start"]), default=None)
-            # Parse from the quantity GLiNER found onwards: its span can stop before the unit.
-            value, unit = parse_quantity(part[nearest["start"] :] if nearest else part)
+            products = [{"text": rest, "start": 0, "end": 0}]
+        for product, quantity in zip(products, pair(products, quantities), strict=True):
+            # Read from the quantity GLiNER found onwards: its span can stop before the unit.
+            value, unit = read_quantity(part, quantity["start"], products) if quantity else (None, None)
+            if not quantities and len(products) == 1:
+                value, unit = read_quantity(part, 0, products)
             # The reranker reads the whole segment, unless it names more than one product.
             query = part if len(products) == 1 else product["text"]
             found.append({"segment": part, "mention": product["text"], "query": query, "quantity": value, "unit": unit})
-    return found
+    return found, problems
 
 
 def match(client: SIEClient, catalog: list[dict[str, Any]], found: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The catalog product each mention names: embeddings pick candidates, the reranker picks one."""
     if not found:
         return []
-    docs = client.encode(EMBED, [{"text": row["document"]} for row in catalog], **WAIT)
-    queries = client.encode(EMBED, [{"text": item["mention"]} for item in found], **WAIT)
+    docs = [
+        check(d, "catalog embedding") for d in client.encode(EMBED, [{"text": r["document"]} for r in catalog], **WAIT)
+    ]
+    queries = [check(q, "embedding") for q in client.encode(EMBED, [{"text": f["mention"]} for f in found], **WAIT)]
     doc_matrix = np.stack([np.asarray(d["dense"], dtype=np.float32) for d in docs])
     doc_matrix /= np.linalg.norm(doc_matrix, axis=1, keepdims=True)
     matched = []
@@ -157,13 +216,15 @@ def order_line(item: dict[str, Any], min_score: float) -> dict[str, Any]:
         "sku": row["sku"],
         "product": row["name"],
         "quantity": quantity,
-        "unit": unit or (row["unit"] if quantity is not None else None),  # a bare number is in the catalog unit
+        "unit": unit or (row["unit"] if quantity is not None else None),  # only a missing unit is the catalog's
         "score": round(float(item["score"]), 3),
     }
     if item["score"] < min_score:
         line["review"] = "no catalog product is a confident match"
     elif quantity is None:
         line["review"] = "no quantity given"
+    elif unit is not None and unit not in UNITS:
+        line["review"] = f"unit {unit!r} not recognised"
     elif unit not in (None, row["unit"]):
         line["review"] = f"ordered in {unit}, sold by {row['unit']}"
     else:
@@ -174,10 +235,21 @@ def order_line(item: dict[str, Any], min_score: float) -> dict[str, Any]:
 def intake(
     client: SIEClient, ocr_client: SIEClient, kind: str, payload: str, min_score: float, ocr_model: str = OCR
 ) -> dict[str, Any]:
-    text = read_message(client, ocr_client, kind, payload, ocr_model)
-    lines = [order_line(item, min_score) for item in match(client, load_catalog(), mentions(client, segments(text)))]
-    total = sum(line.get("amount", 0) for line in lines)
-    return {"kind": kind, "text": text, "lines": lines, "total": round(total, 2)}
+    text = ""
+    try:
+        text = read_message(client, ocr_client, kind, payload, ocr_model)
+        found, problems = mentions(client, segments(text))
+        lines = [order_line(item, min_score) for item in match(client, load_catalog(), found)]
+    except ReadError as exc:
+        # A failed step leaves no order to trust: the whole message goes to a person.
+        return {"kind": kind, "text": text, "lines": [], "total": 0, "review": [str(exc)]}
+    order = {
+        "kind": kind,
+        "text": text,
+        "lines": lines,
+        "total": round(sum(line.get("amount", 0) for line in lines), 2),
+    }
+    return {**order, "review": problems} if problems else order
 
 
 def main(argv: list[str] | None = None) -> int:

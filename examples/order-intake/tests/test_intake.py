@@ -10,12 +10,15 @@ import contextlib
 import io
 import json
 import re
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
 
 import intake
+import make_fixtures
 
 HINDI_ENGLISH, TAMIL, ENGLISH = (m["text"] for m in json.loads((intake.DATA / "messages.json").read_text("utf-8")))
 
@@ -28,17 +31,21 @@ def words(text: str) -> set[str]:
 class FakeClient:
     """SIEClient's extract, encode and score, answered locally; every call is recorded."""
 
-    def __init__(self, products: tuple[str, ...] = (), transcript: str = "", ocr_text: str = "") -> None:
+    def __init__(self, products=(), transcript="", ocr_text="", fail=()) -> None:
         self.products, self.transcript, self.ocr_text = products, transcript, ocr_text
+        self.fail = fail  # models, or NER segment texts, whose items come back with a per-item error
         self.calls: list[tuple[str, str, object, dict]] = []
 
     def extract(self, model, items, **kwargs):
         self.calls.append(("extract", model, items, kwargs))
+        error = {"error": {"code": "INVALID_INPUT", "message": "detail"}}
+        if model in self.fail:
+            return error
         if model == intake.SPEECH:
             return {"data": {"text": self.transcript}}
         if model == intake.OCR:
             return {"entities": [{"text": self.ocr_text, "label": "markdown", "score": 1.0}]}
-        return [{"entities": self.entities(item["text"])} for item in items]
+        return [error if item["text"] in self.fail else {"entities": self.entities(item["text"])} for item in items]
 
     def entities(self, text: str) -> list[dict]:
         found = [
@@ -167,3 +174,45 @@ class PipelineTests(unittest.TestCase):
         ):
             self.assertEqual(intake.main(["--text", "2 kg sugar"]), 1)
         self.assertEqual(stderr.getvalue().strip(), "Failed: RuntimeError")
+
+
+class ReviewFixTests(unittest.TestCase):
+    def lines(self, text: str, products: tuple[str, ...]) -> list[tuple]:
+        order = intake.intake(FakeClient(products=products), FakeClient(), "text", text, min_score=0.5)
+        return [(line["sku"], line["quantity"], line["unit"], line.get("review")) for line in order["lines"]]
+
+    def test_a_per_item_error_sends_the_message_to_review(self) -> None:
+        photo = str(intake.DATA / "handwritten-order.png")
+        order = intake.intake(FakeClient(), FakeClient(fail=(intake.OCR,)), "photo", photo, min_score=0.5)
+        self.assertEqual((order["lines"], order["review"]), ([], ["OCR failed: INVALID_INPUT"]))
+        voice = str(intake.DATA / "voice-note.wav")
+        order = intake.intake(FakeClient(fail=(intake.SPEECH,)), FakeClient(), "voice", voice, min_score=0.5)
+        self.assertEqual(order["review"], ["transcription failed: INVALID_INPUT"])
+        # A failed segment gives no fallback line, and the rest of the message is still read.
+        client = FakeClient(products=("cheeni",), fail=("2 kg namak",))
+        order = intake.intake(client, client, "text", "1 kg cheeni, 2 kg namak", min_score=0.5)
+        self.assertEqual([line["sku"] for line in order["lines"]], ["SUGAR"])
+        self.assertEqual(order["review"], ["entity extraction of '2 kg namak' failed: INVALID_INPUT"])
+
+    def test_each_quantity_goes_to_one_product_in_either_order(self) -> None:
+        expected = [("SUGAR", 2, "kg", None), ("ONION", 4, "kg", None)]
+        self.assertEqual(self.lines("sugar 2 kg onions 4 kg", ("sugar", "onions")), expected)
+        self.assertEqual(self.lines("2 kg sugar 4 kg onions", ("sugar", "onions")), expected)
+        self.assertEqual(self.lines("sugar 2 kg onions", ("sugar", "onions"))[1][1:3], (None, None))
+
+    def test_an_unknown_unit_is_never_the_catalog_unit(self) -> None:
+        review = "unit 'bags' not recognised"
+        self.assertEqual(
+            self.lines("2 bags basmati chawal", ("basmati chawal",)), [("RICE-BASMATI", 2, "bags", review)]
+        )
+        self.assertEqual(self.lines("2 bags basmati chawal", ()), [("RICE-BASMATI", 2, "bags", review)])
+        self.assertEqual(self.lines("2 basmati chawal", ("basmati chawal",)), [("RICE-BASMATI", 2, "kg", None)])
+
+    def test_the_photo_fixture_draws_without_the_system_fonts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                mock.patch.object(make_fixtures, "FONTS", ("/missing.ttf",)),
+                mock.patch.object(make_fixtures, "DATA", Path(tmp)),
+            ):
+                make_fixtures.photo()
+            self.assertEqual((Path(tmp) / "handwritten-order.png").read_bytes()[:4], b"\x89PNG")

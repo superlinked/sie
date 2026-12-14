@@ -19,8 +19,11 @@ All five are in SIE Serverless and in SIE's model configs.
 The text is cut at commas, line breaks, sentence ends and "and" in English,
 Hindi and Tamil. A segment with a number but no product tag still counts, and
 unit words are read in the three languages (`kilo`, `கிலோ`, `டஜன்` and others).
-A line goes to review when its score is below `--min-score`, when it has no
-quantity, or when its unit is not the one the catalog sells by. The catalog,
+Each quantity goes to one product only. A line goes to review when its score is
+below `--min-score`, when it has no quantity, when its unit is unknown (such as
+"bags", never read as the catalog's unit), or when its unit is not the one the
+catalog sells by. When SIE reports a failed item, the reason is listed under
+`review`, and a message whose transcription, OCR or embedding failed has no lines. The catalog,
 [data/catalog.csv](data/catalog.csv), has 16 grocery items with a unit, a price
 in rupees and local names in romanised Hindi and Tamil. Swap in your own.
 

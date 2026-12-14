@@ -4,7 +4,8 @@
     SIE_BASE_URL=http://localhost:8080 uv run --frozen python make_fixtures.py --voice
 
 The voice is Kokoro-82M (Apache-2.0) through SIE's text-to-speech extract call. The photo is drawn
-in a handwriting-style font, each letter nudged and tilted, on ruled paper, then blurred.
+in Bradley Hand (macOS), DejaVu Sans Oblique or else Pillow's default font, each letter nudged and
+tilted, on ruled paper, then blurred.
 """
 
 from __future__ import annotations
@@ -37,8 +38,9 @@ def voice() -> None:
 
 
 def photo() -> None:
-    font_path = next(path for path in FONTS if Path(path).is_file())
-    font = ImageFont.truetype(font_path, 44)
+    font_path = next((path for path in FONTS if Path(path).is_file()), None)
+    # Without either font Pillow's own font draws it: still a valid fixture, only less like handwriting.
+    font = ImageFont.truetype(font_path, 44) if font_path else ImageFont.load_default(size=44)
     rng = random.Random(7)
     page = Image.new("RGB", (900, 60 + 80 * len(PHOTO_LINES)), (250, 248, 240))
     draw = ImageDraw.Draw(page)
