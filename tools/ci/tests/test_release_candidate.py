@@ -128,3 +128,16 @@ def test_actual_candidate_completion_requires_all_families(family):
         needs[family]["result"] = "failure"
     completed = run_step("complete", {"RESULTS": json.dumps(needs)})
     assert (completed.returncode == 0) is (family is None), completed.stderr
+
+
+def test_image_archive_uploads_wait_out_a_storage_pause():
+    builder = yaml.safe_load((ROOT / ".github/workflows/release-docker.yml").read_text())
+    uploads = [
+        step
+        for job in builder["jobs"].values()
+        for step in job["steps"]
+        if step.get("uses", "").startswith("actions/upload-artifact@") and step["with"]["path"] == "artifact/"
+    ]
+    assert len(uploads) == 2
+    for step in uploads:
+        assert int(step["env"]["ACTIONS_ARTIFACT_UPLOAD_TIMEOUT_MS"]) >= 15 * 60 * 1000
