@@ -23,18 +23,23 @@ tree. Admission and locking still add work; this is not a latency guarantee.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from sie_server.adapters._lora_delegation import LoraRuntimeDelegation
 from sie_server.adapters._prompt_limit import DEFAULT_MAX_SCHEMA_PROMPT_TOKENS, check_label_chars
 from sie_server.adapters._types import ComputePrecision
 from sie_server.adapters.gliner2.adapter import GLiNER2Adapter
-from sie_server.adapters.lora import LoraRuntimeConfig
 from sie_server.core.inference_output import ExtractOutput
 from sie_server.types.inputs import InvalidInputError, Item
 
+if TYPE_CHECKING:
+    from sie_server.adapters.gliner2._lora import GLiNER2Lora
 
-class GLiNER2EntityLoraAdapter(GLiNER2Adapter):
+
+class GLiNER2EntityLoraAdapter(LoraRuntimeDelegation, GLiNER2Adapter):
     """Entity-only serving with a separate generic PEFT lifecycle controller."""
+
+    _lora: GLiNER2Lora
 
     def __init__(
         self,
@@ -145,27 +150,3 @@ class GLiNER2EntityLoraAdapter(GLiNER2Adapter):
                 )
             finally:
                 self._lora.select(None)
-
-    def supports_lora(self) -> bool:
-        return True
-
-    def supports_hot_lora_reload(self) -> bool:
-        return True
-
-    def lora_runtime_config(self) -> LoraRuntimeConfig:
-        return self._lora.runtime_config()
-
-    def fetch_lora(self, lora_path: str, revision: str | None = None) -> str:
-        return self._lora.fetch(lora_path, revision)
-
-    def discard_lora_source(self, lora_path: str) -> None:
-        self._lora.discard(lora_path)
-
-    def load_lora(self, lora_path: str, revision: str | None = None, *, source: str | None = None) -> int:
-        return self._lora.load(lora_path, revision, source=source)
-
-    def unload_lora(self, lora_name: str) -> None:
-        self._lora.unload(lora_name)
-
-    def set_active_lora(self, lora_name: str | None) -> None:
-        self._lora.select(lora_name)
