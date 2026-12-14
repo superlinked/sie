@@ -261,15 +261,19 @@ def test_stored_aliases_guard_model_writes_and_reach_the_export(root: Path) -> N
     assert client.get("/v1/configs/export").json()["model_aliases"] == {"acme/classifier": "acme/classifier-v1"}
 
 
-def test_a_model_id_with_a_colon_is_not_a_profile_of_its_prefix(root: Path) -> None:
+@pytest.mark.parametrize("suffix", ["v1", "default"])
+def test_a_model_id_with_a_colon_is_not_a_profile_of_its_prefix(root: Path, suffix: str) -> None:
     client = _client(root)
-    for sie_id in ("acme/base", "acme/base:v1"):
-        assert client.put(f"/v1/configs/models/{sie_id}", content=_model_yaml(sie_id)).status_code == 200
-    assert client.put("/v1/configs/aliases/pinned", json={"target": "acme/base:v1"}).status_code == 200
+    target = f"acme/base:{suffix}"
+    config = yaml.safe_load(_model_yaml(target))
+    config["profiles"]["fast"] = {"extends": "default"}
+    assert client.put("/v1/configs/models/acme/base", content=_model_yaml("acme/base")).status_code == 200
+    assert client.put(f"/v1/configs/models/{target}", content=yaml.safe_dump(config)).status_code == 200
+    assert client.put("/v1/configs/aliases/pinned", json={"target": target}).status_code == 200
 
     assert client.put("/v1/configs/models/acme/base", content=_model_yaml("acme/base")).status_code == 200
     assert client.delete("/v1/configs/models/acme/base").status_code == 200
-    assert client.delete("/v1/configs/models/acme/base:v1").status_code == 409
+    assert client.delete(f"/v1/configs/models/{target}").status_code == 409
 
 
 def test_a_replacement_cannot_drop_the_default_profile_of_a_bare_alias_target(root: Path) -> None:

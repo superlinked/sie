@@ -1874,20 +1874,6 @@ def _split_alias_target(target: str) -> tuple[str, str | None]:
     return spec, lora if separator else None
 
 
-def _alias_profile(model_registry: ModelRegistry, model_id: str, name: str) -> str | None:
-    """The profile of ``model_id`` that the target model name ``name`` selects, if it selects one.
-
-    A model id may itself contain ``:``, so ``model_id:suffix`` is a profile
-    variant only when ``suffix`` is one of ``model_id``'s registered profiles.
-    """
-    prefix = model_id.lower() + ":"
-    if not name.lower().startswith(prefix):
-        return None
-    suffix = name[len(prefix) :].lower()
-    profiles = {profile.lower() for profile in model_registry.get_model_profile_names(model_id)}
-    return suffix if suffix in profiles else None
-
-
 def _aliases_targeting(model_registry: ModelRegistry, aliases: dict[str, str], model_id: str) -> dict[str, str]:
     """Aliases whose target names ``model_id`` or one of its profiles."""
     found = {}
@@ -1896,7 +1882,7 @@ def _aliases_targeting(model_registry: ModelRegistry, aliases: dict[str, str], m
             _bundle, model_name = parse_model_spec(_split_alias_target(target)[0])
         except ValueError:
             continue
-        if model_name.lower() == model_id.lower() or _alias_profile(model_registry, model_id, model_name):
+        if model_registry.get_catalog_model_name(model_name).lower() == model_id.lower():
             found[alias] = target
     return found
 
