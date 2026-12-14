@@ -16488,3 +16488,6 @@ mod unsupported_operation_tests;
 
 #[cfg(test)]
 mod worker_outcome_tests;
+
+#[cfg(test)]
+mod model_gate_tests;
