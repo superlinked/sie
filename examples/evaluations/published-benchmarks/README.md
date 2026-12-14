@@ -696,6 +696,40 @@ does. The result's `run.command` repeats its quality numbers with
 run fails keeps its row with `-` and its reasons on stderr. The command exits
 1 when no model wrote predictions.
 
+### Classify your texts
+
+`run.py compare` also takes a folder of labelled texts: a folder with
+`test.jsonl` and no `corpus.jsonl`, one text per line:
+
+```text
+my-labels/
+  test.jsonl         {"text": "Where is my parcel", "label": "shipping"}
+```
+
+```sh
+uv run python run.py compare --task ./my-labels --model your-org/your-classifier
+```
+
+The labels are the distinct `label` values of the file, at least two. The
+shortlist is the recommendation for the `classify` task, with the same rule
+for `loaded` and no output check. Each text goes in its own `extract` request
+with every label of the sample, and the top-scored label returned is the
+prediction. A text with no label returned counts as wrong. A zero-shot model
+reads the labels from the request. A fine-tuned classifier answers with its
+own classes, so name it when its class names are the labels of the file: it
+then sits in the same table as the zero-shot picks.
+
+The table shows `accuracy`. `p50 ms` is over every request but the first,
+which waits up to 300 s for the model to load, and `credits` counts every
+request. `--output` and `--items-per-request` do not apply, and the folder
+takes no task parameters. `run.py quality` does not read such a folder.
+
+Each model writes `results/<model>-<task>-<utc>.json` with `kind`
+`own-data-classification`: the folder and the SHA-256 of `test.jsonl`, the
+labels, the prediction for every text, `accuracy` and `f1_macro` (the mean F1
+over the labels), the p50 and the credits. `score.py` recomputes both metrics
+from those predictions, with no key and no network.
+
 ## Check a number on the website
 
 A row on a model page maps to the flags below. Start every command with
@@ -946,8 +980,8 @@ uv run --frozen ruff check .
 uv run --frozen ruff format --check .
 ```
 
-The tests use a fake client, in-memory datasets, the folder in
-`tests/beir-tiny/` and the committed `validation/` files; they need no key and no network.
+The tests use a fake client, in-memory datasets, the folders in
+`tests/beir-tiny/` and `tests/classify-tiny/` and the committed `validation/` files; they need no key and no network.
 
 ## Not in this example
 
