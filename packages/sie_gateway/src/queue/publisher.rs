@@ -730,6 +730,12 @@ where
     deserializer.deserialize_any(OptBytesVisitor)
 }
 
+/// `Default` is the shape the decoder makes when a worker sends only
+/// `request_id`, as a legacy worker may. It is not a valid success:
+/// `success` is `false` and the result body is empty. Code outside this
+/// crate that builds a result with `..WorkResult::default()` silently gets
+/// `None` for any evidence field added later, such as `units` or
+/// `execution_binding_sha256`, so it must set each one it has.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkResult {
     #[serde(default)]
@@ -10763,17 +10769,24 @@ mod work_result_default_tests {
     use super::WorkResult;
 
     /// A composition builds a result with `..WorkResult::default()`. That
-    /// must be the result the wire decoder makes when a worker sends only
-    /// the one field it has to.
+    /// must be the result the decoder makes when a worker sends only the one
+    /// field it has to, on the msgpack wire and in JSON.
     #[test]
     fn the_default_is_what_the_decoder_fills_in() {
-        let decoded: WorkResult =
-            serde_json::from_value(serde_json::json!({ "request_id": "req-1" })).unwrap();
         let built = WorkResult {
             request_id: "req-1".to_string(),
             ..WorkResult::default()
         };
-        assert_eq!(format!("{built:?}"), format!("{decoded:?}"));
-        assert!(!built.success);
+        let wire = rmpv::Value::Map(vec![(
+            rmpv::Value::from("request_id"),
+            rmpv::Value::from("req-1"),
+        )]);
+        let mut bytes = Vec::new();
+        rmpv::encode::write_value(&mut bytes, &wire).unwrap();
+        let from_msgpack: WorkResult = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(format!("{built:?}"), format!("{from_msgpack:?}"));
+        let from_json: WorkResult =
+            serde_json::from_value(serde_json::json!({ "request_id": "req-1" })).unwrap();
+        assert_eq!(format!("{built:?}"), format!("{from_json:?}"));
     }
 }

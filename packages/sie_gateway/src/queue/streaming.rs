@@ -146,6 +146,12 @@ pub(crate) fn is_lower_sha256(value: &str) -> bool {
 
 /// One candidate of a multi-candidate (`n > 1`) generation, produced
 /// server-side by the worker and surfaced as one OpenAI `choices[]` entry.
+///
+/// `Default` is the shape the decoder makes from an empty candidate, as a
+/// legacy worker may send. It is not a valid candidate: the text is empty
+/// and there is no finish reason. Code outside this crate that builds one
+/// with `..CandidateData::default()` silently gets `None` for any field
+/// added later, so it must set each one it has.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct CandidateData {
     #[serde(default)]
@@ -216,6 +222,11 @@ fn is_known_finish_reason(reason: &str) -> bool {
     )
 }
 
+/// `Default` is the shape the decoder makes when a worker reports no usage
+/// fields, as a legacy worker may. It is not a valid usage report: every
+/// count is zero. Code outside this crate that builds one with
+/// `..UsageBlock::default()` silently gets `None` for any evidence field
+/// added later, such as `gpu_second`, so it must set each one it has.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(from = "WorkerUsageBlock")]
 pub struct UsageBlock {
@@ -340,6 +351,11 @@ pub struct CompletionTokensDetails {
     pub reasoning_tokens: u32,
 }
 
+/// `Default` is the shape the decoder makes from an empty error object, as
+/// a legacy worker may send. It is not a valid error: the code and message
+/// are empty. Code outside this crate that builds one with
+/// `..ChunkError::default()` silently gets `None` for any field added
+/// later, so it must set each one it has.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ChunkError {
     #[serde(default)]
@@ -615,9 +631,14 @@ impl StreamOutcome {
     /// default. A composition sets the rest with struct update syntax.
     #[allow(dead_code)] // Composition API; unused by the standalone gateway binary.
     pub fn new(origin: StreamOutcomeOrigin, finish_reason: impl Into<String>) -> Self {
+        let finish_reason = finish_reason.into();
+        debug_assert!(
+            is_known_finish_reason(&finish_reason),
+            "unknown finish reason {finish_reason:?}"
+        );
         Self {
             text: String::new(),
-            finish_reason: finish_reason.into(),
+            finish_reason,
             usage: None,
             attempt_id: String::new(),
             ttft_ms: None,
@@ -2712,20 +2733,35 @@ mod tests {
 mod result_default_tests {
     use super::{CandidateData, ChunkError, StreamOutcome, StreamOutcomeOrigin, UsageBlock};
 
+    /// Assert that `T::default()` is what the decoder makes from an empty
+    /// map, on the msgpack wire and in JSON.
+    fn assert_default_is_decoded_empty<T>()
+    where
+        T: Default + std::fmt::Debug + serde::de::DeserializeOwned,
+    {
+        let mut bytes = Vec::new();
+        rmpv::encode::write_value(&mut bytes, &rmpv::Value::Map(Vec::new())).unwrap();
+        let from_msgpack: T = rmp_serde::from_slice(&bytes).unwrap();
+        let from_json: T = serde_json::from_value(serde_json::json!({})).unwrap();
+        let built = format!("{:?}", T::default());
+        assert_eq!(built, format!("{from_msgpack:?}"));
+        assert_eq!(built, format!("{from_json:?}"));
+    }
+
     /// A composition builds these with `..Default::default()`. Each default
-    /// must be what the wire decoder makes from an empty object.
+    /// must be what the decoder makes from an empty object.
     #[test]
     fn each_default_is_what_the_decoder_makes_from_an_empty_object() {
-        let empty = || serde_json::json!({});
-        let usage: UsageBlock = serde_json::from_value(empty()).unwrap();
-        assert_eq!(format!("{:?}", UsageBlock::default()), format!("{usage:?}"));
-        let error: ChunkError = serde_json::from_value(empty()).unwrap();
-        assert_eq!(format!("{:?}", ChunkError::default()), format!("{error:?}"));
-        let candidate: CandidateData = serde_json::from_value(empty()).unwrap();
-        assert_eq!(
-            format!("{:?}", CandidateData::default()),
-            format!("{candidate:?}")
-        );
+        assert_default_is_decoded_empty::<UsageBlock>();
+        assert_default_is_decoded_empty::<ChunkError>();
+        assert_default_is_decoded_empty::<CandidateData>();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "unknown finish reason")]
+    fn a_new_outcome_refuses_an_unknown_finish_reason_in_debug_builds() {
+        let _ = StreamOutcome::new(StreamOutcomeOrigin::WorkerTerminal, "done");
     }
 
     /// The origin decides who owns a terminal outcome, so the constructor
