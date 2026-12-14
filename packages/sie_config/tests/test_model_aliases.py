@@ -481,16 +481,18 @@ def test_a_model_keeps_the_lora_an_alias_selects(lora_client: TestClient) -> Non
 
 
 @pytest.mark.parametrize(
-    ("target", "changed_profile"),
+    ("target", "changed_profile", "original_profile"),
     [
-        ("acme/policy?lora=v8", "default"),
-        ("acme/policy:same?lora=v8", "default"),
-        ("acme/policy?lora=v8", "grammar"),
-        ("acme/policy:same?lora=v8", "scoped"),
+        ("acme/policy?lora=v8", "default", "same"),
+        ("acme/policy:same?lora=v8", "default", "same"),
+        ("acme/policy?lora=v8", "grammar", "same"),
+        ("acme/policy:same?lora=v8", "scoped", "same"),
+        ("acme/policy:Same?lora=v8", "default", "Same"),
+        ("acme/policy:Same?lora=v8", "scoped", "Same"),
     ],
 )
 def test_replacement_cannot_redirect_a_generation_alias(
-    lora_client: TestClient, target: str, changed_profile: str
+    lora_client: TestClient, target: str, changed_profile: str, original_profile: str
 ) -> None:
     path = "/v1/configs/models/acme/policy"
     config = yaml.safe_load(
@@ -499,6 +501,7 @@ def test_replacement_cannot_redirect_a_generation_alias(
     profiles = config["profiles"]
     profiles["grammar"] = {"extends": "default"}
     profiles["same"]["grammar_profile"] = "scoped"
+    profiles[original_profile] = profiles.pop("same")
     profiles["scoped"] = {"extends": "default"}
     assert lora_client.put(path, content=yaml.safe_dump(config)).status_code == 200
     assert lora_client.put("/v1/configs/aliases/public", json={"target": target}).status_code == 200
@@ -507,6 +510,7 @@ def test_replacement_cannot_redirect_a_generation_alias(
     paths["v7"] = "acme/new-v7"
     assert lora_client.put(path, content=yaml.safe_dump(config)).status_code == 200
     before = _epoch(lora_client)
+    profiles["same"] = profiles.pop(original_profile)
     profiles[changed_profile]["adapter_options"] = {"loadtime": {"lora_paths": {**paths, "v8": "acme/other"}}}
     response = lora_client.put(path, content=yaml.safe_dump(config))
 
@@ -514,3 +518,7 @@ def test_replacement_cannot_redirect_a_generation_alias(
     assert response.json()["detail"]["error"] == "model_aliased"
     assert response.json()["detail"]["aliases"] == ["public"]
     assert _epoch(lora_client) == before
+
+    if original_profile != "same":
+        profiles[changed_profile]["adapter_options"]["loadtime"]["lora_paths"]["v8"] = paths["v8"]
+        assert lora_client.put(path, content=yaml.safe_dump(config)).status_code == 200

@@ -1920,14 +1920,16 @@ def _aliases_broken_by_replacement(
         name = parse_model_spec(spec)[1]
         if name.lower() == model_id.lower():
             # The bare id routes only through the profile named exactly `default`.
+            current_profile = "default"
             profile = "default" if "default" in profile_names else None
         else:
-            profile = declared.get(_alias_profile(model_registry, model_id, name) or "")
+            (current_profile,) = model_registry.get_route_profile_names(name)
+            profile = declared.get(current_profile.lower())
         if profile is None or (
             lora is not None
             and (
                 lora not in selectable_loras(config, profile)
-                or redirects_generation_lora(current, config, profile, lora)
+                or redirects_generation_lora(current, config, current_profile, profile, lora)
             )
         ):
             broken.append(alias)

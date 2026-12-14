@@ -456,7 +456,9 @@ def _lora_source(config: dict[str, Any], profile: str, name: str) -> str | None:
     return source if isinstance(source, str) else None
 
 
-def redirects_generation_lora(current: dict[str, Any], replacement: dict[str, Any], profile: str, name: str) -> bool:
+def redirects_generation_lora(
+    current: dict[str, Any], replacement: dict[str, Any], profile: str, replacement_profile: str, name: str
+) -> bool:
     """Protect the served name carried by generation requests admitted before replacement."""
     generate = _mapping(current.get("tasks")).get("generate")
     if generate is None:
@@ -464,7 +466,7 @@ def redirects_generation_lora(current: dict[str, Any], replacement: dict[str, An
     source = _lora_source(current, profile, name)
     if source is None:
         return False
-    if _lora_source(replacement, profile, name) != source:
+    if _lora_source(replacement, replacement_profile, name) != source:
         return True
     profiles = _mapping(current.get("profiles"))
     if profile != "default" and any(_mapping(item).get("grammar_profile") == profile for item in profiles.values()):
