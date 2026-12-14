@@ -136,7 +136,7 @@ fixture set. Current consumers:
   the server sends are `upstream_failure_reasons.json`), and
   `packages/sie_server/tests/processors/test_remote_chat.py` (a worker whose
   upstream answered 402 publishes its worker terminal error).
-- Gateway — `packages/sie_gateway/src/queue/publisher/work_item_fixture.rs`
+- Gateway — `packages/sie_gateway/src/queue/publisher/tests/work_item_fixture.rs`
   (the work item `WorkItemRef` encodes is `full` and `minimal` of
   `work_item.json`, key for key and in order).
 - Worker sidecar — `packages/sie_server_sidecar/src/health_publisher.rs`

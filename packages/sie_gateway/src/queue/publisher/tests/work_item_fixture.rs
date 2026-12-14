@@ -3,9 +3,9 @@
 //! check too. A field renamed, dropped, retyped or moved in `WorkItemRef`
 //! fails here.
 
-use super::*;
+use super::super::*;
 
-const FIXTURE: &str = include_str!("../../../../wire-fixtures/work_item.json");
+const FIXTURE: &str = include_str!("../../../../../wire-fixtures/work_item.json");
 
 fn fixture(case: &str) -> serde_json::Value {
     let fixture: serde_json::Value = serde_json::from_str(FIXTURE).expect("work_item.json parses");

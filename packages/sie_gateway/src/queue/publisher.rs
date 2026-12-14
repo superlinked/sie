@@ -5792,11 +5792,10 @@ pub fn encode_response(
 }
 
 #[cfg(test)]
-mod work_item_fixture;
-
-#[cfg(test)]
 mod tests {
     use super::*;
+
+    mod work_item_fixture;
 
     #[test]
     fn verified_target_keeps_both_fences_and_rejects_legacy_downgrade() {
