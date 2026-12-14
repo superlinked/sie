@@ -1,4 +1,3 @@
-from typing import Self
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -9,6 +8,7 @@ from sie_sdk import ProvisioningError, RequestError, ServerError, SIEAsyncClient
 from sie_sdk._msgpack import packb as pack_msgpack
 from sie_sdk.client._shared import get_error_detail, handle_error, parse_terminal_msgpack_object
 from sie_sdk.client.async_ import _AioResponse
+from typing_extensions import Self
 
 _ATTACKER_BODY = b"attacker-private-response-token"
 

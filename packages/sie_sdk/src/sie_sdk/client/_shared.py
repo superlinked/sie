@@ -10,7 +10,7 @@ import socket
 import ssl
 import time
 from collections.abc import Mapping, MutableMapping, Sequence
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
@@ -905,7 +905,7 @@ def get_retry_after(response: _HttpResponse) -> float | None:
         if when.tzinfo is not None:
             now = datetime.now(when.tzinfo)
         else:
-            now = datetime.now(UTC).replace(tzinfo=None)
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
         delta = (when - now).total_seconds()
         return max(delta, 0.0)
     if not math.isfinite(value) or value < 0:

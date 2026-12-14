@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Self
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -12,6 +11,7 @@ from sie_sdk import SIEAsyncClient, SIEClient
 from sie_sdk._msgpack import packb as pack_msgpack
 from sie_sdk.client._shared import parse_gateway_timing
 from sie_sdk.client.async_ import _AioResponse
+from typing_extensions import Self
 
 _HEADERS = {
     "x-queue-publish-time": "1.2",

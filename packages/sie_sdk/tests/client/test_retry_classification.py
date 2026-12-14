@@ -471,10 +471,12 @@ def test_sync_transport_timeouts_retry_only_before_send(
 class _FirstConnectTimesOut(aiohttp.TCPConnector):
     attempts = 0
 
-    async def connect(self, req: Any, traces: Any, timeout: Any) -> Any:  # noqa: ASYNC109
+    async def connect(self, req: Any, traces: Any, timeout: Any) -> Any:
         type(self).attempts += 1
         if type(self).attempts == 1:
-            raise TimeoutError
+            # aiohttp turns only `asyncio.TimeoutError` into a connect timeout; on
+            # Python 3.10 that is not the builtin `TimeoutError`.
+            raise asyncio.TimeoutError
         return await super().connect(req, traces, timeout)
 
 

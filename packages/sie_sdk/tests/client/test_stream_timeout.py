@@ -14,13 +14,14 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from typing import Any, Self
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiohttp import web
 from sie_sdk import SIEAsyncClient
 from sie_sdk.client.errors import SIEConnectionError
+from typing_extensions import Self
 
 
 class _FakeRaw:

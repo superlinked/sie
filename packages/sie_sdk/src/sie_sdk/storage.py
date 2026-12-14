@@ -25,8 +25,10 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Never
+from typing import Any
 from urllib.parse import urlparse
+
+from typing_extensions import Never
 
 logger = logging.getLogger(__name__)
 

@@ -112,6 +112,10 @@ line-length = 120
 indent-width = 4
 target-version = "py312"
 
+# The SDK supports Python 3.10, so its code and tests may only use what 3.10 has.
+[tool.ruff.per-file-target-version]
+"packages/sie_sdk/**/*.py" = "py310"
+
 [tool.ruff.format]
 quote-style = "double"
 indent-style = "space"

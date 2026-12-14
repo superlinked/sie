@@ -38,11 +38,12 @@ import warnings
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from inspect import signature
 from pathlib import Path
-from typing import IO, Any, Literal, Self, cast, overload
+from typing import IO, Any, Literal, cast, overload
 from urllib.parse import quote, urlencode
 
 import aiohttp
 from aiohttp.http_exceptions import LineTooLong
+from typing_extensions import Self
 
 from sie_sdk._msgpack import packb as pack_msgpack
 from sie_sdk.audio import convert_item_audio
@@ -228,6 +229,10 @@ def _fail_pool_creation(future: asyncio.Future[None], exc: BaseException) -> Non
         future.exception()
 
 
+# aiohttp raises `asyncio.TimeoutError`, which Python 3.10 keeps apart from the
+# builtin `TimeoutError`; from 3.11 the two are the same class.
+_TIMEOUT_ERRORS: tuple[type[BaseException], ...] = (TimeoutError, asyncio.TimeoutError)
+
 # Failures before the request reached the server; retried under
 # `wait_for_capacity=True` on every path. aiohttp raises
 # `ConnectionTimeoutError` (3.10+) for connect-phase timeouts; older releases
@@ -251,7 +256,7 @@ _RETRYABLE_TRANSPORT_ERRORS: tuple[type[BaseException], ...] = (
 # `_RETRYABLE_TRANSPORT_ERRORS` → `_SENT_REQUEST_TIMEOUT_ERRORS` →
 # `(ClientError, OSError)` (first-match routing requires most-specific first).
 _SENT_REQUEST_TIMEOUT_ERRORS: tuple[type[BaseException], ...] = (
-    TimeoutError,
+    *_TIMEOUT_ERRORS,
     aiohttp.ServerTimeoutError,
 )
 
@@ -331,7 +336,7 @@ async def _handle_oom_retry(
     start_time: float,
     oom_retries: int,
     max_oom_retries: int,
-    timeout: float,  # noqa: ASYNC109 — provision_timeout_s budget, not a per-call timeout
+    timeout: float,
     model: str,
 ) -> int:
     """Async sibling of sync ``_handle_oom_retry``.
@@ -1698,7 +1703,7 @@ class SIEAsyncClient:
                 "/v1/models",
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
-        except TimeoutError as e:
+        except _TIMEOUT_ERRORS as e:
             msg = f"Request timed out: {e}"
             raise SIEConnectionError(msg) from e
         except (aiohttp.ClientError, OSError) as e:
@@ -1718,7 +1723,7 @@ class SIEAsyncClient:
         target_language: str | None = None,
         # Same rationale as `estimate`: this is the per-call HTTP budget, not a
         # caller-supplied cancellation budget.
-        timeout: float | None = None,  # noqa: ASYNC109
+        timeout: float | None = None,
     ) -> Recommendation:
         """Async version of recommend(). See SIEClient.recommend() for details."""
         self._reset_retry_count()
@@ -1732,7 +1737,7 @@ class SIEAsyncClient:
                 },
                 timeout_s=timeout if timeout is not None else self._timeout,
             )
-        except TimeoutError as e:
+        except _TIMEOUT_ERRORS as e:
             msg = f"Request timed out: {e}"
             raise SIEConnectionError(msg) from e
         except (aiohttp.ClientError, OSError) as e:
@@ -1812,7 +1817,7 @@ class SIEAsyncClient:
         # ASYNC109: the transport's own per-call timeout (aiohttp
         # ClientTimeout), mirroring the sync twin's `timeout` keyword; not a
         # caller-supplied cancellation budget.
-        timeout: float | None = None,  # noqa: ASYNC109
+        timeout: float | None = None,
     ) -> CostEstimate:
         """Async version of estimate(). See SIEClient.estimate() for details."""
         self._reset_retry_count()
@@ -1827,7 +1832,7 @@ class SIEAsyncClient:
                 },
                 timeout_s=timeout if timeout is not None else self._timeout,
             )
-        except TimeoutError as e:
+        except _TIMEOUT_ERRORS as e:
             msg = f"Request timed out: {e}"
             raise SIEConnectionError(msg) from e
         except (aiohttp.ClientError, OSError) as e:
@@ -1847,7 +1852,7 @@ class SIEAsyncClient:
                 f"/v1/models/{model}",
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
-        except TimeoutError as e:
+        except _TIMEOUT_ERRORS as e:
             msg = f"Request timed out: {e}"
             raise SIEConnectionError(msg) from e
         except (aiohttp.ClientError, OSError) as e:
@@ -1955,7 +1960,7 @@ class SIEAsyncClient:
                 "/health",
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
-        except TimeoutError as e:
+        except _TIMEOUT_ERRORS as e:
             msg = f"Request timed out: {e}"
             raise SIEConnectionError(msg) from e
         except (aiohttp.ClientError, OSError) as e:
@@ -3261,7 +3266,7 @@ class SIEAsyncClient:
                         continue
                 msg = f"Failed to connect to {self._base_url}: {e}"
                 raise SIEConnectionError(msg) from e
-            except (aiohttp.ClientError, OSError, TimeoutError) as e:
+            except (aiohttp.ClientError, OSError, *_TIMEOUT_ERRORS) as e:
                 # Mid-stream/transport failure: non-idempotent, do not retry.
                 msg = f"Connection lost during stream ({type(e).__name__}): {e}"
                 raise SIEConnectionError(msg) from e
@@ -3650,7 +3655,7 @@ class _AsyncNamespace:
                     headers=headers,
                     timeout_s=timeout_s,
                 )
-        except TimeoutError as e:
+        except _TIMEOUT_ERRORS as e:
             msg = f"Request timed out: {e}"
             raise SIEConnectionError(msg) from e
         except (aiohttp.ClientError, OSError) as e:
@@ -3871,7 +3876,7 @@ class _AsyncFiles(_AsyncNamespace):
                 headers={"Accept": JSON_CONTENT_TYPE, "Content-Type": "application/jsonl"},
                 timeout_s=max(self._c._timeout, 120.0),
             )
-        except TimeoutError as e:
+        except _TIMEOUT_ERRORS as e:
             msg = f"Request timed out: {e}"
             raise SIEConnectionError(msg) from e
         except (aiohttp.ClientError, OSError) as e:
@@ -3946,7 +3951,7 @@ class _AsyncFiles(_AsyncNamespace):
                 f"/v1/files/{file_id}/content",
                 headers={"Accept": "application/jsonl"},
             )
-        except TimeoutError as e:
+        except _TIMEOUT_ERRORS as e:
             msg = f"Request timed out: {e}"
             raise SIEConnectionError(msg) from e
         except (aiohttp.ClientError, OSError) as e:

@@ -1,6 +1,5 @@
 import asyncio
 import json
-from typing import Self
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
@@ -10,6 +9,7 @@ import pytest
 from sie_sdk import RequestError, ServerError, SIEAsyncClient, SIEConnectionError
 from sie_sdk.client.async_ import _AioResponse
 from sie_sdk.client.errors import PoolError
+from typing_extensions import Self
 
 
 def _make_response(status_code: int = 200, content: bytes = b"", headers: dict | None = None) -> _AioResponse:
@@ -436,6 +436,25 @@ class TestAsyncListModels:
         assert len(models) == 1
         assert models[0]["name"] == "bge-m3"
         assert models[0]["loaded"] is True
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_list_models_timeout_raises_connection_error(self) -> None:
+        # aiohttp signals a total timeout with `asyncio.TimeoutError`, a class of
+        # its own on Python 3.10.
+        client = SIEAsyncClient("http://localhost:8080")
+        client._get = AsyncMock(side_effect=asyncio.TimeoutError())  # type: ignore
+        with pytest.raises(SIEConnectionError, match="timed out"):
+            await client.list_models()
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_encode_timeout_after_send_raises_connection_error(self) -> None:
+        client = SIEAsyncClient("http://localhost:8080")
+        post = AsyncMock(side_effect=asyncio.TimeoutError())
+        with patch.object(client, "_post", post), pytest.raises(SIEConnectionError):
+            await client.encode("bge-m3", {"text": "hello"})
+        assert post.await_count == 1
         await client.close()
 
 

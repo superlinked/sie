@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Self
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
 from sie_sdk import SIEAsyncClient, SIEClient
 from sie_sdk.client._shared import modal_continuation_path
+from typing_extensions import Self
 
 BASE_URL = "https://gateway.example.test"
 EDGE_HEADERS = {"Modal-Key": "wk-test", "Modal-Secret": "ws-test"}

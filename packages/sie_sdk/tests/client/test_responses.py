@@ -7,7 +7,7 @@ import json
 import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Self, get_args, get_type_hints
+from typing import Any, get_args, get_type_hints
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
@@ -16,6 +16,7 @@ import pytest
 from sie_sdk import SIEAsyncClient, SIEClient
 from sie_sdk.client.errors import ProvisioningError, RequestError, ServerError, SIEConnectionError
 from sie_sdk.types import ResponseInputContentPart, ResponseInputItem, ResponseInputMessage, ResponseTool
+from typing_extensions import Self
 
 
 def _payload() -> dict[str, Any]:
