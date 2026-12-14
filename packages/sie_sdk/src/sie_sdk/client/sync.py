@@ -57,12 +57,11 @@ from sie_sdk.client._lora import (
     LORA_UNSET,
     UnsetLora,
     lora_selection,
-    merge_lora_extra_body,
     merge_runtime_lora_options,
 )
 from sie_sdk.documents import convert_item_document
 from sie_sdk.files import resolve_upload
-from sie_sdk.images import ImageLike, convert_images_for_json, convert_item_images
+from sie_sdk.images import ImageLike, convert_item_images
 from sie_sdk.jobs import (
     TERMINAL_JOB_STATES,
     MalformedChunkError,
@@ -113,6 +112,7 @@ from sie_sdk.types import (
     parse_credits_decimal,
 )
 
+from ._generate_body import build_generate_body
 from ._shared import (
     DEFAULT_LEASE_RENEWAL_INTERVAL_S,
     DEFAULT_PROVISION_TIMEOUT_S,
@@ -191,7 +191,6 @@ from ._shared import (
     validate_batch_result_count,
     validate_encode_traceparent,
     validate_generate_grammar,
-    validate_generate_request_body,
     websocket_matches_base_url_origin,
 )
 from ._sse import SSECompletion, iter_sse_payloads
@@ -2720,32 +2719,24 @@ class SIEClient:
         safe_model = model.replace("/", "__")
 
         resolved_options = self._resolve_options(options)
-        request_body: dict[str, Any] = {
-            "prompt": prompt,
-            "max_new_tokens": max_new_tokens,
-        }
-        if images is not None:
-            request_body["images"] = convert_images_for_json(images)
-        if stop is not None:
-            request_body["stop"] = stop
-        optional_fields = {
-            "temperature": temperature,
-            "top_p": top_p,
-            "options": resolved_options,
-            "frequency_penalty": frequency_penalty,
-            "presence_penalty": presence_penalty,
-            "grammar": resolved_grammar,
-            "seed": seed,
-            "logit_bias": logit_bias,
-            "routing_key": routing_key,
-            "prompt_cache_key": prompt_cache_key,
-            "safety_identifier": safety_identifier,
-        }
-        request_body.update({key: value for key, value in optional_fields.items() if value is not None})
-        if lora_adapter is not LORA_UNSET:
-            request_body["lora_adapter"] = lora_adapter
-        lora_selection(request_body)
-        validate_generate_request_body(request_body)
+        request_body = build_generate_body(
+            prompt,
+            max_new_tokens=max_new_tokens,
+            images=images,
+            temperature=temperature,
+            top_p=top_p,
+            stop=stop,
+            frequency_penalty=frequency_penalty,
+            presence_penalty=presence_penalty,
+            grammar=resolved_grammar,
+            seed=seed,
+            logit_bias=logit_bias,
+            routing_key=routing_key,
+            prompt_cache_key=prompt_cache_key,
+            safety_identifier=safety_identifier,
+            lora_adapter=lora_adapter,
+            options=resolved_options,
+        )
 
         body = json.dumps(request_body).encode("utf-8")
         headers: dict[str, str] = {"content-type": JSON_CONTENT_TYPE, "accept": JSON_CONTENT_TYPE}
@@ -3461,40 +3452,28 @@ class SIEClient:
         pool_name, resolved_gpu = self._resolve_pool_and_gpu(gpu)
         safe_model = model.replace("/", "__")
         resolved_options = self._resolve_options(options)
-        req: dict[str, Any] = {
-            "prompt": prompt,
-            "max_new_tokens": max_new_tokens,
-            "stream": True,
-        }
-        if images is not None:
-            req["images"] = convert_images_for_json(images)
-        if stop is not None:
-            req["stop"] = stop
-        optional_fields = {
-            "frequency_penalty": frequency_penalty,
-            "temperature": temperature,
-            "top_p": top_p,
-            "options": resolved_options,
-            "presence_penalty": presence_penalty,
-            "grammar": resolved_grammar,
-            "seed": seed,
-            "logit_bias": logit_bias,
-            "routing_key": routing_key,
-            "prompt_cache_key": prompt_cache_key,
-            "safety_identifier": safety_identifier,
-        }
-        req.update({key: value for key, value in optional_fields.items() if value is not None})
-        if lora_adapter is not LORA_UNSET:
-            req["lora_adapter"] = lora_adapter
-        if logprobs:
-            req["logprobs"] = True
-            if top_logprobs is not None:
-                req["top_logprobs"] = top_logprobs
-        req = merge_lora_extra_body(req, extra_body)
-        validate_generate_request_body(req)
-        if not req.get("logprobs"):
-            req.pop("top_logprobs", None)
-        req.update(prompt=prompt, max_new_tokens=max_new_tokens, stream=True)
+        req = build_generate_body(
+            prompt,
+            max_new_tokens=max_new_tokens,
+            images=images,
+            temperature=temperature,
+            top_p=top_p,
+            stop=stop,
+            frequency_penalty=frequency_penalty,
+            presence_penalty=presence_penalty,
+            grammar=resolved_grammar,
+            seed=seed,
+            logit_bias=logit_bias,
+            routing_key=routing_key,
+            prompt_cache_key=prompt_cache_key,
+            safety_identifier=safety_identifier,
+            lora_adapter=lora_adapter,
+            options=resolved_options,
+            stream=True,
+            logprobs=logprobs,
+            top_logprobs=top_logprobs,
+            extra_body=extra_body,
+        )
         body = json.dumps(req).encode("utf-8")
         headers = sse_headers(resolved_gpu, pool_name)
         yield from self._stream_sse_chunks(
