@@ -41,6 +41,8 @@ class WhisperAdapter(BaseAdapter):
         default_preprocessor="audio",
     )
 
+    half_precision_devices = ("cuda",)
+
     def __init__(
         self,
         model_name_or_path: str | Path,
@@ -111,15 +113,6 @@ class WhisperAdapter(BaseAdapter):
         self._preprocessor = AudioPreprocessor(
             runs_alone_above_samples=self._processor.feature_extractor.n_samples,
         )
-
-    def _resolve_dtype(self) -> torch.dtype:
-        if not self._device or not self._device.startswith("cuda"):
-            return torch.float32
-        return {
-            "float16": torch.float16,
-            "bfloat16": torch.bfloat16,
-            "float32": torch.float32,
-        }.get(self._compute_precision, torch.float16)
 
     def get_preprocessor(self) -> AudioPreprocessor | None:
         return self._preprocessor

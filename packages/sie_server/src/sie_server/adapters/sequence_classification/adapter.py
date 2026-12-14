@@ -68,6 +68,8 @@ class SequenceClassificationAdapter(FlashBaseAdapter):
         surfaces=("decisions", "fixed_questions"),
     )
 
+    half_precision_devices = ("cuda", "mps")
+
     def __init__(
         self,
         model_name_or_path: str | Path,
@@ -122,11 +124,6 @@ class SequenceClassificationAdapter(FlashBaseAdapter):
         self._sigmoid = False
         self._max_length = 0
         self._pad_token_id = 0
-
-    def _resolve_dtype(self) -> torch.dtype:
-        if self._device is None or not self._device.startswith(("cuda", "mps")):
-            return torch.float32
-        return super()._resolve_dtype()
 
     def load(self, device: str) -> None:
         from transformers import AutoConfig, AutoModelForSequenceClassification, AutoTokenizer

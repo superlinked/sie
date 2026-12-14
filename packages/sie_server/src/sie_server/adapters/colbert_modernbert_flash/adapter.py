@@ -273,15 +273,6 @@ class ColBERTModernBERTFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
             )
             return PreTrainedTokenizerFast.from_pretrained(self._model_name_or_path, revision=self._revision)
 
-    def _resolve_dtype(self) -> torch.dtype:
-        """Resolve compute dtype (default: bfloat16)."""
-        dtype_map = {
-            "float16": torch.float16,
-            "bfloat16": torch.bfloat16,
-            "float32": torch.float32,
-        }
-        return dtype_map.get(self._compute_precision, torch.bfloat16)
-
     def _project(self, hidden: torch.Tensor) -> torch.Tensor:
         """Apply the trained pylate Dense chain if available, then Matryoshka-truncate
         to token_dim. Dimension-preserving: output is always token_dim wide.

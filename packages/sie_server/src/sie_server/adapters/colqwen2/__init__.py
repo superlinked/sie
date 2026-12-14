@@ -145,6 +145,8 @@ class ColQwen2Adapter(BaseAdapter):
         default_preprocessor="image",
     )
 
+    half_precision_devices = ("cuda",)
+
     def __init__(
         self,
         model_name_or_path: str | Path,
@@ -262,16 +264,6 @@ class ColQwen2Adapter(BaseAdapter):
         # Conv3d hits a pathologically slow per-patch cuDNN path that dominates the
         # vision-tower forward; the rebind is numerically identical (same weights).
         rebind_vision_patch_embed(self._model, "colqwen2")
-
-    def _resolve_dtype(self) -> torch.dtype:
-        if not self._device or not str(self._device).startswith("cuda"):
-            return torch.float32
-        dtype_map = {
-            "float16": torch.float16,
-            "bfloat16": torch.bfloat16,
-            "float32": torch.float32,
-        }
-        return dtype_map.get(self._compute_precision, torch.bfloat16)
 
     def _resolve_attn_implementation(self, device: str) -> str | None:
         """Return "flash_attention_2" if available, else "sdpa"."""

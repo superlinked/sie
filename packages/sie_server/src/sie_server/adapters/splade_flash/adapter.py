@@ -195,18 +195,6 @@ class SPLADEFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
         msg = f"Unsupported model architecture: {type(self._model).__name__}"
         raise ValueError(msg)
 
-    def _resolve_dtype(self) -> torch.dtype:
-        dtype_map: dict[ComputePrecision, torch.dtype] = {
-            "float16": torch.float16,
-            "bfloat16": torch.bfloat16,
-            "float32": torch.float32,
-        }
-        try:
-            return dtype_map[self._compute_precision]
-        except KeyError as exc:
-            msg = f"Unsupported compute_precision={self._compute_precision!r}; expected one of {tuple(dtype_map)}"
-            raise ValueError(msg) from exc
-
     # ------------------------------------------------------------------
     # Encode entry point
     # ------------------------------------------------------------------

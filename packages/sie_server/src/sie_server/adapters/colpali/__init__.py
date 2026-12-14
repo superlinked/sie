@@ -64,6 +64,8 @@ class ColPaliAdapter(BaseAdapter):
         default_preprocessor="image",
     )
 
+    half_precision_devices = ("cuda",)
+
     def __init__(
         self,
         model_name_or_path: str | Path,
@@ -214,19 +216,6 @@ class ColPaliAdapter(BaseAdapter):
         cached = self._processor(images=[dummy], return_tensors="pt")
         self._cached_input_ids = cached["input_ids"]  # [1, seq_len]
         self._cached_attention_mask = cached["attention_mask"]  # [1, seq_len]
-
-    def _resolve_dtype(self) -> torch.dtype:
-        """Resolve dtype based on device and config."""
-        # CPU should use FP32
-        if not self._device or not str(self._device).startswith("cuda"):
-            return torch.float32
-
-        dtype_map = {
-            "float16": torch.float16,
-            "bfloat16": torch.bfloat16,
-            "float32": torch.float32,
-        }
-        return dtype_map.get(self._compute_precision, torch.float32)
 
     def _resolve_attn_implementation(self, device: str) -> str:
         """Resolve attention implementation based on device and available libraries."""
