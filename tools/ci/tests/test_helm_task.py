@@ -209,12 +209,14 @@ def test_config_staging_is_removed_after_render(tmp_path: Path, monkeypatch) -> 
     bundles.mkdir(parents=True)
     models.mkdir(parents=True)
     (bundles / "default.yaml").write_text("name: default\n", encoding="utf-8")
+    (bundles / "adapter_surfaces.json").write_text('{"adapters": {}}\n', encoding="utf-8")
     (models / "model.yaml").write_text("id: model\n", encoding="utf-8")
     monkeypatch.setattr(helm, "resolve_project_root", lambda: root)
 
     helm._sync_configs_to_helm()
     staged = root / "deploy/helm/sie-cluster/files"
     assert (staged / "bundles/default.yaml").is_file()
+    assert (staged / "bundles/adapter_surfaces.json").is_file()
     assert (staged / "models/model.yaml").is_file()
 
     helm._cleanup_helm_configs()

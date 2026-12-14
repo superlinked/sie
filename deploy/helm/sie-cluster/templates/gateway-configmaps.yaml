@@ -17,6 +17,10 @@ data:
   {{ base $path }}: |
     {{- $.Files.Get $path | nindent 4 }}
   {{- end }}
+  {{- with .Files.Get "files/bundles/adapter_surfaces.json" }}
+  adapter_surfaces.json: |
+    {{- . | nindent 4 }}
+  {{- end }}
 
 ---
 apiVersion: v1

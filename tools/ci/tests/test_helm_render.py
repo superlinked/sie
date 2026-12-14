@@ -5755,3 +5755,39 @@ def test_gateway_replicas_prefer_other_nodes_and_other_zones(tmp_path: Path) -> 
     }
     for term in terms:
         assert term["podAffinityTerm"]["labelSelector"] == deployment["spec"]["selector"]
+
+
+def render_embedded_catalog(tmp_path: Path, manifest: str | None) -> dict[str, dict]:
+    chart = tmp_path / "catalog-chart"
+    (chart / "templates").mkdir(parents=True)
+    (chart / "Chart.yaml").write_text("apiVersion: v2\nname: sie-cluster\nversion: 0.0.0\n", encoding="utf-8")
+    # Only the catalog template, its helpers and the default values: the full chart needs its dependencies.
+    shutil.copy2(helm.CHART_DIR / "values.yaml", chart / "values.yaml")
+    for template in ("_helpers.tpl", "gateway-configmaps.yaml"):
+        shutil.copy2(helm.CHART_DIR / "templates" / template, chart / "templates" / template)
+    bundles = chart / "files" / "bundles"
+    bundles.mkdir(parents=True)
+    (bundles / "default.yaml").write_text("name: default\n", encoding="utf-8")
+    if manifest is not None:
+        (bundles / "adapter_surfaces.json").write_text(manifest, encoding="utf-8")
+    result = subprocess.run(
+        ["mise", "exec", "--", "helm", "template", "sie", str(chart), "--set", "gateway.embeddedConfigs.enabled=true"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return {doc["metadata"]["name"]: doc for doc in yaml.safe_load_all(result.stdout) if doc}
+
+
+def test_embedded_bundles_carry_the_adapter_surfaces_manifest_beside_them(tmp_path: Path) -> None:
+    manifest = '{\n  "adapters": {\n    "a.b:C": ["decisions"]\n  }\n}\n'
+    data = render_embedded_catalog(tmp_path, manifest)["sie-sie-cluster-bundles"]["data"]
+    assert data == {"default.yaml": "name: default\n", "adapter_surfaces.json": manifest}
+
+
+def test_embedded_bundles_render_without_an_adapter_surfaces_manifest(tmp_path: Path) -> None:
+    # The gateway then answers from its compiled-in manifest.
+    data = render_embedded_catalog(tmp_path, None)["sie-sie-cluster-bundles"]["data"]
+    assert data == {"default.yaml": "name: default\n"}

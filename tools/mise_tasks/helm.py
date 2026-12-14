@@ -55,6 +55,9 @@ CHART_DIR = Path("deploy/helm/sie-cluster")
 RELEASE_NAME = os.environ.get("SIE_HELM_RELEASE", "sie")
 NAMESPACE = os.environ.get("SIE_HELM_NAMESPACE", "sie")
 DEFAULT_VALIDATION_ARGS = ["--set", "payloadStore.enabled=false"]
+# Generated beside the bundles. A gateway with embedded configs reads it to
+# route the decision models.
+ADAPTER_SURFACES_MANIFEST = "adapter_surfaces.json"
 # Helm stores each release revision in one Secret, and Kubernetes refuses a
 # Secret over 1,048,576 bytes. The difference is left for an operator's values.
 RELEASE_RECORD_BUDGET_BYTES = 917_504
@@ -81,6 +84,11 @@ def _helm_config_sync_lock() -> Iterator[None]:
         os.close(lock_fd)
 
 
+def _catalog_files(source: Path) -> list[Path]:
+    """The files the chart embeds from a catalog directory: its YAMLs and the adapter surfaces manifest."""
+    return [*source.glob("*.yaml"), *source.glob(ADAPTER_SURFACES_MANIFEST)]
+
+
 def _sync_configs_to_helm() -> None:
     """Copy bundle and model configs into the Helm chart's files/ directory.
 
@@ -100,7 +108,7 @@ def _sync_configs_to_helm() -> None:
     if dst_bundles.exists():
         shutil.rmtree(dst_bundles)
     dst_bundles.mkdir(parents=True, exist_ok=True)
-    for f in src_bundles.glob("*.yaml"):
+    for f in _catalog_files(src_bundles):
         shutil.copy2(f, dst_bundles / f.name)
 
     # Clean and re-copy models
@@ -374,7 +382,7 @@ def validate_packaged_configs(archive: Path) -> None:
     expected = {
         f"{chart_name}/files/{kind}/{path.name}": path.read_bytes()
         for kind in ("bundles", "models")
-        for path in (root / "packages/sie_server" / kind).glob("*.yaml")
+        for path in _catalog_files(root / "packages/sie_server" / kind)
     }
     actual = {}
     with tarfile.open(archive, "r:gz") as chart:
