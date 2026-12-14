@@ -465,3 +465,426 @@ fn parse_queue_request_msgpack(
 
     Ok((items, params))
 }
+
+/// Remove the first entry whose key (string or binary UTF-8) matches
+/// `key`, returning its value. Lookup is O(n) but n is the number of
+/// top-level request fields (≤ ~10), so the cost is negligible and we
+/// avoid allocating an intermediate map.
+fn rmpv_map_remove(map: &mut Vec<(rmpv::Value, rmpv::Value)>, key: &str) -> Option<rmpv::Value> {
+    let pos = map.iter().position(|(k, _)| rmpv_key_eq(k, key))?;
+    Some(map.swap_remove(pos).1)
+}
+
+pub(super) fn rmpv_map_get<'a>(
+    map: &'a [(rmpv::Value, rmpv::Value)],
+    key: &str,
+) -> Option<&'a rmpv::Value> {
+    map.iter()
+        .find(|(k, _)| rmpv_key_eq(k, key))
+        .map(|(_, v)| v)
+}
+
+fn rmpv_key_eq(key: &rmpv::Value, expected: &str) -> bool {
+    match key {
+        rmpv::Value::String(s) => s.as_str() == Some(expected),
+        // Python msgpack without strict_map_key=True emits bin keys.
+        rmpv::Value::Binary(b) => std::str::from_utf8(b).ok() == Some(expected),
+        _ => false,
+    }
+}
+
+pub(super) fn rmpv_as_str(value: &rmpv::Value) -> Option<&str> {
+    match value {
+        rmpv::Value::String(s) => s.as_str(),
+        _ => None,
+    }
+}
+
+pub(super) fn rmpv_as_bool(value: &rmpv::Value) -> Option<bool> {
+    match value {
+        rmpv::Value::Boolean(b) => Some(*b),
+        _ => None,
+    }
+}
+
+fn rmpv_as_array(value: &rmpv::Value) -> Option<&[rmpv::Value]> {
+    match value {
+        rmpv::Value::Array(a) => Some(a),
+        _ => None,
+    }
+}
+
+fn score_grammar_error(field: &str, expected: &str) -> String {
+    format!("'{field}' must be {expected}")
+}
+
+fn validate_score_rmpv_map_keys(
+    entries: &[(rmpv::Value, rmpv::Value)],
+    path: &str,
+) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::with_capacity(entries.len());
+    for (key, _) in entries {
+        let rmpv::Value::String(key) = key else {
+            return Err(if path.is_empty() {
+                "score request field names must be MessagePack strings".to_string()
+            } else {
+                format!("'{path}' field names must be MessagePack strings")
+            });
+        };
+        let Some(key) = key.as_str() else {
+            return Err(if path.is_empty() {
+                "score request field names must be valid UTF-8 MessagePack strings".to_string()
+            } else {
+                format!("'{path}' field names must be valid UTF-8 MessagePack strings")
+            });
+        };
+        if !seen.insert(key) {
+            let field = if path.is_empty() {
+                key.to_string()
+            } else {
+                format!("{path}.{key}")
+            };
+            return Err(format!("duplicate score request field '{field}'"));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_generate_rmpv_map_keys(
+    entries: &[(rmpv::Value, rmpv::Value)],
+    path: &str,
+) -> Result<(), (String, String)> {
+    let mut seen = std::collections::HashSet::with_capacity(entries.len());
+    for (key, _) in entries {
+        let rmpv::Value::String(key) = key else {
+            let label = if path.is_empty() { "request" } else { path };
+            return Err((
+                format!("'{label}' field names must be MessagePack strings"),
+                label.to_string(),
+            ));
+        };
+        let Some(key) = key.as_str() else {
+            let label = if path.is_empty() { "request" } else { path };
+            return Err((
+                format!("'{label}' field names must be valid UTF-8 MessagePack strings"),
+                label.to_string(),
+            ));
+        };
+        if !seen.insert(key) {
+            let field = if path.is_empty() {
+                key.to_string()
+            } else {
+                format!("{path}.{key}")
+            };
+            return Err((format!("duplicate generate request field '{field}'"), field));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_generate_rmpv_json_value(
+    value: &rmpv::Value,
+    path: &str,
+) -> Result<(), (String, String)> {
+    match value {
+        rmpv::Value::Map(entries) => {
+            validate_generate_rmpv_map_keys(entries, path)?;
+            for (key, value) in entries {
+                let rmpv::Value::String(key) = key else {
+                    unreachable!("map keys were validated above")
+                };
+                let key = key.as_str().expect("map key UTF-8 was validated above");
+                let child_path = if path.is_empty() {
+                    key.to_string()
+                } else {
+                    format!("{path}.{key}")
+                };
+                validate_generate_rmpv_json_value(value, &child_path)?;
+            }
+            Ok(())
+        }
+        rmpv::Value::Array(values) => {
+            for (index, value) in values.iter().enumerate() {
+                validate_generate_rmpv_json_value(value, &format!("{path}[{index}]"))?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_score_grammar_json(parsed: &Value) -> Result<(), String> {
+    if let Some(instruction) = parsed.get("instruction") {
+        if !instruction.is_null() && !instruction.is_string() {
+            return Err(score_grammar_error("instruction", "a string or null"));
+        }
+    }
+
+    match parsed.get("options") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::Object(options)) => {
+            if let Some(instruction) = options.get("instruction") {
+                if !instruction.is_null() && !instruction.is_string() {
+                    return Err(score_grammar_error(
+                        "options.instruction",
+                        "a string or null",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Some(_) => Err(score_grammar_error("options", "an object or null")),
+    }
+}
+
+pub(super) fn validate_score_grammar_rmpv(
+    parsed: &[(rmpv::Value, rmpv::Value)],
+) -> Result<(), String> {
+    validate_score_rmpv_map_keys(parsed, "")?;
+    if let Some(instruction) = rmpv_map_get(parsed, "instruction") {
+        if !matches!(instruction, rmpv::Value::Nil) && rmpv_as_str(instruction).is_none() {
+            return Err(score_grammar_error("instruction", "a string or null"));
+        }
+    }
+
+    match rmpv_map_get(parsed, "options") {
+        None | Some(rmpv::Value::Nil) => Ok(()),
+        Some(rmpv::Value::Map(options)) => {
+            validate_score_rmpv_map_keys(options, "options")?;
+            if let Some(instruction) = rmpv_map_get(options, "instruction") {
+                if !matches!(instruction, rmpv::Value::Nil) && rmpv_as_str(instruction).is_none() {
+                    return Err(score_grammar_error(
+                        "options.instruction",
+                        "a string or null",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Some(_) => Err(score_grammar_error("options", "an object or null")),
+    }
+}
+
+pub(super) fn rmpv_string_array(value: &rmpv::Value) -> Option<Vec<String>> {
+    rmpv_as_array(value).map(|arr| {
+        arr.iter()
+            .filter_map(|v| rmpv_as_str(v).map(String::from))
+            .collect()
+    })
+}
+
+/// Parse an OpenAI ``stop`` field from a JSON value: a string (→ a
+/// single-element vec) OR an array of strings. A non-string scalar or a
+/// non-string array entry is rejected with the same OpenAI-shaped 400 the
+/// chat path uses. ``None`` / JSON ``null`` → ``Ok(None)`` (worker
+/// default). An empty array → ``Ok(None)`` (nothing to stop on),
+/// matching the chat path. Shared by the ``/v1/generate`` JSON parser and
+/// reused for the msgpack parser via a small rmpv→json bridge.
+#[allow(clippy::result_large_err)]
+pub(super) fn parse_json_stop(
+    value: Option<&serde_json::Value>,
+) -> Result<Option<Vec<String>>, Response> {
+    let invalid = || -> Response {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json_openai_error(
+                "'stop' must be a string or array of strings",
+                oai_type::INVALID_REQUEST,
+                Some("stop"),
+                oai_code::INVALID_REQUEST,
+            )),
+        )
+            .into_response()
+    };
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => {
+            if let Some(s) = v.as_str() {
+                Ok(Some(vec![s.to_string()]))
+            } else if let Some(arr) = v.as_array() {
+                let mut out: Vec<String> = Vec::with_capacity(arr.len());
+                for entry in arr {
+                    let Some(s) = entry.as_str() else {
+                        return Err(invalid());
+                    };
+                    out.push(s.to_string());
+                }
+                if out.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(out))
+                }
+            } else {
+                Err(invalid())
+            }
+        }
+    }
+}
+
+/// Convert a small config-style `rmpv::Value` back to
+/// `serde_json::Value` for the `options` / `output_schema` fields.
+/// These are always tiny (a handful of flags/strings) and never
+/// carry binary, so the conversion cost is negligible — and keeping
+/// the `WorkParams` type stable here avoids a cascade of changes
+/// into rest of the gateway that only cares about their structural
+/// shape.
+pub(super) fn rmpv_to_json_owned(value: &rmpv::Value) -> serde_json::Value {
+    rmpv_to_json(value.clone())
+}
+
+/// Carry the typed encode ``params.output_dtype`` through the queue's existing
+/// runtime-options field. Queue workers already resolve
+/// ``request options > profile runtime > default`` from this object, so
+/// overlaying the typed parameter here preserves the HTTP encode contract:
+/// ``params.output_dtype > options.output_dtype > profile > default``.
+///
+/// A non-object ``options`` value is already outside the typed request
+/// contract. Preserve it so this compatibility bridge does not silently turn
+/// a malformed request into a different valid one; the existing worker-side
+/// validation remains authoritative for that case.
+pub(super) fn encode_options_with_output_dtype(
+    options: Option<Value>,
+    output_dtype: Option<Value>,
+) -> Option<Value> {
+    let Some(output_dtype) = output_dtype.filter(|value| !value.is_null()) else {
+        return options;
+    };
+
+    match options {
+        Some(Value::Object(mut options)) => {
+            options.insert("output_dtype".to_string(), output_dtype);
+            Some(Value::Object(options))
+        }
+        None | Some(Value::Null) => {
+            let mut options = Map::new();
+            options.insert("output_dtype".to_string(), output_dtype);
+            Some(Value::Object(options))
+        }
+        malformed => malformed,
+    }
+}
+
+/// Resolve the score instruction once at queue ingress so every worker engine
+/// consumes the same canonical field. A present top-level string wins even
+/// when it is empty; an absent or null top-level field promotes
+/// `options.instruction` to match the typed Python API.
+fn score_instruction_from_json(parsed: &Value) -> Option<String> {
+    match parsed.get("instruction") {
+        Some(Value::Null) | None => parsed
+            .get("options")
+            .and_then(|options| options.get("instruction"))
+            .and_then(Value::as_str)
+            .map(String::from),
+        Some(instruction) => instruction.as_str().map(String::from),
+    }
+}
+
+/// Msgpack twin of [`score_instruction_from_json`].
+pub(super) fn score_instruction_from_rmpv(parsed: &[(rmpv::Value, rmpv::Value)]) -> Option<String> {
+    match rmpv_map_get(parsed, "instruction") {
+        Some(rmpv::Value::Nil) | None => rmpv_map_get(parsed, "options")
+            .and_then(|options| match options {
+                rmpv::Value::Map(options) => rmpv_map_get(options, "instruction"),
+                _ => None,
+            })
+            .and_then(rmpv_as_str)
+            .map(String::from),
+        Some(instruction) => rmpv_as_str(instruction).map(String::from),
+    }
+}
+
+/// Build the per-request :class:`WorkParams` from a JSON body.
+///
+/// Score grammar violations use the generic parse-error path, which the
+/// caller maps to a 400 before dispatch. Generate grammar violations carry
+/// an already-shaped OpenAI 400 response through ``PreBuilt``. Other generate
+/// parse misses still flow through ``Ok(WorkParams)`` with
+/// ``params.generate == None`` for existing downstream validation.
+#[allow(clippy::result_large_err)]
+pub(super) fn work_params_from_json(
+    parsed: &serde_json::Value,
+    endpoint: &str,
+) -> Result<publisher::WorkParams, QueueParseError> {
+    if endpoint == "score" {
+        validate_score_grammar_json(parsed)?;
+        crate::handlers::lora::validate_options(parsed.get("options"))?;
+        return Ok(publisher::WorkParams {
+            require_execution_authority_v1: false,
+            output_types: None,
+            instruction: score_instruction_from_json(parsed),
+            is_query: false,
+            options: parsed.get("options").cloned(),
+            labels: None,
+            output_schema: None,
+            query_item: Some(
+                parsed
+                    .get("query")
+                    .cloned()
+                    .map(json_item_to_rmpv)
+                    .transpose()?
+                    .unwrap_or_else(|| rmpv::Value::Map(Vec::new())),
+            ),
+            generate: None,
+            routing_key: None,
+            prompt_cache_key: None,
+            fallback_reason: None,
+            numerical_admission_sha256: None,
+        });
+    }
+
+    if endpoint == "generate" {
+        return Ok(publisher::WorkParams {
+            require_execution_authority_v1: false,
+            options: parse_generate_options_field(parsed.get("options"))
+                .map_err(QueueParseError::PreBuilt)?,
+            generate: generate_params_from_json(parsed).map_err(QueueParseError::PreBuilt)?,
+            ..Default::default()
+        });
+    }
+
+    let nested_params = parsed.get("params");
+    if endpoint == "extract" {
+        validate_extract_params(nested_params.cloned().map(json_to_rmpv).as_ref())?;
+    }
+    let field = |key: &str| nested_params.and_then(|params| params.get(key));
+    crate::handlers::lora::validate_options(field("options"))?;
+    let options = if endpoint == "encode" {
+        encode_options_with_output_dtype(field("options").cloned(), field("output_dtype").cloned())
+    } else {
+        field("options").cloned()
+    };
+
+    Ok(publisher::WorkParams {
+        require_execution_authority_v1: false,
+        output_types: field("output_types").and_then(|v| v.as_array()).map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        }),
+        instruction: field("instruction")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        is_query: field("is_query")
+            .and_then(|v| v.as_bool())
+            .or_else(|| {
+                options
+                    .as_ref()
+                    .and_then(|value| value.get("is_query"))
+                    .and_then(|v| v.as_bool())
+            })
+            .unwrap_or(false),
+        options,
+        labels: field("labels").and_then(|v| v.as_array()).map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        }),
+        output_schema: field("output_schema").cloned(),
+        query_item: None,
+        generate: None,
+        routing_key: None,
+        prompt_cache_key: None,
+        fallback_reason: None,
+        numerical_admission_sha256: None,
+    })
+}
