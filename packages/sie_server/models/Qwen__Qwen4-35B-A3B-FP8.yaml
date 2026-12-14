@@ -37,7 +37,7 @@ tasks:
   generate:
     # Native context is 1,048,576 tokens. The bare and thinking routes keep
     # the established 8K contract; the measured 256K window is exposed through
-    # the h100-256k-batch-no-spec and h100-256k profiles below.
+    # the h100-256k-batch and h100-256k profiles and their no-spec twins below.
     context_length: 8192
     max_output_tokens: 4096
     capabilities:
@@ -138,10 +138,11 @@ profiles:
   # H100-80GB native-window batch lane: a 262,144-token window and 32,768
   # output tokens on the bare launch shape (no speculation, so xgrammar
   # enforces every constrained token), admitting up to 32 running requests
-  # with decode CUDA graphs through batch 32. The name matches the
-  # Qwen3.8-27B-FP8 profile of the same shape. No speculative twin: the bare
-  # route already runs without speculation. Standalone so it inherits nothing
-  # from the 8K route.
+  # with decode CUDA graphs through batch 32. The names match the
+  # Qwen3.8-27B-FP8 pair of the same shape: this profile declares its
+  # h100-256k-batch-no-spec twin as the grammar profile, so both suffixes
+  # serve grammar-constrained requests on this launch. Standalone so it
+  # inherits nothing from the 8K route.
   # Only 10 of the 40 layers keep a KV cache (2 KV heads x 256, BF16), about
   # 20 KiB per token, so one full window is about 5 GiB; the other 30 are
   # linear attention with fixed-size state. Measured on one H100 80GB: a
@@ -149,7 +150,8 @@ profiles:
   # about 30K tokens (or about 115K) each all completed. At 0.85 static memory
   # the 8-request peak left 1.8 GiB of the card free; 0.80 leaves 5.8 GiB with
   # the same results.
-  h100-256k-batch-no-spec:
+  h100-256k-batch:
+    grammar_profile: h100-256k-batch-no-spec
     max_output_tokens: 32768
     max_batch_tokens: 262144
     compute_precision: bfloat16
@@ -198,6 +200,10 @@ profiles:
           presence_penalty: 1.5
         stop_tokens:
           - "<|im_end|>"
+  # Constrained-decoding identity for the batch lane; identical because the
+  # parent is already non-speculative and grammar-safe.
+  h100-256k-batch-no-spec:
+    extends: h100-256k-batch
 
   # H100-80GB: one native-window admission with in-checkpoint MTP. The
   # checkpoint ships one MTP layer and SGLang builds the draft model from it.

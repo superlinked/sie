@@ -47,6 +47,7 @@ def test_qwen4_uses_the_pinned_official_fp8_checkpoint() -> None:
     assert set(config.profiles) == {
         "default",
         "thinking",
+        "h100-256k-batch",
         "h100-256k-batch-no-spec",
         "h100-256k",
         "h100-256k-no-spec",
@@ -121,17 +122,18 @@ def test_qwen4_thinking_variant_shares_the_launch_and_declares_its_effort_levels
 def test_qwen4_h100_batch_profile_opens_the_256k_window_on_the_bare_launch_shape() -> None:
     config = load_model_config(_MODEL_PATH)
     variants = expand_profile_variants([config])
-    batch = variants[f"{_MODEL_ID}:h100-256k-batch-no-spec"]
     default = config.resolve_profile("default").loadtime
 
-    # Same profile name as Qwen3.8-27B-FP8, so swapping the model id keeps the suffix.
-    assert batch.tasks.generate is not None
-    assert batch.tasks.generate.context_length == batch.max_sequence_length == 262144
-    assert batch.tasks.generate.max_output_tokens == 32768
+    # Same profile names as Qwen3.8-27B-FP8, so swapping the model id keeps the suffix.
+    for name in ("h100-256k-batch", "h100-256k-batch-no-spec"):
+        batch = variants[f"{_MODEL_ID}:{name}"]
+        assert batch.tasks.generate is not None
+        assert batch.tasks.generate.context_length == batch.max_sequence_length == 262144
+        assert batch.tasks.generate.max_output_tokens == 32768
     # The bare model keeps the 8K contract.
     assert variants[_MODEL_ID].max_sequence_length == 8192
 
-    profile = config.resolve_profile("h100-256k-batch-no-spec")
+    profile = config.resolve_profile("h100-256k-batch")
     assert profile.adapter_path == _ADAPTER
     assert profile.kv_budget_tokens == profile.max_batch_tokens == 262144
     loadtime = profile.loadtime
@@ -151,6 +153,31 @@ def test_qwen4_h100_batch_profile_opens_the_256k_window_on_the_bare_launch_shape
         ("--cuda-graph-max-bs-decode", "32"),
     } <= _arg_pairs(args)
     assert profile.runtime["default_sampling"] == config.resolve_profile("default").runtime["default_sampling"]
+
+
+def test_qwen4_h100_batch_grammar_requests_stay_on_the_batch_launch() -> None:
+    config = load_model_config(_MODEL_PATH)
+    batch = config.resolve_profile("h100-256k-batch")
+    twin = config.resolve_profile("h100-256k-batch-no-spec")
+
+    # The Qwen3.8-27B-FP8 pair: the batch lane names its identical no-spec twin.
+    assert batch.grammar_profile == "h100-256k-batch-no-spec"
+    assert twin.grammar_profile is None
+    assert twin.loadtime == batch.loadtime
+    assert twin.runtime == batch.runtime
+    assert twin.adapter_path == batch.adapter_path
+    assert twin.max_batch_tokens == batch.max_batch_tokens
+    assert twin.kv_budget_tokens == batch.kv_budget_tokens
+
+    registry = _ConfigRegistry()
+    assert (
+        resolve_grammar_serving_model(registry, f"{_MODEL_ID}:h100-256k-batch")
+        == f"{_MODEL_ID}:h100-256k-batch-no-spec"
+    )
+    assert (
+        resolve_grammar_serving_model(registry, f"{_MODEL_ID}:h100-256k-batch-no-spec")
+        == f"{_MODEL_ID}:h100-256k-batch-no-spec"
+    )
 
 
 def test_qwen4_h100_mtp_profile_is_the_qwen38_single_admission_shape_with_float32_state() -> None:
@@ -222,7 +249,7 @@ def test_qwen4_h100_mtp_profile_routes_grammar_to_its_exact_no_spec_twin() -> No
 def test_qwen4_existing_routes_keep_the_bfloat16_state_and_no_speculation() -> None:
     config = load_model_config(_MODEL_PATH)
 
-    for name in ("default", "thinking", "h100-256k-batch-no-spec"):
+    for name in ("default", "thinking", "h100-256k-batch", "h100-256k-batch-no-spec"):
         loadtime = config.resolve_profile(name).loadtime
         assert loadtime["speculative"] == {"enabled": False}, name
         assert ("--mamba-ssm-dtype", "bfloat16") in _arg_pairs(loadtime["extra_launch_args"]), name
