@@ -200,7 +200,7 @@ class TestSyncOomRetry:
 
                 with pytest.raises(ResourceExhaustedError):
                     client.encode("bge-m3", {"text": "hi"}, provision_timeout_s=10.0)
-                # Exactly one post — the second iteration's _handle_oom_retry
+                # Exactly one post — the second iteration's next_oom_retry_delay
                 # raises before another post happens.
                 assert mock_client.return_value.post.call_count == 1
                 # Crucially, NOT ProvisioningError:

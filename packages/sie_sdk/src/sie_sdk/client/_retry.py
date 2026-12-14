@@ -44,6 +44,7 @@ from .errors import (
     ProvisioningError,
     RequestError,
     ResourceExhaustedError,
+    ServerError,
 )
 
 if TYPE_CHECKING:
@@ -313,4 +314,115 @@ def next_idempotent_retry_delay(
                 timeout,
             )
             return delay
+    return None
+
+
+@dataclass
+class GenerationRetryState:
+    """What a buffered generation carries from one attempt to the next."""
+
+    start_time: float
+    timeout: float
+    oom_retries: int = 0
+    # The last wait was for capacity and may have used up the budget. The next
+    # attempt is still sent, so that a refusal is raised with its own metadata.
+    after_capacity_wait: bool = False
+    # As in IdempotentRetryState: a RESOURCE_EXHAUSTED wait is counted as a
+    # retry once it has finished.
+    count_after_wait: bool = False
+
+
+def next_generation_retry_delay(
+    response: _HttpResponse,
+    state: GenerationRetryState,
+    *,
+    monotonic: Callable[[], float],
+    model: str,
+    gpu: str | None,
+    wait_for_capacity: bool,
+    max_oom_retries: int,
+    now: datetime,
+) -> float | None:
+    """Decide the next step of a buffered generation after a response.
+
+    Generation is not idempotent, so only a response that proves no generation
+    started is retried. Returns the wait before the next attempt, or ``None``
+    when the response is not retried and the caller raises its error or reads
+    its result. Raises the typed error when a retryable response has used up
+    its budget, and raises on a 504. ``state`` is updated for the next attempt.
+    ``monotonic`` is the caller's clock and is read only by the rungs that
+    measure elapsed time. ``now`` is the caller's timezone-aware current
+    time, which an HTTP-date ``Retry-After`` is measured against.
+    """
+    timeout = state.timeout
+    state.count_after_wait = False
+    if response.status_code == HTTP_SERVICE_UNAVAILABLE:
+        error_code = get_error_code(response)
+        if error_code == PROVISIONING_ERROR_CODE:
+            delay = _shared.provisioning_retry_delay(
+                response, gpu=gpu, wait_for_capacity=wait_for_capacity, start_time=state.start_time, timeout=timeout
+            )
+            state.after_capacity_wait = True
+            return delay
+
+        if error_code == MODEL_LOADING_ERROR_CODE:
+            # Retried whatever ``wait_for_capacity`` says: the worker accepted
+            # the request and is loading the model, so nothing was generated.
+            elapsed = monotonic() - state.start_time
+            if elapsed >= timeout:
+                msg = f"Model loading timeout after {elapsed:.1f}s for '{model}'"
+                raise ModelLoadingError(msg, model=model, request=parse_request_metadata(response.headers))
+            delay = retry_after_or_default(get_retry_after(response, now=now), MODEL_LOADING_DEFAULT_DELAY_S)
+            if delay >= timeout - elapsed:
+                # A wait to the end of the budget would raise a generic
+                # ProvisioningError on the next attempt. Raise the cause now.
+                msg = (
+                    f"Model loading retry delay ({delay:.1f}s) would exceed the "
+                    f"provision timeout ({timeout:.1f}s, {elapsed:.1f}s elapsed) for '{model}'"
+                )
+                raise ModelLoadingError(msg, model=model, request=parse_request_metadata(response.headers))
+            return delay
+
+        if error_code == RESOURCE_EXHAUSTED_ERROR_CODE:
+            delay = next_oom_retry_delay(
+                response,
+                elapsed=monotonic() - state.start_time,
+                oom_retries=state.oom_retries,
+                max_oom_retries=max_oom_retries,
+                timeout=timeout,
+                model=model,
+                now=now,
+            )
+            state.oom_retries += 1
+            state.count_after_wait = True
+            return delay
+
+    # A rejection before any work was published: 429 RATE_LIMIT or a retryable
+    # 503 the rungs above did not match. 402 and 403 stay terminal.
+    delay = _shared.admission_retry_delay(response, start_time=state.start_time, timeout=timeout)
+    if delay is not None:
+        logger.info(
+            "Admission backpressure (HTTP %d), retrying in %.1fs (timeout: %.1fs)",
+            response.status_code,
+            delay,
+            timeout,
+        )
+        return delay
+
+    # A 504 means the work was published and a worker may already be
+    # generating. Sending it again could run and bill a second generation.
+    if response.status_code == HTTP_GATEWAY_TIMEOUT:
+        msg = (
+            "Gateway timed out (504) after the generate request was published to the "
+            "queue; a worker may already be generating. Not retried because generation "
+            "is non-idempotent (retrying could double-bill). Re-issue manually if needed."
+        )
+        raise ServerError(
+            msg,
+            code=get_error_code(response),
+            status_code=response.status_code,
+            param=get_error_param(response),
+            request=parse_request_metadata(response.headers),
+            retry_after=get_retry_after(response, now=now),
+        )
     return None

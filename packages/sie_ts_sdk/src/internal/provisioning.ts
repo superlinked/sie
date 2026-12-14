@@ -97,7 +97,7 @@ function sleep(ms: number): Promise<void> {
 /**
  * Budget check + backoff for one `503 RESOURCE_EXHAUSTED` retry.
  *
- * Mirrors the Python SDK's `_handle_oom_retry`: throws
+ * Mirrors the Python SDK's `next_oom_retry_delay`: throws
  * {@link ResourceExhaustedError} when the retry budget is exhausted
  * (`oomRetries >= maxOomRetries`), the provision budget has elapsed, or
  * the next backoff would consume the remaining budget without leaving

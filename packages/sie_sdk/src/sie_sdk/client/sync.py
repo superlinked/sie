@@ -113,9 +113,10 @@ from sie_sdk.types import (
 
 from ._generate_body import build_generate_body
 from ._retry import (
+    GenerationRetryState,
     IdempotentRetryState,
+    next_generation_retry_delay,
     next_idempotent_retry_delay,
-    next_oom_retry_delay,
     parse_generate_result,
 )
 from ._shared import (
@@ -123,26 +124,20 @@ from ._shared import (
     DEFAULT_PROVISION_TIMEOUT_S,
     ESTIMATE_PATH,
     HTTP_CLIENT_ERROR,
-    HTTP_GATEWAY_TIMEOUT,
     HTTP_SERVICE_UNAVAILABLE,
     JOB_NOT_TERMINAL_ERROR_CODE,
     JOB_RESULT_NOT_FOUND_ERROR_CODE,
     JOB_RESULT_REF_MAX_REFRESHES,
     JSON_CONTENT_TYPE,
     MODAL_CONTINUATION_MAX_HOPS,
-    MODEL_LOADING_DEFAULT_DELAY_S,
-    MODEL_LOADING_ERROR_CODE,
     MODEL_REVISION_HEADER,
     MSGPACK_CONTENT_TYPE,
-    PROVISIONING_ERROR_CODE,
     RECOMMEND_PATH,
     REMOTE_HEADER,
     REQUEST_ID_HEADER,
-    RESOURCE_EXHAUSTED_ERROR_CODE,
     RESOURCE_EXHAUSTED_MAX_RETRIES,
     SDK_VERSION_HEADER,
     SERVER_VERSION_HEADER,
-    admission_retry_delay,
     attach_gateway_timing,
     attach_request_metadata,
     attempt_timeout_cap,
@@ -155,9 +150,6 @@ from ._shared import (
     compute_retry_delay,
     convert_score_images_for_wire,
     copy_base_url_headers,
-    get_error_code,
-    get_error_param,
-    get_retry_after,
     get_sdk_version,
     handle_error,
     is_transient_connect_error,
@@ -171,7 +163,6 @@ from ._shared import (
     parse_score_result,
     parse_terminal_json_object,
     parse_terminal_msgpack_object,
-    provisioning_retry_delay,
     raise_if_estimate_unroutable,
     raise_if_input_too_long,
     raise_if_model_load_failed,
@@ -180,7 +171,6 @@ from ._shared import (
     resolve_api_key,
     resolve_base_url,
     resolve_timeouts,
-    retry_after_or_default,
     sse_chunk_error,
     sse_headers,
     valid_stream_request_id,
@@ -193,7 +183,6 @@ from ._shared import (
 from ._sse import SSECompletion, iter_sse_payloads
 from .errors import (
     JobFailedError,
-    ModelLoadingError,
     PoolError,
     ProvisioningError,
     RequestError,
@@ -265,35 +254,6 @@ def _attach_origin_scoped_headers(
         if traceparent is not None:
             request.headers["traceparent"] = traceparent
             request.headers.pop("tracestate", None)
-
-
-def _handle_oom_retry(
-    response: httpx.Response,
-    *,
-    start_time: float,
-    oom_retries: int,
-    max_oom_retries: int,
-    timeout: float,
-    model: str,
-) -> int:
-    """Sleep through one ``RESOURCE_EXHAUSTED`` retry and return the next
-    ``oom_retries`` counter, or raise ``ResourceExhaustedError`` when the
-    retry / ``provision_timeout_s`` budget is exhausted.
-
-    Shared by ``encode``, ``score``, ``extract`` and ``generate``. The
-    decision is :func:`next_oom_retry_delay`.
-    """
-    delay = next_oom_retry_delay(
-        response,
-        elapsed=time.monotonic() - start_time,
-        oom_retries=oom_retries,
-        max_oom_retries=max_oom_retries,
-        timeout=timeout,
-        model=model,
-        now=datetime.now(timezone.utc),
-    )
-    time.sleep(delay)
-    return oom_retries + 1
 
 
 class SIEClient:
@@ -2392,17 +2352,16 @@ class SIEClient:
 
         timeout = provision_timeout_s if provision_timeout_s is not None else DEFAULT_PROVISION_TIMEOUT_S
         start_time = time.monotonic()
-        oom_retries = 0
+        ladder = GenerationRetryState(start_time=start_time, timeout=timeout)
         connect_retries = 0
-        after_capacity_wait = False
 
         while True:
             elapsed = time.monotonic() - start_time
             remaining = timeout - elapsed
-            if remaining <= 0 and not after_capacity_wait:
+            if remaining <= 0 and not ladder.after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
-            after_capacity_wait = False
+            ladder.after_capacity_wait = False
             request_timeout = self._attempt_timeout(remaining, read_timeout_s)
 
             try:
@@ -2451,103 +2410,23 @@ class SIEClient:
             response = self._follow_modal_continuations(response, start_time=start_time, budget_s=timeout)
             raise_if_model_load_failed(response, model=model)
 
-            if response.status_code == 503:
-                error_code = get_error_code(response)
-                if error_code == PROVISIONING_ERROR_CODE:
-                    actual_delay = provisioning_retry_delay(
-                        response,
-                        gpu=resolved_gpu,
-                        wait_for_capacity=wait_for_capacity,
-                        start_time=start_time,
-                        timeout=timeout,
-                    )
+            delay = next_generation_retry_delay(
+                response,
+                ladder,
+                monotonic=time.monotonic,
+                model=model,
+                gpu=resolved_gpu,
+                wait_for_capacity=wait_for_capacity,
+                max_oom_retries=max_oom_retries,
+                now=datetime.now(timezone.utc),
+            )
+            if delay is not None:
+                if not ladder.count_after_wait:
                     self._record_retry()
-                    time.sleep(actual_delay)
-                    after_capacity_wait = True
-                    continue
-
-                if error_code == MODEL_LOADING_ERROR_CODE:
-                    # Retried regardless of ``wait_for_capacity``, matching
-                    # encode/score/extract/chat/responses/streaming: the worker
-                    # has already accepted the request and is loading the model,
-                    # so this is a pre-execution signal, not a capacity wait.
-                    elapsed = time.monotonic() - start_time
-                    if elapsed >= timeout:
-                        msg = f"Model loading timeout after {elapsed:.1f}s for '{model}'"
-                        raise ModelLoadingError(msg, model=model, request=parse_request_metadata(response.headers))
-                    retry_after = get_retry_after(response)
-                    delay = retry_after_or_default(retry_after, MODEL_LOADING_DEFAULT_DELAY_S)
-                    remaining = timeout - elapsed
-                    if delay >= remaining:
-                        # Sleeping through the rest of the budget would make
-                        # the NEXT loop iteration raise a generic
-                        # ProvisioningError; surface the typed root cause now.
-                        msg = (
-                            f"Model loading retry delay ({delay:.1f}s) would exceed the "
-                            f"provision timeout ({timeout:.1f}s, {elapsed:.1f}s elapsed) for '{model}'"
-                        )
-                        raise ModelLoadingError(msg, model=model, request=parse_request_metadata(response.headers))
+                time.sleep(delay)
+                if ladder.count_after_wait:
                     self._record_retry()
-                    time.sleep(delay)
-                    continue
-                if error_code == RESOURCE_EXHAUSTED_ERROR_CODE:
-                    oom_retries = _handle_oom_retry(
-                        response,
-                        start_time=start_time,
-                        oom_retries=oom_retries,
-                        max_oom_retries=max_oom_retries,
-                        timeout=timeout,
-                        model=model,
-                    )
-                    self._record_retry()
-                    continue
-
-            # Retryable pre-execution admission backpressure (pass-2 audit
-            # B1/B2/B7): a 429 RATE_LIMIT, or a retryable 503
-            # (BILLING_CAPACITY_UNAVAILABLE / QUEUE_FULL). These are admission
-            # rejections BEFORE the generate work is published, so retrying is
-            # safe (unlike the post-publish 504 below). Honor Retry-After within
-            # the provision-timeout budget; a give-up raises a typed
-            # RateLimitError (429) or the server's terminal 503. 402/403
-            # credit/account errors are terminal and NOT handled here.
-            admission_delay = admission_retry_delay(response, start_time=start_time, timeout=timeout)
-            if admission_delay is not None:
-                logger.info(
-                    "Admission backpressure (HTTP %d), retrying in %.1fs (timeout: %.1fs)",
-                    response.status_code,
-                    admission_delay,
-                    timeout,
-                )
-                self._record_retry()
-                time.sleep(admission_delay)
                 continue
-
-            # Do NOT retry 504 here. Unlike the idempotent encode/score/extract
-            # paths (which keep the 504 retry block), generation is NOT
-            # idempotent and carries no dedup key. A 504 GATEWAY_TIMEOUT is a
-            # *post-publish* timeout: the work item is already on the queue and
-            # a worker may be — or have finished — generating. Retrying would
-            # issue a SECOND billable generation with a different completion, so
-            # surface it as a terminal ServerError instead (same reasoning as
-            # the mid-flight transport-error block above). The pre-execution
-            # 503 MODEL_LOADING / PROVISIONING retries above remain because
-            # those fire *before* any generation can have started
-            # (MODEL_LOADING unconditionally; PROVISIONING when the caller
-            # has opted into capacity waiting).
-            if response.status_code == HTTP_GATEWAY_TIMEOUT:
-                msg = (
-                    "Gateway timed out (504) after the generate request was published to the "
-                    "queue; a worker may already be generating. Not retried because generation "
-                    "is non-idempotent (retrying could double-bill). Re-issue manually if needed."
-                )
-                raise ServerError(
-                    msg,
-                    code=get_error_code(response),
-                    status_code=response.status_code,
-                    param=get_error_param(response),
-                    request=parse_request_metadata(response.headers),
-                    retry_after=get_retry_after(response),
-                )
 
             if response.status_code >= HTTP_CLIENT_ERROR:
                 handle_error(response)
