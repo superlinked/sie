@@ -160,6 +160,13 @@ async def test_engine_vl_ocr_stitches_pages_in_order() -> None:
     assert result.engine == "vl-ocr"
     assert result.pages == 3
     assert result.markdown == "PAGE ONE\n\nPAGE TWO\n\nPAGE THREE"
+    assert [(page.number, page.markdown, page.start) for page in result.ocr_pages] == [
+        (1, "PAGE ONE", 0),
+        (2, "PAGE TWO", 10),
+        (3, "PAGE THREE", 20),
+    ]
+    for page in result.ocr_pages:
+        assert result.markdown[page.start : page.start + len(page.markdown)] == page.markdown
     # Single batched VL-OCR call, one image item per page, routed to the VL-OCR model.
     assert len(client.calls) == 1
     assert client.calls[0]["model"] == "mineru"
@@ -195,6 +202,7 @@ async def test_auto_keeps_docling_for_born_digital() -> None:
 
     assert result.engine == "docling"
     assert result.markdown.startswith("# Real digital page")
+    assert result.ocr_pages == ()
     assert len(client.calls) == 1  # Docling only; no fallback
 
 
@@ -206,7 +214,28 @@ async def test_auto_falls_back_to_vl_ocr_for_scanned_pdf() -> None:
     assert result.engine == "vl-ocr"
     assert result.markdown == "OCR p1\n\nOCR p2"
     assert result.pages == 2
+    assert [(page.number, page.start) for page in result.ocr_pages] == [(1, 0), (2, 8)]
     assert len(client.calls) == 2  # Docling first, then VL-OCR
+
+
+async def test_auto_fallback_after_docling_error_keeps_pages() -> None:
+    client = _RoutingFakeClient(docling={"error": "no text layer"}, vl_pages=[_page("A"), _page("B")])
+
+    result = await _route(client, engine="auto", render=_fake_render(2))
+
+    assert [(page.number, page.markdown, page.start) for page in result.ocr_pages] == [(1, "A", 0), (2, "B", 3)]
+
+
+def test_stitch_pages_keeps_a_blank_page_in_place() -> None:
+    markdown, pages = ocr_routing.stitch_pages(["first", "", "third"])
+
+    assert markdown == "first\n\n\n\nthird"
+    assert [(page.number, page.markdown, page.start) for page in pages] == [
+        (1, "first", 0),
+        (2, "", 7),
+        (3, "third", 9),
+    ]
+    assert markdown[pages[2].start :] == "third"
 
 
 async def test_auto_falls_back_when_docling_errors() -> None:

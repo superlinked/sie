@@ -67,13 +67,18 @@ async def docs_to_markdown(
         gpu=gpu,
     )
 
-    return DocsToMarkdownResult(
+    metadata = build_metadata(
         markdown=result.markdown,
-        metadata=build_metadata(
-            markdown=result.markdown,
-            document=result.document,
-            source_bytes=len(data),
-            pages=result.pages,
-            engine=result.engine,
-        ),
+        document=result.document,
+        source_bytes=len(data),
+        pages=result.pages,
+        engine=result.engine,
     )
+    if result.ocr_pages:
+        # Offsets only: the page text is already in ``markdown``, and the tools that
+        # echo this metadata (redact_pii among them) must not hand the text back.
+        metadata["page_spans"] = [
+            {"page": page.number, "start": page.start, "end": page.start + len(page.markdown)}
+            for page in result.ocr_pages
+        ]
+    return DocsToMarkdownResult(markdown=result.markdown, metadata=metadata)
