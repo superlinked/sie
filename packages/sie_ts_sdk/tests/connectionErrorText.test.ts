@@ -275,8 +275,12 @@ const URL_NAMES = new Set(["url", "ref", "wsUrl", "location", "baseUrl"]);
 /** Error properties that carry no text quoted from elsewhere. */
 const SAFE_ERROR_PROPERTIES = new Set(["name", "code", "kind", "status", "statusCode"]);
 const TEXT_PROPERTIES = new Set(["message", "stack"]);
-/** Calls whose result is safe to show whatever they are given. */
-const SANITISERS = new Set(["urlOriginForLogging", "urlOriginForMessage", "safeLabel"]);
+/**
+ * Calls whose result is only a URL origin, whatever they are given. `safeLabel`
+ * is not one: it removes control characters but keeps printable userinfo, a
+ * query or an error's text.
+ */
+const ORIGIN_FORMATTERS = new Set(["urlOriginForLogging", "urlOriginForMessage"]);
 
 type SinkKind = "text" | "console" | "constructor";
 
@@ -409,11 +413,55 @@ function carriesUrl(node: ts.Expression, depth = 0): boolean {
   }
   if (ts.isPropertyAccessExpression(expr)) return carriesUrl(expr.expression, depth + 1);
   if (ts.isCallExpression(expr)) {
-    if (ts.isIdentifier(expr.expression) && SANITISERS.has(expr.expression.text)) return false;
+    if (ts.isIdentifier(expr.expression) && ORIGIN_FORMATTERS.has(expr.expression.text))
+      return false;
     return (
       carriesUrl(expr.expression, depth + 1) ||
       expr.arguments.some((arg) => carriesUrl(arg, depth + 1))
     );
+  }
+  return false;
+}
+
+/**
+ * Whether `node` evaluates to a caught error's text: its `message` or `stack`,
+ * the error itself, or a template, concatenation, `String()` or variable
+ * built from one. `error.name` and the other safe properties do not count.
+ */
+function carriesErrorText(node: ts.Expression, depth = 0): boolean {
+  const expr = unwrap(node);
+  if (depth > 8) return false;
+  if (ts.isPropertyAccessExpression(expr)) {
+    const property = expr.name.text;
+    if (isErrorValue(expr.expression)) {
+      return TEXT_PROPERTIES.has(property) || !SAFE_ERROR_PROPERTIES.has(property);
+    }
+    return carriesErrorText(expr.expression, depth + 1);
+  }
+  if (ts.isIdentifier(expr)) {
+    if (isErrorValue(expr)) return true;
+    const initializer = initializerOf(expr);
+    return initializer !== undefined && carriesErrorText(initializer, depth + 1);
+  }
+  if (ts.isTemplateExpression(expr)) {
+    return expr.templateSpans.some((span) => carriesErrorText(span.expression, depth + 1));
+  }
+  if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    return carriesErrorText(expr.left, depth + 1) || carriesErrorText(expr.right, depth + 1);
+  }
+  if (ts.isConditionalExpression(expr)) {
+    return (
+      carriesErrorText(expr.whenTrue, depth + 1) || carriesErrorText(expr.whenFalse, depth + 1)
+    );
+  }
+  if (ts.isCallExpression(expr)) {
+    const callee = expr.expression.getText();
+    if (callee === "String" || callee === "JSON.stringify") {
+      return expr.arguments.some((arg) => carriesErrorText(arg, depth + 1));
+    }
+    // A method call on a value, such as `detail.trim()`, keeps its text. An
+    // error passed to any other function is not assumed to come back as text.
+    return carriesErrorText(expr.expression, depth + 1);
   }
   return false;
 }
@@ -448,6 +496,22 @@ function isStringConcatenation(node: ts.Node): node is ts.BinaryExpression {
   );
 }
 
+/** The operands of an `a + b + c` chain, left to right. */
+function concatenationOperands(node: ts.Expression): ts.Expression[] {
+  const expr = unwrap(node);
+  if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    return [...concatenationOperands(expr.left), ...concatenationOperands(expr.right)];
+  }
+  return [expr];
+}
+
+/** The nearest ancestor of `node` that is not a parenthesis. */
+function unwrapParent(node: ts.Node): ts.Node {
+  let current = node;
+  while (ts.isParenthesizedExpression(current)) current = current.parent;
+  return current;
+}
+
 function sinks(node: ts.Node): Array<[ts.Expression, SinkKind, boolean]> {
   if (ts.isTemplateExpression(node)) {
     // A URL may open a template that builds a request URL, whose text has no
@@ -460,11 +524,24 @@ function sinks(node: ts.Node): Array<[ts.Expression, SinkKind, boolean]> {
       index === 0 && buildsUrl,
     ]);
   }
-  if (isStringConcatenation(node))
-    return [
-      [node.left, "text", false],
-      [node.right, "text", false],
-    ];
+  if (isStringConcatenation(node)) {
+    // The whole `a + b + c` chain is one sink, read from its outermost `+`.
+    const parent = node.parent;
+    if (
+      ts.isParenthesizedExpression(parent)
+        ? isStringConcatenation(unwrapParent(parent))
+        : isStringConcatenation(parent)
+    ) {
+      return [];
+    }
+    const operands = concatenationOperands(node);
+    // As for a template, a URL may open a concatenation that builds a request
+    // URL, whose literal text has no whitespace.
+    const buildsUrl =
+      !isStringy(operands[0] as ts.Expression) &&
+      operands.slice(1).every((operand) => !isStringy(operand) || !/\s/.test(operand.getText()));
+    return operands.map((operand, index) => [operand, "text", index === 0 && buildsUrl]);
+  }
   if (ts.isCallExpression(node)) {
     const callee = node.expression;
     if (ts.isPropertyAccessExpression(callee) && callee.expression.getText() === "console") {
@@ -494,11 +571,15 @@ function leaksIn(
       return;
     }
     const expr = unwrap(node);
-    if (expr !== sink && (ts.isTemplateExpression(expr) || isStringConcatenation(expr))) return;
+    // A nested template or concatenation is a sink of its own. The sink
+    // itself is compared unwrapped, so `console.warn((`${url}`))` is still
+    // read as a console argument.
+    if (expr !== unwrap(sink) && (ts.isTemplateExpression(expr) || isStringConcatenation(expr)))
+      return;
     if (
       ts.isCallExpression(expr) &&
       ts.isIdentifier(expr.expression) &&
-      SANITISERS.has(expr.expression.text)
+      ORIGIN_FORMATTERS.has(expr.expression.text)
     ) {
       return;
     }
@@ -524,6 +605,7 @@ function leaksIn(
     }
     if (ts.isIdentifier(expr)) {
       if (isErrorValue(expr)) found.add(errorRule);
+      else if (carriesErrorText(expr)) found.add("error message");
       else if (!urlAllowed && carriesUrl(expr)) found.add("raw URL");
       return;
     }
@@ -578,6 +660,33 @@ describe("source sweep", () => {
       "error message",
     ],
     ["concatenated message", 'throw new X("failed: " + error.message);', "error message"],
+    [
+      "aliased message",
+      "try { run(); } catch (error) { const detail = error.message; throw new X(`failed: ${detail}`); }",
+      "error message",
+    ],
+    [
+      "aliased String()",
+      "try { run(); } catch (error) { const detail = String(error).trim(); console.warn(detail); }",
+      "error message",
+    ],
+    [
+      "safeLabel of a message",
+      "console.warn(`failed: ${safeLabel(error.message)}`);",
+      "error message",
+    ],
+    ["safeLabel of a URL", 'console.warn("Endpoint:", safeLabel(url));', "raw URL"],
+    ["parenthesized URL template", "console.warn((`${url}`));", "raw URL"],
+    [
+      "URL built by concatenation then logged",
+      'const endpoint = baseUrl + "/health"; console.warn(endpoint);',
+      "raw URL",
+    ],
+    [
+      "URL built by a template then logged",
+      "const endpoint = `${baseUrl}/health`; console.warn(endpoint);",
+      "raw URL",
+    ],
     ["stack", "console.warn(`failed: ${error.stack}`);", "error message"],
     ["constructor message", "throw new SIEError(err.message);", "error message"],
     ["String()", "throw new X(`failed: ${String(error)}`);", "error text"],
@@ -634,6 +743,9 @@ describe("source sweep", () => {
       "function h(value: unknown) { throw new X(`not a number: ${JSON.stringify(value)}`); }",
       'const resolved = new URL(location, `${baseUrl.replace(/\\/$/, "")}/`);',
       "const target = `${this.baseUrl}${path}`; console.warn(`retrying ${urlOriginForLogging(target)}`);",
+      'async function h1() { const endpoint = baseUrl + "/health"; await fetch(endpoint); }',
+      "async function h2() { const endpoint = `${baseUrl}/health`; await fetch(endpoint); }",
+      "function h3(error: unknown) { const shape = error instanceof Error ? error.name : typeof error; console.warn(`failed (${shape})`); }",
     ].join("\n");
     expect(leaks(clean)).toEqual([]);
   });
