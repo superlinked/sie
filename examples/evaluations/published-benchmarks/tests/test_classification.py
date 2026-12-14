@@ -121,6 +121,13 @@ class ReadTest(ClassificationCase):
         self.assertEqual(rows[0], {"text": "I was charged twice this month", "label": "billing"})
         self.assertEqual(len(rows), 6)
 
+    def test_a_line_separator_inside_a_text_stays_in_that_text(self):
+        (self.folder / "test.jsonl").write_text(
+            '{"text": "one\u2028two", "label": "a"}\r\n{"text": "three", "label": "b"}\n', encoding="utf-8"
+        )
+        rows = load_classification(str(self.folder), folder_revision(str(self.folder)))
+        self.assertEqual(rows, [{"text": "one\u2028two", "label": "a"}, {"text": "three", "label": "b"}])
+
     def test_a_line_without_a_label_is_refused_before_any_request(self):
         with (self.folder / "test.jsonl").open("a", encoding="utf-8") as texts:
             texts.write('{"text": "no label"}\n')

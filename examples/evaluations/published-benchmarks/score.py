@@ -219,7 +219,7 @@ def _local_qrels(path: Path, text: str) -> Qrels:
 def load_classification(task_name: str, revision: str) -> list[dict[str, str]]:
     path, text = _local_file(task_name, revision, CLASSIFICATION_FILE)
     rows: list[dict[str, str]] = []
-    for number, line in enumerate(text.splitlines(), start=1):
+    for number, line in enumerate(_records(text), start=1):
         if not line.strip():
             continue
         row = json.loads(line)
