@@ -46,7 +46,8 @@ use crate::types::AuditEntry;
 use crate::middleware::auth::request_token_id;
 
 use super::model_suggestions::{
-    not_found_hint, shown_model, unknown_model_extra, unknown_model_message, NotFoundHint,
+    image_chat_models, image_input_refusal, not_found_hint, shown_model, unknown_model_extra,
+    unknown_model_message, NotFoundHint,
 };
 pub(crate) use super::reentry::is_openai_compat_forwarded_header;
 use super::reentry::{
@@ -10032,10 +10033,11 @@ async fn proxy_chat_inner(
             // models (CLIP/SigLIP), which must not accept a chat image request.
             let image_supported = info.info_extras.supports_vision_generation();
             if !image_supported {
+                let readers = image_chat_models(&state, &parts.extensions);
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json_openai_error(
-                        format!("Model '{model_name}' does not support image input"),
+                        image_input_refusal(&model_name, &readers),
                         oai_type::INVALID_REQUEST,
                         Some("messages"),
                         oai_code::UNSUPPORTED_FIELD,

@@ -1218,7 +1218,7 @@ async fn image_refusals(
 }
 
 #[tokio::test]
-async fn an_image_for_a_text_only_chat_model_is_refused_on_both_routes() {
+async fn an_image_for_a_text_only_chat_model_names_a_model_that_reads_images() {
     let models = image_input_gateway_models();
     let models: Vec<&str> = models.iter().map(String::as_str).collect();
     let gateway = chat_gateway(&models, &["acme/text", "acme/vision"]).await;
@@ -1231,7 +1231,7 @@ async fn an_image_for_a_text_only_chat_model_is_refused_on_both_routes() {
             StatusCode::BAD_REQUEST,
             None,
             json!({"error": {
-                "message": "Model 'acme/text' does not support image input",
+                "message": "Model 'acme/text' does not support image input. A model that does: 'acme/vision'.",
                 "type": "invalid_request_error",
                 "param": "messages",
                 "code": "unsupported_field",
@@ -1247,7 +1247,7 @@ async fn an_image_for_a_text_only_chat_model_is_refused_on_both_routes() {
                 "type": "error",
                 "error": {
                     "type": "invalid_request_error",
-                    "message": "messages.0.content.1.image: Model 'acme/text' does not support image input",
+                    "message": "messages.0.content.1.image: Model 'acme/text' does not support image input. A model that does: 'acme/vision'.",
                 },
                 "request_id": null,
             }),
@@ -1500,5 +1500,68 @@ async fn a_translation_fault_is_gateway_owned() {
             .get::<crate::http_error::GatewayOwnedFault>()
             .map(|fault| fault.stage),
         Some("translate_chat_response")
+    );
+}
+
+/// Hides every model whose id starts with its prefix.
+struct HidesPrefix(&'static str);
+
+impl crate::server::ModelAccessPolicy for HidesPrefix {
+    fn visible(&self, resolved_model: &str, _ext: &axum::http::Extensions) -> bool {
+        !resolved_model.starts_with(self.0)
+    }
+}
+
+#[tokio::test]
+async fn the_image_refusal_names_the_first_three_image_models_the_caller_may_list() {
+    let vision = json!({"tools": false, "image": true});
+    let mut models = vec![capability_model(
+        "acme/text",
+        &json!({"tools": false, "image": false}),
+    )];
+    for id in [
+        "acme/v-d",
+        "acme/v-b",
+        "acme/a-hidden",
+        "acme/v-c",
+        "acme/v-a",
+    ] {
+        models.push(capability_model(id, &vision));
+    }
+    let models: Vec<&str> = models.iter().map(String::as_str).collect();
+    let mut gateway = TestGateway::new(&models).await;
+    gateway.install_policy(Arc::new(HidesPrefix("acme/a-")));
+    gateway
+        .add_verified_worker("local-1", LOCAL_LANE, &["acme/text"])
+        .await;
+    let [chat, messages] = image_refusals(&gateway, "acme/text").await;
+    let named = "Model 'acme/text' does not support image input. \
+                 Models that do: 'acme/v-a', 'acme/v-b', 'acme/v-c'.";
+    assert_eq!(chat.0, StatusCode::BAD_REQUEST);
+    assert_eq!(chat.2["error"]["message"], named);
+    assert_eq!(chat.2["error"]["code"], "unsupported_field");
+    assert_eq!(messages.0, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        messages.2["error"]["message"],
+        format!("messages.0.content.1.image: {named}")
+    );
+}
+
+#[tokio::test]
+async fn the_image_refusal_names_no_model_when_none_reads_images() {
+    let models = image_input_gateway_models();
+    // The text-only chat model and the encode-only image model, without the
+    // chat model that reads images.
+    let models = [models[0].as_str(), models[2].as_str()];
+    let gateway = chat_gateway(&models, &["acme/text"]).await;
+    let [chat, messages] = image_refusals(&gateway, "acme/text").await;
+    assert_eq!(chat.0, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        chat.2["error"]["message"],
+        "Model 'acme/text' does not support image input"
+    );
+    assert_eq!(
+        messages.2["error"]["message"],
+        "messages.0.content.1.image: Model 'acme/text' does not support image input"
     );
 }
