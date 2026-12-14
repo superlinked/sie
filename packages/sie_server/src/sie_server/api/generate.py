@@ -102,6 +102,7 @@ from sie_server.types.openapi import (
     GenerateErrorResponse,
     GenerateInputTooLongErrorResponse,
     GenerateModelLoadFailedErrorResponse,
+    GenerateRequestModel,
     GenerateResponseModel,
 )
 from sie_server.types.responses import ErrorCode
@@ -116,13 +117,12 @@ _MAX_RETRY_AFTER_S = 60
 router = APIRouter(prefix="/v1", tags=["generate"], dependencies=[Depends(remote_routing)])
 
 
-# Field whitelist — matches the gateway's ``proxy_generate`` validation
-# (see ``packages/sie_gateway/src/handlers/proxy.rs::generate_params_from_json``)
-# and the OpenAPI schema published at
-# ``packages/sie_gateway/openapi.json#/components/schemas/GenerateRequest``.
-# Fields beyond the original walking-skeleton subset are accepted to keep
-# the worker-local dev route from rejecting requests built against the
-# published contract.
+# Field whitelist. Its source is the request model: ``_SUPPORTED_FIELDS``
+# below is ``GenerateRequestModel``'s fields plus the named
+# ``_UNDOCUMENTED_FIELDS``, so a field added to the model is accepted here.
+# The set must match the gateway's accept-list
+# (``packages/sie_gateway/src/handlers/proxy.rs::GENERATE_ACCEPTED_FIELDS``)
+# and the gateway's published ``GenerateRequest`` schema.
 #
 # Three tiers of handling:
 #
@@ -136,27 +136,12 @@ router = APIRouter(prefix="/v1", tags=["generate"], dependencies=[Depends(remote
 #   ``GenerationResult`` has no logprob field.
 # * Inert / accept-and-drop transport hints: ``routing_key`` /
 #   ``prompt_cache_key`` / ``safety_identifier``.
-_SUPPORTED_FIELDS = {
-    "prompt",
-    "images",
-    "max_new_tokens",
-    "temperature",
-    "top_p",
-    "stop",
-    "stream",
-    "frequency_penalty",
-    "presence_penalty",
-    "grammar",
-    "seed",
-    "logit_bias",
-    "logprobs",
-    "top_logprobs",
-    "routing_key",
-    "prompt_cache_key",
-    "safety_identifier",
-    "options",
-    "lora_adapter",
-}
+# Accepted fields that ``GenerateRequestModel``, and so the server's
+# openapi.json, leaves out. ``lora_adapter`` is validated by the route
+# (``api/lora.py``) and is documented in the gateway's openapi.json only.
+_UNDOCUMENTED_FIELDS = frozenset({"lora_adapter"})
+# One declaration: the request model plus the named undocumented fields.
+_SUPPORTED_FIELDS = frozenset(GenerateRequestModel.model_fields) | _UNDOCUMENTED_FIELDS
 
 
 # Maximum prompt size accepted by this direct route, in UTF-8 bytes. The
