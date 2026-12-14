@@ -122,6 +122,8 @@ describe("connection error text", () => {
     // The host and port are part of a password with an unencoded "/".
     ["https://admin:12345/fake@gateway.test", "Invalid baseUrl (not shown):"],
     ["https://u:fake-pa/ss@gateway.test", "Invalid baseUrl (not shown):"],
+    // The parser drops "fake@gateway.test" with the dot segment, so the raw text is checked.
+    ["https://admin:12345/fake@gateway.test/..", "Invalid baseUrl (not shown):"],
     ["http://[::1/fake", "Invalid baseUrl (not shown):"],
   ])("shows only the scheme, host and port of a rejected baseUrl %s", (baseUrl, shown) => {
     let message = "";
@@ -134,6 +136,49 @@ describe("connection error text", () => {
     for (const secret of ["u:p", "u%3A", "admin", "12345", "fake", "token", "\u001b"]) {
       expect(message).not.toContain(secret);
     }
+  });
+
+  it("explains why a baseUrl with @ after its host is rejected, without quoting it", () => {
+    expect(() => new SIEClient("https://gateway.test/fake-tenant@east")).toThrow(
+      'Invalid baseUrl (not shown): "@" may appear only in the userinfo before the host. Percent-encode it as %40 in a path, query or fragment.',
+    );
+  });
+
+  it("strips control characters from a server detail echoed in a pool error", async () => {
+    mockFetch.mockResolvedValue(
+      new Response(JSON.stringify({ detail: { message: "pool 'p\nwest' is invalid\u2028" } }), {
+        status: 400,
+      }),
+    );
+    const client = new SIEClient("http://localhost:8080");
+
+    const error = await client.createPool("p", { l4: 1 }).catch((caught: unknown) => caught);
+
+    expect((error as PoolError).message).toBe("Failed to create pool 'p': pool 'pwest' is invalid");
+  });
+
+  it("shows only validated numbers in the job result warnings", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const job = {
+      id: "job-1",
+      state: "succeeded",
+      total_items: "\n2",
+      output: {
+        kind: "refs",
+        chunks: [{ seq: "0\n", items: 2, state: "succeeded", ref: "http://refs.local/c0" }],
+      },
+    };
+    mockFetch
+      .mockResolvedValueOnce(new Response(JSON.stringify(job), { status: 200 }))
+      .mockResolvedValueOnce(new Response(new Uint8Array([0xc1]), { status: 200 }));
+    const client = new SIEClient("http://localhost:8080");
+
+    await client.jobs.results("job-1");
+
+    const lines = warn.mock.calls.map(([line]) => String(line));
+    expect(lines.some((line) => line.includes("job job-1 chunk (seq=?)"))).toBe(true);
+    expect(lines.some((line) => line.includes("incomplete"))).toBe(false);
+    for (const line of lines) expect(line).not.toContain("\n");
   });
 
   it("strips control characters from a pool name in its error", async () => {

@@ -749,15 +749,24 @@ function urlOriginForMessage(url: string): string {
   } catch {
     return "";
   }
-  if (!parsed.host || hasAtAfterHost(parsed)) return "";
+  if (!parsed.host || hasAtAfterHost(url)) return "";
   // `parsed.host` is host[:port], IPv6 in brackets. `parsed.origin` is "null"
   // for a scheme other than http(s), so the origin is built explicitly.
   return safeLabel(`${parsed.protocol}//${parsed.host}`);
 }
 
-/** Whether `@` appears in the path, query or fragment, so the host may be userinfo. */
-function hasAtAfterHost(parsed: URL): boolean {
-  return `${parsed.pathname}${parsed.search}${parsed.hash}`.includes("@");
+/**
+ * Whether `@` appears after the authority of the raw `url`, so its "host" may
+ * be userinfo. The raw text is checked because the parser removes dot
+ * segments: in `https://admin:12345/x@host/..` it drops `x@host`.
+ */
+function hasAtAfterHost(url: string): boolean {
+  const start = url.indexOf("//");
+  if (start < 0) return false;
+  const rest = url.slice(start + 2);
+  // The authority ends at the first "/", "\", "?" or "#", as an http(s) parser reads it.
+  const end = rest.search(/[/\\?#]/);
+  return end >= 0 && rest.slice(end).includes("@");
 }
 
 /**
@@ -1017,7 +1026,10 @@ export class SIEClient {
    *   When omitted, the `SIE_BASE_URL` environment variable is used; without
    *   it, SIE Serverless (`https://api.superlinked.com`) is used when an API
    *   key is available (`options.apiKey` or `SIE_API_KEY`). With neither a
-   *   base URL nor a key, construction throws a `TypeError`.
+   *   base URL nor a key, construction throws a `TypeError`. An `@` after
+   *   the host, in the path, query or fragment, must be percent-encoded as
+   *   `%40`; otherwise construction throws a `TypeError`, because the host
+   *   could be part of a password with an unencoded `/`.
    * @param options - Client options
    */
   constructor(baseUrl?: string, options: SIEClientOptions = {}) {
@@ -1040,12 +1052,18 @@ export class SIEClient {
       !parsed ||
       (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
       !parsed.hostname ||
-      !hasRealAuthority ||
-      hasAtAfterHost(parsed)
+      !hasRealAuthority
     ) {
       const shown = urlOriginForMessage(url);
       throw new TypeError(
         `Invalid baseUrl ${shown ? `"${shown}"` : "(not shown)"}: must be an absolute http(s) URL with a host, e.g. "http://localhost:8080".`,
+      );
+    }
+    if (hasAtAfterHost(url)) {
+      // In `https://admin:12345/x@host` the "host" and "port" are part of a
+      // password with an unencoded "/", so the value is not shown.
+      throw new TypeError(
+        'Invalid baseUrl (not shown): "@" may appear only in the userinfo before the host. Percent-encode it as %40 in a path, query or fragment.',
       );
     }
     // Remove trailing slashes, without a regex: `/\/+$/` backtracks
@@ -2541,7 +2559,10 @@ export class SIEClient {
         } catch {
           // Use status text
         }
-        throw new PoolError(`Failed to create pool '${safeLabel(name)}': ${errorMsg}`, name);
+        throw new PoolError(
+          `Failed to create pool '${safeLabel(name)}': ${safeLabel(errorMsg)}`,
+          name,
+        );
       }
 
       if (alreadyTracking || this.pools.has(name)) {
@@ -3373,7 +3394,7 @@ export class SIEClient {
             // than folding it into the neutral incompleteness warning below.
             if (!(error instanceof MalformedChunkError)) throw error;
             console.warn(
-              `[SIE SDK] job ${safeLabel(jobId)} chunk (seq=${chunk.seq}) ref could not be decoded (malformed bytes); its items are omitted from the results`,
+              `[SIE SDK] job ${safeLabel(jobId)} chunk (seq=${Number.isSafeInteger(chunk.seq) ? chunk.seq : "?"}) ref could not be decoded (malformed bytes); its items are omitted from the results`,
             );
           }
         }
@@ -3391,7 +3412,9 @@ export class SIEClient {
       const withDims = items.find((it) => it.dims != null);
       const retrieved = items.length;
       const totalItems = job.total_items;
-      if (totalItems != null && retrieved < totalItems) {
+      // Only a validated count is compared and shown: the status document is
+      // not validated, and a string such as "\n2" would pass the comparison.
+      if (Number.isSafeInteger(totalItems) && retrieved < (totalItems as number)) {
         // Neutral: state only what is known (fewer items decoded than the job's
         // item count). Do NOT assert a cause — the shortfall may be an
         // unpublished chunk OR an undecodable ref, and this call cannot prove
