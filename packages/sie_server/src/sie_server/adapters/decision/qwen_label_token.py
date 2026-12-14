@@ -73,6 +73,7 @@ from sie_server.adapters.decision.questions import Question, neutralize
 from sie_server.adapters.errors import InputTooLongError
 from sie_server.adapters.lora import LoraRuntimeConfig, LoraUnavailableError
 from sie_server.adapters.sglang._lora import validate_preload_loras
+from sie_server.config.model import is_immutable_revision
 from sie_server.core.inference_output import ExtractItemError, ExtractOutput
 from sie_server.types.inputs import InvalidInputError, Item
 from sie_server.types.lora import InvalidLoraSelectionError, split_lora_selection
@@ -369,7 +370,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         self._graph_tokens = tuple(sorted(graph_tokens or ()))
         self._lora_aliases: dict[str, str] = dict(lora_paths or {})
         if any(
-            pin is not None and (not isinstance(pin, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", pin))
+            pin is not None and (not isinstance(pin, str) or not is_immutable_revision(pin))
             for pin in (lora_revisions or {}).values()
         ):
             raise ValueError("LoRA revisions must be immutable 40-hex commits")

@@ -32,6 +32,19 @@ def manager(**kwargs):
     )
 
 
+def prepared(loras, tmp_path, monkeypatch, name="a"):
+    """Fetch ``name`` from a valid local adapter and return the validated snapshot the manager keeps."""
+    directory = tmp_path / f"source-{name}"
+    directory.mkdir(exist_ok=True)
+    (directory / "adapter_config.json").write_text('{"peft_type":"LORA","r":4,"target_modules":["q_proj"]}')
+    save_file(
+        {"base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": np.ones((4, 2), dtype=np.float32)},
+        str(directory / "adapter_model.safetensors"),
+    )
+    monkeypatch.setattr("sie_server.adapters.sglang._lora.resolve_lora_source", lambda *args, **kwargs: directory)
+    return loras.fetch(name)
+
+
 @pytest.mark.parametrize("preload", ["a", ["a", "a"], ["unknown"], [1], {}])
 def test_preload_selector_is_strict(preload):
     with pytest.raises(ValueError, match="preload_loras"):
@@ -366,46 +379,83 @@ def test_fetch_rejects_shared_base_tensor(tmp_path, monkeypatch):
         manager().fetch("a")
 
 
-def test_load_refuses_a_revision_other_than_the_pin_with_a_prefetched_source(monkeypatch):
+@pytest.mark.parametrize("revision", ["b" * 40, "A" * 40], ids=["other", "uppercase"])
+def test_load_refuses_a_revision_other_than_the_pin_with_a_prefetched_source(tmp_path, monkeypatch, revision):
     loras = manager()
+    snapshot = prepared(loras, tmp_path, monkeypatch)
     mutate = Mock()
     monkeypatch.setattr(loras, "_mutate", mutate)
 
     with pytest.raises(ValueError, match="revision"):
-        loras.load("a", "b" * 40, source="/cache/a")
+        loras.fetch("a", revision)
+    with pytest.raises(ValueError, match="revision"):
+        loras.load("a", revision, source=snapshot)
     mutate.assert_not_called()
-    loras.load("a", "a" * 40, source="/cache/a")
+    loras.load("a", "a" * 40, source=snapshot)
     mutate.assert_called_once()
 
 
-@pytest.mark.parametrize("pin", ["main", "a" * 39, "g" * 40, 7])
+def test_load_refuses_a_source_that_is_not_the_fetched_snapshot(tmp_path, monkeypatch):
+    loras = manager()
+    mutate = Mock()
+    monkeypatch.setattr(loras, "_mutate", mutate)
+
+    with pytest.raises(ValueError, match="snapshot"):
+        loras.load("a", "a" * 40, source="/cache/a")
+    other = prepared(loras, tmp_path, monkeypatch, "b")
+    with pytest.raises(ValueError, match="snapshot"):
+        loras.load("a", "a" * 40, source=other)
+    mutate.assert_not_called()
+    assert loras.available == []
+    loras.load("a", "a" * 40, source=prepared(loras, tmp_path, monkeypatch))
+    mutate.assert_called_once()
+
+
+def test_an_unpinned_source_refuses_any_revision(tmp_path, monkeypatch):
+    loras = manager()
+    resolve = Mock()
+    monkeypatch.setattr("sie_server.adapters.sglang._lora.resolve_lora_source", resolve)
+    mutate = Mock()
+    monkeypatch.setattr(loras, "_mutate", mutate)
+
+    with pytest.raises(ValueError, match="revision"):
+        loras.fetch("b", "c" * 40)
+    resolve.assert_not_called()
+    snapshot = prepared(loras, tmp_path, monkeypatch, "b")
+    with pytest.raises(ValueError, match="revision"):
+        loras.load("b", "c" * 40, source=snapshot)
+    mutate.assert_not_called()
+
+
+@pytest.mark.parametrize("pin", ["main", "a" * 39, "g" * 40, "A" * 40, 7])
 def test_construction_refuses_a_pin_that_is_not_an_immutable_commit(pin):
     with pytest.raises(ValueError, match="40-hex"):
         manager(revisions={"org/a": pin})
 
 
-def test_failed_attach_rolls_back_or_keeps_uncertain_reservation(monkeypatch):
+def test_failed_attach_rolls_back_or_keeps_uncertain_reservation(tmp_path, monkeypatch):
     loras = manager()
     mutate = Mock(side_effect=[RuntimeError("private source failure"), None])
     monkeypatch.setattr(loras, "_mutate", mutate)
     with pytest.raises(RuntimeError, match="private source"):
-        loras.load("a", source="/cache/a")
+        loras.load("a", source=prepared(loras, tmp_path, monkeypatch))
     assert mutate.call_args_list[1].args == ("unload_lora_adapter", {"lora_name": "a"})
     assert loras.available == []
     mutate.side_effect = [TimeoutError(), TimeoutError()]
+    snapshot = prepared(loras, tmp_path, monkeypatch)
     with pytest.raises(LoraStateUncertainError, match="rollback"):
-        loras.load("a", source="/cache/a")
+        loras.load("a", source=snapshot)
     mutate.reset_mock(side_effect=True)
     with pytest.raises(LoraStateUncertainError, match="reload"):
-        loras.load("a", source="/cache/a")
+        loras.load("a", source=snapshot)
     mutate.assert_not_called()
 
 
-def test_eviction_rejects_new_leases_and_drains_before_http(monkeypatch):
+def test_eviction_rejects_new_leases_and_drains_before_http(tmp_path, monkeypatch):
     loras = manager()
     mutate = Mock()
     monkeypatch.setattr(loras, "_mutate", mutate)
-    loras.load("a", source="/cache/a")
+    loras.load("a", source=prepared(loras, tmp_path, monkeypatch))
     mutate.reset_mock()
     with ThreadPoolExecutor() as pool:
         with loras.lease("a"):
@@ -421,10 +471,10 @@ def test_eviction_rejects_new_leases_and_drains_before_http(monkeypatch):
     assert loras.available == []
 
 
-def test_failed_unload_keeps_adapter_unavailable(monkeypatch):
+def test_failed_unload_keeps_adapter_unavailable(tmp_path, monkeypatch):
     loras = manager()
     monkeypatch.setattr(loras, "_mutate", Mock())
-    loras.load("a", source="/cache/a")
+    loras.load("a", source=prepared(loras, tmp_path, monkeypatch))
     monkeypatch.setattr(loras, "_mutate", Mock(side_effect=TimeoutError()))
     with pytest.raises(LoraStateUncertainError, match="removal"):
         loras.unload("a")
@@ -479,10 +529,10 @@ def test_teardown_refuses_new_leases_while_existing_lease_can_finish():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ending", ["close", "cancel", "error", "complete"])
-async def test_generation_lease_released_for_all_iterator_endings(ending, monkeypatch):
+async def test_generation_lease_released_for_all_iterator_endings(ending, tmp_path, monkeypatch):
     loras = manager()
     monkeypatch.setattr(loras, "_mutate", Mock())
-    loras.load("a", source="/cache/a")
+    loras.load("a", source=prepared(loras, tmp_path, monkeypatch))
     gate = asyncio.Event()
     closed = threading.Event()
 

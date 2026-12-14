@@ -25,6 +25,7 @@ from sie_server.adapters._generation_base import (
 from sie_server.adapters._lora_source import resolve_lora_source
 from sie_server.adapters.lora import LoraRuntimeConfig, LoraStateUncertainError, LoraUnavailableError
 from sie_server.adapters.peft_lora_mixin import is_lora_weight_key
+from sie_server.config.model import is_immutable_revision
 
 _FILES = ["adapter_config.json", "adapter_model.safetensors"]
 
@@ -181,7 +182,7 @@ class SGLangLoraManager:
             raise ValueError("A LoRA served name cannot shadow another declared source id")
         self.revisions = revisions or {}
         if any(
-            pin is not None and (not isinstance(pin, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", pin))
+            pin is not None and (not isinstance(pin, str) or not is_immutable_revision(pin))
             for pin in self.revisions.values()
         ):
             raise ValueError("LoRA revisions must be immutable 40-hex commits")
@@ -252,7 +253,7 @@ class SGLangLoraManager:
 
     def _check_revision(self, source: str, revision: str | None) -> str | None:
         declared_revision = self.revisions.get(source)
-        if declared_revision is not None and revision not in (None, declared_revision):
+        if revision is not None and revision != declared_revision:
             raise ValueError("LoRA revision does not match the declared immutable revision")
         return declared_revision
 
@@ -264,7 +265,7 @@ class SGLangLoraManager:
                 raise RuntimeError("The LoRA engine was unloaded during fetch")
             if source in self._snapshots:
                 return self._snapshots[source].name
-        directory = resolve_lora_source(source, declared_revision or revision)
+        directory = resolve_lora_source(source, declared_revision)
         config = json.loads((directory / _FILES[0]).read_text())
         if not isinstance(config, dict) or config.get("peft_type") != "LORA":
             raise ValueError("SGLang requires a PEFT LoRA adapter")
@@ -428,12 +429,15 @@ class SGLangLoraManager:
     def load(self, name: str, revision: str | None = None, *, source: str | None = None) -> int:
         declared = self.source(name)
         self._check_revision(declared, revision)
-        directory = source or self.fetch(declared, revision)
+        directory = source if source is not None else self.fetch(declared, revision)
         with self._condition:
             if declared in self._uncertain:
                 raise LoraStateUncertainError("LoRA state requires a model reload")
             if declared in self._loaded:
                 return 0
+            snapshot = self._snapshots.get(declared)
+            if snapshot is None or snapshot.name != directory:
+                raise ValueError("LoRA source must be this declaration's validated snapshot")
         try:
             self._mutate("load_lora_adapter", {"lora_name": self._names[declared], "lora_path": directory})
         except Exception:

@@ -2,12 +2,20 @@
 
 import asyncio
 import threading
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 from sie_server.adapters.sglang.generation import SGLangGenerationAdapter
 from sie_server.core.model_loader import LoadedLora, LoadedModel
 from sie_server.core.registry import ModelRegistry
+
+
+def validated_snapshot(adapter, name):
+    """Stand in for SGLang's fetch: register the snapshot the manager attaches, without reading files."""
+    source = adapter._lora.source(name)
+    adapter._lora._snapshots[source] = SimpleNamespace(name=f"/cache/{source}", cleanup=Mock())
+    return f"/cache/{source}"
 
 
 def registry_with_loras(monkeypatch, *, capacity=1, preload=None):
@@ -22,7 +30,9 @@ def registry_with_loras(monkeypatch, *, capacity=1, preload=None):
         max_loaded_loras=capacity,
     )
     adapter._lora.started()
-    monkeypatch.setattr(adapter, "fetch_lora", Mock(return_value="/cache/adapter"))
+    monkeypatch.setattr(
+        adapter, "fetch_lora", Mock(side_effect=lambda name, revision=None: validated_snapshot(adapter, name))
+    )
     monkeypatch.setattr(adapter, "discard_lora_source", Mock(wraps=adapter.discard_lora_source))
     monkeypatch.setattr(adapter._lora, "_mutate", Mock())
     config = Mock()
@@ -87,10 +97,10 @@ async def test_loading_slot_cannot_be_evicted_or_overcommitted(monkeypatch):
     registry, loaded, adapter = registry_with_loras(monkeypatch)
     entered, release = threading.Event(), threading.Event()
 
-    def fetch(*args):
+    def fetch(name, revision=None):
         entered.set()
         assert release.wait(2)
-        return "/cache/a"
+        return validated_snapshot(adapter, name)
 
     monkeypatch.setattr(adapter, "fetch_lora", Mock(side_effect=fetch))
     assert await registry.ensure_lora_loaded_async("base", "a") == (False, True)

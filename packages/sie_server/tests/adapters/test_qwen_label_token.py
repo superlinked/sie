@@ -503,8 +503,9 @@ def test_a_load_during_an_eviction_waits_and_attaches_the_lora_again(cuda_free, 
     assert score(adapter, ["hello"], lora="a")
 
 
+@pytest.mark.parametrize("revision", ["b" * 40, "A" * 40], ids=["other", "uppercase"])
 def test_load_refuses_a_revision_other_than_the_pin_with_a_prefetched_source(
-    cuda_free, checkpoint, tmp_path, monkeypatch
+    cuda_free, checkpoint, tmp_path, monkeypatch, revision
 ):
     adapter, _, sources = loaded(checkpoint, tmp_path)
     monkeypatch.setattr(
@@ -514,7 +515,9 @@ def test_load_refuses_a_revision_other_than_the_pin_with_a_prefetched_source(
     source = adapter.fetch_lora("a")
 
     with pytest.raises(ValueError, match="revision differs"):
-        adapter.load_lora("a", "b" * 40, source=source)
+        adapter.fetch_lora("a", revision)
+    with pytest.raises(ValueError, match="revision differs"):
+        adapter.load_lora("a", revision, source=source)
     assert adapter._lora_slots == {}
     adapter.load_lora("a", "a" * 40, source=source)
     assert str(sources["a"]) in adapter._lora_slots
@@ -534,7 +537,23 @@ def test_load_refuses_a_source_that_is_not_the_fetched_directory(cuda_free, chec
     assert str(sources["a"]) in adapter._lora_slots
 
 
-@pytest.mark.parametrize("pin", ["main", "a" * 39, "g" * 40, 7])
+def test_a_second_fetch_replaces_the_directory_a_load_accepts(cuda_free, checkpoint, tmp_path, monkeypatch):
+    adapter, _, sources = loaded(checkpoint, tmp_path)
+    first = adapter.fetch_lora("a")
+    moved = tmp_path / "moved"
+    shutil.copytree(sources["a"], moved)
+    monkeypatch.setattr(qwen_label_token, "resolve_lora_source", lambda source, revision=None, *, optional=(): moved)
+    second = adapter.fetch_lora("a")
+
+    assert second != first
+    with pytest.raises(ValueError, match="fetched"):
+        adapter.load_lora("a", source=first)
+    assert adapter._lora_slots == {}
+    adapter.load_lora("a", source=second)
+    assert str(sources["a"]) in adapter._lora_slots
+
+
+@pytest.mark.parametrize("pin", ["main", "a" * 39, "g" * 40, "A" * 40, 7])
 def test_construction_refuses_a_pin_that_is_not_an_immutable_commit(checkpoint, tmp_path, pin):
     with pytest.raises(ValueError, match="40-hex"):
         QwenLabelTokenAdapter(
