@@ -124,6 +124,7 @@ async def test_metadata_reports_docling_engine() -> None:
     result = await jobs.docs_to_markdown(client, document_base64="", filename="report.pdf")
 
     assert result["metadata"]["engine"] == "docling"
+    assert "page_spans" not in result["metadata"]
 
 
 async def test_engine_vl_ocr_renders_pdf_and_stitches_pages(make_pdf: Callable[[int], bytes]) -> None:
@@ -141,6 +142,10 @@ async def test_engine_vl_ocr_renders_pdf_and_stitches_pages(make_pdf: Callable[[
     assert result["markdown"] == "scanned page text\n\nscanned page text"
     assert result["metadata"]["engine"] == "vl-ocr"
     assert result["metadata"]["source_pages"] == 2
+    assert result["metadata"]["page_spans"] == [
+        {"page": 1, "start": 0, "end": 17},
+        {"page": 2, "start": 19, "end": 36},
+    ]
     # One batched VL-OCR call, two image items (one per page), routed to the VL-OCR model.
     assert client.calls[0]["model"] == "opendatalab/MinerU2.5-Pro-2604-1.2B"
     assert len(client.calls[0]["items"]) == 2
