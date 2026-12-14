@@ -1,0 +1,348 @@
+"""Fixed-head text classifiers: Hugging Face ``AutoModelForSequenceClassification`` checkpoints.
+
+The classes are the checkpoint's ``config.id2label``, so a request sends no
+labels. Scores follow transformers' ``TextClassificationPipeline``: a softmax
+over every class for a single-label head, an independent sigmoid per class for a
+``multi_label_classification`` head or a head with one class. Regression heads
+are refused at load.
+
+``labels`` selects a subset of the classes to return, without renormalizing,
+and every class is returned best first. ``options.overflow_policy`` ``error``
+fails an item longer than the window with ``INPUT_TOO_LONG``. Otherwise the
+first ``max_seq_length`` tokens are read.
+"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, ClassVar
+
+import torch
+
+from sie_server.adapters._flash_base import FlashBaseAdapter
+from sie_server.adapters._spec import AdapterSpec
+from sie_server.adapters._transformers_compat import install_transformers_security_fixes
+from sie_server.adapters._types import ERR_NOT_LOADED, ComputePrecision
+from sie_server.core.extract_cost import MAX_EXTRACT_LABELS
+from sie_server.core.inference_output import ExtractItemError, ExtractOutput
+from sie_server.types.inputs import InvalidInputError
+from sie_server.types.overflow_policy import DEFAULT_OVERFLOW_POLICY, VALID_OVERFLOW_POLICIES
+from sie_server.types.responses import Classification, ErrorCode
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
+
+    from sie_server.types.inputs import Item
+
+logger = logging.getLogger(__name__)
+
+_OPTIONS = frozenset({"overflow_policy"})
+_OFFSET_POSITION_MODEL_TYPES = frozenset(
+    {"roberta", "xlm-roberta", "xlm-roberta-xl", "camembert", "roberta-prelayernorm", "data2vec-text"}
+)
+_NO_LIMIT = 1 << 40
+_MAX_QUOTED_CHARS = 64
+_MAX_LISTED_LABELS = 32
+
+
+class SequenceClassificationAdapter(FlashBaseAdapter):
+    """Serve a fine-tuned classification head through ``extract``."""
+
+    spec: ClassVar[AdapterSpec] = AdapterSpec(
+        inputs=("text",),
+        outputs=("json",),
+        unload_fields=("_model", "_tokenizer", "_dtype"),
+    )
+
+    def __init__(
+        self,
+        model_name_or_path: str | Path,
+        *,
+        max_seq_length: int | None = None,
+        max_forward_tokens: int = 16384,
+        compute_precision: ComputePrecision = "float16",
+        attn_implementation: str | None = None,
+        revision: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """``max_seq_length`` counts special tokens and is clamped to the checkpoint's limits.
+
+        ``max_forward_tokens`` is the padded-token budget of one forward pass.
+        CPU always runs float32, and probabilities are computed in float32.
+        """
+        _ = kwargs
+        if max_seq_length is not None and (
+            isinstance(max_seq_length, bool) or not isinstance(max_seq_length, int) or max_seq_length < 2
+        ):
+            raise ValueError("max_seq_length must be an integer of at least 2")
+        if isinstance(max_forward_tokens, bool) or not isinstance(max_forward_tokens, int) or max_forward_tokens < 1:
+            raise ValueError("max_forward_tokens must be a positive integer")
+        self._model_name_or_path = str(model_name_or_path)
+        self._max_seq_length = max_seq_length
+        self._max_forward_tokens = max_forward_tokens
+        self._compute_precision = compute_precision
+        self._attn_implementation = attn_implementation
+        self._revision = revision
+
+        self._model: Any = None
+        self._tokenizer: PreTrainedTokenizerBase | None = None
+        self._device: str | None = None
+        self._dtype: torch.dtype | None = None
+        self._labels: tuple[str, ...] = ()
+        self._label_index: dict[str, int] = {}
+        self._sigmoid = False
+        self._max_length = 0
+        self._pad_token_id = 0
+
+    def _resolve_dtype(self) -> torch.dtype:
+        if self._device is None or not self._device.startswith(("cuda", "mps")):
+            return torch.float32
+        return super()._resolve_dtype()
+
+    def load(self, device: str) -> None:
+        from transformers import AutoConfig, AutoModelForSequenceClassification, AutoTokenizer
+
+        install_transformers_security_fixes()
+        self._device = device
+        self._dtype = self._resolve_dtype()
+        shared: dict[str, Any] = {}
+        if self._revision is not None:
+            shared["revision"] = self._revision
+
+        config = AutoConfig.from_pretrained(self._model_name_or_path, **shared)
+        labels, sigmoid = self._read_head(config)
+        if hasattr(config, "reference_compile"):
+            # ModernBERT otherwise torch.compiles its embeddings on the first CUDA call.
+            config.reference_compile = False
+
+        model_kwargs: dict[str, Any] = {"config": config, "dtype": self._dtype}
+        if self._attn_implementation is not None:
+            model_kwargs["attn_implementation"] = self._attn_implementation
+        tokenizer = AutoTokenizer.from_pretrained(self._model_name_or_path, **shared)
+        model = AutoModelForSequenceClassification.from_pretrained(self._model_name_or_path, **shared, **model_kwargs)
+        model.to(device)
+        model.eval()
+
+        capacity = self._capacity(tokenizer, config)
+        if self._max_seq_length is not None:
+            max_length = min(self._resolve_tokenizer_ceiling(tokenizer, model, self._max_seq_length), capacity)
+        elif capacity < _NO_LIMIT:
+            max_length = capacity
+        else:
+            raise ValueError("Set max_seq_length: the checkpoint declares no sequence length limit")
+        if max_length <= tokenizer.num_special_tokens_to_add(pair=False):
+            raise ValueError("max_seq_length leaves no room for text next to the special tokens")
+        pad = tokenizer.pad_token_id
+        if pad is None:
+            pad = getattr(config, "pad_token_id", None)
+        if pad is None:
+            raise ValueError("The tokenizer defines no padding token")
+
+        self._tokenizer = tokenizer
+        self._model = model
+        self._labels = labels
+        self._label_index = {label: index for index, label in enumerate(labels)}
+        self._sigmoid = sigmoid
+        self._max_length = max_length
+        self._pad_token_id = int(pad)
+        logger.info(
+            "Loaded %s: %d classes, max_length=%d, dtype=%s",
+            self._model_name_or_path,
+            len(labels),
+            max_length,
+            self._dtype,
+        )
+
+    @staticmethod
+    def _capacity(tokenizer: Any, config: Any) -> int:
+        """The most tokens the tokenizer and the position table allow, or ``_NO_LIMIT``."""
+        caps = [_NO_LIMIT]
+        declared = getattr(tokenizer, "model_max_length", None)
+        if isinstance(declared, int) and 0 < declared < _NO_LIMIT:
+            caps.append(declared)
+        positions = getattr(config, "max_position_embeddings", None)
+        if isinstance(positions, int) and positions > 0:
+            if getattr(config, "model_type", None) in _OFFSET_POSITION_MODEL_TYPES:
+                # RoBERTa-style embeddings number positions from padding_idx + 1.
+                positions -= int(getattr(config, "pad_token_id", 1) or 0) + 1
+            caps.append(positions)
+        return min(caps)
+
+    @staticmethod
+    def _read_head(config: Any) -> tuple[tuple[str, ...], bool]:
+        """Return the class names and whether each class takes a sigmoid (multi-label or one class)."""
+        problem_type = getattr(config, "problem_type", None)
+        if problem_type == "regression":
+            raise ValueError("Regression heads are not supported: their outputs are not class probabilities")
+        if problem_type not in (None, "single_label_classification", "multi_label_classification"):
+            raise ValueError(f"Unsupported problem_type {problem_type!r}")
+        num_labels = int(getattr(config, "num_labels", 0) or 0)
+        id2label = getattr(config, "id2label", None) or {}
+        names: list[str] = []
+        for index in range(num_labels):
+            name = id2label.get(index, id2label.get(str(index)))
+            if not isinstance(name, str) or not name:
+                raise ValueError(f"config.id2label has no name for class {index}")
+            names.append(name)
+        if not names:
+            raise ValueError("The checkpoint declares no classes (config.num_labels)")
+        if len(set(names)) != len(names):
+            raise ValueError("config.id2label names must be unique")
+        return tuple(names), problem_type == "multi_label_classification" or num_labels == 1
+
+    def _metering_max_length(self) -> int | None:
+        # The clamped window, not the requested max_seq_length, is what the model reads.
+        return self._max_length or None
+
+    def _selected_classes(self, labels: list[str] | None) -> list[int] | None:
+        if labels is None:
+            return None
+        if not isinstance(labels, list) or not labels:
+            raise InvalidInputError("labels must be a non-empty list of the model's class names")
+        if len(labels) > MAX_EXTRACT_LABELS:
+            raise InvalidInputError(f"A request may carry at most {MAX_EXTRACT_LABELS} labels")
+        selected: list[int] = []
+        for label in labels:
+            index = self._label_index.get(label) if isinstance(label, str) else None
+            if index is None:
+                known = ", ".join(_quoted(name) for name in self._labels[:_MAX_LISTED_LABELS])
+                more = len(self._labels) - _MAX_LISTED_LABELS
+                raise InvalidInputError(
+                    f"Label {_quoted(label)} is not one of this model's classes ({known}"
+                    f"{f' and {more} more' if more > 0 else ''}). "
+                    "Fixed-head classifiers score only the classes they were trained on."
+                )
+            selected.append(index)
+        if len(set(selected)) != len(selected):
+            raise InvalidInputError("labels must be unique")
+        return selected
+
+    @staticmethod
+    def _error_on_overflow(options: dict[str, Any] | None) -> bool:
+        opts = options or {}
+        unknown = sorted(str(key) for key in opts if key not in _OPTIONS)
+        if unknown:
+            message = f"Unsupported option(s) {', '.join(_quoted(key) for key in unknown[:8])}"
+            raise InvalidInputError(f"{message}. This classifier takes only overflow_policy")
+        policy = opts.get("overflow_policy", DEFAULT_OVERFLOW_POLICY)
+        if policy not in VALID_OVERFLOW_POLICIES:
+            raise InvalidInputError(f"overflow_policy must be one of {', '.join(sorted(VALID_OVERFLOW_POLICIES))}")
+        return policy == "error"
+
+    def _encode(self, texts: list[str]) -> tuple[list[list[int]], list[bool]]:
+        """Token ids truncated to the window, and whether each whole text overflowed it."""
+        tokenizer = self._tokenizer
+        if tokenizer is None:
+            raise RuntimeError(ERR_NOT_LOADED)
+        if not texts:
+            return [], []
+        window = self._max_length
+        # One token past the window shows whether a text overflows it. Only
+        # those texts are tokenized again, at the window, as the pipeline does.
+        with self._tokenizer_guard():
+            rows = [
+                list(ids)
+                for ids in tokenizer(texts, truncation=True, max_length=window + 1, return_attention_mask=False)[
+                    "input_ids"
+                ]
+            ]
+            overflowed = [len(row) > window for row in rows]
+            long = [i for i, over in enumerate(overflowed) if over]
+            if long:
+                again = tokenizer(
+                    [texts[i] for i in long], truncation=True, max_length=window, return_attention_mask=False
+                )
+                for i, ids in zip(long, again["input_ids"], strict=True):
+                    rows[i] = list(ids)
+        return rows, overflowed
+
+    def _forward(self, rows: list[list[int]]) -> torch.Tensor:
+        """Logits for every row, in float32, run longest first in padded-token-budgeted chunks."""
+        self._check_loaded()
+        order = sorted(range(len(rows)), key=lambda r: len(rows[r]), reverse=True)
+        logits = torch.empty((len(rows), len(self._labels)), dtype=torch.float32)
+        for start, count in _chunks([len(rows[r]) for r in order], self._max_forward_tokens):
+            longest = len(rows[order[start]])
+            chunk = order[start : start + count]
+            input_ids = torch.full((count, longest), self._pad_token_id, dtype=torch.long)
+            attention_mask = torch.zeros((count, longest), dtype=torch.long)
+            for j, r in enumerate(chunk):
+                input_ids[j, : len(rows[r])] = torch.tensor(rows[r], dtype=torch.long)
+                attention_mask[j, : len(rows[r])] = 1
+            with torch.inference_mode():
+                out = self._model(input_ids=input_ids.to(self._device), attention_mask=attention_mask.to(self._device))
+            logits[chunk] = out.logits.float().cpu()
+        return logits
+
+    def extract(
+        self,
+        items: list[Item],
+        *,
+        labels: list[str] | None = None,
+        output_schema: dict[str, Any] | None = None,
+        instruction: str | None = None,
+        options: dict[str, Any] | None = None,
+        prepared_items: list[Any] | None = None,
+    ) -> ExtractOutput:
+        """Score every item against the checkpoint's classes."""
+        _ = prepared_items
+        self._check_loaded()
+        if output_schema is not None or instruction is not None:
+            raise InvalidInputError("A fixed-head classifier takes no output_schema or instruction")
+        selected = self._selected_classes(labels)
+        error_on_overflow = self._error_on_overflow(options)
+
+        errors: list[ExtractItemError | None] = [None] * len(items)
+        readable: list[int] = []
+        for i, item in enumerate(items):
+            if isinstance(item.text, str):
+                readable.append(i)
+            else:
+                errors[i] = ExtractItemError(code=ErrorCode.INVALID_INPUT.value, message="Item must have text")
+        rows, overflowed = self._encode([items[i].text or "" for i in readable])
+        kept: list[int] = []
+        kept_rows: list[list[int]] = []
+        for i, row, overflow in zip(readable, rows, overflowed, strict=True):
+            if overflow and error_on_overflow:
+                message = f"The text does not fit in the model's {self._max_length}-token window"
+                errors[i] = ExtractItemError(code=ErrorCode.INPUT_TOO_LONG.value, message=message)
+                continue
+            kept.append(i)
+            kept_rows.append(row)
+
+        classifications: list[list[Classification]] = [[] for _ in items]
+        counts = [0] * len(items)
+        if kept_rows:
+            logits = self._forward(kept_rows)
+            scores = torch.sigmoid(logits) if self._sigmoid else torch.softmax(logits, dim=-1)
+            for i, row, item_scores in zip(kept, kept_rows, scores.tolist(), strict=True):
+                classifications[i] = self._rank(item_scores, selected)
+                counts[i] = len(row)
+        return ExtractOutput(
+            entities=[[] for _ in items],
+            classifications=classifications,
+            errors=errors if any(error is not None for error in errors) else None,
+            input_token_counts=counts,
+        )
+
+    def _rank(self, scores: list[float], selected: list[int] | None) -> list[Classification]:
+        indices = range(len(self._labels)) if selected is None else selected
+        ranked = sorted(indices, key=lambda i: (-scores[i], i))
+        return [Classification(label=self._labels[i], score=float(scores[i])) for i in ranked]
+
+
+def _chunks(lengths: list[int], budget: int) -> list[tuple[int, int]]:
+    """Split rows sorted longest first into (start, count) forward passes of at most ``budget`` padded tokens."""
+    chunks: list[tuple[int, int]] = []
+    start = 0
+    while start < len(lengths):
+        count = min(max(1, budget // max(1, lengths[start])), len(lengths) - start)
+        chunks.append((start, count))
+        start += count
+    return chunks
+
+
+def _quoted(value: object) -> str:
+    text = repr(value)
+    return text if len(text) <= _MAX_QUOTED_CHARS else f"{text[: _MAX_QUOTED_CHARS - 3]}..."
