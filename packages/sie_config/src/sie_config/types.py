@@ -36,6 +36,9 @@ class ConfigDeltaNotification:
     model_config: str  # full YAML
     affected_bundles: list[str]
     bundle_config_hash: str  # set per-bundle subject publish
+    # Adapter class path -> question surfaces, from the adapter surfaces manifest.
+    # None (null) when no manifest is loaded: the gateway uses its compiled-in one.
+    surfaces: dict[str, list[str]] | None = None
 
 
 @dataclass
@@ -46,6 +49,9 @@ class ConfigSnapshotModel:
     model_config: dict
     raw_yaml: str | None
     affected_bundles: list[str] = field(default_factory=list)
+    # Adapter class path -> question surfaces, from the adapter surfaces manifest.
+    # None (null) when no manifest is loaded: the gateway uses its compiled-in one.
+    surfaces: dict[str, list[str]] | None = None
 
 
 @dataclass

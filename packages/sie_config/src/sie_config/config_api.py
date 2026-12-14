@@ -964,6 +964,7 @@ async def add_model(request: Request) -> Response:
                             model_pool=model_pool,
                             bundle_pool_config_hashes=bundle_pool_config_hashes,
                             bundle_adapters=bundle_adapters,
+                            surfaces=model_registry.get_model_surfaces(model_id),
                         )
                     )
                 except PartialPublishError as e:
@@ -1262,6 +1263,7 @@ async def replace_model(request: Request, model_id: str) -> Response:
                             model_pool=model_pool,
                             bundle_pool_config_hashes=bundle_pool_config_hashes,
                             bundle_adapters=bundle_adapters,
+                            surfaces=model_registry.get_model_surfaces(model_id),
                         )
                     )
                 except PartialPublishError as e:
@@ -2000,6 +2002,13 @@ async def latest_epoch(request: Request) -> dict[str, int | str]:
       gateway compares it with the digest of the aliases it installed and
       re-fetches the export on a mismatch, which also covers no-store
       deployments whose epoch stays at zero.
+    - ``adapter_surfaces_hash`` (hex sha256 or a sentinel): fingerprint over
+      the adapter surfaces manifest beside the bundles
+      (``ModelRegistry.compute_adapter_surfaces_hash``). A gateway re-fetches
+      the export when it differs from the value installed with its last
+      export, so a manifest-only redeploy reaches running gateways.
+      ``compiled-fallback`` when no manifest is loaded, so a later restart
+      with one changes it. Empty only without a registry.
 
     Intentionally uses read auth rather than admin auth — the epoch is a
     monotonic integer counter and the hash is a one-way digest; neither
@@ -2019,11 +2028,13 @@ async def latest_epoch(request: Request) -> dict[str, int | str]:
     bundles_hash = model_registry.compute_bundles_hash() if model_registry is not None else ""
     bundle_config_hashes_hash = model_registry.compute_bundle_config_hashes_hash() if model_registry is not None else ""
     model_aliases_hash = model_registry.compute_model_aliases_hash() if model_registry is not None else ""
+    adapter_surfaces_hash = model_registry.compute_adapter_surfaces_hash() if model_registry is not None else ""
     return {
         "epoch": epoch,
         "bundles_hash": bundles_hash,
         "bundle_config_hashes_hash": bundle_config_hashes_hash,
         "model_aliases_hash": model_aliases_hash,
+        "adapter_surfaces_hash": adapter_surfaces_hash,
     }
 
 
@@ -2109,6 +2120,7 @@ async def export_snapshot(request: Request) -> Response:
                     "affected_bundles": model_registry.get_model_export_bundles(model_name),
                     "pool": model_registry.get_model_pool_name(model_name),
                     "source": "api" if model_name in api_models else "filesystem",
+                    "surfaces": model_registry.get_model_surfaces(model_name),
                 }
             )
 

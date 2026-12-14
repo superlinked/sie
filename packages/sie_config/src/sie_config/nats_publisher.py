@@ -288,6 +288,7 @@ class NatsPublisher:
         model_pool: str = "default",
         bundle_pool_config_hashes: dict[str, dict[str, str]] | None = None,
         bundle_adapters: dict[str, list[str]] | None = None,
+        surfaces: dict[str, list[str]] | None = None,
     ) -> None:
         """Publish config change notifications to NATS.
 
@@ -303,7 +304,7 @@ class NatsPublisher:
         (``router_id``, ``bundle_id``, ``epoch``, ``bundle_config_hash``,
         ``model_id``, ``profiles_added``, ``model_config``,
         ``affected_bundles``, ``pool``, ``bundle_pool_config_hashes``,
-        ``bundle_adapters``).
+        ``bundle_adapters``, ``surfaces``).
         See ``packages/sie_gateway/src/nats/manager.rs::ConfigNotification``.
 
         Args:
@@ -316,6 +317,9 @@ class NatsPublisher:
             model_pool: Canonical pool assignment for the changed model.
             bundle_pool_config_hashes: Nested bundle_id -> pool -> hash map.
             bundle_adapters: bundle_id -> adapter modules the hashes were scoped by.
+            surfaces: Adapter class path -> question surfaces, for the classes the
+                model's profiles name that the adapter surfaces manifest lists.
+                ``None`` (sent as ``null``) when no manifest is loaded.
 
         Raises:
             RuntimeError: If NATS is not connected.
@@ -367,6 +371,7 @@ class NatsPublisher:
                 "pool": normalized_pool,
                 "bundle_pool_config_hashes": pool_hashes,
                 "bundle_adapters": adapters_by_bundle,
+                "surfaces": surfaces,
             }
             encoded = meteorjson.dumps(payload)
 

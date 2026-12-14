@@ -507,6 +507,41 @@ def _base_route_adapter_modules(profiles: dict) -> set[str]:
     return {module_path} if module_path else set()
 
 
+# Generated beside the bundles from each adapter class's ``AdapterSpec.surfaces``
+# (``sie_server.adapters.surfaces``). ``sie-config`` cannot import the adapters,
+# so this file is its only record of which classes answer a question surface.
+ADAPTER_SURFACES_MANIFEST = "adapter_surfaces.json"
+# The adapter surfaces hash without a manifest. It is non-empty, so a gateway that
+# installed this state re-reads the export once a restart loads a manifest, and
+# never keeps a mix of manifest stamps and compiled-in entries.
+COMPILED_FALLBACK_ADAPTER_SURFACES_HASH = "compiled-fallback"
+
+
+def _load_adapter_surfaces(bundles_dir: Path) -> dict[str, list[str]] | None:
+    """Read the adapter surfaces manifest beside the bundles: adapter class path to surfaces.
+
+    ``None`` for a missing, unreadable or malformed manifest. Models are then
+    exported and published with ``surfaces: null``, and each gateway uses the
+    manifest compiled into it rather than an empty answer from this service.
+    """
+    path = bundles_dir / ADAPTER_SURFACES_MANIFEST
+    try:
+        # Read without a prior existence check: ``Path.exists`` raises on errors such as EACCES.
+        adapters = json.loads(path.read_text(encoding="utf-8"))["adapters"]
+        if not isinstance(adapters, dict) or not all(
+            isinstance(surfaces, list) and all(isinstance(surface, str) for surface in surfaces)
+            for surfaces in adapters.values()
+        ):
+            raise TypeError("adapters must map class paths to lists of surface names")
+    except FileNotFoundError:
+        logger.warning("No %s beside the bundles at %s; models carry no surfaces", path.name, bundles_dir)
+        return None
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        logger.error("Ignoring unreadable or malformed %s: %s; models carry no surfaces", path, error)
+        return None
+    return {str(adapter): list(surfaces) for adapter, surfaces in adapters.items()}
+
+
 def _matching_bundle_names(adapter_modules: set[str], bundles: dict[str, BundleInfo]) -> list[str]:
     """Return bundle ids compatible with the provided adapter modules."""
     if not adapter_modules:
@@ -719,6 +754,7 @@ class ModelRegistry:
         # reconstruct the full YAML across multiple profile-append writes.
         self._model_full_configs: dict[str, dict] = {}
         self._bundle_hash_cache: dict[str, str] = {}
+        self._adapter_surfaces: dict[str, list[str]] | None = None
         # Model aliases (lower-cased alias -> target spec). Written only
         # through the alias API, so a filesystem reload leaves them in place.
         self._model_aliases: dict[str, str] = {}
@@ -934,6 +970,8 @@ class ModelRegistry:
                 {m: sorted(mods) for m, mods in sorted(unrouteable.items())},
             )
 
+        new_adapter_surfaces = _load_adapter_surfaces(self._bundles_dir)
+
         # Atomic swap under lock. Replace each top-level dict with a new
         # one (rather than .clear() + .update()) so lock-free readers
         # can't observe a partially-populated state.
@@ -950,6 +988,7 @@ class ModelRegistry:
             self._model_full_configs = new_model_full_configs
             self._unrouteable_models = unrouteable
             self._bundle_hash_cache = {}
+            self._adapter_surfaces = new_adapter_surfaces
 
         logger.info(
             "ModelRegistry loaded: %d bundles, %d models",
@@ -1111,6 +1150,39 @@ class ModelRegistry:
                 return []
             modules = _adapter_modules_for_profiles(profiles, self._model_profiles.get(canonical, set()))
             return _matching_bundle_names(modules, self._bundles)
+
+    def get_model_surfaces(self, model_name: str) -> dict[str, list[str]] | None:
+        """Return the question surfaces of the adapter classes a catalog model's profiles name.
+
+        Keyed by adapter class path, as the adapter surfaces manifest lists them.
+        A class the manifest does not list, such as a custom adapter, is absent
+        and answers no question surface. ``None`` when no manifest is loaded.
+        """
+        with self._lock:
+            manifest = self._adapter_surfaces
+            if manifest is None:
+                return None
+            canonical = self._model_names_lower.get(model_name.lower(), model_name)
+            full_config = self._model_full_configs.get(canonical, {})
+            profiles = full_config.get("profiles", {}) if isinstance(full_config, dict) else {}
+            if not isinstance(profiles, dict):
+                return {}
+            paths = {path for name in profiles if (path := _effective_adapter_path(profiles, name))}
+            return {path: list(manifest[path]) for path in sorted(paths) if path in manifest}
+
+    def compute_adapter_surfaces_hash(self) -> str:
+        """SHA-256 over the loaded adapter surfaces manifest, or ``compiled-fallback`` without one.
+
+        Served on ``GET /v1/configs/epoch`` so a gateway re-reads the export
+        when only the manifest changed, which neither the epoch nor the
+        bundle hashes observe.
+        """
+        with self._lock:
+            manifest = self._adapter_surfaces
+        if manifest is None:
+            return COMPILED_FALLBACK_ADAPTER_SURFACES_HASH
+        payload = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     def get_model_pool_name(self, model_name: str) -> str:
         """Return the canonical routing pool for a catalog model."""
