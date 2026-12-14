@@ -291,6 +291,8 @@ const URL_NAMES = new Set(["url", "ref", "wsUrl", "location", "baseUrl"]);
 /** Error properties that carry no text quoted from elsewhere. */
 const SAFE_ERROR_PROPERTIES = new Set(["name", "code", "kind", "status", "statusCode"]);
 const TEXT_PROPERTIES = new Set(["message", "stack"]);
+/** Properties of a parsed URL that hold only its origin, without userinfo, path or query. */
+const URL_ORIGIN_PROPERTIES = new Set(["protocol", "host", "hostname", "port", "origin"]);
 /**
  * Calls whose result is only a URL origin, whatever they are given. `safeLabel`
  * is not one: it removes control characters but keeps printable userinfo, a
@@ -332,16 +334,42 @@ function namesAnError(type: ts.TypeNode | undefined): boolean {
   return found;
 }
 
+/** The element of a destructuring pattern that binds `name`, at any depth. */
+function bindingIn(pattern: ts.BindingName, name: string): ts.BindingElement | undefined {
+  if (ts.isIdentifier(pattern)) return undefined;
+  for (const element of pattern.elements) {
+    if (ts.isOmittedExpression(element)) continue;
+    if (ts.isIdentifier(element.name)) {
+      if (element.name.text === name) return element;
+    } else {
+      const nested = bindingIn(element.name, name);
+      if (nested) return nested;
+    }
+  }
+  return undefined;
+}
+
+/** The declaration of `name` in `scope`: a variable, a parameter, or a destructured element. */
 function declarationIn(scope: ts.Node, name: string): ts.Node | undefined {
-  const variable = (list: ts.VariableDeclarationList | undefined) =>
-    list?.declarations.find((decl) => ts.isIdentifier(decl.name) && decl.name.text === name);
+  const declared = (decl: ts.VariableDeclaration | ts.ParameterDeclaration) =>
+    ts.isIdentifier(decl.name) && decl.name.text === name ? decl : bindingIn(decl.name, name);
+  const variable = (list: ts.VariableDeclarationList | undefined) => {
+    for (const decl of list?.declarations ?? []) {
+      const found = declared(decl);
+      if (found) return found;
+    }
+    return undefined;
+  };
   if (ts.isCatchClause(scope)) {
     const decl = scope.variableDeclaration;
-    if (decl && ts.isIdentifier(decl.name) && decl.name.text === name) return decl;
+    const found = decl && declared(decl);
+    if (found) return found;
   }
   if (ts.isFunctionLike(scope)) {
-    const param = scope.parameters.find((p) => ts.isIdentifier(p.name) && p.name.text === name);
-    if (param) return param;
+    for (const param of scope.parameters) {
+      const found = declared(param);
+      if (found) return found;
+    }
   }
   if (ts.isForStatement(scope) || ts.isForOfStatement(scope) || ts.isForInStatement(scope)) {
     const init = scope.initializer;
@@ -389,21 +417,70 @@ function isErrorValue(node: ts.Expression, depth = 0): boolean {
     }
     if (ts.isVariableDeclaration(decl)) {
       if (namesAnError(decl.type)) return true;
-      if (decl.initializer) return isErrorValue(decl.initializer, depth + 1);
+      if (valuesOf(expr).some((value) => isErrorValue(value, depth + 1))) return true;
+      if (decl.initializer) return false;
       return ERROR_NAMES.has(name) && isUntyped(decl.type);
     }
+    // A destructured element is a property of a value, not the value.
     return false;
   }
   return ERROR_NAMES.has(name);
 }
 
-/** The initializer of the variable `node` names, resolved through the enclosing scopes. */
-function initializerOf(node: ts.Identifier): ts.Expression | undefined {
+/** The declaration of the variable `node` names, resolved through the enclosing scopes. */
+function declarationOf(node: ts.Identifier): ts.Node | undefined {
   for (let scope: ts.Node | undefined = node.parent; scope; scope = scope.parent) {
     const decl = declarationIn(scope, node.text);
-    if (decl) return ts.isVariableDeclaration(decl) ? decl.initializer : undefined;
+    if (decl) return decl;
   }
   return undefined;
+}
+
+const ASSIGNMENTS = new Set([
+  ts.SyntaxKind.EqualsToken,
+  ts.SyntaxKind.PlusEqualsToken,
+  ts.SyntaxKind.QuestionQuestionEqualsToken,
+  ts.SyntaxKind.BarBarEqualsToken,
+]);
+
+/**
+ * The values the variable `node` names may hold: its initializer and the right
+ * side of every assignment to it in the scope that declares it.
+ */
+function valuesOf(node: ts.Identifier): ts.Expression[] {
+  const decl = declarationOf(node);
+  if (!decl || !ts.isVariableDeclaration(decl)) return [];
+  const values = decl.initializer ? [decl.initializer] : [];
+  const visit = (child: ts.Node): void => {
+    if (
+      ts.isBinaryExpression(child) &&
+      ASSIGNMENTS.has(child.operatorToken.kind) &&
+      ts.isIdentifier(child.left) &&
+      child.left.text === node.text
+    ) {
+      values.push(child.right);
+    }
+    ts.forEachChild(child, visit);
+  };
+  visit(decl.parent.parent.parent ?? decl);
+  return values;
+}
+
+/**
+ * Whether the destructured `element` takes text from a caught error, as
+ * `const { message } = err` and `catch ({ message })` do.
+ */
+function destructuresErrorText(element: ts.BindingElement): boolean {
+  let outer: ts.BindingElement = element;
+  while (ts.isBindingElement(outer.parent.parent)) outer = outer.parent.parent;
+  const property = (outer.propertyName ?? outer.name).getText();
+  if (SAFE_ERROR_PROPERTIES.has(property) && outer === element) return false;
+  const root = outer.parent.parent;
+  if (ts.isVariableDeclaration(root)) {
+    if (ts.isCatchClause(root.parent)) return true;
+    return root.initializer !== undefined && isErrorValue(root.initializer);
+  }
+  return ts.isParameter(root) && (isCatchCallback(root.parent) || namesAnError(root.type));
 }
 
 /**
@@ -414,10 +491,7 @@ function carriesUrl(node: ts.Expression, depth = 0): boolean {
   const expr = unwrap(node);
   if (depth > 8) return false;
   if (isUrlName(expr)) return true;
-  if (ts.isIdentifier(expr)) {
-    const initializer = initializerOf(expr);
-    return initializer !== undefined && carriesUrl(initializer, depth + 1);
-  }
+  if (ts.isIdentifier(expr)) return valuesOf(expr).some((value) => carriesUrl(value, depth + 1));
   if (ts.isTemplateExpression(expr)) {
     return expr.templateSpans.some((span) => carriesUrl(span.expression, depth + 1));
   }
@@ -427,7 +501,9 @@ function carriesUrl(node: ts.Expression, depth = 0): boolean {
   if (ts.isConditionalExpression(expr)) {
     return carriesUrl(expr.whenTrue, depth + 1) || carriesUrl(expr.whenFalse, depth + 1);
   }
-  if (ts.isPropertyAccessExpression(expr)) return carriesUrl(expr.expression, depth + 1);
+  if (ts.isPropertyAccessExpression(expr)) {
+    return !URL_ORIGIN_PROPERTIES.has(expr.name.text) && carriesUrl(expr.expression, depth + 1);
+  }
   if (ts.isCallExpression(expr)) {
     if (ts.isIdentifier(expr.expression) && ORIGIN_FORMATTERS.has(expr.expression.text))
       return false;
@@ -435,6 +511,9 @@ function carriesUrl(node: ts.Expression, depth = 0): boolean {
       carriesUrl(expr.expression, depth + 1) ||
       expr.arguments.some((arg) => carriesUrl(arg, depth + 1))
     );
+  }
+  if (ts.isNewExpression(expr)) {
+    return (expr.arguments ?? []).some((arg) => carriesUrl(arg, depth + 1));
   }
   return false;
 }
@@ -456,8 +535,9 @@ function carriesErrorText(node: ts.Expression, depth = 0): boolean {
   }
   if (ts.isIdentifier(expr)) {
     if (isErrorValue(expr)) return true;
-    const initializer = initializerOf(expr);
-    return initializer !== undefined && carriesErrorText(initializer, depth + 1);
+    const decl = declarationOf(expr);
+    if (decl && ts.isBindingElement(decl)) return destructuresErrorText(decl);
+    return valuesOf(expr).some((value) => carriesErrorText(value, depth + 1));
   }
   if (ts.isTemplateExpression(expr)) {
     return expr.templateSpans.some((span) => carriesErrorText(span.expression, depth + 1));
@@ -475,9 +555,13 @@ function carriesErrorText(node: ts.Expression, depth = 0): boolean {
     if (callee === "String" || callee === "JSON.stringify") {
       return expr.arguments.some((arg) => carriesErrorText(arg, depth + 1));
     }
-    // A method call on a value, such as `detail.trim()`, keeps its text. An
-    // error passed to any other function is not assumed to come back as text.
-    return carriesErrorText(expr.expression, depth + 1);
+    // A method call on a value, such as `detail.trim()`, keeps its text, and
+    // so does a function given that text, such as `safeLabel(err.message)`.
+    // An error itself passed to a function is not assumed to come back as text.
+    return (
+      carriesErrorText(expr.expression, depth + 1) ||
+      expr.arguments.some((arg) => !isErrorValue(arg) && carriesErrorText(arg, depth + 1))
+    );
   }
   return false;
 }
@@ -590,8 +674,11 @@ function leaksIn(
     // A nested template or concatenation is a sink of its own. The sink
     // itself is compared unwrapped, so `console.warn((`${url}`))` is still
     // read as a console argument.
-    if (expr !== unwrap(sink) && (ts.isTemplateExpression(expr) || isStringConcatenation(expr)))
+    // It may still build a URL, which then reaches this sink.
+    if (expr !== unwrap(sink) && (ts.isTemplateExpression(expr) || isStringConcatenation(expr))) {
+      if (!urlAllowed && carriesUrl(expr)) found.add("raw URL");
       return;
+    }
     if (
       ts.isCallExpression(expr) &&
       ts.isIdentifier(expr.expression) &&
@@ -616,6 +703,7 @@ function leaksIn(
         if (!SAFE_ERROR_PROPERTIES.has(property)) found.add(errorRule);
         return;
       }
+      if (URL_ORIGIN_PROPERTIES.has(property) && carriesUrl(expr.expression)) return;
       visit(expr.expression);
       return;
     }
@@ -741,6 +829,46 @@ describe("source sweep", () => {
     ["console argument", 'console.warn("request failed", error);', "console argument"],
     ["bare console argument", "console.warn(error);", "console argument"],
     ["ex", 'try { run(); } catch (ex) { console.warn("failed", ex); }', "console argument"],
+    [
+      "safeLabel of a message, aliased",
+      "try { run(); } catch (err) { const d = safeLabel(err.message); console.warn(d); }",
+      "error message",
+    ],
+    [
+      "message assigned after the declaration",
+      'let d = ""; try { run(); } catch (e) { d = e.message; } console.warn(`failed: ${d}`);',
+      "error message",
+    ],
+    [
+      "destructured message",
+      "try { run(); } catch (err) { const { message } = err; console.warn(message); }",
+      "error message",
+    ],
+    [
+      "destructured catch binding",
+      "try { run(); } catch ({ message }) { throw new X(`failed: ${message}`); }",
+      "error message",
+    ],
+    [
+      "URL built inside a message",
+      "console.warn(`calling ${new URL(`${this.baseUrl}/v1`).href}`);",
+      "raw URL",
+    ],
+    [
+      "URL concatenated inside String()",
+      'console.warn("x", String(this.baseUrl + "/v1"));',
+      "raw URL",
+    ],
+    [
+      "URL object logged",
+      "const u = new URL(`${baseUrl}/v1`); console.warn(`calling ${u.href}`);",
+      "raw URL",
+    ],
+    [
+      "URL assigned after the declaration",
+      'let target = ""; target = `${baseUrl}/v1`; console.warn(target);',
+      "raw URL",
+    ],
   ])("flags a planted %s", (_label, planted, rule) => {
     expect(leaks(planted)).toContain(rule);
   });
@@ -762,6 +890,9 @@ describe("source sweep", () => {
       'async function h1() { const endpoint = baseUrl + "/health"; await fetch(endpoint); }',
       "async function h2() { const endpoint = `${baseUrl}/health`; await fetch(endpoint); }",
       "function h3(error: unknown) { const shape = error instanceof Error ? error.name : typeof error; console.warn(`failed (${shape})`); }",
+      "try { run(); } catch (err) { const { name } = err; console.warn(`failed (${name})`); }",
+      'let shape = ""; try { run(); } catch (e) { shape = e.name; } console.warn(`failed (${shape})`);',
+      "function o(url: string) { const parsed = new URL(url); return `${parsed.protocol}//${parsed.host}`; }",
     ].join("\n");
     expect(leaks(clean)).toEqual([]);
   });
