@@ -12,6 +12,7 @@ upstream's ``requests_per_minute``.
 from __future__ import annotations
 
 import contextvars
+import threading
 from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_EXCEPTION, Executor, wait
 from contextlib import nullcontext
@@ -29,6 +30,10 @@ if TYPE_CHECKING:
     from sie_server.types.inputs import Item
 
 MAX_REQUESTS_IN_FLIGHT = 8
+
+
+class _NotStartedError(Exception):
+    """A queued request that was skipped because an earlier one failed."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,8 +79,18 @@ def call_each[RequestT, AnswerT](
     if len(requests) == 1:
         return [call(requests[0])]
 
+    failed = threading.Event()
+
     def run(context: contextvars.Context, request: RequestT) -> AnswerT:
-        return context.run(call, request)
+        # A worker takes the next queued request as soon as its call fails, before
+        # the caller can cancel it, so the worker itself records the failure.
+        if failed.is_set():
+            raise _NotStartedError
+        try:
+            return context.run(call, request)
+        except BaseException:
+            failed.set()
+            raise
 
     futures = [executor.submit(run, contextvars.copy_context(), request) for request in requests]
     wait(futures, return_when=FIRST_EXCEPTION)
@@ -83,7 +98,10 @@ def call_each[RequestT, AnswerT](
         future.cancel()
     wait(futures)
     for future in futures:
-        if not future.cancelled() and (error := future.exception()) is not None:
+        if future.cancelled():
+            continue
+        error = future.exception()
+        if error is not None and not isinstance(error, _NotStartedError):
             raise error
     return [future.result() for future in futures]
 
