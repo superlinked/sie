@@ -167,6 +167,7 @@ from ._shared import (
     resolve_timeouts,
     sse_chunk_error,
     sse_headers,
+    transport_failure_message,
     valid_stream_request_id,
     validate_base_url,
     validate_batch_result_count,
@@ -3299,11 +3300,14 @@ class _AsyncJobs(_AsyncNamespace):
         headers = {"Accept": "application/octet-stream"}
         if self._c._base_url_headers and request_matches_base_url_origin(self._c._base_url, ref):
             headers.update(self._c._base_url_headers)
-        async with (
-            aiohttp.ClientSession(timeout=timeout) as session,
-            session.get(ref, headers=headers, allow_redirects=False) as resp,
-        ):
-            response = _AioResponse(resp.status, await resp.read(), resp.headers)
+        try:
+            async with (
+                aiohttp.ClientSession(timeout=timeout) as session,
+                session.get(ref, headers=headers, allow_redirects=False) as resp,
+            ):
+                response = _AioResponse(resp.status, await resp.read(), resp.headers)
+        except (aiohttp.ClientError, OSError, *_TIMEOUT_ERRORS) as e:
+            raise SIEConnectionError(transport_failure_message(e, "GET", ref)) from e
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
         return response.content

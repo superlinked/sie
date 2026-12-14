@@ -173,6 +173,7 @@ from ._shared import (
     resolve_timeouts,
     sse_chunk_error,
     sse_headers,
+    transport_failure_message,
     valid_stream_request_id,
     validate_base_url,
     validate_batch_result_count,
@@ -618,6 +619,8 @@ class SIEClient:
             except httpx.ConnectError as e:
                 msg = f"Failed to create pool '{pool_name}': connection error: {e}"
                 raise PoolError(msg, pool_name=pool_name) from e
+            except httpx.RequestError as e:
+                raise SIEConnectionError(transport_failure_message(e, "POST", "/v1/pools")) from e
 
             if response.status_code >= HTTP_CLIENT_ERROR:
                 # Parse error
@@ -812,6 +815,8 @@ class SIEClient:
         except httpx.ConnectError as e:
             msg = f"Failed to create pool '{name}': connection error: {e}"
             raise PoolError(msg, pool_name=name) from e
+        except httpx.RequestError as e:
+            raise SIEConnectionError(transport_failure_message(e, "POST", "/v1/pools")) from e
 
         if response.status_code >= HTTP_CLIENT_ERROR:
             # Parse error
@@ -928,6 +933,8 @@ class SIEClient:
         except httpx.ConnectError as e:
             msg = f"Failed to get pool '{pool_name}': connection error: {e}"
             raise SIEConnectionError(msg) from e
+        except httpx.RequestError as e:
+            raise SIEConnectionError(transport_failure_message(e, "GET", f"/v1/pools/{pool_name}")) from e
 
         if response.status_code == 404:
             # Pool doesn't exist yet (not created)
@@ -1008,6 +1015,8 @@ class SIEClient:
         except httpx.ConnectError as e:
             msg = f"Failed to delete pool '{pool_name}': connection error: {e}"
             raise SIEConnectionError(msg) from e
+        except httpx.RequestError as e:
+            raise SIEConnectionError(transport_failure_message(e, "DELETE", f"/v1/pools/{pool_name}")) from e
 
         if response.status_code == 404:
             if self._pool_spec is not None and pool_name == self._pool_spec.get("name"):
@@ -1335,6 +1344,8 @@ class SIEClient:
                 raise SIEConnectionError(msg) from e
             except httpx.TimeoutException as e:
                 raise SIEConnectionError(read_timeout_message(e)) from e
+            except httpx.RequestError as e:
+                raise SIEConnectionError(transport_failure_message(e, "POST", f"/v1/encode/{model}")) from e
 
             response = self._follow_modal_continuations(
                 response,
@@ -1441,6 +1452,8 @@ class SIEClient:
         except httpx.TimeoutException as e:
             msg = f"Request timed out: {e}"
             raise SIEConnectionError(msg) from e
+        except httpx.RequestError as e:
+            raise SIEConnectionError(transport_failure_message(e, "GET", "/v1/models")) from e
 
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
@@ -1586,6 +1599,8 @@ class SIEClient:
         except httpx.TimeoutException as e:
             msg = f"Request timed out: {e}"
             raise SIEConnectionError(msg) from e
+        except httpx.RequestError as e:
+            raise SIEConnectionError(transport_failure_message(e, "POST", ESTIMATE_PATH)) from e
 
         if response.status_code >= HTTP_CLIENT_ERROR:
             raise_if_estimate_unroutable(response)
@@ -1670,6 +1685,8 @@ class SIEClient:
         except httpx.TimeoutException as e:
             msg = f"Request timed out: {e}"
             raise SIEConnectionError(msg) from e
+        except httpx.RequestError as e:
+            raise SIEConnectionError(transport_failure_message(e, "POST", RECOMMEND_PATH)) from e
 
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
@@ -1711,6 +1728,8 @@ class SIEClient:
         except httpx.TimeoutException as e:
             msg = f"Request timed out: {e}"
             raise SIEConnectionError(msg) from e
+        except httpx.RequestError as e:
+            raise SIEConnectionError(transport_failure_message(e, "GET", f"/v1/models/{model}")) from e
 
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
@@ -1852,6 +1871,8 @@ class SIEClient:
         except httpx.TimeoutException as e:
             msg = f"Request timed out: {e}"
             raise SIEConnectionError(msg) from e
+        except httpx.RequestError as e:
+            raise SIEConnectionError(transport_failure_message(e, "GET", "/health")) from e
 
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
@@ -2171,6 +2192,8 @@ class SIEClient:
                 raise SIEConnectionError(msg) from e
             except httpx.TimeoutException as e:
                 raise SIEConnectionError(read_timeout_message(e)) from e
+            except httpx.RequestError as e:
+                raise SIEConnectionError(transport_failure_message(e, "POST", f"/v1/score/{model}")) from e
 
             response = self._follow_modal_continuations(
                 response,
@@ -2415,6 +2438,8 @@ class SIEClient:
                         f"the peer closed the connection before sending a complete response: {e}"
                     )
                 raise SIEConnectionError(msg) from e
+            except httpx.RequestError as e:
+                raise SIEConnectionError(transport_failure_message(e, "POST", f"/v1/generate/{safe_model}")) from e
 
             response = self._follow_modal_continuations(response, start_time=start_time, budget_s=timeout)
             raise_if_model_load_failed(response, model=model)
@@ -2600,6 +2625,8 @@ class SIEClient:
             except _MID_FLIGHT_TRANSPORT_ERRORS as e:
                 msg = f"Connection lost mid-request ({type(e).__name__}): {e}"
                 raise SIEConnectionError(msg) from e
+            except httpx.RequestError as e:
+                raise SIEConnectionError(transport_failure_message(e, "POST", "/v1/responses")) from e
 
             response = self._follow_modal_continuations(response, start_time=start_time, budget_s=timeout)
             if response.status_code == 200:
@@ -2825,6 +2852,8 @@ class SIEClient:
                 # a generation, so surface it instead of silently re-running.
                 msg = f"Connection lost mid-request ({type(e).__name__}): {e}"
                 raise SIEConnectionError(msg) from e
+            except httpx.RequestError as e:
+                raise SIEConnectionError(transport_failure_message(e, "POST", "/v1/chat/completions")) from e
 
             response = self._follow_modal_continuations(response, start_time=start_time, budget_s=timeout)
             if response.status_code == 200:
@@ -3170,6 +3199,8 @@ class SIEClient:
                 # Mid-stream/connection failure: non-idempotent, do not retry.
                 msg = f"Connection lost during stream ({type(e).__name__}): {e}"
                 raise SIEConnectionError(msg) from e
+            except httpx.RequestError as e:
+                raise SIEConnectionError(transport_failure_message(e, "POST", url)) from e
             # Reached only on the non-200 pre-stream retry path.
             if retry_delay is not None:
                 time.sleep(retry_delay)
@@ -3428,6 +3459,8 @@ class SIEClient:
                 raise SIEConnectionError(msg) from e
             except httpx.TimeoutException as e:
                 raise SIEConnectionError(read_timeout_message(e)) from e
+            except httpx.RequestError as e:
+                raise SIEConnectionError(transport_failure_message(e, "POST", f"/v1/extract/{model}")) from e
 
             response = self._follow_modal_continuations(
                 response,
@@ -3531,6 +3564,8 @@ class _SyncNamespace:
         except httpx.TimeoutException as e:
             msg = f"Request timed out: {e}"
             raise SIEConnectionError(msg) from e
+        except httpx.RequestError as e:
+            raise SIEConnectionError(transport_failure_message(e, method, url)) from e
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
         self._c._check_server_version(response)
@@ -3748,12 +3783,15 @@ class _SyncJobs(_SyncNamespace):
         headers = {"Accept": "application/octet-stream"}
         if self._c._base_url_headers and request_matches_base_url_origin(self._c._base_url, ref):
             headers.update(self._c._base_url_headers)
-        response = httpx.get(
-            ref,
-            headers=headers,
-            timeout=self._c._client.timeout,
-            follow_redirects=False,
-        )
+        try:
+            response = httpx.get(
+                ref,
+                headers=headers,
+                timeout=self._c._client.timeout,
+                follow_redirects=False,
+            )
+        except httpx.RequestError as e:
+            raise SIEConnectionError(transport_failure_message(e, "GET", ref)) from e
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
         return response.content
@@ -3807,6 +3845,8 @@ class _SyncFiles(_SyncNamespace):
         except httpx.TimeoutException as e:
             msg = f"Request timed out: {e}"
             raise SIEConnectionError(msg) from e
+        except httpx.RequestError as e:
+            raise SIEConnectionError(transport_failure_message(e, "POST", f"/v1/files?{query}")) from e
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
         self._c._check_server_version(response)
@@ -3886,6 +3926,8 @@ class _SyncFiles(_SyncNamespace):
         except httpx.TimeoutException as e:
             msg = f"Request timed out: {e}"
             raise SIEConnectionError(msg) from e
+        except httpx.RequestError as e:
+            raise SIEConnectionError(transport_failure_message(e, "GET", f"/v1/files/{file_id}/content")) from e
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
         return response.content

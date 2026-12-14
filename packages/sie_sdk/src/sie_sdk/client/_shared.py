@@ -822,6 +822,21 @@ def read_timeout_message(error: BaseException) -> str:
     )
 
 
+def transport_failure_message(error: BaseException, method: str, url: str) -> str:
+    """Describe a failed request by exception type, method and URL path only.
+
+    A transport error's own text can quote request headers: an illegal header
+    value is echoed verbatim, credential included. A URL's query string can
+    carry a signature. Neither is copied here. Callers keep the raw exception
+    as ``__cause__``.
+    """
+    try:
+        path = urlsplit(url).path or "/"
+    except ValueError:
+        path = "<unparsable URL>"
+    return f"Request failed ({type(error).__name__}) for {method} {path}"
+
+
 def compute_retry_delay(
     *,
     start_time: float,

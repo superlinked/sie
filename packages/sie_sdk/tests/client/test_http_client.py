@@ -5,6 +5,7 @@ from collections.abc import Generator
 import httpx
 import pytest
 from sie_sdk import SIEClient
+from sie_sdk.client.errors import SIEConnectionError
 
 BASE = "https://upstream.example.test/prefix"
 
@@ -93,6 +94,8 @@ def test_existing_hook_cannot_change_origin_before_dispatch() -> None:
         transport=httpx.MockTransport(calls.append),
     )
     with SIEClient(BASE, http_client=transport) as client:
-        with pytest.raises(httpx.RequestError, match="different origin"):
+        with pytest.raises(SIEConnectionError) as raised:
             client.get_model("model")
+        assert type(raised.value.__cause__) is httpx.RequestError
+        assert "different origin" in str(raised.value.__cause__)
         assert not calls

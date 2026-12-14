@@ -503,7 +503,9 @@ def test_a_transport_failure_is_reported_without_the_header_it_carried(gateway):
             reader.get_pool("placement-floor-default-l4-default")
     finally:
         reader.close()
-    assert str(raised.value) == "the request failed (LocalProtocolError)"
+    assert str(raised.value) == (
+        "Request failed (LocalProtocolError) for GET /v1/pools/placement-floor-default-l4-default"
+    )
     writer = pools.connect(gateway.url, TWO_LINE_SECRET)
     try:
         with pytest.raises(keda.GatewayError) as raised:
@@ -516,7 +518,7 @@ def test_a_transport_failure_is_reported_without_the_header_it_carried(gateway):
             )
     finally:
         writer.close()
-    assert str(raised.value) == "the request failed (LocalProtocolError)"
+    assert str(raised.value) == "Request failed (LocalProtocolError) for POST /v1/pools"
     assert gateway.pools == {}
 
 
