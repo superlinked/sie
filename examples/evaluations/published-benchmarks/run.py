@@ -53,8 +53,10 @@ from score import (
     compare,
     compute_verdict,
     eval_split,
+    folder_revision,
     format_rows,
     format_verdict,
+    is_local,
     load_corpus,
     load_qrels,
     load_queries,
@@ -556,7 +558,7 @@ def _plan_from_flags(args: argparse.Namespace) -> QualityPlan:
         task_key=args.task,
         task_name=task_name,
         task_params=params,
-        revision=HF_DATASETS[task_name][1],
+        revision=folder_revision(task_name) if is_local(task_name) else HF_DATASETS[task_name][1],
         output_contract=args.output if operation == "encode" else "scores",
         items_per_request=args.items_per_request,
         request_timeout_s=DEFAULT_TIMEOUT_S,
@@ -632,6 +634,8 @@ def _performance_plan_from_flags(args: argparse.Namespace) -> PerformancePlan:
     if args.rate is None:
         raise ValueError("--rate is required without --reference")
     task_name, params = parse_task_key(args.task)
+    if is_local(task_name):
+        raise ValueError("run.py performance reads the published tasks only; a local folder is a quality task")
     model, _, profile = args.model.partition(":")
     operation = "score" if task_name in SCORE_TASKS else "encode"
     _check_performance_params(task_name, params, operation)
@@ -1430,6 +1434,8 @@ def run_performance(
 
 
 def _plan_skip_reason(plan: QualityPlan) -> str | None:
+    if is_local(plan.task_name):
+        return "the results repository has no number for a local folder"
     if "limit" in plan.task_params:
         return "a task key with limit is not compared with a full-dataset number"
     if plan.candidates_model is not None:
@@ -1519,7 +1525,10 @@ def quality_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     api_key = _resolve_api_key(parser, plan.endpoint)
-    data = load_quality_data(plan)
+    try:
+        data = load_quality_data(plan)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
     with SIEClient(plan.endpoint, api_key=api_key, timeout_s=plan.request_timeout_s) as client:
         plan, official_lookup = official_baseline(plan, client, http_fetch)
         record, result_path = run_quality(plan, data, client, official_lookup=official_lookup)

@@ -1,6 +1,7 @@
 """Recompute a result's metrics from its predictions or requests file; print the deltas and any verdict."""
 
 import argparse
+import hashlib
 import importlib.metadata
 import json
 import math
@@ -78,6 +79,9 @@ DEFAULT_EVAL_SPLIT = "test"
 QRELS_CONFIGS = {"mteb/NanoFiQA2018Retrieval": "qrels"}
 DEFAULT_QRELS_CONFIG = "default"
 IGNORE_IDENTICAL_IDS = frozenset({"mteb/FiQA2018"})
+LOCAL_FILES = ("corpus.jsonl", "queries.jsonl", "qrels/test.tsv")
+LOCAL_MAIN_SCORE = "ndcg_at_10"
+QRELS_HEADER = ["query-id", "corpus-id", "score"]
 METRIC_UNIT = "ratio"
 AGGREGATION = "task_native"
 SCORER_ID = "pytrec-eval"
@@ -122,8 +126,10 @@ Rows = list[dict[str, Any]]
 def parse_task_key(task_key: str) -> tuple[str, dict[str, str]]:
     task_name, _, query = task_key.partition("?")
     task_name = TASK_ALIASES.get(task_name, task_name)
-    if task_name not in HF_DATASETS:
-        raise ValueError(f"unknown task {task_name!r}; known tasks: {', '.join(HF_DATASETS)}")
+    if task_name not in HF_DATASETS and not Path(task_name).is_dir():
+        raise ValueError(
+            f"unknown task {task_name!r}; known tasks: {', '.join(HF_DATASETS)}, or a folder in the BEIR layout"
+        )
     pairs = parse_qsl(query, keep_blank_values=True)
     params = dict(pairs)
     if len(params) != len(pairs):
@@ -133,6 +139,73 @@ def parse_task_key(task_key: str) -> tuple[str, dict[str, str]]:
 
 def eval_split(task_name: str) -> str:
     return EVAL_SPLITS.get(task_name, DEFAULT_EVAL_SPLIT)
+
+
+def is_local(task_name: str) -> bool:
+    """A task name that parse_task_key accepted and that names no published dataset is a local folder."""
+    return task_name not in HF_DATASETS
+
+
+def _folder_bytes(task_name: str) -> dict[str, bytes]:
+    contents: dict[str, bytes] = {}
+    for name in LOCAL_FILES:
+        path = Path(task_name) / name
+        if not path.is_file():
+            raise ValueError(f"{task_name} is not a folder in the BEIR layout: {name} is missing")
+        contents[name] = path.read_bytes()
+    return contents
+
+
+def _revision(contents: Mapping[str, bytes]) -> str:
+    digest = hashlib.sha256()
+    for name in LOCAL_FILES:
+        digest.update(f"{name}\n{hashlib.sha256(contents[name]).hexdigest()}\n".encode())
+    return digest.hexdigest()
+
+
+def folder_revision(task_name: str) -> str:
+    """SHA-256 over the folder's three files, so a result names the exact data it scored."""
+    return _revision(_folder_bytes(task_name))
+
+
+def _local_file(task_name: str, revision: str, name: str) -> tuple[Path, str]:
+    """Read the folder once, check it against the revision, and return the text of the bytes that were hashed."""
+    contents = _folder_bytes(task_name)
+    current = _revision(contents)
+    if current != revision:
+        raise ValueError(f"{task_name} changed since the run: its files hash to {current}, the run used {revision}")
+    return Path(task_name) / name, contents[name].decode("utf-8")
+
+
+def _records(text: str) -> list[str]:
+    """Split at LF or CRLF only: JSON text may hold U+2028 and other characters `splitlines` breaks on."""
+    return [line.removesuffix("\r") for line in text.split("\n")]
+
+
+def _jsonl_by_id(path: Path, text: str) -> dict[str, dict[str, Any]]:
+    rows: dict[str, dict[str, Any]] = {}
+    for number, line in enumerate(_records(text), start=1):
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if not isinstance(row, dict) or "_id" not in row or not isinstance(row.get("text"), str):
+            raise ValueError(f"{path} line {number} needs an _id and a text string")
+        if str(row["_id"]) in rows:
+            raise ValueError(f"{path} line {number} repeats the _id {row['_id']}")
+        rows[str(row["_id"])] = row
+    return rows
+
+
+def _local_qrels(path: Path, text: str) -> Qrels:
+    qrels: Qrels = {}
+    for number, line in enumerate(_records(text), start=1):
+        fields = line.split("\t")
+        if not line.strip() or (number == 1 and [field.strip() for field in fields] == QRELS_HEADER):
+            continue
+        if len(fields) != 3 or not fields[2].strip().lstrip("-").isdigit():
+            raise ValueError(f"{path} line {number} must be query-id, corpus-id and an integer score, tab-separated")
+        qrels.setdefault(fields[0], {})[fields[1]] = int(fields[2])
+    return qrels
 
 
 def scorer_version() -> str:
@@ -147,6 +220,9 @@ def _rows(task_name: str, config: str, split: str, revision: str) -> Dataset:
 
 
 def load_corpus(task_name: str, revision: str) -> dict[str, dict[str, str]]:
+    if is_local(task_name):
+        documents = _jsonl_by_id(*_local_file(task_name, revision, "corpus.jsonl"))
+        return {doc_id: {"title": row.get("title") or "", "text": row["text"]} for doc_id, row in documents.items()}
     rows = _rows(task_name, "corpus", ROLE_SPLITS[task_name]["corpus"], revision)
     titles = rows["title"] if "title" in rows.column_names else [""] * len(rows)
     return {
@@ -156,11 +232,16 @@ def load_corpus(task_name: str, revision: str) -> dict[str, dict[str, str]]:
 
 
 def load_queries(task_name: str, revision: str) -> dict[str, str]:
+    if is_local(task_name):
+        queries = _jsonl_by_id(*_local_file(task_name, revision, "queries.jsonl"))
+        return {query_id: row["text"] for query_id, row in queries.items()}
     rows = _rows(task_name, "queries", ROLE_SPLITS[task_name]["queries"], revision)
     return {str(query_id): text for query_id, text in zip(rows["_id"], rows["text"], strict=True)}
 
 
 def load_qrels(task_name: str, revision: str, split: str | None = None) -> Qrels:
+    if is_local(task_name):
+        return _local_qrels(*_local_file(task_name, revision, "qrels/test.tsv"))
     config = QRELS_CONFIGS.get(task_name, DEFAULT_QRELS_CONFIG)
     rows = _rows(task_name, config, split or eval_split(task_name), revision)
     grades = rows["score"] if "score" in rows.column_names else [1] * len(rows)
@@ -221,7 +302,7 @@ def task_metrics(predictions: Predictions, qrels: Qrels, task_name: str) -> dict
             for query_id, doc_scores in predictions.items()
         }
     metrics = retrieval_metrics(predictions, qrels)
-    metrics["main_score"] = metrics[MAIN_SCORE[task_name]]
+    metrics["main_score"] = metrics[MAIN_SCORE.get(task_name, LOCAL_MAIN_SCORE)]
     return metrics
 
 
@@ -396,7 +477,7 @@ def write_jsonl(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [json.loads(line) for line in _records(path.read_text(encoding="utf-8")) if line.strip()]
 
 
 def _sibling(result_path: Path, record: Mapping[str, Any], key: str, label: str) -> Path:
