@@ -6,8 +6,8 @@ six quality records and six fixed-rate performance records. And it measures a
 model you are adding the same way, against an official number it looks up in
 the public results repository or one you supply, before you open a pull
 request: see [Test a new model](#test-a-new-model). It scores a model on your
-own queries and documents, read from a local folder: see
-[Your own data](#your-own-data). It also times one request
+own queries and documents, read from a local folder, and compares several
+models on them in one table: see [Your own data](#your-own-data). It also times one request
 at a time against your own server, beside a per-request time the website
 shows: see [Check a time on the website](#check-a-time-on-the-website).
 
@@ -649,6 +649,53 @@ The documents and queries leave your machine only as the text of the encode
 requests. The example uploads no file and creates no dataset or job on the
 endpoint.
 
+### Compare models on your data
+
+`run.py compare` runs several models on one task and prints one table:
+
+```sh
+uv run python run.py compare --task ./my-data --model your-org/your-model
+```
+
+```text
+model                ndcg_at_10  p50 ms  credits
+<fast pick>             <score>    <ms>  <count>
+<best pick>             <score>    <ms>  <count>
+your-org/your-model     <score>    <ms>  <count>
+```
+
+It needs `SIE_API_KEY` for the default endpoint, as a quality run does, and
+every model in the table spends credits.
+
+The models are the recommended shortlist followed by each `--model`, a model
+named twice running once. The shortlist comes from
+[model recommendations](https://superlinked.com/docs/cloud/recommend), the
+`fast` and `best` picks for the `search` task. A pick joins only when the
+endpoint's model description says `loaded` at the start and lists the
+`--output` (default `dense`), so the default comparison waits for no cold
+start unless a model unloads during the run. Each pick
+left out gets a `recommend:` line with the reason. Name it with `--model` to
+include it: its readiness request then waits up to 300 s for it to load. An
+endpoint that does not answer the recommendation, such as your own server,
+prints `recommend: none` and compares the models you name.
+
+`--task` is a folder as above or an encode task key. A score task and a
+two-stage key are refused. Documents go in requests of `--items-per-request`
+(default 32), and queries one per request. The columns:
+
+- the task's main score, scored as in a `run.py quality` run.
+- `p50 ms`, the nearest-rank median of the query requests, timed around the
+  SDK call on your machine, so it includes the network path to the endpoint.
+- `credits`, the sum of `credits_debited` that the SDK reads from each
+  response of the model's run, the readiness request included. A `-` means no
+  response reported a charge, as on your own server.
+
+Each model writes its result and predictions under `results/` as a quality run
+does. The result's `run.command` repeats its quality numbers with
+`run.py quality`, which batches the queries like the documents. A model whose
+run fails keeps its row with `-` and its reasons on stderr. The command exits
+1 when no model wrote predictions.
+
 ## Check a number on the website
 
 A row on a model page maps to the flags below. Start every command with
@@ -909,7 +956,8 @@ The tests use a fake client, in-memory datasets, the folder in
 - no `mteb` dependency, no nAUC or cv_recall metrics, and no match of the
   scorer's implementation digest;
 - no multi-process client, load ladder, Poisson arrivals or clock calibration;
-- no cost, price or accounting fields;
+- no cost, price or accounting fields beyond the credits `run.py compare`
+  reads from each response;
 - no recorded-evidence download beyond what `run.py latency` reads: the
   quality and performance inputs are the six reference files, the pinned
   public datasets and a local folder you name, and `run.py latency` reads the per-request time studies'
