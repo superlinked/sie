@@ -612,6 +612,23 @@ def test_capped_read_stops_when_a_body_outgrows_a_false_content_length() -> None
     assert len(received) == 5
 
 
+@pytest.mark.parametrize("declared", [b"0" * 5000 + b"2000000", b"9" * 5000])
+def test_capped_read_refuses_a_declared_length_longer_than_int_parses(declared: bytes) -> None:
+    request, received = _request([b"x" * 10], [(b"content-length", declared)])
+
+    with pytest.raises(HTTPException) as refused:
+        asyncio.run(config_api._read_capped_body(request, 1 << 20, "too large"))
+
+    assert refused.value.status_code == 413
+    assert received == []
+
+
+def test_capped_read_reads_a_zero_padded_declared_length_within_the_limit() -> None:
+    request, _received = _request([b'{"model":"x"}'], [(b"content-length", b"0" * 5000 + b"13")])
+
+    assert asyncio.run(config_api._read_capped_body(request, 1 << 20, "too large")) == b'{"model":"x"}'
+
+
 def test_capped_read_returns_a_body_within_the_limit() -> None:
     request, _received = _request([b'{"model":', b'"x"}'], [])
 

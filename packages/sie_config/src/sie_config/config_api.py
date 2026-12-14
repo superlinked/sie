@@ -387,8 +387,12 @@ async def _read_capped_body(request: Request, limit: int, message: str) -> bytes
     """
     too_large = HTTPException(status_code=413, detail={"error": "payload_too_large", "message": message})
     declared = request.headers.get("content-length", "")
-    if declared.isascii() and declared.isdigit() and int(declared) > limit:
-        raise too_large
+    if declared.isascii() and declared.isdigit():
+        # Leading zeros are dropped and the length compared before int(), which
+        # refuses strings of more than 4300 digits.
+        digits = declared.lstrip("0") or "0"
+        if len(digits) > len(str(limit)) or int(digits) > limit:
+            raise too_large
     received = bytearray()
     async for chunk in request.stream():
         received += chunk
