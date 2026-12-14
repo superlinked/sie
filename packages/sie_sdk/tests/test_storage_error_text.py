@@ -118,10 +118,10 @@ def test_a_copy_source_is_logged_without_control_characters(caplog: pytest.LogCa
     backend = S3Backend()
     backend._client = _FailingS3CopyClient()
 
-    assert backend.try_server_side_copy("s3://src-bucket/a\r\nforged.bin", "s3://dst-bucket/a.bin") is False
+    assert backend.try_server_side_copy("s3://src-bucket/a\r\n\x85\u2028forged.bin", "s3://dst-bucket/a.bin") is False
 
     assert "s3://src-bucket/aforged.bin failed (ClientError)" in caplog.text
-    assert "\r" not in caplog.text
+    assert not any(char in caplog.text for char in "\r\x85\u2028")
 
 
 # --- Source sweep -----------------------------------------------------------

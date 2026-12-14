@@ -32,7 +32,8 @@ from typing_extensions import Never
 
 logger = logging.getLogger(__name__)
 
-_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
+# C0 and C1 control characters, and the Unicode line and paragraph separators.
+_CONTROL_CHARACTERS = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 
 def _log_safe(value: object) -> str:
