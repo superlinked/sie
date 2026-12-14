@@ -10,6 +10,7 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SIEClient } from "../src/client.js";
 import { PoolError, RequestError, SIEConnectionError } from "../src/errors.js";
@@ -200,31 +201,239 @@ describe("connection error text", () => {
 });
 
 // --- Source sweep -----------------------------------------------------------
+//
+// The sources are parsed with the TypeScript compiler, so a template span with
+// nested braces, a `+` concatenation or a console argument is read as code. A
+// sink is a template span, an operand of a `+` that builds a string, a console
+// argument, or the first argument of an `...Error` constructor.
 
-const ERROR_NAMES = "(?:error|err|e|cause|lastError)";
-const URL_NAMES = "(?:url|ref|wsUrl|location|baseUrl|this\\.baseUrl)";
+/** Names that hold a caught error when nothing in scope declares them. */
+const ERROR_NAMES = new Set(["error", "err", "e", "ex", "cause", "caught", "reason", "lastError"]);
+const URL_NAMES = new Set(["url", "ref", "wsUrl", "location", "baseUrl"]);
+/** Error properties that carry no text quoted from elsewhere. */
+const SAFE_ERROR_PROPERTIES = new Set(["name", "code", "kind", "status", "statusCode"]);
+const TEXT_PROPERTIES = new Set(["message", "stack"]);
+/** Calls whose result is safe to show whatever they are given. */
+const SANITISERS = new Set(["urlOriginForLogging", "urlOriginForMessage", "safeLabel"]);
 
-const RULES: ReadonlyArray<readonly [string, RegExp]> = [
-  ["error message", /\$\{[^}]*\.message\b[^}]*\}/],
-  ["error text", new RegExp(`\\$\\{[^}]*\\bString\\(${ERROR_NAMES}\\)[^}]*\\}`)],
-  ["error text", new RegExp(`\\$\\{\\s*${ERROR_NAMES}\\s*\\}`)],
-  // A URL may open a template that builds a request URL, never inside text.
-  ["raw URL", new RegExp(`[^\`]\\$\\{\\s*(?:JSON\\.stringify\\()?${URL_NAMES}\\)?\\s*\\}`)],
-  ["console argument", new RegExp(`console\\.\\w+\\([^;]*,\\s*${ERROR_NAMES}\\s*[,)]`)],
-];
+type SinkKind = "text" | "console" | "constructor";
 
-/** Source text without comments, so documentation examples are not matched. */
-function code(source: string): string {
-  return source
-    .replace(/\/\*[\s\S]*?\*\//g, (comment) => comment.replace(/[^\n]/g, " "))
-    .split("\n")
-    .map((line) => line.replace(/^\s*\/\/.*$/, ""))
-    .join("\n");
+function unwrap(node: ts.Expression): ts.Expression {
+  let current = node;
+  while (
+    ts.isParenthesizedExpression(current) ||
+    ts.isAsExpression(current) ||
+    ts.isNonNullExpression(current) ||
+    ts.isTypeAssertionExpression(current)
+  ) {
+    current = current.expression;
+  }
+  return current;
+}
+
+/** Whether `type` is absent, `unknown` or `any`, as a caught error's type is. */
+function isUntyped(type: ts.TypeNode | undefined): boolean {
+  return (
+    !type || type.kind === ts.SyntaxKind.UnknownKeyword || type.kind === ts.SyntaxKind.AnyKeyword
+  );
+}
+
+/** Whether `type` names an `...Error` class, alone or in a union. */
+function namesAnError(type: ts.TypeNode | undefined): boolean {
+  if (!type) return false;
+  let found = false;
+  const visit = (node: ts.Node): void => {
+    if (ts.isTypeReferenceNode(node) && node.typeName.getText().endsWith("Error")) found = true;
+    ts.forEachChild(node, visit);
+  };
+  visit(type);
+  return found;
+}
+
+function declarationIn(scope: ts.Node, name: string): ts.Node | undefined {
+  const variable = (list: ts.VariableDeclarationList | undefined) =>
+    list?.declarations.find((decl) => ts.isIdentifier(decl.name) && decl.name.text === name);
+  if (ts.isCatchClause(scope)) {
+    const decl = scope.variableDeclaration;
+    if (decl && ts.isIdentifier(decl.name) && decl.name.text === name) return decl;
+  }
+  if (ts.isFunctionLike(scope)) {
+    const param = scope.parameters.find((p) => ts.isIdentifier(p.name) && p.name.text === name);
+    if (param) return param;
+  }
+  if (ts.isForStatement(scope) || ts.isForOfStatement(scope) || ts.isForInStatement(scope)) {
+    const init = scope.initializer;
+    if (init && ts.isVariableDeclarationList(init)) return variable(init);
+  }
+  if (
+    ts.isBlock(scope) ||
+    ts.isSourceFile(scope) ||
+    ts.isCaseClause(scope) ||
+    ts.isDefaultClause(scope)
+  ) {
+    for (const statement of scope.statements) {
+      if (ts.isVariableStatement(statement)) {
+        const found = variable(statement.declarationList);
+        if (found) return found;
+      }
+    }
+  }
+  return undefined;
+}
+
+function isCatchCallback(fn: ts.Node): boolean {
+  const call = fn.parent;
+  if (!call || !ts.isCallExpression(call) || !ts.isPropertyAccessExpression(call.expression))
+    return false;
+  const method = call.expression.name.text;
+  return (
+    (method === "catch" && call.arguments[0] === fn) ||
+    (method === "then" && call.arguments[1] === fn)
+  );
+}
+
+/** Whether `node` holds a caught error, resolved through the scopes that enclose it. */
+function isErrorValue(node: ts.Expression, depth = 0): boolean {
+  const expr = unwrap(node);
+  if (!ts.isIdentifier(expr) || depth > 8) return false;
+  const name = expr.text;
+  for (let scope: ts.Node | undefined = expr.parent; scope; scope = scope.parent) {
+    const decl = declarationIn(scope, name);
+    if (!decl) continue;
+    if (ts.isVariableDeclaration(decl) && ts.isCatchClause(decl.parent)) return true;
+    if (ts.isParameter(decl)) {
+      if (isCatchCallback(decl.parent) || namesAnError(decl.type)) return true;
+      return ERROR_NAMES.has(name) && isUntyped(decl.type);
+    }
+    if (ts.isVariableDeclaration(decl)) {
+      if (namesAnError(decl.type)) return true;
+      if (decl.initializer) return isErrorValue(decl.initializer, depth + 1);
+      return ERROR_NAMES.has(name) && isUntyped(decl.type);
+    }
+    return false;
+  }
+  return ERROR_NAMES.has(name);
+}
+
+function isUrlName(node: ts.Expression): boolean {
+  const expr = unwrap(node);
+  if (ts.isIdentifier(expr)) return URL_NAMES.has(expr.text);
+  return (
+    ts.isPropertyAccessExpression(expr) &&
+    expr.expression.kind === ts.SyntaxKind.ThisKeyword &&
+    URL_NAMES.has(expr.name.text)
+  );
+}
+
+function isStringy(node: ts.Expression): boolean {
+  const expr = unwrap(node);
+  if (
+    ts.isStringLiteral(expr) ||
+    ts.isNoSubstitutionTemplateLiteral(expr) ||
+    ts.isTemplateExpression(expr)
+  ) {
+    return true;
+  }
+  return isStringConcatenation(expr);
+}
+
+function isStringConcatenation(node: ts.Node): node is ts.BinaryExpression {
+  return (
+    ts.isBinaryExpression(node) &&
+    node.operatorToken.kind === ts.SyntaxKind.PlusToken &&
+    (isStringy(node.left) || isStringy(node.right))
+  );
+}
+
+function sinks(node: ts.Node): Array<[ts.Expression, SinkKind, boolean]> {
+  if (ts.isTemplateExpression(node)) {
+    // A URL may open a template that builds a request URL, never appear inside text.
+    return node.templateSpans.map((span, index) => [
+      span.expression,
+      "text",
+      index === 0 && node.head.text === "",
+    ]);
+  }
+  if (isStringConcatenation(node))
+    return [
+      [node.left, "text", false],
+      [node.right, "text", false],
+    ];
+  if (ts.isCallExpression(node)) {
+    const callee = node.expression;
+    if (ts.isPropertyAccessExpression(callee) && callee.expression.getText() === "console") {
+      return node.arguments.map((arg) => [arg, "console", false]);
+    }
+  }
+  if (
+    ts.isNewExpression(node) &&
+    node.expression.getText().endsWith("Error") &&
+    node.arguments?.[0]
+  ) {
+    return [[node.arguments[0], "constructor", false]];
+  }
+  return [];
+}
+
+function leaksIn(
+  sink: ts.Expression,
+  kind: SinkKind,
+  urlAllowed: boolean,
+  found: Set<string>,
+): void {
+  const errorRule = kind === "console" ? "console argument" : "error text";
+  const visit = (node: ts.Node): void => {
+    if (!ts.isExpression(node)) {
+      ts.forEachChild(node, visit);
+      return;
+    }
+    const expr = unwrap(node);
+    if (expr !== sink && (ts.isTemplateExpression(expr) || isStringConcatenation(expr))) return;
+    if (
+      ts.isCallExpression(expr) &&
+      ts.isIdentifier(expr.expression) &&
+      SANITISERS.has(expr.expression.text)
+    ) {
+      return;
+    }
+    if (ts.isTypeOfExpression(expr)) return;
+    if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword)
+      return;
+    if (isUrlName(expr)) {
+      if (!urlAllowed) found.add("raw URL");
+      return;
+    }
+    if (ts.isPropertyAccessExpression(expr)) {
+      const property = expr.name.text;
+      if (TEXT_PROPERTIES.has(property)) {
+        if (kind !== "constructor" || isErrorValue(expr.expression)) found.add("error message");
+        return;
+      }
+      if (isErrorValue(expr.expression)) {
+        if (!SAFE_ERROR_PROPERTIES.has(property)) found.add(errorRule);
+        return;
+      }
+      visit(expr.expression);
+      return;
+    }
+    if (ts.isIdentifier(expr)) {
+      if (isErrorValue(expr)) found.add(errorRule);
+      return;
+    }
+    ts.forEachChild(expr, visit);
+  };
+  visit(sink);
 }
 
 function leaks(source: string): string[] {
-  const text = code(source);
-  return RULES.filter(([, pattern]) => pattern.test(text)).map(([rule]) => rule);
+  const file = ts.createSourceFile("swept.ts", source, ts.ScriptTarget.Latest, true);
+  const found = new Set<string>();
+  const visit = (node: ts.Node): void => {
+    for (const [sink, kind, urlAllowed] of sinks(node)) leaksIn(sink, kind, urlAllowed, found);
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  return [...found];
 }
 
 function sourceFiles(directory: string): string[] {
@@ -256,23 +465,56 @@ describe("source sweep", () => {
       "throw new X(`failed: ${err instanceof Error ? err.message : 'x'}`);",
       "error message",
     ],
+    [
+      "message behind nested braces",
+      "throw new X(`failed: ${describe({ a: 1 }, err.message)}`);",
+      "error message",
+    ],
+    ["concatenated message", 'throw new X("failed: " + error.message);', "error message"],
+    ["stack", "console.warn(`failed: ${error.stack}`);", "error message"],
+    ["constructor message", "throw new SIEError(err.message);", "error message"],
     ["String()", "throw new X(`failed: ${String(error)}`);", "error text"],
+    ["toString()", "throw new X(`failed: ${error.toString()}`);", "error text"],
     ["bare error", "throw new X(`failed: ${err}`);", "error text"],
+    [
+      "caught",
+      "run().catch((caught: unknown) => { throw new X(`failed: ${caught}`); });",
+      "error text",
+    ],
+    ["reason", "try { run(); } catch (reason) { throw new X(`failed: ${reason}`); }", "error text"],
+    [
+      "any catch name",
+      "try { run(); } catch (problem) { const p = problem; throw new X(`${p}`); }",
+      "error text",
+    ],
+    [
+      "typed error",
+      "function f(failure: SIEError) { console.warn(`failed: ${failure}`); }",
+      "error text",
+    ],
     ["ref", "throw new RequestError(`cannot read ${JSON.stringify(ref)}`);", "raw URL"],
     ["url", 'throw new TypeError(`Invalid baseUrl "${url}"`);', "raw URL"],
     ["base URL", "console.warn(`connecting to ${this.baseUrl}`);", "raw URL"],
     ["console argument", 'console.warn("request failed", error);', "console argument"],
+    ["bare console argument", "console.warn(error);", "console argument"],
+    ["ex", 'try { run(); } catch (ex) { console.warn("failed", ex); }', "console argument"],
   ])("flags a planted %s", (_label, planted, rule) => {
     expect(leaks(planted)).toContain(rule);
   });
 
-  it("accepts the error name, codes and a request URL", () => {
+  it("accepts the error name, codes, a request URL and a local text", () => {
     const clean = [
       "const url = `${this.baseUrl}${path}`;",
       "throw new SIEConnectionError(`Connection failed (${error.name})`);",
       'const detail = `${error.name} (${codes.join(", ")})`;',
       "// a comment may say ${error.message}",
       "console.warn(`[SIE SDK] Connection to ${urlOriginForLogging(this.baseUrl)} failed (${err.name})`);",
+      "const shape = `${error instanceof Error ? error.name : typeof error}`;",
+      'throw new SIEError("failed", { cause: error });',
+      "function f(response: R) { const reason = ` (${response.detail})`; throw new X(`job ${reason}`); }",
+      'function g(record: R) { const error = record.error; return new SIEStreamError(error?.message ?? "x"); }',
+      "function h(value: unknown) { throw new X(`not a number: ${JSON.stringify(value)}`); }",
+      'const resolved = new URL(location, `${baseUrl.replace(/\\/$/, "")}/`);',
     ].join("\n");
     expect(leaks(clean)).toEqual([]);
   });
