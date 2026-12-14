@@ -1565,3 +1565,78 @@ async fn the_image_refusal_names_no_model_when_none_reads_images() {
         "messages.0.content.1.image: Model 'acme/text' does not support image input"
     );
 }
+
+/// Refuses to serve every model whose id starts with its prefix.
+struct RefusesPrefix(&'static str);
+
+impl crate::server::ModelAccessPolicy for RefusesPrefix {
+    fn visible(&self, _resolved_model: &str, _ext: &axum::http::Extensions) -> bool {
+        true
+    }
+
+    fn serving_refusal(
+        &self,
+        resolved_model: &str,
+        _ext: &axum::http::Extensions,
+    ) -> Option<Response> {
+        resolved_model
+            .starts_with(self.0)
+            .then(|| StatusCode::FORBIDDEN.into_response())
+    }
+}
+
+#[tokio::test]
+async fn the_image_refusal_names_no_model_the_deployment_does_not_serve() {
+    let vision = json!({"tools": false, "image": true});
+    let models = [
+        capability_model("acme/text", &json!({"tools": false, "image": false})),
+        capability_model("acme/v-a", &vision),
+        capability_model("acme/v-b", &vision),
+    ];
+    let models: Vec<&str> = models.iter().map(String::as_str).collect();
+    let mut gateway = TestGateway::new(&models).await;
+    gateway.install_policy(Arc::new(RefusesPrefix("acme/v-a")));
+    gateway
+        .add_verified_worker("local-1", LOCAL_LANE, &["acme/text"])
+        .await;
+    let [chat, _] = image_refusals(&gateway, "acme/text").await;
+    assert_eq!(
+        chat.2["error"]["message"],
+        "Model 'acme/text' does not support image input. A model that does: 'acme/v-b'."
+    );
+}
+
+#[tokio::test]
+async fn the_native_generate_image_refusal_names_a_model_that_reads_images() {
+    let models = image_input_gateway_models();
+    let models: Vec<&str> = models.iter().map(String::as_str).collect();
+    let gateway = chat_gateway(&models, &["acme/text", "acme/vision"]).await;
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/generate/acme__text")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "prompt": "what is this?",
+                "max_new_tokens": 8,
+                "images": [{"data": ONE_PIXEL_PNG, "format": "png"}],
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response =
+        crate::handlers::proxy::proxy_generate(State(Arc::clone(&gateway.state)), request)
+            .await
+            .into_response();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        json_body(response).await,
+        json!({"error": {
+            "message": "Model 'acme/text' does not support image input. A model that does: 'acme/vision'.",
+            "type": "invalid_request_error",
+            "param": "images",
+            "code": "unsupported_field",
+        }})
+    );
+    assert!(gateway.dispatcher.dispatched().is_empty());
+}

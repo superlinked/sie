@@ -17,6 +17,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::config::RetiredModel;
+use crate::observability::metrics::AdmissionOutcomeSlot;
 use crate::server::AppState;
 
 /// Most ids one response suggests.
@@ -359,41 +360,46 @@ pub(crate) fn image_input_refusal(model: &str, readers: &[String]) -> String {
 }
 
 /// Up to [`MAX_SUGGESTIONS`] chat models that read images and that this
-/// caller may list, in byte order of their ids.
+/// caller may use, in byte order of their ids.
 ///
-/// The candidates are the registry's ids that pass the visibility filter
-/// `GET /v1/models` applies, as for [`not_found_hint`]. A model qualifies when
-/// it can take an image on `/v1/chat/completions`, the same check the chat
-/// route makes before it refuses one.
+/// A model qualifies when it can take an image on `/v1/chat/completions`, the
+/// same check the chat and native generate routes make before they refuse
+/// one. Only then is the access policy asked whether the caller may list the
+/// model and whether the deployment serves it, as the moderations route asks
+/// about the models it offers. Those questions record no refusal.
 pub(crate) fn image_chat_models(state: &AppState, ext: &axum::http::Extensions) -> Vec<String> {
+    // Asking about models the caller did not name must not record a refusal.
+    let mut ext = ext.clone();
+    ext.remove::<AdmissionOutcomeSlot>();
     let registry = &state.model_registry;
     first_listed(
         registry.list_models(),
-        |id| {
-            state
-                .model_access_policy
-                .as_ref()
-                .is_none_or(|policy| policy.visible(id, ext))
-        },
         |id| {
             registry
                 .get_model_info(id)
                 .is_some_and(|info| info.info_extras.supports_vision_generation())
         },
+        |id| {
+            state.model_access_policy.as_ref().is_none_or(|policy| {
+                policy.visible(id, &ext) && policy.serving_refusal(id, &ext).is_none()
+            })
+        },
     )
 }
 
 /// [`image_chat_models`] over plain inputs: the first [`MAX_SUGGESTIONS`] of
-/// the `listed` ids that are `visible` and `qualify`, in byte order.
+/// the `listed` ids that `qualify` and are `usable`, in byte order. `usable`
+/// is asked only about ids that qualify.
 ///
-/// A `model:profile` variant whose base id is also a visible candidate is
-/// skipped, as [`suggest_model_ids`] skips it: the base stands for the model.
+/// A `model:profile` variant whose base id is also a candidate is skipped, as
+/// [`suggest_model_ids`] skips it: the base stands for the model.
 fn first_listed(
     mut listed: Vec<String>,
-    visible: impl Fn(&str) -> bool,
     qualify: impl Fn(&str) -> bool,
+    usable: impl Fn(&str) -> bool,
 ) -> Vec<String> {
-    listed.retain(|id| visible(id));
+    listed.retain(|id| qualify(id));
+    listed.retain(|id| usable(id));
     listed.sort();
     let bases: HashSet<&str> = listed
         .iter()
@@ -406,7 +412,6 @@ fn first_listed(
             id.split_once(':')
                 .is_none_or(|(base, _)| !bases.contains(base))
         })
-        .filter(|id| qualify(id))
         .take(MAX_SUGGESTIONS)
         .cloned()
         .collect()
@@ -955,13 +960,29 @@ mod tests {
             "f/vision",
         ];
         let listed: Vec<String> = listed.into_iter().map(String::from).collect();
-        let found = first_listed(listed, |id| !id.starts_with("a/"), |id| id != "b/text");
+        let found = first_listed(listed, |id| id != "b/text", |id| !id.starts_with("a/"));
         assert_eq!(found, ["c/vision", "d/only-variant:fast", "e/vision"]);
     }
 
     #[test]
     fn no_image_model_means_no_suggestion() {
         let listed = vec!["b/text".to_string(), "a/hidden".to_string()];
-        assert!(first_listed(listed, |id| !id.starts_with("a/"), |id| id != "b/text").is_empty());
+        assert!(first_listed(listed, |id| id != "b/text", |id| !id.starts_with("a/")).is_empty());
+    }
+
+    #[test]
+    fn only_a_model_that_qualifies_reaches_the_policy() {
+        let listed = vec!["a/vision".to_string(), "b/text".to_string()];
+        let asked = std::cell::RefCell::new(Vec::new());
+        let found = first_listed(
+            listed,
+            |id| id == "a/vision",
+            |id| {
+                asked.borrow_mut().push(id.to_string());
+                true
+            },
+        );
+        assert_eq!(found, ["a/vision"]);
+        assert_eq!(asked.into_inner(), ["a/vision"]);
     }
 }

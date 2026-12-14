@@ -3596,6 +3596,7 @@ async fn proxy_request_inner(
         let response = if endpoint == "generate" {
             validate_native_generate_pre_admission(
                 &state,
+                req.extensions(),
                 &model_name,
                 &dispatch_model,
                 items,
@@ -4614,6 +4615,7 @@ fn validate_native_extract_pre_admission(
 
 fn validate_native_generate_pre_admission(
     state: &AppState,
+    ext: &axum::http::Extensions,
     display_model: &str,
     model: &str,
     items: &[rmpv::Value],
@@ -4733,19 +4735,21 @@ fn validate_native_generate_pre_admission(
     }
 
     if generate_params_have_images(generate) {
-        let image_supported = state
-            .model_registry
-            .get_model_info(model)
+        let info = state.model_registry.get_model_info(model);
+        let image_supported = info
+            .as_ref()
             .is_some_and(|info| info.info_extras.supports_vision_generation());
         if !native_generate_image_input_allowed(Some(generate), image_supported) {
+            // A model the registry holds does not read images: name ones that do.
+            let readers = match info {
+                Some(_) => image_chat_models(state, ext),
+                None => Vec::new(),
+            };
             return Some(
                 (
                     StatusCode::BAD_REQUEST,
                     Json(json_openai_error(
-                        format!(
-                            "Model '{}' does not support image input",
-                            shown_model(display_model)
-                        ),
+                        image_input_refusal(&shown_model(display_model), &readers),
                         oai_type::INVALID_REQUEST,
                         Some("images"),
                         oai_code::UNSUPPORTED_FIELD,
