@@ -117,13 +117,12 @@ _MAX_RETRY_AFTER_S = 60
 router = APIRouter(prefix="/v1", tags=["generate"], dependencies=[Depends(remote_routing)])
 
 
-# Field whitelist — matches the gateway's ``proxy_generate`` validation
-# (see ``packages/sie_gateway/src/handlers/proxy.rs::generate_params_from_json``)
-# and the OpenAPI schema published at
-# ``packages/sie_gateway/openapi.json#/components/schemas/GenerateRequest``.
-# Fields beyond the original walking-skeleton subset are accepted to keep
-# the worker-local dev route from rejecting requests built against the
-# published contract.
+# Field whitelist. Its source is the request model: ``_SUPPORTED_FIELDS``
+# below is ``GenerateRequestModel``'s fields plus the named
+# ``_UNDOCUMENTED_FIELDS``, so a field added to the model is accepted here.
+# The set must match the gateway's accept-list
+# (``packages/sie_gateway/src/handlers/proxy.rs::GENERATE_ACCEPTED_FIELDS``)
+# and the gateway's published ``GenerateRequest`` schema.
 #
 # Three tiers of handling:
 #
