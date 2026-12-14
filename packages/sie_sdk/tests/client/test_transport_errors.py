@@ -320,49 +320,99 @@ def test_the_formatter_keeps_only_type_method_origin_and_path(base_url: str, pat
 
 
 _LOG_METHODS = frozenset({"debug", "info", "warning", "error", "exception", "critical", "log"})
-_URL_NAMES = frozenset({"url", "base_url", "_base_url"})
+# Values that can hold userinfo, a token query or a signed payload URL.
+_URL_NAMES = frozenset({"url", "base_url", "_base_url", "ref", "ws_url"})
+_TEXT_FUNCTIONS = frozenset({"str", "repr", "format", "ascii"})
 
 
-def _exception_scopes(tree: ast.AST) -> Iterator[tuple[str, list[ast.stmt]]]:
-    """Each name bound to an exception, with the statements that can read it."""
+def _is_log_call(call: ast.Call) -> bool:
+    func = call.func
+    if isinstance(func, ast.Attribute):
+        return func.attr in _LOG_METHODS and "log" in ast.unparse(func.value).lower()
+    return isinstance(func, ast.Name) and func.id.startswith("log")
+
+
+def _exception_names(function: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    """Names in ``function`` bound to an exception, including aliases such as ``last_error = e``."""
+    names = {node.name for node in ast.walk(function) if isinstance(node, ast.ExceptHandler) and node.name}
+    for arg in (*function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs):
+        if arg.annotation is not None and any(word in ast.unparse(arg.annotation) for word in ("Exception", "Error")):
+            names.add(arg.arg)
+    grew = True
+    while grew:
+        grew = False
+        for node in ast.walk(function):
+            if isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Name):
+                if node.value.id in names:
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    for target in targets:
+                        if isinstance(target, ast.Name) and target.id not in names:
+                            names.add(target.id)
+                            grew = True
+    return names
+
+
+def _carries(node: ast.AST, names: set[str]) -> bool:
+    """Whether ``node`` evaluates to an exception or its ``args``."""
+    if isinstance(node, ast.Name):
+        return node.id in names
+    if isinstance(node, ast.Attribute) and node.attr == "args":
+        return _carries(node.value, names)
+    if isinstance(node, (ast.Subscript, ast.Starred)):
+        return _carries(node.value, names)
+    if isinstance(node, (ast.Tuple, ast.List)):
+        return any(_carries(element, names) for element in node.elts)
+    return False
+
+
+def _is_url(node: ast.AST) -> bool:
+    return (isinstance(node, ast.Name) and node.id in _URL_NAMES) or (
+        isinstance(node, ast.Attribute) and node.attr in _URL_NAMES
+    )
+
+
+def _formatted_values(node: ast.AST) -> Iterator[ast.AST]:
+    """Every value ``node`` formats into text: f-string fields, ``%`` and ``.format`` operands."""
+    if isinstance(node, ast.FormattedValue):
+        yield node.value
+    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        right = node.right
+        yield from right.elts if isinstance(right, ast.Tuple) else [right]
+    elif isinstance(node, ast.Call):
+        func = node.func
+        if isinstance(func, ast.Attribute) and func.attr == "format":
+            yield from node.args
+            yield from (keyword.value for keyword in node.keywords)
+        if _is_log_call(node):
+            yield from node.args[1:]
+            yield from (keyword.value for keyword in node.keywords)
+
+
+def _leaks(source: str) -> list[tuple[int, str]]:
+    """Places in ``source`` that put exception text or a raw URL into a message or log line."""
+    tree = ast.parse(source)
+    found: set[tuple[int, str]] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.ExceptHandler) and node.name:
-            yield node.name, node.body
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
-                if arg.annotation is not None and "Exception" in ast.unparse(arg.annotation):
-                    yield arg.arg, node.body
-
-
-def _is_name(node: ast.AST, name: str) -> bool:
-    return isinstance(node, ast.Name) and node.id == name
-
-
-def _exception_text_uses(tree: ast.AST) -> Iterator[int]:
-    for name, body in _exception_scopes(tree):
-        for node in (sub for stmt in body for sub in ast.walk(stmt)):
-            if isinstance(node, ast.FormattedValue) and _is_name(node.value, name):
-                yield node.lineno
-            elif isinstance(node, ast.Call):
-                func = node.func
-                if isinstance(func, ast.Name) and func.id in {"str", "repr", "format"}:
-                    if node.args and _is_name(node.args[0], name):
-                        yield node.lineno
-                is_log = (isinstance(func, ast.Attribute) and func.attr in _LOG_METHODS) or (
-                    isinstance(func, ast.Name) and func.id.startswith("log")
-                )
-                if is_log and any(_is_name(arg, name) for arg in node.args[1:]):
-                    yield node.lineno
-
-
-def _raw_url_uses(tree: ast.AST) -> Iterator[int]:
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FormattedValue):
-            value = node.value
-            if (isinstance(value, ast.Name) and value.id in _URL_NAMES) or (
-                isinstance(value, ast.Attribute) and value.attr in _URL_NAMES
-            ):
-                yield node.lineno
+        if isinstance(node, ast.Call) and _is_log_call(node):
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "exception":
+                found.add((node.lineno, "logger.exception"))
+            if any(keyword.arg == "exc_info" for keyword in node.keywords):
+                found.add((node.lineno, "exc_info"))
+        for value in _formatted_values(node):
+            if _is_url(value):
+                found.add((node.lineno, "raw URL"))
+    for function in (node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))):
+        names = _exception_names(function)
+        for node in ast.walk(function):
+            if isinstance(node, ast.Attribute) and node.attr == "args" and _carries(node.value, names):
+                found.add((node.lineno, "exception args"))
+            text_call = (
+                isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _TEXT_FUNCTIONS
+            )
+            values = [*_formatted_values(node), *(node.args[:1] if text_call else [])]
+            if any(_carries(value, names) for value in values):
+                found.add((node.lineno, "exception text"))
+    return sorted(found)
 
 
 _CLIENT_SOURCES = sorted(Path(sie_sdk.client.__file__).parent.glob("*.py"))
@@ -373,9 +423,55 @@ def test_no_client_message_or_log_carries_an_exception_text_or_raw_url(source: P
     """Sibling sweep: every transport message goes through ``transport_failure_message``.
 
     An exception's own text can quote a header value or a full URL, and a
-    ``base_url`` can carry userinfo. Neither may be formatted into a message
-    or log line in the client sources.
+    URL can carry userinfo, a token or a signature. Neither may be formatted
+    into a message or log line in the client sources.
     """
-    tree = ast.parse(source.read_text())
-    assert not sorted({*_exception_text_uses(tree)}), "exception text formatted into a message or log"
-    assert not sorted({*_raw_url_uses(tree)}), "raw URL formatted into a message"
+    assert _leaks(source.read_text()) == []
+
+
+_PLANTED = {
+    "f_string": ("except OSError as e:\n        raise X(f'failed: {e}')", "exception text"),
+    "str_call": ("except OSError as e:\n        raise X('failed: ' + str(e))", "exception text"),
+    "repr_call": ("except OSError as e:\n        raise X(repr(e))", "exception text"),
+    "args": ("except OSError as e:\n        raise X(e.args[0])", "exception args"),
+    "args_in_f_string": ("except OSError as e:\n        raise X(f'{e.args}')", "exception args"),
+    "percent": ("except OSError as e:\n        msg = 'failed: %s' % e", "exception text"),
+    "percent_tuple": ("except OSError as e:\n        msg = 'failed: %s %s' % (1, e)", "exception text"),
+    "format_method": ("except OSError as e:\n        msg = 'failed: {}'.format(e)", "exception text"),
+    "log_argument": ("except OSError as e:\n        logger.warning('failed: %s', e)", "exception text"),
+    "log_function": ("except OSError as e:\n        log_fn('failed: %s', e)", "exception text"),
+    "exc_info": ("except OSError:\n        logger.warning('failed', exc_info=True)", "exc_info"),
+    "logger_exception": ("except OSError:\n        logger.exception('failed')", "logger.exception"),
+    "alias": ("except OSError as e:\n        err = e\n        raise X(f'failed: {err}')", "exception text"),
+    "last_error": (
+        "except OSError as e:\n        last_error = e\n    logger.error('gave up: %s', last_error)",
+        "exception text",
+    ),
+    "ref_in_message": ("except OSError:\n        raise X(f'cannot read {ref}')", "raw URL"),
+    "ref_in_log": ("except OSError:\n        logger.info('cannot read %s', ref)", "raw URL"),
+    "ws_url_in_message": ("except OSError:\n        raise X(f'WebSocket error for {ws_url}')", "raw URL"),
+    "ws_url_in_log": ("except OSError:\n        logger.debug('connecting to %s', ws_url)", "raw URL"),
+    "base_url": ("except OSError:\n        raise X(f'Failed to connect to {self._base_url}')", "raw URL"),
+}
+
+
+def _planted(handler: str) -> str:
+    return f"def call(self, ref, ws_url):\n    try:\n        send()\n    {handler}\n"
+
+
+@pytest.mark.parametrize("name", list(_PLANTED))
+def test_the_sweep_catches_a_planted_leak(name: str) -> None:
+    handler, rule = _PLANTED[name]
+    assert rule in {found for _, found in _leaks(_planted(handler))}
+    assert _leaks(_planted("except OSError:\n        pass")) == []
+
+
+def test_the_sweep_accepts_the_redacting_formatter() -> None:
+    handler = (
+        "except OSError as e:\n"
+        "        last_error = e\n"
+        "        logger.warning('failed: %s', type(e).__name__)\n"
+        "        logger.error('gave up: %s', type(last_error).__name__)\n"
+        "        raise X(transport_failure_message(e, 'GET', self._base_url, ws_url, summary='WebSocket error')) from e"
+    )
+    assert _leaks(_planted(handler)) == []

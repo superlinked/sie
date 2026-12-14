@@ -3357,7 +3357,7 @@ class _AsyncJobs(_AsyncNamespace):
         target.
         """
         if not ref.startswith(("http://", "https://")):
-            msg = f"cannot retrieve payload-store ref {ref!r} (the SDK reads http(s) refs)"
+            msg = "cannot retrieve a payload-store ref that is not an http(s) URL"
             raise RequestError(msg, code="bad_ref", status_code=400)
         timeout = aiohttp.ClientTimeout(total=self._c._timeout)
         headers = {"Accept": "application/octet-stream"}

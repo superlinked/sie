@@ -3863,7 +3863,7 @@ class _SyncJobs(_SyncNamespace):
         target.
         """
         if not ref.startswith(("http://", "https://")):
-            msg = f"cannot retrieve payload-store ref {ref!r} (the SDK reads http(s) refs)"
+            msg = "cannot retrieve a payload-store ref that is not an http(s) URL"
             raise RequestError(msg, code="bad_ref", status_code=400)
         headers = {"Accept": "application/octet-stream"}
         if self._c._base_url_headers and request_matches_base_url_origin(self._c._base_url, ref):
