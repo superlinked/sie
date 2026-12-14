@@ -15,7 +15,20 @@ from sie_server.adapters.sequence_classification.adapter import SequenceClassifi
 from sie_server.config.model import AdapterOptions, ExtractTask, ModelConfig, ProfileConfig, Tasks
 from sie_server.core.loader import load_adapter
 from sie_server.types.inputs import InvalidInputError, Item
-from transformers import BertConfig, BertForSequenceClassification, BertTokenizerFast, pipeline
+from tokenizers import Tokenizer, models, pre_tokenizers, processors
+from transformers import (
+    AutoTokenizer,
+    BertConfig,
+    BertForSequenceClassification,
+    BertTokenizerFast,
+    GPT2Config,
+    GPT2ForSequenceClassification,
+    PreTrainedTokenizerFast,
+    XLNetConfig,
+    XLNetForSequenceClassification,
+    XLNetTokenizerFast,
+    pipeline,
+)
 
 ADAPTER_PATH = "sie_server.adapters.sequence_classification.adapter:SequenceClassificationAdapter"
 DEFAULT_BUNDLE = Path(__file__).resolve().parents[2] / "bundles" / "default.yaml"
@@ -23,6 +36,7 @@ WORDS = ["good", "bad", "stock", "price", "rose", "fell", "the", "a", "market", 
 VOCAB = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]", *WORDS]
 WINDOW = 16
 TEXTS = ["the stock price rose today .", "the market fell very bad", "good", "", "not good not bad " * 20]
+SPECIAL = ["<pad>", "<unk>", "<sep>", "<cls>", "<mask>", "<s>", "</s>", "<eop>", "<eod>"]
 
 
 def _checkpoint(root: Path, labels: list[str], *, problem_type: str | None = None, seed: int = 0) -> Path:
@@ -42,6 +56,32 @@ def _checkpoint(root: Path, labels: list[str], *, problem_type: str | None = Non
     return root
 
 
+def _word_checkpoint(root: Path, kind: str, *, pad: str | None = "<pad>", pad_id: int | None = None) -> Path:
+    """XLNet pads left and reads segment ids. GPT-2 adds no special tokens and reads the last real token."""
+    backend = Tokenizer(models.WordLevel({token: i for i, token in enumerate([*SPECIAL, *WORDS])}, unk_token="<unk>"))  # noqa: S106
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    labels = {"id2label": {0: "yes", 1: "no"}, "label2id": {"yes": 0, "no": 1}, "vocab_size": len(SPECIAL) + len(WORDS)}
+    torch.manual_seed(2)
+    if kind == "xlnet":
+        backend.post_processor = processors.TemplateProcessing(
+            single="$A:0 <sep>:0 <cls>:2", special_tokens=[("<sep>", 2), ("<cls>", 3)]
+        )
+        tokenizer = XLNetTokenizerFast(tokenizer_object=backend)
+        config = XLNetConfig(
+            d_model=32, n_layer=2, n_head=2, d_inner=64, pad_token_id=0, initializer_range=0.1, **labels
+        )
+        model, head = XLNetForSequenceClassification(config), "logits_proj"
+    else:
+        tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="<unk>", pad_token=pad)  # noqa: S106
+        config = GPT2Config(n_embd=32, n_layer=2, n_head=2, n_positions=64, pad_token_id=pad_id, **labels)
+        model, head = GPT2ForSequenceClassification(config), "score"
+    with torch.no_grad():
+        getattr(model, head).weight.normal_(0.0, 2.0)
+    model.eval().save_pretrained(root)
+    tokenizer.save_pretrained(root)
+    return root
+
+
 @pytest.fixture(scope="module")
 def single(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return _checkpoint(tmp_path_factory.mktemp("single"), ["positive", "negative", "neutral"])
@@ -51,6 +91,16 @@ def single(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def multi(tmp_path_factory: pytest.TempPathFactory) -> Path:
     labels = ["toxic", "insult", "threat", "obscene"]
     return _checkpoint(tmp_path_factory.mktemp("multi"), labels, problem_type="multi_label_classification", seed=1)
+
+
+@pytest.fixture(scope="module")
+def xlnet(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return _word_checkpoint(tmp_path_factory.mktemp("xlnet"), "xlnet")
+
+
+@pytest.fixture(scope="module")
+def gpt2(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return _word_checkpoint(tmp_path_factory.mktemp("gpt2"), "gpt2")
 
 
 def _adapter(path: Path, **kwargs) -> SequenceClassificationAdapter:
@@ -69,12 +119,13 @@ def _scores(output, i: int) -> dict[str, float]:
     return {entry["label"]: entry["score"] for entry in output.classifications[i]}
 
 
-@pytest.mark.parametrize("fixture", ["single", "multi"])
+@pytest.mark.parametrize("fixture", ["single", "multi", "xlnet", "gpt2"])
 def test_scores_match_the_text_classification_pipeline(fixture: str, request: pytest.FixtureRequest) -> None:
     path = request.getfixturevalue(fixture)
-    output = _adapter(path).extract([Item(text=text) for text in TEXTS])
-    tokenizer = BertTokenizerFast.from_pretrained(path)
-    for i, expected in enumerate(_reference(path, TEXTS)):
+    texts = [text for text in TEXTS if text or fixture != "gpt2"]  # GPT-2 encodes "" to no tokens.
+    output = _adapter(path).extract([Item(text=text) for text in texts])
+    tokenizer = AutoTokenizer.from_pretrained(path)
+    for i, expected in enumerate(_reference(path, texts)):
         actual = _scores(output, i)
         assert actual.keys() == expected.keys()
         for label, score in expected.items():
@@ -82,10 +133,25 @@ def test_scores_match_the_text_classification_pipeline(fixture: str, request: py
         ranked = [entry["score"] for entry in output.classifications[i]]
         assert ranked == sorted(ranked, reverse=True)
     assert output.input_token_counts == [
-        len(tokenizer(text, truncation=True, max_length=WINDOW)["input_ids"]) for text in TEXTS
+        len(tokenizer(text, truncation=True, max_length=WINDOW)["input_ids"]) for text in texts
     ]
     assert output.errors is None
-    assert output.entities == [[] for _ in TEXTS]
+    assert output.entities == [[] for _ in texts]
+
+
+def test_a_text_without_tokens_fails_alone(gpt2: Path) -> None:
+    output = _adapter(gpt2).extract([Item(text=""), Item(text="good")])
+    assert output.errors is not None
+    assert [error and error.code for error in output.errors] == ["INVALID_INPUT", None]
+    assert [len(row) for row in output.classifications] == [0, 2]
+    assert output.input_token_counts == [0, 1]
+
+
+def test_padding_ids_that_disagree_or_are_missing_are_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match=r"pads with id 0 but config\.pad_token_id is 1"):
+        _adapter(_word_checkpoint(tmp_path / "differ", "gpt2", pad_id=1))
+    with pytest.raises(ValueError, match=r"Neither the tokenizer nor config\.pad_token_id"):
+        _adapter(_word_checkpoint(tmp_path / "none", "gpt2", pad=None))
 
 
 def test_one_class_head_is_always_a_sigmoid(tmp_path: Path) -> None:
@@ -176,7 +242,8 @@ def test_forward_chunks_do_not_change_scores(single: Path) -> None:
 def test_forward_passes_stay_within_budget() -> None:
     assert _chunks([512] * 64, 16384) == [(0, 32), (32, 32)]
     assert _chunks([512, 20, 20], 1024) == [(0, 2), (2, 1)]
-    assert _chunks([600, 600], 100) == [(0, 1), (1, 1)]
+    with pytest.raises(ValueError, match="exceeds the 100-token forward budget"):
+        _chunks([600, 600], 100)
     assert _chunks([], 16384) == []
 
 
@@ -188,6 +255,8 @@ def test_window_is_clamped_to_the_checkpoint(single: Path) -> None:
         SequenceClassificationAdapter(single, max_seq_length=1)
     with pytest.raises(ValueError, match="max_forward_tokens"):
         SequenceClassificationAdapter(single, max_forward_tokens=0)
+    with pytest.raises(ValueError, match=f"max_forward_tokens must be at least the {WINDOW}-token window"):
+        _adapter(single, max_forward_tokens=WINDOW - 1)
 
 
 def test_capacity_reads_the_tokenizer_and_the_position_table() -> None:

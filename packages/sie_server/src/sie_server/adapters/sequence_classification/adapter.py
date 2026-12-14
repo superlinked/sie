@@ -133,11 +133,16 @@ class SequenceClassificationAdapter(FlashBaseAdapter):
             raise ValueError("Set max_seq_length: the checkpoint declares no sequence length limit")
         if max_length <= tokenizer.num_special_tokens_to_add(pair=False):
             raise ValueError("max_seq_length leaves no room for text next to the special tokens")
-        pad = tokenizer.pad_token_id
+        if max_length > self._max_forward_tokens:
+            raise ValueError(f"max_forward_tokens must be at least the {max_length}-token window")
+        configured = getattr(model.config, "pad_token_id", None)
+        pad = configured if tokenizer.pad_token_id is None else tokenizer.pad_token_id
         if pad is None:
-            pad = getattr(config, "pad_token_id", None)
-        if pad is None:
-            raise ValueError("The tokenizer defines no padding token")
+            raise ValueError("Neither the tokenizer nor config.pad_token_id defines a padding token")
+        if configured is not None and configured != pad:
+            raise ValueError(f"The tokenizer pads with id {pad} but config.pad_token_id is {configured}")
+        # Last-token heads (GPT-2 style) find each row's end through config.pad_token_id.
+        model.config.pad_token_id = pad
 
         self._tokenizer = tokenizer
         self._model = model
@@ -230,8 +235,8 @@ class SequenceClassificationAdapter(FlashBaseAdapter):
             raise InvalidInputError(f"overflow_policy must be one of {', '.join(sorted(VALID_OVERFLOW_POLICIES))}")
         return policy == "error"
 
-    def _encode(self, texts: list[str]) -> tuple[list[list[int]], list[bool]]:
-        """Token ids truncated to the window, and whether each whole text overflowed it."""
+    def _encode(self, texts: list[str]) -> tuple[list[dict[str, list[int]]], list[bool]]:
+        """Model inputs truncated to the window, and whether each whole text overflowed it."""
         tokenizer = self._tokenizer
         if tokenizer is None:
             raise RuntimeError(ERR_NOT_LOADED)
@@ -241,37 +246,37 @@ class SequenceClassificationAdapter(FlashBaseAdapter):
         # One token past the window shows whether a text overflows it. Only
         # those texts are tokenized again, at the window, as the pipeline does.
         with self._tokenizer_guard():
-            rows = [
-                list(ids)
-                for ids in tokenizer(texts, truncation=True, max_length=window + 1, return_attention_mask=False)[
-                    "input_ids"
-                ]
-            ]
-            overflowed = [len(row) > window for row in rows]
+            rows = _rows(tokenizer(texts, truncation=True, max_length=window + 1, return_attention_mask=False))
+            overflowed = [len(row["input_ids"]) > window for row in rows]
             long = [i for i, over in enumerate(overflowed) if over]
             if long:
                 again = tokenizer(
                     [texts[i] for i in long], truncation=True, max_length=window, return_attention_mask=False
                 )
-                for i, ids in zip(long, again["input_ids"], strict=True):
-                    rows[i] = list(ids)
+                for i, row in zip(long, _rows(again), strict=True):
+                    rows[i] = row
         return rows, overflowed
 
-    def _forward(self, rows: list[list[int]]) -> torch.Tensor:
+    def _forward(self, rows: list[dict[str, list[int]]]) -> torch.Tensor:
         """Logits for every row, in float32, run longest first in padded-token-budgeted chunks."""
-        self._check_loaded()
-        order = sorted(range(len(rows)), key=lambda r: len(rows[r]), reverse=True)
+        tokenizer = self._tokenizer
+        if tokenizer is None:
+            raise RuntimeError(ERR_NOT_LOADED)
+        fill = {"input_ids": self._pad_token_id, "token_type_ids": tokenizer.pad_token_type_id, "attention_mask": 0}
+        lengths = [len(row["input_ids"]) for row in rows]
+        order = sorted(range(len(rows)), key=lambda r: lengths[r], reverse=True)
         logits = torch.empty((len(rows), len(self._labels)), dtype=torch.float32)
-        for start, count in _chunks([len(rows[r]) for r in order], self._max_forward_tokens):
-            longest = len(rows[order[start]])
+        for start, count in _chunks([lengths[r] for r in order], self._max_forward_tokens):
+            longest = lengths[order[start]]
             chunk = order[start : start + count]
-            input_ids = torch.full((count, longest), self._pad_token_id, dtype=torch.long)
-            attention_mask = torch.zeros((count, longest), dtype=torch.long)
+            batch = {key: torch.full((count, longest), fill[key]) for key in [*rows[chunk[0]], "attention_mask"]}
             for j, r in enumerate(chunk):
-                input_ids[j, : len(rows[r])] = torch.tensor(rows[r], dtype=torch.long)
-                attention_mask[j, : len(rows[r])] = 1
+                n = lengths[r]
+                span = slice(longest - n, None) if tokenizer.padding_side == "left" else slice(None, n)
+                for key, values in {**rows[r], "attention_mask": [1] * n}.items():
+                    batch[key][j, span] = torch.tensor(values)
             with torch.inference_mode():
-                out = self._model(input_ids=input_ids.to(self._device), attention_mask=attention_mask.to(self._device))
+                out = self._model(**{key: value.to(self._device) for key, value in batch.items()})
             logits[chunk] = out.logits.float().cpu()
         return logits
 
@@ -302,8 +307,11 @@ class SequenceClassificationAdapter(FlashBaseAdapter):
                 errors[i] = ExtractItemError(code=ErrorCode.INVALID_INPUT.value, message="Item must have text")
         rows, overflowed = self._encode([items[i].text or "" for i in readable])
         kept: list[int] = []
-        kept_rows: list[list[int]] = []
+        kept_rows: list[dict[str, list[int]]] = []
         for i, row, overflow in zip(readable, rows, overflowed, strict=True):
+            if not row["input_ids"]:
+                errors[i] = ExtractItemError(code=ErrorCode.INVALID_INPUT.value, message="The text has no tokens")
+                continue
             if overflow and error_on_overflow:
                 message = f"The text does not fit in the model's {self._max_length}-token window"
                 errors[i] = ExtractItemError(code=ErrorCode.INPUT_TOO_LONG.value, message=message)
@@ -318,7 +326,7 @@ class SequenceClassificationAdapter(FlashBaseAdapter):
             scores = torch.sigmoid(logits) if self._sigmoid else torch.softmax(logits, dim=-1)
             for i, row, item_scores in zip(kept, kept_rows, scores.tolist(), strict=True):
                 classifications[i] = self._rank(item_scores, selected)
-                counts[i] = len(row)
+                counts[i] = len(row["input_ids"])
         return ExtractOutput(
             entities=[[] for _ in items],
             classifications=classifications,
@@ -337,10 +345,18 @@ def _chunks(lengths: list[int], budget: int) -> list[tuple[int, int]]:
     chunks: list[tuple[int, int]] = []
     start = 0
     while start < len(lengths):
-        count = min(max(1, budget // max(1, lengths[start])), len(lengths) - start)
+        if lengths[start] > budget:
+            raise ValueError(f"A {lengths[start]}-token row exceeds the {budget}-token forward budget")
+        count = min(budget // max(1, lengths[start]), len(lengths) - start)
         chunks.append((start, count))
         start += count
     return chunks
+
+
+def _rows(encoding: Any) -> list[dict[str, list[int]]]:
+    """Each row's ``input_ids``, with its ``token_type_ids`` when the tokenizer returns them."""
+    keys = [key for key in ("input_ids", "token_type_ids") if key in encoding]
+    return [{key: list(encoding[key][i]) for key in keys} for i in range(len(encoding["input_ids"]))]
 
 
 def _quoted(value: object) -> str:
