@@ -6,7 +6,7 @@ requires-python = ">=3.12,<3.13"
 license = { text = "Apache-2.0" }
 dependencies = [
     # SDK for shared types, storage, and cache utilities
-    "sie-sdk[storage]>=0.1",
+    "sie-sdk[storage]>=0.12",
     # Web framework
     "fastapi>=0.115,<1",
     "uvicorn[standard]>=0.32,<1",
