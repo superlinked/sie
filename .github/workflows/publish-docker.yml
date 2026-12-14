@@ -83,7 +83,7 @@ jobs:
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: ./.github/actions/download-release-artifact
         with:
-          name: docker-server-${{ matrix.platform }}-${{ matrix.bundle }}-${{ inputs.version }}
+          name: docker-server-${{ matrix.platform }}-${{ matrix.bundle }}${{ matrix.arch && format('-{0}', matrix.arch) || '' }}-${{ inputs.version }}
           path: artifact
           kind: docker
           version: ${{ inputs.version }}
@@ -95,7 +95,7 @@ jobs:
           password: ${{ github.token }}
       - name: Publish only the retained tested image; reject different existing bytes
         env:
-          IMAGE: ghcr.io/superlinked/sie-server:v${{ inputs.version }}-${{ matrix.platform }}-${{ matrix.bundle }}
+          IMAGE: ghcr.io/superlinked/sie-server:v${{ inputs.version }}-${{ matrix.platform }}-${{ matrix.bundle }}${{ matrix.arch && format('-{0}', matrix.arch) || '' }}
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_SHA: ${{ inputs.sha }}
         run: >-
@@ -164,8 +164,61 @@ jobs:
           --archive-dir artifact --version "$RELEASE_VERSION"
           --source-revision "$RELEASE_SHA" --run-id "$GITHUB_RUN_ID"
 
+  push-index:
+    needs: [matrix, push-server]
+    if: >-
+      inputs.publish == true &&
+      contains(fromJSON('["true", "automatic"]'), vars.PUBLIC_RELEASE_PUBLISHING_ENABLED) &&
+      github.event_name == 'release' &&
+      github.event.action == 'published' &&
+      github.event.release.draft == false &&
+      github.event.release.prerelease == false &&
+      github.ref_protected == true &&
+      github.ref == format('refs/tags/{0}', inputs.tag_name) &&
+      github.repository == 'superlinked/sie' &&
+      github.sha == inputs.sha
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 25
+    environment: ghcr
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - name: Validate trusted publication context and tag binding
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_TAG: ${{ inputs.tag_name }}
+          RELEASE_SHA: ${{ inputs.sha }}
+          PUBLIC_RELEASE_PUBLISHING_ENABLED: ${{ vars.PUBLIC_RELEASE_PUBLISHING_ENABLED }}
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 tools/ci/release_guard.py publish --source-ref "$RELEASE_SHA"
+          --version "$RELEASE_VERSION" --tag-name "$RELEASE_TAG"
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: ./.github/actions/download-release-artifact
+        with:
+          pattern: docker-evidence-*-${{ inputs.version }}
+          path: evidence
+          kind: docker
+          version: ${{ inputs.version }}
+          sha: ${{ inputs.sha }}
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Join the tested per-architecture images under their shared tag
+        run: >-
+          python3 tools/mise_tasks/docker_task.py index --registry ghcr.io/superlinked
+          --version '${{ inputs.version }}' --source-revision '${{ inputs.sha }}'
+          --run-id '${{ github.run_id }}' --evidence-dir evidence
+
   verify:
-    needs: [matrix, push-server, push-service]
+    needs: [matrix, push-server, push-service, push-index]
     if: >-
       inputs.publish == true &&
       contains(fromJSON('["true", "automatic"]'), vars.PUBLIC_RELEASE_PUBLISHING_ENABLED) &&
@@ -263,7 +316,7 @@ jobs:
 
   complete:
     if: always() && inputs.publish
-    needs: [matrix, push-server, push-service, verify, alias]
+    needs: [matrix, push-server, push-service, push-index, verify, alias]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
     steps:

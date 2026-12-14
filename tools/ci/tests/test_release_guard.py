@@ -384,10 +384,11 @@ def test_retry_selector_only_reruns_failed_original_jobs():
         {"id": 1, "name": "python-publish", "conclusion": "failure"},
         {"id": 2, "name": "npm-publish", "conclusion": "success"},
         {"id": 3, "name": "docker / push-server", "conclusion": "failure"},
+        {"id": 4, "name": "docker / push-index", "conclusion": "failure"},
     ]
     assert recovery.selected_jobs(jobs, "python") == [1]
-    assert recovery.selected_jobs(jobs, "docker") == [3]
-    assert recovery.selected_jobs(jobs, "all") == [1, 3]
+    assert recovery.selected_jobs(jobs, "docker") == [3, 4]
+    assert recovery.selected_jobs(jobs, "all") == [1, 3, 4]
     message = "no failed original family jobs to rerun; skipped-only publication requires operator diagnosis"
     with pytest.raises(ValueError, match=rf"^{re.escape(message)}$"):
         recovery.selected_jobs(jobs, "npm")

@@ -173,6 +173,7 @@ PUBLISHER_JOBS = (
     (".github/workflows/publish-native.yml", "publish", "github-release", {"contents": "write"}),
     (".github/workflows/publish-docker.yml", "push-server", "ghcr", {"contents": "read", "packages": "write"}),
     (".github/workflows/publish-docker.yml", "push-service", "ghcr", {"contents": "read", "packages": "write"}),
+    (".github/workflows/publish-docker.yml", "push-index", "ghcr", {"contents": "read", "packages": "write"}),
     (".github/workflows/publish-docker.yml", "alias", "ghcr", {"contents": "read", "packages": "write"}),
     (".github/workflows/publish-helm.yml", "publish", "helm", {"contents": "read", "packages": "write"}),
 )

@@ -83,6 +83,7 @@ def test_release_workflows_download_only_through_the_checked_action():
         ("publish-audio.yml", "publish"),
         ("publish-docker.yml", "push-server"),
         ("publish-docker.yml", "push-service"),
+        ("publish-docker.yml", "push-index"),
         ("publish-docker.yml", "verify"),
         ("publish-docker.yml", "alias"),
         ("publish-helm.yml", "publish"),
