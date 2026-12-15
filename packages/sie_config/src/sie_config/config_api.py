@@ -423,6 +423,26 @@ async def _read_capped_body(request: Request, limit: int, message: str) -> bytes
     return bytes(received)
 
 
+_PAST_EXPANSION_CAP = f"is larger than {_MAX_EXPANDED_CONFIG_SIZE} once its aliases are written out"
+
+
+def _reject_merged_past_expansion_cap(merged: dict[str, Any]) -> None:
+    """Reject with 422 an append whose merged model passes ``_MAX_EXPANDED_CONFIG_SIZE``.
+
+    Intake checks the posted profiles alone. A stored model and an append can
+    each fit the cap while the model they make together does not.
+    """
+    path = json_codec.first_expansion_past(merged, _MAX_EXPANDED_CONFIG_SIZE)
+    if path is not None:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "validation_error",
+                "details": [{"field": path, "message": f"'{path}' {_PAST_EXPANSION_CAP}"}],
+            },
+        )
+
+
 def _reject_values_json_cannot_carry(config: dict[str, Any]) -> None:
     """Reject with 422 a config holding a value or key JSON cannot carry, naming where.
 
@@ -442,7 +462,7 @@ def _reject_values_json_cannot_carry(config: dict[str, Any]) -> None:
         ),
         (
             json_codec.first_expansion_past(config, _MAX_EXPANDED_CONFIG_SIZE),
-            f"is larger than {_MAX_EXPANDED_CONFIG_SIZE} once its aliases are written out",
+            _PAST_EXPANSION_CAP,
         ),
         (json_codec.first_non_finite(config), "is not a finite number"),
         (json_codec.first_non_str_key(config), "is a mapping key that is not a string"),
@@ -1034,6 +1054,7 @@ async def add_model(request: Request) -> Response:
                         status_code=422,
                         detail={"error": "validation_error", "details": [{"message": str(e)}]},
                     ) from e
+                _reject_merged_past_expansion_cap(merged_config)
 
                 config_yaml = yaml.dump(merged_config, default_flow_style=False, sort_keys=False)
 
@@ -1045,6 +1066,13 @@ async def add_model(request: Request) -> Response:
             #    succeed. If it does raise (e.g. OOM, bug), the on-disk
             #    YAML is still the source of truth and will be picked up
             #    by the next `reload()` or service restart.
+            if not config_store:
+                # Without a store the registry merges the append, and export
+                # writes the model it holds.
+                existing_full = model_registry.get_full_config(model_id)
+                if existing_full:
+                    profiles = {**existing_full.get("profiles", {}), **config.get("profiles", {})}
+                    _reject_merged_past_expansion_cap({**existing_full, "profiles": profiles})
             try:
                 applied_created, applied_skipped, applied_affected = model_registry.add_model_config(config)
             except ValueError as e:  # pragma: no cover -- defense in depth

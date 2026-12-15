@@ -838,6 +838,28 @@ def test_write_refuses_an_alias_bomb_and_stores_nothing(
     assert client.get("/v1/configs/export").status_code == 200
 
 
+@pytest.mark.parametrize("store", [True, False], ids=["config_store", "no_config_store"])
+def test_an_append_is_refused_when_the_merged_model_passes_the_expansion_cap(tmp_path: Path, store: bool) -> None:
+    """Each profile fits the cap, so each POST alone is accepted, but the model they make together does not."""
+    client = _client(tmp_path)
+    if not store:
+        client.app.state.config_store = None
+    profile = _model_yaml("org/model", "0.5").replace("        temperature: 0.5", _alias_bomb_lines(1_500_000))
+
+    first = client.post("/v1/configs/models", content=profile)
+    second = client.post("/v1/configs/models", content=profile.replace("  default:", "  second:"))
+
+    assert first.status_code == 201, first.text
+    assert second.status_code == 422, second.text
+    detail = second.json()["detail"]["details"][0]
+    assert detail["field"] == "profiles"
+    assert "once its aliases are written out" in detail["message"]
+    assert client.app.state.model_registry.get_full_config("org/model")["profiles"].keys() == {"default"}
+    if store:
+        assert yaml.safe_load(client.get("/v1/configs/models/org/model").text)["profiles"].keys() == {"default"}
+        assert client.app.state.config_store.read_epoch() == 1
+
+
 @pytest.mark.parametrize(
     ("runtime_line", "field"),
     [
