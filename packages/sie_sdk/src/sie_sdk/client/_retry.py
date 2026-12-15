@@ -120,7 +120,7 @@ def parse_generate_result(
 def _resource_exhausted(
     response: _HttpResponse, *, oom_retries: int, model: str, now: datetime
 ) -> ResourceExhaustedError:
-    msg = f"Server resource exhausted after {oom_retries} retry attempt(s) for model '{model}'"
+    msg = f"Server resource exhausted after {oom_retries} retry attempt(s) for model '{_shared.safe_label(model)}'"
     return ResourceExhaustedError(
         msg,
         model=model,
@@ -237,7 +237,7 @@ def next_idempotent_retry_delay(
         if error_code == LORA_LOADING_ERROR_CODE:
             elapsed = monotonic() - state.start_time
             if elapsed >= timeout:
-                msg = f"Provision timeout ({timeout:.1f}s) exceeded while a LoRA for '{model}' was loading"
+                msg = f"Provision timeout ({timeout:.1f}s) exceeded while a LoRA for '{_shared.safe_label(model)}' was loading"
                 raise ProvisioningError(msg, gpu=gpu, request=parse_request_metadata(response.headers))
             state.lora_retries += 1
             if state.lora_retries > LORA_LOADING_MAX_RETRIES:
@@ -261,7 +261,7 @@ def next_idempotent_retry_delay(
         if error_code == MODEL_LOADING_ERROR_CODE:
             elapsed = monotonic() - state.start_time
             if elapsed >= timeout:
-                msg = f"Model loading timeout after {elapsed:.1f}s for '{model}'"
+                msg = f"Model loading timeout after {elapsed:.1f}s for '{_shared.safe_label(model)}'"
                 raise ModelLoadingError(msg, model=model, request=parse_request_metadata(response.headers))
             retry_after = get_retry_after(response, now=now)
             delay = min(retry_after_or_default(retry_after, MODEL_LOADING_DEFAULT_DELAY_S), timeout - elapsed)
@@ -370,7 +370,7 @@ def next_generation_retry_delay(
             # the request and is loading the model, so nothing was generated.
             elapsed = monotonic() - state.start_time
             if elapsed >= timeout:
-                msg = f"Model loading timeout after {elapsed:.1f}s for '{model}'"
+                msg = f"Model loading timeout after {elapsed:.1f}s for '{_shared.safe_label(model)}'"
                 raise ModelLoadingError(msg, model=model, request=parse_request_metadata(response.headers))
             delay = retry_after_or_default(get_retry_after(response, now=now), MODEL_LOADING_DEFAULT_DELAY_S)
             if delay >= timeout - elapsed:
@@ -378,7 +378,7 @@ def next_generation_retry_delay(
                 # ProvisioningError on the next attempt. Raise the cause now.
                 msg = (
                     f"Model loading retry delay ({delay:.1f}s) would exceed the "
-                    f"provision timeout ({timeout:.1f}s, {elapsed:.1f}s elapsed) for '{model}'"
+                    f"provision timeout ({timeout:.1f}s, {elapsed:.1f}s elapsed) for '{_shared.safe_label(model)}'"
                 )
                 raise ModelLoadingError(msg, model=model, request=parse_request_metadata(response.headers))
             return delay

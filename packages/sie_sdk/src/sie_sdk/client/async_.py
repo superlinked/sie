@@ -165,8 +165,10 @@ from ._shared import (
     resolve_api_key,
     resolve_base_url,
     resolve_timeouts,
+    safe_label,
     sse_chunk_error,
     sse_headers,
+    transport_failure_message,
     valid_stream_request_id,
     validate_base_url,
     validate_batch_result_count,
@@ -642,7 +644,8 @@ class SIEAsyncClient:
         sdk_version = self._headers.get(SDK_VERSION_HEADER, "unknown")
         warning = check_version_skew(sdk_version, server_version)
         if warning:
-            logger.warning(warning)
+            # The warning quotes the server's version header.
+            logger.warning("%s", safe_label(warning))
             SIEAsyncClient._version_warning_logged = True
 
     async def _follow_modal_continuations(
@@ -730,7 +733,7 @@ class SIEAsyncClient:
                 return
 
             pool_name = self._pool_spec["name"]
-            logger.info("Creating pool '%s'", pool_name)
+            logger.info("Creating pool '%s'", safe_label(pool_name))
 
             # Build pool creation request
             request_body: dict[str, Any] = {"name": pool_name}
@@ -754,7 +757,13 @@ class SIEAsyncClient:
                     headers={"Content-Type": JSON_CONTENT_TYPE, "Accept": JSON_CONTENT_TYPE},
                 )
             except (aiohttp.ClientError, OSError) as e:
-                msg = f"Failed to create pool '{pool_name}': connection error: {e}"
+                msg = transport_failure_message(
+                    e,
+                    "POST",
+                    self._base_url,
+                    "/v1/pools",
+                    summary=f"Failed to create pool '{safe_label(pool_name)}': connection error",
+                )
                 raise SIEConnectionError(msg) from e
 
             if response.status_code >= HTTP_CLIENT_ERROR:
@@ -763,13 +772,13 @@ class SIEAsyncClient:
                     error_msg = data.get("detail", {}).get("message", str(data))
                 except (ValueError, KeyError):
                     error_msg = response.text
-                msg = f"Failed to create pool '{pool_name}': {error_msg}"
+                msg = f"Failed to create pool '{safe_label(pool_name)}': {error_msg}"
                 raise PoolError(msg, pool_name=pool_name)
 
             # Pool created successfully
             data = response.json()
             state = data.get("status", {}).get("state", "unknown")
-            logger.info("Pool '%s' created with state '%s'", pool_name, state)
+            logger.info("Pool '%s' created with state '%s'", safe_label(pool_name), safe_label(str(state)))
 
             self._pool_created = True
 
@@ -785,7 +794,7 @@ class SIEAsyncClient:
             self._lease_renewal_loop(),
             name=f"pool-lease-{self._pool_spec['name']}",
         )
-        logger.debug("Started lease renewal task for pool '%s'", self._pool_spec["name"])
+        logger.debug("Started lease renewal task for pool '%s'", safe_label(self._pool_spec["name"]))
 
     async def _lease_renewal_loop(self) -> None:
         """Async task loop to renew pool lease."""
@@ -798,7 +807,7 @@ class SIEAsyncClient:
             try:
                 await asyncio.sleep(DEFAULT_LEASE_RENEWAL_INTERVAL_S)
             except asyncio.CancelledError:
-                logger.debug("Lease renewal task cancelled for pool '%s'", pool_name)
+                logger.debug("Lease renewal task cancelled for pool '%s'", safe_label(pool_name))
                 return
             last_error: Exception | None = None
             for attempt in range(_LEASE_RENEWAL_MAX_RETRIES):
@@ -810,23 +819,23 @@ class SIEAsyncClient:
                     if response.status_code >= HTTP_CLIENT_ERROR:
                         logger.warning(
                             "Failed to renew lease for pool '%s': HTTP %d (attempt %d/%d)",
-                            pool_name,
+                            safe_label(pool_name),
                             response.status_code,
                             attempt + 1,
                             _LEASE_RENEWAL_MAX_RETRIES,
                         )
                     else:
-                        logger.debug("Renewed lease for pool '%s'", pool_name)
+                        logger.debug("Renewed lease for pool '%s'", safe_label(pool_name))
                         break
                 except asyncio.CancelledError:
-                    logger.debug("Lease renewal task cancelled for pool '%s'", pool_name)
+                    logger.debug("Lease renewal task cancelled for pool '%s'", safe_label(pool_name))
                     return
                 except (aiohttp.ClientError, OSError) as e:
                     last_error = e
                     logger.warning(
                         "Error renewing lease for pool '%s': %s (attempt %d/%d)",
-                        pool_name,
-                        e,
+                        safe_label(pool_name),
+                        type(e).__name__,
                         attempt + 1,
                         _LEASE_RENEWAL_MAX_RETRIES,
                     )
@@ -839,8 +848,8 @@ class SIEAsyncClient:
                     logger.error(
                         "All %d lease renewal attempts failed for pool '%s': %s",
                         _LEASE_RENEWAL_MAX_RETRIES,
-                        pool_name,
-                        last_error,
+                        safe_label(pool_name),
+                        type(last_error).__name__,
                     )
 
     async def _cleanup_pool(self) -> None:
@@ -921,7 +930,7 @@ class SIEAsyncClient:
         async with self._pools_lock:
             existing_entry = self._pools.get(name)
             if isinstance(existing_entry, _PoolCreationInFlight):
-                logger.debug("Pool '%s' creation already in flight", name)
+                logger.debug("Pool '%s' creation already in flight", safe_label(name))
                 wait_for_creation = existing_entry.future
             else:
                 already_tracking = existing_entry is not None
@@ -938,10 +947,10 @@ class SIEAsyncClient:
 
         logger.info(
             "Creating/updating pool '%s' with gpus=%s, gpu_caps=%s, bundle=%s",
-            name,
-            gpus,
-            gpu_caps,
-            bundle,
+            safe_label(name),
+            safe_label(str(gpus)),
+            safe_label(str(gpu_caps)),
+            safe_label(str(bundle)),
         )
 
         request_body: dict[str, Any] = {"name": name}
@@ -965,7 +974,13 @@ class SIEAsyncClient:
                 headers={"Content-Type": JSON_CONTENT_TYPE, "Accept": JSON_CONTENT_TYPE},
             )
         except (aiohttp.ClientError, OSError) as e:
-            msg = f"Failed to create pool '{name}': connection error: {e}"
+            msg = transport_failure_message(
+                e,
+                "POST",
+                self._base_url,
+                "/v1/pools",
+                summary=f"Failed to create pool '{safe_label(name)}': connection error",
+            )
             error = SIEConnectionError(msg)
             if reserved_slot and creation is not None:
                 async with self._pools_lock:
@@ -987,7 +1002,7 @@ class SIEAsyncClient:
                 error_msg = data.get("detail", {}).get("message", str(data))
             except (ValueError, KeyError):
                 error_msg = response.text
-            msg = f"Failed to create pool '{name}': {error_msg}"
+            msg = f"Failed to create pool '{safe_label(name)}': {error_msg}"
             error = PoolError(msg, pool_name=name)
             if reserved_slot and creation is not None:
                 async with self._pools_lock:
@@ -998,7 +1013,7 @@ class SIEAsyncClient:
 
         data = response.json()
         state = data.get("status", {}).get("state", "unknown")
-        logger.info("Pool '%s' created/updated with state '%s'", name, state)
+        logger.info("Pool '%s' created/updated with state '%s'", safe_label(name), safe_label(str(state)))
 
         # Start lease renewal task for this pool if this client is not
         # already tracking it. Repeated create_pool calls intentionally still
@@ -1025,7 +1040,7 @@ class SIEAsyncClient:
                 self._pools[pool_name] = task
             else:
                 return
-        logger.debug("Started lease renewal task for pool '%s'", pool_name)
+        logger.debug("Started lease renewal task for pool '%s'", safe_label(pool_name))
 
     async def _pool_lease_renewal_loop(self, pool_name: str) -> None:
         """Async task loop to renew pool lease."""
@@ -1033,7 +1048,7 @@ class SIEAsyncClient:
             try:
                 await asyncio.sleep(DEFAULT_LEASE_RENEWAL_INTERVAL_S)
             except asyncio.CancelledError:
-                logger.debug("Lease renewal task cancelled for pool '%s'", pool_name)
+                logger.debug("Lease renewal task cancelled for pool '%s'", safe_label(pool_name))
                 return
             last_error: Exception | None = None
             for attempt in range(_LEASE_RENEWAL_MAX_RETRIES):
@@ -1045,23 +1060,23 @@ class SIEAsyncClient:
                     if response.status_code >= HTTP_CLIENT_ERROR:
                         logger.warning(
                             "Failed to renew lease for pool '%s': HTTP %d (attempt %d/%d)",
-                            pool_name,
+                            safe_label(pool_name),
                             response.status_code,
                             attempt + 1,
                             _LEASE_RENEWAL_MAX_RETRIES,
                         )
                     else:
-                        logger.debug("Renewed lease for pool '%s'", pool_name)
+                        logger.debug("Renewed lease for pool '%s'", safe_label(pool_name))
                         break
                 except asyncio.CancelledError:
-                    logger.debug("Lease renewal task cancelled for pool '%s'", pool_name)
+                    logger.debug("Lease renewal task cancelled for pool '%s'", safe_label(pool_name))
                     return
                 except (aiohttp.ClientError, OSError) as e:
                     last_error = e
                     logger.warning(
                         "Error renewing lease for pool '%s': %s (attempt %d/%d)",
-                        pool_name,
-                        e,
+                        safe_label(pool_name),
+                        type(e).__name__,
                         attempt + 1,
                         _LEASE_RENEWAL_MAX_RETRIES,
                     )
@@ -1074,8 +1089,8 @@ class SIEAsyncClient:
                     logger.error(
                         "All %d lease renewal attempts failed for pool '%s': %s",
                         _LEASE_RENEWAL_MAX_RETRIES,
-                        pool_name,
-                        last_error,
+                        safe_label(pool_name),
+                        type(last_error).__name__,
                     )
 
     async def get_pool(self, name: str | None = None) -> PoolInfo | None:
@@ -1102,7 +1117,13 @@ class SIEAsyncClient:
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
         except (aiohttp.ClientError, OSError) as e:
-            msg = f"Failed to get pool '{pool_name}': connection error: {e}"
+            msg = transport_failure_message(
+                e,
+                "GET",
+                self._base_url,
+                f"/v1/pools/{pool_name}",
+                summary=f"Failed to get pool '{safe_label(pool_name)}': connection error",
+            )
             raise SIEConnectionError(msg) from e
 
         if response.status_code == 404:
@@ -1120,7 +1141,7 @@ class SIEAsyncClient:
                     error_msg = str(data)
             except (ValueError, KeyError):
                 error_msg = response.text
-            msg = f"Failed to get pool '{pool_name}': {error_msg}"
+            msg = f"Failed to get pool '{safe_label(pool_name)}': {error_msg}"
             raise PoolError(msg, pool_name=pool_name)
 
         data = response.json()
@@ -1182,7 +1203,13 @@ class SIEAsyncClient:
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
         except (aiohttp.ClientError, OSError) as e:
-            msg = f"Failed to delete pool '{pool_name}': connection error: {e}"
+            msg = transport_failure_message(
+                e,
+                "DELETE",
+                self._base_url,
+                f"/v1/pools/{pool_name}",
+                summary=f"Failed to delete pool '{safe_label(pool_name)}': connection error",
+            )
             raise SIEConnectionError(msg) from e
 
         if response.status_code == 404:
@@ -1196,12 +1223,12 @@ class SIEAsyncClient:
                 error_msg = data.get("detail", {}).get("message", str(data))
             except (ValueError, KeyError):
                 error_msg = response.text
-            msg = f"Failed to delete pool '{pool_name}': {error_msg}"
+            msg = f"Failed to delete pool '{safe_label(pool_name)}': {error_msg}"
             raise PoolError(msg, pool_name=pool_name)
 
         if self._pool_spec is not None and pool_name == self._pool_spec.get("name"):
             self._pool_created = False
-        logger.info("Deleted pool '%s'", pool_name)
+        logger.info("Deleted pool '%s'", safe_label(pool_name))
         return True
 
     async def close(self) -> None:
@@ -1362,9 +1389,13 @@ class SIEAsyncClient:
                         self._record_retry()
                         await asyncio.sleep(delay_s)
                         continue
-                msg = (
-                    f"Connection lost mid-request ({type(e).__name__}); "
-                    f"the peer closed the connection before sending a complete response: {e}"
+                msg = transport_failure_message(
+                    e,
+                    "POST",
+                    self._base_url,
+                    f"/v1/encode/{model}",
+                    summary="Connection lost mid-request",
+                    hint="The peer closed the connection before sending a complete response.",
                 )
                 raise SIEConnectionError(msg) from e
             except _CONNECT_PHASE_ERRORS as e:
@@ -1382,12 +1413,16 @@ class SIEAsyncClient:
                         self._record_retry()
                         await asyncio.sleep(delay_s)
                         continue
-                msg = f"Failed to connect to {self._base_url}: {e}"
+                msg = transport_failure_message(
+                    e, "POST", self._base_url, f"/v1/encode/{model}", summary="Failed to connect"
+                )
                 raise SIEConnectionError(msg) from e
             except _SENT_REQUEST_TIMEOUT_ERRORS as e:
-                raise SIEConnectionError(read_timeout_message(e)) from e
+                raise SIEConnectionError(read_timeout_message(e, "POST", self._base_url, f"/v1/encode/{model}")) from e
             except (aiohttp.ClientError, OSError) as e:
-                msg = f"Failed to connect to {self._base_url}: {e}"
+                msg = transport_failure_message(
+                    e, "POST", self._base_url, f"/v1/encode/{model}", summary="Failed to connect"
+                )
                 raise SIEConnectionError(msg) from e
 
             response = await self._follow_modal_continuations(
@@ -1472,10 +1507,10 @@ class SIEAsyncClient:
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
         except _TIMEOUT_ERRORS as e:
-            msg = f"Request timed out: {e}"
+            msg = transport_failure_message(e, "GET", self._base_url, "/v1/models", summary="Request timed out")
             raise SIEConnectionError(msg) from e
         except (aiohttp.ClientError, OSError) as e:
-            msg = f"Failed to connect to {self._base_url}: {e}"
+            msg = transport_failure_message(e, "GET", self._base_url, "/v1/models", summary="Failed to connect")
             raise SIEConnectionError(msg) from e
 
         if response.status_code >= HTTP_CLIENT_ERROR:
@@ -1506,10 +1541,10 @@ class SIEAsyncClient:
                 timeout_s=timeout if timeout is not None else self._timeout,
             )
         except _TIMEOUT_ERRORS as e:
-            msg = f"Request timed out: {e}"
+            msg = transport_failure_message(e, "POST", self._base_url, RECOMMEND_PATH, summary="Request timed out")
             raise SIEConnectionError(msg) from e
         except (aiohttp.ClientError, OSError) as e:
-            msg = f"Failed to connect to {self._base_url}: {e}"
+            msg = transport_failure_message(e, "POST", self._base_url, RECOMMEND_PATH, summary="Failed to connect")
             raise SIEConnectionError(msg) from e
 
         if response.status_code >= HTTP_CLIENT_ERROR:
@@ -1602,10 +1637,10 @@ class SIEAsyncClient:
                 timeout_s=timeout if timeout is not None else self._timeout,
             )
         except _TIMEOUT_ERRORS as e:
-            msg = f"Request timed out: {e}"
+            msg = transport_failure_message(e, "POST", self._base_url, ESTIMATE_PATH, summary="Request timed out")
             raise SIEConnectionError(msg) from e
         except (aiohttp.ClientError, OSError) as e:
-            msg = f"Failed to connect to {self._base_url}: {e}"
+            msg = transport_failure_message(e, "POST", self._base_url, ESTIMATE_PATH, summary="Failed to connect")
             raise SIEConnectionError(msg) from e
 
         if response.status_code >= HTTP_CLIENT_ERROR:
@@ -1623,10 +1658,14 @@ class SIEAsyncClient:
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
         except _TIMEOUT_ERRORS as e:
-            msg = f"Request timed out: {e}"
+            msg = transport_failure_message(
+                e, "GET", self._base_url, f"/v1/models/{model}", summary="Request timed out"
+            )
             raise SIEConnectionError(msg) from e
         except (aiohttp.ClientError, OSError) as e:
-            msg = f"Failed to connect to {self._base_url}: {e}"
+            msg = transport_failure_message(
+                e, "GET", self._base_url, f"/v1/models/{model}", summary="Failed to connect"
+            )
             raise SIEConnectionError(msg) from e
 
         if response.status_code >= HTTP_CLIENT_ERROR:
@@ -1722,7 +1761,9 @@ class SIEAsyncClient:
             except websockets.exceptions.InvalidStatus as e:
                 raise RequestError(f"WebSocket connection failed: {e.response.status_code}") from e
             except (websockets.WebSocketException, OSError, json.JSONDecodeError) as e:
-                raise SIEConnectionError(f"WebSocket error: {e}") from e
+                raise SIEConnectionError(
+                    transport_failure_message(e, "GET", self._base_url, ws_url, summary="WebSocket error")
+                ) from e
 
     async def get_capacity(self, *, gpu: str | None = None) -> CapacityInfo:
         """Async version of get_capacity(). See SIEClient.get_capacity() for details."""
@@ -1733,10 +1774,10 @@ class SIEAsyncClient:
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
         except _TIMEOUT_ERRORS as e:
-            msg = f"Request timed out: {e}"
+            msg = transport_failure_message(e, "GET", self._base_url, "/health", summary="Request timed out")
             raise SIEConnectionError(msg) from e
         except (aiohttp.ClientError, OSError) as e:
-            msg = f"Failed to connect to {self._base_url}: {e}"
+            msg = transport_failure_message(e, "GET", self._base_url, "/health", summary="Failed to connect")
             raise SIEConnectionError(msg) from e
 
         if response.status_code >= HTTP_CLIENT_ERROR:
@@ -1918,9 +1959,13 @@ class SIEAsyncClient:
                         self._record_retry()
                         await asyncio.sleep(delay_s)
                         continue
-                msg = (
-                    f"Connection lost mid-request ({type(e).__name__}); "
-                    f"the peer closed the connection before sending a complete response: {e}"
+                msg = transport_failure_message(
+                    e,
+                    "POST",
+                    self._base_url,
+                    f"/v1/score/{model}",
+                    summary="Connection lost mid-request",
+                    hint="The peer closed the connection before sending a complete response.",
                 )
                 raise SIEConnectionError(msg) from e
             except _CONNECT_PHASE_ERRORS as e:
@@ -1938,12 +1983,16 @@ class SIEAsyncClient:
                         self._record_retry()
                         await asyncio.sleep(delay_s)
                         continue
-                msg = f"Failed to connect to {self._base_url}: {e}"
+                msg = transport_failure_message(
+                    e, "POST", self._base_url, f"/v1/score/{model}", summary="Failed to connect"
+                )
                 raise SIEConnectionError(msg) from e
             except _SENT_REQUEST_TIMEOUT_ERRORS as e:
-                raise SIEConnectionError(read_timeout_message(e)) from e
+                raise SIEConnectionError(read_timeout_message(e, "POST", self._base_url, f"/v1/score/{model}")) from e
             except (aiohttp.ClientError, OSError) as e:
-                msg = f"Failed to connect to {self._base_url}: {e}"
+                msg = transport_failure_message(
+                    e, "POST", self._base_url, f"/v1/score/{model}", summary="Failed to connect"
+                )
                 raise SIEConnectionError(msg) from e
 
             response = await self._follow_modal_continuations(
@@ -2097,7 +2146,9 @@ class SIEAsyncClient:
                         self._record_retry()
                         await asyncio.sleep(delay_s)
                         continue
-                msg = f"Failed to connect to {self._base_url}: {e}"
+                msg = transport_failure_message(
+                    e, "POST", self._base_url, f"/v1/generate/{safe_model}", summary="Failed to connect"
+                )
                 raise SIEConnectionError(msg) from e
             except (aiohttp.ClientError, OSError) as e:
                 # Every other transport failure, including read timeouts and
@@ -2105,7 +2156,9 @@ class SIEAsyncClient:
                 # worker may already be — or have finished — generating.
                 # Generation is NOT idempotent and carries no dedup key, so
                 # surface the error instead of re-running it.
-                msg = f"Request failed: {e}"
+                msg = transport_failure_message(
+                    e, "POST", self._base_url, f"/v1/generate/{safe_model}", summary="Request failed"
+                )
                 raise SIEConnectionError(msg) from e
 
             response = await self._follow_modal_continuations(response, start_time=start_time, budget_s=timeout)
@@ -2242,10 +2295,10 @@ class SIEAsyncClient:
                         self._record_retry()
                         await asyncio.sleep(delay_s)
                         continue
-                msg = f"Failed to connect to {self._base_url}: {e}"
+                msg = transport_failure_message(e, "POST", self._base_url, "/v1/responses", summary="Failed to connect")
                 raise SIEConnectionError(msg) from e
             except (aiohttp.ClientError, OSError) as e:
-                msg = f"Request failed: {e}"
+                msg = transport_failure_message(e, "POST", self._base_url, "/v1/responses", summary="Request failed")
                 raise SIEConnectionError(msg) from e
 
             response = await self._follow_modal_continuations(response, start_time=start_time, budget_s=timeout)
@@ -2467,12 +2520,16 @@ class SIEAsyncClient:
                         self._record_retry()
                         await asyncio.sleep(delay_s)
                         continue
-                msg = f"Failed to connect to {self._base_url}: {e}"
+                msg = transport_failure_message(
+                    e, "POST", self._base_url, "/v1/chat/completions", summary="Failed to connect"
+                )
                 raise SIEConnectionError(msg) from e
             except (aiohttp.ClientError, OSError) as e:
                 # Non-idempotent: a mid-flight failure may already have started
                 # a generation, so surface it instead of silently re-running.
-                msg = f"Request failed: {e}"
+                msg = transport_failure_message(
+                    e, "POST", self._base_url, "/v1/chat/completions", summary="Request failed"
+                )
                 raise SIEConnectionError(msg) from e
 
             response = await self._follow_modal_continuations(response, start_time=start_time, budget_s=timeout)
@@ -2757,7 +2814,7 @@ class SIEAsyncClient:
                             try:
                                 chunk = json.loads(payload)
                             except json.JSONDecodeError as e:
-                                msg = f"Malformed SSE chunk from server: {e}"
+                                msg = f"Malformed SSE chunk from server ({type(e).__name__} at char {e.pos})"
                                 raise RequestError(msg) from e
                             if isinstance(chunk, dict):
                                 err = sse_chunk_error(chunk)
@@ -2830,11 +2887,11 @@ class SIEAsyncClient:
                         self._record_retry()
                         await asyncio.sleep(delay_s)
                         continue
-                msg = f"Failed to connect to {self._base_url}: {e}"
+                msg = transport_failure_message(e, "POST", self._base_url, url, summary="Failed to connect")
                 raise SIEConnectionError(msg) from e
             except (aiohttp.ClientError, OSError, *_TIMEOUT_ERRORS) as e:
                 # Mid-stream/transport failure: non-idempotent, do not retry.
-                msg = f"Connection lost during stream ({type(e).__name__}): {e}"
+                msg = transport_failure_message(e, "POST", self._base_url, url, summary="Connection lost during stream")
                 raise SIEConnectionError(msg) from e
             # Reached only on the non-200 pre-stream retry path.
             if retry_delay is not None:
@@ -2975,9 +3032,13 @@ class SIEAsyncClient:
                         self._record_retry()
                         await asyncio.sleep(delay_s)
                         continue
-                msg = (
-                    f"Connection lost mid-request ({type(e).__name__}); "
-                    f"the peer closed the connection before sending a complete response: {e}"
+                msg = transport_failure_message(
+                    e,
+                    "POST",
+                    self._base_url,
+                    f"/v1/extract/{model}",
+                    summary="Connection lost mid-request",
+                    hint="The peer closed the connection before sending a complete response.",
                 )
                 raise SIEConnectionError(msg) from e
             except _CONNECT_PHASE_ERRORS as e:
@@ -2995,12 +3056,16 @@ class SIEAsyncClient:
                         self._record_retry()
                         await asyncio.sleep(delay_s)
                         continue
-                msg = f"Failed to connect to {self._base_url}: {e}"
+                msg = transport_failure_message(
+                    e, "POST", self._base_url, f"/v1/extract/{model}", summary="Failed to connect"
+                )
                 raise SIEConnectionError(msg) from e
             except _SENT_REQUEST_TIMEOUT_ERRORS as e:
-                raise SIEConnectionError(read_timeout_message(e)) from e
+                raise SIEConnectionError(read_timeout_message(e, "POST", self._base_url, f"/v1/extract/{model}")) from e
             except (aiohttp.ClientError, OSError) as e:
-                msg = f"Failed to connect to {self._base_url}: {e}"
+                msg = transport_failure_message(
+                    e, "POST", self._base_url, f"/v1/extract/{model}", summary="Failed to connect"
+                )
                 raise SIEConnectionError(msg) from e
 
             response = await self._follow_modal_continuations(
@@ -3112,10 +3177,10 @@ class _AsyncNamespace:
                     timeout_s=timeout_s,
                 )
         except _TIMEOUT_ERRORS as e:
-            msg = f"Request timed out: {e}"
+            msg = transport_failure_message(e, method, self._c._base_url, url, summary="Request timed out")
             raise SIEConnectionError(msg) from e
         except (aiohttp.ClientError, OSError) as e:
-            msg = f"Failed to connect to {url}: {e}"
+            msg = transport_failure_message(e, method, self._c._base_url, url, summary="Failed to connect")
             raise SIEConnectionError(msg) from e
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
@@ -3293,17 +3358,20 @@ class _AsyncJobs(_AsyncNamespace):
         target.
         """
         if not ref.startswith(("http://", "https://")):
-            msg = f"cannot retrieve payload-store ref {ref!r} (the SDK reads http(s) refs)"
+            msg = "cannot retrieve a payload-store ref that is not an http(s) URL"
             raise RequestError(msg, code="bad_ref", status_code=400)
         timeout = aiohttp.ClientTimeout(total=self._c._timeout)
         headers = {"Accept": "application/octet-stream"}
         if self._c._base_url_headers and request_matches_base_url_origin(self._c._base_url, ref):
             headers.update(self._c._base_url_headers)
-        async with (
-            aiohttp.ClientSession(timeout=timeout) as session,
-            session.get(ref, headers=headers, allow_redirects=False) as resp,
-        ):
-            response = _AioResponse(resp.status, await resp.read(), resp.headers)
+        try:
+            async with (
+                aiohttp.ClientSession(timeout=timeout) as session,
+                session.get(ref, headers=headers, allow_redirects=False) as resp,
+            ):
+                response = _AioResponse(resp.status, await resp.read(), resp.headers)
+        except (aiohttp.ClientError, OSError, *_TIMEOUT_ERRORS) as e:
+            raise SIEConnectionError(transport_failure_message(e, "GET", self._c._base_url, None)) from e
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
         return response.content
@@ -3340,10 +3408,14 @@ class _AsyncFiles(_AsyncNamespace):
                 timeout_s=max(self._c._timeout, 120.0),
             )
         except _TIMEOUT_ERRORS as e:
-            msg = f"Request timed out: {e}"
+            msg = transport_failure_message(
+                e, "POST", self._c._base_url, f"/v1/files?{query}", summary="Request timed out"
+            )
             raise SIEConnectionError(msg) from e
         except (aiohttp.ClientError, OSError) as e:
-            msg = f"Failed to connect to {self._c._base_url}: {e}"
+            msg = transport_failure_message(
+                e, "POST", self._c._base_url, f"/v1/files?{query}", summary="Failed to connect"
+            )
             raise SIEConnectionError(msg) from e
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
@@ -3420,10 +3492,14 @@ class _AsyncFiles(_AsyncNamespace):
                 headers={"Accept": "application/jsonl"},
             )
         except _TIMEOUT_ERRORS as e:
-            msg = f"Request timed out: {e}"
+            msg = transport_failure_message(
+                e, "GET", self._c._base_url, f"/v1/files/{file_id}/content", summary="Request timed out"
+            )
             raise SIEConnectionError(msg) from e
         except (aiohttp.ClientError, OSError) as e:
-            msg = f"Failed to connect to {self._c._base_url}: {e}"
+            msg = transport_failure_message(
+                e, "GET", self._c._base_url, f"/v1/files/{file_id}/content", summary="Failed to connect"
+            )
             raise SIEConnectionError(msg) from e
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)

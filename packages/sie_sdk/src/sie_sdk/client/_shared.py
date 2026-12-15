@@ -15,7 +15,7 @@ from email.utils import parsedate_to_datetime
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from typing import Any, NoReturn, Protocol, cast
-from urllib.parse import parse_qsl, urljoin, urlsplit
+from urllib.parse import SplitResult, parse_qsl, urljoin, urlsplit
 
 import numpy as np
 from msgpack.exceptions import UnpackException
@@ -101,12 +101,56 @@ def copy_base_url_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
         if normalized in _RESERVED_BASE_URL_HEADERS or normalized.startswith("sec-websocket-"):
             msg = f"base_url_headers cannot override SDK-owned header {name!r}"
             raise ValueError(msg)
-        if any(ord(char) < 0x20 and char != "\t" for char in value) or "\x7f" in value:
+        if has_control_character(value):
             msg = f"invalid control character in base_url_headers value for {name!r}"
             raise ValueError(msg)
         normalized_names.add(normalized)
         copied[name] = value
     return copied
+
+
+def has_control_character(value: str) -> bool:
+    """Whether ``value`` holds a character that is illegal in an HTTP header value."""
+    return any(ord(char) < 0x20 and char != "\t" for char in value) or "\x7f" in value
+
+
+# C0 and C1 control characters, and the Unicode line and paragraph separators,
+# which some log viewers and terminals also treat as a line break.
+_CONTROL_CHARACTERS = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+def safe_label(value: str) -> str:
+    """``value`` without control characters, for a caller- or server-supplied name in a message or log line."""
+    return _CONTROL_CHARACTERS.sub("", value)
+
+
+def url_origin_for_message(url: str) -> str:
+    """Only the ``scheme://host[:port]`` of ``url``, or ``""`` if it has no host.
+
+    Userinfo, path, query and fragment never appear, and control characters
+    are removed. A value without ``//``, such as ``admin:secret@host:8080``,
+    has no host and shows nothing, because its "scheme" may be a user name.
+    A value with ``@`` after its host, such as ``https://admin:12345/x@host``
+    (a password with an unencoded ``/``), shows nothing either, because its
+    "host" and "port" may be part of the userinfo.
+    """
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return ""
+    if not parts.scheme or not host or _has_at_after_host(parts):
+        return ""
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = host if port is None else f"{host}:{port}"
+    return safe_label(f"{parts.scheme}://{netloc}")
+
+
+def _has_at_after_host(parts: SplitResult) -> bool:
+    """Whether ``@`` appears in the path, query or fragment, so the host may be userinfo."""
+    return "@" in parts.path or "@" in parts.query or "@" in parts.fragment
 
 
 def _http_origin(url: str) -> tuple[str, str, int] | None:
@@ -143,18 +187,21 @@ def validate_base_url(base_url: str) -> None:
     out-of-range port (``"http://host:notaport"``, ``"http://host:99999"``)
     likewise fails here rather than at request time.
     """
-    parts = urlsplit(base_url)
+    shown = url_origin_for_message(base_url)
     msg = (
         "base_url must be an absolute http:// or https:// URL with a host "
-        f"(e.g. 'http://localhost:8080'), got {base_url!r}"
+        f"(e.g. 'http://localhost:8080'), got {f'{shown!r}' if shown else 'a value that is not shown'}"
     )
-    if parts.scheme not in {"http", "https"} or not parts.hostname:
-        raise ValueError(msg)
     try:
+        parts = urlsplit(base_url)
         # ``urlsplit`` validates the port lazily, on access.
         _ = parts.port
-    except ValueError as exc:
-        raise ValueError(msg) from exc
+    except ValueError:
+        # The parser's own message quotes the netloc, userinfo included, so it
+        # is neither shown nor chained.
+        raise ValueError(msg) from None
+    if parts.scheme not in {"http", "https"} or not parts.hostname or _has_at_after_host(parts):
+        raise ValueError(msg)
 
 
 SIE_BASE_URL_ENV = "SIE_BASE_URL"
@@ -210,12 +257,25 @@ def resolve_api_key(api_key: str | None, base_url: str) -> str | None:
     select it.
     """
     if api_key is not None:
+        _validate_api_key(api_key)
         return api_key
     env_api_key = os.environ.get(SIE_API_KEY_ENV, "").strip()
     env_origin = _url_origin(os.environ.get(SIE_BASE_URL_ENV, "").strip() or SIE_SERVERLESS_BASE_URL)
     if not env_api_key or env_origin is None or _url_origin(base_url) != env_origin:
         return None
+    _validate_api_key(env_api_key)
     return env_api_key
+
+
+def _validate_api_key(api_key: str) -> None:
+    """Reject a key that cannot be sent as a header, without echoing it.
+
+    httpx and aiohttp quote an illegal header value in their own error, so a
+    key with a newline would otherwise reach an exception message.
+    """
+    if has_control_character(api_key):
+        msg = "api_key contains a control character and cannot be sent as a Bearer token"
+        raise ValueError(msg)
 
 
 def url_origin_for_logging(url: str) -> str:
@@ -225,11 +285,10 @@ def url_origin_for_logging(url: str) -> str:
     a ``base_url`` carrying embedded credentials or a token query parameter
     never reaches a log line. The value is
     for logging only — callers still issue requests against the real URL.
+    See :func:`url_origin_for_message`. A value without a host that can be
+    shown is logged as ``<URL not shown>``.
     """
-    parts = urlsplit(url)
-    host = parts.hostname or ""
-    netloc = f"{host}:{parts.port}" if parts.port is not None else host
-    return f"{parts.scheme}://{netloc}" if parts.scheme else netloc
+    return url_origin_for_message(url) or URL_NOT_SHOWN
 
 
 def request_matches_base_url_origin(base_url: str, request_url: str) -> bool:
@@ -237,7 +296,12 @@ def request_matches_base_url_origin(base_url: str, request_url: str) -> bool:
     base_origin = _http_origin(base_url)
     if base_origin is None:
         return False
-    resolved = urljoin(f"{base_url.rstrip('/')}/", request_url)
+    try:
+        resolved = urljoin(f"{base_url.rstrip('/')}/", request_url)
+    except ValueError:
+        # A server-supplied URL whose netloc NFKC normalization changes, or a
+        # malformed IPv6 host. The parser's message quotes the netloc.
+        return False
     return _http_origin(resolved) == base_origin
 
 
@@ -259,7 +323,10 @@ def modal_continuation_path(base_url: str, response: _HttpResponse) -> str | Non
     if any(ord(char) < 0x20 or ord(char) == 0x7F for char in location):
         return None
 
-    resolved = urljoin(f"{base_url.rstrip('/')}/", location)
+    try:
+        resolved = urljoin(f"{base_url.rstrip('/')}/", location)
+    except ValueError:
+        return None
     if not request_matches_base_url_origin(base_url, resolved):
         return None
     try:
@@ -277,7 +344,10 @@ def modal_continuation_path(base_url: str, response: _HttpResponse) -> str | Non
 
 def websocket_matches_base_url_origin(base_url: str, websocket_url: str) -> bool:
     """Whether a ws(s) URL is the WebSocket counterpart of ``base_url``'s origin."""
-    parsed = urlsplit(websocket_url)
+    try:
+        parsed = urlsplit(websocket_url)
+    except ValueError:
+        return False
     if parsed.scheme not in {"ws", "wss"}:
         return False
     http_scheme = "https" if parsed.scheme == "wss" else "http"
@@ -814,12 +884,54 @@ def is_transient_connect_error(exc: BaseException) -> bool:
     return True
 
 
-def read_timeout_message(error: BaseException) -> str:
+def read_timeout_message(error: BaseException, method: str, base_url: str, path: str) -> str:
     """Message for a timeout after the request was sent, which is never retried."""
-    return (
-        f"Request timed out waiting for the response ({type(error).__name__}). Not retried because the "
-        f"server may already be processing the request; increase the read timeout for slow calls: {error}"
+    return transport_failure_message(
+        error,
+        method,
+        base_url,
+        path,
+        summary="Request timed out waiting for the response",
+        hint="Not retried because the server may already be processing the request. "
+        "Increase the read timeout for slow calls.",
     )
+
+
+PAYLOAD_REF_TARGET = "<payload ref>"
+URL_NOT_SHOWN = "<URL not shown>"
+
+
+def transport_failure_message(
+    error: BaseException,
+    method: str,
+    base_url: str,
+    path: str | None,
+    *,
+    summary: str = "Request failed",
+    hint: str = "",
+) -> str:
+    """Describe a failed request without the exception's own text.
+
+    The one formatter for transport-error messages in both clients. A
+    transport error's own text can quote request headers (an illegal header
+    value is echoed verbatim, credential included) or the full URL. So the
+    message names only the exception type, the method, the ``scheme://host[:port]``
+    of ``base_url`` (or of ``path`` when it is absolute) and the URL path.
+    Userinfo, query and fragment never appear. ``path=None`` marks a
+    payload-ref fetch, whose URL is a caller's signed reference and is shown as
+    ``<payload ref>``. Callers keep the raw exception as ``__cause__``.
+    """
+    if path is None:
+        target = PAYLOAD_REF_TARGET
+    else:
+        try:
+            parts = urlsplit(path)
+            origin = url_origin_for_logging(path if parts.netloc else base_url)
+            target = f"{origin}{safe_label(parts.path) or '/'}"
+        except ValueError:
+            target = "<unparsable URL>"
+    message = f"{summary} ({type(error).__name__}) for {method} {target}"
+    return f"{message}. {hint}" if hint else message
 
 
 def compute_retry_delay(
@@ -854,16 +966,14 @@ def compute_retry_delay(
     log_fn = _logger.warning if attempt == 0 else _logger.info
     # Log only the origin: drops path/query/fragment and any embedded
     # credentials before the URL reaches the log.
-    safe_target = url_origin_for_logging(target) if target else None
     log_fn(
-        "%s (%s)%s, retrying in %.1fs (elapsed: %.1fs, timeout: %.1fs): %s",
-        error_label,
+        "%s (%s)%s, retrying in %.1fs (elapsed: %.1fs, timeout: %.1fs)",
+        safe_label(error_label),
         type(error).__name__,
-        f" contacting {safe_target}" if safe_target else "",
+        f" contacting {url_origin_for_logging(target)}" if target else "",
         actual_delay,
         elapsed,
         timeout,
-        error,
     )
     return actual_delay
 
@@ -1434,7 +1544,7 @@ def raise_if_model_load_failed(response: _HttpResponse, model: str | None = None
     except (TypeError, ValueError, OverflowError):
         attempts = 1
     attempts = max(attempts, 1)
-    message = str(detail.get("message") or f"Model '{model}' failed to load")
+    message = str(detail.get("message") or f"Model '{safe_label(str(model))}' failed to load")
     raise ModelLoadFailedError(
         message,
         model=model,
@@ -1758,14 +1868,14 @@ def next_stream_retry_delay(
             return delay, oom_retries
         if code == MODEL_LOADING_ERROR_CODE:
             if elapsed >= timeout:
-                msg = f"Model loading timeout after {elapsed:.1f}s for '{model}'"
+                msg = f"Model loading timeout after {elapsed:.1f}s for '{safe_label(model)}'"
                 raise ModelLoadingError(msg, model=model, request=parse_request_metadata(response.headers))
             retry_after = get_retry_after(response)
             delay = retry_after_or_default(retry_after, MODEL_LOADING_DEFAULT_DELAY_S)
             return min(delay, timeout - elapsed), oom_retries
         if code == RESOURCE_EXHAUSTED_ERROR_CODE:
             if not wait_for_capacity or oom_retries >= max_oom_retries or elapsed >= timeout:
-                msg = f"Server out of memory after {oom_retries} retries for '{model}'"
+                msg = f"Server out of memory after {oom_retries} retries for '{safe_label(model)}'"
                 raise ResourceExhaustedError(
                     msg,
                     model=model,
