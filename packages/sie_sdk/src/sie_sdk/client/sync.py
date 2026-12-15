@@ -49,7 +49,7 @@ from functools import partial
 from inspect import signature
 from pathlib import Path
 from typing import IO, Any, Literal, cast, overload
-from urllib.parse import quote, urlencode
+from urllib.parse import urlencode
 
 import httpx
 from typing_extensions import Self
@@ -148,7 +148,6 @@ from ._shared import (
     build_estimate_envelope,
     build_recommend_body,
     build_responses_body,
-    check_request_path,
     check_version_skew,
     compute_retry_delay,
     continuation_deadline,
@@ -159,6 +158,7 @@ from ._shared import (
     handle_error,
     is_transient_connect_error,
     modal_continuation_path,
+    model_path,
     next_stream_retry_delay,
     parse_cost_estimate,
     parse_encode_results,
@@ -168,6 +168,7 @@ from ._shared import (
     parse_score_result,
     parse_terminal_json_object,
     parse_terminal_msgpack_object,
+    path_segment,
     raise_for_accepted_response,
     raise_if_estimate_unroutable,
     raise_if_input_too_long,
@@ -829,7 +830,7 @@ class SIEClient:
             for attempt in range(_LEASE_RENEWAL_MAX_RETRIES):
                 try:
                     response = self._client.post(
-                        f"/v1/pools/{quote(pool_name, safe='')}/renew",
+                        f"/v1/pools/{path_segment(pool_name, 'pool name')}/renew",
                         headers={"Accept": JSON_CONTENT_TYPE},
                     )
                     if response.status_code >= HTTP_CLIENT_ERROR:
@@ -1029,7 +1030,7 @@ class SIEClient:
             for attempt in range(_LEASE_RENEWAL_MAX_RETRIES):
                 try:
                     response = self._client.post(
-                        f"/v1/pools/{quote(pool_name, safe='')}/renew",
+                        f"/v1/pools/{path_segment(pool_name, 'pool name')}/renew",
                         headers={"Accept": JSON_CONTENT_TYPE},
                     )
                     if response.status_code >= HTTP_CLIENT_ERROR:
@@ -1093,7 +1094,7 @@ class SIEClient:
 
         try:
             response = self._client.get(
-                f"/v1/pools/{quote(pool_name, safe='')}",
+                f"/v1/pools/{path_segment(pool_name, 'pool name')}",
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
         except httpx.ConnectError as e:
@@ -1183,7 +1184,7 @@ class SIEClient:
 
         try:
             response = self._client.delete(
-                f"/v1/pools/{quote(pool_name, safe='')}",
+                f"/v1/pools/{path_segment(pool_name, 'pool name')}",
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
         except httpx.ConnectError as e:
@@ -1480,7 +1481,7 @@ class SIEClient:
 
             try:
                 response = self._client.post(
-                    check_request_path(f"/v1/encode/{model}"),
+                    f"/v1/encode/{model_path(model)}",
                     content=body,
                     headers=headers,
                     timeout=request_timeout,
@@ -1914,7 +1915,7 @@ class SIEClient:
         self._reset_retry_count()
         try:
             response = self._client.get(
-                check_request_path(f"/v1/models/{model}"),
+                f"/v1/models/{model_path(model)}",
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
         except httpx.ConnectError as e:
@@ -2353,7 +2354,7 @@ class SIEClient:
 
             try:
                 response = self._client.post(
-                    check_request_path(f"/v1/score/{model}"),
+                    f"/v1/score/{model_path(model)}",
                     content=body,
                     headers=headers,
                     timeout=request_timeout,
@@ -2624,7 +2625,7 @@ class SIEClient:
 
             try:
                 response = self._client.post(
-                    check_request_path(f"/v1/generate/{safe_model}"),
+                    f"/v1/generate/{model_path(safe_model)}",
                     content=body,
                     headers=headers,
                     timeout=request_timeout,
@@ -3319,7 +3320,7 @@ class SIEClient:
         body = json.dumps(req).encode("utf-8")
         headers = sse_headers(resolved_gpu, pool_name)
         yield from self._stream_sse_chunks(
-            check_request_path(f"/v1/generate/{safe_model}"),
+            f"/v1/generate/{model_path(safe_model)}",
             body,
             headers,
             model=model,
@@ -3699,7 +3700,7 @@ class SIEClient:
 
             try:
                 response = self._client.post(
-                    check_request_path(f"/v1/extract/{model}"),
+                    f"/v1/extract/{model_path(model)}",
                     content=body,
                     headers=headers,
                     timeout=request_timeout,
@@ -3924,7 +3925,7 @@ class _SyncJobs(_SyncNamespace):
     def get(self, job_id: str) -> JobStatus:
         """Fetch a job's public status doc (``GET /v1/jobs/{id}``)."""
         self._c._reset_retry_count()
-        return self._request_json("GET", f"/v1/jobs/{quote(job_id, safe='')}")
+        return self._request_json("GET", f"/v1/jobs/{path_segment(job_id, 'job id')}")
 
     def list(self) -> Sequence[JobStatus]:
         """List the org's jobs (``GET /v1/jobs``; scoped to the key's org)."""
@@ -3937,7 +3938,7 @@ class _SyncJobs(_SyncNamespace):
     def cancel(self, job_id: str) -> JobStatus:
         """Cancel a job (``POST /v1/jobs/{id}/cancel``); the hold's remainder releases."""
         self._c._reset_retry_count()
-        return self._request_json("POST", f"/v1/jobs/{quote(job_id, safe='')}/cancel")
+        return self._request_json("POST", f"/v1/jobs/{path_segment(job_id, 'job id')}/cancel")
 
     def results(self, job_id: str) -> JobResults:
         """Retrieve a terminal job's chunk refs and decode the per-item results.
@@ -4168,7 +4169,7 @@ class _SyncFiles(_SyncNamespace):
     def retrieve(self, file_id: str) -> File:
         """Fetch a file's metadata (``GET /v1/files/{id}``)."""
         self._c._reset_retry_count()
-        return self._request_json("GET", f"/v1/files/{quote(file_id, safe='')}")
+        return self._request_json("GET", f"/v1/files/{path_segment(file_id, 'file id')}")
 
     def list(
         self,
@@ -4220,7 +4221,7 @@ class _SyncFiles(_SyncNamespace):
         self._c._reset_retry_count()
         try:
             response = self._c._client.get(
-                f"/v1/files/{quote(file_id, safe='')}/content",
+                f"/v1/files/{path_segment(file_id, 'file id')}/content",
                 headers={"Accept": "application/jsonl"},
             )
         except httpx.ConnectError as e:
@@ -4244,7 +4245,7 @@ class _SyncFiles(_SyncNamespace):
     def delete(self, file_id: str) -> FileDeleted:
         """Delete a file (``DELETE /v1/files/{id}``; additive OpenAI-parity surface)."""
         self._c._reset_retry_count()
-        return self._request_json("DELETE", f"/v1/files/{quote(file_id, safe='')}")
+        return self._request_json("DELETE", f"/v1/files/{path_segment(file_id, 'file id')}")
 
 
 class _SyncBatches(_SyncNamespace):
@@ -4285,7 +4286,7 @@ class _SyncBatches(_SyncNamespace):
     def retrieve(self, batch_id: str) -> Batch:
         """Fetch a batch's status (``GET /v1/batches/{id}``)."""
         self._c._reset_retry_count()
-        return self._request_json("GET", f"/v1/batches/{quote(batch_id, safe='')}")
+        return self._request_json("GET", f"/v1/batches/{path_segment(batch_id, 'batch id')}")
 
     def list(self, *, after: str | None = None, limit: int | None = None) -> Sequence[Batch]:
         """List the org's batches while preserving the historical sequence return."""
@@ -4312,4 +4313,4 @@ class _SyncBatches(_SyncNamespace):
     def cancel(self, batch_id: str) -> Batch:
         """Cancel a batch (``POST /v1/batches/{id}/cancel``; additive OpenAI-parity)."""
         self._c._reset_retry_count()
-        return self._request_json("POST", f"/v1/batches/{quote(batch_id, safe='')}/cancel")
+        return self._request_json("POST", f"/v1/batches/{path_segment(batch_id, 'batch id')}/cancel")

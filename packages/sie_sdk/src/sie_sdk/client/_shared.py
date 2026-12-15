@@ -17,7 +17,7 @@ from email.utils import parsedate_to_datetime
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from typing import Any, NoReturn, Protocol, cast
-from urllib.parse import SplitResult, parse_qsl, unquote, urljoin, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qsl, quote, unquote, urljoin, urlsplit, urlunsplit
 
 import numpy as np
 from msgpack.exceptions import UnpackException
@@ -198,21 +198,57 @@ def join_base_url(base_url: str, path: str) -> str:
     return joined + path.lstrip("/")
 
 
-def check_request_path(path: str) -> str:
-    """``path`` unchanged, or ``ValueError`` if a segment of it could leave the base URL's path.
+def _proxy_could_move(path: str) -> bool:
+    """Whether a proxy that decodes ``path`` once could read it as a path outside its own.
 
-    A segment that is empty or made only of dots, plain or percent-encoded
-    once, or that holds a backslash, can resolve to a path outside the base
-    URL's own. Each segment is decoded on its own, so an id quoted as one
-    segment (``..%2Fx``) stays one. Request paths built from a model name,
-    which is a path by design, are checked here.
+    That is so for a ``;`` or a backslash, and for a segment, or a part of one
+    after an encoded slash or backslash, that is empty or made only of dots.
+    """
+    for segment in path.split("/"):
+        decoded = unquote(segment)
+        if ";" in decoded or "\\" in decoded:
+            return True
+        if any(not part.strip(".") for part in decoded.split("/")):
+            return True
+    return False
+
+
+def check_request_path(path: str) -> str:
+    """``path`` unchanged, or ``ValueError`` if a proxy could read it as a path outside the base URL's.
+
+    The async client checks every relative path it joins here. The query is
+    not checked.
     """
     raw = path.partition("?")[0]
-    segments = [unquote(segment) for segment in raw.removeprefix("/").split("/")]
-    if raw not in {"", "/"} and any(not segment.strip(".") or "\\" in segment for segment in segments):
-        msg = "request path has an empty, '.' or '..' segment, or a backslash, and is not sent"
+    if raw not in {"", "/"} and _proxy_could_move(raw.removeprefix("/")):
+        msg = "request path has an empty or dot-only segment, a ';' or a backslash, and is not sent"
         raise ValueError(msg)
     return path
+
+
+def model_path(model: str) -> str:
+    """``model`` unchanged for a request path, or ``ValueError`` if a proxy could read it as another path.
+
+    A model name is a path by design, such as ``org/name``, so it is not
+    quoted. A ``?`` or ``#`` in it would start a query or end the path.
+    """
+    if "?" in model or "#" in model or _proxy_could_move(model):
+        msg = "model name has an empty or dot-only segment, a ';', '?', '#' or a backslash, and is not sent"
+        raise ValueError(msg)
+    return model
+
+
+def path_segment(value: str, label: str) -> str:
+    """``value``, such as a job, file or batch id, quoted as one path segment.
+
+    A proxy such as nginx decodes a quoted ``/`` and resolves dot segments, so
+    a value that is empty, made only of dots, or holds ``/``, a backslash or
+    ``;`` is refused with ``ValueError``, which names it by ``label``.
+    """
+    if not value.strip(".") or any(char in value for char in "/\\;"):
+        msg = f"{label} must not be empty, made only of dots, or hold '/', '\\' or ';'"
+        raise ValueError(msg)
+    return quote(value, safe="")
 
 
 def split_base_url_credentials(base_url: str) -> tuple[str, tuple[str, str] | None]:

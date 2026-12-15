@@ -16,7 +16,7 @@ import msgpack
 import numpy as np
 import pytest
 from sie_sdk import SIEAsyncClient, SIEClient
-from sie_sdk.client._shared import join_base_url, modal_continuation_path
+from sie_sdk.client._shared import check_request_path, join_base_url, modal_continuation_path
 from sie_sdk.client.errors import SIEError
 
 _MSGPACK = {"Content-Type": "application/msgpack"}
@@ -61,7 +61,8 @@ class _Recorder:
                 return None
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        # A short poll interval keeps shutdown, once per test, quick.
+        self._thread = threading.Thread(target=self._server.serve_forever, args=(0.01,), daemon=True)
         self._thread.start()
         self.origin = f"http://127.0.0.1:{self._server.server_address[1]}"
 
@@ -340,50 +341,96 @@ async def test_async_request_url_errors_hide_base_url_credentials(
         cause = cause.__cause__ or cause.__context__
 
 
-# A file or batch id can come from the server, such as a batch's
-# output_file_id. Each id is sent as one path segment, so it cannot move a
-# request outside the base URL's path.
-_HOSTILE_ID = "../../../tenant-b/v1/files/f"
-_QUOTED_ID = "..%2F..%2F..%2Ftenant-b%2Fv1%2Ffiles%2Ff"
+# A job, file or batch id can come from the server, such as a batch's
+# output_file_id, and a pool name from the caller. Each is quoted as one path
+# segment. One that is empty, made only of dots, or holds a slash, a backslash
+# or a ";" is refused before anything is sent: a proxy such as nginx decodes a
+# quoted slash and resolves the dots, so it would move the request outside the
+# base URL's path. aiohttp sends a quoted ";" decoded.
 _ID_CALLS: dict[str, tuple[str, str]] = {
-    "files.retrieve": ("GET", f"/prefix/v1/files/{_QUOTED_ID}"),
-    "files.content": ("GET", f"/prefix/v1/files/{_QUOTED_ID}/content"),
-    "files.delete": ("DELETE", f"/prefix/v1/files/{_QUOTED_ID}"),
-    "batches.retrieve": ("GET", f"/prefix/v1/batches/{_QUOTED_ID}"),
-    "batches.cancel": ("POST", f"/prefix/v1/batches/{_QUOTED_ID}/cancel"),
-    "get_pool": ("GET", f"/prefix/v1/pools/{_QUOTED_ID}"),
-    "delete_pool": ("DELETE", f"/prefix/v1/pools/{_QUOTED_ID}"),
+    "jobs.get": ("GET", "/prefix/v1/jobs/{}"),
+    "jobs.cancel": ("POST", "/prefix/v1/jobs/{}/cancel"),
+    "files.retrieve": ("GET", "/prefix/v1/files/{}"),
+    "files.content": ("GET", "/prefix/v1/files/{}/content"),
+    "files.delete": ("DELETE", "/prefix/v1/files/{}"),
+    "batches.retrieve": ("GET", "/prefix/v1/batches/{}"),
+    "batches.cancel": ("POST", "/prefix/v1/batches/{}/cancel"),
+    "get_pool": ("GET", "/prefix/v1/pools/{}"),
+    "delete_pool": ("DELETE", "/prefix/v1/pools/{}"),
 }
+_HOSTILE_IDS = ["../../../tenant-b/v1/files/f", "..", ".", "...", "", "a/b", "a\\b", "..\\..\\x", "..;", "a;b"]
+# Sent as they are quoted: one segment that a single decoding cannot split.
+_QUOTED_IDS = {"..%2F..%2Ftenant-b": "..%252F..%252Ftenant-b", "f 1?#": "f%201%3F%23"}
 
 
-def _id_call(client: Any, call: str) -> Any:
+def _id_call(client: Any, call: str, value: str) -> Any:
     owner, _, method = call.rpartition(".")
     target = getattr(client, owner) if owner else client
-    return getattr(target, method)(_HOSTILE_ID)
+    return getattr(target, method)(value)
 
 
 @pytest.mark.parametrize("call", list(_ID_CALLS))
-def test_sync_id_is_one_path_segment(recorder: _Recorder, call: str) -> None:
+@pytest.mark.parametrize("value", _HOSTILE_IDS)
+def test_sync_id_that_a_proxy_could_split_is_refused(recorder: _Recorder, call: str, value: str) -> None:
+    with SIEClient(f"{recorder.origin}/prefix") as client, pytest.raises(ValueError, match="must not be empty"):
+        _id_call(client, call, value)
+    assert recorder.requests == []
+
+
+@pytest.mark.parametrize("call", list(_ID_CALLS))
+@pytest.mark.parametrize("value", _HOSTILE_IDS)
+async def test_async_id_that_a_proxy_could_split_is_refused(recorder: _Recorder, call: str, value: str) -> None:
+    async with SIEAsyncClient(f"{recorder.origin}/prefix") as client:
+        with pytest.raises(ValueError, match="must not be empty"):
+            await _id_call(client, call, value)
+    assert recorder.requests == []
+
+
+@pytest.mark.parametrize("call", list(_ID_CALLS))
+@pytest.mark.parametrize(("value", "quoted"), list(_QUOTED_IDS.items()))
+def test_sync_id_is_one_path_segment(recorder: _Recorder, call: str, value: str, quoted: str) -> None:
     recorder.replies = [(200, b"{}", _JSON)]
     with SIEClient(f"{recorder.origin}/prefix") as client, contextlib.suppress(SIEError):
-        _id_call(client, call)
-    assert recorder.requests == [_ID_CALLS[call]]
+        _id_call(client, call, value)
+    method, path = _ID_CALLS[call]
+    assert recorder.requests == [(method, path.format(quoted))]
 
 
 @pytest.mark.parametrize("call", list(_ID_CALLS))
-async def test_async_id_is_one_path_segment(recorder: _Recorder, call: str) -> None:
+@pytest.mark.parametrize(("value", "quoted"), list(_QUOTED_IDS.items()))
+async def test_async_id_is_one_path_segment(recorder: _Recorder, call: str, value: str, quoted: str) -> None:
     recorder.replies = [(200, b"{}", _JSON)]
     async with SIEAsyncClient(f"{recorder.origin}/prefix") as client:
         with contextlib.suppress(SIEError):
-            await _id_call(client, call)
-    assert recorder.requests == [_ID_CALLS[call]]
+            await _id_call(client, call, value)
+    method, path = _ID_CALLS[call]
+    assert recorder.requests == [(method, path.format(quoted))]
 
 
 # A model name is a path by design, such as "org/name", so it is not quoted.
-# One with an empty, "." or ".." segment, plain or percent-encoded, or a
-# backslash, is refused before anything is sent.
-_HOSTILE_MODELS = ["../../tenant-b/m", "org/../../m", "%2e%2e/%2e%2e/m", "org//m", "org\\..\\m", "m/."]
+# One that a proxy could read as another path is refused before anything is
+# sent: an empty or dot-only part, plain, percent-encoded or after an encoded
+# slash or backslash, a backslash or a ";", or a "?" or "#", which would start
+# a query or end the path.
+_HOSTILE_MODELS = [
+    "../../tenant-b/m",
+    "org/../../m",
+    "%2e%2e/%2e%2e/m",
+    "..%2F..%2Fm",
+    "org/..%2F..%2Fm",
+    "..%5c..%5cm",
+    "..;/..;/m",
+    "org//m",
+    "org\\..\\m",
+    "org\\m",
+    "m/.",
+    "m?x=y",
+    "m#tail",
+]
+# generate sends the model with "/" turned into "__", so these hold no "/".
+_HOSTILE_GENERATE_MODELS = ["..", "%2e%2e", "..%2F..%2Fm", "..;", "m\\..\\x", "m?x=y", "m#tail"]
 _MODEL_CALLS = ["encode", "score", "extract", "get_model"]
+_GENERATE_CALLS = ["generate", "stream_generate"]
 
 
 def _model_call(client: Any, call: str, model: str) -> Any:
@@ -393,21 +440,53 @@ def _model_call(client: Any, call: str, model: str) -> Any:
         return client.score(model, {"text": "q"}, [{"text": "hi"}], wait_for_capacity=False)
     if call == "extract":
         return client.extract(model, {"text": "hi"}, labels=["person"], wait_for_capacity=False)
+    if call == "generate":
+        return client.generate(model, "hi", max_new_tokens=4)
+    if call == "stream_generate":
+        return client.stream_generate(model, "hi", max_new_tokens=4)
     return client.get_model(model)
 
 
-@pytest.mark.parametrize("call", _MODEL_CALLS)
-@pytest.mark.parametrize("model", _HOSTILE_MODELS)
-def test_sync_model_path_with_a_dot_segment_is_refused(recorder: _Recorder, call: str, model: str) -> None:
+_MODEL_CASES = [
+    *((call, model) for call in _MODEL_CALLS for model in _HOSTILE_MODELS),
+    *((call, model) for call in _GENERATE_CALLS for model in _HOSTILE_GENERATE_MODELS),
+]
+
+
+@pytest.mark.parametrize(("call", "model"), _MODEL_CASES)
+def test_sync_model_path_a_proxy_could_move_is_refused(recorder: _Recorder, call: str, model: str) -> None:
     with SIEClient(f"{recorder.origin}/prefix") as client, pytest.raises(ValueError, match="segment"):
-        _model_call(client, call, model)
+        result = _model_call(client, call, model)
+        if call == "stream_generate":
+            list(result)
     assert recorder.requests == []
 
 
-@pytest.mark.parametrize("call", _MODEL_CALLS)
-@pytest.mark.parametrize("model", _HOSTILE_MODELS)
-async def test_async_model_path_with_a_dot_segment_is_refused(recorder: _Recorder, call: str, model: str) -> None:
+@pytest.mark.parametrize(("call", "model"), _MODEL_CASES)
+async def test_async_model_path_a_proxy_could_move_is_refused(recorder: _Recorder, call: str, model: str) -> None:
     async with SIEAsyncClient(f"{recorder.origin}/prefix") as client:
         with pytest.raises(ValueError, match="segment"):
-            await _model_call(client, call, model)
+            result = _model_call(client, call, model)
+            if call == "stream_generate":
+                [event async for event in result]
+            else:
+                await result
     assert recorder.requests == []
+
+
+# The async client checks every relative path it joins. A query is not part
+# of the path, and the paths the SDK builds pass.
+@pytest.mark.parametrize(
+    "path",
+    ["/v1/files/..%2F..%2Fx", "/v1/files/a%5c..%5cb", "/v1/x/..;/y", "/v1/x/%2e%2e%3b/y", "/v1//x", "/v1/./x"],
+)
+def test_check_request_path_refuses_a_path_a_proxy_could_move(path: str) -> None:
+    with pytest.raises(ValueError, match="segment"):
+        check_request_path(path)
+
+
+@pytest.mark.parametrize(
+    "path", ["/", "/v1/models", f"/v1/result?{_TOKEN}=a/../b", "/v1/files/..%252F..%252Fx", "/v1/encode/org/m"]
+)
+def test_check_request_path_keeps_an_sdk_path(path: str) -> None:
+    assert check_request_path(path) == path
