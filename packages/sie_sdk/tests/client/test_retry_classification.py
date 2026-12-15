@@ -1772,9 +1772,9 @@ async def test_async_final_attempt_result_waits_for_the_calls_read_timeout(
 
 
 # The deadline is the end of the budget plus the read timeout: 20 + 40 s. The
-# first fetch leaves 62.5 ms of it, and the second takes 200 ms of real time,
-# so the deadline ends during that fetch. That raises ProvisioningError, as
-# when it ends between fetches.
+# first fetch leaves 0.5 s of it. The second is held 1 s of real time while
+# 0.6 s of budget clock pass, so the deadline ends during that fetch. That
+# raises ProvisioningError, as when it ends between fetches.
 def test_sync_deadline_ending_during_a_fetch_raises_provisioning_error(
     stub: _StubServer, budget_clock: _BudgetClock
 ) -> None:
@@ -1782,9 +1782,9 @@ def test_sync_deadline_ending_during_a_fetch_raises_provisioning_error(
         _BUDGET_ENDING_WAITS["model_loading"],
         _CONTINUATION,
         _CONTINUATION,
-        replace(_success("generate"), delay_s=0.2),
+        replace(_success("generate"), delay_s=1.0),
     ]
-    stub.on_request = _advance_per_request(budget_clock, [0.0, 0.0, 39.9375])
+    stub.on_request = _advance_per_request(budget_clock, [0.0, 0.0, 39.5, 0.6])
     error = _run_sync(stub, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S, read_timeout_s=_READ_TIMEOUT_S)
     assert type(error) is ProvisioningError
     assert stub.methods == ["POST", "POST", "GET", "GET"]
@@ -1797,9 +1797,9 @@ async def test_async_deadline_ending_during_a_fetch_raises_provisioning_error(
         _BUDGET_ENDING_WAITS["model_loading"],
         _CONTINUATION,
         _CONTINUATION,
-        replace(_success("generate"), delay_s=0.2),
+        replace(_success("generate"), delay_s=1.0),
     ]
-    stub.on_request = _advance_per_request(budget_clock, [0.0, 0.0, 39.9375])
+    stub.on_request = _advance_per_request(budget_clock, [0.0, 0.0, 39.5, 0.6])
     error = await _run_async(
         stub, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S, read_timeout_s=_READ_TIMEOUT_S
     )
@@ -1812,8 +1812,8 @@ async def test_async_deadline_ending_during_a_fetch_raises_provisioning_error(
 def test_sync_budget_ending_during_a_fetch_raises_provisioning_error(
     stub: _StubServer, budget_clock: _BudgetClock
 ) -> None:
-    stub.replies = [_CONTINUATION, replace(_success("generate"), delay_s=0.2)]
-    stub.on_request = _advance_per_request(budget_clock, [_FINAL_ATTEMPT_BUDGET_S - 0.0625])
+    stub.replies = [_CONTINUATION, replace(_success("generate"), delay_s=1.0)]
+    stub.on_request = _advance_per_request(budget_clock, [_FINAL_ATTEMPT_BUDGET_S - 0.5, 0.6])
     error = _run_sync(stub, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
     assert type(error) is ProvisioningError
     assert stub.methods == ["POST", "GET"]
@@ -1822,25 +1822,72 @@ def test_sync_budget_ending_during_a_fetch_raises_provisioning_error(
 async def test_async_budget_ending_during_a_fetch_raises_provisioning_error(
     stub: _StubServer, budget_clock: _BudgetClock
 ) -> None:
-    stub.replies = [_CONTINUATION, replace(_success("generate"), delay_s=0.2)]
-    stub.on_request = _advance_per_request(budget_clock, [_FINAL_ATTEMPT_BUDGET_S - 0.0625])
+    stub.replies = [_CONTINUATION, replace(_success("generate"), delay_s=1.0)]
+    stub.on_request = _advance_per_request(budget_clock, [_FINAL_ATTEMPT_BUDGET_S - 0.5, 0.6])
     error = await _run_async(stub, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
     assert type(error) is ProvisioningError
     assert stub.methods == ["POST", "GET"]
 
 
-class _SlowSlot:
-    """A concurrency slot that, once ``after`` requests were sent, takes ``seconds`` of budget clock to get."""
+# A timeout while the deadline has time left is a transport failure, not the
+# deadline: here the fetch fails to connect with 0.5 s of the deadline left.
+def test_sync_connect_timeout_before_the_deadline_raises_connection_error(
+    stub: _StubServer, budget_clock: _BudgetClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def connect_timeout(*_args: Any, **_kwargs: Any) -> httpx.Response:
+        raise httpx.ConnectTimeout("connect timed out")
 
-    def __init__(self, stub: _StubServer, clock: _BudgetClock, *, after: int, seconds: float) -> None:
-        self._stub, self._clock, self._after, self._seconds = stub, clock, after, seconds
+    monkeypatch.setattr(httpx.Client, "get", connect_timeout)
+    stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _CONTINUATION]
+    stub.on_request = _advance_per_request(budget_clock, [0.0, _READ_TIMEOUT_S - 0.5])
+    error = _run_sync(stub, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S, read_timeout_s=_READ_TIMEOUT_S)
+    assert type(error) is SIEConnectionError
+    assert stub.methods == ["POST", "POST"]
+
+
+async def test_async_connect_timeout_before_the_deadline_raises_connection_error(
+    stub: _StubServer, budget_clock: _BudgetClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def connect_timeout(*_args: Any, **_kwargs: Any) -> Any:
+        raise aiohttp.ConnectionTimeoutError("connect timed out")
+
+    monkeypatch.setattr(aiohttp.ClientSession, "get", connect_timeout)
+    stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _CONTINUATION]
+    stub.on_request = _advance_per_request(budget_clock, [0.0, _READ_TIMEOUT_S - 0.5])
+    error = await _run_async(
+        stub, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S, read_timeout_s=_READ_TIMEOUT_S
+    )
+    assert type(error) is SIEConnectionError
+    assert stub.methods == ["POST", "POST"]
+
+
+class _SlowSlot:
+    """A concurrency slot that is slow to get once ``after`` requests were sent.
+
+    Getting it then takes ``clock_s`` of budget clock, and the slot stays held
+    elsewhere for ``hold_s`` seconds of real time.
+    """
+
+    def __init__(
+        self, stub: _StubServer, clock: _BudgetClock, *, after: int, clock_s: float = 0.0, hold_s: float = 0.0
+    ) -> None:
+        self._stub, self._clock, self._after = stub, clock, after
+        self._clock_s, self._hold_s = clock_s, hold_s
+
+    async def acquire(self) -> bool:
+        if len(self._stub.methods) == self._after:
+            self._clock.sleep(self._clock_s)
+            await asyncio.sleep(self._hold_s)
+        return True
+
+    def release(self) -> None:
+        return None
 
     async def __aenter__(self) -> None:
-        if len(self._stub.methods) == self._after:
-            self._clock.sleep(self._seconds)
+        await self.acquire()
 
     async def __aexit__(self, *_exc: object) -> None:
-        return None
+        self.release()
 
 
 # A fetch that waits for a concurrency slot checks the deadline once it has the
@@ -1848,12 +1895,29 @@ class _SlowSlot:
 async def test_async_fetch_after_a_slot_wait_checks_the_deadline(stub: _StubServer, budget_clock: _BudgetClock) -> None:
     stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _CONTINUATION, _success("generate")]
     async with SIEAsyncClient(stub.url, max_concurrency=1) as client:
-        client._semaphore = _SlowSlot(stub, budget_clock, after=2, seconds=45.0)  # type: ignore[assignment]
+        client._semaphore = _SlowSlot(stub, budget_clock, after=2, clock_s=45.0)  # type: ignore[assignment]
         with pytest.raises(ProvisioningError):
             await _call_async(
                 client, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S, read_timeout_s=_READ_TIMEOUT_S
             )
     assert stub.methods == ["POST", "POST"]
+
+
+# A slot held elsewhere is waited for only until the deadline. The final POST
+# leaves 50 ms of it, and the slot stays held for 2 s of real time.
+async def test_async_slot_wait_stops_at_the_deadline(stub: _StubServer, budget_clock: _BudgetClock) -> None:
+    stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _CONTINUATION, _success("generate")]
+    stub.on_request = _advance_per_request(budget_clock, [0.0, _READ_TIMEOUT_S - 0.05])
+    async with SIEAsyncClient(stub.url, max_concurrency=1) as client:
+        client._semaphore = _SlowSlot(stub, budget_clock, after=2, hold_s=2.0)  # type: ignore[assignment]
+        started = time.perf_counter()
+        with pytest.raises(ProvisioningError):
+            await _call_async(
+                client, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S, read_timeout_s=_READ_TIMEOUT_S
+            )
+        waited = time.perf_counter() - started
+    assert stub.methods == ["POST", "POST"]
+    assert waited < 1.0
 
 
 # A final attempt sent with budget left starts the deadline only when the

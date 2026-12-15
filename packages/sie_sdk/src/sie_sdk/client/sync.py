@@ -525,7 +525,7 @@ class SIEClient:
         traceparent: str | None = None,
         read_timeout_s: float | None = None,
         final_attempt: bool = False,
-        accepted: AcceptedRequest | None = None,
+        accepted: AcceptedRequest | None,
     ) -> httpx.Response:
         """Consume bounded same-origin Modal 303 result URLs without replaying POST.
 
@@ -537,13 +537,15 @@ class SIEClient:
         right after a capacity wait: the server has accepted it, so its result
         is fetched until one read timeout after the later of its send and the
         end of the budget. A deadline that runs out, between fetches or during
-        one, raises :class:`ProvisioningError`.
+        one, raises :class:`ProvisioningError`. Any other timeout raises
+        :class:`SIEConnectionError`.
 
-        ``accepted`` is given for a non-idempotent request. An error in a
+        ``accepted`` describes a non-idempotent request. An error in a
         response that came back through a continuation is then raised as
         final (see :func:`raise_for_accepted_response`), so no retry ladder
-        sends the POST again. Without it the response goes back to the
-        caller's ladder, which may send an idempotent request again.
+        sends the POST again. An idempotent call passes ``None``, and the
+        response goes back to its ladder, which may send the request again.
+        The argument has no default, so a new caller has to choose.
         """
         request_options: dict[str, Any] = {}
         if traceparent is not None:
@@ -574,7 +576,7 @@ class SIEClient:
                     **request_options,
                 )
             except httpx.TimeoutException as exc:
-                if left < read_s:
+                if time.monotonic() >= deadline:
                     raise continuation_timeout(budget_s, read_s, final_attempt=final_attempt) from exc
                 msg = f"Failed to retrieve the in-flight generation result: {type(exc).__name__}"
                 raise SIEConnectionError(msg) from exc
@@ -1437,6 +1439,7 @@ class SIEClient:
                 budget_s=timeout,
                 budget_left_at_send=remaining,
                 final_attempt=final_attempt,
+                accepted=None,
                 accept=MSGPACK_CONTENT_TYPE,
                 traceparent=traceparent,
             )
@@ -2304,6 +2307,7 @@ class SIEClient:
                 budget_s=timeout,
                 budget_left_at_send=remaining,
                 final_attempt=final_attempt,
+                accepted=None,
                 accept=MSGPACK_CONTENT_TYPE,
             )
 
@@ -3639,6 +3643,7 @@ class SIEClient:
                 budget_s=timeout,
                 budget_left_at_send=remaining,
                 final_attempt=final_attempt,
+                accepted=None,
                 accept=MSGPACK_CONTENT_TYPE,
             )
 

@@ -665,7 +665,7 @@ class SIEAsyncClient:
         traceparent: str | None = None,
         read_timeout_s: float | None = None,
         final_attempt: bool = False,
-        accepted: AcceptedRequest | None = None,
+        accepted: AcceptedRequest | None,
     ) -> _AioResponse:
         """Consume bounded same-origin Modal 303 result URLs without replaying POST.
 
@@ -678,13 +678,15 @@ class SIEAsyncClient:
         is fetched until one read timeout after the later of its send and the
         end of the budget. A deadline that runs out, between fetches, while a
         fetch waits for a concurrency slot or during a fetch, raises
-        :class:`ProvisioningError`.
+        :class:`ProvisioningError`. Any other timeout raises
+        :class:`SIEConnectionError`.
 
-        ``accepted`` is given for a non-idempotent request. An error in a
+        ``accepted`` describes a non-idempotent request. An error in a
         response that came back through a continuation is then raised as
         final (see :func:`raise_for_accepted_response`), so no retry ladder
-        sends the POST again. Without it the response goes back to the
-        caller's ladder, which may send an idempotent request again.
+        sends the POST again. An idempotent call passes ``None``, and the
+        response goes back to its ladder, which may send the request again.
+        The argument has no default, so a new caller has to choose.
         """
         read_s = read_timeout_s if read_timeout_s is not None else self._timeout
         deadline = continuation_deadline(
@@ -701,29 +703,39 @@ class SIEAsyncClient:
                 if continued and accepted is not None:
                     raise_for_accepted_response(response, accepted)
                 return response
-            left = read_s
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise continuation_timeout(budget_s, read_s, final_attempt=final_attempt)
+            semaphore = self._semaphore
+            if semaphore is not None:
+                # Waiting for a concurrency slot counts against the deadline.
+                try:
+                    await asyncio.wait_for(semaphore.acquire(), timeout=left)
+                except _TIMEOUT_ERRORS as exc:
+                    raise continuation_timeout(budget_s, read_s, final_attempt=final_attempt) from exc
             try:
-                async with self._throttle():
-                    # Measured once the slot is held, so a wait for it counts.
-                    left = deadline - time.monotonic()
-                    if left <= 0:
-                        raise continuation_timeout(budget_s, read_s, final_attempt=final_attempt)
-                    async with self._ensure_session().get(
-                        path,
-                        headers=self._headers_for_request(path, {"Accept": accept}, traceparent=traceparent),
-                        timeout=self._attempt_timeout(left, min(read_s, left)),
-                        allow_redirects=False,
-                    ) as raw:
-                        content = await raw.read()
-                        response = _AioResponse(raw.status, content, raw.headers)
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise continuation_timeout(budget_s, read_s, final_attempt=final_attempt)
+                async with self._ensure_session().get(
+                    path,
+                    headers=self._headers_for_request(path, {"Accept": accept}, traceparent=traceparent),
+                    timeout=self._attempt_timeout(left, min(read_s, left)),
+                    allow_redirects=False,
+                ) as raw:
+                    content = await raw.read()
+                    response = _AioResponse(raw.status, content, raw.headers)
             except _TIMEOUT_ERRORS as exc:
-                if left < read_s:
+                if time.monotonic() >= deadline:
                     raise continuation_timeout(budget_s, read_s, final_attempt=final_attempt) from exc
                 msg = f"Failed to retrieve the in-flight generation result: {type(exc).__name__}"
                 raise SIEConnectionError(msg) from exc
             except (aiohttp.ClientError, OSError) as exc:
                 msg = f"Failed to retrieve the in-flight generation result: {type(exc).__name__}"
                 raise SIEConnectionError(msg) from exc
+            finally:
+                if semaphore is not None:
+                    semaphore.release()
             continued = True
         if modal_continuation_path(self._base_url, response) is not None:
             msg = f"Provisioning result remained in flight after {MODAL_CONTINUATION_MAX_HOPS} continuation hops"
@@ -1478,6 +1490,7 @@ class SIEAsyncClient:
                 budget_s=timeout,
                 budget_left_at_send=remaining,
                 final_attempt=final_attempt,
+                accepted=None,
                 accept=MSGPACK_CONTENT_TYPE,
                 traceparent=traceparent,
             )
@@ -2051,6 +2064,7 @@ class SIEAsyncClient:
                 budget_s=timeout,
                 budget_left_at_send=remaining,
                 final_attempt=final_attempt,
+                accepted=None,
                 accept=MSGPACK_CONTENT_TYPE,
             )
 
@@ -3157,6 +3171,7 @@ class SIEAsyncClient:
                 budget_s=timeout,
                 budget_left_at_send=remaining,
                 final_attempt=final_attempt,
+                accepted=None,
                 accept=MSGPACK_CONTENT_TYPE,
             )
 
