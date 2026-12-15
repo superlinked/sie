@@ -819,11 +819,20 @@ class ModelRegistry:
                     # mis-route traffic and push diagnosis to the
                     # symptom side.
                     engine = data.get("engine", DEFAULT_ENGINE)
-                    # The bundles hash is written without NaN or infinities,
-                    # so one such bundle would fail every /v1/configs/epoch.
-                    if any(isinstance(v, float) and not math.isfinite(v) for v in (name, priority)):
+                    # The bundles hash sorts bundles by name and each bundle's
+                    # adapters and is written without NaN or infinities, and the
+                    # bundle list sorts by priority, so a bundle outside these
+                    # types would fail every /v1/configs/epoch.
+                    if not (
+                        isinstance(name, str)
+                        and isinstance(priority, int | float)
+                        and math.isfinite(priority)
+                        and isinstance(adapters, list)
+                        and all(isinstance(adapter, str) for adapter in adapters)
+                    ):
                         logger.error(
-                            "Bundle %r at %s declares a name or priority=%r that is not a finite number — skipping load.",
+                            "Bundle %r at %s needs a string name, a finite number priority (got %r) and a list of "
+                            "string adapters — skipping load.",
                             name,
                             bundle_path,
                             priority,

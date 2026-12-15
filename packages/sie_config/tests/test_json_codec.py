@@ -1357,13 +1357,42 @@ def test_write_accepts_an_anchor_reused_through_aliases(tmp_path: Path, method: 
 
 @pytest.mark.parametrize(
     "fields",
-    ["priority: .nan", "priority: .inf", "priority: -.inf", "name: .nan\npriority: 5"],
-    ids=["nan_priority", "inf_priority", "negative_inf_priority", "nan_name"],
+    [
+        "priority: .nan\nadapters: [sie_server.adapters.bert_flash]",
+        "priority: .inf\nadapters: [sie_server.adapters.bert_flash]",
+        "priority: -.inf\nadapters: [sie_server.adapters.bert_flash]",
+        "priority: high\nadapters: [sie_server.adapters.bert_flash]",
+        "priority: null\nadapters: [sie_server.adapters.bert_flash]",
+        "name: .nan\npriority: 5\nadapters: [sie_server.adapters.bert_flash]",
+        "name: 5\nadapters: [sie_server.adapters.bert_flash]",
+        "adapters: [.nan]",
+        "adapters: [.inf, sie_server.adapters.bert_flash]",
+        "adapters: [[.nan]]",
+        "adapters: .nan",
+        "engine: candle\nadapters: [.nan]",
+    ],
+    ids=[
+        "nan_priority",
+        "inf_priority",
+        "negative_inf_priority",
+        "string_priority",
+        "null_priority",
+        "nan_name",
+        "integer_name",
+        "nan_adapter",
+        "inf_adapter",
+        "nested_nan_adapter",
+        "nan_adapters",
+        "candle_nan_adapter",
+    ],
 )
-def test_a_bundle_whose_priority_or_name_is_not_finite_is_skipped(tmp_path: Path, fields: str) -> None:
-    """The bundles hash refuses NaN and infinities, so one such bundle made /v1/configs/epoch answer 500."""
+def test_a_bundle_the_bundle_hashes_cannot_write_is_skipped(tmp_path: Path, fields: str) -> None:
+    """The bundles hash sorts names and adapters and refuses NaN and infinities.
+
+    A bundle it could not write loaded, and /v1/configs/epoch then answered 500.
+    """
     client = _client(tmp_path)
-    (tmp_path / "bundles" / "bad.yaml").write_text(f"{fields}\nadapters: [sie_server.adapters.bert_flash]\n")
+    (tmp_path / "bundles" / "bad.yaml").write_text(f"{fields}\n")
     registry = client.app.state.model_registry
 
     registry.reload()
@@ -1372,6 +1401,7 @@ def test_a_bundle_whose_priority_or_name_is_not_finite_is_skipped(tmp_path: Path
     response = client.get("/v1/configs/epoch")
     assert response.status_code == 200, response.text
     assert response.json()["bundles_hash"]
+    assert client.get("/v1/configs/bundles").status_code == 200
 
 
 @pytest.mark.parametrize("method", ["POST", "PUT"])
