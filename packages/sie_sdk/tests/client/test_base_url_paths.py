@@ -21,7 +21,7 @@ import numpy as np
 import pytest
 from sie_sdk import SIEAsyncClient, SIEClient
 from sie_sdk.client._shared import check_request_path, join_base_url, modal_continuation_path, request_under_base_url
-from sie_sdk.client.errors import SIEError
+from sie_sdk.client.errors import PoolError, SIEError
 
 _MSGPACK = {"Content-Type": "application/msgpack"}
 _JSON = {"Content-Type": "application/json"}
@@ -935,6 +935,107 @@ async def test_async_legacy_pool_spec_is_copied_at_construction(recorder: _Recor
         await client.encode("m", {"text": "hi"}, wait_for_capacity=False)
     assert recorder.requests[:2] == [("POST", "/prefix/v1/pools"), ("POST", "/prefix/v1/encode/m")]
     assert json.loads(recorder.bodies[0]) == {"name": "eval", "gpus": {"l4": 1}}
+
+
+# Every pool reply is read defensively, by both clients and for every pool
+# call. An error reply's detail may be a string, as FastAPI sends it, and any
+# other error body is shown whole. A success reply that is not a JSON object
+# raises PoolError, and one whose status is not an object only lacks a state.
+_POOL_VERBS = {"create": "create", "legacy": "create", "get": "get", "delete": "delete"}
+_POOL_ERROR_REPLIES = [(403, b'{"detail": "x"}', "x"), (409, b"[]", "[]")]
+_POOL_REPLIES_NOT_AN_OBJECT = [b"null", b"[]", b"not json"]
+
+
+def _sync_pool_call(origin: str, operation: str) -> None:
+    pool: Any = {"name": "p", "gpus": {"l4": 1}} if operation == "legacy" else None
+    with SIEClient(f"{origin}/prefix", pool=pool) as client:
+        if operation == "create":
+            client.create_pool("p", gpus={"l4": 1})
+        elif operation == "get":
+            client.get_pool("p")
+        elif operation == "delete":
+            client.delete_pool("p")
+        else:
+            client.encode("m", {"text": "hi"}, wait_for_capacity=False)
+
+
+async def _async_pool_call(origin: str, operation: str) -> None:
+    pool: Any = {"name": "p", "gpus": {"l4": 1}} if operation == "legacy" else None
+    async with SIEAsyncClient(f"{origin}/prefix", pool=pool) as client:
+        if operation == "create":
+            await client.create_pool("p", gpus={"l4": 1})
+        elif operation == "get":
+            await client.get_pool("p")
+        elif operation == "delete":
+            await client.delete_pool("p")
+        else:
+            await client.encode("m", {"text": "hi"}, wait_for_capacity=False)
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+@pytest.mark.parametrize("operation", list(_POOL_VERBS))
+@pytest.mark.parametrize(("status", "body", "shown"), _POOL_ERROR_REPLIES)
+def test_sync_pool_error_reply_raises_pool_error(
+    recorder: _Recorder, operation: str, status: int, body: bytes, shown: str
+) -> None:
+    recorder.replies = [(status, body, _JSON)]
+    with pytest.raises(PoolError) as error:
+        _sync_pool_call(recorder.origin, operation)
+    assert str(error.value) == f"Failed to {_POOL_VERBS[operation]} pool 'p': {shown}"
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+@pytest.mark.parametrize("operation", list(_POOL_VERBS))
+@pytest.mark.parametrize(("status", "body", "shown"), _POOL_ERROR_REPLIES)
+async def test_async_pool_error_reply_raises_pool_error(
+    recorder: _Recorder, operation: str, status: int, body: bytes, shown: str
+) -> None:
+    recorder.replies = [(status, body, _JSON)]
+    with pytest.raises(PoolError) as error:
+        await asyncio.wait_for(_async_pool_call(recorder.origin, operation), timeout=5)
+    assert str(error.value) == f"Failed to {_POOL_VERBS[operation]} pool 'p': {shown}"
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+@pytest.mark.parametrize("operation", ["create", "legacy", "get"])
+@pytest.mark.parametrize("body", _POOL_REPLIES_NOT_AN_OBJECT)
+def test_sync_pool_success_reply_that_is_not_an_object_raises_pool_error(
+    recorder: _Recorder, operation: str, body: bytes
+) -> None:
+    recorder.replies = [(200, body, _JSON)]
+    with pytest.raises(PoolError) as error:
+        _sync_pool_call(recorder.origin, operation)
+    assert str(error.value) == f"Failed to {_POOL_VERBS[operation]} pool 'p': the reply is not a JSON object"
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+@pytest.mark.parametrize("operation", ["create", "legacy", "get"])
+@pytest.mark.parametrize("body", _POOL_REPLIES_NOT_AN_OBJECT)
+async def test_async_pool_success_reply_that_is_not_an_object_raises_pool_error(
+    recorder: _Recorder, operation: str, body: bytes
+) -> None:
+    recorder.replies = [(200, body, _JSON)]
+    with pytest.raises(PoolError) as error:
+        await asyncio.wait_for(_async_pool_call(recorder.origin, operation), timeout=5)
+    assert str(error.value) == f"Failed to {_POOL_VERBS[operation]} pool 'p': the reply is not a JSON object"
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+@pytest.mark.parametrize("operation", ["create", "legacy"])
+def test_sync_pool_reply_with_a_status_that_is_not_an_object_is_accepted(recorder: _Recorder, operation: str) -> None:
+    recorder.replies = [(200, b'{"status": "active"}', _JSON), _encoded()]
+    _sync_pool_call(recorder.origin, operation)
+    assert recorder.requests[0] == ("POST", "/prefix/v1/pools")
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+@pytest.mark.parametrize("operation", ["create", "legacy"])
+async def test_async_pool_reply_with_a_status_that_is_not_an_object_is_accepted(
+    recorder: _Recorder, operation: str
+) -> None:
+    recorder.replies = [(200, b'{"status": "active"}', _JSON), _encoded()]
+    await asyncio.wait_for(_async_pool_call(recorder.origin, operation), timeout=5)
+    assert recorder.requests[0] == ("POST", "/prefix/v1/pools")
 
 
 # The async client checks every relative path it joins. A query is not part

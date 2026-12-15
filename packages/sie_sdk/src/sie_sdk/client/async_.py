@@ -965,18 +965,17 @@ class SIEAsyncClient:
                 raise SIEConnectionError(msg) from e
 
             if response.status_code >= HTTP_CLIENT_ERROR:
-                try:
-                    data = response.json()
-                    error_msg = data.get("detail", {}).get("message", str(data))
-                except (ValueError, KeyError):
-                    error_msg = response.text
+                error_msg = pool_error_message(response)
                 msg = f"Failed to create pool '{safe_label(pool_name)}': {error_msg}"
                 raise PoolError(msg, pool_name=pool_name)
 
             # Pool created successfully
-            data = response.json()
-            state = data.get("status", {}).get("state", "unknown")
-            logger.info("Pool '%s' created with state '%s'", safe_label(pool_name), safe_label(str(state)))
+            data = pool_reply(response)
+            if data is None:
+                msg = f"Failed to create pool '{safe_label(pool_name)}': the reply is not a JSON object"
+                raise PoolError(msg, pool_name=pool_name)
+            state = pool_state(data)
+            logger.info("Pool '%s' created with state '%s'", safe_label(pool_name), safe_label(state))
 
             self._pool_created = True
 
@@ -1319,21 +1318,14 @@ class SIEAsyncClient:
             return None
 
         if response.status_code >= HTTP_CLIENT_ERROR:
-            try:
-                data = response.json()
-                detail = data.get("detail", {})
-                if isinstance(detail, str):
-                    error_msg = detail
-                elif isinstance(detail, dict):
-                    error_msg = detail.get("message", str(data))
-                else:
-                    error_msg = str(data)
-            except (ValueError, KeyError):
-                error_msg = response.text
+            error_msg = pool_error_message(response)
             msg = f"Failed to get pool '{safe_label(pool_name)}': {error_msg}"
             raise PoolError(msg, pool_name=pool_name)
 
-        data = response.json()
+        data = pool_reply(response)
+        if data is None:
+            msg = f"Failed to get pool '{safe_label(pool_name)}': the reply is not a JSON object"
+            raise PoolError(msg, pool_name=pool_name)
         return PoolInfo(
             name=data.get("name", pool_name),
             spec=data.get("spec", {}),
@@ -1407,11 +1399,7 @@ class SIEAsyncClient:
             return False
 
         if response.status_code >= HTTP_CLIENT_ERROR:
-            try:
-                data = response.json()
-                error_msg = data.get("detail", {}).get("message", str(data))
-            except (ValueError, KeyError):
-                error_msg = response.text
+            error_msg = pool_error_message(response)
             msg = f"Failed to delete pool '{safe_label(pool_name)}': {error_msg}"
             raise PoolError(msg, pool_name=pool_name)
 

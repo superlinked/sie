@@ -170,7 +170,10 @@ from ._shared import (
     parse_terminal_json_object,
     parse_terminal_msgpack_object,
     path_segment,
+    pool_error_message,
     pool_renewal_path,
+    pool_reply,
+    pool_state,
     raise_for_accepted_response,
     raise_if_estimate_unroutable,
     raise_if_input_too_long,
@@ -800,19 +803,17 @@ class SIEClient:
 
             if response.status_code >= HTTP_CLIENT_ERROR:
                 # Parse error
-                try:
-                    data = response.json()
-                    error_msg = data.get("detail", {}).get("message", str(data))
-                except (ValueError, KeyError):
-                    error_msg = response.text
+                error_msg = pool_error_message(response)
                 msg = f"Failed to create pool '{safe_label(pool_name)}': {error_msg}"
                 raise PoolError(msg, pool_name=pool_name)
 
             # Pool created successfully
-            data = response.json()
-            # Handle nested structure: data["status"]["state"]
-            state = data.get("status", {}).get("state", "unknown")
-            logger.info("Pool '%s' created with state '%s'", safe_label(pool_name), safe_label(str(state)))
+            data = pool_reply(response)
+            if data is None:
+                msg = f"Failed to create pool '{safe_label(pool_name)}': the reply is not a JSON object"
+                raise PoolError(msg, pool_name=pool_name)
+            state = pool_state(data)
+            logger.info("Pool '%s' created with state '%s'", safe_label(pool_name), safe_label(state))
 
             self._pool_created = True
 
@@ -1006,18 +1007,17 @@ class SIEClient:
 
         if response.status_code >= HTTP_CLIENT_ERROR:
             # Parse error
-            try:
-                data = response.json()
-                error_msg = data.get("detail", {}).get("message", str(data))
-            except (ValueError, KeyError):
-                error_msg = response.text
+            error_msg = pool_error_message(response)
             msg = f"Failed to create pool '{safe_label(name)}': {error_msg}"
             raise PoolError(msg, pool_name=name)
 
         # Pool created successfully
-        data = response.json()
-        state = data.get("status", {}).get("state", "unknown")
-        logger.info("Pool '%s' created/updated with state '%s'", safe_label(name), safe_label(str(state)))
+        data = pool_reply(response)
+        if data is None:
+            msg = f"Failed to create pool '{safe_label(name)}': the reply is not a JSON object"
+            raise PoolError(msg, pool_name=name)
+        state = pool_state(data)
+        logger.info("Pool '%s' created/updated with state '%s'", safe_label(name), safe_label(state))
 
         # Start lease renewal thread for this pool if this client is not
         # already tracking it. Repeated create_pool calls intentionally still
@@ -1138,22 +1138,14 @@ class SIEClient:
             return None
 
         if response.status_code >= HTTP_CLIENT_ERROR:
-            try:
-                data = response.json()
-                detail = data.get("detail", {})
-                # Handle both string and dict detail formats
-                if isinstance(detail, str):
-                    error_msg = detail
-                elif isinstance(detail, dict):
-                    error_msg = detail.get("message", str(data))
-                else:
-                    error_msg = str(data)
-            except (ValueError, KeyError):
-                error_msg = response.text
+            error_msg = pool_error_message(response)
             msg = f"Failed to get pool '{safe_label(pool_name)}': {error_msg}"
             raise PoolError(msg, pool_name=pool_name)
 
-        data = response.json()
+        data = pool_reply(response)
+        if data is None:
+            msg = f"Failed to get pool '{safe_label(pool_name)}': the reply is not a JSON object"
+            raise PoolError(msg, pool_name=pool_name)
         # Return the nested structure directly (matches PoolInfo TypedDict)
         return PoolInfo(
             name=data.get("name", pool_name),
@@ -1229,11 +1221,7 @@ class SIEClient:
             return False
 
         if response.status_code >= HTTP_CLIENT_ERROR:
-            try:
-                data = response.json()
-                error_msg = data.get("detail", {}).get("message", str(data))
-            except (ValueError, KeyError):
-                error_msg = response.text
+            error_msg = pool_error_message(response)
             msg = f"Failed to delete pool '{safe_label(pool_name)}': {error_msg}"
             raise PoolError(msg, pool_name=pool_name)
 
