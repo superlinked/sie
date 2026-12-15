@@ -1021,6 +1021,9 @@ def test_write_answers_400_for_a_sequence_or_mapping_tagged_int(tmp_path: Path, 
         # Base 60 converts each part alone, so padded parts load: 1 * 60 + 1.
         '!!int "1:' + "0" * 64 + '1"',
         '!!int "1:' + ":".join(["0" * 64 + "1"] * 10) + '"',
+        # int() reads a sign before a part's zeros: 1 * 60 + 1 and 1 * 60 - 1.
+        '!!int "1:+' + "0" * 64 + '1"',
+        '!!int "1:-' + "0" * 64 + '1"',
     ],
 )
 @pytest.mark.parametrize("method", ["POST", "PUT"])

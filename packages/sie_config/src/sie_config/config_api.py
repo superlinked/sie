@@ -527,14 +527,14 @@ class _RequestLoader(yaml.SafeLoader):
         # leading zeros as octal, hex or binary, which convert in linear time,
         # and int() skips whitespace before them. A base-60 integer converts
         # each part alone, so each part's digits are counted after its own
-        # leading zeros, and the parts are bounded too.
+        # sign and leading zeros, and the parts are bounded too.
         digits = "".join(str(self.construct_scalar(node)).replace("_", "").split()).lstrip("+-")
         if digits[:2] in ("0b", "0x"):
             digits = digits[2:]
         parts = digits.split(":")
         if len(parts) > _MAX_INT_DIGITS:
             raise _yaml_refusal(node, f"An integer of more than {_MAX_INT_DIGITS} base-60 parts is out of range")
-        if any(len(part.lstrip("0")) > _MAX_INT_DIGITS for part in parts):
+        if any(len(part.lstrip("+-").lstrip("0")) > _MAX_INT_DIGITS for part in parts):
             raise _yaml_refusal(node, f"An integer of more than {_MAX_INT_DIGITS} digits is out of range")
         return super().construct_yaml_int(node)
 
