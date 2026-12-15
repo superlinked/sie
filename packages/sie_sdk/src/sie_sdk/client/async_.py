@@ -186,6 +186,7 @@ from ._shared import (
     sse_chunk_raw_message,
     sse_headers,
     transport_failure_message,
+    url_cannot_be_sent,
     valid_stream_request_id,
     validate_base_url,
     validate_base_url_credentials,
@@ -3611,6 +3612,9 @@ class _AsyncJobs(_AsyncNamespace):
         """
         if not ref.startswith(("http://", "https://")):
             msg = "cannot retrieve a payload-store ref that is not an http(s) URL"
+            raise RequestError(msg, code="bad_ref", status_code=400)
+        if url_cannot_be_sent(ref):
+            msg = "cannot retrieve a payload-store ref that holds a control character or a surrogate"
             raise RequestError(msg, code="bad_ref", status_code=400)
         timeout = aiohttp.ClientTimeout(total=self._c._timeout)
         headers = {"Accept": "application/octet-stream"}

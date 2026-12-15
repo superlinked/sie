@@ -320,6 +320,15 @@ def pool_renewal_path(pool_name: str) -> str | None:
         return None
 
 
+def url_cannot_be_sent(url: str) -> bool:
+    """Whether ``url`` holds an ASCII control character or a surrogate.
+
+    httpx refuses either with an error of its own. yarl drops a surrogate and
+    strips a tab, CR or LF, so the URL fetched would not be the one given.
+    """
+    return _has_control_character(url) or _has_surrogate(url)
+
+
 def request_under_base_url(base_url: str, request_url: str) -> bool:
     """Whether ``request_url`` is on the origin of ``base_url`` and under its path.
 

@@ -444,6 +444,59 @@ def test_payload_ref_with_a_surrogate_is_not_under_the_base_url(ref: str) -> Non
     assert request_under_base_url("https://gateway.test/p", ref) is False
 
 
+# A payload ref holding a control character or a surrogate cannot be sent as
+# written: httpx raises its own error, and the async client's URL parser
+# drops a surrogate or strips a tab, so it would fetch another URL. Both
+# clients refuse it with their own error and send nothing. The error does not
+# repeat the ref.
+_UNSENDABLE_REFS = [
+    "https://gateway.test/p/v1/files/\udcff",
+    "https://gateway.test/p/v1/\ud800/f?sig=fake-signature",
+    "https://gateway.test/p/v1/files/a\tb",
+    "https://gateway.test/p/v1/files/a\nb",
+    "https://gateway.test/p/v1/files/a\x00b",
+    "https://gateway.test/p/v1/files/a\x7fb",
+    "https://gateway.test/p/v1/files/f?sig=fake\x1fsignature",
+]
+
+
+def _assert_bad_ref(raised: pytest.ExceptionInfo[RequestError]) -> None:
+    assert raised.value.code == "bad_ref"
+    assert "fake" not in str(raised.value)
+    assert "gateway.test" not in str(raised.value)
+
+
+@pytest.mark.parametrize("ref", _UNSENDABLE_REFS)
+def test_sync_payload_ref_that_cannot_be_sent_is_refused(monkeypatch: pytest.MonkeyPatch, ref: str) -> None:
+    sent: list[httpx.Request] = []
+
+    def answer(_transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, content=b"payload")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", answer)
+    with SIEClient("https://gateway.test/p", api_key="") as client, pytest.raises(RequestError) as raised:
+        client.jobs._read_ref(ref)
+    _assert_bad_ref(raised)
+    assert sent == []
+
+
+@pytest.mark.parametrize("ref", _UNSENDABLE_REFS)
+async def test_async_payload_ref_that_cannot_be_sent_is_refused(monkeypatch: pytest.MonkeyPatch, ref: str) -> None:
+    sent: list[object] = []
+
+    async def answer(*args: object, **_kwargs: object) -> None:
+        sent.append(args)
+        raise aiohttp.ClientConnectionError("connect failed")
+
+    monkeypatch.setattr(aiohttp.ClientSession, "_request", answer)
+    async with SIEAsyncClient("https://gateway.test/p", api_key="") as client:
+        with pytest.raises(RequestError) as raised:
+            await client.jobs._read_ref(ref)
+    _assert_bad_ref(raised)
+    assert sent == []
+
+
 # A relative Location is joined to the base URL as it is written, so an empty
 # segment of the base URL's own path stays where it was.
 @pytest.mark.parametrize(

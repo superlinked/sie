@@ -190,6 +190,7 @@ from ._shared import (
     sse_chunk_raw_message,
     sse_headers,
     transport_failure_message,
+    url_cannot_be_sent,
     valid_stream_request_id,
     validate_base_url,
     validate_base_url_credentials,
@@ -4132,6 +4133,9 @@ class _SyncJobs(_SyncNamespace):
         """
         if not ref.startswith(("http://", "https://")):
             msg = "cannot retrieve a payload-store ref that is not an http(s) URL"
+            raise RequestError(msg, code="bad_ref", status_code=400)
+        if url_cannot_be_sent(ref):
+            msg = "cannot retrieve a payload-store ref that holds a control character or a surrogate"
             raise RequestError(msg, code="bad_ref", status_code=400)
         headers = {"Accept": "application/octet-stream"}
         if self._c._base_url_headers and request_under_base_url(self._c._base_url, ref):
