@@ -565,6 +565,18 @@ async def test_async_invalid_url_error_for_a_ref_is_bad_ref(monkeypatch: pytest.
     _assert_bad_ref_without_chain(raised)
 
 
+# A character that a URL must escape, such as "|", "^", "[" or "]", matches
+# its escape in either hex case, raw in the base URL and escaped in the ref
+# or the other way round, since both paths are quoted before the match.
+@pytest.mark.parametrize(("char", "escape"), [("|", "%7C"), ("^", "%5E"), ("[", "%5B"), ("]", "%5D")])
+@pytest.mark.parametrize("base_raw", [True, False])
+def test_payload_ref_prefix_matches_a_character_and_its_escape(char: str, escape: str, base_raw: bool) -> None:
+    for spelling in (escape, escape.lower()):
+        base_segment, ref_segment = (char, spelling) if base_raw else (spelling, char)
+        ref = f"https://gateway.test/team{ref_segment}a/v1/files/f"
+        assert request_under_base_url(f"https://gateway.test/team{base_segment}a", ref)
+
+
 # A relative Location is joined to the base URL as it is written, so an empty
 # segment of the base URL's own path stays where it was.
 @pytest.mark.parametrize(
