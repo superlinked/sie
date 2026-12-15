@@ -10,6 +10,7 @@ use tracing::info;
 use utoipa::ToSchema;
 
 use crate::handlers::model_suggestions::shown_model;
+use crate::handlers::proxy::resolve_model_spec_with_aliases;
 use crate::http_error::{code as err_code, json_detail};
 use crate::server::AppState;
 use crate::state::model_registry::ModelRegistry;
@@ -221,11 +222,19 @@ pub async fn list_pools(State(state): State<Arc<AppState>>, req: Request) -> imp
 /// `pool` as the caller in `ext` may see it: its pinned models are only those
 /// the deployment's access policy lets the caller see, as `/v1/models` lists
 /// them. Unchanged when the deployment installs no access policy.
+///
+/// A static pool's pins are stored as written, so a pin can be an alias or
+/// another spelling of a model id. The policy judges each pin as the id it
+/// resolves to, as the inference routes resolve a model.
 fn pool_for_caller(state: &AppState, mut pool: Pool, ext: &Extensions) -> Pool {
     if let Some(policy) = state.model_access_policy.as_ref() {
-        pool.spec
-            .pinned_models
-            .retain(|model| policy.visible(model, ext));
+        let aliases = state.model_aliases();
+        pool.spec.pinned_models.retain(|pin| {
+            let resolved = resolve_model_spec_with_aliases(&aliases, pin, |model| {
+                state.model_registry.resolve_canonical_model_name(model)
+            });
+            policy.visible(&resolved.model, ext)
+        });
     }
     pool
 }
@@ -560,5 +569,7 @@ mod tests {
 #[cfg(test)]
 mod echo_tests;
 
+#[cfg(test)]
+mod pin_spelling_tests;
 #[cfg(test)]
 mod visibility_tests;
