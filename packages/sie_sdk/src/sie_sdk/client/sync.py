@@ -2544,10 +2544,11 @@ class SIEClient:
                 that reaches it is followed by one final attempt with the
                 client's own timeouts. After any capacity wait, a result the
                 server redirects that attempt to is fetched with GET even
-                once the budget is spent. The call can therefore run past
-                ``provision_timeout_s`` by up to one read timeout for the
-                request plus one more read timeout shared by all result
-                fetches.
+                once the budget is spent. The call can then run past
+                ``provision_timeout_s`` by about the connect timeout, one
+                read timeout for the request and one more shared by all
+                result fetches. Uploads, headers and interim ``1xx``
+                responses are limited only per write or per read.
             max_oom_retries: Maximum number of worker-side
                 ``503 RESOURCE_EXHAUSTED`` retries.
             read_timeout_s: Seconds to wait for the complete response once
