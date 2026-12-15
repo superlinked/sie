@@ -14219,3 +14219,5 @@ mod unary_outcome_tests;
 
 #[cfg(test)]
 mod invalid_input_status_tests;
+#[cfg(test)]
+mod refusal_echo_tests;

@@ -1360,3 +1360,6 @@ mod tests {
         assert_eq!(parsed["config_epoch"], 99);
     }
 }
+
+#[cfg(test)]
+mod echo_tests;
