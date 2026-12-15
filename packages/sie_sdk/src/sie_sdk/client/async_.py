@@ -132,6 +132,7 @@ from ._shared import (
     RESOURCE_EXHAUSTED_MAX_RETRIES,
     SDK_VERSION_HEADER,
     SERVER_VERSION_HEADER,
+    AcceptedRequest,
     attach_gateway_timing,
     attach_request_metadata,
     attempt_timeout_cap,
@@ -142,6 +143,8 @@ from ._shared import (
     build_responses_body,
     check_version_skew,
     compute_retry_delay,
+    continuation_deadline,
+    continuation_timeout,
     convert_score_images_for_wire,
     copy_base_url_headers,
     get_sdk_version,
@@ -157,6 +160,7 @@ from ._shared import (
     parse_score_result,
     parse_terminal_json_object,
     parse_terminal_msgpack_object,
+    raise_for_accepted_response,
     raise_if_estimate_unroutable,
     raise_if_input_too_long,
     raise_if_model_load_failed,
@@ -293,12 +297,14 @@ class _AioResponse:
     for both the sync (httpx) and async (aiohttp) clients.
     """
 
-    __slots__ = ("_json_cache", "_text", "content", "headers", "status_code")
+    __slots__ = ("_json_cache", "_text", "content", "headers", "sent_at", "status_code")
 
-    def __init__(self, status: int, content: bytes, headers: Any) -> None:
+    def __init__(self, status: int, content: bytes, headers: Any, *, sent_at: float | None = None) -> None:
         self.status_code = status
         self.content = content
         self.headers = headers
+        # Monotonic time the request was sent, once it held its concurrency slot.
+        self.sent_at = sent_at
         self._text: str | None = None
         self._json_cache: Any = None
 
@@ -559,6 +565,12 @@ class SIEAsyncClient:
         else:
             yield
 
+    @contextlib.asynccontextmanager
+    async def _sending(self) -> AsyncIterator[float]:
+        """Hold the concurrency slot, and give the time the request goes out."""
+        async with self._throttle():
+            yield time.monotonic()
+
     async def _post(
         self,
         url: str,
@@ -583,9 +595,9 @@ class SIEAsyncClient:
         elif timeout_s is not None:
             kw["timeout"] = aiohttp.ClientTimeout(total=timeout_s)
         kw["allow_redirects"] = False
-        async with self._throttle(), self._ensure_session().post(url, **kw) as resp:
+        async with self._sending() as sent_at, self._ensure_session().post(url, **kw) as resp:
             body = await resp.read()
-            return _AioResponse(resp.status, body, resp.headers)
+            return _AioResponse(resp.status, body, resp.headers, sent_at=sent_at)
 
     async def _get(
         self,
@@ -656,47 +668,92 @@ class SIEAsyncClient:
         *,
         start_time: float,
         budget_s: float,
+        budget_left_at_send: float,
         accept: str = JSON_CONTENT_TYPE,
         traceparent: str | None = None,
+        read_timeout_s: float | None = None,
         final_attempt: bool = False,
+        accepted: AcceptedRequest | None,
     ) -> _AioResponse:
         """Consume bounded same-origin Modal 303 result URLs without replaying POST.
 
-        ``final_attempt`` marks the response to any attempt made right after a
-        capacity wait, whether or not the wait ended the budget. The server has
-        accepted that request, so its result is fetched even once the budget
-        is spent, always with GET and never by sending the request again, for
-        at most :data:`MODAL_CONTINUATION_MAX_HOPS` hops. Each fetch is capped
-        by the remaining budget while more than
-        :data:`CAPACITY_FINAL_ATTEMPT_MIN_S` is left, and otherwise runs with
-        the client's own timeouts.
+        Each fetch uses GET with the attempt's read timeout (``read_timeout_s``,
+        else the client's), for at most :data:`MODAL_CONTINUATION_MAX_HOPS`
+        hops, and no fetch is made or waited for past one deadline (see
+        :func:`continuation_deadline`). Before any capacity wait that deadline
+        is the end of the budget. ``final_attempt`` marks the attempt sent
+        right after a capacity wait: the server has accepted it, so its result
+        is fetched until one read timeout after the later of its send and the
+        end of the budget. A deadline that runs out, between fetches, while a
+        fetch waits for a concurrency slot or during a fetch, raises
+        :class:`ProvisioningError`. Any other timeout raises
+        :class:`SIEConnectionError`.
+
+        ``accepted`` describes a non-idempotent request. An error in a
+        response that came back through a continuation is then raised as
+        final (see :func:`raise_for_accepted_response`), so no retry ladder
+        sends the POST again. An idempotent call passes ``None``, and the
+        response goes back to its ladder, which may send the request again.
+        The argument has no default, so a new caller has to choose.
         """
+        if response.sent_at is not None:
+            # The POST may have waited for its concurrency slot after the
+            # caller measured the budget. The deadline counts from its send.
+            budget_left_at_send = budget_s - (response.sent_at - start_time)
+        read_s = read_timeout_s if read_timeout_s is not None else self._timeout
+        deadline = continuation_deadline(
+            start_time=start_time,
+            budget_s=budget_s,
+            budget_left_at_send=budget_left_at_send,
+            read_s=read_s,
+            final_attempt=final_attempt,
+        )
+        continued = False
         for _ in range(MODAL_CONTINUATION_MAX_HOPS):
             path = modal_continuation_path(self._base_url, response)
             if path is None:
+                if continued and accepted is not None:
+                    raise_for_accepted_response(response, accepted)
                 return response
-            remaining = budget_s - (time.monotonic() - start_time)
-            if remaining <= 0 and not final_attempt:
-                msg = f"Provision timeout ({budget_s:.1f}s) exceeded while awaiting request result"
-                raise ProvisioningError(msg)
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise continuation_timeout(budget_s, read_s, final_attempt=final_attempt)
+            semaphore = self._semaphore
+            if semaphore is not None:
+                # Waiting for a concurrency slot counts against the deadline.
+                try:
+                    await asyncio.wait_for(semaphore.acquire(), timeout=left)
+                except _TIMEOUT_ERRORS as exc:
+                    raise continuation_timeout(budget_s, read_s, final_attempt=final_attempt) from exc
             try:
-                async with (
-                    self._throttle(),
-                    self._ensure_session().get(
-                        path,
-                        headers=self._headers_for_request(path, {"Accept": accept}, traceparent=traceparent),
-                        timeout=self._attempt_timeout(remaining, final_attempt=final_attempt),
-                        allow_redirects=False,
-                    ) as raw,
-                ):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise continuation_timeout(budget_s, read_s, final_attempt=final_attempt)
+                async with self._ensure_session().get(
+                    path,
+                    headers=self._headers_for_request(path, {"Accept": accept}, traceparent=traceparent),
+                    timeout=self._attempt_timeout(left, min(read_s, left)),
+                    allow_redirects=False,
+                ) as raw:
                     content = await raw.read()
                     response = _AioResponse(raw.status, content, raw.headers)
+            except _TIMEOUT_ERRORS as exc:
+                if time.monotonic() >= deadline:
+                    raise continuation_timeout(budget_s, read_s, final_attempt=final_attempt) from exc
+                msg = f"Failed to retrieve the in-flight generation result: {type(exc).__name__}"
+                raise SIEConnectionError(msg) from exc
             except (aiohttp.ClientError, OSError) as exc:
                 msg = f"Failed to retrieve the in-flight generation result: {type(exc).__name__}"
                 raise SIEConnectionError(msg) from exc
+            finally:
+                if semaphore is not None:
+                    semaphore.release()
+            continued = True
         if modal_continuation_path(self._base_url, response) is not None:
             msg = f"Provisioning result remained in flight after {MODAL_CONTINUATION_MAX_HOPS} continuation hops"
             raise ProvisioningError(msg)
+        if accepted is not None:
+            raise_for_accepted_response(response, accepted)
         return response
 
     def _resolve_gpu(self, gpu: str | None) -> str | None:
@@ -1443,7 +1500,9 @@ class SIEAsyncClient:
                 response,
                 start_time=start_time,
                 budget_s=timeout,
+                budget_left_at_send=remaining,
                 final_attempt=final_attempt,
+                accepted=None,
                 accept=MSGPACK_CONTENT_TYPE,
                 traceparent=traceparent,
             )
@@ -2015,7 +2074,9 @@ class SIEAsyncClient:
                 response,
                 start_time=start_time,
                 budget_s=timeout,
+                budget_left_at_send=remaining,
                 final_attempt=final_attempt,
+                accepted=None,
                 accept=MSGPACK_CONTENT_TYPE,
             )
 
@@ -2136,7 +2197,7 @@ class SIEAsyncClient:
 
             try:
                 async with (
-                    self._throttle(),
+                    self._sending() as sent_at,
                     self._ensure_session().post(
                         f"/v1/generate/{safe_model}",
                         data=body,
@@ -2146,7 +2207,7 @@ class SIEAsyncClient:
                     ) as raw,
                 ):
                     content = await raw.read()
-                    response = _AioResponse(raw.status, content, raw.headers)
+                    response = _AioResponse(raw.status, content, raw.headers, sent_at=sent_at)
             except _CONNECT_PHASE_ERRORS as e:
                 # Connect-phase failures happen before the request is sent,
                 # so no generation could have started — safe to retry.
@@ -2180,7 +2241,13 @@ class SIEAsyncClient:
                 raise SIEConnectionError(msg) from e
 
             response = await self._follow_modal_continuations(
-                response, start_time=start_time, budget_s=timeout, final_attempt=final_attempt
+                response,
+                start_time=start_time,
+                budget_s=timeout,
+                budget_left_at_send=remaining,
+                read_timeout_s=read_timeout_s,
+                final_attempt=final_attempt,
+                accepted=AcceptedRequest(model=model, gpu=resolved_gpu, oom_retries=ladder.oom_retries),
             )
             raise_if_model_load_failed(response, model=model)
 
@@ -2290,7 +2357,7 @@ class SIEAsyncClient:
             after_capacity_wait = False
             try:
                 async with (
-                    self._throttle(),
+                    self._sending() as sent_at,
                     self._ensure_session().post(
                         "/v1/responses",
                         data=body,
@@ -2300,7 +2367,7 @@ class SIEAsyncClient:
                     ) as raw,
                 ):
                     content = await raw.read()
-                    response = _AioResponse(raw.status, content, raw.headers)
+                    response = _AioResponse(raw.status, content, raw.headers, sent_at=sent_at)
             except _CONNECT_PHASE_ERRORS as e:
                 if wait_for_capacity and is_transient_connect_error(e):
                     delay_s = compute_retry_delay(
@@ -2323,7 +2390,13 @@ class SIEAsyncClient:
                 raise SIEConnectionError(msg) from e
 
             response = await self._follow_modal_continuations(
-                response, start_time=start_time, budget_s=timeout, final_attempt=final_attempt
+                response,
+                start_time=start_time,
+                budget_s=timeout,
+                budget_left_at_send=remaining,
+                read_timeout_s=read_timeout_s,
+                final_attempt=final_attempt,
+                accepted=AcceptedRequest(model=model, gpu=resolved_gpu, oom_retries=oom_retries),
             )
             if response.status_code == 200:
                 break
@@ -2518,7 +2591,7 @@ class SIEAsyncClient:
             after_capacity_wait = False
             try:
                 async with (
-                    self._throttle(),
+                    self._sending() as sent_at,
                     self._ensure_session().post(
                         "/v1/chat/completions",
                         data=body,
@@ -2528,7 +2601,7 @@ class SIEAsyncClient:
                     ) as raw,
                 ):
                     content = await raw.read()
-                    response = _AioResponse(raw.status, content, raw.headers)
+                    response = _AioResponse(raw.status, content, raw.headers, sent_at=sent_at)
             except _CONNECT_PHASE_ERRORS as e:
                 if wait_for_capacity and is_transient_connect_error(e):
                     delay_s = compute_retry_delay(
@@ -2557,7 +2630,13 @@ class SIEAsyncClient:
                 raise SIEConnectionError(msg) from e
 
             response = await self._follow_modal_continuations(
-                response, start_time=start_time, budget_s=timeout, final_attempt=final_attempt
+                response,
+                start_time=start_time,
+                budget_s=timeout,
+                budget_left_at_send=remaining,
+                read_timeout_s=read_timeout_s,
+                final_attempt=final_attempt,
+                accepted=AcceptedRequest(model=model, gpu=resolved_gpu, oom_retries=oom_retries),
             )
             if response.status_code == 200:
                 break
@@ -3102,7 +3181,9 @@ class SIEAsyncClient:
                 response,
                 start_time=start_time,
                 budget_s=timeout,
+                budget_left_at_send=remaining,
                 final_attempt=final_attempt,
+                accepted=None,
                 accept=MSGPACK_CONTENT_TYPE,
             )
 

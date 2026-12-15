@@ -466,9 +466,15 @@ of `provision_timeout_s` is cut to fit, and one final attempt follows it.
 When 50 ms or less of the budget is left, the SDK raises instead. The final
 attempt runs with the client's own timeouts. After any capacity wait, a
 result the server redirects the next attempt to is fetched with GET, never
-by sending the request again, even once the budget is spent. A call can
-therefore run past `provision_timeout_s` by up to one read timeout for the
-request plus one for each of at most 20 result fetches.
+by sending the request again, even once the budget is spent. Those fetches
+use the call's read timeout (`read_timeout_s`, else the client's) and stop
+one read timeout after the later of the final attempt's send and the end of
+the budget, so a call can run past `provision_timeout_s` by up to one read
+timeout. If that deadline runs out, between fetches or during one, the SDK
+raises `ProvisioningError`. A result fetched this way answers a request the
+server accepted. For `generate`, `responses` and `chat_completions` an error
+in it is raised and the request is never sent again. `encode`, `score` and
+`extract` are idempotent, so their usual retry rules apply to it.
 
 Admission rejections happen before any work is dispatched, so every
 inference call retries them within `provision_timeout_s`, honouring

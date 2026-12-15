@@ -10,6 +10,7 @@ import socket
 import ssl
 import time
 from collections.abc import Mapping, MutableMapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from importlib.metadata import PackageNotFoundError
@@ -1729,6 +1730,97 @@ def handle_error(response: _HttpResponse) -> NoReturn:
             retry_after=get_retry_after(response),
         )
     raise RequestError(message, code=code, status_code=response.status_code, param=param, request=request)
+
+
+@dataclass(frozen=True)
+class AcceptedRequest:
+    """A non-idempotent request the server accepted, as its errors name it.
+
+    ``oom_retries`` is the number of ``RESOURCE_EXHAUSTED`` retries the call
+    has made so far.
+    """
+
+    model: str
+    gpu: str | None
+    oom_retries: int
+
+
+def raise_for_accepted_response(response: _HttpResponse, accepted: AcceptedRequest) -> None:
+    """Raise the typed error for an error answer to a request the server accepted.
+
+    A response that came back through a Modal continuation answers a request
+    the server already accepted. For a non-idempotent request a refusal in it,
+    even a ``503 PROVISIONING`` or a ``429`` with ``Retry-After``, is final:
+    sending the POST again could run it twice. The error carries what the
+    retry ladder's own error would carry. Success and redirects return
+    unchanged.
+    """
+    if response.status_code < HTTP_CLIENT_ERROR:
+        return
+    model = accepted.model
+    raise_if_model_load_failed(response, model=model)
+    code = get_error_code(response)
+    request = parse_request_metadata(response.headers)
+    label = safe_label(model)
+    if response.status_code == HTTP_SERVICE_UNAVAILABLE and code == PROVISIONING_ERROR_CODE:
+        gpu_label = safe_label(str(accepted.gpu))
+        msg = f"No capacity for GPU '{gpu_label}' when the accepted request answered; it is not sent again"
+        raise ProvisioningError(
+            msg,
+            gpu=accepted.gpu,
+            retry_after=get_retry_after(response),
+            param=get_error_param(response),
+            request=request,
+        )
+    if response.status_code == HTTP_SERVICE_UNAVAILABLE and code == MODEL_LOADING_ERROR_CODE:
+        msg = f"Model '{label}' was still loading when the accepted request answered; it is not sent again"
+        raise ModelLoadingError(msg, model=model, request=request, retry_after=get_retry_after(response))
+    if response.status_code == HTTP_SERVICE_UNAVAILABLE and code == RESOURCE_EXHAUSTED_ERROR_CODE:
+        msg = f"Server out of memory for '{label}' when the accepted request answered; it is not sent again"
+        raise ResourceExhaustedError(
+            msg,
+            model=model,
+            retries=accepted.oom_retries,
+            param=get_error_param(response),
+            request=request,
+            retry_after=get_retry_after(response),
+        )
+    try:
+        handle_error(response)
+    except InputTooLongError as exc:
+        # INPUT_TOO_LONG comes in the body or, on the OpenAI-compatible
+        # routes, only in X-SIE-Error-Code. handle_error reads both but does
+        # not know the model.
+        exc.model = model
+        raise
+
+
+def continuation_deadline(
+    *, start_time: float, budget_s: float, budget_left_at_send: float, read_s: float, final_attempt: bool
+) -> float:
+    """The monotonic time after which no continuation fetch is made or waited for.
+
+    Before any capacity wait this is the end of the budget. The attempt sent
+    after a capacity wait has its result fetched until one read timeout after
+    the later of its send and the end of the budget: as long as the POST could
+    have waited for the result itself. ``budget_left_at_send`` is the budget
+    left when the attempt was sent, negative once it is spent.
+    """
+    budget_end = start_time + budget_s
+    if not final_attempt:
+        return budget_end
+    return budget_end + max(0.0, -budget_left_at_send) + read_s
+
+
+def continuation_timeout(budget_s: float, read_s: float, *, final_attempt: bool) -> ProvisioningError:
+    """The error for a continuation deadline that ran out, between fetches or during one."""
+    if not final_attempt:
+        return ProvisioningError(f"Provision timeout ({budget_s:.1f}s) exceeded while awaiting request result")
+    msg = (
+        f"Provision timeout ({budget_s:.1f}s) exceeded, and the accepted request's result did not arrive "
+        f"within one read timeout ({read_s:.1f}s) after the later of its send and the end of the budget"
+    )
+    return ProvisioningError(msg)
 
 
 def provisioning_retry_delay(

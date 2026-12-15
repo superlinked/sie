@@ -165,6 +165,8 @@ def test_sync_terminal_continuation_exhausted_budget_performs_no_get() -> None:
                     redirect,
                     start_time=0,
                     budget_s=30,
+                    budget_left_at_send=30,
+                    accepted=None,
                     accept="application/msgpack",
                 )
         finally:
@@ -190,6 +192,8 @@ async def test_async_terminal_continuation_exhausted_budget_performs_no_get() ->
                 redirect,
                 start_time=0,
                 budget_s=30,
+                budget_left_at_send=30,
+                accepted=None,
                 accept="application/msgpack",
             )
     finally:
