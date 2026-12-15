@@ -2600,6 +2600,16 @@ impl VanishingLink {
     }
 }
 
+/// The items of `stream` that its consumers delivered and that are not yet
+/// acknowledged.
+async fn unacknowledged_deliveries(stream: &async_nats::jetstream::stream::Stream) -> usize {
+    stream
+        .consumers()
+        .map(|info| info.expect("consumer info").num_ack_pending)
+        .fold(0, |total, pending| async move { total + pending })
+        .await
+}
+
 /// The sidecar notices a vanished server after 3 s and then sends the results
 /// that went to the old connection again. Only work that JetStream
 /// delivered to that connection, until the open pull requests expired (200 ms),
@@ -2684,11 +2694,13 @@ async fn results_reach_a_gateway_that_reconnects_after_the_sidecar() {
         return;
     }
     let _guard = smoke_test_guard().await;
+    // Long enough to lose the sidecar's link while the model runs.
+    const MODEL_DELAY_MS: u64 = 1000;
 
     let nats = NatsHarness::start().await;
     let mut link = VanishingLink::start(nats.port).await;
     let sock = ShortSocket::new("ipc.sock");
-    let _python = PythonHarness::start(sock.path.clone()).await;
+    let _python = PythonHarness::start_with_delay_ms(sock.path.clone(), MODEL_DELAY_MS).await;
     let (pool, bundle, model_id) = ("late", "default", "BAAI/bge-m3");
     let probe_port = find_free_tcp_port();
     let _worker = WorkerHarness::spawn(&link.url, &sock.path, pool, bundle, probe_port, None);
@@ -2707,10 +2719,32 @@ async fn results_reach_a_gateway_that_reconnects_after_the_sidecar() {
         publish_work_item(&js, &subject, request_id, model_id, "", pool, &reply).await;
     };
     publish("warm-up").await;
-    sleep(Duration::from_secs(1)).await;
+    let mut stream = js
+        .get_stream(format!("WORK_POOL_{pool}"))
+        .await
+        .expect("stream");
+    timeout(Duration::from_secs(10), async {
+        while stream.info().await.expect("stream info").state.messages > 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the warm-up is acknowledged");
 
-    link.set(Link::SidecarUnheard);
+    // The item must reach the sidecar over the connection that loses its ACK.
+    // Once the sidecar is unheard its pull requests are lost too, so an item
+    // published after that is delivered over the new connection and
+    // acknowledged there. So the item is delivered first, and the sidecar is
+    // unheard while the model runs.
     publish("lost-with-its-ack").await;
+    timeout(Duration::from_secs(10), async {
+        while unacknowledged_deliveries(&stream).await == 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the item is delivered");
+    link.set(Link::SidecarUnheard);
     link.replaced().await;
     publish("sent-after-the-reconnect").await;
     sleep(Duration::from_millis(1200)).await;
@@ -2729,10 +2763,6 @@ async fn results_reach_a_gateway_that_reconnects_after_the_sidecar() {
     .await;
     assert!(all_answered.is_ok(), "no answer for {missing:?}");
 
-    let mut stream = js
-        .get_stream(format!("WORK_POOL_{pool}"))
-        .await
-        .expect("stream");
     assert_eq!(
         stream.info().await.expect("stream info").state.messages,
         1,
