@@ -15,6 +15,7 @@ from typing import Any
 
 import yaml
 from fastapi import APIRouter, HTTPException, Request, Response
+from yaml.constructor import ConstructorError
 
 from sie_config import json_codec
 from sie_config import metrics as sie_metrics
@@ -516,12 +517,26 @@ class _RequestLoader(yaml.SafeLoader):
     loads it. An integer of more than ``_MAX_INT_DIGITS`` digits, after its
     sign, radix prefix and leading zeros, cannot be in range and is refused
     before it is converted: a base-60 integer converts in time quadratic in its
-    length, and a decimal one past 4,300 digits raises ValueError.
+    length, and a decimal one past 4,300 digits raises ValueError. A scalar
+    its tag cannot read, such as ``!!int ""`` or ``!!bool maybe``, is a
+    ConstructorError at its position, which the endpoints answer with 400.
     """
 
     def __init__(self, stream: str) -> None:
         super().__init__(stream)
         self._held_keys = 0
+
+    def construct_object(self, node: yaml.Node, deep: bool = False) -> Any:
+        # PyYAML's int, float, bool and timestamp constructors raise these on
+        # text their tag cannot read, where a YAML error is meant.
+        try:
+            return super().construct_object(node, deep=deep)
+        except (ValueError, LookupError, AttributeError, TypeError) as e:
+            if isinstance(node, yaml.ScalarNode):
+                text = repr(node.value[:64])
+            else:
+                text = "this sequence" if isinstance(node, yaml.SequenceNode) else "this mapping"
+            raise ConstructorError(None, None, f"{text} cannot be read as {node.tag}", node.start_mark) from e
 
     def flatten_mapping(self, node: yaml.MappingNode) -> None:
         super().flatten_mapping(node)

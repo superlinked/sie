@@ -1018,6 +1018,53 @@ def test_write_answers_400_for_a_sequence_or_mapping_tagged_int(tmp_path: Path, 
 
 
 @pytest.mark.parametrize(
+    ("node", "column"),
+    [
+        ('!!int ""', 12),
+        ("!!int 0x", 12),
+        ("!!int 1e3", 12),
+        ('!!float ""', 12),
+        ("!!float abc", 12),
+        ("!!bool maybe", 12),
+        ("!!timestamp x", 12),
+        ("!!timestamp 2020-13-01", 12),
+        ("[1, !!float abc]", 16),
+    ],
+)
+@pytest.mark.parametrize("method", ["POST", "PUT", "PUT alias"])
+def test_write_answers_400_for_a_tagged_scalar_its_tag_cannot_convert(
+    tmp_path: Path, method: str, node: str, column: int
+) -> None:
+    """PyYAML's int, float, bool and timestamp constructors raise on text their tag cannot read.
+
+    They raise IndexError, ValueError, KeyError or AttributeError, which answered 500.
+    """
+    client = _client(tmp_path)
+    if method == "PUT alias":
+        response = client.put("/v1/configs/aliases/short", content=f"target: {node}")
+        where = f"line 1, column {column - 3}"
+    else:
+        body = _model_yaml("org/model", "0.5").replace("temperature: 0.5", f"n: {node}")
+        if method == "POST":
+            response = client.post("/v1/configs/models", content=body)
+        else:
+            response = client.put("/v1/configs/models/org/model", content=body)
+        where = f"line 8, column {column}"
+
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert detail["error"] == "parse_error"
+    assert "cannot be read as" in detail["message"]
+    assert where in detail["message"]
+    assert client.app.state.config_store.list_models() == []
+
+
+@pytest.mark.parametrize("text", ['x: !!int "++1"', 'x: !!binary "!"', "x: !!null x", "x: !!float 1_e3"])
+def test_the_request_loader_reads_a_loosely_tagged_scalar_as_safe_load_does(text: str) -> None:
+    assert config_api._load_request_yaml(text) == yaml.safe_load(text)
+
+
+@pytest.mark.parametrize(
     "value",
     [
         "18446744073709551615",
