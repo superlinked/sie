@@ -297,12 +297,14 @@ class _AioResponse:
     for both the sync (httpx) and async (aiohttp) clients.
     """
 
-    __slots__ = ("_json_cache", "_text", "content", "headers", "status_code")
+    __slots__ = ("_json_cache", "_text", "content", "headers", "sent_at", "status_code")
 
-    def __init__(self, status: int, content: bytes, headers: Any) -> None:
+    def __init__(self, status: int, content: bytes, headers: Any, *, sent_at: float | None = None) -> None:
         self.status_code = status
         self.content = content
         self.headers = headers
+        # Monotonic time the request was sent, once it held its concurrency slot.
+        self.sent_at = sent_at
         self._text: str | None = None
         self._json_cache: Any = None
 
@@ -563,6 +565,12 @@ class SIEAsyncClient:
         else:
             yield
 
+    @contextlib.asynccontextmanager
+    async def _sending(self) -> AsyncIterator[float]:
+        """Hold the concurrency slot, and give the time the request goes out."""
+        async with self._throttle():
+            yield time.monotonic()
+
     async def _post(
         self,
         url: str,
@@ -587,9 +595,9 @@ class SIEAsyncClient:
         elif timeout_s is not None:
             kw["timeout"] = aiohttp.ClientTimeout(total=timeout_s)
         kw["allow_redirects"] = False
-        async with self._throttle(), self._ensure_session().post(url, **kw) as resp:
+        async with self._sending() as sent_at, self._ensure_session().post(url, **kw) as resp:
             body = await resp.read()
-            return _AioResponse(resp.status, body, resp.headers)
+            return _AioResponse(resp.status, body, resp.headers, sent_at=sent_at)
 
     async def _get(
         self,
@@ -688,6 +696,10 @@ class SIEAsyncClient:
         response goes back to its ladder, which may send the request again.
         The argument has no default, so a new caller has to choose.
         """
+        if response.sent_at is not None:
+            # The POST may have waited for its concurrency slot after the
+            # caller measured the budget. The deadline counts from its send.
+            budget_left_at_send = budget_s - (response.sent_at - start_time)
         read_s = read_timeout_s if read_timeout_s is not None else self._timeout
         deadline = continuation_deadline(
             start_time=start_time,
@@ -2185,7 +2197,7 @@ class SIEAsyncClient:
 
             try:
                 async with (
-                    self._throttle(),
+                    self._sending() as sent_at,
                     self._ensure_session().post(
                         f"/v1/generate/{safe_model}",
                         data=body,
@@ -2195,7 +2207,7 @@ class SIEAsyncClient:
                     ) as raw,
                 ):
                     content = await raw.read()
-                    response = _AioResponse(raw.status, content, raw.headers)
+                    response = _AioResponse(raw.status, content, raw.headers, sent_at=sent_at)
             except _CONNECT_PHASE_ERRORS as e:
                 # Connect-phase failures happen before the request is sent,
                 # so no generation could have started — safe to retry.
@@ -2345,7 +2357,7 @@ class SIEAsyncClient:
             after_capacity_wait = False
             try:
                 async with (
-                    self._throttle(),
+                    self._sending() as sent_at,
                     self._ensure_session().post(
                         "/v1/responses",
                         data=body,
@@ -2355,7 +2367,7 @@ class SIEAsyncClient:
                     ) as raw,
                 ):
                     content = await raw.read()
-                    response = _AioResponse(raw.status, content, raw.headers)
+                    response = _AioResponse(raw.status, content, raw.headers, sent_at=sent_at)
             except _CONNECT_PHASE_ERRORS as e:
                 if wait_for_capacity and is_transient_connect_error(e):
                     delay_s = compute_retry_delay(
@@ -2579,7 +2591,7 @@ class SIEAsyncClient:
             after_capacity_wait = False
             try:
                 async with (
-                    self._throttle(),
+                    self._sending() as sent_at,
                     self._ensure_session().post(
                         "/v1/chat/completions",
                         data=body,
@@ -2589,7 +2601,7 @@ class SIEAsyncClient:
                     ) as raw,
                 ):
                     content = await raw.read()
-                    response = _AioResponse(raw.status, content, raw.headers)
+                    response = _AioResponse(raw.status, content, raw.headers, sent_at=sent_at)
             except _CONNECT_PHASE_ERRORS as e:
                 if wait_for_capacity and is_transient_connect_error(e):
                     delay_s = compute_retry_delay(

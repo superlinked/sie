@@ -1759,6 +1759,7 @@ def raise_for_accepted_response(response: _HttpResponse, accepted: AcceptedReque
         return
     model = accepted.model
     raise_if_model_load_failed(response, model=model)
+    raise_if_input_too_long(response, model=model)
     code = get_error_code(response)
     request = parse_request_metadata(response.headers)
     label = safe_label(model)

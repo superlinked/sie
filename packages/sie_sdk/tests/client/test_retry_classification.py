@@ -1652,6 +1652,30 @@ async def test_async_continued_input_too_long_names_the_model(stub: _StubServer,
     assert error.model == "m"
 
 
+# responses and chat_completions name the model in InputTooLongError too, and
+# so does generate, when the answer came back through a continuation.
+@pytest.mark.parametrize("operation", _NON_IDEMPOTENT_CONTINUED)
+def test_sync_continued_input_too_long_names_the_model_without_resending(
+    stub: _StubServer, budget_clock: _BudgetClock, operation: str
+) -> None:
+    stub.replies = [_CONTINUATION, _coded(400, "INPUT_TOO_LONG"), _success(operation)]
+    error = _run_sync(stub, operation, provision_timeout_s=_LADDER_BUDGET_S)
+    assert isinstance(error, InputTooLongError)
+    assert error.model == "m"
+    assert stub.methods == ["POST", "GET"]
+
+
+@pytest.mark.parametrize("operation", _NON_IDEMPOTENT_CONTINUED)
+async def test_async_continued_input_too_long_names_the_model_without_resending(
+    stub: _StubServer, budget_clock: _BudgetClock, operation: str
+) -> None:
+    stub.replies = [_CONTINUATION, _coded(400, "INPUT_TOO_LONG"), _success(operation)]
+    error = await _run_async(stub, operation, provision_timeout_s=_LADDER_BUDGET_S)
+    assert isinstance(error, InputTooLongError)
+    assert error.model == "m"
+    assert stub.methods == ["POST", "GET"]
+
+
 # An error on the last allowed hop is raised like one on the first.
 def test_sync_refusal_on_the_last_hop_is_raised(stub: _StubServer, budget_clock: _BudgetClock) -> None:
     stub.replies = [_CONTINUATION] * MODAL_CONTINUATION_MAX_HOPS + [
@@ -1901,6 +1925,24 @@ async def test_async_fetch_after_a_slot_wait_checks_the_deadline(stub: _StubServ
                 client, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S, read_timeout_s=_READ_TIMEOUT_S
             )
     assert stub.methods == ["POST", "POST"]
+
+
+# The final POST's send is when it gets its concurrency slot, not when the
+# call measured the budget. Here the POST waits 30 s for the slot and is sent
+# at 50 s, so the deadline is 50 + 40 s. Its 303 comes at 85 s and the result
+# is still fetched.
+@pytest.mark.parametrize("operation", _NON_IDEMPOTENT_CONTINUED)
+async def test_async_deadline_counts_from_when_the_final_post_got_its_slot(
+    stub: _StubServer, budget_clock: _BudgetClock, operation: str
+) -> None:
+    stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _CONTINUATION, _success(operation)]
+    stub.on_request = _advance_per_request(budget_clock, [0.0, 35.0])
+    async with SIEAsyncClient(stub.url, max_concurrency=1) as client:
+        client._semaphore = _SlowSlot(stub, budget_clock, after=1, clock_s=30.0)  # type: ignore[assignment]
+        await _call_async(
+            client, operation, provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S, read_timeout_s=_READ_TIMEOUT_S
+        )
+    assert (stub.methods, budget_clock.now) == (["POST", "POST", "GET"], 85.0)
 
 
 # A slot held elsewhere is waited for only until the deadline. The final POST
