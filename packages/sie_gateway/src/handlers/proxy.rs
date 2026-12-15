@@ -14212,3 +14212,6 @@ mod profile_pool_error_tests;
 
 #[cfg(test)]
 mod unary_outcome_tests;
+
+#[cfg(test)]
+mod invalid_input_status_tests;
