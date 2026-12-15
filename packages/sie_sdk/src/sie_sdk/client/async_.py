@@ -157,6 +157,7 @@ from ._shared import (
     parse_score_result,
     parse_terminal_json_object,
     parse_terminal_msgpack_object,
+    raise_for_accepted_response,
     raise_if_estimate_unroutable,
     raise_if_input_too_long,
     raise_if_model_load_failed,
@@ -659,6 +660,7 @@ class SIEAsyncClient:
         accept: str = JSON_CONTENT_TYPE,
         traceparent: str | None = None,
         final_attempt: bool = False,
+        model: str | None = None,
     ) -> _AioResponse:
         """Consume bounded same-origin Modal 303 result URLs without replaying POST.
 
@@ -670,10 +672,18 @@ class SIEAsyncClient:
         by the remaining budget while more than
         :data:`CAPACITY_FINAL_ATTEMPT_MIN_S` is left, and otherwise runs with
         the client's own timeouts.
+
+        A response that came back through a continuation answers a request the
+        server accepted. An error in it is raised as final (see
+        :func:`raise_for_accepted_response`), so no retry ladder sends the POST
+        again. ``model`` names the model in that error.
         """
+        continued = False
         for _ in range(MODAL_CONTINUATION_MAX_HOPS):
             path = modal_continuation_path(self._base_url, response)
             if path is None:
+                if continued:
+                    raise_for_accepted_response(response, model=model)
                 return response
             remaining = budget_s - (time.monotonic() - start_time)
             if remaining <= 0 and not final_attempt:
@@ -694,9 +704,11 @@ class SIEAsyncClient:
             except (aiohttp.ClientError, OSError) as exc:
                 msg = f"Failed to retrieve the in-flight generation result: {type(exc).__name__}"
                 raise SIEConnectionError(msg) from exc
+            continued = True
         if modal_continuation_path(self._base_url, response) is not None:
             msg = f"Provisioning result remained in flight after {MODAL_CONTINUATION_MAX_HOPS} continuation hops"
             raise ProvisioningError(msg)
+        raise_for_accepted_response(response, model=model)
         return response
 
     def _resolve_gpu(self, gpu: str | None) -> str | None:
@@ -1444,6 +1456,7 @@ class SIEAsyncClient:
                 start_time=start_time,
                 budget_s=timeout,
                 final_attempt=final_attempt,
+                model=model,
                 accept=MSGPACK_CONTENT_TYPE,
                 traceparent=traceparent,
             )
@@ -2016,6 +2029,7 @@ class SIEAsyncClient:
                 start_time=start_time,
                 budget_s=timeout,
                 final_attempt=final_attempt,
+                model=model,
                 accept=MSGPACK_CONTENT_TYPE,
             )
 
@@ -2180,7 +2194,7 @@ class SIEAsyncClient:
                 raise SIEConnectionError(msg) from e
 
             response = await self._follow_modal_continuations(
-                response, start_time=start_time, budget_s=timeout, final_attempt=final_attempt
+                response, start_time=start_time, budget_s=timeout, final_attempt=final_attempt, model=model
             )
             raise_if_model_load_failed(response, model=model)
 
@@ -2323,7 +2337,7 @@ class SIEAsyncClient:
                 raise SIEConnectionError(msg) from e
 
             response = await self._follow_modal_continuations(
-                response, start_time=start_time, budget_s=timeout, final_attempt=final_attempt
+                response, start_time=start_time, budget_s=timeout, final_attempt=final_attempt, model=model
             )
             if response.status_code == 200:
                 break
@@ -2557,7 +2571,7 @@ class SIEAsyncClient:
                 raise SIEConnectionError(msg) from e
 
             response = await self._follow_modal_continuations(
-                response, start_time=start_time, budget_s=timeout, final_attempt=final_attempt
+                response, start_time=start_time, budget_s=timeout, final_attempt=final_attempt, model=model
             )
             if response.status_code == 200:
                 break
@@ -3103,6 +3117,7 @@ class SIEAsyncClient:
                 start_time=start_time,
                 budget_s=timeout,
                 final_attempt=final_attempt,
+                model=model,
                 accept=MSGPACK_CONTENT_TYPE,
             )
 

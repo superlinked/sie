@@ -1731,6 +1731,31 @@ def handle_error(response: _HttpResponse) -> NoReturn:
     raise RequestError(message, code=code, status_code=response.status_code, param=param, request=request)
 
 
+def raise_for_accepted_response(response: _HttpResponse, *, model: str | None) -> None:
+    """Raise the typed error for an error answer to a request the server accepted.
+
+    A response that came back through a Modal continuation answers a request
+    the server already accepted. A refusal in it, even a ``503 PROVISIONING``
+    or a ``429`` with ``Retry-After``, is final for that request: sending the
+    POST again could run it twice. Success and redirects return unchanged.
+    """
+    if response.status_code < HTTP_CLIENT_ERROR:
+        return
+    raise_if_model_load_failed(response, model=model)
+    code = get_error_code(response)
+    request = parse_request_metadata(response.headers)
+    label = safe_label(str(model))
+    if response.status_code == HTTP_SERVICE_UNAVAILABLE and code == MODEL_LOADING_ERROR_CODE:
+        msg = f"Model '{label}' was still loading when the accepted request answered; it is not sent again"
+        raise ModelLoadingError(msg, model=model, request=request, retry_after=get_retry_after(response))
+    if response.status_code == HTTP_SERVICE_UNAVAILABLE and code == RESOURCE_EXHAUSTED_ERROR_CODE:
+        msg = f"Server out of memory for '{label}' when the accepted request answered; it is not sent again"
+        raise ResourceExhaustedError(
+            msg, model=model, param=get_error_param(response), request=request, retry_after=get_retry_after(response)
+        )
+    handle_error(response)
+
+
 def provisioning_retry_delay(
     response: _HttpResponse,
     *,

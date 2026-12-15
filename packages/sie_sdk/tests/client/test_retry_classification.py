@@ -1482,6 +1482,52 @@ async def test_async_final_attempt_follows_its_continuation(
     assert (budget_clock.now, retries) == (_FINAL_ATTEMPT_BUDGET_S, 1)
 
 
+# A response that came back through a continuation answers a request the
+# server already accepted. A refusal in it is final: the SDK raises its typed
+# error and never sends the POST again, which could run the request twice.
+_ACCEPTED_REFUSALS: dict[str, tuple[_Reply, type[SIEError]]] = {
+    "provisioning": (_coded(503, "PROVISIONING", "1"), ProvisioningError),
+    "queue_full": (_coded(503, "QUEUE_FULL", "1"), ServerError),
+    "rate_limit": (_coded(429, "RATE_LIMIT", "1"), RateLimitError),
+    "model_loading": (_coded(503, "MODEL_LOADING", "1"), ModelLoadingError),
+    "resource_exhausted": (_coded(503, "RESOURCE_EXHAUSTED", "1"), ResourceExhaustedError),
+}
+
+
+@pytest.mark.parametrize("operation", _CONTINUED_OPERATIONS)
+@pytest.mark.parametrize("refusal", list(_ACCEPTED_REFUSALS))
+def test_sync_refusal_after_a_continuation_is_not_sent_again(
+    stub: _StubServer, budget_clock: _BudgetClock, refusal: str, operation: str
+) -> None:
+    reply, raises = _ACCEPTED_REFUSALS[refusal]
+    stub.replies = [_CONTINUATION, reply, _success(operation)]
+    error: SIEError | None = None
+    with SIEClient(stub.url) as client:
+        try:
+            _call_sync(client, operation, provision_timeout_s=_LADDER_BUDGET_S)
+        except SIEError as raised:
+            error = raised
+    assert type(error) is raises
+    assert (stub.methods, budget_clock.now) == (["POST", "GET"], 0.0)
+
+
+@pytest.mark.parametrize("operation", _CONTINUED_OPERATIONS)
+@pytest.mark.parametrize("refusal", list(_ACCEPTED_REFUSALS))
+async def test_async_refusal_after_a_continuation_is_not_sent_again(
+    stub: _StubServer, budget_clock: _BudgetClock, refusal: str, operation: str
+) -> None:
+    reply, raises = _ACCEPTED_REFUSALS[refusal]
+    stub.replies = [_CONTINUATION, reply, _success(operation)]
+    error: SIEError | None = None
+    async with SIEAsyncClient(stub.url) as client:
+        try:
+            await _call_async(client, operation, provision_timeout_s=_LADDER_BUDGET_S)
+        except SIEError as raised:
+            error = raised
+    assert type(error) is raises
+    assert (stub.methods, budget_clock.now) == (["POST", "GET"], 0.0)
+
+
 # A wait clamped to the end of the budget can wake a little early. The final
 # attempt then still runs with the client's own timeouts, not the few
 # milliseconds left: the success below takes 100 ms to arrive.
