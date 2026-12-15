@@ -708,10 +708,37 @@ def test_continuation_under_a_userinfo_base_url_is_relative_to_it(location: str)
         f"/prefix/../other/v1/result?{_TOKEN}=t",
         f"/prefix/%2e%2e/other/v1/result?{_TOKEN}=t",
         "/prefix/v1/result",
+        f"https:\\\\other.test/prefix/v1/result?{_TOKEN}=t",
+        f"\\\\other.test/prefix/v1/result?{_TOKEN}=t",
+        f"/\\other.test/prefix/v1/result?{_TOKEN}=t",
+        f"https://gateway.test\\@other.test/prefix/v1/result?{_TOKEN}=t",
+        f"https://u:s3cret@/prefix/v1/result?{_TOKEN}=t",
+        f"https://@gateway.test/prefix/v1/result?{_TOKEN}=t",
+        f"//@gateway.test/prefix/v1/result?{_TOKEN}=t",
+        f"https://gateway.test%40other.test/prefix/v1/result?{_TOKEN}=t",
+        f"https://u%40gateway.test@other.test/prefix/v1/result?{_TOKEN}=t",
+        f"https://[::1]/prefix/v1/result?{_TOKEN}=t",
+        f"https://u:s3cret@[::1]/prefix/v1/result?{_TOKEN}=t",
+        f"https://[gateway.test]/prefix/v1/result?{_TOKEN}=t",
+        f"https://[::1/prefix/v1/result?{_TOKEN}=t",
     ],
 )
 def test_continuation_under_a_userinfo_base_url_is_refused_off_its_origin_or_path(location: str) -> None:
     assert _continuation(_USERINFO_BASE, location) is None
+
+
+# An IPv6 literal base URL with userinfo matches its own origin only.
+@pytest.mark.parametrize(
+    ("location", "path"),
+    [
+        (f"https://[::1]/prefix/v1/result?{_TOKEN}=t", f"/v1/result?{_TOKEN}=t"),
+        (f"https://[0:0:0:0:0:0:0:1]:443/prefix/v1/result?{_TOKEN}=t", None),
+        (f"https://[::2]/prefix/v1/result?{_TOKEN}=t", None),
+        (f"https://[::1]:8443/prefix/v1/result?{_TOKEN}=t", None),
+    ],
+)
+def test_continuation_under_an_ipv6_userinfo_base_url(location: str, path: str | None) -> None:
+    assert _continuation("https://u:s3cret@[::1]/prefix", location) == path
 
 
 # The async client keeps the userinfo out of each request URL, so an error
