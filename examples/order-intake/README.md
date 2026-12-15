@@ -23,7 +23,9 @@ Quantities are parsed, digits or number words, and each goes to the nearest
 product on its side, never across another product. A line goes to review when its score is
 below `--min-score`, when it has no quantity, when its unit is unknown (such as
 "bags", never read as the catalog's unit), or when its unit is not the one the
-catalog sells by. When SIE reports a failed item at any step, the run stops
+catalog sells by. A message that gives no line at all, such as an empty
+transcript or a photo with no text, goes to review as a whole rather than
+coming back as an empty order. When SIE reports a failed item at any step, the run stops
 with exit status 1 and prints the step and its error code: an order with a
 step missing is not printed. The catalog,
 [data/catalog.csv](data/catalog.csv), has 16 grocery items with a unit, a price
@@ -54,12 +56,13 @@ if docker run -d --name sie-default -p 8080:8080 -v sie-hf-cache:/app/.cache/hug
   docker run -d --name sie-transformers5 -p 8081:8080 -v sie-hf-cache:/app/.cache/huggingface \
     ghcr.io/superlinked/sie-server:latest-cpu-transformers5; then
   # Wait up to five minutes for both servers; stop early if a container exits.
-  ready() {
-    curl -sfo /dev/null --max-time 5 localhost:8080/readyz &&
-      curl -sfo /dev/null --max-time 5 localhost:8081/readyz
-  }
+  # An answer counts only if both containers are still running after it.
   running() {
     [ "$(docker inspect -f '{{.State.Running}}' sie-default sie-transformers5)" = "$(printf 'true\ntrue')" ]
+  }
+  ready() {
+    curl -sfo /dev/null --max-time 5 localhost:8080/readyz &&
+      curl -sfo /dev/null --max-time 5 localhost:8081/readyz && running
   }
   deadline=$(($(date +%s) + 300))
   until ready || [ "$(date +%s)" -ge "$deadline" ] || ! running; do sleep 2; done

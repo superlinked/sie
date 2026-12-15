@@ -175,6 +175,21 @@ class PipelineTests(unittest.TestCase):
         self.assertNotIn(intake.OCR, main.models("extract"))
         self.assertEqual([(line["sku"], line["quantity"]) for line in order["lines"]], [("DAL-TOOR", 2)])
 
+    def test_a_message_that_gives_no_order_line_goes_to_review(self) -> None:
+        voice, photo = str(intake.DATA / "voice-note.wav"), str(intake.DATA / "handwritten-order.png")
+        no_entities = FakeClient()
+        no_entities.extract = lambda *args, **kwargs: {"entities": []}
+        cases = [
+            (FakeClient(transcript=""), "voice", voice, None, "no text was read from the voice message"),
+            (FakeClient(), "photo", photo, FakeClient(ocr_text=" \n"), "no text was read from the photo message"),
+            (FakeClient(), "photo", photo, no_entities, "no text was read from the photo message"),
+            (FakeClient(), "text", "see you tomorrow", None, "no order line was found in the text message"),
+        ]
+        for client, kind, payload, ocr, review in cases:
+            with self.subTest(kind=kind, review=review):
+                order = self.run_intake(client, kind, payload, ocr=ocr)
+                self.assertEqual((order["lines"], order["total"], order.get("review")), ([], 0, [review]))
+
     def test_a_failed_call_prints_only_its_kind(self) -> None:
         class Failing(FakeClient):
             def extract(self, model, items, **kwargs):
@@ -265,6 +280,14 @@ class ReviewFixTests(unittest.TestCase):
             [("RICE-BASMATI", 2, "மூட்டை", "unit 'மூட்டை' not recognised")],
         )
         self.assertEqual(self.lines("2 பாஸ்மதி அரிசி", ("பாஸ்மதி அரிசி",)), [("RICE-BASMATI", 2, "kg", None)])
+        # Punctuation between the number and the word after it does not hide that word.
+        for text in ("2 (bags) basmati chawal", "2 [bags] basmati chawal", "2 - bags basmati chawal"):
+            self.assertEqual(self.lines(text, ("basmati chawal",)), [("RICE-BASMATI", 2, "bags", review)], text)
+        self.assertEqual(
+            self.lines("2 (bags basmati chawal)", ("bags basmati chawal",)), [("RICE-BASMATI", 2, "bags", review)]
+        )
+        self.assertEqual(self.lines("2 (basmati chawal)", ("basmati chawal",)), [("RICE-BASMATI", 2, "kg", None)])
+        self.assertEqual(self.lines("2 (kg) basmati chawal", ("basmati chawal",)), [("RICE-BASMATI", 2, "kg", None)])
         self.assertEqual(self.lines("one sugar", ("sugar",)), [("SUGAR", 1, "kg", None)])
         self.assertEqual(self.lines("1,500 g sugar", ("sugar",)), [("SUGAR", 1.5, "kg", None)])
         self.assertEqual(self.lines("1,500.5 g sugar", ("sugar",)), [("SUGAR", 1.5005, "kg", None)])

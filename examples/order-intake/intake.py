@@ -176,10 +176,11 @@ def read_quantity(
     "bags": it is returned as written, never as the catalog's. The product's own span can take that
     word in too ("bags basmati chawal"), so a word inside it is returned for order_line to check. A
     word of another product's span ("sugar 2 onions") names that product, so the unit stays missing.
+    Punctuation before the word does not hide it: "2 (bags) basmati chawal" holds "bags" too.
     """
     value, unit = parse_quantity(match.group(0))
     held = None
-    if unit is None and (word := re.match(r"\s*([^\W\d]+)", part[match.end() :])):
+    if unit is None and (word := re.match(r"\W*([^\W\d]+)", part[match.end() :])):
         at = match.end() + word.start(1)
         if product["start"] <= at < product["end"]:
             held = WORD.match(part, at).group(0)
@@ -292,6 +293,10 @@ def intake(
     text = read_message(client, ocr_client, kind, payload, ocr_model)
     found, problems = mentions(client, segments(text))
     lines = [order_line(item, min_score) for item in match(client, load_catalog(), found)]
+    if not lines and not problems:
+        # An empty transcript or photo, or a message naming nothing, is no empty order that succeeded.
+        read = "no order line was found in" if text.strip() else "no text was read from"
+        problems = [f"{read} the {kind} message"]
     order = {
         "kind": kind,
         "text": text,
