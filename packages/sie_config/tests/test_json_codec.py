@@ -1006,6 +1006,61 @@ def test_write_refuses_a_merge_chain_before_it_grows(tmp_path: Path, method: str
     assert store.read_epoch() == 0
 
 
+def _nested_yaml(levels: int) -> str:
+    return "[" * levels + "]" * levels
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "PUT alias"])
+def test_write_answers_400_for_yaml_nested_too_deeply_to_load(tmp_path: Path, method: str) -> None:
+    client = _client(tmp_path)
+    if method == "PUT alias":
+        response = client.put("/v1/configs/aliases/short", content=f"target: {_nested_yaml(1_000)}")
+    else:
+        body = _model_yaml("org/model", "0.5").replace("        temperature: 0.5", f"        x: {_nested_yaml(1_000)}")
+        if method == "POST":
+            response = client.post("/v1/configs/models", content=body)
+        else:
+            response = client.put("/v1/configs/models/org/model", content=body)
+
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"] == {"error": "parse_error", "message": "Invalid YAML: nested too deeply to load"}
+
+
+@pytest.mark.parametrize(
+    "merge",
+    ["&a {<<: *a}", "&a {<<: &b {<<: *a}}", "&a {k: 1, <<: *a}", "&a {<<: [*a, *a], k: 1}"],
+    ids=["self", "mutual", "self_with_a_key", "self_twice"],
+)
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_write_loads_a_self_merge_as_pyyaml_does(tmp_path: Path, method: str, merge: str) -> None:
+    client = _client(tmp_path)
+    body = _model_yaml("org/model", "0.5").replace("        temperature: 0.5", f"        x: {merge}")
+    if method == "POST":
+        response = client.post("/v1/configs/models", content=body)
+    else:
+        response = client.put("/v1/configs/models/org/model", content=body)
+
+    assert response.status_code in {200, 201}, response.text
+    models = {model["model_id"]: model for model in client.get("/v1/configs/export").json()["models"]}
+    runtime = models["org/model"]["model_config"]["profiles"]["default"]["adapter_options"]["runtime"]
+    assert runtime["x"] == yaml.safe_load(f"x: {merge}")["x"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["<<: &a {target: org/model, <<: *a}", "<<: &a {<<: &b {target: org/model, <<: *a}}"],
+    ids=["self", "mutual"],
+)
+def test_alias_put_loads_a_self_merge_as_pyyaml_does(tmp_path: Path, body: str) -> None:
+    assert yaml.safe_load(body) == {"target": "org/model"}
+    client = _client(tmp_path, {"org__model": _model_yaml("org/model", "0.5")})
+
+    response = client.put("/v1/configs/aliases/short", content=body)
+
+    assert response.status_code == 200, response.text
+    assert client.app.state.config_store.read_aliases() == {"short": "org/model"}
+
+
 @pytest.mark.parametrize("method", ["POST", "PUT"])
 def test_write_accepts_an_anchor_reused_through_aliases(tmp_path: Path, method: str) -> None:
     client = _client(tmp_path)

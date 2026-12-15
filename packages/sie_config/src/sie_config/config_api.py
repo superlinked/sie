@@ -473,22 +473,32 @@ class _RequestLoader(yaml.SafeLoader):
     def __init__(self, stream: str) -> None:
         super().__init__(stream)
         self._merged_keys = 0
+        self._flattening: set[int] = set()
 
     def flatten_mapping(self, node: yaml.MappingNode) -> None:
-        merging = 0
-        for key_node, value_node in node.value:
-            if key_node.tag != _MERGE_TAG:
-                continue
-            merged = value_node.value if isinstance(value_node, yaml.SequenceNode) else [value_node]
-            for subnode in merged:
-                if not isinstance(subnode, yaml.MappingNode):
+        # A mapping that merges itself, directly or through another, is met
+        # again while it is being flattened. PyYAML has removed its ``<<`` by
+        # then and finds nothing more to merge, so skipping it loads the same.
+        if id(node) in self._flattening:
+            return
+        self._flattening.add(id(node))
+        try:
+            merging = 0
+            for key_node, value_node in node.value:
+                if key_node.tag != _MERGE_TAG:
                     continue
-                self.flatten_mapping(subnode)
-                merging += len(subnode.value)
-                if self._merged_keys + merging > _MAX_EXPANDED_CONFIG_SIZE:
-                    raise _yaml_refusal(subnode, f"'<<' merges copy more than {_MAX_EXPANDED_CONFIG_SIZE} keys")
-        self._merged_keys += merging
-        super().flatten_mapping(node)
+                merged = value_node.value if isinstance(value_node, yaml.SequenceNode) else [value_node]
+                for subnode in merged:
+                    if not isinstance(subnode, yaml.MappingNode):
+                        continue
+                    self.flatten_mapping(subnode)
+                    merging += len(subnode.value)
+                    if self._merged_keys + merging > _MAX_EXPANDED_CONFIG_SIZE:
+                        raise _yaml_refusal(subnode, f"'<<' merges copy more than {_MAX_EXPANDED_CONFIG_SIZE} keys")
+            self._merged_keys += merging
+            super().flatten_mapping(node)
+        finally:
+            self._flattening.discard(id(node))
 
     def construct_yaml_int(self, node: yaml.ScalarNode) -> int:
         if len(node.value.replace("_", "")) > _MAX_INT_TEXT:
@@ -500,9 +510,15 @@ _RequestLoader.add_constructor("tag:yaml.org,2002:int", _RequestLoader.construct
 
 
 def _load_request_yaml(text: str) -> Any:
+    """Load a request body with ``_RequestLoader``, refusing YAML nested too deep to load with 400."""
     loader = _RequestLoader(text)
     try:
         return loader.get_single_data()
+    except RecursionError as e:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "parse_error", "message": "Invalid YAML: nested too deeply to load"},
+        ) from e
     finally:
         loader.dispose()
 
