@@ -49,14 +49,21 @@ served there as `lightonai/LightOnOCR-2-1B:transformers`, and the other four
 models are in the default bundle. Start one server of each:
 
 ```sh
-docker run -d -p 8080:8080 -v sie-hf-cache:/app/.cache/huggingface \
+docker run -d --name sie-default -p 8080:8080 -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cpu-default
-docker run -d -p 8081:8080 -v sie-hf-cache:/app/.cache/huggingface \
+docker run -d --name sie-transformers5 -p 8081:8080 -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cpu-transformers5
-until curl -sfo /dev/null localhost:8080/readyz && curl -sfo /dev/null localhost:8081/readyz; do sleep 2; done
-SIE_BASE_URL=http://localhost:8080 SIE_OCR_BASE_URL=http://localhost:8081 \
-  uv run --frozen python intake.py --samples --min-score 0 \
-  --ocr-model lightonai/LightOnOCR-2-1B:transformers
+# Wait up to five minutes for both servers; stop early if a container exits.
+ready() { curl -sfo /dev/null localhost:8080/readyz && curl -sfo /dev/null localhost:8081/readyz; }
+running() { [ "$(docker inspect -f '{{.State.Running}}' sie-default sie-transformers5)" = "$(printf 'true\ntrue')" ]; }
+for _ in $(seq 150); do ready && break; running || break; sleep 2; done
+if ready; then
+  SIE_BASE_URL=http://localhost:8080 SIE_OCR_BASE_URL=http://localhost:8081 \
+    uv run --frozen python intake.py --samples --min-score 0 \
+    --ocr-model lightonai/LightOnOCR-2-1B:transformers
+else
+  docker logs --tail 50 sie-default; docker logs --tail 50 sie-transformers5
+fi
 ```
 
 On a GPU Qwen3 Reranker returns a probability, which the default `--min-score
