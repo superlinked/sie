@@ -7,11 +7,6 @@ use super::*;
 use axum::body::to_bytes;
 use serde_json::json;
 
-/// `levels` objects nested under one another.
-fn nested(levels: usize) -> Value {
-    (0..levels).fold(json!(1), |inner, _| json!({ "x": inner }))
-}
-
 /// Schemas whose refusal repeats `name`.
 fn cases(name: &str) -> Vec<(&'static str, Value)> {
     let defs_ref = format!("#/$defs/{name}");
@@ -26,7 +21,7 @@ fn cases(name: &str) -> Vec<(&'static str, Value)> {
         ),
         (
             "a sibling path of a reference",
-            json!({"$defs": {"a": {}}, "$ref": "#/$defs/a", name: nested(MAX_SCHEMA_TRAVERSAL_DEPTH)}),
+            json!({"$defs": {"a": {}}, "$ref": "#/$defs/a", name: vec![0; MAX_SCHEMA_NODES]}),
         ),
         (
             "a property holding an array",
@@ -102,4 +97,22 @@ async fn a_long_property_name_is_cut_where_the_path_joins_it() {
         format!("grammar.json_schema.properties.{cut}.type"),
         "the path keeps its shape"
     );
+}
+
+#[tokio::test]
+async fn a_path_over_256_characters_keeps_its_leaf_end() {
+    let name = "k".repeat(64);
+    let schema = (0..4).fold(
+        json!({"type": "nope"}),
+        |inner, _| json!({"type": "object", "properties": { name.clone(): inner }}),
+    );
+    let path = format!(
+        "grammar.json_schema{}.type",
+        format!(".properties.{name}").repeat(4)
+    );
+    let count = path.chars().count();
+    assert!(count > 256);
+    let tail: String = path.chars().skip(count - 256).collect();
+    let (_, param) = refusal("a deep property path", schema).await;
+    assert_eq!(param, format!("…{tail}"));
 }

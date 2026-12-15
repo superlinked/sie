@@ -22,4 +22,5 @@ pub(crate) mod lora;
 pub(crate) mod model_suggestions;
 pub(crate) mod reentry;
 pub(crate) mod retry_after;
+pub(crate) mod shown_path;
 pub(crate) mod worker_outcome;

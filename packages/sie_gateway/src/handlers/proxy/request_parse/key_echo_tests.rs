@@ -162,3 +162,51 @@ async fn generate_refusal_message(response: Response) -> String {
         .expect("message")
         .to_string()
 }
+
+/// A generate body whose `options` nests a map under key `a` `depth` times,
+/// the innermost with a key that is not a string, and the path its refusal
+/// names in full.
+fn deep(depth: usize) -> (Map, String) {
+    let innermost = rmpv::Value::Map(vec![(rmpv::Value::from(1), rmpv::Value::from(0))]);
+    let options = (0..depth).fold(innermost, |inner, _| {
+        rmpv::Value::Map(vec![(text("a"), inner)])
+    });
+    (
+        generate(vec![(text("options"), options)]),
+        format!("options{}", ".a".repeat(depth)),
+    )
+}
+
+#[tokio::test]
+async fn a_path_of_at_most_256_characters_is_named_whole() {
+    let (map, path) = deep(100);
+    assert!(path.chars().count() <= 256);
+    let (message, param) = generate_refusal("a path under the bound", &map).await;
+    assert_eq!(param, path);
+    assert!(message.contains(&path), "{message}");
+}
+
+#[tokio::test]
+async fn a_deeper_path_stops_at_256_characters() {
+    let (map, path) = deep(1_000);
+    let head: String = path.chars().take(256).collect();
+    let (message, param) = generate_refusal("a path over the bound", &map).await;
+    assert_eq!(param, format!("{head}…"));
+    assert_eq!(
+        message,
+        format!("'{head}…' field names must be MessagePack strings")
+    );
+}
+
+#[tokio::test]
+async fn a_deeper_array_path_stops_at_256_characters() {
+    let innermost = rmpv::Value::Map(vec![(rmpv::Value::from(1), rmpv::Value::from(0))]);
+    let options = (0..1_000).fold(innermost, |inner, _| rmpv::Value::Array(vec![inner]));
+    let map = generate(vec![(text("options"), options)]);
+    let head: String = format!("options{}", "[0]".repeat(1_000))
+        .chars()
+        .take(256)
+        .collect();
+    let (_, param) = generate_refusal("an array path over the bound", &map).await;
+    assert_eq!(param, format!("{head}…"));
+}

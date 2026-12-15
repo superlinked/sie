@@ -38,6 +38,7 @@ use axum::Json;
 use serde_json::{json, Value};
 
 use super::model_suggestions::shown_model;
+use super::shown_path::path_tail;
 use crate::http_error::{json_openai_error, openai_code as oai_code, openai_type as oai_type};
 use crate::queue::publisher::GrammarSpec;
 
@@ -179,7 +180,7 @@ impl SchemaRejection {
     fn new(message: String, param: &str, code: &'static str) -> Self {
         Self {
             message,
-            param: param.to_string(),
+            param: path_tail(param),
             code,
         }
     }

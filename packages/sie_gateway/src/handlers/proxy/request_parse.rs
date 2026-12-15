@@ -2,6 +2,7 @@
 //! field checks behind them.
 
 use super::*;
+use crate::handlers::shown_path::extended_path;
 
 /// Parse request body once, extract both raw items and work params for queue mode.
 ///
@@ -595,19 +596,22 @@ pub(super) fn validate_generate_rmpv_json_value(
                 let rmpv::Value::String(key) = key else {
                     unreachable!("map keys were validated above")
                 };
-                let key = shown_model(key.as_str().expect("map key UTF-8 was validated above"));
-                let child_path = if path.is_empty() {
-                    key
-                } else {
-                    format!("{path}.{key}")
-                };
-                validate_generate_rmpv_json_value(value, &child_path)?;
+                let child_path = extended_path(path, |path| {
+                    let key = shown_model(key.as_str().expect("map key UTF-8 was validated above"));
+                    if path.is_empty() {
+                        key
+                    } else {
+                        format!("{path}.{key}")
+                    }
+                });
+                validate_generate_rmpv_json_value(value, child_path.as_deref().unwrap_or(path))?;
             }
             Ok(())
         }
         rmpv::Value::Array(values) => {
             for (index, value) in values.iter().enumerate() {
-                validate_generate_rmpv_json_value(value, &format!("{path}[{index}]"))?;
+                let child_path = extended_path(path, |path| format!("{path}[{index}]"));
+                validate_generate_rmpv_json_value(value, child_path.as_deref().unwrap_or(path))?;
             }
             Ok(())
         }
