@@ -186,8 +186,7 @@ def test_get_and_cancel_hit_expected_urls() -> None:
 @pytest.mark.parametrize(
     ("job_id", "encoded_job_id"),
     [
-        ("job-victim/cancel", "job-victim%2Fcancel"),
-        ("job-victim?next=/cancel", "job-victim%3Fnext%3D%2Fcancel"),
+        ("job-victim?next=cancel", "job-victim%3Fnext%3Dcancel"),
         ("job-victim#cancel", "job-victim%23cancel"),
     ],
 )
@@ -203,6 +202,22 @@ def test_sync_job_id_is_one_percent_encoded_path_segment(job_id: str, encoded_jo
         assert mock_client.return_value.request.call_args.args == ("POST", f"/v1/jobs/{encoded_job_id}/cancel")
         client.jobs.results(job_id)
         assert mock_client.return_value.request.call_args.args == ("GET", f"/v1/jobs/{encoded_job_id}")
+        client.close()
+
+
+# A proxy such as nginx decodes a quoted "/", so a job id that holds one is
+# refused before anything is sent rather than quoted.
+_SLASHED_JOB_IDS = ["job-victim/cancel", "job-victim?next=/cancel"]
+
+
+@pytest.mark.parametrize("job_id", _SLASHED_JOB_IDS)
+def test_sync_job_id_with_a_slash_is_refused(job_id: str) -> None:
+    with patch("sie_sdk.client.sync.httpx.Client") as mock_client:
+        client = SIEClient(GW, api_key=KEY)
+        for call in (client.jobs.get, client.jobs.cancel, client.jobs.results):
+            with pytest.raises(ValueError, match="job id must not"):
+                call(job_id)
+        assert not mock_client.return_value.request.called
         client.close()
 
 
@@ -616,8 +631,7 @@ async def test_async_list_and_cancel() -> None:
 @pytest.mark.parametrize(
     ("job_id", "encoded_job_id"),
     [
-        ("job-victim/cancel", "job-victim%2Fcancel"),
-        ("job-victim?next=/cancel", "job-victim%3Fnext%3D%2Fcancel"),
+        ("job-victim?next=cancel", "job-victim%3Fnext%3Dcancel"),
         ("job-victim#cancel", "job-victim%23cancel"),
     ],
 )
@@ -634,6 +648,20 @@ async def test_async_job_id_is_one_percent_encoded_path_segment(job_id: str, enc
     assert client._post.call_args.args[0] == f"/v1/jobs/{encoded_job_id}/cancel"
     await client.jobs.results(job_id)
     assert client._get.call_args.args[0] == f"/v1/jobs/{encoded_job_id}"
+    await client.close()
+
+
+@pytest.mark.parametrize("job_id", _SLASHED_JOB_IDS)
+@pytest.mark.asyncio
+async def test_async_job_id_with_a_slash_is_refused(job_id: str) -> None:
+    client = SIEAsyncClient(GW, api_key=KEY)
+    client._get = AsyncMock()
+    client._post = AsyncMock()
+    for call in (client.jobs.get, client.jobs.cancel, client.jobs.results):
+        with pytest.raises(ValueError, match="job id must not"):
+            await call(job_id)
+    assert not client._get.called
+    assert not client._post.called
     await client.close()
 
 

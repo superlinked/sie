@@ -780,7 +780,7 @@ class TestAsyncGenerate:
         assert ensure.return_value.post.call_count == 1
         assert continuation.call_count == 1
         get_call = ensure.return_value.get.call_args
-        assert get_call.args[0] == "/v1/generate/m?__modal_attempt_token=opaque"
+        assert get_call.args[0] == "https://gateway.example.test/v1/generate/m?__modal_attempt_token=opaque"
         assert get_call.kwargs["allow_redirects"] is False
 
     @pytest.mark.asyncio
@@ -899,7 +899,7 @@ class TestAsyncGenerate:
             call = session.post.call_args
             # Async client normalises HF model IDs to the SIE-safe path
             # (mirrors the sync client) so the gateway route matches.
-            assert call.args[0] == "/v1/generate/Qwen__Qwen3-4B-Instruct-2507"
+            assert call.args[0] == "http://localhost:8080/v1/generate/Qwen__Qwen3-4B-Instruct-2507"
             sent = json.loads(call.kwargs["data"].decode("utf-8"))
             assert sent["seed"] == -(1 << 63)
             assert sent["frequency_penalty"] == 0.25

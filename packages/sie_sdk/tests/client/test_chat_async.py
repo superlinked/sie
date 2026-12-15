@@ -118,7 +118,7 @@ async def test_async_chat_completions_parses_and_sends_json() -> None:
         "credits_debited": 7,
     }
     call = session.post.call_args
-    assert call.args[0] == "/v1/chat/completions"
+    assert call.args[0] == "http://localhost:8080/v1/chat/completions"
     sent = json.loads(call.kwargs["data"].decode("utf-8"))
     assert sent["model"] == "m"
     assert "stream" not in sent
@@ -177,7 +177,9 @@ async def test_async_chat_completions_consumes_modal_continuation_without_repost
 
     assert out["choices"][0]["message"]["content"] == "Hi"
     assert session.post.call_count == 1
-    assert session.get.call_args.args[0] == "/v1/chat/completions?__modal_attempt_token=opaque"
+    assert (
+        session.get.call_args.args[0] == "https://gateway.example.test/v1/chat/completions?__modal_attempt_token=opaque"
+    )
 
 
 @pytest.mark.asyncio
@@ -237,7 +239,7 @@ async def test_async_stream_generate_yields_and_normalizes_path() -> None:
     assert "".join(c["text_delta"] for c in out) == "Hello"
     assert out[0]["logprobs"] == token_logprobs
     assert out[-1]["done"] is True
-    assert session.post.call_args.args[0] == "/v1/generate/Qwen__Qwen3-4B-Instruct"
+    assert session.post.call_args.args[0] == "http://localhost:8080/v1/generate/Qwen__Qwen3-4B-Instruct"
     sent = json.loads(session.post.call_args.kwargs["data"].decode("utf-8"))
     assert sent == {
         "prompt": "hi",

@@ -231,7 +231,8 @@ async def test_async_client_reads_base_url_and_api_key_from_env(monkeypatch: pyt
     kwargs = await _async_session_kwargs(client)
 
     assert client.base_url == "https://gateway.example.com"
-    assert kwargs["base_url"] == "https://gateway.example.com"
+    assert "base_url" not in kwargs
+    assert client._url("/v1/models") == "https://gateway.example.com/v1/models"
     assert kwargs["headers"]["Authorization"] == "Bearer env-key"
 
 
@@ -277,7 +278,8 @@ async def test_async_client_defaults_to_serverless_with_env_key(monkeypatch: pyt
     kwargs = await _async_session_kwargs(client)
 
     assert client.base_url == SERVERLESS
-    assert kwargs["base_url"] == SERVERLESS
+    assert "base_url" not in kwargs
+    assert client._url("/v1/models") == f"{SERVERLESS}/v1/models"
     assert kwargs["headers"]["Authorization"] == "Bearer env-key"
 
 

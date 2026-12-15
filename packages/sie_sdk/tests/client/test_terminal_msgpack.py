@@ -142,7 +142,7 @@ async def test_async_terminal_operation_consumes_same_origin_modal_continuation(
     assert isinstance(result, dict)
     client._post.assert_awaited_once()  # type: ignore[attr-defined]
     get_call = session.get.call_args
-    assert get_call.args == (path,)
+    assert get_call.args == (f"https://gateway.example.test{path}",)
     assert client._headers["Authorization"] == "Bearer sie-secret"
     assert get_call.kwargs["headers"]["Accept"] == "application/msgpack"
     assert get_call.kwargs["headers"]["Modal-Key"] == "edge-secret"

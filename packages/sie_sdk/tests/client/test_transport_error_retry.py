@@ -706,7 +706,8 @@ class TestSyncTransportErrorRetryScoreExtract:
 
     # A base_url carrying credentials in userinfo AND a token query param —
     # the log must leak neither. Only the scheme://host:port origin is logged.
-    _CREDENTIALED_BASE_URL = "https://user:s3cr3t-token@gateway.example.test:8443/v1?access_token=querysecret"
+    # A base URL cannot carry a query, so every secret here is in its userinfo.
+    _CREDENTIALED_BASE_URL = "https://access_token:s3cr3t-token-querysecret@gateway.example.test:8443/v1"
 
     @pytest.mark.usefixtures("_no_sleep")
     def test_connect_retry_warning_logs_origin_only(self, caplog: pytest.LogCaptureFixture) -> None:
@@ -722,7 +723,8 @@ class TestSyncTransportErrorRetryScoreExtract:
         exc = httpx.ConnectError("Connection refused")
         with patch("sie_sdk.client.sync.httpx.Client") as mock_client:
             mock_client.return_value.post = MagicMock(side_effect=[exc, _mock_response_200()])
-            client = SIEClient(self._CREDENTIALED_BASE_URL)
+            # An explicit empty key keeps SIE_API_KEY from refusing the userinfo.
+            client = SIEClient(self._CREDENTIALED_BASE_URL, api_key="")
 
             with caplog.at_level(logging.INFO, logger="sie_sdk.client._shared"):
                 client.encode("bge-m3", {"text": "hello"}, wait_for_capacity=True, provision_timeout_s=10.0)
@@ -744,7 +746,7 @@ class TestSyncTransportErrorRetryScoreExtract:
         assert expected_origin == "https://gateway.example.test:8443"
 
         exc = TestAsyncTransportErrorRetry._make_connector_error()
-        client = SIEAsyncClient(self._CREDENTIALED_BASE_URL)
+        client = SIEAsyncClient(self._CREDENTIALED_BASE_URL, api_key="")
         client._post = AsyncMock(side_effect=[exc, _async_response_200()])  # type: ignore
 
         with caplog.at_level(logging.INFO, logger="sie_sdk.client._shared"):

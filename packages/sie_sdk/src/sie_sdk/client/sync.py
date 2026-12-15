@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import copy
 import json
 import logging
 import threading
@@ -49,7 +50,7 @@ from functools import partial
 from inspect import signature
 from pathlib import Path
 from typing import IO, Any, Literal, cast, overload
-from urllib.parse import quote, urlencode
+from urllib.parse import urlencode
 
 import httpx
 from typing_extensions import Self
@@ -158,6 +159,7 @@ from ._shared import (
     handle_error,
     is_transient_connect_error,
     modal_continuation_path,
+    model_path,
     next_stream_retry_delay,
     parse_cost_estimate,
     parse_encode_results,
@@ -167,12 +169,18 @@ from ._shared import (
     parse_score_result,
     parse_terminal_json_object,
     parse_terminal_msgpack_object,
+    path_segment,
+    pool_error_message,
+    pool_renewal_path,
+    pool_reply,
+    pool_state,
     raise_for_accepted_response,
     raise_if_estimate_unroutable,
     raise_if_input_too_long,
     raise_if_model_load_failed,
     read_timeout_message,
     request_matches_base_url_origin,
+    request_under_base_url,
     resolve_api_key,
     resolve_base_url,
     resolve_timeouts,
@@ -182,6 +190,7 @@ from ._shared import (
     transport_failure_message,
     valid_stream_request_id,
     validate_base_url,
+    validate_base_url_credentials,
     validate_batch_result_count,
     validate_encode_traceparent,
     validate_generate_grammar,
@@ -338,6 +347,11 @@ class SIEClient:
 
     Args:
         base_url: Base URL of the SIE server (e.g., "http://localhost:8080").
+            A path in it is kept: with ``"https://host/sie"`` requests go to
+            ``https://host/sie/v1/...``. A base URL with a query or a fragment
+            is refused. Userinfo in it, as in ``https://user:pass@host``, is
+            sent as Basic auth to that origin. It cannot be combined with an
+            API key, and a login that holds ``:`` is refused.
             When omitted, the ``SIE_BASE_URL`` environment variable is used;
             without it, SIE Serverless (``https://api.superlinked.com``) is
             used when an API key is available (``api_key`` or ``SIE_API_KEY``).
@@ -350,7 +364,10 @@ class SIEClient:
             ``base_url`` has the same origin as ``SIE_BASE_URL`` (including when
             ``base_url`` itself comes from ``SIE_BASE_URL``), or the SIE
             Serverless origin while ``SIE_BASE_URL`` is unset. Pass ``""`` to send
-            no credential.
+            no API key, which also turns off ``SIE_API_KEY``. Userinfo in
+            ``base_url`` is still sent as Basic auth. With userinfo in
+            ``base_url`` and ``api_key`` omitted, a ``SIE_API_KEY`` that
+            applies to its origin is refused at construction.
         gpu: Default GPU/machine profile for requests (e.g., "l4", "l4-spot").
             Can be overridden per-call.
         options: Options dict for requests. Merged with per-call options (per-call wins).
@@ -429,6 +446,13 @@ class SIEClient:
         api_key = resolve_api_key(api_key, base_url)
         # Normalize base_url (remove trailing slash)
         validate_base_url(base_url)
+        validate_base_url_credentials(base_url, api_key)
+        # The spec is copied before it is checked, and the copy is kept, so a
+        # later change to the caller's dict cannot reach the server.
+        pool = copy.deepcopy(pool)
+        # A spec without a name is refused below, with its own message.
+        if pool is not None and "name" in pool:
+            path_segment(pool["name"], "pool name")
         self._base_url = base_url.rstrip("/")
         self._base_url_headers = copy_base_url_headers(base_url_headers)
         if self._base_url_headers and not base_url_accepts_origin_credentials(self._base_url):
@@ -779,19 +803,17 @@ class SIEClient:
 
             if response.status_code >= HTTP_CLIENT_ERROR:
                 # Parse error
-                try:
-                    data = response.json()
-                    error_msg = data.get("detail", {}).get("message", str(data))
-                except (ValueError, KeyError):
-                    error_msg = response.text
+                error_msg = pool_error_message(response)
                 msg = f"Failed to create pool '{safe_label(pool_name)}': {error_msg}"
                 raise PoolError(msg, pool_name=pool_name)
 
             # Pool created successfully
-            data = response.json()
-            # Handle nested structure: data["status"]["state"]
-            state = data.get("status", {}).get("state", "unknown")
-            logger.info("Pool '%s' created with state '%s'", safe_label(pool_name), safe_label(str(state)))
+            data = pool_reply(response)
+            if data is None:
+                msg = f"Failed to create pool '{safe_label(pool_name)}': the reply is not a JSON object"
+                raise PoolError(msg, pool_name=pool_name)
+            state = pool_state(data)
+            logger.info("Pool '%s' created with state '%s'", safe_label(pool_name), safe_label(state))
 
             self._pool_created = True
 
@@ -818,13 +840,16 @@ class SIEClient:
             return
 
         pool_name = self._pool_spec["name"]
+        renew_path = pool_renewal_path(pool_name)
+        if renew_path is None:
+            return
 
         while not self._lease_renewal_stop.wait(timeout=DEFAULT_LEASE_RENEWAL_INTERVAL_S):
             last_error: Exception | None = None
             for attempt in range(_LEASE_RENEWAL_MAX_RETRIES):
                 try:
                     response = self._client.post(
-                        f"/v1/pools/{pool_name}/renew",
+                        renew_path,
                         headers={"Accept": JSON_CONTENT_TYPE},
                     )
                     if response.status_code >= HTTP_CLIENT_ERROR:
@@ -931,6 +956,7 @@ class SIEClient:
             >>> client.delete_pool("eval")
         """
         self._reset_retry_count()
+        path_segment(name, "pool name")
         with self._pools_lock:
             already_tracking = name in self._pools
 
@@ -981,18 +1007,17 @@ class SIEClient:
 
         if response.status_code >= HTTP_CLIENT_ERROR:
             # Parse error
-            try:
-                data = response.json()
-                error_msg = data.get("detail", {}).get("message", str(data))
-            except (ValueError, KeyError):
-                error_msg = response.text
+            error_msg = pool_error_message(response)
             msg = f"Failed to create pool '{safe_label(name)}': {error_msg}"
             raise PoolError(msg, pool_name=name)
 
         # Pool created successfully
-        data = response.json()
-        state = data.get("status", {}).get("state", "unknown")
-        logger.info("Pool '%s' created/updated with state '%s'", safe_label(name), safe_label(str(state)))
+        data = pool_reply(response)
+        if data is None:
+            msg = f"Failed to create pool '{safe_label(name)}': the reply is not a JSON object"
+            raise PoolError(msg, pool_name=name)
+        state = pool_state(data)
+        logger.info("Pool '%s' created/updated with state '%s'", safe_label(name), safe_label(state))
 
         # Start lease renewal thread for this pool if this client is not
         # already tracking it. Repeated create_pool calls intentionally still
@@ -1019,12 +1044,15 @@ class SIEClient:
 
     def _pool_lease_renewal_loop(self, pool_name: str, stop_event: threading.Event) -> None:
         """Background thread loop to renew pool lease."""
+        renew_path = pool_renewal_path(pool_name)
+        if renew_path is None:
+            return
         while not stop_event.wait(timeout=DEFAULT_LEASE_RENEWAL_INTERVAL_S):
             last_error: Exception | None = None
             for attempt in range(_LEASE_RENEWAL_MAX_RETRIES):
                 try:
                     response = self._client.post(
-                        f"/v1/pools/{pool_name}/renew",
+                        renew_path,
                         headers={"Accept": JSON_CONTENT_TYPE},
                     )
                     if response.status_code >= HTTP_CLIENT_ERROR:
@@ -1088,7 +1116,7 @@ class SIEClient:
 
         try:
             response = self._client.get(
-                f"/v1/pools/{pool_name}",
+                f"/v1/pools/{path_segment(pool_name, 'pool name')}",
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
         except httpx.ConnectError as e:
@@ -1110,22 +1138,14 @@ class SIEClient:
             return None
 
         if response.status_code >= HTTP_CLIENT_ERROR:
-            try:
-                data = response.json()
-                detail = data.get("detail", {})
-                # Handle both string and dict detail formats
-                if isinstance(detail, str):
-                    error_msg = detail
-                elif isinstance(detail, dict):
-                    error_msg = detail.get("message", str(data))
-                else:
-                    error_msg = str(data)
-            except (ValueError, KeyError):
-                error_msg = response.text
+            error_msg = pool_error_message(response)
             msg = f"Failed to get pool '{safe_label(pool_name)}': {error_msg}"
             raise PoolError(msg, pool_name=pool_name)
 
-        data = response.json()
+        data = pool_reply(response)
+        if data is None:
+            msg = f"Failed to get pool '{safe_label(pool_name)}': the reply is not a JSON object"
+            raise PoolError(msg, pool_name=pool_name)
         # Return the nested structure directly (matches PoolInfo TypedDict)
         return PoolInfo(
             name=data.get("name", pool_name),
@@ -1178,7 +1198,7 @@ class SIEClient:
 
         try:
             response = self._client.delete(
-                f"/v1/pools/{pool_name}",
+                f"/v1/pools/{path_segment(pool_name, 'pool name')}",
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
         except httpx.ConnectError as e:
@@ -1201,11 +1221,7 @@ class SIEClient:
             return False
 
         if response.status_code >= HTTP_CLIENT_ERROR:
-            try:
-                data = response.json()
-                error_msg = data.get("detail", {}).get("message", str(data))
-            except (ValueError, KeyError):
-                error_msg = response.text
+            error_msg = pool_error_message(response)
             msg = f"Failed to delete pool '{safe_label(pool_name)}': {error_msg}"
             raise PoolError(msg, pool_name=pool_name)
 
@@ -1420,6 +1436,8 @@ class SIEClient:
         request_body: dict[str, Any] = {"items": items_for_wire}
 
         # Resolve defaults and pool
+        # The model is checked before a legacy pool can be created for it.
+        request_path = f"/v1/encode/{model_path(model)}"
         pool_name, resolved_gpu = self._resolve_pool_and_gpu(gpu)
         resolved_options = self._resolve_options(options)
 
@@ -1475,7 +1493,7 @@ class SIEClient:
 
             try:
                 response = self._client.post(
-                    f"/v1/encode/{model}",
+                    request_path,
                     content=body,
                     headers=headers,
                     timeout=request_timeout,
@@ -1909,7 +1927,7 @@ class SIEClient:
         self._reset_retry_count()
         try:
             response = self._client.get(
-                f"/v1/models/{model}",
+                f"/v1/models/{model_path(model)}",
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
         except httpx.ConnectError as e:
@@ -2302,6 +2320,8 @@ class SIEClient:
         """
         self._reset_retry_count()
         # Resolve defaults and pool
+        # The model is checked before a legacy pool can be created for it.
+        request_path = f"/v1/score/{model_path(model)}"
         pool_name, resolved_gpu = self._resolve_pool_and_gpu(gpu)
         resolved_options = self._resolve_options(options)
         query_for_wire, items_for_wire = convert_score_images_for_wire(query, items)
@@ -2348,7 +2368,7 @@ class SIEClient:
 
             try:
                 response = self._client.post(
-                    f"/v1/score/{model}",
+                    request_path,
                     content=body,
                     headers=headers,
                     timeout=request_timeout,
@@ -2571,9 +2591,10 @@ class SIEClient:
         """
         self._reset_retry_count()
         resolved_grammar = validate_generate_grammar(grammar) if grammar is not None else None
-        pool_name, resolved_gpu = self._resolve_pool_and_gpu(gpu)
-
+        # The model is checked before a legacy pool can be created for it.
         safe_model = model.replace("/", "__")
+        request_path = f"/v1/generate/{model_path(safe_model)}"
+        pool_name, resolved_gpu = self._resolve_pool_and_gpu(gpu)
 
         resolved_options = self._resolve_options(options)
         request_body = build_generate_body(
@@ -2619,7 +2640,7 @@ class SIEClient:
 
             try:
                 response = self._client.post(
-                    f"/v1/generate/{safe_model}",
+                    request_path,
                     content=body,
                     headers=headers,
                     timeout=request_timeout,
@@ -3286,8 +3307,10 @@ class SIEClient:
         """
         self._reset_retry_count()
         resolved_grammar = validate_generate_grammar(grammar) if grammar is not None else None
-        pool_name, resolved_gpu = self._resolve_pool_and_gpu(gpu)
+        # The model is checked before a legacy pool can be created for it.
         safe_model = model.replace("/", "__")
+        request_path = f"/v1/generate/{model_path(safe_model)}"
+        pool_name, resolved_gpu = self._resolve_pool_and_gpu(gpu)
         resolved_options = self._resolve_options(options)
         req = build_generate_body(
             prompt,
@@ -3314,7 +3337,7 @@ class SIEClient:
         body = json.dumps(req).encode("utf-8")
         headers = sse_headers(resolved_gpu, pool_name)
         yield from self._stream_sse_chunks(
-            f"/v1/generate/{safe_model}",
+            request_path,
             body,
             headers,
             model=model,
@@ -3646,6 +3669,8 @@ class SIEClient:
         request_body: dict[str, Any] = {"items": items_for_wire}
 
         # Resolve defaults and pool
+        # The model is checked before a legacy pool can be created for it.
+        request_path = f"/v1/extract/{model_path(model)}"
         pool_name, resolved_gpu = self._resolve_pool_and_gpu(gpu)
         resolved_options = self._resolve_options(options)
 
@@ -3694,7 +3719,7 @@ class SIEClient:
 
             try:
                 response = self._client.post(
-                    f"/v1/extract/{model}",
+                    request_path,
                     content=body,
                     headers=headers,
                     timeout=request_timeout,
@@ -3919,7 +3944,7 @@ class _SyncJobs(_SyncNamespace):
     def get(self, job_id: str) -> JobStatus:
         """Fetch a job's public status doc (``GET /v1/jobs/{id}``)."""
         self._c._reset_retry_count()
-        return self._request_json("GET", f"/v1/jobs/{quote(job_id, safe='')}")
+        return self._request_json("GET", f"/v1/jobs/{path_segment(job_id, 'job id')}")
 
     def list(self) -> Sequence[JobStatus]:
         """List the org's jobs (``GET /v1/jobs``; scoped to the key's org)."""
@@ -3932,7 +3957,7 @@ class _SyncJobs(_SyncNamespace):
     def cancel(self, job_id: str) -> JobStatus:
         """Cancel a job (``POST /v1/jobs/{id}/cancel``); the hold's remainder releases."""
         self._c._reset_retry_count()
-        return self._request_json("POST", f"/v1/jobs/{quote(job_id, safe='')}/cancel")
+        return self._request_json("POST", f"/v1/jobs/{path_segment(job_id, 'job id')}/cancel")
 
     def results(self, job_id: str) -> JobResults:
         """Retrieve a terminal job's chunk refs and decode the per-item results.
@@ -4064,8 +4089,9 @@ class _SyncJobs(_SyncNamespace):
         The server chooses the ref, so any other value is refused: a path would
         make the client open a local file of the server's choosing. Refs are
         fetched without the client's ``Authorization`` header.
-        An exact gateway-origin capability ref receives the configured edge
-        headers (for example Modal proxy auth); external refs remain bare. Ref
+        A capability ref on the exact gateway origin and under the base URL's
+        path receives the configured edge headers (for example Modal proxy
+        auth); any other ref remains bare. Ref
         redirects are never followed, so neither credential can reach a redirect
         target.
         """
@@ -4073,7 +4099,7 @@ class _SyncJobs(_SyncNamespace):
             msg = "cannot retrieve a payload-store ref that is not an http(s) URL"
             raise RequestError(msg, code="bad_ref", status_code=400)
         headers = {"Accept": "application/octet-stream"}
-        if self._c._base_url_headers and request_matches_base_url_origin(self._c._base_url, ref):
+        if self._c._base_url_headers and request_under_base_url(self._c._base_url, ref):
             headers.update(self._c._base_url_headers)
         try:
             response = httpx.get(
@@ -4163,7 +4189,7 @@ class _SyncFiles(_SyncNamespace):
     def retrieve(self, file_id: str) -> File:
         """Fetch a file's metadata (``GET /v1/files/{id}``)."""
         self._c._reset_retry_count()
-        return self._request_json("GET", f"/v1/files/{file_id}")
+        return self._request_json("GET", f"/v1/files/{path_segment(file_id, 'file id')}")
 
     def list(
         self,
@@ -4215,7 +4241,7 @@ class _SyncFiles(_SyncNamespace):
         self._c._reset_retry_count()
         try:
             response = self._c._client.get(
-                f"/v1/files/{file_id}/content",
+                f"/v1/files/{path_segment(file_id, 'file id')}/content",
                 headers={"Accept": "application/jsonl"},
             )
         except httpx.ConnectError as e:
@@ -4239,7 +4265,7 @@ class _SyncFiles(_SyncNamespace):
     def delete(self, file_id: str) -> FileDeleted:
         """Delete a file (``DELETE /v1/files/{id}``; additive OpenAI-parity surface)."""
         self._c._reset_retry_count()
-        return self._request_json("DELETE", f"/v1/files/{file_id}")
+        return self._request_json("DELETE", f"/v1/files/{path_segment(file_id, 'file id')}")
 
 
 class _SyncBatches(_SyncNamespace):
@@ -4280,7 +4306,7 @@ class _SyncBatches(_SyncNamespace):
     def retrieve(self, batch_id: str) -> Batch:
         """Fetch a batch's status (``GET /v1/batches/{id}``)."""
         self._c._reset_retry_count()
-        return self._request_json("GET", f"/v1/batches/{batch_id}")
+        return self._request_json("GET", f"/v1/batches/{path_segment(batch_id, 'batch id')}")
 
     def list(self, *, after: str | None = None, limit: int | None = None) -> Sequence[Batch]:
         """List the org's batches while preserving the historical sequence return."""
@@ -4307,4 +4333,4 @@ class _SyncBatches(_SyncNamespace):
     def cancel(self, batch_id: str) -> Batch:
         """Cancel a batch (``POST /v1/batches/{id}/cancel``; additive OpenAI-parity)."""
         self._c._reset_retry_count()
-        return self._request_json("POST", f"/v1/batches/{batch_id}/cancel")
+        return self._request_json("POST", f"/v1/batches/{path_segment(batch_id, 'batch id')}/cancel")

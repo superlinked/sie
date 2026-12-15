@@ -8,6 +8,7 @@ import random
 import re
 import socket
 import ssl
+import string
 import time
 from collections.abc import Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
@@ -16,7 +17,7 @@ from email.utils import parsedate_to_datetime
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from typing import Any, NoReturn, Protocol, cast
-from urllib.parse import SplitResult, parse_qsl, urljoin, urlsplit
+from urllib.parse import SplitResult, parse_qsl, quote, unquote, urljoin, urlsplit, urlunsplit
 
 import numpy as np
 from msgpack.exceptions import UnpackException
@@ -176,6 +177,157 @@ def base_url_accepts_origin_credentials(base_url: str) -> bool:
     return origin is not None and origin[0] == "https"
 
 
+def join_base_url(base_url: str, path: str) -> str:
+    """The URL a request for ``path`` goes to, joined to ``base_url`` the way httpx does.
+
+    The base URL's path is kept and ``path`` follows it, so
+    ``https://host/prefix`` and ``/v1/models`` give
+    ``https://host/prefix/v1/models``. An absolute ``path`` on the base URL's
+    origin is used as it is. Any other URL that names a host is refused with
+    ``ValueError``, since the request would carry the client's credentials.
+    So is a URL with an ASCII control character, raw anywhere or after one
+    percent-decoding in its path: aiohttp's URL parser removes a raw tab, CR
+    or LF, which could leave a dot segment. So is a URL with a surrogate,
+    which no URL can carry: aiohttp's URL parser drops it. The async client joins its URLs here, and the sync client lets httpx join
+    them by the same rule.
+    """
+    if _has_control_character(path) or _has_control_character(unquote(path.partition("?")[0])) or _has_surrogate(path):
+        msg = "request URL has a control character or a surrogate and is not sent"
+        raise ValueError(msg)
+    parts = urlsplit(path)
+    if parts.scheme or parts.netloc:
+        if parts.scheme and request_matches_base_url_origin(base_url, path):
+            return path
+        msg = "request URL is not on the base URL's origin"
+        raise ValueError(msg)
+    joined = base_url if base_url.endswith("/") else base_url + "/"
+    return joined + path.lstrip("/")
+
+
+def _has_control_character(text: str) -> bool:
+    """Whether ``text`` holds an ASCII control character, 0x00 to 0x1F or 0x7F."""
+    return any(char < " " or char == "\x7f" for char in text)
+
+
+def _has_surrogate(text: str) -> bool:
+    """Whether ``text`` holds a surrogate code point, U+D800 to U+DFFF, which UTF-8 cannot encode."""
+    return any("\ud800" <= char <= "\udfff" for char in text)
+
+
+def _proxy_could_move(path: str) -> bool:
+    """Whether a proxy that decodes ``path`` once could read it as a path outside its own.
+
+    That is so for a ``;``, a backslash, an ASCII control character or a
+    surrogate, and for a segment, or a part of one after an encoded slash or
+    backslash, that is empty or made only of dots. A URL parser removes a raw
+    tab, CR or LF and aiohttp's drops a surrogate, so these are refused rather
+    than stripped.
+    """
+    for segment in path.split("/"):
+        decoded = unquote(segment)
+        if ";" in decoded or "\\" in decoded or _has_control_character(decoded) or _has_surrogate(decoded):
+            return True
+        if any(not part.strip(".") for part in decoded.split("/")):
+            return True
+    return False
+
+
+def check_request_path(path: str) -> str:
+    """``path`` unchanged, or ``ValueError`` if a proxy could read it as a path outside the base URL's.
+
+    The async client checks every relative path it joins here. The query is
+    not checked. One literal trailing slash, as a result URL may end in, is
+    allowed.
+    """
+    raw = path.partition("?")[0]
+    body = raw.removeprefix("/").removesuffix("/")
+    if raw not in {"", "/"} and _proxy_could_move(body):
+        msg = (
+            "request path has an empty or dot-only segment, a ';', a backslash, a control character or a surrogate,"
+            " and is not sent"
+        )
+        raise ValueError(msg)
+    return path
+
+
+def model_path(model: str) -> str:
+    """``model`` unchanged for a request path, or ``ValueError`` if a proxy could read it as another path.
+
+    A model name is a path by design, such as ``org/name``, so it is not
+    quoted. A ``?`` or ``#`` in it would start a query or end the path.
+    """
+    if "?" in model or "#" in model or _proxy_could_move(model):
+        msg = (
+            "model name has an empty or dot-only segment, a ';', '?', '#', a backslash, a control character"
+            " or a surrogate, and is not sent"
+        )
+        raise ValueError(msg)
+    return model
+
+
+def path_segment(value: str, label: str) -> str:
+    """``value``, such as a job, file or batch id, quoted as one path segment.
+
+    A proxy such as nginx decodes a quoted ``/`` and resolves dot segments, so
+    a value that is empty, made only of dots, or holds ``/``, a backslash or
+    ``;`` is refused with ``ValueError``, which names it by ``label``. So is a
+    non-ASCII value: ids are opaque ASCII tokens, and a server that normalises
+    Unicode could turn one into a dot or a slash.
+    """
+    if (
+        not value.strip(".")
+        or not value.isascii()
+        or _has_control_character(value)
+        or any(char in value for char in "/\\;")
+    ):
+        msg = (
+            f"{label} must not be empty, made only of dots, or hold '/', '\\', ';',"
+            " a control character or a non-ASCII character"
+        )
+        raise ValueError(msg)
+    return quote(value, safe="")
+
+
+def pool_renewal_path(pool_name: str) -> str | None:
+    """The lease renewal path for ``pool_name``, or ``None``, after an error log, if it cannot be sent.
+
+    A renewal loop stops on ``None`` rather than dying on the ``ValueError``
+    of :func:`path_segment` at its first renewal.
+    """
+    try:
+        return f"/v1/pools/{path_segment(pool_name, 'pool name')}/renew"
+    except ValueError:
+        _logger.error("Lease renewal for pool '%s' stopped: the pool name cannot be sent", safe_label(pool_name))
+        return None
+
+
+def request_under_base_url(base_url: str, request_url: str) -> bool:
+    """Whether ``request_url`` is on the origin of ``base_url`` and under its path.
+
+    The path must meet the rules a continuation path meets (see
+    :func:`_path_under_base_url`). A payload-store ref gets the edge headers
+    only then.
+    """
+    if not request_matches_base_url_origin(base_url, request_url):
+        return False
+    path = urlsplit(urljoin(f"{base_url.rstrip('/')}/", request_url)).path
+    return _path_under_base_url(base_url, path or "/") is not None
+
+
+def split_base_url_credentials(base_url: str) -> tuple[str, tuple[str, str] | None]:
+    """``base_url`` without its userinfo, and that userinfo as a decoded login and password.
+
+    The async client sends each request to a URL without the userinfo, and the
+    userinfo as Basic auth, as aiohttp did with it in the URL. An error that
+    quotes a request URL then cannot carry it.
+    """
+    parts = urlsplit(base_url)
+    if parts.username is None:
+        return base_url, None
+    netloc = parts.netloc.rpartition("@")[2]
+    return urlunsplit(parts._replace(netloc=netloc)), (unquote(parts.username), unquote(parts.password or ""))
+
+
 def validate_base_url(base_url: str) -> None:
     """Reject a malformed ``base_url`` at construction.
 
@@ -186,7 +338,9 @@ def validate_base_url(base_url: str) -> None:
     A hostless URL such as ``"http:///v1"`` parses with a valid scheme but an
     empty host, which cannot be connected to; reject it here too. A textual or
     out-of-range port (``"http://host:notaport"``, ``"http://host:99999"``)
-    likewise fails here rather than at request time.
+    likewise fails here rather than at request time. A URL with a query or a
+    fragment is refused too, without showing either: neither client can send
+    a query, and the async client would put its request path in a fragment.
     """
     shown = url_origin_for_message(base_url)
     msg = (
@@ -203,6 +357,34 @@ def validate_base_url(base_url: str) -> None:
         raise ValueError(msg) from None
     if parts.scheme not in {"http", "https"} or not parts.hostname or _has_at_after_host(parts):
         raise ValueError(msg)
+    # httpx would send the query in place of each request's path, and aiohttp
+    # drops it or refuses the URL, so a token in it would never reach the
+    # server. The message names only the origin.
+    if "?" in base_url or "#" in base_url:
+        raise ValueError(
+            "base_url must not have a query or a fragment, "
+            f"got {f'{shown!r}' if shown else 'a value that is not shown'}"
+        )
+
+
+def validate_base_url_credentials(base_url: str, api_key: str | None) -> None:
+    """Refuse userinfo in ``base_url`` together with an API key, or with a ``:`` in its login.
+
+    httpx sends the userinfo as Basic auth in place of the key's Bearer
+    header, and aiohttp refuses the pair at each request. The message names
+    only the origin.
+    """
+    username = urlsplit(base_url).username
+    if username is None:
+        return
+    shown = url_origin_for_message(base_url)
+    shown = f"{shown!r}" if shown else "a value that is not shown"
+    if api_key:
+        raise ValueError(f"base_url must not carry credentials when an API key is set, got {shown}")
+    # Basic auth ends the login at the first ":". httpx would send the rest as
+    # part of the password, and aiohttp refuses it at the first request.
+    if ":" in unquote(username):
+        raise ValueError(f"base_url userinfo must not have a ':' in its login, got {shown}")
 
 
 SIE_BASE_URL_ENV = "SIE_BASE_URL"
@@ -313,19 +495,30 @@ def modal_continuation_path(base_url: str, response: _HttpResponse) -> str | Non
     ``Location`` identifies the *same in-flight request*. Following that
     result URL with GET consumes the original response; it does not replay the
     non-idempotent POST. Only the documented attempt-token shape on the exact
-    configured origin is accepted so SDK credentials can never cross an
-    origin boundary.
+    configured origin, under the base URL's own path, is accepted so SDK
+    credentials can never cross an origin boundary. The path returned is
+    relative to the base URL. A relative ``Location`` is read against the
+    base URL as written, so an empty segment of its path is kept.
     """
     if response.status_code != 303:
         return None
     location = _header_value(response.headers, "Location")
     if not isinstance(location, str) or not location or len(location) > 8192:
         return None
-    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in location):
+    # aiohttp keeps a header byte that is not UTF-8 as a surrogate, which no
+    # URL can carry.
+    if any(ord(char) < 0x20 or ord(char) == 0x7F or 0xD800 <= ord(char) <= 0xDFFF for char in location):
         return None
 
     try:
-        resolved = urljoin(f"{base_url.rstrip('/')}/", location)
+        reference = urlsplit(location)
+        if reference.scheme or reference.netloc or location.startswith("/"):
+            resolved = urljoin(f"{base_url.rstrip('/')}/", location)
+        else:
+            # urljoin drops an empty segment of the base URL's own path, so a
+            # relative reference is joined to it as written. A dot segment
+            # in it is then refused with the rest of the path checks.
+            resolved = f"{base_url.rstrip('/')}/{location}"
     except ValueError:
         return None
     if not request_matches_base_url_origin(base_url, resolved):
@@ -339,8 +532,77 @@ def modal_continuation_path(base_url: str, response: _HttpResponse) -> str | Non
     if parsed.fragment or len(tokens) != 1 or not tokens[0]:
         return None
 
-    path = parsed.path or "/"
+    path = _path_under_base_url(base_url, parsed.path or "/")
+    if path is None:
+        return None
     return f"{path}?{parsed.query}" if parsed.query else path
+
+
+# The characters a continuation path may hold after one percent-decoding: an
+# RFC 3986 path character other than ``;`` and ``%``, all ASCII.
+_CONTINUATION_PATH_CHARACTERS = frozenset(string.ascii_letters + string.digits + "-._~!$&'()*+,=:@/")
+
+# The characters one quoting of a path leaves as they are, beyond letters,
+# digits and "_.-~": the other RFC 3986 path characters, "/" and "%".
+_QUOTED_PATH_SAFE = "!$&'()*+,;=:@/%"
+_PERCENT_ESCAPE = re.compile("%[0-9A-Fa-f]{2}")
+# The characters an escape names in any URL, so an escape of one is that character.
+_UNRESERVED = frozenset(string.ascii_letters + string.digits + "-._~")
+
+
+def _path_under_base_url(base_url: str, path: str) -> str | None:
+    """``path``, from the origin, as a path relative to ``base_url``, or ``None`` outside it.
+
+    Both clients join the returned path to ``base_url`` (see
+    :func:`join_base_url`). A path outside the base URL's own path is refused.
+    So is one whose part under it, after one percent-decoding, holds a
+    character outside :data:`_CONTINUATION_PATH_CHARACTERS`, such as a
+    backslash, ``;``, ``%`` or any non-ASCII character, or an empty segment or
+    one made only of dots. A server could resolve any of those to somewhere
+    else. One literal trailing slash is allowed on a part that is not empty.
+
+    Both the base URL's path and ``path`` are quoted once before the prefix
+    match, so a literal ``/café`` and an encoded ``/caf%C3%A9`` match each
+    other. The match is made segment by segment, with an escape of a letter,
+    a digit or ``-._~`` read as that character and every other escape in
+    upper case, so ``/team%2Dblue`` matches ``/team-blue`` and ``/caf%c3%a9``
+    matches too. Any other existing escape is kept as it is, so a different
+    prefix, such as ``/a%2Fb`` for ``/a/b``, still never matches. The
+    returned path keeps ``path``'s own escapes.
+
+    Under a base URL without a path, the origin root ``/`` is accepted. A
+    path with a surrogate, which a JSON string or an aiohttp header can
+    carry, cannot be quoted and is refused.
+    """
+    if any(0xD800 <= ord(char) <= 0xDFFF for char in path):
+        return None
+    prefix = _normal_escapes(quote(urlsplit(base_url).path.rstrip("/"), safe=_QUOTED_PATH_SAFE))
+    quoted = quote(path, safe=_QUOTED_PATH_SAFE)
+    # As many segments of ``quoted`` as the prefix has, each with its "/".
+    head = "/".join(quoted.split("/")[: prefix.count("/") + 1])
+    if prefix and _normal_escapes(head) != prefix:
+        return None
+    relative = quoted[len(head) :]
+    if not prefix and relative == "/":
+        return relative
+    # A result URL may end in one literal slash, which moves nothing.
+    decoded = unquote(relative[:-1] if len(relative) > 1 and relative.endswith("/") else relative)
+    segments = decoded.split("/")[1:]
+    if not segments or not all(segment.strip(".") for segment in segments):
+        return None
+    if not set(decoded) <= _CONTINUATION_PATH_CHARACTERS:
+        return None
+    return relative
+
+
+def _normal_escapes(path: str) -> str:
+    """``path`` with each escape of an unreserved character decoded and every other escape in upper case."""
+
+    def normal(match: re.Match[str]) -> str:
+        char = chr(int(match.group(0)[1:], 16))
+        return char if char in _UNRESERVED else match.group(0).upper()
+
+    return _PERCENT_ESCAPE.sub(normal, path)
 
 
 def websocket_matches_base_url_origin(base_url: str, websocket_url: str) -> bool:
@@ -1496,6 +1758,41 @@ def get_error_code(response: _HttpResponse) -> str | None:
         return None
     code = detail.get("code")
     return normalize_error_code(code) if isinstance(code, str) else None
+
+
+def pool_error_message(response: _HttpResponse) -> str:
+    """The message of a pool error reply.
+
+    That is ``detail`` when it is a string, as FastAPI sends it, or its
+    ``message`` when it is an object. Any other JSON body is shown whole, and
+    a body that is not JSON as text.
+    """
+    try:
+        data = response.json()
+    except ValueError:
+        return response.text
+    detail = data.get("detail") if isinstance(data, dict) else None
+    if isinstance(detail, str):
+        return detail
+    if isinstance(detail, dict) and "message" in detail:
+        return str(detail["message"])
+    return str(data)
+
+
+def pool_reply(response: _HttpResponse) -> dict[str, Any] | None:
+    """A pool success reply, or ``None`` when its body is not a JSON object."""
+    try:
+        data = response.json()
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def pool_state(reply: dict[str, Any]) -> str:
+    """The pool state in a success reply, or ``"unknown"`` when it has none."""
+    status = reply.get("status")
+    state = status.get("state") if isinstance(status, dict) else None
+    return "unknown" if state is None else str(state)
 
 
 def get_error_detail(response: _HttpResponse) -> dict[str, Any] | None:

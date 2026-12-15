@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import copy
 import json
 import logging
 import time
@@ -42,7 +43,7 @@ from datetime import datetime, timezone
 from inspect import signature
 from pathlib import Path
 from typing import IO, Any, Literal, cast, overload
-from urllib.parse import quote, urlencode
+from urllib.parse import urlencode, urlsplit
 
 import aiohttp
 from aiohttp.http_exceptions import LineTooLong
@@ -142,6 +143,7 @@ from ._shared import (
     build_estimate_envelope,
     build_recommend_body,
     build_responses_body,
+    check_request_path,
     check_version_skew,
     compute_retry_delay,
     continuation_deadline,
@@ -151,7 +153,9 @@ from ._shared import (
     get_sdk_version,
     handle_error,
     is_transient_connect_error,
+    join_base_url,
     modal_continuation_path,
+    model_path,
     next_stream_retry_delay,
     parse_cost_estimate,
     parse_encode_results,
@@ -161,21 +165,29 @@ from ._shared import (
     parse_score_result,
     parse_terminal_json_object,
     parse_terminal_msgpack_object,
+    path_segment,
+    pool_error_message,
+    pool_renewal_path,
+    pool_reply,
+    pool_state,
     raise_for_accepted_response,
     raise_if_estimate_unroutable,
     raise_if_input_too_long,
     raise_if_model_load_failed,
     read_timeout_message,
     request_matches_base_url_origin,
+    request_under_base_url,
     resolve_api_key,
     resolve_base_url,
     resolve_timeouts,
     safe_label,
+    split_base_url_credentials,
     sse_chunk_error,
     sse_headers,
     transport_failure_message,
     valid_stream_request_id,
     validate_base_url,
+    validate_base_url_credentials,
     validate_batch_result_count,
     validate_encode_traceparent,
     validate_generate_grammar,
@@ -359,6 +371,11 @@ class SIEAsyncClient:
 
     Args:
         base_url: Base URL of the SIE server (e.g., "http://localhost:8080").
+            A path in it is kept: with ``"https://host/sie"`` requests go to
+            ``https://host/sie/v1/...``. A base URL with a query or a fragment
+            is refused. Userinfo in it, as in ``https://user:pass@host``, is
+            sent as Basic auth to that origin. It cannot be combined with an
+            API key, and a login that holds ``:`` is refused.
             When omitted, the ``SIE_BASE_URL`` environment variable is used;
             without it, SIE Serverless (``https://api.superlinked.com``) is
             used when an API key is available (``api_key`` or ``SIE_API_KEY``).
@@ -371,7 +388,10 @@ class SIEAsyncClient:
             ``base_url`` has the same origin as ``SIE_BASE_URL`` (including when
             ``base_url`` itself comes from ``SIE_BASE_URL``), or the SIE
             Serverless origin while ``SIE_BASE_URL`` is unset. Pass ``""`` to send
-            no credential.
+            no API key, which also turns off ``SIE_API_KEY``. Userinfo in
+            ``base_url`` is still sent as Basic auth. With userinfo in
+            ``base_url`` and ``api_key`` omitted, a ``SIE_API_KEY`` that
+            applies to its origin is refused at construction.
         gpu: GPU type for requests (e.g., "l4", "a100-80gb"). Can be overridden per-call.
         options: Options dict for requests. Merged with per-call options (per-call wins).
         pool: Resource pool spec for isolated capacity. Created lazily on first request.
@@ -439,7 +459,15 @@ class SIEAsyncClient:
         api_key = resolve_api_key(api_key, base_url)
         # Normalize base_url (remove trailing slash)
         validate_base_url(base_url)
+        validate_base_url_credentials(base_url, api_key)
+        # The spec is copied before it is checked, and the copy is kept, so a
+        # later change to the caller's dict cannot reach the server.
+        pool = copy.deepcopy(pool)
+        # A spec without a name is refused below, with its own message.
+        if pool is not None and "name" in pool:
+            path_segment(pool["name"], "pool name")
         self._base_url = base_url.rstrip("/")
+        self._request_base_url, self._base_url_auth = split_base_url_credentials(self._base_url)
         self._base_url_headers = copy_base_url_headers(base_url_headers)
         if self._base_url_headers and not base_url_accepts_origin_credentials(self._base_url):
             msg = "base_url_headers require an absolute https base_url without embedded credentials"
@@ -503,13 +531,27 @@ class SIEAsyncClient:
                 keepalive_timeout=90,
                 enable_cleanup_closed=True,
             )
+            # No session base_url: aiohttp before 3.11 refuses one with a path,
+            # and later releases drop that path. Requests are joined by
+            # :meth:`_url` instead.
             self._session = aiohttp.ClientSession(
-                base_url=self._base_url,
                 connector=connector,
+                # UTF-8, as httpx encodes the sync client's Basic auth.
+                auth=aiohttp.BasicAuth(*self._base_url_auth, encoding="utf-8") if self._base_url_auth else None,
                 timeout=aiohttp.ClientTimeout(total=self._timeout, sock_connect=self._connect_timeout),
                 headers=self._headers,
             )
         return self._session
+
+    def _url(self, path: str) -> str:
+        """The URL a request for ``path`` goes to (see :func:`join_base_url`).
+
+        It never holds the base URL's userinfo, which the session sends as
+        Basic auth, and a relative path must pass :func:`check_request_path`.
+        """
+        if not urlsplit(path).scheme:
+            check_request_path(path)
+        return join_base_url(self._request_base_url, path)
 
     def __del__(self) -> None:
         """Warn if the client was not closed explicitly."""
@@ -676,12 +718,12 @@ class SIEAsyncClient:
             kw["timeout"] = aiohttp.ClientTimeout(total=timeout_s)
         kw["allow_redirects"] = False
         if final is None or "timeout" not in kw:
-            async with self._throttle(), self._ensure_session().post(url, **kw) as resp:
+            async with self._throttle(), self._ensure_session().post(self._url(url), **kw) as resp:
                 body = await resp.read()
                 return _AioResponse(resp.status, body, resp.headers)
         async with (
             self._attempt_slot(kw.pop("timeout"), final) as attempt_timeout,
-            self._ensure_session().post(url, timeout=attempt_timeout, **kw) as resp,
+            self._ensure_session().post(self._url(url), timeout=attempt_timeout, **kw) as resp,
         ):
             body = await resp.read()
             return _AioResponse(resp.status, body, resp.headers)
@@ -697,7 +739,7 @@ class SIEAsyncClient:
         if request_headers:
             kw["headers"] = request_headers
         kw["allow_redirects"] = False
-        async with self._throttle(), self._ensure_session().get(url, **kw) as resp:
+        async with self._throttle(), self._ensure_session().get(self._url(url), **kw) as resp:
             body = await resp.read()
             return _AioResponse(resp.status, body, resp.headers)
 
@@ -712,7 +754,7 @@ class SIEAsyncClient:
         if request_headers:
             kw["headers"] = request_headers
         kw["allow_redirects"] = False
-        async with self._throttle(), self._ensure_session().delete(url, **kw) as resp:
+        async with self._throttle(), self._ensure_session().delete(self._url(url), **kw) as resp:
             body = await resp.read()
             return _AioResponse(resp.status, body, resp.headers)
 
@@ -816,7 +858,7 @@ class SIEAsyncClient:
                 if left <= 0:
                     raise continuation_timeout(budget_s, read_s, final_attempt=final_attempt)
                 async with self._ensure_session().get(
-                    path,
+                    self._url(path),
                     headers=self._headers_for_request(path, {"Accept": accept}, traceparent=traceparent),
                     timeout=self._attempt_timeout(left, min(read_s, left)),
                     allow_redirects=False,
@@ -923,18 +965,17 @@ class SIEAsyncClient:
                 raise SIEConnectionError(msg) from e
 
             if response.status_code >= HTTP_CLIENT_ERROR:
-                try:
-                    data = response.json()
-                    error_msg = data.get("detail", {}).get("message", str(data))
-                except (ValueError, KeyError):
-                    error_msg = response.text
+                error_msg = pool_error_message(response)
                 msg = f"Failed to create pool '{safe_label(pool_name)}': {error_msg}"
                 raise PoolError(msg, pool_name=pool_name)
 
             # Pool created successfully
-            data = response.json()
-            state = data.get("status", {}).get("state", "unknown")
-            logger.info("Pool '%s' created with state '%s'", safe_label(pool_name), safe_label(str(state)))
+            data = pool_reply(response)
+            if data is None:
+                msg = f"Failed to create pool '{safe_label(pool_name)}': the reply is not a JSON object"
+                raise PoolError(msg, pool_name=pool_name)
+            state = pool_state(data)
+            logger.info("Pool '%s' created with state '%s'", safe_label(pool_name), safe_label(state))
 
             self._pool_created = True
 
@@ -958,6 +999,9 @@ class SIEAsyncClient:
             return
 
         pool_name = self._pool_spec["name"]
+        renew_path = pool_renewal_path(pool_name)
+        if renew_path is None:
+            return
 
         while True:
             try:
@@ -969,7 +1013,7 @@ class SIEAsyncClient:
             for attempt in range(_LEASE_RENEWAL_MAX_RETRIES):
                 try:
                     response = await self._post(
-                        f"/v1/pools/{pool_name}/renew",
+                        renew_path,
                         headers={"Accept": JSON_CONTENT_TYPE},
                     )
                     if response.status_code >= HTTP_CLIENT_ERROR:
@@ -1075,6 +1119,7 @@ class SIEAsyncClient:
             SIEConnectionError: If unable to connect to the server.
         """
         self._reset_retry_count()
+        path_segment(name, "pool name")
         if minimum_worker_count is not None and minimum_worker_count < 0:
             msg = "minimum_worker_count must be >= 0"
             raise ValueError(msg)
@@ -1124,65 +1169,49 @@ class SIEAsyncClient:
             request_body["pinned_models"] = pinned_models
 
         try:
-            response = await self._post(
-                "/v1/pools",
-                json_data=request_body,
-                headers={"Content-Type": JSON_CONTENT_TYPE, "Accept": JSON_CONTENT_TYPE},
-            )
-        except (aiohttp.ClientError, OSError) as e:
-            msg = transport_failure_message(
-                e,
-                "POST",
-                self._base_url,
-                "/v1/pools",
-                summary=f"Failed to create pool '{safe_label(name)}': connection error",
-            )
-            error = SIEConnectionError(msg)
+            try:
+                response = await self._post(
+                    "/v1/pools",
+                    json_data=request_body,
+                    headers={"Content-Type": JSON_CONTENT_TYPE, "Accept": JSON_CONTENT_TYPE},
+                )
+            except (aiohttp.ClientError, OSError) as e:
+                msg = transport_failure_message(
+                    e,
+                    "POST",
+                    self._base_url,
+                    "/v1/pools",
+                    summary=f"Failed to create pool '{safe_label(name)}': connection error",
+                )
+                raise SIEConnectionError(msg) from e
+
+            if response.status_code >= HTTP_CLIENT_ERROR:
+                msg = f"Failed to create pool '{safe_label(name)}': {pool_error_message(response)}"
+                raise PoolError(msg, pool_name=name)
+
+            data = pool_reply(response)
+            if data is None:
+                msg = f"Failed to create pool '{safe_label(name)}': the reply is not a JSON object"
+                raise PoolError(msg, pool_name=name)
+            state = pool_state(data)
+            logger.info("Pool '%s' created/updated with state '%s'", safe_label(name), safe_label(state))
+
+            # Start lease renewal task for this pool if this client is not
+            # already tracking it. Repeated create_pool calls intentionally still
+            # POST so callers can update gpus/gpu_caps on the gateway.
             if reserved_slot and creation is not None:
-                async with self._pools_lock:
-                    if self._pools.get(name) is creation:
-                        self._pools.pop(name, None)
-                _fail_pool_creation(creation.future, error)
-            raise error from e
-        except asyncio.CancelledError as e:
+                await self._start_pool_lease_renewal(name, creation)
+        except BaseException as e:
+            # Once the slot is reserved, any error, cancellation included,
+            # clears it and fails the callers waiting on it, so none of them
+            # and no later create_pool or delete_pool waits forever.
             if reserved_slot and creation is not None:
                 async with self._pools_lock:
                     if self._pools.get(name) is creation:
                         self._pools.pop(name, None)
                 _fail_pool_creation(creation.future, e)
             raise
-
-        if response.status_code >= HTTP_CLIENT_ERROR:
-            try:
-                data = response.json()
-                error_msg = data.get("detail", {}).get("message", str(data))
-            except (ValueError, KeyError):
-                error_msg = response.text
-            msg = f"Failed to create pool '{safe_label(name)}': {error_msg}"
-            error = PoolError(msg, pool_name=name)
-            if reserved_slot and creation is not None:
-                async with self._pools_lock:
-                    if self._pools.get(name) is creation:
-                        self._pools.pop(name, None)
-                _fail_pool_creation(creation.future, error)
-            raise error
-
-        data = response.json()
-        state = data.get("status", {}).get("state", "unknown")
-        logger.info("Pool '%s' created/updated with state '%s'", safe_label(name), safe_label(str(state)))
-
-        # Start lease renewal task for this pool if this client is not
-        # already tracking it. Repeated create_pool calls intentionally still
-        # POST so callers can update gpus/gpu_caps on the gateway.
         if reserved_slot and creation is not None:
-            try:
-                await self._start_pool_lease_renewal(name, creation)
-            except asyncio.CancelledError as e:
-                async with self._pools_lock:
-                    if self._pools.get(name) is creation:
-                        self._pools.pop(name, None)
-                _fail_pool_creation(creation.future, e)
-                raise
             _complete_pool_creation(creation.future)
 
     async def _start_pool_lease_renewal(self, pool_name: str, creation: _PoolCreationInFlight) -> None:
@@ -1200,6 +1229,9 @@ class SIEAsyncClient:
 
     async def _pool_lease_renewal_loop(self, pool_name: str) -> None:
         """Async task loop to renew pool lease."""
+        renew_path = pool_renewal_path(pool_name)
+        if renew_path is None:
+            return
         while True:
             try:
                 await asyncio.sleep(DEFAULT_LEASE_RENEWAL_INTERVAL_S)
@@ -1210,7 +1242,7 @@ class SIEAsyncClient:
             for attempt in range(_LEASE_RENEWAL_MAX_RETRIES):
                 try:
                     response = await self._post(
-                        f"/v1/pools/{pool_name}/renew",
+                        renew_path,
                         headers={"Accept": JSON_CONTENT_TYPE},
                     )
                     if response.status_code >= HTTP_CLIENT_ERROR:
@@ -1269,7 +1301,7 @@ class SIEAsyncClient:
 
         try:
             response = await self._get(
-                f"/v1/pools/{pool_name}",
+                f"/v1/pools/{path_segment(pool_name, 'pool name')}",
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
         except (aiohttp.ClientError, OSError) as e:
@@ -1286,21 +1318,14 @@ class SIEAsyncClient:
             return None
 
         if response.status_code >= HTTP_CLIENT_ERROR:
-            try:
-                data = response.json()
-                detail = data.get("detail", {})
-                if isinstance(detail, str):
-                    error_msg = detail
-                elif isinstance(detail, dict):
-                    error_msg = detail.get("message", str(data))
-                else:
-                    error_msg = str(data)
-            except (ValueError, KeyError):
-                error_msg = response.text
+            error_msg = pool_error_message(response)
             msg = f"Failed to get pool '{safe_label(pool_name)}': {error_msg}"
             raise PoolError(msg, pool_name=pool_name)
 
-        data = response.json()
+        data = pool_reply(response)
+        if data is None:
+            msg = f"Failed to get pool '{safe_label(pool_name)}': the reply is not a JSON object"
+            raise PoolError(msg, pool_name=pool_name)
         return PoolInfo(
             name=data.get("name", pool_name),
             spec=data.get("spec", {}),
@@ -1355,7 +1380,7 @@ class SIEAsyncClient:
 
         try:
             response = await self._delete(
-                f"/v1/pools/{pool_name}",
+                f"/v1/pools/{path_segment(pool_name, 'pool name')}",
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
         except (aiohttp.ClientError, OSError) as e:
@@ -1374,11 +1399,7 @@ class SIEAsyncClient:
             return False
 
         if response.status_code >= HTTP_CLIENT_ERROR:
-            try:
-                data = response.json()
-                error_msg = data.get("detail", {}).get("message", str(data))
-            except (ValueError, KeyError):
-                error_msg = response.text
+            error_msg = pool_error_message(response)
             msg = f"Failed to delete pool '{safe_label(pool_name)}': {error_msg}"
             raise PoolError(msg, pool_name=pool_name)
 
@@ -1473,6 +1494,8 @@ class SIEAsyncClient:
         request_body: dict[str, Any] = {"items": items_for_wire}
 
         # Resolve defaults and pool
+        # The model is checked before a legacy pool can be created for it.
+        request_path = f"/v1/encode/{model_path(model)}"
         pool_name, resolved_gpu = await self._resolve_pool_and_gpu(gpu)
         resolved_options = self._resolve_options(options)
 
@@ -1528,7 +1551,7 @@ class SIEAsyncClient:
 
             try:
                 response = await self._post(
-                    f"/v1/encode/{model}",
+                    request_path,
                     data=body,
                     headers=headers,
                     client_timeout=request_timeout,
@@ -1814,7 +1837,7 @@ class SIEAsyncClient:
         self._reset_retry_count()
         try:
             response = await self._get(
-                f"/v1/models/{model}",
+                f"/v1/models/{model_path(model)}",
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
         except _TIMEOUT_ERRORS as e:
@@ -2057,6 +2080,8 @@ class SIEAsyncClient:
         """
         self._reset_retry_count()
         # Resolve defaults and pool
+        # The model is checked before a legacy pool can be created for it.
+        request_path = f"/v1/score/{model_path(model)}"
         pool_name, resolved_gpu = await self._resolve_pool_and_gpu(gpu)
         resolved_options = self._resolve_options(options)
         query_for_wire, items_for_wire = convert_score_images_for_wire(query, items)
@@ -2103,7 +2128,7 @@ class SIEAsyncClient:
 
             try:
                 response = await self._post(
-                    f"/v1/score/{model}",
+                    request_path,
                     data=body,
                     headers=headers,
                     client_timeout=request_timeout,
@@ -2235,9 +2260,10 @@ class SIEAsyncClient:
         """
         self._reset_retry_count()
         resolved_grammar = validate_generate_grammar(grammar) if grammar is not None else None
-        pool_name, resolved_gpu = await self._resolve_pool_and_gpu(gpu)
-
+        # The model is checked before a legacy pool can be created for it.
         safe_model = model.replace("/", "__")
+        request_path = f"/v1/generate/{model_path(safe_model)}"
+        pool_name, resolved_gpu = await self._resolve_pool_and_gpu(gpu)
 
         resolved_options = self._resolve_options(options)
         request_body = build_generate_body(
@@ -2288,7 +2314,7 @@ class SIEAsyncClient:
                 async with (
                     self._attempt_slot(request_timeout, final) as attempt_timeout,
                     self._ensure_session().post(
-                        f"/v1/generate/{safe_model}",
+                        self._url(request_path),
                         data=body,
                         headers=self._headers_for_request(f"/v1/generate/{safe_model}", headers),
                         timeout=attempt_timeout,
@@ -2452,7 +2478,7 @@ class SIEAsyncClient:
                         self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt), final
                     ) as attempt_timeout,
                     self._ensure_session().post(
-                        "/v1/responses",
+                        self._url("/v1/responses"),
                         data=body,
                         headers=self._headers_for_request("/v1/responses", headers),
                         timeout=attempt_timeout,
@@ -2690,7 +2716,7 @@ class SIEAsyncClient:
                         self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt), final
                     ) as attempt_timeout,
                     self._ensure_session().post(
-                        "/v1/chat/completions",
+                        self._url("/v1/chat/completions"),
                         data=body,
                         headers=self._headers_for_request("/v1/chat/completions", headers),
                         timeout=attempt_timeout,
@@ -2882,8 +2908,10 @@ class SIEAsyncClient:
         """
         self._reset_retry_count()
         resolved_grammar = validate_generate_grammar(grammar) if grammar is not None else None
-        pool_name, resolved_gpu = await self._resolve_pool_and_gpu(gpu)
+        # The model is checked before a legacy pool can be created for it.
         safe_model = model.replace("/", "__")
+        request_path = f"/v1/generate/{model_path(safe_model)}"
+        pool_name, resolved_gpu = await self._resolve_pool_and_gpu(gpu)
         resolved_options = self._resolve_options(options)
         req = build_generate_body(
             prompt,
@@ -2911,7 +2939,7 @@ class SIEAsyncClient:
         headers = sse_headers(resolved_gpu, pool_name)
         async with contextlib.aclosing(
             self._stream_sse_chunks(
-                f"/v1/generate/{safe_model}",
+                request_path,
                 body,
                 headers,
                 model=model,
@@ -2965,7 +2993,7 @@ class SIEAsyncClient:
                 async with (
                     self._throttle(),
                     self._ensure_session().post(
-                        url,
+                        self._url(url),
                         data=body,
                         headers=self._headers_for_request(url, headers),
                         # No ``total`` timeout: it would cover the entire SSE
@@ -3172,6 +3200,8 @@ class SIEAsyncClient:
         request_body: dict[str, Any] = {"items": items_for_wire}
 
         # Resolve defaults and pool
+        # The model is checked before a legacy pool can be created for it.
+        request_path = f"/v1/extract/{model_path(model)}"
         pool_name, resolved_gpu = await self._resolve_pool_and_gpu(gpu)
         resolved_options = self._resolve_options(options)
 
@@ -3220,7 +3250,7 @@ class SIEAsyncClient:
 
             try:
                 response = await self._post(
-                    f"/v1/extract/{model}",
+                    request_path,
                     data=body,
                     headers=headers,
                     client_timeout=request_timeout,
@@ -3433,7 +3463,7 @@ class _AsyncJobs(_AsyncNamespace):
     async def get(self, job_id: str) -> JobStatus:
         """Async ``jobs.get``."""
         self._c._reset_retry_count()
-        return await self._request_json("GET", f"/v1/jobs/{quote(job_id, safe='')}")
+        return await self._request_json("GET", f"/v1/jobs/{path_segment(job_id, 'job id')}")
 
     async def list(self) -> Sequence[JobStatus]:
         """Async ``jobs.list``."""
@@ -3446,7 +3476,7 @@ class _AsyncJobs(_AsyncNamespace):
     async def cancel(self, job_id: str) -> JobStatus:
         """Async ``jobs.cancel``."""
         self._c._reset_retry_count()
-        return await self._request_json("POST", f"/v1/jobs/{quote(job_id, safe='')}/cancel")
+        return await self._request_json("POST", f"/v1/jobs/{path_segment(job_id, 'job id')}/cancel")
 
     async def results(self, job_id: str) -> JobResults:
         """Async ``jobs.results`` — read + decode a terminal job's chunk refs.
@@ -3560,8 +3590,9 @@ class _AsyncJobs(_AsyncNamespace):
         The server chooses the ref, so any other value is refused: a path would
         make the client open a local file of the server's choosing. Refs are
         fetched without the client's ``Authorization`` header.
-        An exact gateway-origin capability ref receives the configured edge
-        headers (for example Modal proxy auth); external refs remain bare. Ref
+        A capability ref on the exact gateway origin and under the base URL's
+        path receives the configured edge headers (for example Modal proxy
+        auth); any other ref remains bare. Ref
         redirects are never followed, so neither credential can reach a redirect
         target.
         """
@@ -3570,7 +3601,7 @@ class _AsyncJobs(_AsyncNamespace):
             raise RequestError(msg, code="bad_ref", status_code=400)
         timeout = aiohttp.ClientTimeout(total=self._c._timeout)
         headers = {"Accept": "application/octet-stream"}
-        if self._c._base_url_headers and request_matches_base_url_origin(self._c._base_url, ref):
+        if self._c._base_url_headers and request_under_base_url(self._c._base_url, ref):
             headers.update(self._c._base_url_headers)
         try:
             async with (
@@ -3643,7 +3674,7 @@ class _AsyncFiles(_AsyncNamespace):
     async def retrieve(self, file_id: str) -> File:
         """Async ``files.retrieve`` (``GET /v1/files/{id}``)."""
         self._c._reset_retry_count()
-        return await self._request_json("GET", f"/v1/files/{file_id}")
+        return await self._request_json("GET", f"/v1/files/{path_segment(file_id, 'file id')}")
 
     async def list(
         self,
@@ -3696,7 +3727,7 @@ class _AsyncFiles(_AsyncNamespace):
         self._c._reset_retry_count()
         try:
             response = await self._c._get(
-                f"/v1/files/{file_id}/content",
+                f"/v1/files/{path_segment(file_id, 'file id')}/content",
                 headers={"Accept": "application/jsonl"},
             )
         except _TIMEOUT_ERRORS as e:
@@ -3716,7 +3747,7 @@ class _AsyncFiles(_AsyncNamespace):
     async def delete(self, file_id: str) -> FileDeleted:
         """Async ``files.delete`` (``DELETE /v1/files/{id}``; additive OpenAI-parity)."""
         self._c._reset_retry_count()
-        return await self._request_json("DELETE", f"/v1/files/{file_id}")
+        return await self._request_json("DELETE", f"/v1/files/{path_segment(file_id, 'file id')}")
 
 
 class _AsyncBatches(_AsyncNamespace):
@@ -3744,7 +3775,7 @@ class _AsyncBatches(_AsyncNamespace):
     async def retrieve(self, batch_id: str) -> Batch:
         """Async ``batches.retrieve`` (``GET /v1/batches/{id}``)."""
         self._c._reset_retry_count()
-        return await self._request_json("GET", f"/v1/batches/{batch_id}")
+        return await self._request_json("GET", f"/v1/batches/{path_segment(batch_id, 'batch id')}")
 
     async def list(self, *, after: str | None = None, limit: int | None = None) -> Sequence[Batch]:
         """List the org's batches while preserving the historical sequence return."""
@@ -3772,4 +3803,4 @@ class _AsyncBatches(_AsyncNamespace):
     async def cancel(self, batch_id: str) -> Batch:
         """Async ``batches.cancel`` (``POST /v1/batches/{id}/cancel``; additive OpenAI-parity)."""
         self._c._reset_retry_count()
-        return await self._request_json("POST", f"/v1/batches/{batch_id}/cancel")
+        return await self._request_json("POST", f"/v1/batches/{path_segment(batch_id, 'batch id')}/cancel")

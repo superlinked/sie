@@ -7,7 +7,7 @@ import msgpack
 import numpy as np
 import pytest
 from sie_sdk import RequestError, ServerError, SIEAsyncClient, SIEConnectionError
-from sie_sdk.client.async_ import _AioResponse
+from sie_sdk.client.async_ import _AioResponse, _PoolCreationInFlight
 from sie_sdk.client.errors import PoolError
 from typing_extensions import Self
 
@@ -38,7 +38,8 @@ class TestSIEAsyncClientInit:
             client._ensure_session()
             mock_session.assert_called_once()
             call_kwargs = mock_session.call_args.kwargs
-            assert call_kwargs["base_url"] == "http://localhost:8080"
+            assert "base_url" not in call_kwargs
+            assert client._url("/v1/models") == "http://localhost:8080/v1/models"
             assert call_kwargs["headers"]["Content-Type"] == "application/msgpack"
             await client.close()
 
@@ -915,6 +916,98 @@ class TestAsyncPoolOperations:
         assert post_calls == 1
         assert all(isinstance(result, SIEConnectionError) for result in results)
         assert "my-pool" not in client._pools
+        await client.close()
+
+    # Any other error in the creating call, such as one from session setup, a
+    # success reply that is not JSON, or one that starts the lease renewal,
+    # still fails the waiting caller and clears the in-flight entry, so a
+    # later call is not left waiting.
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", ["raise", "not_json", "lease_start"])
+    async def test_concurrent_create_pool_propagates_any_inflight_failure(self, failure: str) -> None:
+        release = asyncio.Event()
+
+        async def failing_post(*_args: object, **_kwargs: object) -> _AioResponse:
+            await release.wait()
+            if failure == "raise":
+                raise ValueError("session setup failed")
+            if failure == "lease_start":
+                return _make_json_response({"name": "my-pool", "status": {"state": "active"}})
+            return _AioResponse(200, b"not json", {"content-type": "application/json"})
+
+        async def failing_lease_start(*_args: object) -> None:
+            raise ValueError("lease start failed")
+
+        client = SIEAsyncClient("http://localhost:8080")
+        client._post = failing_post  # type: ignore
+        if failure == "lease_start":
+            client._start_pool_lease_renewal = failing_lease_start  # type: ignore
+
+        first = asyncio.create_task(client.create_pool("my-pool", gpus={"l4": 1}))
+        await asyncio.sleep(0)
+        second = asyncio.create_task(client.create_pool("my-pool", gpus={"l4": 1}))
+        await asyncio.sleep(0)
+        assert not second.done()
+
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(first, second, return_exceptions=True), timeout=5)
+
+        # A success reply that is not JSON is the SDK's PoolError.
+        expected = PoolError if failure == "not_json" else ValueError
+        assert all(isinstance(result, expected) for result in results)
+        assert "my-pool" not in client._pools
+        third = asyncio.create_task(client.create_pool("my-pool", gpus={"l4": 1}))
+        with pytest.raises(expected, match=r"session setup failed|not a JSON object|lease start failed"):
+            await asyncio.wait_for(third, timeout=5)
+        await client.close()
+
+    # An error reply whose detail is a string, as FastAPI sends it, and a
+    # success reply that is not an object each fail both callers with the
+    # SDK's PoolError and clear the entry, so a later create_pool and
+    # delete_pool for the same name complete rather than wait forever.
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("status_code", "body"), [(403, b'{"detail": "x"}'), (200, b"null"), (200, b"[]")])
+    async def test_concurrent_create_pool_settles_on_an_unexpected_reply(self, status_code: int, body: bytes) -> None:
+        release = asyncio.Event()
+        replies = [
+            _AioResponse(status_code, body, {"content-type": "application/json"}),
+            _make_json_response({"name": "my-pool", "status": {"state": "active"}}),
+        ]
+
+        async def post(*_args: object, **_kwargs: object) -> _AioResponse:
+            await release.wait()
+            return replies.pop(0)
+
+        client = SIEAsyncClient("http://localhost:8080")
+        client._post = post  # type: ignore
+        client._delete = AsyncMock(return_value=_make_json_response({}))  # type: ignore
+
+        first = asyncio.create_task(client.create_pool("my-pool", gpus={"l4": 1}))
+        await asyncio.sleep(0)
+        second = asyncio.create_task(client.create_pool("my-pool", gpus={"l4": 1}))
+        await asyncio.sleep(0)
+        assert not second.done()
+
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(first, second, return_exceptions=True), timeout=5)
+
+        assert all(isinstance(result, PoolError) for result in results)
+        assert "my-pool" not in client._pools
+        await asyncio.wait_for(client.create_pool("my-pool", gpus={"l4": 1}), timeout=5)
+        assert await asyncio.wait_for(client.delete_pool("my-pool"), timeout=5) is True
+        assert "my-pool" not in client._pools
+        await client.close()
+
+    # A success reply whose status is not an object only lacks a state to log.
+    @pytest.mark.asyncio
+    async def test_create_pool_with_a_status_that_is_not_an_object_completes(self) -> None:
+        client = SIEAsyncClient("http://localhost:8080")
+        client._post = AsyncMock(return_value=_make_json_response({"status": "active"}))  # type: ignore
+        client._delete = AsyncMock(return_value=_make_json_response({}))  # type: ignore
+
+        await asyncio.wait_for(client.create_pool("my-pool", gpus={"l4": 1}), timeout=5)
+        assert not isinstance(client._pools["my-pool"], _PoolCreationInFlight)
+        assert await asyncio.wait_for(client.delete_pool("my-pool"), timeout=5) is True
         await client.close()
 
     @pytest.mark.asyncio

@@ -32,8 +32,12 @@ from sie_sdk.client.errors import SIEConnectionError, SIEError
 BASE = "http://gateway.test"
 # Stands in for text a transport error can quote, such as a header value.
 ECHOED = "fake-echoed-secret"
-# A base URL with userinfo and a token query: neither may reach a message.
-CREDENTIALED_BASE = "https://u:p@gateway.test/?token=fake-token-value"
+# A base URL with a token in its userinfo, which may not reach a message. It
+# carries no API key: a client refuses userinfo together with one.
+CREDENTIALED_BASE = "https://u:p-fake-token-value@gateway.test/"
+# A URL with userinfo and a token query, for the formatter alone: a client
+# refuses a base URL with a query.
+QUERY_URL = "https://u:p@gateway.test/?token=fake-token-value"
 
 _SITES: dict[str, tuple[str, str, Callable[[SIEClient], Any]]] = {
     "pool_on_first_use": ("POST", "/v1/pools", lambda c: c.encode("m", {"text": "hi"})),
@@ -263,7 +267,8 @@ def test_sync_connect_failure_hides_base_url_credentials(call: str, monkeypatch:
         raise httpx.ConnectError(f"connect failed for {CREDENTIALED_BASE}", request=request)
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", refuse)
-    with SIEClient(CREDENTIALED_BASE, api_key="fake-key") as client:
+    # An explicit empty key keeps SIE_API_KEY from refusing the userinfo.
+    with SIEClient(CREDENTIALED_BASE, api_key="") as client:
         with pytest.raises(SIEConnectionError) as raised:
             if call == "encode":
                 client.encode("m", {"text": "hi"}, wait_for_capacity=False)
@@ -282,7 +287,7 @@ async def test_async_connect_failure_hides_base_url_credentials(call: str, monke
         raise aiohttp.ClientConnectionError(f"connect failed for {CREDENTIALED_BASE}")
 
     monkeypatch.setattr(aiohttp.ClientSession, "_request", refuse)
-    async with SIEAsyncClient(CREDENTIALED_BASE, api_key="fake-key") as client:
+    async with SIEAsyncClient(CREDENTIALED_BASE, api_key="") as client:
         with pytest.raises(SIEConnectionError) as raised:
             if call == "encode":
                 await client.encode("m", {"text": "hi"}, wait_for_capacity=False)
@@ -294,32 +299,44 @@ async def test_async_connect_failure_hides_base_url_credentials(call: str, monke
     assert isinstance(raised.value.__cause__, aiohttp.ClientConnectionError)
 
 
+_REFUSED_POOL_NAME = (
+    "pool name must not be empty, made only of dots, or hold '/', '\\', ';',"
+    " a control character or a non-ASCII character"
+)
+
+
+# A pool name with a control character is refused before anything is sent,
+# and the error does not repeat it.
 def test_sync_control_characters_in_a_pool_name_do_not_reach_the_message() -> None:
+    sent: list[httpx.Request] = []
+
     def refuse(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
         raise httpx.ConnectError("connect failed", request=request)
 
     with httpx.Client(base_url=BASE, transport=httpx.MockTransport(refuse)) as transport:
         client = SIEClient(BASE, http_client=transport)
-        with pytest.raises(SIEError) as raised:
+        with pytest.raises(ValueError, match="pool name must not") as raised:
             client.create_pool("p\r\nforged", {"l4": 1})
-    assert str(raised.value) == (
-        "Failed to create pool 'pforged': connection error (ConnectError) for POST http://gateway.test/v1/pools"
-    )
+    assert str(raised.value) == _REFUSED_POOL_NAME
+    assert sent == []
 
 
 async def test_async_control_characters_in_a_pool_name_do_not_reach_the_message(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def refuse(*_args: object, **_kwargs: object) -> None:
+    sent: list[object] = []
+
+    async def refuse(*args: object, **_kwargs: object) -> None:
+        sent.append(args)
         raise aiohttp.ClientConnectionError("connect failed")
 
     monkeypatch.setattr(aiohttp.ClientSession, "_request", refuse)
     async with SIEAsyncClient(BASE) as client:
-        with pytest.raises(SIEError) as raised:
+        with pytest.raises(ValueError, match="pool name must not") as raised:
             await client.create_pool("p\r\nforged", {"l4": 1})
-    assert str(raised.value) == (
-        "Failed to create pool 'pforged': connection error (ClientConnectionError) for POST http://gateway.test/v1/pools"
-    )
+    assert str(raised.value) == _REFUSED_POOL_NAME
+    assert sent == []
 
 
 _POOL_CREATIONS = ("pool_on_first_use", "create_pool")
@@ -385,11 +402,12 @@ def test_sync_control_characters_in_a_pool_name_do_not_reach_a_log_line(
 
     with httpx.Client(base_url=BASE, transport=httpx.MockTransport(refuse)) as transport:
         client = SIEClient(BASE, http_client=transport)
-        with pytest.raises(SIEError):
+        with pytest.raises(ValueError, match="pool name must not"):
             client.create_pool("p\r\nforged", {"l4": 1})
         monkeypatch.setattr(client._client, "post", renew)
         client._pool_lease_renewal_loop("p\r\nforged", stop)
-    _assert_pool_logs_are_clean(caplog, "Creating/updating pool 'pforged'", "Failed to renew lease for pool 'pforged'")
+    assert not stop.is_set()
+    _assert_pool_logs_are_clean(caplog, "Lease renewal for pool 'pforged' stopped: the pool name cannot be sent")
 
 
 async def test_async_control_characters_in_a_pool_name_do_not_reach_a_log_line(
@@ -411,11 +429,12 @@ async def test_async_control_characters_in_a_pool_name_do_not_reach_a_log_line(
 
     monkeypatch.setattr(aiohttp.ClientSession, "_request", refuse)
     async with SIEAsyncClient(BASE) as client:
-        with pytest.raises(SIEError):
+        with pytest.raises(ValueError, match="pool name must not"):
             await client.create_pool("p\r\nforged", {"l4": 1})
         monkeypatch.setattr(client, "_post", renew)
         await client._pool_lease_renewal_loop("p\r\nforged")
-    _assert_pool_logs_are_clean(caplog, "Creating/updating pool 'pforged'", "Failed to renew lease for pool 'pforged'")
+    assert next(renewals, None) is not None
+    _assert_pool_logs_are_clean(caplog, "Lease renewal for pool 'pforged' stopped: the pool name cannot be sent")
 
 
 _SERVER_STATE = "ready\x1b[2J\u2028\x85forged"
@@ -483,7 +502,7 @@ async def test_a_server_version_reaches_the_skew_warning_without_control_charact
 @pytest.mark.parametrize(
     ("base_url", "path", "expected"),
     [
-        (CREDENTIALED_BASE, "/v1/models/m\x1b[2J", "GET https://gateway.test/v1/models/m[2J"),
+        (QUERY_URL, "/v1/models/m\x1b[2J", "GET https://gateway.test/v1/models/m[2J"),
         (BASE, "/v1/files?purpose=batch", "GET http://gateway.test/v1/files"),
         (BASE, "wss://u:p@other.test:8443/v1/ws?token=x", "GET wss://other.test:8443/v1/ws"),
         (BASE, "wss://[::1]:8443/v1/ws#fragment", "GET wss://[::1]:8443/v1/ws"),
@@ -492,7 +511,7 @@ async def test_a_server_version_reaches_the_skew_warning_without_control_charact
     ],
 )
 def test_the_formatter_keeps_only_type_method_origin_and_path(base_url: str, path: str | None, expected: str) -> None:
-    error = ValueError(f"text that names {CREDENTIALED_BASE}")
+    error = ValueError(f"text that names {QUERY_URL}")
     message = transport_failure_message(error, "GET", base_url, path, summary="Failed", hint="Try again.")
     assert message == f"Failed (ValueError) for {expected}. Try again."
 
