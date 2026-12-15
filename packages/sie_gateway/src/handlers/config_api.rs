@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{Path, Request, State};
-use axum::http::{Extensions, StatusCode};
+use axum::http::{Extensions, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,7 @@ use crate::handlers::proxy::{
 };
 
 use crate::http_error::{code as err_code, json_detail, json_detail_merge};
+use crate::middleware::auth::skips_authentication;
 use crate::server::AppState;
 use crate::state::model_registry::{ModelNotFoundError, ResolveError};
 use crate::types::model::ModelEntry;
@@ -393,6 +394,7 @@ pub struct ResolveRequest {
 )]
 pub async fn resolve_config(
     State(state): State<Arc<AppState>>,
+    uri: Uri,
     Json(req): Json<ResolveRequest>,
 ) -> impl IntoResponse {
     // Apply the same job/friendly-alias expansion the inference path uses
@@ -403,7 +405,24 @@ pub async fn resolve_config(
     let resolved = resolve_model_spec_with_aliases(&state.model_aliases(), &req.model, |m| {
         state.model_registry.resolve_canonical_model_name(m)
     });
-    let outcome = if alias_lora_is_declared(&state, &resolved) {
+    // The admin token sees every model. A request the gateway let through
+    // without authenticating it is judged as an anonymous caller, and a model
+    // hidden from that caller resolves as an id the registry does not hold.
+    let hidden = skips_authentication(&state.config, uri.path())
+        && state
+            .model_access_policy
+            .as_ref()
+            .is_some_and(|policy| !policy.visible(&resolved.model, &Extensions::new()));
+    let resolved = if hidden {
+        resolve_model_spec_with_aliases(&state.model_aliases(), &req.model, |_| None)
+    } else {
+        resolved
+    };
+    let outcome = if hidden {
+        Err(ResolveError::ModelNotFound(ModelNotFoundError {
+            model: resolved.model.clone(),
+        }))
+    } else if alias_lora_is_declared(&state, &resolved) {
         let bundle_override = if resolved.bundle.is_empty() {
             req.bundle.as_deref()
         } else {
@@ -1386,3 +1405,6 @@ mod echo_tests;
 
 #[cfg(test)]
 mod visibility_tests;
+
+#[cfg(test)]
+mod resolve_visibility_tests;
