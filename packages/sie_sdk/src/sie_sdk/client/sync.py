@@ -1438,6 +1438,8 @@ class SIEClient:
         request_body: dict[str, Any] = {"items": items_for_wire}
 
         # Resolve defaults and pool
+        # The model is checked before a legacy pool can be created for it.
+        request_path = f"/v1/encode/{model_path(model)}"
         pool_name, resolved_gpu = self._resolve_pool_and_gpu(gpu)
         resolved_options = self._resolve_options(options)
 
@@ -1493,7 +1495,7 @@ class SIEClient:
 
             try:
                 response = self._client.post(
-                    f"/v1/encode/{model_path(model)}",
+                    request_path,
                     content=body,
                     headers=headers,
                     timeout=request_timeout,
@@ -2320,6 +2322,8 @@ class SIEClient:
         """
         self._reset_retry_count()
         # Resolve defaults and pool
+        # The model is checked before a legacy pool can be created for it.
+        request_path = f"/v1/score/{model_path(model)}"
         pool_name, resolved_gpu = self._resolve_pool_and_gpu(gpu)
         resolved_options = self._resolve_options(options)
         query_for_wire, items_for_wire = convert_score_images_for_wire(query, items)
@@ -2366,7 +2370,7 @@ class SIEClient:
 
             try:
                 response = self._client.post(
-                    f"/v1/score/{model_path(model)}",
+                    request_path,
                     content=body,
                     headers=headers,
                     timeout=request_timeout,
@@ -2589,9 +2593,10 @@ class SIEClient:
         """
         self._reset_retry_count()
         resolved_grammar = validate_generate_grammar(grammar) if grammar is not None else None
-        pool_name, resolved_gpu = self._resolve_pool_and_gpu(gpu)
-
+        # The model is checked before a legacy pool can be created for it.
         safe_model = model.replace("/", "__")
+        request_path = f"/v1/generate/{model_path(safe_model)}"
+        pool_name, resolved_gpu = self._resolve_pool_and_gpu(gpu)
 
         resolved_options = self._resolve_options(options)
         request_body = build_generate_body(
@@ -2637,7 +2642,7 @@ class SIEClient:
 
             try:
                 response = self._client.post(
-                    f"/v1/generate/{model_path(safe_model)}",
+                    request_path,
                     content=body,
                     headers=headers,
                     timeout=request_timeout,
@@ -3304,8 +3309,10 @@ class SIEClient:
         """
         self._reset_retry_count()
         resolved_grammar = validate_generate_grammar(grammar) if grammar is not None else None
-        pool_name, resolved_gpu = self._resolve_pool_and_gpu(gpu)
+        # The model is checked before a legacy pool can be created for it.
         safe_model = model.replace("/", "__")
+        request_path = f"/v1/generate/{model_path(safe_model)}"
+        pool_name, resolved_gpu = self._resolve_pool_and_gpu(gpu)
         resolved_options = self._resolve_options(options)
         req = build_generate_body(
             prompt,
@@ -3332,7 +3339,7 @@ class SIEClient:
         body = json.dumps(req).encode("utf-8")
         headers = sse_headers(resolved_gpu, pool_name)
         yield from self._stream_sse_chunks(
-            f"/v1/generate/{model_path(safe_model)}",
+            request_path,
             body,
             headers,
             model=model,
@@ -3664,6 +3671,8 @@ class SIEClient:
         request_body: dict[str, Any] = {"items": items_for_wire}
 
         # Resolve defaults and pool
+        # The model is checked before a legacy pool can be created for it.
+        request_path = f"/v1/extract/{model_path(model)}"
         pool_name, resolved_gpu = self._resolve_pool_and_gpu(gpu)
         resolved_options = self._resolve_options(options)
 
@@ -3712,7 +3721,7 @@ class SIEClient:
 
             try:
                 response = self._client.post(
-                    f"/v1/extract/{model_path(model)}",
+                    request_path,
                     content=body,
                     headers=headers,
                     timeout=request_timeout,

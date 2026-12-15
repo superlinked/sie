@@ -644,6 +644,38 @@ async def test_async_model_path_a_proxy_could_move_is_refused(recorder: _Recorde
     assert recorder.requests == []
 
 
+# A legacy pool is created on first use only after the model is checked, so a
+# refused model sends nothing, not even the pool.
+_POOL_MODEL_CASES = [(call, "m?x=y") for call in ["encode", "score", "extract", *_GENERATE_CALLS]]
+_LEGACY_POOL = {"name": "p", "gpus": {"l4": 1}}
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+@pytest.mark.parametrize(("call", "model"), _POOL_MODEL_CASES)
+def test_sync_refused_model_creates_no_legacy_pool(recorder: _Recorder, call: str, model: str) -> None:
+    with (
+        SIEClient(f"{recorder.origin}/prefix", pool=_LEGACY_POOL) as client,
+        pytest.raises(ValueError, match="segment"),
+    ):
+        result = _model_call(client, call, model)
+        if call == "stream_generate":
+            list(result)
+    assert recorder.requests == []
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+@pytest.mark.parametrize(("call", "model"), _POOL_MODEL_CASES)
+async def test_async_refused_model_creates_no_legacy_pool(recorder: _Recorder, call: str, model: str) -> None:
+    async with SIEAsyncClient(f"{recorder.origin}/prefix", pool=_LEGACY_POOL) as client:
+        with pytest.raises(ValueError, match="segment"):
+            result = _model_call(client, call, model)
+            if call == "stream_generate":
+                [event async for event in result]
+            else:
+                await result
+    assert recorder.requests == []
+
+
 # The async client checks every relative path it joins. A query is not part
 # of the path, and the paths the SDK builds pass.
 @pytest.mark.parametrize(

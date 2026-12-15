@@ -1508,6 +1508,8 @@ class SIEAsyncClient:
         request_body: dict[str, Any] = {"items": items_for_wire}
 
         # Resolve defaults and pool
+        # The model is checked before a legacy pool can be created for it.
+        request_path = f"/v1/encode/{model_path(model)}"
         pool_name, resolved_gpu = await self._resolve_pool_and_gpu(gpu)
         resolved_options = self._resolve_options(options)
 
@@ -1563,7 +1565,7 @@ class SIEAsyncClient:
 
             try:
                 response = await self._post(
-                    f"/v1/encode/{model_path(model)}",
+                    request_path,
                     data=body,
                     headers=headers,
                     client_timeout=request_timeout,
@@ -2092,6 +2094,8 @@ class SIEAsyncClient:
         """
         self._reset_retry_count()
         # Resolve defaults and pool
+        # The model is checked before a legacy pool can be created for it.
+        request_path = f"/v1/score/{model_path(model)}"
         pool_name, resolved_gpu = await self._resolve_pool_and_gpu(gpu)
         resolved_options = self._resolve_options(options)
         query_for_wire, items_for_wire = convert_score_images_for_wire(query, items)
@@ -2138,7 +2142,7 @@ class SIEAsyncClient:
 
             try:
                 response = await self._post(
-                    f"/v1/score/{model_path(model)}",
+                    request_path,
                     data=body,
                     headers=headers,
                     client_timeout=request_timeout,
@@ -2270,9 +2274,10 @@ class SIEAsyncClient:
         """
         self._reset_retry_count()
         resolved_grammar = validate_generate_grammar(grammar) if grammar is not None else None
-        pool_name, resolved_gpu = await self._resolve_pool_and_gpu(gpu)
-
+        # The model is checked before a legacy pool can be created for it.
         safe_model = model.replace("/", "__")
+        request_path = f"/v1/generate/{model_path(safe_model)}"
+        pool_name, resolved_gpu = await self._resolve_pool_and_gpu(gpu)
 
         resolved_options = self._resolve_options(options)
         request_body = build_generate_body(
@@ -2323,7 +2328,7 @@ class SIEAsyncClient:
                 async with (
                     self._attempt_slot(request_timeout, final) as attempt_timeout,
                     self._ensure_session().post(
-                        self._url(f"/v1/generate/{model_path(safe_model)}"),
+                        self._url(request_path),
                         data=body,
                         headers=self._headers_for_request(f"/v1/generate/{safe_model}", headers),
                         timeout=attempt_timeout,
@@ -2917,8 +2922,10 @@ class SIEAsyncClient:
         """
         self._reset_retry_count()
         resolved_grammar = validate_generate_grammar(grammar) if grammar is not None else None
-        pool_name, resolved_gpu = await self._resolve_pool_and_gpu(gpu)
+        # The model is checked before a legacy pool can be created for it.
         safe_model = model.replace("/", "__")
+        request_path = f"/v1/generate/{model_path(safe_model)}"
+        pool_name, resolved_gpu = await self._resolve_pool_and_gpu(gpu)
         resolved_options = self._resolve_options(options)
         req = build_generate_body(
             prompt,
@@ -2946,7 +2953,7 @@ class SIEAsyncClient:
         headers = sse_headers(resolved_gpu, pool_name)
         async with contextlib.aclosing(
             self._stream_sse_chunks(
-                f"/v1/generate/{model_path(safe_model)}",
+                request_path,
                 body,
                 headers,
                 model=model,
@@ -3207,6 +3214,8 @@ class SIEAsyncClient:
         request_body: dict[str, Any] = {"items": items_for_wire}
 
         # Resolve defaults and pool
+        # The model is checked before a legacy pool can be created for it.
+        request_path = f"/v1/extract/{model_path(model)}"
         pool_name, resolved_gpu = await self._resolve_pool_and_gpu(gpu)
         resolved_options = self._resolve_options(options)
 
@@ -3255,7 +3264,7 @@ class SIEAsyncClient:
 
             try:
                 response = await self._post(
-                    f"/v1/extract/{model_path(model)}",
+                    request_path,
                     data=body,
                     headers=headers,
                     client_timeout=request_timeout,
