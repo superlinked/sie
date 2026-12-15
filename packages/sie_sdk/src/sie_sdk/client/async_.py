@@ -139,6 +139,7 @@ from ._shared import (
     attach_request_metadata,
     attempt_timeout_cap,
     base_url_accepts_origin_credentials,
+    basic_auth_header,
     build_chat_body,
     build_estimate_envelope,
     build_recommend_body,
@@ -1887,23 +1888,28 @@ class SIEAsyncClient:
         return "worker"
 
     def _ws_url(self, path: str) -> str:
-        """Build websocket URL from base_url."""
-        if self._base_url.startswith("https://"):
+        """Build websocket URL from base_url, without its userinfo, which is sent as a header."""
+        base_url = split_base_url_credentials(self._base_url)[0]
+        if base_url.startswith("https://"):
             scheme = "wss://"
-            rest = self._base_url[len("https://") :]
-        elif self._base_url.startswith("http://"):
+            rest = base_url[len("https://") :]
+        elif base_url.startswith("http://"):
             scheme = "ws://"
-            rest = self._base_url[len("http://") :]
+            rest = base_url[len("http://") :]
         else:
             scheme = "ws://"
-            rest = self._base_url
+            rest = base_url
         return f"{scheme}{rest}{path}"
 
     def _websocket_headers(self, websocket_url: str) -> dict[str, str]:
         """Build edge-confined headers for one WebSocket handshake."""
         headers: dict[str, str] = {}
+        request_base_url, credentials = split_base_url_credentials(self._base_url)
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
+        elif credentials is not None and websocket_matches_base_url_origin(request_base_url, websocket_url):
+            # Userinfo in the base URL, which is kept out of the WebSocket URL.
+            headers["Authorization"] = basic_auth_header(credentials)
         if self._base_url_headers and websocket_matches_base_url_origin(self._base_url, websocket_url):
             headers.update(self._base_url_headers)
         return headers

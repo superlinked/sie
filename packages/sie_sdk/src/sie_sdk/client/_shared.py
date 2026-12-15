@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import errno
 import logging
 import math
@@ -357,6 +358,12 @@ def split_base_url_credentials(base_url: str) -> tuple[str, tuple[str, str] | No
         return base_url, None
     netloc = parts.netloc.rpartition("@")[2]
     return urlunsplit(parts._replace(netloc=netloc)), (unquote(parts.username), unquote(parts.password or ""))
+
+
+def basic_auth_header(credentials: tuple[str, str]) -> str:
+    """The ``Authorization`` value for a login and password, encoded as UTF-8 as httpx encodes it."""
+    login, password = credentials
+    return "Basic " + base64.b64encode(f"{login}:{password}".encode()).decode("ascii")
 
 
 def validate_base_url(base_url: str) -> None:
