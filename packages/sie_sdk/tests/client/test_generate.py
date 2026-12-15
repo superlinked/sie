@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import traceback
 from types import MappingProxyType
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -497,6 +497,7 @@ class TestSyncGenerate:
             "/v1/generate/m?__modal_attempt_token=opaque",
             headers={"Accept": "application/json"},
             timeout=httpx.Timeout(150.0, connect=10.0),
+            extensions={"sie_response_deadline": (ANY, True)},
         )
         assert client.last_retry_count == 0
 

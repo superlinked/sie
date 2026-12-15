@@ -1,4 +1,4 @@
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import httpx
 import numpy as np
@@ -107,6 +107,7 @@ def test_sync_terminal_operation_consumes_same_origin_modal_continuation(operati
         path,
         headers={"Accept": "application/msgpack"},
         timeout=httpx.Timeout(150.0, connect=10.0),
+        extensions={"sie_response_deadline": (ANY, True)},
     )
 
 

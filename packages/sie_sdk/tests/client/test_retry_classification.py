@@ -76,6 +76,9 @@ class _Reply:
     body: bytes = b""
     headers: dict[str, str] = field(default_factory=dict)
     delay_s: float = 0.0
+    # (seconds, callback): send the body one byte at a time, waiting this long
+    # and calling the callback before each byte.
+    trickle: tuple[float, Callable[[], None]] | None = None
 
 
 class _StubServer:
@@ -109,7 +112,17 @@ class _StubServer:
                         self.send_header(name, value)
                     self.send_header("Content-Length", str(len(reply.body)))
                     self.end_headers()
-                    self.wfile.write(reply.body)
+                    if reply.trickle is None:
+                        self.wfile.write(reply.body)
+                    else:
+                        interval_s, before_byte = reply.trickle
+                        self.wfile.flush()
+                        for byte in reply.body:
+                            if stub._release.wait(interval_s):
+                                return
+                            before_byte()
+                            self.wfile.write(bytes([byte]))
+                            self.wfile.flush()
                 except OSError:
                     self.close_connection = True
 
@@ -2216,3 +2229,53 @@ def test_sync_final_post_waits_for_a_pooled_connection_only_as_long_as_connectin
         client.close()
     assert stub.methods == ["POST", "GET"]
     assert waited < 2.0
+
+
+def _trickled(reply: _Reply, clock: _BudgetClock) -> _Reply:
+    """``reply`` sent a byte every 0.25 s, just inside the read timeout, while 0.3 s pass on the budget clock."""
+    return replace(reply, trickle=(0.25, lambda: clock.sleep(_SHORT_READ_S)))
+
+
+# A result fetched after the budget cannot be held open by a server that sends
+# a byte at a time, each just inside the read timeout. The fetch stops at the
+# deadline, one read timeout after the 303, and raises ProvisioningError.
+def test_sync_trickled_result_stops_at_the_deadline(stub: _StubServer, budget_clock: _BudgetClock) -> None:
+    stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _CONTINUATION, _trickled(_success("generate"), budget_clock)]
+    started = time.perf_counter()
+    error = _run_sync(stub, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S, read_timeout_s=_SHORT_READ_S)
+    assert type(error) is ProvisioningError
+    assert stub.methods == ["POST", "POST", "GET"]
+    assert time.perf_counter() - started < 2.0
+
+
+async def test_async_trickled_result_stops_at_the_deadline(stub: _StubServer, budget_clock: _BudgetClock) -> None:
+    stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _CONTINUATION, _trickled(_success("generate"), budget_clock)]
+    started = time.perf_counter()
+    error = await _run_async(
+        stub, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S, read_timeout_s=_SHORT_READ_S
+    )
+    assert type(error) is ProvisioningError
+    assert stub.methods == ["POST", "POST", "GET"]
+    assert time.perf_counter() - started < 2.0
+
+
+# The final POST's own answer cannot be trickled past its deadline either. It
+# times out like any other read.
+def test_sync_trickled_final_answer_stops_at_the_deadline(stub: _StubServer, budget_clock: _BudgetClock) -> None:
+    stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _trickled(_success("generate"), budget_clock)]
+    started = time.perf_counter()
+    error = _run_sync(stub, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S, read_timeout_s=_SHORT_READ_S)
+    assert type(error) is SIEConnectionError
+    assert stub.methods == ["POST", "POST"]
+    assert time.perf_counter() - started < 2.0
+
+
+async def test_async_trickled_final_answer_stops_at_the_deadline(stub: _StubServer, budget_clock: _BudgetClock) -> None:
+    stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _trickled(_success("generate"), budget_clock)]
+    started = time.perf_counter()
+    error = await _run_async(
+        stub, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S, read_timeout_s=_SHORT_READ_S
+    )
+    assert type(error) is SIEConnectionError
+    assert stub.methods == ["POST", "POST"]
+    assert time.perf_counter() - started < 2.0

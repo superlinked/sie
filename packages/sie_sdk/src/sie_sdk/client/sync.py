@@ -153,6 +153,7 @@ from ._shared import (
     continuation_timeout,
     convert_score_images_for_wire,
     copy_base_url_headers,
+    final_attempt_deadline,
     get_sdk_version,
     handle_error,
     is_transient_connect_error,
@@ -260,6 +261,70 @@ def _attach_origin_scoped_headers(
         if traceparent is not None:
             request.headers["traceparent"] = traceparent
             request.headers.pop("tracestate", None)
+
+
+# Request extension holding ``(deadline, whole_body)``: the monotonic time by
+# which the response must have arrived, and whether a body that ends after it
+# is refused too. Read by :func:`_read_body_within_deadline`.
+_RESPONSE_DEADLINE = "sie_response_deadline"
+
+
+class _BodyWithinDeadline(httpx.SyncByteStream):
+    """A response body that is read only until a monotonic deadline.
+
+    httpx's read timeout limits each read, so a server that sends a byte just
+    inside it could hold a response open indefinitely. The deadline is checked
+    as each piece arrives and, with ``whole_body``, once the body ends.
+    Passing it raises :class:`httpx.ReadTimeout`.
+    """
+
+    def __init__(
+        self, body: httpx.SyncByteStream, *, deadline: float, whole_body: bool, request: httpx.Request
+    ) -> None:
+        self._body = body
+        self._deadline = deadline
+        self._whole_body = whole_body
+        self._request = request
+
+    def __iter__(self) -> Iterator[bytes]:
+        for chunk in self._body:
+            self._check()
+            yield chunk
+        if self._whole_body:
+            self._check()
+
+    def close(self) -> None:
+        self._body.close()
+
+    def _check(self) -> None:
+        if time.monotonic() >= self._deadline:
+            msg = "The response did not finish before the call's deadline"
+            raise httpx.ReadTimeout(msg, request=self._request)
+
+
+def _read_body_within_deadline(response: httpx.Response) -> None:
+    """Response hook: bound the body of a request that carries a deadline."""
+    bound = response.request.extensions.get(_RESPONSE_DEADLINE)
+    if bound is not None and isinstance(response.stream, httpx.SyncByteStream):
+        deadline, whole_body = bound
+        response.stream = _BodyWithinDeadline(
+            response.stream, deadline=deadline, whole_body=whole_body, request=response.request
+        )
+
+
+def _deadline_options(
+    deadline: float | None, options: Mapping[str, Any] | None = None, *, whole_body: bool = False
+) -> dict[str, Any]:
+    """Request options that make the response hook stop reading at ``deadline``.
+
+    ``whole_body`` also refuses a body that ends after the deadline. A result
+    fetched through a continuation uses it. A final attempt's own answer does
+    not: a redirect in it starts the continuation's own deadline.
+    """
+    merged = dict(options or {})
+    if deadline is not None:
+        merged["extensions"] = {**merged.get("extensions", {}), _RESPONSE_DEADLINE: (deadline, whole_body)}
+    return merged
 
 
 class SIEClient:
@@ -416,7 +481,8 @@ class SIEClient:
                     base_url=self._base_url,
                     headers=self._base_url_headers,
                 )
-            ]
+            ],
+            "response": [_read_body_within_deadline],
         }
         if max_connections is not None:
             client_kwargs["limits"] = httpx.Limits(
@@ -435,6 +501,7 @@ class SIEClient:
             http_client.headers.update(headers)
             http_client.event_hooks["request"].append(partial(_confine_injected_client_origin, base_url=self._base_url))
             http_client.event_hooks["request"].extend(client_kwargs.get("event_hooks", {}).get("request", []))
+            http_client.event_hooks["response"].append(_read_body_within_deadline)
             self._client = http_client
         # Per-thread request evidence lets benchmark callers account for SDK
         # retries without changing normal response payloads.
@@ -501,6 +568,21 @@ class SIEClient:
         # After a capacity wait, waiting for a pooled connection counts as
         # connecting, so it cannot add a read timeout past the budget.
         return httpx.Timeout(read, connect=connect, pool=connect if final_attempt else read)
+
+    def _final_deadline(
+        self,
+        start_time: float,
+        budget_s: float,
+        budget_left: float,
+        read_timeout_s: float | None = None,
+        *,
+        final_attempt: bool,
+    ) -> float | None:
+        """The final attempt's deadline (see :func:`final_attempt_deadline`), else ``None``."""
+        if not final_attempt:
+            return None
+        read_s = read_timeout_s if read_timeout_s is not None else self._timeout
+        return final_attempt_deadline(start_time=start_time, budget_s=budget_s, budget_left=budget_left, read_s=read_s)
 
     def _check_server_version(self, response: httpx.Response) -> None:
         revision = response.headers.get(MODEL_REVISION_HEADER)
@@ -580,7 +662,7 @@ class SIEClient:
                     path,
                     headers={"Accept": accept},
                     timeout=self._attempt_timeout(left, min(read_s, left)),
-                    **request_options,
+                    **_deadline_options(deadline, request_options, whole_body=True),
                 )
             except httpx.TimeoutException as exc:
                 if time.monotonic() >= deadline:
@@ -1386,7 +1468,10 @@ class SIEClient:
                     content=body,
                     headers=headers,
                     timeout=request_timeout,
-                    **request_options,
+                    **_deadline_options(
+                        self._final_deadline(start_time, timeout, remaining, final_attempt=final_attempt),
+                        request_options,
+                    ),
                 )
             except _CONNECT_PHASE_ERRORS as e:
                 if wait_for_capacity and is_transient_connect_error(e):
@@ -2253,7 +2338,13 @@ class SIEClient:
 
             try:
                 response = self._client.post(
-                    f"/v1/score/{model}", content=body, headers=headers, timeout=request_timeout
+                    f"/v1/score/{model}",
+                    content=body,
+                    headers=headers,
+                    timeout=request_timeout,
+                    **_deadline_options(
+                        self._final_deadline(start_time, timeout, remaining, final_attempt=final_attempt)
+                    ),
                 )
             except _CONNECT_PHASE_ERRORS as e:
                 if wait_for_capacity and is_transient_connect_error(e):
@@ -2523,6 +2614,11 @@ class SIEClient:
                     content=body,
                     headers=headers,
                     timeout=request_timeout,
+                    **_deadline_options(
+                        self._final_deadline(
+                            start_time, timeout, remaining, read_timeout_s, final_attempt=final_attempt
+                        )
+                    ),
                 )
             except _CONNECT_PHASE_ERRORS as e:
                 # A connect-phase failure happens *before* the request is
@@ -2744,6 +2840,11 @@ class SIEClient:
                     content=body,
                     headers=headers,
                     timeout=self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt),
+                    **_deadline_options(
+                        self._final_deadline(
+                            start_time, timeout, remaining, read_timeout_s, final_attempt=final_attempt
+                        )
+                    ),
                 )
             except _CONNECT_PHASE_ERRORS as e:
                 if wait_for_capacity and is_transient_connect_error(e):
@@ -2979,6 +3080,11 @@ class SIEClient:
                     content=body,
                     headers=headers,
                     timeout=self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt),
+                    **_deadline_options(
+                        self._final_deadline(
+                            start_time, timeout, remaining, read_timeout_s, final_attempt=final_attempt
+                        )
+                    ),
                 )
             except _CONNECT_PHASE_ERRORS as e:
                 if wait_for_capacity and is_transient_connect_error(e):
@@ -3585,7 +3691,13 @@ class SIEClient:
 
             try:
                 response = self._client.post(
-                    f"/v1/extract/{model}", content=body, headers=headers, timeout=request_timeout
+                    f"/v1/extract/{model}",
+                    content=body,
+                    headers=headers,
+                    timeout=request_timeout,
+                    **_deadline_options(
+                        self._final_deadline(start_time, timeout, remaining, final_attempt=final_attempt)
+                    ),
                 )
             except _CONNECT_PHASE_ERRORS as e:
                 if wait_for_capacity and is_transient_connect_error(e):

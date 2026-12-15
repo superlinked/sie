@@ -473,12 +473,15 @@ budget. The server sends that redirect at about the default read timeout, so
 the result still has a full read timeout to arrive, and further redirects do
 not move the deadline. The time a call runs past `provision_timeout_s` is
 then bounded by about two read timeouts: one for the request and one for its
-result. That bound leaves out any wait for a concurrency slot
-(`max_concurrency`) or a pooled connection (`max_connections`). In the sync
-client the read timeout limits each read, not a whole response. If the
-deadline runs out, between fetches or during one, the SDK raises
-`ProvisioningError`. A result fetched this way answers a request the
-server accepted. For `generate`, `responses` and `chat_completions` an error
+result. The final attempt waits for a concurrency slot (`max_concurrency`)
+only within its own read timeout, and in the sync client it waits for a pooled
+connection (`max_connections`) no longer than the connect timeout. A server
+that sends a response a little at a time cannot keep it open indefinitely.
+The async client limits the whole response to the deadline. The sync client
+stops at the first piece that arrives after it, so a single read already
+under way can end up to one read timeout late. If the deadline runs out,
+between fetches or during one, the SDK raises `ProvisioningError`. A result
+fetched this way answers a request the server accepted. For `generate`, `responses` and `chat_completions` an error
 in it is raised and the request is never sent again. `encode`, `score` and
 `extract` are idempotent, so their usual retry rules apply to it.
 
