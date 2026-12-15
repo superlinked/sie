@@ -447,6 +447,21 @@ async def test_async_create_pool_refuses_a_name_renewal_could_not_send(recorder:
     assert recorder.requests == []
 
 
+# The legacy pool= spec is refused at construction, the way create_pool is.
+@pytest.mark.parametrize("name", _HOSTILE_POOL_NAMES)
+def test_sync_constructor_refuses_a_legacy_pool_name_renewal_could_not_send(recorder: _Recorder, name: str) -> None:
+    with pytest.raises(ValueError, match="pool name must not"):
+        SIEClient(f"{recorder.origin}/prefix", pool={"name": name, "gpus": {"l4": 1}})
+    assert recorder.requests == []
+
+
+@pytest.mark.parametrize("name", _HOSTILE_POOL_NAMES)
+def test_async_constructor_refuses_a_legacy_pool_name_renewal_could_not_send(recorder: _Recorder, name: str) -> None:
+    with pytest.raises(ValueError, match="pool name must not"):
+        SIEAsyncClient(f"{recorder.origin}/prefix", pool={"name": name, "gpus": {"l4": 1}})
+    assert recorder.requests == []
+
+
 # A lease renewal for such a name, as from a legacy pool spec, logs once and
 # stops at once, rather than dying without a message on its first renewal.
 def _assert_renewal_stopped(caplog: pytest.LogCaptureFixture) -> None:

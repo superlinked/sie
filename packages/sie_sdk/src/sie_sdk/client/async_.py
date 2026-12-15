@@ -450,6 +450,8 @@ class SIEAsyncClient:
         # Normalize base_url (remove trailing slash)
         validate_base_url(base_url)
         validate_base_url_credentials(base_url, api_key)
+        if pool is not None:
+            path_segment(pool["name"], "pool name")
         self._base_url = base_url.rstrip("/")
         self._request_base_url, self._base_url_auth = split_base_url_credentials(self._base_url)
         self._base_url_headers = copy_base_url_headers(base_url_headers)
