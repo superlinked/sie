@@ -1771,11 +1771,11 @@ def pool_error_message(response: _HttpResponse) -> str:
 
     That is ``detail`` when it is a string, as FastAPI sends it, or its
     ``message`` when it is an object. Any other JSON body is shown whole, and
-    a body that is not JSON as text.
+    a body that is not JSON, or nested too deeply to decode, as text.
     """
     try:
         data = response.json()
-    except ValueError:
+    except (ValueError, RecursionError):
         return response.text
     detail = data.get("detail") if isinstance(data, dict) else None
     if isinstance(detail, str):
@@ -1786,10 +1786,10 @@ def pool_error_message(response: _HttpResponse) -> str:
 
 
 def pool_reply(response: _HttpResponse) -> dict[str, Any] | None:
-    """A pool success reply, or ``None`` when its body is not a JSON object."""
+    """A pool success reply, or ``None`` when its body is not a JSON object or is nested too deeply to decode."""
     try:
         data = response.json()
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 

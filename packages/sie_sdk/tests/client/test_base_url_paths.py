@@ -1015,7 +1015,9 @@ async def test_async_legacy_pool_spec_is_copied_at_construction(recorder: _Recor
 # raises PoolError, and one whose status is not an object only lacks a state.
 _POOL_VERBS = {"create": "create", "legacy": "create", "get": "get", "delete": "delete"}
 _POOL_ERROR_REPLIES = [(403, b'{"detail": "x"}', "x"), (409, b"[]", "[]")]
-_POOL_REPLIES_NOT_AN_OBJECT = [b"null", b"[]", b"not json"]
+# JSON nested too deeply to decode raises RecursionError, not ValueError.
+_DEEP_JSON = b"[" * 100_000 + b"]" * 100_000
+_POOL_REPLIES_NOT_AN_OBJECT = [b"null", b"[]", b"not json", pytest.param(_DEEP_JSON, id="deep")]
 
 
 def _sync_pool_call(origin: str, operation: str) -> None:
@@ -1066,6 +1068,22 @@ async def test_async_pool_error_reply_raises_pool_error(
     with pytest.raises(PoolError) as error:
         await asyncio.wait_for(_async_pool_call(recorder.origin, operation), timeout=5)
     assert str(error.value) == f"Failed to {_POOL_VERBS[operation]} pool 'p': {shown}"
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+@pytest.mark.parametrize("operation", list(_POOL_VERBS))
+def test_sync_pool_error_reply_nested_too_deeply_raises_pool_error(recorder: _Recorder, operation: str) -> None:
+    recorder.replies = [(400, _DEEP_JSON, _JSON)]
+    with pytest.raises(PoolError, match=rf"^Failed to {_POOL_VERBS[operation]} pool 'p': \[\[\["):
+        _sync_pool_call(recorder.origin, operation)
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+@pytest.mark.parametrize("operation", list(_POOL_VERBS))
+async def test_async_pool_error_reply_nested_too_deeply_raises_pool_error(recorder: _Recorder, operation: str) -> None:
+    recorder.replies = [(400, _DEEP_JSON, _JSON)]
+    with pytest.raises(PoolError, match=rf"^Failed to {_POOL_VERBS[operation]} pool 'p': \[\[\["):
+        await asyncio.wait_for(_async_pool_call(recorder.origin, operation), timeout=5)
 
 
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")
