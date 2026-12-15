@@ -124,7 +124,7 @@ async def test_async_transport_error_is_wrapped_without_its_text(site: str, monk
     method, path, _ = _SITES[site]
     pool = {"name": "p", "gpus": {"l4": 1}} if site == "pool_on_first_use" else None
     async with SIEAsyncClient(BASE, pool=pool) as client:
-        with pytest.raises(SIEError) as raised:
+        with pytest.raises(SIEConnectionError) as raised:
             await _ASYNC_CALLS[site](client)
     for text in (str(raised.value), repr(raised.value)):
         assert ECHOED not in text
