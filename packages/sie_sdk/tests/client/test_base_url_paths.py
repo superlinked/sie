@@ -381,16 +381,26 @@ def test_continuation_prefix_matches_escaped_unreserved_characters(base: str, lo
     assert _continuation(base, location) == path
 
 
+# A payload ref is fetched as it is written, so its prefix must match the
+# base URL's with only the case of its escapes set aside. A proxy that does
+# not decode an escape of an unreserved character would route it elsewhere,
+# so such a ref gets no edge headers.
 @pytest.mark.parametrize(
     ("base", "ref", "under"),
     [
-        ("https://gateway.test/team%2Dblue", "https://gateway.test/team-blue/v1/files/f", True),
-        ("https://gateway.test/team-blue", "https://gateway.test/team%2Dblue/v1/files/f", True),
+        ("https://gateway.test/team-blue", "https://gateway.test/team-blue/v1/files/f", True),
+        ("https://gateway.test/caf%C3%A9", "https://gateway.test/caf%c3%a9/v1/files/f", True),
+        ("https://gateway.test/caf%c3%a9", "https://gateway.test/caf%C3%A9/v1/files/f", True),
+        ("https://gateway.test/team%2Dblue", "https://gateway.test/team%2dblue/v1/files/f", True),
+        ("https://gateway.test/team%2Dblue", "https://gateway.test/team-blue/v1/files/f", False),
+        ("https://gateway.test/team-blue", "https://gateway.test/team%2Dblue/v1/files/f", False),
+        ("https://gateway.test/api.v1", "https://gateway.test/api%2Ev1/v1/files/f", False),
+        ("https://gateway.test/api%2Ev1", "https://gateway.test/api.v1/v1/files/f", False),
         ("https://gateway.test/team-blue", "https://gateway.test/team%2Dbluex/v1/files/f", False),
         ("https://gateway.test/a/b", "https://gateway.test/a%2Fb/v1/files/f", False),
     ],
 )
-def test_payload_ref_prefix_matches_escaped_unreserved_characters(base: str, ref: str, under: bool) -> None:
+def test_payload_ref_prefix_matches_by_escape_case_alone(base: str, ref: str, under: bool) -> None:
     assert request_under_base_url(base, ref) is under
 
 

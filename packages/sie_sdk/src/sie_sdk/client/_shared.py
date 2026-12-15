@@ -325,12 +325,15 @@ def request_under_base_url(base_url: str, request_url: str) -> bool:
 
     The path must meet the rules a continuation path meets (see
     :func:`_path_under_base_url`). A payload-store ref gets the edge headers
-    only then.
+    only then. The ref is fetched as written, so its prefix must match with
+    only the case of escapes set aside: a proxy that does not decode an
+    escape of an unreserved character, as in ``/team%2Dblue``, would route
+    it away from ``/team-blue``.
     """
     if not request_matches_base_url_origin(base_url, request_url):
         return False
     path = urlsplit(urljoin(f"{base_url.rstrip('/')}/", request_url)).path
-    return _path_under_base_url(base_url, path or "/") is not None
+    return _path_under_base_url(base_url, path or "/", decode_unreserved=False) is not None
 
 
 def split_base_url_credentials(base_url: str) -> tuple[str, tuple[str, str] | None]:
@@ -586,7 +589,7 @@ _PERCENT_ESCAPE = re.compile("%[0-9A-Fa-f]{2}")
 _UNRESERVED = frozenset(string.ascii_letters + string.digits + "-._~")
 
 
-def _path_under_base_url(base_url: str, path: str) -> str | None:
+def _path_under_base_url(base_url: str, path: str, *, decode_unreserved: bool = True) -> str | None:
     """``path``, from the origin, as a path relative to ``base_url``, or ``None`` outside it.
 
     Both clients join the returned path to ``base_url`` (see
@@ -604,7 +607,8 @@ def _path_under_base_url(base_url: str, path: str) -> str | None:
     upper case, so ``/team%2Dblue`` matches ``/team-blue`` and ``/caf%c3%a9``
     matches too. Any other existing escape is kept as it is, so a different
     prefix, such as ``/a%2Fb`` for ``/a/b``, still never matches. The
-    returned path keeps ``path``'s own escapes.
+    returned path keeps ``path``'s own escapes. With ``decode_unreserved``
+    false, escapes of unreserved characters are compared like any other.
 
     Under a base URL without a path, the origin root ``/`` is accepted. A
     path with a surrogate, which a JSON string or an aiohttp header can
@@ -612,11 +616,11 @@ def _path_under_base_url(base_url: str, path: str) -> str | None:
     """
     if any(0xD800 <= ord(char) <= 0xDFFF for char in path):
         return None
-    prefix = _normal_escapes(quote(urlsplit(base_url).path.rstrip("/"), safe=_QUOTED_PATH_SAFE))
+    prefix = _normal_escapes(quote(urlsplit(base_url).path.rstrip("/"), safe=_QUOTED_PATH_SAFE), decode_unreserved)
     quoted = quote(path, safe=_QUOTED_PATH_SAFE)
     # As many segments of ``quoted`` as the prefix has, each with its "/".
     head = "/".join(quoted.split("/")[: prefix.count("/") + 1])
-    if prefix and _normal_escapes(head) != prefix:
+    if prefix and _normal_escapes(head, decode_unreserved) != prefix:
         return None
     relative = quoted[len(head) :]
     if not prefix and relative == "/":
@@ -631,12 +635,12 @@ def _path_under_base_url(base_url: str, path: str) -> str | None:
     return relative
 
 
-def _normal_escapes(path: str) -> str:
-    """``path`` with each escape of an unreserved character decoded and every other escape in upper case."""
+def _normal_escapes(path: str, decode_unreserved: bool) -> str:
+    """``path`` with each escape of an unreserved character decoded, if asked, and every other escape in upper case."""
 
     def normal(match: re.Match[str]) -> str:
         char = chr(int(match.group(0)[1:], 16))
-        return char if char in _UNRESERVED else match.group(0).upper()
+        return char if decode_unreserved and char in _UNRESERVED else match.group(0).upper()
 
     return _PERCENT_ESCAPE.sub(normal, path)
 
