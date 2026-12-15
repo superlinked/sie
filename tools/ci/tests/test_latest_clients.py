@@ -77,8 +77,19 @@ def _alive(pid: int) -> bool:
     except FileNotFoundError:
         # Reaped since kill() answered, unless the system has no /proc to read.
         return not Path("/proc").is_dir()
-    # A killed process stays a zombie until its new parent reaps it.
-    return stat.rsplit(")", 1)[1].split()[0] != "Z"
+    # A killed process stays a zombie until its new parent reaps it, and shows as dead while it is reaped.
+    return stat.rsplit(")", 1)[1].split()[0] not in ("Z", "X")
+
+
+@pytest.mark.parametrize(("state", "alive"), [("S", True), ("Z", False), ("X", False)])
+def test_alive_reads_a_zombie_and_a_process_being_reaped_as_dead(
+    monkeypatch: pytest.MonkeyPatch, state: str, alive: bool
+) -> None:
+    # While its parent reaps a zombie, kill() still finds the pid and /proc shows it as "X (dead)".
+    monkeypatch.setattr(os, "kill", lambda pid, signal: None)
+    monkeypatch.setattr(Path, "read_text", lambda path: f"42 (python -c) {state} 1 42 42 0 -1")
+
+    assert _alive(42) is alive
 
 
 def test_a_timeout_kills_the_probe_and_every_process_it_started(tmp_path: Path) -> None:
