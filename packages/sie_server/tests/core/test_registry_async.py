@@ -1173,12 +1173,17 @@ class TestProactiveEviction:
 
         await registry.start_memory_monitor()
         try:
-            # Eviction drops model-b from the registry before its adapter's
-            # unload runs on a worker thread, so wait, bounded, for the unload
-            # itself rather than for `is_loaded` to turn false.
-            deadline = asyncio.get_running_loop().time() + 5
+            # The stuck release must not hold up the eviction: model-b leaves the
+            # registry within a second. Its adapter's unload then runs on a
+            # worker thread, so wait for that separately, bounded.
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 1
+            while registry.is_loaded("model-b"):
+                assert loop.time() < deadline, "model-b was not evicted within a second"
+                await asyncio.sleep(0.01)
+            deadline = loop.time() + 5
             while not b_unloaded.is_set():
-                assert asyncio.get_running_loop().time() < deadline, "model-b was never unloaded"
+                assert loop.time() < deadline, "model-b was never unloaded"
                 await asyncio.sleep(0.01)
             assert started.is_set()
             assert registry.is_loaded("model-a")
