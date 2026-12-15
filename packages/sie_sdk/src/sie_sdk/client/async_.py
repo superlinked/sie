@@ -1413,15 +1413,18 @@ class SIEAsyncClient:
                 await entry
             except asyncio.CancelledError:
                 pass
-            # The renewal task returns when cancelled, so a cancellation of
-            # this caller during the wait can come back as a normal return.
-            # A cancelled caller sends no DELETE.
-            if _caller_cancelling():
-                raise asyncio.CancelledError
 
         # Also handle legacy pool cleanup if this is the legacy pool
         if self._pool_spec is not None and pool_name == self._pool_spec.get("name"):
             await self._cleanup_pool()
+
+        # A lease renewal task returns when cancelled, so a cancellation of
+        # this caller while it stopped one, for this pool or the legacy pool,
+        # can come back as a normal return. A cancelled caller sends no
+        # DELETE. A stale count, from a cancellation suppressed without
+        # Task.uncancel(), fails closed: no DELETE, and the lease expires.
+        if _caller_cancelling():
+            raise asyncio.CancelledError
 
         try:
             response = await self._delete(

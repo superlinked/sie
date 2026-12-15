@@ -1211,6 +1211,28 @@ class TestAsyncPoolOperations:
         client._delete.assert_not_awaited()
         await client.close()
 
+    # The same holds for the constructor's legacy pool, whose lease renewal
+    # task delete_pool also stops and waits for.
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(sys.version_info < (3, 11), reason="Task.cancelling() is new in Python 3.11")
+    async def test_delete_legacy_pool_cancelled_while_stopping_renewal_sends_no_delete(self) -> None:
+        client = SIEAsyncClient("http://localhost:8080", pool={"name": "p", "gpus": {"l4": 1}})
+        client._post = AsyncMock(return_value=_make_json_response({"status": {"state": "active"}}))  # type: ignore
+        client._delete = AsyncMock(return_value=_make_json_response({}))  # type: ignore
+        await client._ensure_pool_created()
+        renewal = client._lease_renewal_task
+        assert isinstance(renewal, asyncio.Task)
+
+        deleting = asyncio.create_task(client.delete_pool())
+        await asyncio.sleep(0)
+        deleting.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(deleting, timeout=5)
+        assert renewal.done()
+        client._delete.assert_not_awaited()
+        await client.close()
+
     @pytest.mark.asyncio
     async def test_create_pool_cancel_cleans_inflight_entry(self) -> None:
         async def slow_post(*_args: object, **_kwargs: object) -> _AioResponse:
