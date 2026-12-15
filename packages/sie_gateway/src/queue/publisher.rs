@@ -1141,7 +1141,14 @@ pub struct WorkPublisher {
     fallback_buckets: DashMap<String, std::sync::Mutex<TokenBucket>>,
     fallback_rate_per_sec: f64,
     fallback_burst: f64,
+    /// Test seam: fail the next stream republish once its attempt is rolled
+    /// back, after running the hook, which may move the stream itself.
+    #[cfg(test)]
+    republish_failure_hook: std::sync::Mutex<Option<RepublishFailureHook>>,
 }
+
+#[cfg(test)]
+type RepublishFailureHook = Box<dyn FnOnce(&WorkPublisher) + Send>;
 
 /// Owns a pending collector while `publish_work` may still yield during
 /// offload and JetStream publication. If that future is dropped before it can
@@ -3169,6 +3176,8 @@ impl WorkPublisher {
             fallback_buckets: DashMap::new(),
             fallback_rate_per_sec: FALLBACK_RATE_PER_SEC_DEFAULT,
             fallback_burst: FALLBACK_BURST_DEFAULT,
+            #[cfg(test)]
+            republish_failure_hook: std::sync::Mutex::new(None),
         }
     }
 
@@ -4910,6 +4919,12 @@ impl WorkPublisher {
         // `{request_id}#{generation}` is unique per attempt while still
         // collapsing an accidental duplicate republish of the *same*
         // generation.
+        #[cfg(test)]
+        if let Some(hook) = self.republish_failure_hook.lock().unwrap().take() {
+            self.rollback_republish_attempt(request_id, generation);
+            hook(self);
+            return Err("republish to pool failed: test".to_string());
+        }
         let msg_id = format!("{}#{}", request_id, generation);
         match self
             .jetstream
@@ -5549,8 +5564,16 @@ impl WorkPublisher {
                 collector.abandoned_attempt_id.clone(),
                 collector.display_model.clone(),
                 collector.pool.clone(),
+                collector.attempt_generation,
             )
         });
+        // A failed republish below rolls its attempt back, so another
+        // republish (a first-chunk timeout's) may move the stream before the
+        // failure arm runs. That arm ends the stream only while it is still
+        // on the attempt this NAK found.
+        let generation = collector_state.as_ref().map(|state| state.4);
+        let still_on_nak_attempt =
+            |entry: &StreamCollector| Some(entry.attempt_generation) == generation;
         let latched_attempt = collector_state
             .as_ref()
             .and_then(|(current, ..)| current.clone());
@@ -5693,10 +5716,11 @@ impl WorkPublisher {
                     reason = %nak.reason,
                     "NAK republish unexpectedly rate-limited — surfacing 429 to client"
                 );
-                self.fail_pending_stream(
+                self.fail_pending_stream_if(
                     &nak.request_id,
                     "rate_limit_exceeded",
                     "fallback rate limit reached during NAK republish",
+                    still_on_nak_attempt,
                 );
             }
             Err(e) => {
@@ -5712,10 +5736,11 @@ impl WorkPublisher {
                     reason = %nak.reason,
                     "NAK republish to pool failed — surfacing 429 to client"
                 );
-                self.fail_pending_stream(
+                self.fail_pending_stream_if(
                     &nak.request_id,
                     "rate_limit_exceeded",
                     "KV cache saturated and pool republish failed",
+                    still_on_nak_attempt,
                 );
             }
         }
@@ -5723,22 +5748,30 @@ impl WorkPublisher {
 
     /// Apply a streaming chunk envelope to the per-request collector.
     /// On terminal chunks, fire the outcome sender and remove the entry.
+    ///
+    /// A terminal is applied and its collector removed under one map guard,
+    /// so a republish cannot move or clear a stream whose live attempt has
+    /// finished: the finished attempt wins, and its outcome (usage included)
+    /// is built from that attempt alone.
     async fn handle_chunk(&self, chunk: ChunkEnvelope) {
         let request_id = chunk.request_id.clone();
-        let (applied, generation) = {
-            let mut entry = match self.pending_streams.get_mut(&request_id) {
-                Some(e) => e,
-                None => {
-                    debug!(request_id = %request_id, "stream chunk for unknown request");
-                    return;
-                }
-            };
-            (entry.value_mut().apply(chunk), entry.attempt_generation)
+        let mut applied = None;
+        let finished = self
+            .pending_streams
+            .remove_if_mut(&request_id, |_, collector| {
+                let result = collector.apply(chunk);
+                let terminal = matches!(result, ChunkApplied::Terminal);
+                applied = Some((result, collector.attempt_generation));
+                terminal
+            });
+        let Some((applied, generation)) = applied else {
+            debug!(request_id = %request_id, "stream chunk for unknown request");
+            return;
         };
 
         match applied {
             ChunkApplied::Terminal => {
-                if let Some((_, mut collector)) = self.pending_streams.remove(&request_id) {
+                if let Some((_, mut collector)) = finished {
                     let outcome = collector.build_outcome();
                     // This remove-on-terminal branch is the single completion
                     // authority shared by native generate, chat, completions,
@@ -7015,6 +7048,74 @@ mod tests {
                 !(republished && failed),
                 "a gap in the abandoned attempt ended its successor's stream"
             );
+            publisher.pending_streams.remove("req-stream");
+        }
+    }
+
+    /// A NAK whose own republish fails ends the stream with a 429, unless a
+    /// republish moved the stream to a new attempt after the failed one was
+    /// rolled back, such as a first-chunk timeout's: that attempt is live.
+    #[tokio::test]
+    async fn a_failed_nak_republish_spares_a_stream_another_republish_moved() {
+        let publisher = broker_less_publisher().await;
+        let nak: NakEnvelope = serde_json::from_value(serde_json::json!({
+            "kind": "nak", "request_id": "req-stream", "attempt_id": "att-live",
+            "reason": "kv_budget"
+        }))
+        .expect("nak");
+        for moved in [false, true] {
+            let mut rx = pending_stream(&publisher, Some("att-live"), None);
+            if let Some(mut entry) = publisher.pending_streams.get_mut("req-stream") {
+                entry.pool_fallback_subject = Some("work.pool".to_string());
+                entry.encoded_payload = Some(b"work".to_vec());
+            }
+            *publisher.republish_failure_hook.lock().unwrap() = Some(Box::new(move |p| {
+                if let Some(mut entry) = p.pending_streams.get_mut("req-stream").filter(|_| moved) {
+                    entry.republished = true;
+                    entry.bump_attempt_generation();
+                }
+            }));
+            publisher.handle_nak(nak.clone()).await;
+            assert_eq!(rx.try_recv().is_ok(), !moved, "moved={moved}");
+            assert_eq!(publisher.pending_streams.contains_key("req-stream"), moved);
+            publisher.pending_streams.remove("req-stream");
+        }
+    }
+
+    /// A republish that races a terminal chunk finds the stream either before
+    /// the terminal is applied, or gone: the finished attempt's outcome, with
+    /// its text and usage, is never built from a collector the republish
+    /// cleared.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_republish_racing_a_terminal_never_clears_the_finished_outcome() {
+        let terminal: ChunkEnvelope = serde_json::from_value(serde_json::json!({
+            "kind": "chunk", "request_id": "req-stream", "attempt_id": "att-live",
+            "seq": 1, "text_delta": "lo", "done": true, "finish_reason": "stop",
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2}
+        }))
+        .expect("terminal");
+        let publisher = Arc::new(broker_less_publisher().await);
+        for _ in 0..2000 {
+            let mut rx = pending_stream(&publisher, Some("att-live"), None);
+            if let Some(mut entry) = publisher.pending_streams.get_mut("req-stream") {
+                entry.apply(
+                    serde_json::from_value(serde_json::json!({
+                        "kind": "chunk", "request_id": "req-stream", "attempt_id": "att-live",
+                        "seq": 0, "text_delta": "hel"
+                    }))
+                    .expect("chunk"),
+                );
+            }
+            let finishing = Arc::clone(&publisher);
+            let terminal = terminal.clone();
+            let finish = tokio::spawn(async move { finishing.handle_chunk(terminal).await });
+            let republish = spawn_republish(&publisher);
+            finish.await.expect("terminal");
+            republish.await.expect("republish");
+            if let Ok(outcome) = rx.try_recv() {
+                assert_eq!(outcome.text, "hello");
+                assert_eq!(outcome.usage.map(|usage| usage.completion_tokens), Some(2));
+            }
             publisher.pending_streams.remove("req-stream");
         }
     }
