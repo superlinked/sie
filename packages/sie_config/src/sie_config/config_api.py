@@ -453,20 +453,23 @@ def _reject_values_json_cannot_carry(config: dict[str, Any]) -> None:
     dates and datetimes, such as ``!!binary``, ``!!set`` or a string with an
     unpaired surrogate.
     """
-    for path, problem in (
-        (json_codec.first_cycle(config), "holds a mapping or list that contains it"),
+    # Each check runs only once the ones before it pass: past the expansion cap,
+    # a later check would walk an aliased value once per use.
+    for check, problem in (
+        (json_codec.first_cycle, "holds a mapping or list that contains it"),
         (
-            json_codec.first_deeper_than(config, _MAX_CONFIG_DEPTH),
+            lambda value: json_codec.first_deeper_than(value, _MAX_CONFIG_DEPTH),
             f"nests deeper than {_MAX_CONFIG_DEPTH} levels",
         ),
         (
-            json_codec.first_expansion_past(config, _MAX_EXPANDED_CONFIG_SIZE),
+            lambda value: json_codec.first_expansion_past(value, _MAX_EXPANDED_CONFIG_SIZE),
             _PAST_EXPANSION_CAP,
         ),
-        (json_codec.first_non_finite(config), "is not a finite number"),
-        (json_codec.first_non_str_key(config), "is a mapping key that is not a string"),
-        (json_codec.first_unsupported_value(config), "is not a value JSON can carry"),
+        (json_codec.first_non_finite, "is not a finite number"),
+        (json_codec.first_non_str_key, "is a mapping key that is not a string"),
+        (json_codec.first_unsupported_value, "is not a value JSON can carry"),
     ):
+        path = check(config)
         if path is not None:
             raise HTTPException(
                 status_code=422,
@@ -520,8 +523,9 @@ class _RequestLoader(yaml.SafeLoader):
 
     def construct_yaml_int(self, node: yaml.ScalarNode) -> int:
         # construct_scalar refuses a sequence or mapping tagged !!int. YAML reads
-        # leading zeros as octal, hex or binary, which convert in linear time.
-        digits = str(self.construct_scalar(node)).replace("_", "").lstrip("+-")
+        # leading zeros as octal, hex or binary, which convert in linear time,
+        # and int() skips whitespace before them.
+        digits = "".join(str(self.construct_scalar(node)).replace("_", "").split()).lstrip("+-")
         if digits[:2] in ("0b", "0x"):
             digits = digits[2:]
         if len(digits.lstrip("0")) > _MAX_INT_DIGITS:
@@ -1059,10 +1063,11 @@ async def add_model(request: Request) -> Response:
             if not config_store:
                 # Without a store the registry merges the append, and export
                 # writes the model it holds.
+                # It keeps the model's fields and profiles and adds the ones it lacks.
                 existing_full = model_registry.get_full_config(model_id)
                 if existing_full:
-                    profiles = {**existing_full.get("profiles", {}), **config.get("profiles", {})}
-                    _reject_merged_past_expansion_cap({**existing_full, "profiles": profiles})
+                    profiles = {**config.get("profiles", {}), **existing_full.get("profiles", {})}
+                    _reject_merged_past_expansion_cap({**config, **existing_full, "profiles": profiles})
             try:
                 applied_created, applied_skipped, applied_affected = model_registry.add_model_config(config)
             except ValueError as e:  # pragma: no cover -- defense in depth

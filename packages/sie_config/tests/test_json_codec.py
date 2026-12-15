@@ -1011,6 +1011,9 @@ def test_write_answers_400_for_a_sequence_or_mapping_tagged_int(tmp_path: Path, 
         "0" * 67 + "1",
         "-0x" + "0" * 100 + "ff",
         "-0b" + "0" * 5_000 + "1",
+        # Whitespace before the zeros: YAML reads these as decimal 1.
+        '!!int " ' + "0" * 64 + '1"',
+        '!!int "+ ' + "0" * 64 + '1"',
     ],
 )
 @pytest.mark.parametrize("method", ["POST", "PUT"])
@@ -1161,6 +1164,49 @@ def test_write_answers_400_for_yaml_nested_too_deeply_to_load(tmp_path: Path, me
 
     assert response.status_code == 400, response.text
     assert response.json()["detail"] == {"error": "parse_error", "message": "Invalid YAML: nested too deeply to load"}
+
+
+@pytest.mark.parametrize("store", [True, False], ids=["config_store", "no_config_store"])
+def test_an_append_is_refused_when_the_metadata_it_adds_takes_the_model_past_the_cap(
+    tmp_path: Path, store: bool
+) -> None:
+    """The registry adds an appended top-level field the model lacks, such as hf_id, so the check includes it."""
+    client = _client(tmp_path)
+    if not store:
+        client.app.state.config_store = None
+    # 180 uses of a 20,000-character string: about 3.6 million in size.
+    runtime = "        s: &s " + "x" * 20_000 + "\n        big: [" + ", ".join(["*s"] * 179) + "]"
+    first = _model_yaml("org/model", "0.5").replace("        temperature: 0.5", runtime)
+    second = (
+        _model_yaml("org/model", "0.5")
+        .replace("  default:", "  second:")
+        .replace("profiles:", "hf_id: " + "h" * 700_000 + "\nprofiles:")
+    )
+
+    assert client.post("/v1/configs/models", content=first).status_code == 201
+    response = client.post("/v1/configs/models", content=second)
+
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]["details"][0]
+    assert detail["field"] == "<root>"
+    assert "is larger than 4194304 once its aliases are written out" in detail["message"]
+    assert "hf_id" not in client.app.state.model_registry.get_full_config("org/model")
+
+
+def test_intake_stops_at_the_first_check_that_refuses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A later check walks the config again, and an aliased string once per use, after the refusal is known."""
+    later = []
+    for name in ("first_non_finite", "first_non_str_key", "first_unsupported_value"):
+        monkeypatch.setattr(json_codec, name, lambda value, name=name: later.append(name))
+    client = _client(tmp_path)
+    runtime = "        s: &s " + "x" * 400_000 + "\n        big: [" + ", ".join(["*s"] * 100_000) + "]"
+    body = _model_yaml("org/model", "0.5").replace("        temperature: 0.5", runtime)
+
+    response = client.post("/v1/configs/models", content=body)
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["details"][0]["field"] == "profiles.default.adapter_options.runtime.big"
+    assert later == []
 
 
 @pytest.mark.parametrize(
