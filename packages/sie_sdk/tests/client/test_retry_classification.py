@@ -1653,12 +1653,26 @@ async def test_async_continued_input_too_long_names_the_model(stub: _StubServer,
 
 
 # responses and chat_completions name the model in InputTooLongError too, and
-# so does generate, when the answer came back through a continuation.
+# so does generate, when the answer came back through a continuation. The
+# OpenAI-compatible routes carry the code only in X-SIE-Error-Code.
+def _openai_input_too_long() -> _Reply:
+    """The OpenAI-compatible routes' form: the SIE code only in the header."""
+    body = {"error": {"code": "context_length_exceeded", "message": "too long", "type": "invalid_request_error"}}
+    return _Reply(400, json.dumps(body).encode(), {**_JSON_HEADERS, "X-SIE-Error-Code": "INPUT_TOO_LONG"})
+
+
+_INPUT_TOO_LONG_FORMS: dict[str, Callable[[], _Reply]] = {
+    "body_code": lambda: _coded(400, "INPUT_TOO_LONG"),
+    "header_code": _openai_input_too_long,
+}
+
+
 @pytest.mark.parametrize("operation", _NON_IDEMPOTENT_CONTINUED)
+@pytest.mark.parametrize("form", list(_INPUT_TOO_LONG_FORMS))
 def test_sync_continued_input_too_long_names_the_model_without_resending(
-    stub: _StubServer, budget_clock: _BudgetClock, operation: str
+    stub: _StubServer, budget_clock: _BudgetClock, form: str, operation: str
 ) -> None:
-    stub.replies = [_CONTINUATION, _coded(400, "INPUT_TOO_LONG"), _success(operation)]
+    stub.replies = [_CONTINUATION, _INPUT_TOO_LONG_FORMS[form](), _success(operation)]
     error = _run_sync(stub, operation, provision_timeout_s=_LADDER_BUDGET_S)
     assert isinstance(error, InputTooLongError)
     assert error.model == "m"
@@ -1666,10 +1680,11 @@ def test_sync_continued_input_too_long_names_the_model_without_resending(
 
 
 @pytest.mark.parametrize("operation", _NON_IDEMPOTENT_CONTINUED)
+@pytest.mark.parametrize("form", list(_INPUT_TOO_LONG_FORMS))
 async def test_async_continued_input_too_long_names_the_model_without_resending(
-    stub: _StubServer, budget_clock: _BudgetClock, operation: str
+    stub: _StubServer, budget_clock: _BudgetClock, form: str, operation: str
 ) -> None:
-    stub.replies = [_CONTINUATION, _coded(400, "INPUT_TOO_LONG"), _success(operation)]
+    stub.replies = [_CONTINUATION, _INPUT_TOO_LONG_FORMS[form](), _success(operation)]
     error = await _run_async(stub, operation, provision_timeout_s=_LADDER_BUDGET_S)
     assert isinstance(error, InputTooLongError)
     assert error.model == "m"
@@ -1873,7 +1888,9 @@ async def test_async_connect_timeout_before_the_deadline_raises_connection_error
     stub: _StubServer, budget_clock: _BudgetClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def connect_timeout(*_args: Any, **_kwargs: Any) -> Any:
-        raise aiohttp.ConnectionTimeoutError("connect timed out")
+        # ServerTimeoutError exists across the supported aiohttp range. Newer
+        # releases raise its ConnectionTimeoutError subclass for this case.
+        raise aiohttp.ServerTimeoutError("connect timed out")
 
     monkeypatch.setattr(aiohttp.ClientSession, "get", connect_timeout)
     stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _CONTINUATION]

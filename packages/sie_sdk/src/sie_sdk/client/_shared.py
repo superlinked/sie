@@ -1759,7 +1759,6 @@ def raise_for_accepted_response(response: _HttpResponse, accepted: AcceptedReque
         return
     model = accepted.model
     raise_if_model_load_failed(response, model=model)
-    raise_if_input_too_long(response, model=model)
     code = get_error_code(response)
     request = parse_request_metadata(response.headers)
     label = safe_label(model)
@@ -1786,7 +1785,14 @@ def raise_for_accepted_response(response: _HttpResponse, accepted: AcceptedReque
             request=request,
             retry_after=get_retry_after(response),
         )
-    handle_error(response)
+    try:
+        handle_error(response)
+    except InputTooLongError as exc:
+        # INPUT_TOO_LONG comes in the body or, on the OpenAI-compatible
+        # routes, only in X-SIE-Error-Code. handle_error reads both but does
+        # not know the model.
+        exc.model = model
+        raise
 
 
 def continuation_deadline(
