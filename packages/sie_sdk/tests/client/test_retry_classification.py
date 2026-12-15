@@ -13,10 +13,11 @@ import asyncio
 import functools
 import gc
 import json
+import math
 import threading
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -1339,6 +1340,12 @@ _BUDGET_20 = (("provision_timeout_s", 20.0),)
 _BUDGET_31_MS_LEFT = (("provision_timeout_s", 60.03125),)
 _BUDGET_63_MS_LEFT = (("provision_timeout_s", 60.0625),)
 _PROVISION_60 = _coded(503, "PROVISIONING", "60")
+# The budget clock moves only when a client sleeps, but the server answers in
+# real time. These replies take longer than the 62.5 ms a capped attempt would
+# allow, so a rung passes only if the attempt is not capped (see
+# `uncapped_attempts`).
+_SLOW_MODEL_LOADING = replace(_coded(503, "MODEL_LOADING", "3"), delay_s=0.1)
+_SLOW_RESOURCE_EXHAUSTED = replace(_coded(503, "RESOURCE_EXHAUSTED", "2"), delay_s=0.1)
 _ML = ModelLoadingError
 _RE = ResourceExhaustedError
 
@@ -1353,22 +1360,36 @@ _CAPACITY_RUNGS: dict[str, _Rung] = {
         (_coded(503, "RESOURCE_EXHAUSTED", "90"), None), None, 2, 20.0, 1, _BUDGET_20
     ),
     "model_loading_final_wait_within_50ms": _Rung(
-        (_PROVISION_60, _coded(503, "MODEL_LOADING", "3"), None), _ML, 2, 60.0, 1, _BUDGET_31_MS_LEFT
+        (_PROVISION_60, _SLOW_MODEL_LOADING, None), _ML, 2, 60.0, 1, _BUDGET_31_MS_LEFT
     ),
     "model_loading_final_wait_over_50ms": _Rung(
-        (_PROVISION_60, _coded(503, "MODEL_LOADING", "3"), None), None, 3, 60.0625, 2, _BUDGET_63_MS_LEFT
+        (_PROVISION_60, _SLOW_MODEL_LOADING, None), None, 3, 60.0625, 2, _BUDGET_63_MS_LEFT
     ),
     "resource_exhausted_final_wait_within_50ms": _Rung(
-        (_PROVISION_60, _coded(503, "RESOURCE_EXHAUSTED", "2"), None), _RE, 2, 60.0, 1, _BUDGET_31_MS_LEFT
+        (_PROVISION_60, _SLOW_RESOURCE_EXHAUSTED, None), _RE, 2, 60.0, 1, _BUDGET_31_MS_LEFT
     ),
     "resource_exhausted_final_wait_over_50ms": _Rung(
-        (_PROVISION_60, _coded(503, "RESOURCE_EXHAUSTED", "2"), None), None, 3, 60.0625, 2, _BUDGET_63_MS_LEFT
+        (_PROVISION_60, _SLOW_RESOURCE_EXHAUSTED, None), None, 3, 60.0625, 2, _BUDGET_63_MS_LEFT
     ),
 }
 
 
+@pytest.fixture
+def uncapped_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run each attempt with the client's own timeouts.
+
+    A client caps an attempt's socket timeouts at the remaining budget. On the
+    budget clock that remainder is a few milliseconds of real time, which a
+    busy machine can miss. These rungs test the capacity decision, and
+    `test_timeout.py` tests the cap.
+    """
+    for module in (sync_module, async_module):
+        monkeypatch.setattr(module, "attempt_timeout_cap", lambda _remaining: math.inf)
+
+
 @pytest.mark.parametrize("operation", _CAPACITY_OPERATIONS)
 @pytest.mark.parametrize("name", list(_CAPACITY_RUNGS))
+@pytest.mark.usefixtures("uncapped_attempts")
 def test_sync_capacity_rule(stub: _StubServer, budget_clock: _BudgetClock, name: str, operation: str) -> None:
     rung = _CAPACITY_RUNGS[name]
     stub.replies = _rung_replies(rung, operation)
@@ -1386,6 +1407,7 @@ def test_sync_capacity_rule(stub: _StubServer, budget_clock: _BudgetClock, name:
 
 @pytest.mark.parametrize("operation", _CAPACITY_OPERATIONS)
 @pytest.mark.parametrize("name", list(_CAPACITY_RUNGS))
+@pytest.mark.usefixtures("uncapped_attempts")
 async def test_async_capacity_rule(stub: _StubServer, budget_clock: _BudgetClock, name: str, operation: str) -> None:
     rung = _CAPACITY_RUNGS[name]
     stub.replies = _rung_replies(rung, operation)
