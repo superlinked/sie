@@ -3444,17 +3444,22 @@ class SIEClient:
                                     if retry_after_s is not None:
                                         error_headers["Retry-After"] = str(retry_after_s)
                                     if not yielded_chunk:
+                                        # json.dumps escapes a lone surrogate in
+                                        # the server's text, which httpx's own
+                                        # UTF-8 encoding of json= cannot carry.
                                         capacity_response = httpx.Response(
                                             HTTP_SERVICE_UNAVAILABLE,
-                                            json={
-                                                "error": {
-                                                    "code": code,
-                                                    # Capped once, by handle_error.
-                                                    "message": sse_chunk_raw_message(chunk),
-                                                    "param": param,
-                                                    "retry_after_s": retry_after_s,
+                                            content=json.dumps(
+                                                {
+                                                    "error": {
+                                                        "code": code,
+                                                        # Capped once, by handle_error.
+                                                        "message": sse_chunk_raw_message(chunk),
+                                                        "param": param,
+                                                        "retry_after_s": retry_after_s,
+                                                    }
                                                 }
-                                            },
+                                            ).encode(),
                                             headers=error_headers or None,
                                         )
                                         retry_delay, oom_retries = next_stream_retry_delay(

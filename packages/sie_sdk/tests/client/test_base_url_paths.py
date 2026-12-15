@@ -1242,6 +1242,38 @@ async def test_async_first_event_error_is_capped_once(recorder: _Recorder) -> No
     _assert_capped_once(str(raised.value))
 
 
+# The server's text reaches the first-event reply as sent. A lone surrogate
+# in it cannot be encoded as UTF-8, so the reply must still be built, and
+# the typed error raised without the surrogate.
+_SURROGATE_FIRST_EVENT_SSE = (
+    200,
+    b'data: {"error":{"code":"INTERNAL","message":"a\\ud800b"}}\n\n',
+    {"Content-Type": "text/event-stream"},
+)
+
+
+def _assert_surrogate_removed(error: ServerError) -> None:
+    assert str(error) == "ab"
+    assert "\ud800" not in repr(error)
+    assert "\\ud800" not in repr(error)
+
+
+def test_sync_first_event_error_with_a_lone_surrogate_is_typed(recorder: _Recorder) -> None:
+    recorder.replies = [_SURROGATE_FIRST_EVENT_SSE]
+    with SIEClient(recorder.origin) as client, pytest.raises(ServerError) as raised:
+        list(client.stream_generate("m", "hi", max_new_tokens=4, wait_for_capacity=False))
+    _assert_surrogate_removed(raised.value)
+
+
+async def test_async_first_event_error_with_a_lone_surrogate_is_typed(recorder: _Recorder) -> None:
+    recorder.replies = [_SURROGATE_FIRST_EVENT_SSE]
+    async with SIEAsyncClient(recorder.origin) as client:
+        with pytest.raises(ServerError) as raised:
+            async for _ in client.stream_generate("m", "hi", max_new_tokens=4, wait_for_capacity=False):
+                pass
+    _assert_surrogate_removed(raised.value)
+
+
 @pytest.mark.parametrize("synchronous", [False, True])
 async def test_watch_message_nested_too_deeply_raises_connection_error(synchronous: bool) -> None:
     async def handler(connection: Any) -> None:
