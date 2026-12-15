@@ -49,10 +49,11 @@ served there as `lightonai/LightOnOCR-2-1B:transformers`, and the other four
 models are in the default bundle. Start one server of each:
 
 ```sh
-docker run -p 8080:8080 -v sie-hf-cache:/app/.cache/huggingface \
+docker run -d -p 8080:8080 -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cpu-default
-docker run -p 8081:8080 -v sie-hf-cache:/app/.cache/huggingface \
+docker run -d -p 8081:8080 -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cpu-transformers5
+until curl -sfo /dev/null localhost:8080/readyz && curl -sfo /dev/null localhost:8081/readyz; do sleep 2; done
 SIE_BASE_URL=http://localhost:8080 SIE_OCR_BASE_URL=http://localhost:8081 \
   uv run --frozen python intake.py --samples --min-score 0 \
   --ocr-model lightonai/LightOnOCR-2-1B:transformers

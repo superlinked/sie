@@ -56,9 +56,10 @@ HINDI_NUMBERS = {"ek": 1, "do": 2, "teen": 3, "char": 4, "paanch": 5, "das": 10}
 NUMBER_WORDS = ENGLISH_NUMBERS | HINDI_NUMBERS
 _UNIT = "|".join(sorted(UNIT_OF, key=len, reverse=True))
 # Digits and English number words count alone. A Hindi number word counts only before a unit,
-# because "do" is also "give": "bhej do" ("send it") is no quantity.
+# because "do" is also "give": "bhej do" ("send it") is no quantity. A leading decimal point is
+# part of the number (".5 kg" is half a kilo), and digits right after a dot never start one.
 QUANTITY = re.compile(
-    rf"(?<!\w)(?:(\d+(?:\.\d+)?|{'|'.join(ENGLISH_NUMBERS)})\s*({_UNIT})?|({'|'.join(HINDI_NUMBERS)})\s+({_UNIT}))(?!\w)",
+    rf"(?<![\w.])(?:(\d+(?:\.\d+)?|\.\d+|{'|'.join(ENGLISH_NUMBERS)})\s*({_UNIT})?|({'|'.join(HINDI_NUMBERS)})\s+({_UNIT}))(?!\w)",
     re.IGNORECASE,
 )
 # A word as written, Tamil and Devanagari vowel signs included, for telling a product word from a unit word.
@@ -156,21 +157,22 @@ def pair(products: list[dict[str, Any]], quantities: list[re.Match]) -> list[re.
 
 
 def read_quantity(
-    part: str, match: re.Match, products: list[dict[str, Any]]
+    part: str, match: re.Match, product: dict[str, Any], products: list[dict[str, Any]]
 ) -> tuple[float | None, str | None, str | None]:
-    """The value and unit of a quantity, and the word after a bare number when a product span holds it.
+    """The value and unit of `product`'s quantity, and the word after a bare number when its span holds it.
 
     A word after a bare number that is no product is a unit this example does not know, such as
-    "bags": it is returned as written, never as the catalog's. A span can take that word in too
-    ("bags basmati chawal"), so a word inside it is returned for order_line to check.
+    "bags": it is returned as written, never as the catalog's. The product's own span can take that
+    word in too ("bags basmati chawal"), so a word inside it is returned for order_line to check. A
+    word of another product's span ("sugar 2 onions") names that product, so the unit stays missing.
     """
     value, unit = parse_quantity(match.group(0))
     held = None
     if unit is None and (word := re.match(r"\s*([^\W\d]+)", part[match.end() :])):
         at = match.end() + word.start(1)
-        if any(p["start"] <= at < p["end"] for p in products):
+        if product["start"] <= at < product["end"]:
             held = WORD.match(part, at).group(0)
-        else:
+        elif not any(p["start"] <= at < p["end"] for p in products):
             unit = word.group(1)
     return value, unit, held
 
@@ -202,7 +204,7 @@ def mentions(client: SIEClient, parts: list[str]) -> tuple[list[dict[str, Any]],
             # A quantity no product took points at a product GLiNER missed: report it, do not drop it.
             problems += [f"{q.group(0)!r} in {part!r} went to no product" for q in quantities if q not in paired]
         for product, quantity in zip(products, paired, strict=True):
-            value, unit, held = read_quantity(part, quantity, products) if quantity else (None, None, None)
+            value, unit, held = read_quantity(part, quantity, product, products) if quantity else (None, None, None)
             # The reranker reads the whole segment, unless it names more than one product.
             query = part if len(products) == 1 else product["text"]
             found.append(

@@ -86,6 +86,8 @@ class ParsingTests(unittest.TestCase):
             "ten kilos of wheat flour": (10, "kg"),
             "one sugar": (1, None),
             "1.5 litre doodh": (1.5, "l"),
+            ".5 kg cheeni": (0.5, "kg"),  # a leading decimal point is part of the number, not 5 kg
+            "item.5 kg": (None, None),  # digits right after a dot in a word start no quantity
             "Also some tomatoes": (None, None),
             "kal subah tak bhej do": (None, None),  # "do" is a number word only before a unit
         }
@@ -253,6 +255,11 @@ class ReviewFixTests(unittest.TestCase):
         )
         self.assertEqual(self.lines("2 பாஸ்மதி அரிசி", ("பாஸ்மதி அரிசி",)), [("RICE-BASMATI", 2, "kg", None)])
         self.assertEqual(self.lines("one sugar", ("sugar",)), [("SUGAR", 1, "kg", None)])
+        # The word after a quantity that names the next product is not this product's unit.
+        self.assertEqual(
+            self.lines("sugar 2 onions 4 kg", ("sugar", "onions")),
+            [("SUGAR", 2, "kg", None), ("ONION", 4, "kg", None)],
+        )
         self.assertEqual(self.lines("2 basmati chawal", ("basmati chawal",)), [("RICE-BASMATI", 2, "kg", None)])
 
     def test_the_photo_fixture_draws_without_the_system_fonts(self) -> None:
