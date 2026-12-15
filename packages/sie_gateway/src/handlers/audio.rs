@@ -7,7 +7,7 @@ use std::sync::Arc;
 use axum::body::{to_bytes, Body};
 use axum::extract::multipart::Field;
 use axum::extract::{FromRequest, Multipart, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{header, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Serialize;
@@ -19,12 +19,12 @@ use crate::http_error::{
 };
 use crate::server::AppState;
 
+use super::reentry::{copy_inner_headers, copy_native_response_headers};
 use super::serving_disclosure::{DeferredFallbackFinish, FallbackAttempt};
 
 use super::proxy::{
-    failed_input, failed_input_response, invalid_remote_header_response,
-    is_openai_compat_forwarded_header, is_openai_compat_inner_request_header,
-    is_valid_compat_model_id, proxy_request, translate_inner_compat_error, CompatibilityRoute,
+    failed_input, failed_input_response, invalid_remote_header_response, is_valid_compat_model_id,
+    proxy_request, translate_inner_compat_error, CompatibilityRoute,
 };
 
 const MAX_AUDIO_FILE_BYTES: usize = 24 * 1024 * 1024;
@@ -537,28 +537,8 @@ fn format_transcription_response(
     Ok(response)
 }
 
-fn copy_inner_headers(inbound: &HeaderMap) -> HeaderMap {
-    let mut headers = HeaderMap::new();
-    for (name, value) in inbound {
-        if is_openai_compat_inner_request_header(name.as_str()) {
-            headers.append(name.clone(), value.clone());
-        }
-    }
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/x-msgpack"),
-    );
-    headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
-    headers
-}
-
-fn copy_native_response_headers(from: &HeaderMap, to: &mut HeaderMap) {
-    for (name, value) in from {
-        if is_openai_compat_forwarded_header(name.as_str()) {
-            to.insert(name.clone(), value.clone());
-        }
-    }
-}
+/// The content type of the inner request this handler builds.
+const INNER_CONTENT_TYPE: &str = "application/x-msgpack";
 
 #[utoipa::path(
     post,
@@ -652,7 +632,7 @@ pub async fn proxy_openai_transcription(
         .method(Method::POST)
         .uri(uri)
         .version(version);
-    for (name, value) in copy_inner_headers(&inbound_headers).iter() {
+    for (name, value) in copy_inner_headers(&inbound_headers, INNER_CONTENT_TYPE).iter() {
         builder = builder.header(name, value);
     }
     let mut inner_request = match builder.body(Body::from(body)) {
@@ -779,6 +759,7 @@ mod tests {
         add_reentry_headers, assert_inner_request_headers, with_inner_requests, Caller, CallerOnly,
         TestGateway, HYBRID_EXTRACT_MODEL, LOCAL_LANE, REMOTE_LANE,
     };
+    use axum::http::{HeaderMap, HeaderValue};
 
     fn multipart_body(fields: &[(&str, &str)], filename: &str, audio: &[u8]) -> (String, Vec<u8>) {
         let boundary = "sie-audio-test";
@@ -885,7 +866,7 @@ mod tests {
         );
         inbound.append("x-sie-remote", HeaderValue::from_static("forbid"));
         inbound.append("x-sie-remote", HeaderValue::from_static("forbid"));
-        let inner = copy_inner_headers(&inbound);
+        let inner = copy_inner_headers(&inbound, INNER_CONTENT_TYPE);
         assert_eq!(
             inner.get(header::CONTENT_TYPE).unwrap(),
             "application/x-msgpack"

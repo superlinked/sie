@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use axum::body::{to_bytes, Body};
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::Engine as _;
@@ -25,10 +25,10 @@ use crate::http_error::{
 use crate::server::AppState;
 
 use super::proxy::{
-    invalid_remote_header_response, is_openai_compat_forwarded_header,
-    is_openai_compat_inner_request_header, is_valid_compat_model_id, proxy_request,
+    invalid_remote_header_response, is_valid_compat_model_id, proxy_request,
     translate_inner_compat_error_with_param, CompatibilityRoute,
 };
+use super::reentry::{copy_inner_headers, copy_native_response_headers};
 use super::serving_disclosure::{DeferredFallbackFinish, FallbackAttempt};
 
 /// Ingress bound for the JSON speech request.
@@ -326,28 +326,8 @@ fn native_extract_body(request: &SpeechRequest) -> Value {
     })
 }
 
-fn copy_inner_headers(inbound: &HeaderMap) -> HeaderMap {
-    let mut headers = HeaderMap::new();
-    for (name, value) in inbound {
-        if is_openai_compat_inner_request_header(name.as_str()) {
-            headers.append(name.clone(), value.clone());
-        }
-    }
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
-    headers
-}
-
-fn copy_native_response_headers(from: &HeaderMap, to: &mut HeaderMap) {
-    for (name, value) in from {
-        if is_openai_compat_forwarded_header(name.as_str()) {
-            to.insert(name.clone(), value.clone());
-        }
-    }
-}
+/// The content type of the inner request this handler builds.
+const INNER_CONTENT_TYPE: &str = "application/json";
 
 /// The sample bytes of a 16-bit PCM WAV file.
 fn pcm16_samples(wav: &[u8]) -> Result<&[u8], &'static str> {
@@ -535,7 +515,7 @@ pub async fn proxy_openai_speech(State(state): State<Arc<AppState>>, req: Reques
         .method(Method::POST)
         .uri(uri)
         .version(parts.version);
-    for (name, value) in copy_inner_headers(&parts.headers).iter() {
+    for (name, value) in copy_inner_headers(&parts.headers, INNER_CONTENT_TYPE).iter() {
         builder = builder.header(name, value);
     }
     let mut inner_request = match builder.body(Body::from(body)) {
@@ -642,6 +622,7 @@ mod tests {
         add_reentry_headers, assert_inner_request_headers, with_inner_requests, Caller, CallerOnly,
         TestGateway, LOCAL_LANE,
     };
+    use axum::http::{HeaderMap, HeaderValue};
 
     /// A local text-to-speech model on the native extract primitive.
     const SPEECH_MODEL: &str = "\
@@ -1120,7 +1101,7 @@ profiles:
             HeaderValue::from_static("Bearer test"),
         );
         inbound.insert(header::COOKIE, HeaderValue::from_static("secret=drop"));
-        let inner = copy_inner_headers(&inbound);
+        let inner = copy_inner_headers(&inbound, INNER_CONTENT_TYPE);
         assert_eq!(inner[header::CONTENT_TYPE], "application/json");
         assert_eq!(inner[header::ACCEPT], "application/json");
         assert_eq!(inner[header::AUTHORIZATION], "Bearer test");
