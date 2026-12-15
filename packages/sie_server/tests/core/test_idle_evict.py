@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Container
+from collections.abc import Callable, Container
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -74,6 +74,25 @@ def _build_registry(
         engine_config=engine_config,
         pinned_models=pinned_models,
     )
+
+
+async def _wait_until(condition: Callable[[], bool], message: str, timeout_s: float = 5.0) -> None:
+    """Wait, bounded, until ``condition`` holds, however slowly the evictor runs."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    while not condition():
+        assert loop.time() < deadline, message
+        await asyncio.sleep(0.01)
+
+
+async def _wait_for_ticks(get_idle: MagicMock, ticks: int) -> None:
+    """Wait until the evictor has completed ``ticks`` more ticks.
+
+    Each tick snapshots idle models once per memory manager, and these tests
+    have one, so the next snapshot begins only after a tick has finished.
+    """
+    target = get_idle.call_count + ticks + 1
+    await _wait_until(lambda: get_idle.call_count >= target, f"the idle evictor did not complete {ticks} more ticks")
 
 
 # --------------------------------------------------------------------------
@@ -175,10 +194,13 @@ async def test_idle_eviction_unloads_stale_model(mock_load_adapter: MagicMock) -
     assert info_a is not None
     info_a.last_used_at = time.monotonic() - 100.0
 
-    await reg.start_idle_evictor()
-    # Wait for at least one full tick of the loop.
-    await asyncio.sleep(0.05)
-    await reg.stop_idle_evictor()
+    manager = reg._memory_manager
+    with patch.object(manager, "get_idle_models", wraps=manager.get_idle_models) as get_idle:
+        await reg.start_idle_evictor()
+        await _wait_until(lambda: not reg.is_loaded("model-a"), "the stale model was never evicted")
+        # Further ticks, in which model-b would go if it were taken for stale.
+        await _wait_for_ticks(get_idle, 2)
+        await reg.stop_idle_evictor()
 
     assert not reg.is_loaded("model-a")
     assert reg.is_loaded("model-b")
@@ -215,17 +237,23 @@ async def test_touch_postpones_eviction(mock_load_adapter: MagicMock) -> None:
     info.last_used_at = time.monotonic() - 100.0
 
     original_get_idle = reg._memory_manager.get_idle_models
+    snapshots = 0
 
-    def stub_get_idle(*, idle_threshold_s: float, now: float | None = None) -> list[str]:
+    def stub_get_idle(
+        *, idle_threshold_s: float, now: float | None = None, exclude: Container[str] = frozenset()
+    ) -> list[str]:
         # First call returns the stale name; the side-effect is to refresh
         # the model's last_used_at so the in-loop recheck rejects it.
-        result = original_get_idle(idle_threshold_s=idle_threshold_s, now=now)
+        nonlocal snapshots
+        result = original_get_idle(idle_threshold_s=idle_threshold_s, now=now, exclude=exclude)
         info.last_used_at = time.monotonic()
+        snapshots += 1
         return result
 
     with patch.object(reg._memory_manager, "get_idle_models", side_effect=stub_get_idle):
         await reg.start_idle_evictor()
-        await asyncio.sleep(0.05)
+        # The second snapshot begins only after the first tick's recheck.
+        await _wait_until(lambda: snapshots >= 2, "the idle evictor never completed a tick")
         await reg.stop_idle_evictor()
 
     # Model should still be loaded — recheck saved it.
@@ -236,12 +264,14 @@ async def test_touch_postpones_eviction(mock_load_adapter: MagicMock) -> None:
 async def test_idle_eviction_loop_handles_no_stale_models() -> None:
     """An empty stale-list must not crash the loop or unload anything."""
     reg = _build_registry(idle_evict_s=3600)  # very long threshold
-    await reg.start_idle_evictor()
-    await asyncio.sleep(0.05)
-    # Loop should still be running (no exceptions inside).
-    assert reg._idle_evict_task is not None
-    assert not reg._idle_evict_task.done()
-    await reg.stop_idle_evictor()
+    manager = reg._memory_manager
+    with patch.object(manager, "get_idle_models", wraps=manager.get_idle_models) as get_idle:
+        await reg.start_idle_evictor()
+        await _wait_for_ticks(get_idle, 3)
+        # Loop should still be running (no exceptions inside).
+        assert reg._idle_evict_task is not None
+        assert not reg._idle_evict_task.done()
+        await reg.stop_idle_evictor()
 
 
 @pytest.mark.asyncio
@@ -277,6 +307,7 @@ async def test_idle_eviction_skips_already_unloaded(mock_load_adapter: MagicMock
     # lock and runs ``if name not in self._loaded: continue``, the model
     # is genuinely gone. Exercises the snapshot-vs-recheck race path.
     original_get_idle = reg._memory_manager.get_idle_models
+    snapshots = 0
 
     def racing_get_idle(
         *, idle_threshold_s: float, now: float | None = None, exclude: Container[str] = frozenset()
@@ -285,13 +316,16 @@ async def test_idle_eviction_skips_already_unloaded(mock_load_adapter: MagicMock
         # Synchronous unload: drop from the loaded dict directly to avoid
         # awaiting an async call from a sync side-effect. This mimics what
         # any other sync code path that mutated `_loaded` would do.
+        nonlocal snapshots
         reg._loaded.pop("model-y", None)
         reg._memory_manager.unregister_model("model-y")
+        snapshots += 1
         return result
 
     with patch.object(reg._memory_manager, "get_idle_models", side_effect=racing_get_idle):
         await reg.start_idle_evictor()
-        await asyncio.sleep(0.05)
+        # The second snapshot begins only after the first tick's recheck.
+        await _wait_until(lambda: snapshots >= 2, "the idle evictor never completed a tick")
         await reg.stop_idle_evictor()
 
     # No crash, model stays unloaded, and crucially the loop did not try
@@ -326,9 +360,13 @@ async def test_idle_evictor_skips_pinned_model(mock_load_adapter: MagicMock) -> 
         assert info is not None
         info.last_used_at = now - 200.0
 
-    await reg.start_idle_evictor()
-    await asyncio.sleep(0.05)
-    await reg.stop_idle_evictor()
+    manager = reg._memory_manager
+    with patch.object(manager, "get_idle_models", wraps=manager.get_idle_models) as get_idle:
+        await reg.start_idle_evictor()
+        await _wait_until(lambda: not reg.is_loaded("model-evictable"), "the stale model was never evicted")
+        # One model goes per tick: the pinned one would go in the next.
+        await _wait_for_ticks(get_idle, 2)
+        await reg.stop_idle_evictor()
 
     # Non-pinned model evicted; pinned model kept
     assert not reg.is_loaded("model-evictable")
