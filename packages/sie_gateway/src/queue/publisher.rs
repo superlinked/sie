@@ -6509,7 +6509,16 @@ mod tests {
         // the worker, one fills the queue, everything after that is shed.
         let pool = hanging_cleanup_pool(Arc::clone(&attempted), 1, 1);
         assert!(queue_cleanup(Some(&pool), CleanupWork::Payloads("a".to_string())).is_none());
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Wait, bounded, until the worker has taken `a` and reached the store,
+        // so `b` fills the queue rather than racing `a` for it.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while attempted.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "cleanup of a never reached the store"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert!(queue_cleanup(Some(&pool), CleanupWork::Payloads("b".to_string())).is_none());
 
         // Shed: taken off the caller's hands, but never enqueued. The caller
@@ -6676,7 +6685,18 @@ mod tests {
             outcome.error
         );
 
-        // And the wedged cleanup really did start — off the decode task.
+        // And the wedged cleanup really did start — off the decode task. The
+        // handler hands the delete to the cleanup pool without awaiting it, so
+        // `live` can complete before the pool's worker has reached the store:
+        // wait for the delete, bounded, rather than assert at this point.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while attempted.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the wedged cleanup never reached the store"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert_eq!(
             attempted.lock().unwrap().clone(),
             vec![format!("{wedged}_0.bin")],
