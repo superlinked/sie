@@ -26,7 +26,7 @@ from sie_config.config_api import router as config_router
 from sie_config.config_store import ConfigStore
 from sie_config.model_registry import ModelRegistry
 
-_ADAPTER = "sie_server.adapters.pytorch_embedding"
+_ADAPTER = "sie_server.adapters.pytorch_embedding.adapter"
 _OTHER_ADAPTER = "sie_server.adapters.bge_m3_flash"
 
 

@@ -27,7 +27,7 @@ profiles:
     # based 7B+ embedder); the heavy lane has 96 GiB so non-paged
     # attention is fine. May be reconciled with a colleague's
     # in-flight SGLang/arch fix later.
-    adapter_path: sie_server.adapters.pytorch_embedding:PyTorchEmbeddingAdapter
+    adapter_path: sie_server.adapters.pytorch_embedding.adapter:PyTorchEmbeddingAdapter
     adapter_options:
       loadtime:
         trust_remote_code: true

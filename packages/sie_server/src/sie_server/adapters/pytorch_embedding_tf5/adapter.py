@@ -17,7 +17,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from sie_server.adapters.pytorch_embedding import PyTorchEmbeddingAdapter
+from sie_server.adapters.pytorch_embedding.adapter import PyTorchEmbeddingAdapter
 from sie_server.core.loader import is_immutable_revision
 
 

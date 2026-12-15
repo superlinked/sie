@@ -18,8 +18,8 @@ def _loaded(adapter: PyTorchEmbeddingTF5Adapter) -> MagicMock:
     model.config = SimpleNamespace(hidden_size=8)
     model.to.return_value = model
     with (
-        patch("sie_server.adapters.pytorch_embedding.AutoTokenizer"),
-        patch("sie_server.adapters.pytorch_embedding.AutoModel") as auto_model,
+        patch("sie_server.adapters.pytorch_embedding.adapter.AutoTokenizer"),
+        patch("sie_server.adapters.pytorch_embedding.adapter.AutoModel") as auto_model,
     ):
         auto_model.from_pretrained.return_value = model
         adapter.load("cpu")
@@ -35,7 +35,7 @@ def test_only_the_transformers5_bundle_serves_it() -> None:
 
 def test_existing_pytorch_embedding_models_stay_on_the_default_bundle() -> None:
     transformers5 = yaml.safe_load((BUNDLES / "transformers5.yaml").read_text())
-    assert "sie_server.adapters.pytorch_embedding" not in transformers5["adapters"]
+    assert "sie_server.adapters.pytorch_embedding.adapter" not in transformers5["adapters"]
 
 
 def test_checkpoint_code_is_not_trusted_by_default() -> None:
@@ -47,7 +47,7 @@ def test_checkpoint_code_is_not_trusted_by_default() -> None:
 def test_checkpoint_code_needs_an_immutable_revision(revision: str | None) -> None:
     adapter = PyTorchEmbeddingTF5Adapter("org/model", trust_remote_code=True, revision=revision)
     with (
-        patch("sie_server.adapters.pytorch_embedding.AutoModel") as auto_model,
+        patch("sie_server.adapters.pytorch_embedding.adapter.AutoModel") as auto_model,
         pytest.raises(ValueError, match="immutable 40-character revision"),
     ):
         adapter.load("cpu")

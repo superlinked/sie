@@ -41,7 +41,7 @@ from sie_server.adapters.peft_lora_mixin import (
     validate_lora_has_effect,
     validate_lora_target_modules,
 )
-from sie_server.adapters.pytorch_embedding import PyTorchEmbeddingAdapter
+from sie_server.adapters.pytorch_embedding.adapter import PyTorchEmbeddingAdapter
 from sie_server.adapters.sglang.embedding import SGLangEmbeddingAdapter
 from sie_server.api.helpers import ModelStateChecker
 from sie_server.config.model import AdapterOptions, EmbeddingDim, EncodeTask, ModelConfig, ProfileConfig, Tasks
