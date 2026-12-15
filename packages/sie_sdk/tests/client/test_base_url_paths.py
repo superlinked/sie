@@ -1780,7 +1780,15 @@ def test_the_environment_key_is_scoped_to_an_idn_origin_in_either_form(monkeypat
 # A value that is not ASCII, or holds a control character, made httpx raise
 # an encoder error quoting it, or could add a header. Both clients refuse
 # it before sending, without repeating it.
-_UNSENDABLE_GPUS = ["fake-gpu\r\nX-Injected: 1", "fake-pool\u00e9/l4", "l4-fake\u201c"]
+_UNSENDABLE_GPUS = [
+    "fake-gpu\r\nX-Injected: 1",
+    "fake-pool\u00e9/l4",
+    "l4-fake\u201c",
+    "l4-fake ",
+    "l4-fake\t",
+    "fake-pool /l4",
+    "fake-pool/\tl4",
+]
 
 
 @pytest.mark.parametrize("gpu", _UNSENDABLE_GPUS)
@@ -1798,3 +1806,35 @@ async def test_async_gpu_that_cannot_be_a_header_is_refused(recorder: _Recorder,
             await client.encode("m", {"text": "hi"}, gpu=gpu, wait_for_capacity=False)
     assert "fake" not in str(raised.value)
     assert recorder.requests == []
+
+
+# h11 refuses a header value that begins or ends with a space or tab, and
+# its error quotes the value. aiohttp sends it as it is. Both clients refuse
+# such a key, edge header or pool name at construction, without repeating it.
+_EDGE_WHITESPACE = ["fake-value ", "fake-value\t"]
+_WHITESPACE_MESSAGE = "must not begin or end with a space or tab"
+
+
+@pytest.mark.parametrize("client_class", [SIEClient, SIEAsyncClient])
+@pytest.mark.parametrize("value", _EDGE_WHITESPACE)
+def test_api_key_with_edge_whitespace_fails_construction(client_class: Any, value: str) -> None:
+    with pytest.raises(ValueError, match=f"api_key {_WHITESPACE_MESSAGE}") as raised:
+        client_class("https://gateway.test", api_key=value)
+    assert "fake" not in str(raised.value)
+
+
+@pytest.mark.parametrize("client_class", [SIEClient, SIEAsyncClient])
+@pytest.mark.parametrize("value", _EDGE_WHITESPACE)
+def test_edge_header_with_edge_whitespace_fails_construction(client_class: Any, value: str) -> None:
+    with pytest.raises(ValueError, match=f"'X-Edge' {_WHITESPACE_MESSAGE}") as raised:
+        client_class("https://gateway.test", base_url_headers={"X-Edge": value})
+    assert "fake" not in str(raised.value)
+
+
+@pytest.mark.parametrize("client_class", [SIEClient, SIEAsyncClient])
+@pytest.mark.parametrize("value", _EDGE_WHITESPACE)
+def test_pool_name_with_edge_whitespace_fails_construction(client_class: Any, value: str) -> None:
+    # path_segment already refused a tab, as a control character, in its own words.
+    with pytest.raises(ValueError, match="pool name") as raised:
+        client_class("https://gateway.test", pool={"name": value, "gpus": {"l4": 1}})
+    assert "fake" not in str(raised.value)

@@ -145,6 +145,7 @@ from ._shared import (
     build_estimate_envelope,
     build_recommend_body,
     build_responses_body,
+    check_header_value,
     check_request_path,
     check_version_skew,
     compute_retry_delay,
@@ -485,6 +486,8 @@ class SIEAsyncClient:
         # A spec without a name is refused below, with its own message.
         if pool is not None and "name" in pool:
             path_segment(pool["name"], "pool name")
+            # The name is also sent as the X-SIE-Pool header.
+            check_header_value(pool["name"], "pool name")
         self._base_url = base_url.rstrip("/")
         self._request_base_url, self._base_url_auth = split_base_url_credentials(self._base_url)
         self._base_url_headers = copy_base_url_headers(base_url_headers)

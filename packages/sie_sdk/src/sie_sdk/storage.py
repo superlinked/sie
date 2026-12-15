@@ -30,6 +30,8 @@ from urllib.parse import urlparse
 
 from typing_extensions import Never
 
+from sie_sdk.client._shared import check_header_value
+
 logger = logging.getLogger(__name__)
 
 # C0 and C1 control characters, and the Unicode line and paragraph separators.
@@ -1299,9 +1301,7 @@ class AzureBlobBackend(StorageBackend):
             token = credential.get_token("https://storage.azure.com/.default").token
             # The token becomes a header value. The transport quotes one it
             # cannot send in its own error, so it is refused here unrepeated.
-            if not token.isascii() or _CONTROL_CHARACTERS.search(token):
-                msg = "the storage token cannot be sent as a header: it is not ASCII or holds a control character"
-                raise ValueError(msg)
+            check_header_value(token, "the storage token")
             copy_kwargs["source_authorization"] = f"Bearer {token}"
 
         logger.debug(

@@ -274,7 +274,10 @@ class TestAzureServerSideCopy:
     # The token becomes a header value. One that is not ASCII, or holds a
     # control character, made the transport raise an encoder error quoting
     # it. It is refused before any copy starts, without being repeated.
-    @pytest.mark.parametrize("token", ["\u201cfake-token\u201d", "fake-token\u00a0x", "fake-token\r\nX-Injected: 1"])
+    @pytest.mark.parametrize(
+        "token",
+        ["\u201cfake-token\u201d", "fake-token\u00a0x", "fake-token\r\nX-Injected: 1", "fake-token ", "fake-token\t"],
+    )
     def test_token_that_cannot_be_a_header_is_refused(self, token: str) -> None:
         backend, _, dst_container = _azure_backend_with_fakes()
         backend._account_auth["sieacct"] = (
