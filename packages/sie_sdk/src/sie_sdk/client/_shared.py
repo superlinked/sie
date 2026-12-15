@@ -526,10 +526,15 @@ def _validate_api_key(api_key: str) -> None:
     """Reject a key that cannot be sent as a header, without echoing it.
 
     httpx and aiohttp quote an illegal header value in their own error, so a
-    key with a newline would otherwise reach an exception message.
+    key with a newline would otherwise reach an exception message. httpx
+    sends header values as ASCII, and its ``UnicodeEncodeError`` for any
+    other character holds the whole ``Bearer`` value.
     """
     if has_control_character(api_key):
         msg = "api_key contains a control character and cannot be sent as a Bearer token"
+        raise ValueError(msg)
+    if not api_key.isascii():
+        msg = "api_key must be ASCII to be sent as a Bearer token"
         raise ValueError(msg)
 
 
