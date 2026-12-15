@@ -375,7 +375,8 @@ This option applies only to `encode()`, not its ancillary pool-management calls.
 ## Generation execution evidence
 
 `SIEClient.last_model_revision` retains the `X-SIE-Model-Revision` response
-header from the latest call in the current thread. On buffered gateway
+header from the latest call in the current thread. `SIEAsyncClient.last_model_revision`
+does the same for the latest call awaited in the current task. On buffered gateway
 responses, this is the lowercase 64-hex executed bundle/config SHA-256 when
 worker evidence matches the routing snapshot. It is distinct from a catalog
 weights revision such as a 40-hex Hugging Face commit.

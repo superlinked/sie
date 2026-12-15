@@ -8,8 +8,10 @@ retry code. The response table is shared with the TypeScript SDK through
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import functools
+import gc
 import json
 import threading
 import time
@@ -639,6 +641,217 @@ def test_sync_finished_resource_exhausted_wait_counts_once(stub: _StubServer, op
         client.close()
 
 
+_REVISION = "a" * 64
+_REVISION_OPERATIONS = ("encode", "score", "extract", "generate", "responses", "chat_completions")
+
+
+def _with_revision(reply: _Reply) -> _Reply:
+    return _Reply(reply.status, reply.body, {**reply.headers, "X-SIE-Model-Revision": _REVISION})
+
+
+@pytest.mark.parametrize("operation", _REVISION_OPERATIONS)
+def test_sync_model_revision_follows_the_latest_call(stub: _StubServer, operation: str) -> None:
+    with SIEClient(stub.url) as client:
+        stub.replies = [_with_revision(_success(operation))]
+        _call_sync(client, operation)
+        assert client.last_model_revision == _REVISION
+
+        stub.replies = [_success(operation)]
+        _call_sync(client, operation)
+        assert client.last_model_revision is None
+
+
+@pytest.mark.parametrize("operation", _REVISION_OPERATIONS)
+async def test_async_model_revision_follows_the_latest_call(stub: _StubServer, operation: str) -> None:
+    async with SIEAsyncClient(stub.url) as client:
+        assert client.last_model_revision is None
+        stub.replies = [_with_revision(_success(operation))]
+        await _call_async(client, operation)
+        assert client.last_model_revision == _REVISION
+
+        stub.replies = [_success(operation)]
+        await _call_async(client, operation)
+        assert client.last_model_revision is None
+
+
+def test_sync_failed_call_clears_the_model_revision(stub: _StubServer) -> None:
+    with SIEClient(stub.url) as client:
+        stub.replies = [_with_revision(_encode_ok())]
+        client.encode("m", {"id": "a", "text": "hi"})
+        stub.replies = [_coded(400, "INVALID_INPUT")]
+        with pytest.raises(SIEError):
+            client.encode("m", {"id": "a", "text": "hi"})
+        assert client.last_model_revision is None
+
+
+async def test_async_failed_call_clears_the_model_revision(stub: _StubServer) -> None:
+    async with SIEAsyncClient(stub.url) as client:
+        stub.replies = [_with_revision(_encode_ok())]
+        await client.encode("m", {"id": "a", "text": "hi"})
+        stub.replies = [_coded(400, "INVALID_INPUT")]
+        with pytest.raises(SIEError):
+            await client.encode("m", {"id": "a", "text": "hi"})
+        assert client.last_model_revision is None
+
+
+async def test_async_stream_clears_the_model_revision(stub: _StubServer) -> None:
+    async with SIEAsyncClient(stub.url) as client:
+        stub.replies = [_with_revision(_encode_ok())]
+        await client.encode("m", {"id": "a", "text": "hi"})
+        assert client.last_model_revision == _REVISION
+
+        stub.replies = [_sse_reply()]
+        await _call_async(client, "stream_generate")
+        assert client.last_model_revision is None
+
+
+async def test_async_model_revision_is_scoped_to_the_calling_task(stub: _StubServer) -> None:
+    async with SIEAsyncClient(stub.url) as client:
+
+        async def revision_in_task() -> str | None:
+            await client.encode("m", {"id": "a", "text": "hi"})
+            return client.last_model_revision
+
+        stub.replies = [_with_revision(_encode_ok())]
+        assert await asyncio.create_task(revision_in_task()) == _REVISION
+        assert client.last_model_revision is None
+
+
+async def test_async_call_state_never_reaches_another_client(
+    stub: _StubServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Python may give a new object the id of a collected one. Every client
+    # here gets the same id, so state keyed by id would leak between them.
+    monkeypatch.setattr(async_module, "id", lambda _obj: 1, raising=False)
+    async with SIEAsyncClient(stub.url) as first:
+        stub.replies = [_with_revision(_encode_ok())]
+        await first.encode("m", {"id": "a", "text": "hi"})
+        first._record_retry()
+        assert first.last_model_revision == _REVISION
+        async with SIEAsyncClient(stub.url) as second:
+            assert second.last_model_revision is None
+            assert second.last_retry_count == 0
+
+
+async def test_async_call_state_is_released_with_its_client(stub: _StubServer) -> None:
+    def entries() -> int:
+        counts = async_module._LAST_RETRY_COUNTS.get()
+        revisions = async_module._LAST_MODEL_REVISIONS.get()
+        return len(counts or {}) + len(revisions or {})
+
+    before = entries()
+    client = SIEAsyncClient(stub.url)
+    stub.replies = [_with_revision(_encode_ok())]
+    await client.encode("m", {"id": "a", "text": "hi"})
+    assert entries() == before + 2
+    await client.close()
+    del client
+    gc.collect()
+    assert entries() == before
+
+
+_NOT_FOUND = _Reply(404, b'{"detail": {"code": "NOT_FOUND", "message": "no such job"}}', {})
+
+
+def test_sync_failed_job_read_clears_the_previous_call_state(stub: _StubServer) -> None:
+    with SIEClient(stub.url) as client:
+        stub.replies = [_with_revision(_encode_ok())]
+        client.encode("m", {"id": "a", "text": "hi"})
+        client._record_retry()
+        stub.replies = [_NOT_FOUND]
+        with pytest.raises(SIEError):
+            client.jobs.get("job-1")
+        assert client.last_model_revision is None
+        assert client.last_retry_count == 0
+
+
+async def test_async_failed_job_read_clears_the_previous_call_state(stub: _StubServer) -> None:
+    async with SIEAsyncClient(stub.url) as client:
+        stub.replies = [_with_revision(_encode_ok())]
+        await client.encode("m", {"id": "a", "text": "hi"})
+        client._record_retry()
+        stub.replies = [_NOT_FOUND]
+        with pytest.raises(SIEError):
+            await client.jobs.get("job-1")
+        assert client.last_model_revision is None
+        assert client.last_retry_count == 0
+
+
+def test_sync_call_rejected_before_sending_clears_the_previous_call_state(stub: _StubServer) -> None:
+    with SIEClient(stub.url) as client:
+        stub.replies = [_with_revision(_encode_ok())]
+        client.encode("m", {"id": "a", "text": "hi"})
+        with pytest.raises(ValueError, match="traceparent"):
+            client.encode("m", {"id": "a", "text": "hi"}, traceparent="not-a-traceparent")
+        assert client.last_model_revision is None
+
+
+async def test_async_call_rejected_before_sending_clears_the_previous_call_state(stub: _StubServer) -> None:
+    async with SIEAsyncClient(stub.url) as client:
+        stub.replies = [_with_revision(_encode_ok())]
+        await client.encode("m", {"id": "a", "text": "hi"})
+        with pytest.raises(ValueError, match="traceparent"):
+            await client.encode("m", {"id": "a", "text": "hi"}, traceparent="not-a-traceparent")
+        assert client.last_model_revision is None
+
+
+# Every public call of the clients and their jobs, files and batches
+# namespaces clears the previous call's retry count and model revision first,
+# before any validation or request, so neither describes a later call.
+_CALL_STATE_CLASSES = {
+    "sync.py": ("SIEClient", "_SyncJobs", "_SyncFiles", "_SyncBatches"),
+    "async_.py": ("SIEAsyncClient", "_AsyncJobs", "_AsyncFiles", "_AsyncBatches"),
+}
+_NOT_A_CALL = {"close"}
+
+
+def _calls_without_reset_first(source: str, classes: tuple[str, ...]) -> list[str]:
+    missing: list[str] = []
+    for node in ast.parse(source).body:
+        if not isinstance(node, ast.ClassDef) or node.name not in classes:
+            continue
+        for method in node.body:
+            if not isinstance(method, ast.FunctionDef | ast.AsyncFunctionDef):
+                continue
+            if method.name.startswith("_") or method.name in _NOT_A_CALL:
+                continue
+            decorators = {ast.unparse(decorator) for decorator in method.decorator_list}
+            if decorators & {"property", "overload", "staticmethod", "classmethod"}:
+                continue
+            body = method.body
+            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+                body = body[1:]
+            first = ast.unparse(body[0]) if body else ""
+            if first not in ("self._reset_retry_count()", "self._c._reset_retry_count()"):
+                missing.append(f"{node.name}.{method.name}")
+    return missing
+
+
+@pytest.mark.parametrize("module", list(_CALL_STATE_CLASSES))
+def test_every_public_call_clears_the_previous_call_state_first(module: str) -> None:
+    source = (Path(sync_module.__file__).parent / module).read_text()
+    assert _calls_without_reset_first(source, _CALL_STATE_CLASSES[module]) == []
+
+
+def test_reset_sweep_flags_a_call_that_validates_first() -> None:
+    planted = (
+        "class SIEClient:\n"
+        "    def encode(self, x):\n"
+        '        """Doc."""\n'
+        "        check(x)\n"
+        "        self._reset_retry_count()\n"
+        "    def score(self, x):\n"
+        "        self._reset_retry_count()\n"
+        "    @property\n"
+        "    def last_retry_count(self):\n"
+        "        return 0\n"
+        "class _SyncJobs:\n"
+        "    def get(self, job_id):\n"
+        "        return self._c._request_json(job_id)\n"
+    )
+    assert _calls_without_reset_first(planted, ("SIEClient", "_SyncJobs")) == ["SIEClient.encode", "_SyncJobs.get"]
+
+
 def _sse_reply() -> _Reply:
     chunk = {"request_id": "r", "seq": 0, "text_delta": "ok", "done": True}
     return _Reply(200, f"data: {json.dumps(chunk)}\n\n".encode(), {"Content-Type": "text/event-stream"})
@@ -1020,6 +1233,8 @@ _GENERATE_RUNGS: dict[str, _Rung] = {
         (_coded(503, "MODEL_LOADING", "3"), None), None, 2, 3.0, 1, (("wait_for_capacity", False),)
     ),
     "model_loading_wait_ends_budget": _Rung((_coded(503, "MODEL_LOADING", "300"),), ModelLoadingError, 1, 0.0, 0),
+    # A wait exactly as long as the remaining budget also ends it.
+    "model_loading_wait_equals_budget": _Rung((_coded(503, "MODEL_LOADING", "60"),), ModelLoadingError, 1, 0.0, 0),
     "lora_loading_is_terminal": _Rung((_coded(503, "LORA_LOADING", "2"),), ServerError, 1, 0.0, 0),
     "resource_exhausted_then_success": _Rung((_coded(503, "RESOURCE_EXHAUSTED", "2"), None), None, 2, 2.0, 1),
     "resource_exhausted_retries_spent": _Rung(

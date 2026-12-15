@@ -35,6 +35,7 @@ import json
 import logging
 import time
 import warnings
+import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from datetime import datetime, timezone
 from inspect import signature
@@ -123,6 +124,7 @@ from ._shared import (
     JOB_RESULT_REF_MAX_REFRESHES,
     JSON_CONTENT_TYPE,
     MODAL_CONTINUATION_MAX_HOPS,
+    MODEL_REVISION_HEADER,
     MSGPACK_CONTENT_TYPE,
     RECOMMEND_PATH,
     REMOTE_HEADER,
@@ -244,10 +246,17 @@ _SENT_REQUEST_TIMEOUT_ERRORS: tuple[type[BaseException], ...] = (
 
 _LEASE_RENEWAL_MAX_RETRIES = 5
 
-# Per-task retry counts keyed by client id. Each update stores a new dict, so
-# a task spawned from this context never shares counts with its parent.
-_LAST_RETRY_COUNTS: contextvars.ContextVar[dict[int, int] | None] = contextvars.ContextVar(
-    "sie_sdk_async_last_retry_counts", default=None
+# Per-task retry counts keyed by client. Each update stores a new mapping, so
+# a task spawned from this context never shares counts with its parent. The
+# mapping holds each client weakly: a collected client's entry goes away with
+# it, in every copy, so it neither accumulates nor reaches a later client that
+# Python gives the same `id`.
+_LAST_RETRY_COUNTS: contextvars.ContextVar[weakref.WeakKeyDictionary[SIEAsyncClient, int] | None] = (
+    contextvars.ContextVar("sie_sdk_async_last_retry_counts", default=None)
+)
+# Per-task model revisions keyed by client, stored like the retry counts.
+_LAST_MODEL_REVISIONS: contextvars.ContextVar[weakref.WeakKeyDictionary[SIEAsyncClient, str | None] | None] = (
+    contextvars.ContextVar("sie_sdk_async_last_model_revisions", default=None)
 )
 
 
@@ -485,15 +494,35 @@ class SIEAsyncClient:
         through ``asyncio.gather``) records its count in that task only.
         """
         counts = _LAST_RETRY_COUNTS.get()
-        return counts.get(id(self), 0) if counts else 0
+        return counts.get(self, 0) if counts else 0
+
+    @property
+    def last_model_revision(self) -> str | None:
+        """Return the deployed execution revision observed on the latest call awaited in this task.
+
+        Tracked per asyncio context, like :attr:`last_retry_count`. The value
+        is the ``X-SIE-Model-Revision`` header, with the same meaning as the
+        sync client's property: on a gateway buffered response it is the
+        lowercase 64-hex executed bundle/config SHA-256, not the catalog's
+        weights revision. It is ``None`` when the header is absent, including
+        gateway SSE, whose headers precede the terminal execution evidence.
+        """
+        revisions = _LAST_MODEL_REVISIONS.get()
+        return revisions.get(self) if revisions else None
+
+    def _set_model_revision(self, value: str | None) -> None:
+        revisions = weakref.WeakKeyDictionary(_LAST_MODEL_REVISIONS.get() or {})
+        revisions[self] = value
+        _LAST_MODEL_REVISIONS.set(revisions)
 
     def _set_retry_count(self, value: int) -> None:
-        counts = dict(_LAST_RETRY_COUNTS.get() or {})
-        counts[id(self)] = value
+        counts = weakref.WeakKeyDictionary(_LAST_RETRY_COUNTS.get() or {})
+        counts[self] = value
         _LAST_RETRY_COUNTS.set(counts)
 
     def _reset_retry_count(self) -> None:
         self._set_retry_count(0)
+        self._set_model_revision(None)
 
     def _record_retry(self) -> None:
         self._set_retry_count(self.last_retry_count + 1)
@@ -603,6 +632,8 @@ class SIEAsyncClient:
         return merged
 
     def _check_server_version(self, response: _AioResponse) -> None:
+        revision = response.headers.get(MODEL_REVISION_HEADER)
+        self._set_model_revision(revision if isinstance(revision, str) and revision else None)
         if SIEAsyncClient._version_warning_logged:
             return
         server_version = response.headers.get(SERVER_VERSION_HEADER)
@@ -878,6 +909,7 @@ class SIEAsyncClient:
             PoolError: If pool creation fails (e.g., invalid machine profile).
             SIEConnectionError: If unable to connect to the server.
         """
+        self._reset_retry_count()
         if minimum_worker_count is not None and minimum_worker_count < 0:
             msg = "minimum_worker_count must be >= 0"
             raise ValueError(msg)
@@ -1056,6 +1088,7 @@ class SIEAsyncClient:
             PoolInfo if pool exists, None otherwise.
         """
         # Determine pool name (new API or legacy)
+        self._reset_retry_count()
         if name is not None:
             pool_name = name
         elif self._pool_spec is not None:
@@ -1107,6 +1140,7 @@ class SIEAsyncClient:
             True if pool was deleted, False if pool didn't exist.
         """
         # Determine pool name (new API or legacy)
+        self._reset_retry_count()
         if name is not None:
             pool_name = name
         elif self._pool_spec is not None:
@@ -1239,8 +1273,8 @@ class SIEAsyncClient:
         traceparent: str | None = None,
     ) -> EncodeResult | list[EncodeResult]:
         """Async version of encode(). See SIEClient.encode() for details."""
-        validate_encode_traceparent(traceparent)
         self._reset_retry_count()
+        validate_encode_traceparent(traceparent)
         # Track if single item was passed
         single_item = not isinstance(items, list)
         items_list = [items] if single_item else items
@@ -1431,6 +1465,7 @@ class SIEAsyncClient:
 
     async def list_models(self) -> list[ModelInfo]:
         """Async version of list_models(). See SIEClient.list_models() for details."""
+        self._reset_retry_count()
         try:
             response = await self._get(
                 "/v1/models",
@@ -1530,6 +1565,7 @@ class SIEAsyncClient:
             >>> sorted(result["answers"]["spam"])
             ['answer', 'confidence', 'noul', 'type']
         """
+        self._reset_retry_count()
         item, output_schema = system_one_request(state, questions)
         result = await self.extract(
             model,
@@ -1580,6 +1616,7 @@ class SIEAsyncClient:
 
     async def get_model(self, model: str) -> ModelInfo:
         """Async version of get_model(). See SIEClient.get_model() for details."""
+        self._reset_retry_count()
         try:
             response = await self._get(
                 f"/v1/models/{model}",
@@ -1644,6 +1681,7 @@ class SIEAsyncClient:
         mode: Literal["auto", "cluster", "worker"] = "auto",
     ) -> AsyncIterator[StatusMessage]:
         """Stream real-time status updates from the server or gateway."""
+        self._reset_retry_count()
         import websockets
 
         class _NoRedirectConnect(websockets.connect):
@@ -1688,6 +1726,7 @@ class SIEAsyncClient:
 
     async def get_capacity(self, *, gpu: str | None = None) -> CapacityInfo:
         """Async version of get_capacity(). See SIEClient.get_capacity() for details."""
+        self._reset_retry_count()
         try:
             response = await self._get(
                 "/health",
@@ -1761,6 +1800,7 @@ class SIEAsyncClient:
         poll_interval_s: float = 5.0,
     ) -> CapacityInfo:
         """Async version of wait_for_capacity(). See SIEClient.wait_for_capacity() for details."""
+        self._reset_retry_count()
         timeout = timeout_s if timeout_s is not None else DEFAULT_PROVISION_TIMEOUT_S
         start_time = time.monotonic()
 
@@ -2261,6 +2301,7 @@ class SIEAsyncClient:
         ``response.failed`` or error event. Breaking out of the iterator early
         closes the stream so the worker stops generating.
         """
+        self._reset_retry_count()
         pool_name, resolved_gpu = await self._resolve_pool_and_gpu(gpu)
         body = json.dumps(
             build_responses_body(
@@ -2500,6 +2541,7 @@ class SIEAsyncClient:
         ``best_of`` is intentionally not exposed on the streaming surface —
         the gateway rejects ``best_of`` together with ``stream: true``.
         """
+        self._reset_retry_count()
         pool_name, resolved_gpu = await self._resolve_pool_and_gpu(gpu)
         body = json.dumps(
             build_chat_body(
@@ -2580,6 +2622,7 @@ class SIEAsyncClient:
 
         Async counterpart of :meth:`SIEClient.stream_generate`.
         """
+        self._reset_retry_count()
         resolved_grammar = validate_generate_grammar(grammar) if grammar is not None else None
         pool_name, resolved_gpu = await self._resolve_pool_and_gpu(gpu)
         safe_model = model.replace("/", "__")
@@ -3097,6 +3140,7 @@ class _AsyncJobs(_AsyncNamespace):
         options: Mapping[str, Any] | None = None,
     ) -> JobSubmitResult:
         """Async ``jobs.submit``. See :class:`SIEClient` ``.jobs.submit`` for details."""
+        self._c._reset_retry_count()
         body = build_job_body(
             source=source,
             operation=operation,
@@ -3115,10 +3159,12 @@ class _AsyncJobs(_AsyncNamespace):
 
     async def get(self, job_id: str) -> JobStatus:
         """Async ``jobs.get``."""
+        self._c._reset_retry_count()
         return await self._request_json("GET", f"/v1/jobs/{quote(job_id, safe='')}")
 
     async def list(self) -> Sequence[JobStatus]:
         """Async ``jobs.list``."""
+        self._c._reset_retry_count()
         data = await self._request_json("GET", "/v1/jobs")
         if isinstance(data, dict):
             return data.get("data", [])
@@ -3126,6 +3172,7 @@ class _AsyncJobs(_AsyncNamespace):
 
     async def cancel(self, job_id: str) -> JobStatus:
         """Async ``jobs.cancel``."""
+        self._c._reset_retry_count()
         return await self._request_json("POST", f"/v1/jobs/{quote(job_id, safe='')}/cancel")
 
     async def results(self, job_id: str) -> JobResults:
@@ -3139,6 +3186,7 @@ class _AsyncJobs(_AsyncNamespace):
         when a chunk ref could not be decoded. See the sync
         :meth:`SIEClient.jobs.results` for the full contract.
         """
+        self._c._reset_retry_count()
         refreshes = 0
         while True:
             job = await self.get(job_id)
@@ -3209,6 +3257,7 @@ class _AsyncJobs(_AsyncNamespace):
         carrying the status doc's ``outcome``/``error_code``. The default is
         unchanged and back-compatible (see the sync :meth:`SIEClient.jobs.wait`).
         """
+        self._c._reset_retry_count()
         deadline = time.monotonic() + timeout_s
         while True:
             job = await self.get(job_id)
@@ -3280,6 +3329,7 @@ class _AsyncFiles(_AsyncNamespace):
         """Async ``files.upload`` (``POST /v1/files``)."""
         # resolve_upload does blocking path/file-like reads; off-load it so a
         # large upload does not stall the event loop.
+        self._c._reset_retry_count()
         content, name = await asyncio.to_thread(resolve_upload, file, filename)
         query = urlencode({"purpose": purpose, "filename": name})
         try:
@@ -3307,10 +3357,12 @@ class _AsyncFiles(_AsyncNamespace):
         purpose: str = "batch",
     ) -> File:
         """OpenAI-exact alias for :meth:`upload` (``files.create(file=, purpose=)``)."""
+        self._c._reset_retry_count()
         return await self.upload(file, purpose=purpose)
 
     async def retrieve(self, file_id: str) -> File:
         """Async ``files.retrieve`` (``GET /v1/files/{id}``)."""
+        self._c._reset_retry_count()
         return await self._request_json("GET", f"/v1/files/{file_id}")
 
     async def list(
@@ -3322,6 +3374,7 @@ class _AsyncFiles(_AsyncNamespace):
         purpose: str | None = None,
     ) -> Sequence[File]:
         """List the org's live files with OpenAI cursor/filter arguments."""
+        self._c._reset_retry_count()
         page = await self.list_page(after=after, limit=limit, order=order, purpose=purpose)
         return page.get("data", [])
 
@@ -3334,6 +3387,7 @@ class _AsyncFiles(_AsyncNamespace):
         purpose: str | None = None,
     ) -> FileList:
         """Return one file cursor page, including pagination metadata."""
+        self._c._reset_retry_count()
         params = {
             key: value
             for key, value in {
@@ -3359,6 +3413,7 @@ class _AsyncFiles(_AsyncNamespace):
 
     async def content(self, file_id: str) -> bytes:
         """Async ``files.content`` — download a file's raw bytes (``GET /v1/files/{id}/content``)."""
+        self._c._reset_retry_count()
         try:
             response = await self._c._get(
                 f"/v1/files/{file_id}/content",
@@ -3376,6 +3431,7 @@ class _AsyncFiles(_AsyncNamespace):
 
     async def delete(self, file_id: str) -> FileDeleted:
         """Async ``files.delete`` (``DELETE /v1/files/{id}``; additive OpenAI-parity)."""
+        self._c._reset_retry_count()
         return await self._request_json("DELETE", f"/v1/files/{file_id}")
 
 
@@ -3391,6 +3447,7 @@ class _AsyncBatches(_AsyncNamespace):
         metadata: dict[str, Any] | None = None,
     ) -> Batch:
         """Async ``batches.create`` (``POST /v1/batches``)."""
+        self._c._reset_retry_count()
         body: dict[str, Any] = {
             "input_file_id": input_file_id,
             "endpoint": endpoint,
@@ -3402,15 +3459,18 @@ class _AsyncBatches(_AsyncNamespace):
 
     async def retrieve(self, batch_id: str) -> Batch:
         """Async ``batches.retrieve`` (``GET /v1/batches/{id}``)."""
+        self._c._reset_retry_count()
         return await self._request_json("GET", f"/v1/batches/{batch_id}")
 
     async def list(self, *, after: str | None = None, limit: int | None = None) -> Sequence[Batch]:
         """List the org's batches while preserving the historical sequence return."""
+        self._c._reset_retry_count()
         page = await self.list_page(after=after, limit=limit)
         return page.get("data", [])
 
     async def list_page(self, *, after: str | None = None, limit: int | None = None) -> BatchList:
         """Return one batch cursor page, including pagination metadata."""
+        self._c._reset_retry_count()
         params = {key: value for key, value in {"after": after, "limit": limit}.items() if value is not None}
         path = f"/v1/batches?{urlencode(params)}" if params else "/v1/batches"
         data = await self._request_json("GET", path)
@@ -3427,4 +3487,5 @@ class _AsyncBatches(_AsyncNamespace):
 
     async def cancel(self, batch_id: str) -> Batch:
         """Async ``batches.cancel`` (``POST /v1/batches/{id}/cancel``; additive OpenAI-parity)."""
+        self._c._reset_retry_count()
         return await self._request_json("POST", f"/v1/batches/{batch_id}/cancel")
