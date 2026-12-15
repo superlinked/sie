@@ -5255,18 +5255,32 @@ async fn handle_generate_event(
     Ok(())
 }
 
+/// Check one generation publication before it goes to the gateway's inbox,
+/// and stamp the bundle hash on it when one is held. The gateway decodes any
+/// inbox message without a known `kind` as a `WorkResult`, so a publication
+/// must be a map whose `kind` is `chunk` or `nak`. Without a hash the bytes
+/// are published unchanged.
 fn stamp_generate_execution_hash(
     payload: Vec<u8>,
     executed_bundle_config_hash: &str,
 ) -> Result<Vec<u8>, DispatchError> {
-    if executed_bundle_config_hash.is_empty() {
-        return Ok(payload);
-    }
     let mut value: rmpv::Value = rmp_serde::from_slice(&payload)
         .map_err(|error| IpcError::Server(format!("decode generation chunk: {error}")))?;
     let rmpv::Value::Map(fields) = &mut value else {
         return Err(IpcError::Server("generation chunk is not a msgpack map".to_string()).into());
     };
+    let kind = unique_generate_chunk_field(fields, "kind")
+        .map_err(IpcError::Server)?
+        .and_then(rmpv::Value::as_str);
+    if !matches!(kind, Some("chunk" | "nak")) {
+        return Err(IpcError::Server(
+            "generation publication kind must be \"chunk\" or \"nak\"".to_string(),
+        )
+        .into());
+    }
+    if executed_bundle_config_hash.is_empty() {
+        return Ok(payload);
+    }
     fields.retain(|(key, _)| key.as_str() != Some("executed_bundle_config_hash"));
     fields.push((
         rmpv::Value::from("executed_bundle_config_hash"),
@@ -9839,6 +9853,59 @@ mod tests {
         let decoded: serde_json::Value = rmp_serde::from_slice(&stamped).unwrap();
         assert_eq!(decoded["executed_bundle_config_hash"], "hash-a");
         assert_eq!(decoded["text_delta"], "done");
+    }
+
+    /// A generation publication goes to the gateway's inbox unread, so it must
+    /// be a map whose `kind` is `chunk` or `nak`, whether or not a bundle hash
+    /// is stamped on it. Anything else could reach the gateway as a result.
+    #[test]
+    fn generation_publication_must_be_a_chunk_or_nak_map() {
+        let chunk = local_chunk("req-1", "attempt-1", 0, false);
+        let nak = local_nak("req-1", "attempt-1", "kv_budget");
+        let not_a_map =
+            rmp_serde::to_vec(&(Some(11_u64), Some(2_u64), Some(3_u64))).expect("an array");
+        let result = rmp_serde::to_vec_named(&serde_json::json!({
+            "work_item_id": "req-1.0",
+            "request_id": "req-1",
+            "success": true,
+        }))
+        .expect("a map without kind");
+        let other_kind = rmp_serde::to_vec_named(&serde_json::json!({
+            "kind": "result_chunk_v1",
+            "request_id": "req-1",
+        }))
+        .expect("a map of another kind");
+        let mut duplicate_kind = Vec::new();
+        rmpv::encode::write_value(
+            &mut duplicate_kind,
+            &MsgValue::Map(vec![
+                ("kind".into(), "chunk".into()),
+                ("kind".into(), "result_chunk_v1".into()),
+            ]),
+        )
+        .expect("a map with two kinds");
+
+        for hash in ["", "hash-a"] {
+            for accepted in [&chunk, &nak] {
+                let published = stamp_generate_execution_hash(accepted.clone(), hash)
+                    .expect("a chunk or nak map is published");
+                if hash.is_empty() {
+                    assert_eq!(&published, accepted, "published unchanged");
+                }
+            }
+            for refused in [
+                &not_a_map,
+                &result,
+                &other_kind,
+                &duplicate_kind,
+                &vec![0xc1],
+            ] {
+                assert!(
+                    stamp_generate_execution_hash(refused.clone(), hash).is_err(),
+                    "refused with hash {hash:?}"
+                );
+            }
+        }
     }
 
     fn local_chunk(request_id: &str, attempt_id: &str, seq: u32, done: bool) -> Vec<u8> {

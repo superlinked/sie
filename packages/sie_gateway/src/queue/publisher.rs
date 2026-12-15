@@ -824,7 +824,17 @@ struct ResultChunkV1 {
 /// Typed unit counts on the result path (see [`WorkResult::units`]).
 /// Every field optional: a field is present only when the worker had an
 /// authoritative count for it.
+///
+/// Workers send a named map, and the gateway binds each count by its key.
+/// Declaration order is not a wire contract: the engine and the worker
+/// sidecar declare the fields after `pairs` in another order than this
+/// struct. Only the first [`POSITIONAL_UNIT_COUNTS`] fields are declared in
+/// the same order everywhere, so a positional array longer than that is
+/// refused rather than bound by index (see the `Deserialize` impl below).
+/// `remote = "Self"` turns the derives into inherent functions the
+/// hand-written impls below call.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct UnitCounts {
     #[serde(default)]
     pub input_tokens: Option<u64>,
@@ -835,14 +845,15 @@ pub struct UnitCounts {
     /// Exact duration of accepted audio input in integer milliseconds.
     #[serde(default)]
     pub audio_ms: Option<u64>,
-    /// Exact number of successfully scored query-document pairs. Appended to
-    /// preserve the legacy positional MessagePack field order.
+    /// Exact number of successfully scored query-document pairs. The last of
+    /// the fields every declaration puts in the same position.
     #[serde(default)]
     pub pairs: Option<u64>,
     /// Host-measured GPU-time share for sole-tenant sealed custom serving,
     /// in whole seconds (ceil, request minimum 1). Stamped by the trusted
     /// dispatcher — never by in-jail code — and only on sealed lanes;
-    /// catalog workers never emit it. Appended like `pairs`.
+    /// catalog workers never emit it, and the worker sidecar does not declare
+    /// it. Read by name only.
     #[serde(default)]
     pub gpu_second: Option<u64>,
     /// Generated tokens on the per-ITEM result path (#2432). The realtime
@@ -850,16 +861,115 @@ pub struct UnitCounts {
     /// ``UsageBlock`` instead; this field is how ONE buffered generation
     /// item's authoritative `completion_tokens` reaches the jobs/batch
     /// settle path, which rates every item from `WorkResult.units`.
-    /// Appended last, like `pairs`/`gpu_second`, so the legacy positional
-    /// MessagePack field order is preserved.
+    /// Read by name only.
     #[serde(default)]
     pub output_tokens: Option<u64>,
     /// Score only: the part of `input_tokens` that is the caller's own text
     /// (query, post-truncation document and any supplied instruction, each
     /// tokenized alone), excluding the adapter's prompt-template tokens.
-    /// Never above `input_tokens`. Appended last, like `output_tokens`.
+    /// Never above `input_tokens`. Read by name only.
     #[serde(default)]
     pub content_input_tokens: Option<u64>,
+}
+
+/// How many leading [`UnitCounts`] fields the engine, the worker sidecar and
+/// the gateway declare in the same order: `input_tokens`, `pages`, `images`,
+/// `audio_ms` and `pairs`.
+const POSITIONAL_UNIT_COUNTS: usize = 5;
+
+impl Serialize for UnitCounts {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        UnitCounts::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for UnitCounts {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+        use std::fmt;
+
+        struct UnitCountsVisitor;
+
+        impl<'de> Visitor<'de> for UnitCountsVisitor {
+            type Value = UnitCounts;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(
+                    f,
+                    "a map of unit counts, or an array of at most {POSITIONAL_UNIT_COUNTS}"
+                )
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                UnitCounts::deserialize(serde::de::value::MapAccessDeserializer::new(NamedKeys(
+                    map,
+                )))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut slots = [None; POSITIONAL_UNIT_COUNTS];
+                let mut len = 0;
+                while let Some(count) = seq.next_element::<Option<u64>>()? {
+                    if let Some(slot) = slots.get_mut(len) {
+                        *slot = count;
+                    }
+                    len += 1;
+                }
+                if len > POSITIONAL_UNIT_COUNTS {
+                    return Err(A::Error::invalid_length(
+                        len,
+                        &"at most 5 positional unit counts",
+                    ));
+                }
+                let [input_tokens, pages, images, audio_ms, pairs] = slots;
+                Ok(UnitCounts {
+                    input_tokens,
+                    pages,
+                    images,
+                    audio_ms,
+                    pairs,
+                    ..UnitCounts::default()
+                })
+            }
+        }
+
+        deserializer.deserialize_any(UnitCountsVisitor)
+    }
+}
+
+/// A map whose every key must be a string, handed on as that string.
+///
+/// serde-derive reads an integer key as the index of a declared field, so a
+/// derived decoder fed `{5: 6}` sets its sixth field. Wrapping the map in
+/// `NamedKeys` before it reaches a derived decoder binds every value by its
+/// field name and refuses any other key.
+pub(crate) struct NamedKeys<A>(pub(crate) A);
+
+impl<'de, A: serde::de::MapAccess<'de>> serde::de::MapAccess<'de> for NamedKeys<A> {
+    type Error = A::Error;
+
+    fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        match self.0.next_key::<String>()? {
+            Some(key) => seed
+                .deserialize(serde::de::value::StringDeserializer::new(key))
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.0.next_value_seed(seed)
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        self.0.size_hint()
+    }
 }
 
 struct CachedStreamInfo {
@@ -2346,10 +2456,10 @@ fn envelope_kind(value: &rmpv::Value) -> Option<&str> {
 #[derive(Debug)]
 enum InboxWork {
     ResultChunk(Box<ResultChunkV1>),
-    /// A `result_chunk_v1` envelope that failed to decode. The request is
-    /// known (from the fast-path peek) and must be failed, and that failure
-    /// has to be ordered against the request's other inbox work.
-    ResultChunkDecodeFailure {
+    /// A result, or a `result_chunk_v1` envelope, that failed to decode. The
+    /// request is known (from the fast-path peek) and must be failed, and
+    /// that failure has to be ordered against the request's other inbox work.
+    ResultDecodeFailure {
         request_id: String,
     },
     Chunk(Box<ChunkEnvelope>),
@@ -2363,7 +2473,7 @@ impl ShardKeyed for InboxWork {
     fn shard_key(&self) -> &str {
         match self {
             Self::ResultChunk(chunk) => &chunk.request_id,
-            Self::ResultChunkDecodeFailure { request_id } => request_id,
+            Self::ResultDecodeFailure { request_id } => request_id,
             Self::Chunk(chunk) => &chunk.request_id,
             Self::Nak(nak) => &nak.request_id,
             Self::Result(result) => &result.request_id,
@@ -2401,10 +2511,15 @@ fn inbox_work_for_payload(payload: &[u8], is_tracked: impl Fn(&str) -> bool) -> 
         }
     }
 
+    // Decode errors are logged by a fixed reason, never by serde's message,
+    // which can repeat a value the worker sent.
     let value: rmpv::Value = match rmp_serde::from_slice(payload) {
         Ok(value) => value,
         Err(e) => {
-            warn!(error = %e, "failed to decode inbox payload");
+            warn!(
+                kind = decode_error_kind(&e),
+                "failed to decode inbox payload"
+            );
             return None;
         }
     };
@@ -2412,13 +2527,13 @@ fn inbox_work_for_payload(payload: &[u8], is_tracked: impl Fn(&str) -> bool) -> 
     match envelope_kind(&value) {
         Some(RESULT_CHUNK_KIND) => match rmpv::ext::from_value::<ResultChunkV1>(value) {
             Ok(chunk) => Some(InboxWork::ResultChunk(Box::new(chunk))),
-            Err(e) => {
+            Err(_) => {
                 telemetry::record_queue_result_chunk_received(None);
                 telemetry::record_queue_result_chunk_rejection(
                     telemetry::QueueResultChunkRejectionReason::Decode,
                 );
-                warn!(error = %e, "failed to decode result chunk envelope");
-                request_id_hint.map(|request_id| InboxWork::ResultChunkDecodeFailure {
+                warn!("failed to decode result chunk envelope");
+                request_id_hint.map(|request_id| InboxWork::ResultDecodeFailure {
                     request_id: request_id.to_string(),
                 })
             }
@@ -2426,8 +2541,8 @@ fn inbox_work_for_payload(payload: &[u8], is_tracked: impl Fn(&str) -> bool) -> 
         // Chunk envelopes feed the streaming aggregator.
         Some("chunk") => match rmpv::ext::from_value::<ChunkEnvelope>(value) {
             Ok(chunk) => Some(InboxWork::Chunk(Box::new(chunk))),
-            Err(e) => {
-                warn!(error = %e, "failed to decode chunk envelope");
+            Err(_) => {
+                warn!("failed to decode chunk envelope");
                 None
             }
         },
@@ -2436,21 +2551,39 @@ fn inbox_work_for_payload(payload: &[u8], is_tracked: impl Fn(&str) -> bool) -> 
         // transport-style terminal outcome to the HTTP handler.
         Some("nak") => match rmpv::ext::from_value::<NakEnvelope>(value) {
             Ok(nak) => Some(InboxWork::Nak(Box::new(nak))),
-            Err(e) => {
-                warn!(error = %e, "failed to decode nak envelope");
+            Err(_) => {
+                warn!("failed to decode nak envelope");
                 None
             }
         },
         // Anything else (encode/score/extract WorkResults — an array-shaped
         // payload, or a map with an unknown/absent `kind`) flows to the
-        // ResultCollector path.
+        // ResultCollector path. A result that fails to decode fails its
+        // request at once instead of leaving it to time out.
         _ => match rmpv::ext::from_value::<WorkResult>(value) {
             Ok(result) => Some(InboxWork::Result(Box::new(result))),
-            Err(e) => {
-                warn!(error = %e, "failed to decode inbox result");
-                None
+            Err(_) => {
+                warn!("failed to decode inbox result");
+                request_id_hint.map(|request_id| InboxWork::ResultDecodeFailure {
+                    request_id: request_id.to_string(),
+                })
             }
         },
+    }
+}
+
+/// A fixed label for an inbox decode error: the error's own message can
+/// repeat bytes the worker sent.
+fn decode_error_kind(error: &rmp_serde::decode::Error) -> &'static str {
+    use rmp_serde::decode::Error;
+    match error {
+        Error::InvalidMarkerRead(_) | Error::InvalidDataRead(_) => "truncated",
+        Error::TypeMismatch(_) => "type_mismatch",
+        Error::OutOfRange => "out_of_range",
+        Error::LengthMismatch(_) => "length_mismatch",
+        Error::Utf8Error(_) => "utf8",
+        Error::DepthLimitExceeded => "depth_limit",
+        Error::Uncategorized(_) | Error::Syntax(_) => "syntax",
     }
 }
 
@@ -5093,7 +5226,7 @@ impl WorkPublisher {
     async fn apply_inbox_work(&self, work: InboxWork) {
         match work {
             InboxWork::ResultChunk(chunk) => self.handle_result_chunk(*chunk).await,
-            InboxWork::ResultChunkDecodeFailure { request_id } => {
+            InboxWork::ResultDecodeFailure { request_id } => {
                 self.fail_result_chunk_request(&request_id).await;
             }
             InboxWork::Chunk(chunk) => self.handle_chunk(*chunk).await,
@@ -6094,30 +6227,163 @@ mod tests {
         assert_eq!(decoded.output_tokens, None);
     }
 
-    /// `output_tokens` (#2432) is additive: a worker that already stamps
-    /// `pairs` and `gpu_second` positionally must keep decoding without a
-    /// field shift, and the new dimension must read as absent — never as a
-    /// fabricated zero the settle path would bill.
+    /// The first five unit counts are declared in the same order by the
+    /// engine, the worker sidecar and the gateway, so a positional array of
+    /// at most five slots binds each count to its own field.
     #[test]
-    fn unit_counts_output_tokens_is_wire_additive() {
-        let legacy = rmp_serde::to_vec(&(
+    fn unit_counts_accept_the_five_slots_every_declaration_shares() {
+        let positional = rmp_serde::to_vec(&(
+            Some(11_u64),
+            Some(2_u64),
+            Some(3_u64),
+            Some(4_000_u64),
+            Some(5_u64),
+        ))
+        .expect("positional units");
+        let decoded: UnitCounts = rmp_serde::from_slice(&positional).expect("five slots");
+        assert_eq!(
+            decoded,
+            UnitCounts {
+                input_tokens: Some(11),
+                pages: Some(2),
+                images: Some(3),
+                audio_ms: Some(4_000),
+                pairs: Some(5),
+                ..UnitCounts::default()
+            }
+        );
+
+        let named = rmp_serde::to_vec_named(&serde_json::json!({
+            "gpu_second": 6,
+            "content_input_tokens": 7,
+            "output_tokens": 8,
+        }))
+        .expect("named units");
+        let decoded: UnitCounts = rmp_serde::from_slice(&named).expect("named units");
+        assert_eq!(decoded.gpu_second, Some(6));
+        assert_eq!(decoded.content_input_tokens, Some(7));
+        assert_eq!(decoded.output_tokens, Some(8));
+        assert_eq!(decoded.input_tokens, None);
+    }
+
+    /// From the sixth slot on, the worker sidecar declares
+    /// `content_input_tokens, output_tokens` where the gateway declares
+    /// `gpu_second, output_tokens, content_input_tokens`. A longer positional
+    /// array would bill one count as another, so it is refused, and the error
+    /// names no count.
+    #[test]
+    fn unit_counts_reject_a_seven_slot_array_in_the_sidecar_order() {
+        let sidecar_order = rmp_serde::to_vec(&(
             Some(11_u64),
             Some(2_u64),
             Some(3_u64),
             Some(4_000_u64),
             Some(5_u64),
             Some(6_u64),
+            Some(7_u64),
         ))
-        .expect("legacy positional units through gpu_second");
-        let decoded: UnitCounts = rmp_serde::from_slice(&legacy).expect("additive decode");
+        .expect("positional units in the sidecar order");
+        let error = rmp_serde::from_slice::<UnitCounts>(&sidecar_order)
+            .expect_err("a seven-slot array is refused")
+            .to_string();
+        assert!(error.contains("at most 5"), "{error}");
+        assert!(!error.contains("4000"), "{error}");
+    }
 
-        assert_eq!(decoded.input_tokens, Some(11));
-        assert_eq!(decoded.pages, Some(2));
-        assert_eq!(decoded.images, Some(3));
-        assert_eq!(decoded.audio_ms, Some(4_000));
-        assert_eq!(decoded.pairs, Some(5));
+    /// The same refusal on the inbox: a result whose `units` is a long
+    /// positional array is not decoded, while five slots still are.
+    #[test]
+    fn inbox_refuses_a_result_with_long_positional_units() {
+        let result = |slots: u64| {
+            let mut bytes = Vec::new();
+            rmpv::encode::write_value(
+                &mut bytes,
+                &rmpv::Value::Map(vec![
+                    ("work_item_id".into(), "req-1.0".into()),
+                    ("request_id".into(), "req-1".into()),
+                    ("item_index".into(), 0.into()),
+                    ("success".into(), true.into()),
+                    (
+                        "units".into(),
+                        rmpv::Value::Array((1..=slots).map(rmpv::Value::from).collect()),
+                    ),
+                ]),
+            )
+            .expect("encode result");
+            bytes
+        };
+        let Some(InboxWork::Result(decoded)) = inbox_work_for_payload(&result(5), |_| true) else {
+            panic!("a result with five positional unit counts decodes");
+        };
+        assert_eq!(decoded.units.and_then(|units| units.pairs), Some(5));
+        for slots in [6, 7, 8] {
+            assert!(
+                matches!(
+                    inbox_work_for_payload(&result(slots), |_| true),
+                    Some(InboxWork::ResultDecodeFailure { .. })
+                ),
+                "{slots} positional unit counts are refused"
+            );
+        }
+    }
+
+    /// serde-derive reads an integer map key as a field index, so `{5: 6}`
+    /// would set the sixth declared field. Keys must be field names.
+    #[test]
+    fn unit_counts_refuse_integer_keys() {
+        let encode = |fields: Vec<(rmpv::Value, rmpv::Value)>| {
+            let mut bytes = Vec::new();
+            rmpv::encode::write_value(&mut bytes, &rmpv::Value::Map(fields)).expect("encode");
+            bytes
+        };
+        for fields in [
+            vec![(5.into(), 6.into())],
+            vec![(0.into(), 11.into())],
+            vec![("input_tokens".into(), 11.into()), (7.into(), 2.into())],
+        ] {
+            assert!(
+                rmp_serde::from_slice::<UnitCounts>(&encode(fields.clone())).is_err(),
+                "{fields:?} is refused"
+            );
+            let units = rmpv::Value::Map(fields);
+            let result = encode(vec![
+                ("work_item_id".into(), "req-1.0".into()),
+                ("request_id".into(), "req-1".into()),
+                ("success".into(), true.into()),
+                ("units".into(), units.clone()),
+            ]);
+            assert!(
+                matches!(
+                    inbox_work_for_payload(&result, |_| true),
+                    Some(InboxWork::ResultDecodeFailure { ref request_id }) if request_id == "req-1"
+                ),
+                "a result with units {units} fails its request"
+            );
+        }
+        let named = encode(vec![("gpu_second".into(), 6.into())]);
+        let decoded: UnitCounts = rmp_serde::from_slice(&named).expect("named key");
         assert_eq!(decoded.gpu_second, Some(6));
-        assert_eq!(decoded.output_tokens, None);
+    }
+
+    /// A single-message result that fails to decode fails its request at once,
+    /// rather than leaving it to time out. Without a request id there is no
+    /// request to fail, so it is dropped.
+    #[test]
+    fn inbox_work_turns_an_undecodable_result_into_keyed_failure_work() {
+        let payload = rmp_serde::to_vec_named(&serde_json::json!({
+            "request_id": "req-bad",
+            "success": "not-a-bool",
+        }))
+        .expect("encode malformed result");
+        match inbox_work_for_payload(&payload, |_| true) {
+            Some(work @ InboxWork::ResultDecodeFailure { .. }) => {
+                assert_eq!(work.shard_key(), "req-bad");
+            }
+            other => panic!("expected keyed failure work, got {other:?}"),
+        }
+        let anonymous =
+            rmp_serde::to_vec_named(&serde_json::json!({"success": "not-a-bool"})).unwrap();
+        assert!(inbox_work_for_payload(&anonymous, |_| true).is_none());
     }
 
     #[test]
@@ -8375,7 +8641,9 @@ mod tests {
             retry_after_s: None,
         };
 
-        let encoded = rmp_serde::to_vec(&result).unwrap();
+        // Workers send named maps; an eight-slot positional `units` array is
+        // refused (see `unit_counts_reject_a_seven_slot_array_in_the_sidecar_order`).
+        let encoded = rmp_serde::to_vec_named(&result).unwrap();
         let decoded: WorkResult = rmp_serde::from_slice(&encoded).unwrap();
 
         assert_eq!(decoded.request_id, "req-1");
@@ -8731,7 +8999,7 @@ mod tests {
         .expect("encode malformed transfer");
 
         match inbox_work_for_payload(&payload, |_| true) {
-            Some(work @ InboxWork::ResultChunkDecodeFailure { .. }) => {
+            Some(work @ InboxWork::ResultDecodeFailure { .. }) => {
                 assert_eq!(
                     work.shard_key(),
                     "req-bad",

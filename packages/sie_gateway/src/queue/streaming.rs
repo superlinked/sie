@@ -286,7 +286,13 @@ impl UsageBlock {
 /// The usage block exactly as a worker sent it. Decoding goes through this so
 /// the cached count is clamped to `prompt_tokens`, and the reasoning count to
 /// `completion_tokens`, once, before any surface serializes the block back out.
+///
+/// The block is read by field name only: an array, or a map with a key that
+/// is not a string, is refused rather than bound by field index (see the
+/// `Deserialize` impl below). `remote = "Self"` turns the derive into an
+/// inherent function that impl calls.
 #[derive(Deserialize)]
+#[serde(remote = "Self")]
 struct WorkerUsageBlock {
     #[serde(default)]
     prompt_tokens: u32,
@@ -304,6 +310,31 @@ struct WorkerUsageBlock {
     completion_tokens_details: Option<CompletionTokensDetails>,
     #[serde(default)]
     upstream_usage: Option<UpstreamTokenUsage>,
+}
+
+impl<'de> Deserialize<'de> for WorkerUsageBlock {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct NamedUsage;
+
+        impl<'de> serde::de::Visitor<'de> for NamedUsage {
+            type Value = WorkerUsageBlock;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a usage block keyed by field name")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                WorkerUsageBlock::deserialize(serde::de::value::MapAccessDeserializer::new(
+                    crate::queue::publisher::NamedKeys(map),
+                ))
+            }
+        }
+
+        deserializer.deserialize_any(NamedUsage)
+    }
 }
 
 impl From<WorkerUsageBlock> for UsageBlock {
@@ -1691,6 +1722,37 @@ mod tests {
         ] {
             assert!(decode(Some(invalid)).is_err());
         }
+    }
+
+    /// A usage block binds each count by its name. serde-derive would read an
+    /// array, or an integer key, by field index, so `[3, 5, 8, 0, 7]` or
+    /// `{4: 7}` would set `gpu_second`. Both are refused.
+    #[test]
+    fn terminal_usage_is_read_by_name_only() {
+        let encode = |value: rmpv::Value| {
+            let mut bytes = Vec::new();
+            rmpv::encode::write_value(&mut bytes, &value).expect("encode usage block");
+            bytes
+        };
+        let positional = rmpv::Value::Array(vec![3.into(), 5.into(), 8.into(), 0.into(), 7.into()]);
+        let integer_key = rmpv::Value::Map(vec![(4.into(), 7.into())]);
+        let mixed = rmpv::Value::Map(vec![
+            ("prompt_tokens".into(), 3.into()),
+            (4.into(), 7.into()),
+        ]);
+        for refused in [positional, integer_key, mixed] {
+            assert!(
+                rmp_serde::from_slice::<UsageBlock>(&encode(refused.clone())).is_err(),
+                "{refused} is refused"
+            );
+        }
+        let named = rmpv::Value::Map(vec![
+            ("prompt_tokens".into(), 3.into()),
+            ("gpu_second".into(), 7.into()),
+        ]);
+        let decoded: UsageBlock = rmp_serde::from_slice(&encode(named)).expect("named usage");
+        assert_eq!(decoded.prompt_tokens, 3);
+        assert_eq!(decoded.gpu_second, Some(7));
     }
 
     #[test]
