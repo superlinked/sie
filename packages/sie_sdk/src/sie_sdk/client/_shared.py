@@ -482,7 +482,8 @@ def modal_continuation_path(base_url: str, response: _HttpResponse) -> str | Non
     non-idempotent POST. Only the documented attempt-token shape on the exact
     configured origin, under the base URL's own path, is accepted so SDK
     credentials can never cross an origin boundary. The path returned is
-    relative to the base URL.
+    relative to the base URL. A relative ``Location`` is read against the
+    base URL as written, so an empty segment of its path is kept.
     """
     if response.status_code != 303:
         return None
@@ -495,7 +496,14 @@ def modal_continuation_path(base_url: str, response: _HttpResponse) -> str | Non
         return None
 
     try:
-        resolved = urljoin(f"{base_url.rstrip('/')}/", location)
+        reference = urlsplit(location)
+        if reference.scheme or reference.netloc or location.startswith("/"):
+            resolved = urljoin(f"{base_url.rstrip('/')}/", location)
+        else:
+            # urljoin drops an empty segment of the base URL's own path, so a
+            # relative reference is joined to it as written. A dot segment
+            # in it is then refused with the rest of the path checks.
+            resolved = f"{base_url.rstrip('/')}/{location}"
     except ValueError:
         return None
     if not request_matches_base_url_origin(base_url, resolved):

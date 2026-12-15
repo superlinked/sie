@@ -200,6 +200,29 @@ async def test_async_continuation_stays_under_the_base_url_path(recorder: _Recor
     assert recorder.requests == [("POST", "/prefix/v1/generate/m"), ("GET", f"/prefix/v1/result?{_TOKEN}=t1")]
 
 
+# A base URL path with an empty segment keeps it on the continuation too.
+def test_sync_relative_continuation_keeps_an_empty_base_url_segment(recorder: _Recorder) -> None:
+    recorder.replies = [_redirect(f"v1/result?{_TOKEN}=t1"), _generated()]
+    with SIEClient(f"{recorder.origin}/edge//tenant") as client:
+        result = client.generate("m", "hi", max_new_tokens=4)
+    assert result["text"] == "ok"
+    assert recorder.requests == [
+        ("POST", "/edge//tenant/v1/generate/m"),
+        ("GET", f"/edge//tenant/v1/result?{_TOKEN}=t1"),
+    ]
+
+
+async def test_async_relative_continuation_keeps_an_empty_base_url_segment(recorder: _Recorder) -> None:
+    recorder.replies = [_redirect(f"v1/result?{_TOKEN}=t1"), _generated()]
+    async with SIEAsyncClient(f"{recorder.origin}/edge//tenant") as client:
+        result = await client.generate("m", "hi", max_new_tokens=4)
+    assert result["text"] == "ok"
+    assert recorder.requests == [
+        ("POST", "/edge//tenant/v1/generate/m"),
+        ("GET", f"/edge//tenant/v1/result?{_TOKEN}=t1"),
+    ]
+
+
 # A byte in the Location that is not UTF-8 refuses the continuation in both
 # clients, so the 303 is answered as one that cannot be followed.
 def test_sync_continuation_with_a_byte_that_is_not_utf8_is_not_followed(recorder: _Recorder) -> None:
@@ -324,6 +347,26 @@ def test_continuation_prefix_matches_escaped_unreserved_characters(base: str, lo
 )
 def test_payload_ref_prefix_matches_escaped_unreserved_characters(base: str, ref: str, under: bool) -> None:
     assert request_under_base_url(base, ref) is under
+
+
+# A relative Location is joined to the base URL as it is written, so an empty
+# segment of the base URL's own path stays where it was.
+@pytest.mark.parametrize(
+    ("base", "location", "path"),
+    [
+        ("https://gateway.test/edge//tenant", f"v1/result?{_TOKEN}=t", f"/v1/result?{_TOKEN}=t"),
+        ("https://gateway.test/edge//tenant/", f"v1/result?{_TOKEN}=t", f"/v1/result?{_TOKEN}=t"),
+        ("https://gateway.test/edge//tenant", f"/edge//tenant/v1/result?{_TOKEN}=t", f"/v1/result?{_TOKEN}=t"),
+        ("https://gateway.test/edge//tenant", f"/edge/tenant/v1/result?{_TOKEN}=t", None),
+        ("https://gateway.test/edge//tenant", f"../tenant/v1/result?{_TOKEN}=t", None),
+        ("https://gateway.test/edge//tenant", f"./v1/result?{_TOKEN}=t", None),
+        ("https://gateway.test/edge//tenant", f"v1/../v1/result?{_TOKEN}=t", None),
+        ("https://gateway.test/edge//tenant", f"v1//result?{_TOKEN}=t", None),
+        ("https://gateway.test/edge//tenant", f"\\\\other.test/v1/result?{_TOKEN}=t", None),
+    ],
+)
+def test_relative_continuation_keeps_the_base_url_path(base: str, location: str, path: str | None) -> None:
+    assert _continuation(base, location) == path
 
 
 class _SurrogateRedirect:
