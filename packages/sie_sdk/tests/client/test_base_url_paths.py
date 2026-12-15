@@ -381,6 +381,32 @@ def test_continuation_prefix_matches_escaped_unreserved_characters(base: str, lo
     assert _continuation(base, location) == path
 
 
+# More Location shapes: an encoded dot in the prefix against a base URL
+# whose path holds a dot, a query-only Location, and a relative Location
+# that reads as a scheme. These pass already and guard the path checks.
+@pytest.mark.parametrize(
+    ("base", "location", "path"),
+    [
+        ("https://gateway.test/api.v1", f"/api%2Ev1/v1/result?{_TOKEN}=t", f"/v1/result?{_TOKEN}=t"),
+        ("https://gateway.test/api.v1", f"/api%2e%2ev1/v1/result?{_TOKEN}=t", None),
+        ("https://gateway.test/prefix", f"/prefix%2E/v1/result?{_TOKEN}=t", None),
+        ("https://gateway.test/prefix", f"/%2E%2E/prefix/v1/result?{_TOKEN}=t", None),
+        ("https://gateway.test/prefix", f"?{_TOKEN}=t", None),
+        ("https://gateway.test/prefix/", f"?{_TOKEN}=t", None),
+        ("https://gateway.test", f"?{_TOKEN}=t", f"/?{_TOKEN}=t"),
+        ("https://gateway.test/prefix", f"a:b/v1/result?{_TOKEN}=t", None),
+        ("https://gateway.test/prefix", f"v1:result?{_TOKEN}=t", None),
+        # urljoin, like a browser, reads the base URL's own scheme with no
+        # authority as a relative reference, which stays under the base URL.
+        ("https://gateway.test/prefix", f"https:v1/result?{_TOKEN}=t", f"/v1/result?{_TOKEN}=t"),
+        ("https://gateway.test/prefix", f"http:v1/result?{_TOKEN}=t", None),
+        ("https://gateway.test/prefix", f"https:../other/v1/result?{_TOKEN}=t", None),
+    ],
+)
+def test_more_continuation_location_shapes(base: str, location: str, path: str | None) -> None:
+    assert _continuation(base, location) == path
+
+
 # A payload ref is fetched as it is written, so its prefix must match the
 # base URL's with only the case of its escapes set aside. A proxy that does
 # not decode an escape of an unreserved character would route it elsewhere,
