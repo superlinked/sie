@@ -1851,8 +1851,12 @@ async fn publish_validated_work(
             })
         })
         .collect();
-    rmp_serde::to_vec_named(&final_results)
-        .map_err(|e| format!("EncodeError: results encode failed: {e}"))
+    encode_local_results(&final_results)
+}
+
+/// Encode the `WorkResult` array local ingest answers with.
+pub(crate) fn encode_local_results(results: &[WorkResult]) -> Result<Vec<u8>, String> {
+    rmp_serde::to_vec_named(results).map_err(|e| format!("EncodeError: results encode failed: {e}"))
 }
 
 #[cfg(test)]
