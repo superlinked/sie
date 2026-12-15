@@ -959,8 +959,6 @@ _CAPACITY_WAIT_CASES = [
     (operation, code)
     for operation in ("encode", "score", "extract", "generate", "chat_completions", "responses", "stream_generate")
     for code in ("PROVISIONING", "MODEL_LOADING")
-    # generate() raises ModelLoadingError instead of waiting when Retry-After reaches the budget end.
-    if (operation, code) != ("generate", "MODEL_LOADING")
 ]
 
 
@@ -1240,8 +1238,9 @@ async def test_async_idempotent_ladder_rungs(
 
 
 # Every response rung of the buffered generate ladder. Generation is not
-# idempotent, so a 504 is terminal and a model-loading wait that would end the
-# budget raises at once.
+# idempotent, so a 504 is terminal. A model-loading wait that would pass the end
+# of the budget is clamped to it, and one final attempt follows, as in the
+# other ladders.
 _GENERATE_RUNGS: dict[str, _Rung] = {
     "provisioning_then_success": _Rung((_coded(503, "PROVISIONING", "7"), None), None, 2, 7.0, 1),
     "provisioning_without_waiting": _Rung(
@@ -1511,6 +1510,30 @@ async def test_async_final_attempt_after_an_early_wake_is_not_capped(
 
 
 _NOT_WAITING = "not waiting because wait_for_capacity is False"
+
+
+def _in_band_model_loading() -> _Reply:
+    chunk = {"request_id": "r", "error": {"code": "MODEL_LOADING", "message": "Model 'm' is loading"}}
+    return _Reply(200, f"data: {json.dumps(chunk)}\n\n".encode(), {"Content-Type": "text/event-stream"})
+
+
+def test_sync_in_band_model_loading_without_waiting_raises_at_once(
+    stub: _StubServer, budget_clock: _BudgetClock
+) -> None:
+    stub.replies = [_in_band_model_loading(), _sse_reply()]
+    with SIEClient(stub.url) as client, pytest.raises(ModelLoadingError, match=_NOT_WAITING):
+        _call_sync(client, "stream_generate", wait_for_capacity=False, provision_timeout_s=_LADDER_BUDGET_S)
+    assert (len(stub.paths), budget_clock.now) == (1, 0.0)
+
+
+async def test_async_in_band_model_loading_without_waiting_raises_at_once(
+    stub: _StubServer, budget_clock: _BudgetClock
+) -> None:
+    stub.replies = [_in_band_model_loading(), _sse_reply()]
+    async with SIEAsyncClient(stub.url) as client:
+        with pytest.raises(ModelLoadingError, match=_NOT_WAITING):
+            await _call_async(client, "stream_generate", wait_for_capacity=False, provision_timeout_s=_LADDER_BUDGET_S)
+    assert (len(stub.paths), budget_clock.now) == (1, 0.0)
 
 
 @pytest.mark.parametrize("operation", _CAPACITY_OPERATIONS)

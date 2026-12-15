@@ -171,7 +171,7 @@ class TestSyncOomRetry:
 
         with (
             patch("sie_sdk.client.sync.httpx.Client") as mock_client,
-            patch("sie_sdk.client.sync.time.sleep"),
+            patch("sie_sdk.client.sync.time.sleep") as mock_sleep,
         ):
             # First OOM at t=0s, then jump to t=8s for the retry decision.
             # provision_timeout_s=10s leaves 2s remaining, and
@@ -180,6 +180,12 @@ class TestSyncOomRetry:
             # with no budget left.
             base = 1000.0
             ticks = iter([base, base, base + 8.0])
+            reads = 0
+
+            def monotonic() -> float:
+                nonlocal reads
+                reads += 1
+                return next(ticks, base + 10.0)
 
             # Use a response with NO Retry-After so compute_oom_backoff
             # falls back to its default 5s base delay.
@@ -192,7 +198,7 @@ class TestSyncOomRetry:
                 }
                 return resp
 
-            with patch.object(time, "monotonic", side_effect=lambda: next(ticks, base + 10.0)):
+            with patch.object(time, "monotonic", side_effect=monotonic):
                 mock_client.return_value.post = MagicMock(
                     side_effect=[resp_oom_no_retry_after(), resp_oom_no_retry_after()]
                 )
@@ -203,6 +209,10 @@ class TestSyncOomRetry:
                 # Two posts: the first, and the final attempt after the
                 # clamped wait. The second refusal raises at once.
                 assert mock_client.return_value.post.call_count == 2
+                # The 5 s backoff was clamped to the 2 s left, and the loop
+                # read the clock a bounded number of times.
+                mock_sleep.assert_called_once_with(2.0)
+                assert reads <= 5
                 # Crucially, NOT ProvisioningError:
                 # (pytest.raises above already enforced ResourceExhaustedError,
                 # but assert it is NOT a ProvisioningError subclass either)
