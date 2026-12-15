@@ -27,7 +27,8 @@ from sie_sdk.client._shared import (
     modal_continuation_path,
     request_under_base_url,
 )
-from sie_sdk.client.errors import PoolError, SIEError
+from sie_sdk.client.errors import PoolError, RequestError, SIEConnectionError, SIEError
+from websockets.asyncio.server import serve
 
 _MSGPACK = {"Content-Type": "application/msgpack"}
 _JSON = {"Content-Type": "application/json"}
@@ -1169,6 +1170,62 @@ async def test_async_pool_reply_with_a_status_that_is_not_an_object_is_accepted(
     recorder.replies = [(200, b'{"status": "active"}', _JSON), _encoded()]
     await asyncio.wait_for(_async_pool_call(recorder.origin, operation), timeout=5)
     assert recorder.requests[0] == ("POST", "/prefix/v1/pools")
+
+
+# A server reply nested too deeply to decode is treated as one that is not
+# JSON wherever the SDK reads a reply: the endpoint probe, a stream chunk and
+# a status message.
+def test_sync_endpoint_probe_with_a_deeply_nested_reply_is_a_worker(recorder: _Recorder) -> None:
+    recorder.replies = [(200, _DEEP_JSON, _JSON)]
+    with SIEClient(recorder.origin) as client:
+        assert client._detect_endpoint_type() == "worker"
+
+
+async def test_async_endpoint_probe_with_a_deeply_nested_reply_is_a_worker(recorder: _Recorder) -> None:
+    recorder.replies = [(200, _DEEP_JSON, _JSON)]
+    async with SIEAsyncClient(recorder.origin) as client:
+        assert await client._detect_endpoint_type() == "worker"
+
+
+_DEEP_SSE = (200, b"data: " + _DEEP_JSON + b"\n\n", {"Content-Type": "text/event-stream"})
+
+
+def test_sync_stream_chunk_nested_too_deeply_raises_request_error(recorder: _Recorder) -> None:
+    recorder.replies = [_DEEP_SSE]
+    with (
+        SIEClient(recorder.origin) as client,
+        pytest.raises(RequestError, match=r"Malformed SSE chunk from server \(RecursionError\)"),
+    ):
+        list(client.stream_generate("m", "hi", max_new_tokens=4))
+
+
+async def test_async_stream_chunk_nested_too_deeply_raises_request_error(recorder: _Recorder) -> None:
+    recorder.replies = [_DEEP_SSE]
+    async with SIEAsyncClient(recorder.origin) as client:
+        with pytest.raises(RequestError, match=r"Malformed SSE chunk from server \(RecursionError\)"):
+            async for _ in client.stream_generate("m", "hi", max_new_tokens=4):
+                pass
+
+
+@pytest.mark.parametrize("synchronous", [False, True])
+async def test_watch_message_nested_too_deeply_raises_connection_error(synchronous: bool) -> None:
+    async def handler(connection: Any) -> None:
+        await connection.send(_DEEP_JSON.decode())
+
+    async with serve(handler, "127.0.0.1", 0) as server:
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        with pytest.raises(SIEConnectionError, match="WebSocket error"):
+            if synchronous:
+
+                def consume() -> list[object]:
+                    with SIEClient(url) as client:
+                        return list(client.watch(mode="worker"))
+
+                await asyncio.to_thread(consume)
+            else:
+                async with SIEAsyncClient(url) as client:
+                    async for _ in client.watch(mode="worker"):
+                        pass
 
 
 # The async client checks every relative path it joins. A query is not part

@@ -7,8 +7,10 @@ import httpx
 import pytest
 from sie_sdk.client._shared import (
     SERVER_TEXT_LIMIT,
+    get_error_detail,
     handle_error,
     next_stream_retry_delay,
+    parse_terminal_json_object,
     raise_if_estimate_unroutable,
     raise_if_model_load_failed,
     sse_chunk_error,
@@ -192,3 +194,20 @@ def test_handle_error_cleans_and_caps_server_text(response: httpx.Response, erro
     assert not any(char in message for char in "\r\n\x1b")
     assert message.endswith(f"... [{len(_LONG_FORGED) - 3 - SERVER_TEXT_LIMIT} more characters]")
     assert len(message) < SERVER_TEXT_LIMIT + 40
+
+
+# JSON nested deeper than the decoder's recursion limit raises RecursionError,
+# not ValueError. Every reader of a server reply treats it as a body that is
+# not JSON.
+_DEEP_JSON = b"[" * 100_000 + b"]" * 100_000
+
+
+def test_deeply_nested_reply_is_a_body_that_is_not_json() -> None:
+    error_reply = httpx.Response(400, content=_DEEP_JSON, headers={"content-type": "application/json"})
+    assert get_error_detail(error_reply) is None
+    with pytest.raises(RequestError) as error:
+        handle_error(error_reply)
+    assert str(error.value).startswith("[[[")
+    success_reply = httpx.Response(200, content=_DEEP_JSON, headers={"content-type": "application/json"})
+    with pytest.raises(RequestError, match="Malformed job JSON response"):
+        parse_terminal_json_object(success_reply, owner="job")

@@ -1696,10 +1696,11 @@ def parse_terminal_json_object(response: _HttpResponse, *, owner: str) -> dict[s
     malformed = False
     try:
         data = response.json()
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         # Raise only after the parser exception context has been cleared. JSON
         # decoder exceptions can retain the raw response body (for example in
-        # JSONDecodeError.doc), which must never escape through chaining.
+        # JSONDecodeError.doc), which must never escape through chaining. JSON
+        # nested too deeply to decode raises RecursionError.
         malformed = True
         data = None
     if malformed:
@@ -1842,8 +1843,9 @@ def get_error_detail(response: _HttpResponse) -> dict[str, Any] | None:
             detail = data["detail"]
             if isinstance(detail, dict):
                 return detail
-    except (ValueError, KeyError, TypeError, UnpackException):
-        # Malformed error body — caller treats as "no detail" and falls back.
+    except (ValueError, KeyError, TypeError, UnpackException, RecursionError):
+        # Malformed error body, or JSON nested too deeply to decode — caller
+        # treats as "no detail" and falls back.
         pass
     return None
 
@@ -1994,8 +1996,8 @@ def handle_error(response: _HttpResponse) -> NoReturn:
                 param = detail_param if isinstance(detail_param, str) else None
             else:
                 message = str(detail)
-    except (ValueError, KeyError, TypeError, UnpackException):
-        # Fall back to raw text
+    except (ValueError, KeyError, TypeError, UnpackException, RecursionError):
+        # Fall back to raw text, also for JSON nested too deeply to decode
         message = response.text or message
     message = server_text(message)
 

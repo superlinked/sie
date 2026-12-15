@@ -1961,7 +1961,7 @@ class SIEClient:
         if response.status_code == 200:
             try:
                 payload = response.json()
-            except ValueError:
+            except (ValueError, RecursionError):
                 return "worker"
             if isinstance(payload, dict) and payload.get("type") == "gateway":
                 return "cluster"
@@ -2041,7 +2041,7 @@ class SIEClient:
                 raise SIEConnectionError(
                     transport_failure_message(e, "GET", self._base_url, ws_url, summary="WebSocket error")
                 ) from e
-            except (OSError, json.JSONDecodeError) as e:
+            except (OSError, json.JSONDecodeError, RecursionError) as e:
                 raise SIEConnectionError(
                     transport_failure_message(e, "GET", self._base_url, ws_url, summary="WebSocket error")
                 ) from e
@@ -3420,8 +3420,10 @@ class SIEClient:
                         for payload in iter_sse_payloads(response.iter_lines(), completion=completion):
                             try:
                                 chunk = json.loads(payload)
-                            except json.JSONDecodeError as e:
-                                msg = f"Malformed SSE chunk from server ({type(e).__name__} at char {e.pos})"
+                            except (json.JSONDecodeError, RecursionError) as e:
+                                # RecursionError: a chunk nested too deeply to decode.
+                                where = f" at char {e.pos}" if isinstance(e, json.JSONDecodeError) else ""
+                                msg = f"Malformed SSE chunk from server ({type(e).__name__}{where})"
                                 raise RequestError(msg) from e
                             if isinstance(chunk, dict):
                                 err = sse_chunk_error(chunk)
