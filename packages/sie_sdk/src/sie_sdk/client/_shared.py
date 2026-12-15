@@ -229,10 +229,12 @@ def check_request_path(path: str) -> str:
     """``path`` unchanged, or ``ValueError`` if a proxy could read it as a path outside the base URL's.
 
     The async client checks every relative path it joins here. The query is
-    not checked.
+    not checked. One literal trailing slash, as a result URL may end in, is
+    allowed.
     """
     raw = path.partition("?")[0]
-    if raw not in {"", "/"} and _proxy_could_move(raw.removeprefix("/")):
+    body = raw.removeprefix("/").removesuffix("/")
+    if raw not in {"", "/"} and _proxy_could_move(body):
         msg = (
             "request path has an empty or dot-only segment, a ';', a backslash or a control character, and is not sent"
         )
@@ -544,7 +546,7 @@ def _path_under_base_url(base_url: str, path: str) -> str | None:
     character outside :data:`_CONTINUATION_PATH_CHARACTERS`, such as a
     backslash, ``;``, ``%`` or any non-ASCII character, or an empty segment or
     one made only of dots. A server could resolve any of those to somewhere
-    else.
+    else. One literal trailing slash is allowed on a part that is not empty.
 
     Both the base URL's path and ``path`` are quoted once before the prefix
     match, so a literal ``/café`` and an encoded ``/caf%C3%A9`` match each
@@ -570,7 +572,8 @@ def _path_under_base_url(base_url: str, path: str) -> str | None:
     relative = quoted[len(head) :]
     if not prefix and relative == "/":
         return relative
-    decoded = unquote(relative)
+    # A result URL may end in one literal slash, which moves nothing.
+    decoded = unquote(relative[:-1] if len(relative) > 1 and relative.endswith("/") else relative)
     segments = decoded.split("/")[1:]
     if not segments or not all(segment.strip(".") for segment in segments):
         return None

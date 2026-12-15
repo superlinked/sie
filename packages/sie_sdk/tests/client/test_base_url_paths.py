@@ -242,6 +242,23 @@ async def test_async_continuation_with_a_byte_that_is_not_utf8_is_not_followed(r
     assert recorder.requests == [("POST", "/prefix/v1/generate/m")]
 
 
+# A result URL that ends in one slash is fetched as it is, in both clients.
+def test_sync_continuation_with_a_trailing_slash_is_followed(recorder: _Recorder) -> None:
+    recorder.replies = [_redirect(f"/prefix/v1/result/?{_TOKEN}=t1"), _generated()]
+    with SIEClient(f"{recorder.origin}/prefix") as client:
+        result = client.generate("m", "hi", max_new_tokens=4)
+    assert result["text"] == "ok"
+    assert recorder.requests == [("POST", "/prefix/v1/generate/m"), ("GET", f"/prefix/v1/result/?{_TOKEN}=t1")]
+
+
+async def test_async_continuation_with_a_trailing_slash_is_followed(recorder: _Recorder) -> None:
+    recorder.replies = [_redirect(f"/prefix/v1/result/?{_TOKEN}=t1"), _generated()]
+    async with SIEAsyncClient(f"{recorder.origin}/prefix") as client:
+        result = await client.generate("m", "hi", max_new_tokens=4)
+    assert result["text"] == "ok"
+    assert recorder.requests == [("POST", "/prefix/v1/generate/m"), ("GET", f"/prefix/v1/result/?{_TOKEN}=t1")]
+
+
 def _continuation(base: str, location: str) -> str | None:
     return modal_continuation_path(base, httpx.Response(303, headers={"Location": location}))
 
@@ -257,6 +274,10 @@ def _continuation(base: str, location: str) -> str | None:
         ("https://gateway.test/a/b", f"/a/b/v1/result?{_TOKEN}=t", f"/v1/result?{_TOKEN}=t"),
         ("https://gateway.test", f"/?{_TOKEN}=t", f"/?{_TOKEN}=t"),
         ("https://gateway.test/", f"https://gateway.test/?{_TOKEN}=t", f"/?{_TOKEN}=t"),
+        # One literal trailing slash on a path under the base URL is kept.
+        ("https://gateway.test", f"/v1/result/?{_TOKEN}=t", f"/v1/result/?{_TOKEN}=t"),
+        ("https://gateway.test/prefix", f"/prefix/v1/result/?{_TOKEN}=t", f"/v1/result/?{_TOKEN}=t"),
+        ("https://gateway.test/prefix", f"v1/result/?{_TOKEN}=t", f"/v1/result/?{_TOKEN}=t"),
     ],
 )
 def test_continuation_path_is_relative_to_the_base_url(base: str, location: str, path: str) -> None:
@@ -292,7 +313,11 @@ def test_continuation_path_is_relative_to_the_base_url(base: str, location: str,
         f"/prefix/v1/.../result?{_TOKEN}=t",
         f"/prefix//evil.test/v1/result?{_TOKEN}=t",
         f"/prefix/v1//result?{_TOKEN}=t",
-        f"/prefix/v1/result/?{_TOKEN}=t",
+        f"/prefix/v1/result//?{_TOKEN}=t",
+        f"/prefix/v1//?{_TOKEN}=t",
+        f"/prefix/v1/result%2F?{_TOKEN}=t",
+        f"/prefix/v1/result%2F/?{_TOKEN}=t",
+        f"/prefix//?{_TOKEN}=t",
         f"/prefix/?{_TOKEN}=t",
         f"/prefix?{_TOKEN}=t",
         f"/prefix/v1/re%20sult?{_TOKEN}=t",
@@ -828,6 +853,10 @@ async def test_async_refused_model_creates_no_legacy_pool(recorder: _Recorder, c
         "/v1/x/%2e%2e%3b/y",
         "/v1//x",
         "/v1/./x",
+        "/v1/x//",
+        "/v1/x%2F",
+        "/v1/x/./",
+        "//",
         "/v1/x/\t../y",
         "/v1/x/%09../y",
         "/v1/x/..%0D/y",
@@ -842,7 +871,16 @@ def test_check_request_path_refuses_a_path_a_proxy_could_move(path: str) -> None
 
 
 @pytest.mark.parametrize(
-    "path", ["/", "/v1/models", f"/v1/result?{_TOKEN}=a/../b", "/v1/files/..%252F..%252Fx", "/v1/encode/org/m"]
+    "path",
+    [
+        "/",
+        "/v1/models",
+        f"/v1/result?{_TOKEN}=a/../b",
+        "/v1/files/..%252F..%252Fx",
+        "/v1/encode/org/m",
+        "/v1/result/",
+        f"/v1/result/?{_TOKEN}=t",
+    ],
 )
 def test_check_request_path_keeps_an_sdk_path(path: str) -> None:
     assert check_request_path(path) == path
