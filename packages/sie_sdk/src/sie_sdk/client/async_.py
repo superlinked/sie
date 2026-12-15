@@ -369,7 +369,10 @@ class SIEAsyncClient:
     Args:
         base_url: Base URL of the SIE server (e.g., "http://localhost:8080").
             A path in it is kept: with ``"https://host/sie"`` requests go to
-            ``https://host/sie/v1/...``. A base URL with a query is refused.
+            ``https://host/sie/v1/...``. A base URL with a query or a fragment
+            is refused. Userinfo in it, as in ``https://user:pass@host``, is
+            sent as Basic auth to that origin. It cannot be combined with an
+            API key, and a login that holds ``:`` is refused.
             When omitted, the ``SIE_BASE_URL`` environment variable is used;
             without it, SIE Serverless (``https://api.superlinked.com``) is
             used when an API key is available (``api_key`` or ``SIE_API_KEY``).
@@ -382,7 +385,10 @@ class SIEAsyncClient:
             ``base_url`` has the same origin as ``SIE_BASE_URL`` (including when
             ``base_url`` itself comes from ``SIE_BASE_URL``), or the SIE
             Serverless origin while ``SIE_BASE_URL`` is unset. Pass ``""`` to send
-            no credential.
+            no API key, which also turns off ``SIE_API_KEY``. Userinfo in
+            ``base_url`` is still sent as Basic auth. With userinfo in
+            ``base_url`` and ``api_key`` omitted, a ``SIE_API_KEY`` that
+            applies to its origin is refused at construction.
         gpu: GPU type for requests (e.g., "l4", "a100-80gb"). Can be overridden per-call.
         options: Options dict for requests. Merged with per-call options (per-call wins).
         pool: Resource pool spec for isolated capacity. Created lazily on first request.
