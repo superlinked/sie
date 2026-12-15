@@ -10,7 +10,7 @@ const FIXTURE: &str = include_str!("../../../../wire-fixtures/work_item.json");
 /// reason. Every other field of the fixture is read.
 const NOT_READ: &[(&str, &str)] = &[(
     "display_model",
-    "the model id the caller asked for, written when it differs from model_id; the worker runs model_id",
+    "gateway-only: the model id the caller asked for, written when it differs from model_id; the worker runs model_id",
 )];
 
 fn fixture(case: &str) -> serde_json::Value {
