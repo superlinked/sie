@@ -61,8 +61,8 @@ if docker run -d --name sie-default -p 8080:8080 -v sie-hf-cache:/app/.cache/hug
   running() {
     [ "$(docker inspect -f '{{.State.Running}}' sie-default sie-transformers5)" = "$(printf 'true\ntrue')" ]
   }
-  deadline=$((SECONDS + 300))
-  until ready || [ "$SECONDS" -ge "$deadline" ] || ! running; do sleep 2; done
+  deadline=$(($(date +%s) + 300))
+  until ready || [ "$(date +%s)" -ge "$deadline" ] || ! running; do sleep 2; done
   if ready; then
     SIE_BASE_URL=http://localhost:8080 SIE_OCR_BASE_URL=http://localhost:8081 \
       uv run --frozen python intake.py --samples --min-score 0 \

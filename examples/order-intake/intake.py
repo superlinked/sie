@@ -58,15 +58,16 @@ _UNIT = "|".join(sorted(UNIT_OF, key=len, reverse=True))
 # Digits and English number words count alone. A Hindi number word counts only before a unit,
 # because "do" is also "give": "bhej do" ("send it") is no quantity. A leading decimal point is
 # part of the number (".5 kg" is half a kilo), and digits right after a dot never start one.
-# Digits joined by commas are one number: parse_quantity reads thousands grouping, Western
-# ("1,500") or Indian ("1,00,000"), and no other.
+# Digits joined by dots and commas are one number token, read whole or not at all: parse_quantity
+# reads a decimal ("1.5", ".5") and thousands grouping, Western ("1,500.5") or Indian ("1,00,000"),
+# and no other, so "1.5.5" is never read as its prefix "1.5".
 QUANTITY = re.compile(
-    rf"(?<![\w.,])(?:(\d+(?:,\d+)+|\d+(?:\.\d+)?|\.\d+|{'|'.join(ENGLISH_NUMBERS)})\s*({_UNIT})?|({'|'.join(HINDI_NUMBERS)})\s+({_UNIT}))(?!\w)",
+    rf"(?<![\w.,])(?:(\.?\d+(?:[.,]\d+)*|{'|'.join(ENGLISH_NUMBERS)})\s*({_UNIT})?|({'|'.join(HINDI_NUMBERS)})\s+({_UNIT}))(?!\w)",
     re.IGNORECASE,
 )
 # A word as written, Tamil and Devanagari vowel signs included, for telling a product word from a unit word.
 WORD = re.compile(r"[^\s\d,.;:()!?]+")
-GROUPED = re.compile(r"\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})+,\d{3}")
+NUMBER = re.compile(r"(?:\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})+,\d{3}|\d+)(?:\.\d+)?|\.\d+")
 # Commas (not one between digits), colons, line breaks, sentence ends, list markers and the word
 # "and" in three languages.
 SEPARATORS = re.compile(r"(?<!\d),|,(?!\d)|[;:\n]|(?<!\d)\.(?!\d)|\s(?:and|aur|और|மற்றும்|&|\+)\s", re.I)
@@ -75,17 +76,17 @@ SEPARATORS = re.compile(r"(?<!\d),|,(?!\d)|[;:\n]|(?<!\d)\.(?!\d)|\s(?:and|aur|�
 def parse_quantity(text: str) -> tuple[float | None, str | None]:
     """The first number in the text and the unit written after it, as (value, unit).
 
-    Digits joined by commas that are no thousands grouping ("2,5") read as no value.
+    A number token that is no decimal or thousands grouping ("2,5", "1.5.5") reads as no value.
     """
     match = QUANTITY.search(text)
     if not match:
         return None, None
     number, unit, word, word_unit = match.groups()
     number = (number or word).lower()
-    if "," in number:
-        value = float(number.replace(",", "")) if GROUPED.fullmatch(number) else None
+    if number in NUMBER_WORDS:
+        value = NUMBER_WORDS[number]
     else:
-        value = NUMBER_WORDS[number] if number in NUMBER_WORDS else float(number)
+        value = float(number.replace(",", "")) if NUMBER.fullmatch(number) else None
     unit = unit or word_unit
     return value, UNIT_OF[unit.lower()] if unit else None
 
@@ -262,7 +263,7 @@ def order_line(item: dict[str, Any], min_score: float) -> dict[str, Any]:
     held = item.get("word_after_quantity")
     if unit is None and held and held.lower() not in WORD.findall(f"{row['name']} {row['local_names']}".lower()):
         unit = held  # a word the catalog does not name this product by is no product word: "2 bags basmati chawal"
-    if unit in SMALLER and SMALLER[unit][0] == row["unit"]:
+    if quantity is not None and unit in SMALLER and SMALLER[unit][0] == row["unit"]:
         quantity, unit = quantity / SMALLER[unit][1], SMALLER[unit][0]
     line = {
         "said": item["segment"],

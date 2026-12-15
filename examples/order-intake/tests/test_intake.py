@@ -90,6 +90,10 @@ class ParsingTests(unittest.TestCase):
             "1,500 g cheeni": (1500, "g"),  # a thousands separator is part of the number
             "1,00,000 g": (100000, "g"),  # so is Indian digit grouping
             "2,5 kg cheeni": (None, "kg"),  # a comma that groups no thousands is no number this reads
+            "1,500.5 g cheeni": (1500.5, "g"),  # a grouped number keeps its decimal part
+            "1.5.5 kg cheeni": (None, "kg"),  # a number token is read whole or not at all, never its prefix
+            "1.5,5 kg cheeni": (None, "kg"),
+            ".5.5 kg cheeni": (None, "kg"),
             "item.5 kg": (None, None),  # digits right after a dot in a word start no quantity
             "Also some tomatoes": (None, None),
             "kal subah tak bhej do": (None, None),  # "do" is a number word only before a unit
@@ -263,6 +267,13 @@ class ReviewFixTests(unittest.TestCase):
         self.assertEqual(self.lines("2 பாஸ்மதி அரிசி", ("பாஸ்மதி அரிசி",)), [("RICE-BASMATI", 2, "kg", None)])
         self.assertEqual(self.lines("one sugar", ("sugar",)), [("SUGAR", 1, "kg", None)])
         self.assertEqual(self.lines("1,500 g sugar", ("sugar",)), [("SUGAR", 1.5, "kg", None)])
+        self.assertEqual(self.lines("1,500.5 g sugar", ("sugar",)), [("SUGAR", 1.5005, "kg", None)])
+        self.assertEqual(self.lines("1,500 ml milk", ("milk",)), [("MILK", 1.5, "l", None)])
+        # A unit after a number this example cannot read is no quantity to convert: the line goes to review.
+        for text, product in (("2,5 g sugar", "sugar"), ("2,5 ml milk", "milk"), ("1.5.5 g sugar", "sugar")):
+            order = intake.intake(FakeClient(products=(product,)), FakeClient(), "text", text, min_score=0.5)
+            self.assertEqual([line["review"] for line in order["lines"]], ["no quantity given"], text)
+            self.assertEqual(len(order["review"]), 1, text)
         client = FakeClient(products=("sugar",))
         order = intake.intake(client, client, "text", "2,5 kg sugar", min_score=0.5)
         self.assertEqual([line["review"] for line in order["lines"]], ["no quantity given"])
