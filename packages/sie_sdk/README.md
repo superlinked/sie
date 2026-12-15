@@ -446,15 +446,29 @@ next section for the `RESOURCE_EXHAUSTED` budget):
   when `True` (the default); surfaces immediately as
   `ProvisioningError` when `False`.
 - `MODEL_LOADING` — the worker accepted the request and is cold-loading
-  the target model. Retried until `provision_timeout_s`; raises
-  `ModelLoadingError` if the budget is exhausted.
+  the target model. Retried until `provision_timeout_s` when
+  `wait_for_capacity` is `True`; raises `ModelLoadingError` if the budget
+  is exhausted, and at once when `wait_for_capacity` is `False`.
+  `ModelLoadingError` is not a `ProvisioningError`, so a caller that passes
+  `wait_for_capacity=False` and catches `ProvisioningError` must catch
+  `ModelLoadingError` too. Its `retry_after` holds the server's hint.
 - `LORA_LOADING` — the requested LoRA adapter is still loading. Retried
   a bounded number of times within `provision_timeout_s`; raises
   `LoraLoadingError` when the retry budget is exhausted.
 - `RESOURCE_EXHAUSTED` — the server ran out of GPU memory and exhausted
-  its internal recovery. Retried with bounded backoff; raises
-  `ResourceExhaustedError` when retries run out. Pass
+  its internal recovery. Retried with bounded backoff when
+  `wait_for_capacity` is `True`; raises `ResourceExhaustedError` when
+  retries run out, and at once when `wait_for_capacity` is `False`. Pass
   `max_oom_retries=0` to disable these retries and fail fast.
+
+For both codes, every call follows one rule. A wait longer than the rest
+of `provision_timeout_s` is cut to fit, and one final attempt follows it.
+When 50 ms or less of the budget is left, the SDK raises instead. The final
+attempt runs with the client's own timeouts. After any capacity wait, a
+result the server redirects the next attempt to is fetched with GET, never
+by sending the request again, even once the budget is spent. A call can
+therefore run past `provision_timeout_s` by up to one read timeout for the
+request plus one for each of at most 20 result fetches.
 
 Admission rejections happen before any work is dispatched, so every
 inference call retries them within `provision_timeout_s`, honouring
@@ -558,7 +572,8 @@ If all retries are exhausted, the SDK raises
 | Parameter | Default | Effect |
 |--|--|--|
 | `max_oom_retries=N` | `3` | Cap on auto-retries. Pass `0` to fail fast. |
-| `provision_timeout_s=T` | `900` (15 min) | Total wall-clock budget. OOM retries are clamped to the remaining budget — you'll never sleep past your timeout. |
+| `provision_timeout_s=T` | `900` (15 min) | Total wall-clock budget. OOM retries are clamped to the remaining budget, followed by one final attempt — you'll never sleep past your timeout. |
+| `wait_for_capacity=False` | `True` | Raise `ResourceExhaustedError` on the first `RESOURCE_EXHAUSTED`, without waiting. |
 
 ### Examples
 

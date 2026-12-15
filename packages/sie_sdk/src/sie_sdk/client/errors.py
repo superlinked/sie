@@ -164,12 +164,20 @@ class ModelLoadingError(SIEError):
 
     Raised when:
     - Server returns 503 with MODEL_LOADING code
-    - Retry limit is exceeded
+    - Retry limit is exceeded, or the caller passed
+      ``wait_for_capacity=False``, in which case it is raised at once with
+      the server's ``retry_after``
+
+    It is not a :class:`ProvisioningError`. A caller that passes
+    ``wait_for_capacity=False`` and catches ``ProvisioningError`` must catch
+    this error too.
 
     Attributes:
         model: The model that was requested.
         request: Request metadata of the last refusal, when it carried any
             (see :class:`ProvisioningError`).
+        retry_after: The server's ``Retry-After`` hint, in seconds, when the
+            error is raised without waiting. ``None`` otherwise.
     """
 
     def __init__(
@@ -178,10 +186,12 @@ class ModelLoadingError(SIEError):
         *,
         model: str | None = None,
         request: RequestMetadata | None = None,
+        retry_after: float | None = None,
     ) -> None:
         super().__init__(message)
         self.model = model
         self.request = request
+        self.retry_after = retry_after
 
 
 class ModelLoadFailedError(ServerError):

@@ -13,10 +13,11 @@ import asyncio
 import functools
 import gc
 import json
+import math
 import threading
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -83,6 +84,7 @@ class _StubServer:
         self.replies: list[_Reply] = []
         self.paths: list[str] = []
         self.authorizations: list[str | None] = []
+        self.methods: list[str] = []
         self._lock = threading.Lock()
         self._release = threading.Event()
         stub = self
@@ -90,9 +92,12 @@ class _StubServer:
         class _Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
+            def do_GET(self) -> None:
+                self.do_POST()
+
             def do_POST(self) -> None:
                 self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                reply = stub._next(self.path, self.headers.get("Authorization"))
+                reply = stub._next(self.command, self.path, self.headers.get("Authorization"))
                 if reply.delay_s:
                     stub._release.wait(reply.delay_s)
                 try:
@@ -118,8 +123,9 @@ class _StubServer:
         host, port = self._server.server_address[:2]
         return f"http://{host!s}:{port}"
 
-    def _next(self, path: str, authorization: str | None) -> _Reply:
+    def _next(self, method: str, path: str, authorization: str | None) -> _Reply:
         with self._lock:
+            self.methods.append(method)
             self.paths.append(path)
             self.authorizations.append(authorization)
             if len(self.replies) > 1:
@@ -911,14 +917,29 @@ class _BudgetClockAsyncio:
         return result
 
 
-@pytest.fixture
-def budget_clock(monkeypatch: pytest.MonkeyPatch) -> _BudgetClock:
-    clock = _BudgetClock()
+class _EarlyWakingClock(_BudgetClock):
+    """Budget clock whose sleeps end 15.625 ms early, as a real timer may."""
+
+    def sleep(self, seconds: float) -> None:
+        self.now += max(seconds - 0.015625, 0.0)
+
+
+def _install_clock(monkeypatch: pytest.MonkeyPatch, clock: _BudgetClock) -> _BudgetClock:
     monkeypatch.setattr(sync_module, "time", clock)
     monkeypatch.setattr(async_module, "time", clock)
     monkeypatch.setattr(shared_module, "time", clock)
     monkeypatch.setattr(async_module, "asyncio", _BudgetClockAsyncio(clock))
     return clock
+
+
+@pytest.fixture
+def budget_clock(monkeypatch: pytest.MonkeyPatch) -> _BudgetClock:
+    return _install_clock(monkeypatch, _BudgetClock())
+
+
+@pytest.fixture
+def early_waking_clock(monkeypatch: pytest.MonkeyPatch) -> _BudgetClock:
+    return _install_clock(monkeypatch, _EarlyWakingClock())
 
 
 _REFUSAL_HEADERS = {
@@ -938,8 +959,6 @@ _CAPACITY_WAIT_CASES = [
     (operation, code)
     for operation in ("encode", "score", "extract", "generate", "chat_completions", "responses", "stream_generate")
     for code in ("PROVISIONING", "MODEL_LOADING")
-    # generate() raises ModelLoadingError instead of waiting when Retry-After reaches the budget end.
-    if (operation, code) != ("generate", "MODEL_LOADING")
 ]
 
 
@@ -1143,7 +1162,7 @@ _LADDER_RUNGS: dict[str, _Rung] = {
     "model_loading_then_success": _Rung((_coded(503, "MODEL_LOADING", "3"), None), None, 2, 3.0, 1),
     "model_loading_default_wait": _Rung((_coded(503, "MODEL_LOADING"), None), None, 2, 5.0, 1),
     "model_loading_without_waiting": _Rung(
-        (_coded(503, "MODEL_LOADING", "3"), None), None, 2, 3.0, 1, (("wait_for_capacity", False),)
+        (_coded(503, "MODEL_LOADING", "3"), None), ModelLoadingError, 1, 0.0, 0, (("wait_for_capacity", False),)
     ),
     "model_loading_wait_ends_budget": _Rung((_coded(503, "MODEL_LOADING", "300"),), ModelLoadingError, 2, 60.0, 1),
     "resource_exhausted_then_success": _Rung((_coded(503, "RESOURCE_EXHAUSTED", "2"), None), None, 2, 2.0, 1),
@@ -1151,7 +1170,7 @@ _LADDER_RUNGS: dict[str, _Rung] = {
         (_coded(503, "RESOURCE_EXHAUSTED", "2"),), ResourceExhaustedError, 2, 2.0, 1, (("max_oom_retries", 1),)
     ),
     "resource_exhausted_wait_ends_budget": _Rung(
-        (_coded(503, "RESOURCE_EXHAUSTED", "90"),), ResourceExhaustedError, 1, 0.0, 0, (("provision_timeout_s", 20.0),)
+        (_coded(503, "RESOURCE_EXHAUSTED", "90"),), ResourceExhaustedError, 2, 20.0, 1, (("provision_timeout_s", 20.0),)
     ),
     "rate_limit_then_success": _Rung((_coded(429, "RATE_LIMIT", "4"), None), None, 2, 4.0, 1),
     "rate_limit_wait_ends_budget": _Rung((_coded(429, "RATE_LIMIT", "90"),), RateLimitError, 1, 0.0, 0),
@@ -1219,8 +1238,9 @@ async def test_async_idempotent_ladder_rungs(
 
 
 # Every response rung of the buffered generate ladder. Generation is not
-# idempotent, so a 504 is terminal and a model-loading wait that would end the
-# budget raises at once.
+# idempotent, so a 504 is terminal. A model-loading wait that would pass the end
+# of the budget is clamped to it, and one final attempt follows, as in the
+# other ladders.
 _GENERATE_RUNGS: dict[str, _Rung] = {
     "provisioning_then_success": _Rung((_coded(503, "PROVISIONING", "7"), None), None, 2, 7.0, 1),
     "provisioning_without_waiting": _Rung(
@@ -1230,18 +1250,18 @@ _GENERATE_RUNGS: dict[str, _Rung] = {
     "model_loading_then_success": _Rung((_coded(503, "MODEL_LOADING", "3"), None), None, 2, 3.0, 1),
     "model_loading_default_wait": _Rung((_coded(503, "MODEL_LOADING"), None), None, 2, 5.0, 1),
     "model_loading_without_waiting": _Rung(
-        (_coded(503, "MODEL_LOADING", "3"), None), None, 2, 3.0, 1, (("wait_for_capacity", False),)
+        (_coded(503, "MODEL_LOADING", "3"), None), ModelLoadingError, 1, 0.0, 0, (("wait_for_capacity", False),)
     ),
-    "model_loading_wait_ends_budget": _Rung((_coded(503, "MODEL_LOADING", "300"),), ModelLoadingError, 1, 0.0, 0),
+    "model_loading_wait_ends_budget": _Rung((_coded(503, "MODEL_LOADING", "300"),), ModelLoadingError, 2, 60.0, 1),
     # A wait exactly as long as the remaining budget also ends it.
-    "model_loading_wait_equals_budget": _Rung((_coded(503, "MODEL_LOADING", "60"),), ModelLoadingError, 1, 0.0, 0),
+    "model_loading_wait_equals_budget": _Rung((_coded(503, "MODEL_LOADING", "60"),), ModelLoadingError, 2, 60.0, 1),
     "lora_loading_is_terminal": _Rung((_coded(503, "LORA_LOADING", "2"),), ServerError, 1, 0.0, 0),
     "resource_exhausted_then_success": _Rung((_coded(503, "RESOURCE_EXHAUSTED", "2"), None), None, 2, 2.0, 1),
     "resource_exhausted_retries_spent": _Rung(
         (_coded(503, "RESOURCE_EXHAUSTED", "2"),), ResourceExhaustedError, 2, 2.0, 1, (("max_oom_retries", 1),)
     ),
     "resource_exhausted_wait_ends_budget": _Rung(
-        (_coded(503, "RESOURCE_EXHAUSTED", "90"),), ResourceExhaustedError, 1, 0.0, 0, (("provision_timeout_s", 20.0),)
+        (_coded(503, "RESOURCE_EXHAUSTED", "90"),), ResourceExhaustedError, 2, 20.0, 1, (("provision_timeout_s", 20.0),)
     ),
     "rate_limit_then_success": _Rung((_coded(429, "RATE_LIMIT", "4"), None), None, 2, 4.0, 1),
     "rate_limit_wait_ends_budget": _Rung((_coded(429, "RATE_LIMIT", "90"),), RateLimitError, 1, 0.0, 0),
@@ -1301,7 +1321,7 @@ _GENERATE_MESSAGES: dict[str, tuple[tuple[_Reply, ...], type[SIEError], str]] = 
     "model_loading_wait_ends_budget": (
         (_coded(503, "MODEL_LOADING", "300"),),
         ModelLoadingError,
-        "would exceed the provision timeout",
+        r"Model loading timeout after 60\.0s",
     ),
 }
 
@@ -1325,3 +1345,232 @@ async def test_async_generate_stop_messages(stub: _StubServer, budget_clock: _Bu
     async with SIEAsyncClient(stub.url) as client:
         with pytest.raises(raises, match=match):
             await _call_async(client, "generate", provision_timeout_s=_LADDER_BUDGET_S)
+
+
+# MODEL_LOADING and RESOURCE_EXHAUSTED through every ladder: without capacity
+# waiting, with a wait longer than the budget, and with a final wait just
+# under and just over 50 ms. Budgets are exact binary fractions so the
+# clock sums are exact.
+# encode, score and extract run the idempotent ladder, generate the buffered
+# generation ladder, and the rest the stream ladder. One rule holds in all three.
+_CAPACITY_OPERATIONS = ("encode", "score", "extract", "generate", "responses", "chat_completions", "stream_generate")
+_NO_WAIT = (("wait_for_capacity", False),)
+_BUDGET_20 = (("provision_timeout_s", 20.0),)
+_BUDGET_31_MS_LEFT = (("provision_timeout_s", 60.03125),)
+_BUDGET_63_MS_LEFT = (("provision_timeout_s", 60.0625),)
+_PROVISION_60 = _coded(503, "PROVISIONING", "60")
+# The budget clock moves only when a client sleeps, but the server answers in
+# real time. These replies take longer than the 62.5 ms a capped attempt would
+# allow, so a rung passes only if the attempt is not capped (see
+# `uncapped_attempts`).
+_SLOW_MODEL_LOADING = replace(_coded(503, "MODEL_LOADING", "3"), delay_s=0.1)
+_SLOW_RESOURCE_EXHAUSTED = replace(_coded(503, "RESOURCE_EXHAUSTED", "2"), delay_s=0.1)
+_ML = ModelLoadingError
+_RE = ResourceExhaustedError
+
+
+_CAPACITY_RUNGS: dict[str, _Rung] = {
+    "model_loading_without_waiting": _Rung((_coded(503, "MODEL_LOADING", "3"), None), _ML, 1, 0.0, 0, _NO_WAIT),
+    "resource_exhausted_without_waiting": _Rung(
+        (_coded(503, "RESOURCE_EXHAUSTED", "2"), None), _RE, 1, 0.0, 0, _NO_WAIT
+    ),
+    "model_loading_wait_passes_budget": _Rung((_coded(503, "MODEL_LOADING", "300"), None), None, 2, 60.0, 1),
+    "resource_exhausted_wait_passes_budget": _Rung(
+        (_coded(503, "RESOURCE_EXHAUSTED", "90"), None), None, 2, 20.0, 1, _BUDGET_20
+    ),
+    "model_loading_final_wait_within_50ms": _Rung(
+        (_PROVISION_60, _SLOW_MODEL_LOADING, None), _ML, 2, 60.0, 1, _BUDGET_31_MS_LEFT
+    ),
+    "model_loading_final_wait_over_50ms": _Rung(
+        (_PROVISION_60, _SLOW_MODEL_LOADING, None), None, 3, 60.0625, 2, _BUDGET_63_MS_LEFT
+    ),
+    "resource_exhausted_final_wait_within_50ms": _Rung(
+        (_PROVISION_60, _SLOW_RESOURCE_EXHAUSTED, None), _RE, 2, 60.0, 1, _BUDGET_31_MS_LEFT
+    ),
+    "resource_exhausted_final_wait_over_50ms": _Rung(
+        (_PROVISION_60, _SLOW_RESOURCE_EXHAUSTED, None), None, 3, 60.0625, 2, _BUDGET_63_MS_LEFT
+    ),
+}
+
+
+@pytest.fixture
+def uncapped_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run each attempt with the client's own timeouts.
+
+    A client caps an attempt's socket timeouts at the remaining budget. On the
+    budget clock that remainder is a few milliseconds of real time, which a
+    busy machine can miss. These rungs test the capacity decision, and
+    `test_timeout.py` tests the cap.
+    """
+    for module in (sync_module, async_module):
+        monkeypatch.setattr(module, "attempt_timeout_cap", lambda _remaining, **_kwargs: math.inf)
+
+
+@pytest.mark.parametrize("operation", _CAPACITY_OPERATIONS)
+@pytest.mark.parametrize("name", list(_CAPACITY_RUNGS))
+@pytest.mark.usefixtures("uncapped_attempts")
+def test_sync_capacity_rule(stub: _StubServer, budget_clock: _BudgetClock, name: str, operation: str) -> None:
+    rung = _CAPACITY_RUNGS[name]
+    stub.replies = _rung_replies(rung, operation)
+    kwargs = {"provision_timeout_s": _LADDER_BUDGET_S, **dict(rung.kwargs)}
+    client = SIEClient(stub.url)
+    error: BaseException | None = None
+    try:
+        _call_sync(client, operation, **kwargs)
+    except SIEError as raised:
+        error = raised
+    finally:
+        client.close()
+    _assert_rung(rung, stub, budget_clock, client.last_retry_count, error)
+
+
+@pytest.mark.parametrize("operation", _CAPACITY_OPERATIONS)
+@pytest.mark.parametrize("name", list(_CAPACITY_RUNGS))
+@pytest.mark.usefixtures("uncapped_attempts")
+async def test_async_capacity_rule(stub: _StubServer, budget_clock: _BudgetClock, name: str, operation: str) -> None:
+    rung = _CAPACITY_RUNGS[name]
+    stub.replies = _rung_replies(rung, operation)
+    kwargs = {"provision_timeout_s": _LADDER_BUDGET_S, **dict(rung.kwargs)}
+    error: BaseException | None = None
+    async with SIEAsyncClient(stub.url) as client:
+        try:
+            await _call_async(client, operation, **kwargs)
+        except SIEError as raised:
+            error = raised
+        retries = client.last_retry_count
+    _assert_rung(rung, stub, budget_clock, retries, error)
+
+
+# A capacity wait that reaches the end of the budget is followed by one final
+# POST. If the server accepts it and answers with a continuation, the result is
+# fetched with GET, never by sending the POST again, and never dropped.
+_CONTINUATION = _Reply(303, b"", {"Location": "/v1/result?__modal_attempt_token=t1"})
+_BUDGET_ENDING_WAITS = {
+    "model_loading": _coded(503, "MODEL_LOADING", "300"),
+    "resource_exhausted": _coded(503, "RESOURCE_EXHAUSTED", "90"),
+    "provisioning": _coded(503, "PROVISIONING", "300"),
+}
+_CONTINUED_OPERATIONS = ("encode", "score", "extract", "generate", "responses", "chat_completions")
+_FINAL_ATTEMPT_BUDGET_S = 20.0
+
+
+@pytest.mark.parametrize("operation", _CONTINUED_OPERATIONS)
+@pytest.mark.parametrize("wait", list(_BUDGET_ENDING_WAITS))
+def test_sync_final_attempt_follows_its_continuation(
+    stub: _StubServer, budget_clock: _BudgetClock, wait: str, operation: str
+) -> None:
+    stub.replies = [_BUDGET_ENDING_WAITS[wait], _CONTINUATION, _success(operation)]
+    with SIEClient(stub.url) as client:
+        _call_sync(client, operation, provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
+        retries = client.last_retry_count
+    assert stub.methods == ["POST", "POST", "GET"]
+    assert stub.paths[2] == "/v1/result?__modal_attempt_token=t1"
+    assert (budget_clock.now, retries) == (_FINAL_ATTEMPT_BUDGET_S, 1)
+
+
+@pytest.mark.parametrize("operation", _CONTINUED_OPERATIONS)
+@pytest.mark.parametrize("wait", list(_BUDGET_ENDING_WAITS))
+async def test_async_final_attempt_follows_its_continuation(
+    stub: _StubServer, budget_clock: _BudgetClock, wait: str, operation: str
+) -> None:
+    stub.replies = [_BUDGET_ENDING_WAITS[wait], _CONTINUATION, _success(operation)]
+    async with SIEAsyncClient(stub.url) as client:
+        await _call_async(client, operation, provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
+        retries = client.last_retry_count
+    assert stub.methods == ["POST", "POST", "GET"]
+    assert stub.paths[2] == "/v1/result?__modal_attempt_token=t1"
+    assert (budget_clock.now, retries) == (_FINAL_ATTEMPT_BUDGET_S, 1)
+
+
+# A wait clamped to the end of the budget can wake a little early. The final
+# attempt then still runs with the client's own timeouts, not the few
+# milliseconds left: the success below takes 100 ms to arrive.
+@pytest.mark.parametrize("operation", _CAPACITY_OPERATIONS)
+@pytest.mark.parametrize("wait", list(_BUDGET_ENDING_WAITS))
+def test_sync_final_attempt_after_an_early_wake_is_not_capped(
+    stub: _StubServer, early_waking_clock: _BudgetClock, wait: str, operation: str
+) -> None:
+    stub.replies = [_BUDGET_ENDING_WAITS[wait], replace(_success(operation), delay_s=0.1)]
+    with SIEClient(stub.url) as client:
+        _call_sync(client, operation, provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
+        retries = client.last_retry_count
+    assert (len(stub.paths), early_waking_clock.now, retries) == (2, _FINAL_ATTEMPT_BUDGET_S - 0.015625, 1)
+
+
+@pytest.mark.parametrize("operation", _CAPACITY_OPERATIONS)
+@pytest.mark.parametrize("wait", list(_BUDGET_ENDING_WAITS))
+async def test_async_final_attempt_after_an_early_wake_is_not_capped(
+    stub: _StubServer, early_waking_clock: _BudgetClock, wait: str, operation: str
+) -> None:
+    stub.replies = [_BUDGET_ENDING_WAITS[wait], replace(_success(operation), delay_s=0.1)]
+    async with SIEAsyncClient(stub.url) as client:
+        await _call_async(client, operation, provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
+        retries = client.last_retry_count
+    assert (len(stub.paths), early_waking_clock.now, retries) == (2, _FINAL_ATTEMPT_BUDGET_S - 0.015625, 1)
+
+
+_NOT_WAITING = "not waiting because wait_for_capacity is False"
+
+
+def _in_band_model_loading() -> _Reply:
+    chunk = {"request_id": "r", "error": {"code": "MODEL_LOADING", "message": "Model 'm' is loading"}}
+    return _Reply(200, f"data: {json.dumps(chunk)}\n\n".encode(), {"Content-Type": "text/event-stream"})
+
+
+def test_sync_in_band_model_loading_without_waiting_raises_at_once(
+    stub: _StubServer, budget_clock: _BudgetClock
+) -> None:
+    stub.replies = [_in_band_model_loading(), _sse_reply()]
+    with SIEClient(stub.url) as client, pytest.raises(ModelLoadingError, match=_NOT_WAITING):
+        _call_sync(client, "stream_generate", wait_for_capacity=False, provision_timeout_s=_LADDER_BUDGET_S)
+    assert (len(stub.paths), budget_clock.now) == (1, 0.0)
+
+
+async def test_async_in_band_model_loading_without_waiting_raises_at_once(
+    stub: _StubServer, budget_clock: _BudgetClock
+) -> None:
+    stub.replies = [_in_band_model_loading(), _sse_reply()]
+    async with SIEAsyncClient(stub.url) as client:
+        with pytest.raises(ModelLoadingError, match=_NOT_WAITING):
+            await _call_async(client, "stream_generate", wait_for_capacity=False, provision_timeout_s=_LADDER_BUDGET_S)
+    assert (len(stub.paths), budget_clock.now) == (1, 0.0)
+
+
+@pytest.mark.parametrize("operation", _CAPACITY_OPERATIONS)
+def test_sync_model_loading_without_waiting_carries_the_retry_hint(
+    stub: _StubServer, budget_clock: _BudgetClock, operation: str
+) -> None:
+    stub.replies = [_coded(503, "MODEL_LOADING", "3")]
+    with SIEClient(stub.url) as client, pytest.raises(ModelLoadingError) as raised:
+        _call_sync(client, operation, wait_for_capacity=False, provision_timeout_s=_LADDER_BUDGET_S)
+    assert raised.value.retry_after == 3.0
+
+
+@pytest.mark.parametrize("operation", _CAPACITY_OPERATIONS)
+async def test_async_model_loading_without_waiting_carries_the_retry_hint(
+    stub: _StubServer, budget_clock: _BudgetClock, operation: str
+) -> None:
+    stub.replies = [_coded(503, "MODEL_LOADING", "3")]
+    async with SIEAsyncClient(stub.url) as client:
+        with pytest.raises(ModelLoadingError) as raised:
+            await _call_async(client, operation, wait_for_capacity=False, provision_timeout_s=_LADDER_BUDGET_S)
+    assert raised.value.retry_after == 3.0
+
+
+@pytest.mark.parametrize("operation", _CAPACITY_OPERATIONS)
+def test_sync_model_loading_without_waiting_says_why(
+    stub: _StubServer, budget_clock: _BudgetClock, operation: str
+) -> None:
+    stub.replies = [_coded(503, "MODEL_LOADING", "3")]
+    with SIEClient(stub.url) as client, pytest.raises(ModelLoadingError, match=_NOT_WAITING):
+        _call_sync(client, operation, wait_for_capacity=False, provision_timeout_s=_LADDER_BUDGET_S)
+
+
+@pytest.mark.parametrize("operation", _CAPACITY_OPERATIONS)
+async def test_async_model_loading_without_waiting_says_why(
+    stub: _StubServer, budget_clock: _BudgetClock, operation: str
+) -> None:
+    stub.replies = [_coded(503, "MODEL_LOADING", "3")]
+    async with SIEAsyncClient(stub.url) as client:
+        with pytest.raises(ModelLoadingError, match=_NOT_WAITING):
+            await _call_async(client, operation, wait_for_capacity=False, provision_timeout_s=_LADDER_BUDGET_S)

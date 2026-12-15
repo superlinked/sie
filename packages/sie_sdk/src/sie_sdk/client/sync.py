@@ -483,13 +483,15 @@ class SIEClient:
     def _record_retry(self) -> None:
         self._request_state.last_retry_count = self.last_retry_count + 1
 
-    def _attempt_timeout(self, remaining: float, read_timeout_s: float | None = None) -> httpx.Timeout:
+    def _attempt_timeout(
+        self, remaining: float, read_timeout_s: float | None = None, *, final_attempt: bool = False
+    ) -> httpx.Timeout:
         """Timeouts for one attempt, capped by the remaining provision budget.
 
         An explicit per-call ``read_timeout_s`` is honoured as given. See
         :func:`attempt_timeout_cap` for the final attempt.
         """
-        cap = attempt_timeout_cap(remaining)
+        cap = attempt_timeout_cap(remaining, final_attempt=final_attempt)
         read = read_timeout_s if read_timeout_s is not None else min(self._timeout, cap)
         return httpx.Timeout(read, connect=min(self._connect_timeout, cap))
 
@@ -516,8 +518,19 @@ class SIEClient:
         budget_s: float,
         accept: str = JSON_CONTENT_TYPE,
         traceparent: str | None = None,
+        final_attempt: bool = False,
     ) -> httpx.Response:
-        """Consume bounded same-origin Modal 303 result URLs without replaying POST."""
+        """Consume bounded same-origin Modal 303 result URLs without replaying POST.
+
+        ``final_attempt`` marks the response to any attempt made right after a
+        capacity wait, whether or not the wait ended the budget. The server has
+        accepted that request, so its result is fetched even once the budget
+        is spent, always with GET and never by sending the request again, for
+        at most :data:`MODAL_CONTINUATION_MAX_HOPS` hops. Each fetch is capped
+        by the remaining budget while more than
+        :data:`CAPACITY_FINAL_ATTEMPT_MIN_S` is left, and otherwise runs with
+        the client's own timeouts.
+        """
         request_options: dict[str, Any] = {}
         if traceparent is not None:
             request_options["extensions"] = {"sie_encode_traceparent": traceparent}
@@ -526,14 +539,14 @@ class SIEClient:
             if path is None:
                 return response
             remaining = budget_s - (time.monotonic() - start_time)
-            if remaining <= 0:
+            if remaining <= 0 and not final_attempt:
                 msg = f"Provision timeout ({budget_s:.1f}s) exceeded while awaiting request result"
                 raise ProvisioningError(msg)
             try:
                 response = self._client.get(
                     path,
                     headers={"Accept": accept},
-                    timeout=self._attempt_timeout(remaining),
+                    timeout=self._attempt_timeout(remaining, final_attempt=final_attempt),
                     **request_options,
                 )
             except httpx.HTTPError as exc:
@@ -1166,12 +1179,11 @@ class SIEClient:
                 ``ServerError`` / ``SIEConnectionError``. A read timeout is
                 never retried: the request was sent and the server may still
                 be processing it, so it raises ``SIEConnectionError``.
-                Note: ``503 MODEL_LOADING``, ``503 LORA_LOADING`` and
-                ``503 RESOURCE_EXHAUSTED`` are retried regardless of this
-                flag — the worker has already accepted the request and is
-                loading the target model/adapter or recovering from
-                transient capacity exhaustion. Their budgets are documented
-                under ``ModelLoadingError`` / ``LoraLoadingError`` /
+                Note: ``503 LORA_LOADING`` is retried regardless of this flag —
+                the worker has already accepted the request and is loading the
+                adapter. ``503 MODEL_LOADING`` and ``503 RESOURCE_EXHAUSTED``
+                follow this flag: when False they raise at once. Their budgets
+                are documented under ``ModelLoadingError`` / ``LoraLoadingError`` /
                 ``ResourceExhaustedError`` below; the ``RESOURCE_EXHAUSTED``
                 branch can be disabled by passing ``max_oom_retries=0``.
                 The pre-dispatch admission signals ``429 RATE_LIMIT``,
@@ -1187,10 +1199,10 @@ class SIEClient:
             max_oom_retries: Public retry knob capping the number of
                 ``503 RESOURCE_EXHAUSTED`` (server-side OOM) retries. Each
                 retry uses bounded exponential backoff
-                (``compute_oom_backoff``); the SDK also stops retrying
-                early if the next backoff would exhaust
-                ``provision_timeout_s``. ``RESOURCE_EXHAUSTED`` retries
-                run regardless of ``wait_for_capacity``; set
+                (``compute_oom_backoff``); a backoff longer than the remaining
+                ``provision_timeout_s`` is clamped to it and followed by one
+                final attempt. ``RESOURCE_EXHAUSTED`` retries run only when
+                ``wait_for_capacity`` is True; set
                 ``max_oom_retries=0`` to disable them entirely (the first
                 OOM surfaces immediately as ``ResourceExhaustedError``).
                 Default: ``RESOURCE_EXHAUSTED_MAX_RETRIES`` (3).
@@ -1208,17 +1220,16 @@ class SIEClient:
                 retries exceed ``provision_timeout_s``.
             ModelLoadingError: If ``503`` ``MODEL_LOADING`` retries exceed
                 ``provision_timeout_s`` during worker-side cold-loading of the
-                target model. Note: this branch retries regardless of
-                ``wait_for_capacity``.
+                target model, when the remaining budget is 50 ms or less, or at
+                once when ``wait_for_capacity=False``.
             LoraLoadingError: If ``503`` ``LORA_LOADING`` retries exhaust the
                 (short, fixed) retry budget. The waits stay within
                 ``provision_timeout_s``. Note: this branch retries
                 regardless of ``wait_for_capacity``.
             ResourceExhaustedError: If ``503`` ``RESOURCE_EXHAUSTED``
-                retries exhaust ``max_oom_retries`` or the next backoff
-                would exhaust ``provision_timeout_s``. Note: this branch
-                retries regardless of ``wait_for_capacity`` unless
-                ``max_oom_retries=0``.
+                retries exhaust ``max_oom_retries``, when the remaining
+                ``provision_timeout_s`` is 50 ms or less, or at once when
+                ``wait_for_capacity=False`` or ``max_oom_retries=0``.
 
         Example:
             >>> # Single item
@@ -1324,8 +1335,9 @@ class SIEClient:
             if remaining <= 0 and not ladder.after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
+            final_attempt = ladder.after_capacity_wait
             ladder.after_capacity_wait = False
-            request_timeout = self._attempt_timeout(remaining)
+            request_timeout = self._attempt_timeout(remaining, final_attempt=final_attempt)
 
             try:
                 response = self._client.post(
@@ -1391,6 +1403,7 @@ class SIEClient:
                 response,
                 start_time=start_time,
                 budget_s=timeout,
+                final_attempt=final_attempt,
                 accept=MSGPACK_CONTENT_TYPE,
                 traceparent=traceparent,
             )
@@ -2091,12 +2104,11 @@ class SIEClient:
                 ``ServerError`` / ``SIEConnectionError``. A read timeout is
                 never retried: the request was sent and the server may still
                 be processing it, so it raises ``SIEConnectionError``.
-                Note: ``503 MODEL_LOADING``, ``503 LORA_LOADING`` and
-                ``503 RESOURCE_EXHAUSTED`` are retried regardless of this
-                flag — the worker has already accepted the request and is
-                loading the target model/adapter or recovering from
-                transient capacity exhaustion. Their budgets are documented
-                under ``ModelLoadingError`` / ``LoraLoadingError`` /
+                Note: ``503 LORA_LOADING`` is retried regardless of this flag —
+                the worker has already accepted the request and is loading the
+                adapter. ``503 MODEL_LOADING`` and ``503 RESOURCE_EXHAUSTED``
+                follow this flag: when False they raise at once. Their budgets
+                are documented under ``ModelLoadingError`` / ``LoraLoadingError`` /
                 ``ResourceExhaustedError`` below; the
                 ``RESOURCE_EXHAUSTED`` branch can be disabled by passing
                 ``max_oom_retries=0``. The pre-dispatch admission signals
@@ -2113,10 +2125,10 @@ class SIEClient:
             max_oom_retries: Public retry knob capping the number of
                 ``503 RESOURCE_EXHAUSTED`` (server-side OOM) retries. Each
                 retry uses bounded exponential backoff
-                (``compute_oom_backoff``); the SDK also stops retrying
-                early if the next backoff would exhaust
-                ``provision_timeout_s``. ``RESOURCE_EXHAUSTED`` retries
-                run regardless of ``wait_for_capacity``; set
+                (``compute_oom_backoff``); a backoff longer than the remaining
+                ``provision_timeout_s`` is clamped to it and followed by one
+                final attempt. ``RESOURCE_EXHAUSTED`` retries run only when
+                ``wait_for_capacity`` is True; set
                 ``max_oom_retries=0`` to disable them entirely.
                 Default: ``RESOURCE_EXHAUSTED_MAX_RETRIES`` (3).
 
@@ -2133,17 +2145,16 @@ class SIEClient:
                 retries exceed ``provision_timeout_s``.
             ModelLoadingError: If ``503`` ``MODEL_LOADING`` retries exceed
                 ``provision_timeout_s`` during worker-side cold-loading of the
-                target model. Note: this branch retries regardless of
-                ``wait_for_capacity``.
+                target model, when the remaining budget is 50 ms or less, or at
+                once when ``wait_for_capacity=False``.
             LoraLoadingError: If ``503`` ``LORA_LOADING`` retries exhaust the
                 (short, fixed) retry budget. The waits stay within
                 ``provision_timeout_s``. Note: this branch retries
                 regardless of ``wait_for_capacity``.
             ResourceExhaustedError: If ``503`` ``RESOURCE_EXHAUSTED``
-                retries exhaust ``max_oom_retries`` or the next backoff
-                would exhaust ``provision_timeout_s``. Note: this branch
-                retries regardless of ``wait_for_capacity`` unless
-                ``max_oom_retries=0``.
+                retries exhaust ``max_oom_retries``, when the remaining
+                ``provision_timeout_s`` is 50 ms or less, or at once when
+                ``wait_for_capacity=False`` or ``max_oom_retries=0``.
 
         Example:
             >>> result = client.score(
@@ -2194,8 +2205,9 @@ class SIEClient:
             if remaining <= 0 and not ladder.after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
+            final_attempt = ladder.after_capacity_wait
             ladder.after_capacity_wait = False
-            request_timeout = self._attempt_timeout(remaining)
+            request_timeout = self._attempt_timeout(remaining, final_attempt=final_attempt)
 
             try:
                 response = self._client.post(
@@ -2257,6 +2269,7 @@ class SIEClient:
                 response,
                 start_time=start_time,
                 budget_s=timeout,
+                final_attempt=final_attempt,
                 accept=MSGPACK_CONTENT_TYPE,
             )
 
@@ -2377,10 +2390,9 @@ class SIEClient:
                 double-bill an inference. A ``504`` is surfaced as a
                 terminal :class:`ServerError`. Pass ``False`` to surface
                 pre-execution provisioning responses without retrying them.
-                ``503 MODEL_LOADING`` is retried regardless of this flag
-                (matching encode/score/extract): the worker has already
-                accepted the request and is loading the target model. The
-                pre-dispatch admission signals ``429 RATE_LIMIT``,
+                ``503 MODEL_LOADING`` and ``503 RESOURCE_EXHAUSTED`` follow this
+                flag too, as in encode/score/extract: when False they raise at
+                once. The pre-dispatch admission signals ``429 RATE_LIMIT``,
                 ``503 BILLING_CAPACITY_UNAVAILABLE``, ``503 QUEUE_FULL``, and
                 ``503 QUEUE_UNAVAILABLE`` or ``503 KEY_STATE_UNAVAILABLE``
                 with ``Retry-After`` are also retried regardless of this
@@ -2389,7 +2401,14 @@ class SIEClient:
                 ``Retry-After`` and capped by ``provision_timeout_s``; on
                 give-up they raise ``RateLimitError`` (429) or the server's
                 terminal 503.
-            provision_timeout_s: Maximum time to wait for capacity.
+            provision_timeout_s: Maximum time to wait for capacity. A wait
+                that reaches it is followed by one final attempt with the
+                client's own timeouts. After any capacity wait, a result the
+                server redirects that attempt to is fetched with GET even
+                once the budget is spent. The call can therefore run past
+                ``provision_timeout_s`` by up to one read timeout for the
+                request plus one for each of at most
+                ``MODAL_CONTINUATION_MAX_HOPS`` (20) result fetches.
             max_oom_retries: Maximum number of worker-side
                 ``503 RESOURCE_EXHAUSTED`` retries.
             read_timeout_s: Seconds to wait for the complete response once
@@ -2451,8 +2470,9 @@ class SIEClient:
             if remaining <= 0 and not ladder.after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
+            final_attempt = ladder.after_capacity_wait
             ladder.after_capacity_wait = False
-            request_timeout = self._attempt_timeout(remaining, read_timeout_s)
+            request_timeout = self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt)
 
             try:
                 response = self._client.post(
@@ -2509,7 +2529,9 @@ class SIEClient:
                     transport_failure_message(e, "POST", self._base_url, f"/v1/generate/{safe_model}")
                 ) from e
 
-            response = self._follow_modal_continuations(response, start_time=start_time, budget_s=timeout)
+            response = self._follow_modal_continuations(
+                response, start_time=start_time, budget_s=timeout, final_attempt=final_attempt
+            )
             raise_if_model_load_failed(response, model=model)
 
             delay = next_generation_retry_delay(
@@ -2607,8 +2629,9 @@ class SIEClient:
             safety_identifier: Optional opaque privacy-preserving safety id.
             gpu: Target GPU type or pool spec; see :meth:`encode`.
             wait_for_capacity: Auto-retry ``503 PROVISIONING`` responses
-                under ``provision_timeout_s``. Worker-side model loading and
-                resource-exhaustion retries follow their own bounded policies.
+                under ``provision_timeout_s``. ``503 MODEL_LOADING`` and
+                ``503 RESOURCE_EXHAUSTED`` follow this flag too: when False
+                they raise at once.
             provision_timeout_s: Maximum time to wait for capacity.
             max_oom_retries: Maximum number of worker-side
                 ``503 RESOURCE_EXHAUSTED`` retries.
@@ -2665,13 +2688,14 @@ class SIEClient:
             if remaining <= 0 and not after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
+            final_attempt = after_capacity_wait
             after_capacity_wait = False
             try:
                 response = self._client.post(
                     "/v1/responses",
                     content=body,
                     headers=headers,
-                    timeout=self._attempt_timeout(remaining, read_timeout_s),
+                    timeout=self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt),
                 )
             except _CONNECT_PHASE_ERRORS as e:
                 if wait_for_capacity and is_transient_connect_error(e):
@@ -2698,7 +2722,9 @@ class SIEClient:
             except httpx.RequestError as e:
                 raise SIEConnectionError(transport_failure_message(e, "POST", self._base_url, "/v1/responses")) from e
 
-            response = self._follow_modal_continuations(response, start_time=start_time, budget_s=timeout)
+            response = self._follow_modal_continuations(
+                response, start_time=start_time, budget_s=timeout, final_attempt=final_attempt
+            )
             if response.status_code == 200:
                 break
             delay, oom_retries = next_stream_retry_delay(
@@ -2892,13 +2918,14 @@ class SIEClient:
             if remaining <= 0 and not after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
+            final_attempt = after_capacity_wait
             after_capacity_wait = False
             try:
                 response = self._client.post(
                     "/v1/chat/completions",
                     content=body,
                     headers=headers,
-                    timeout=self._attempt_timeout(remaining, read_timeout_s),
+                    timeout=self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt),
                 )
             except _CONNECT_PHASE_ERRORS as e:
                 if wait_for_capacity and is_transient_connect_error(e):
@@ -2931,7 +2958,9 @@ class SIEClient:
                     transport_failure_message(e, "POST", self._base_url, "/v1/chat/completions")
                 ) from e
 
-            response = self._follow_modal_continuations(response, start_time=start_time, budget_s=timeout)
+            response = self._follow_modal_continuations(
+                response, start_time=start_time, budget_s=timeout, final_attempt=final_attempt
+            )
             if response.status_code == 200:
                 break
             delay, oom_retries = next_stream_retry_delay(
@@ -3163,11 +3192,16 @@ class SIEClient:
             if remaining <= 0 and not after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
+            final_attempt = after_capacity_wait
             after_capacity_wait = False
             retry_delay: float | None = None
             try:
                 with self._client.stream(
-                    "POST", url, content=body, headers=headers, timeout=self._attempt_timeout(remaining)
+                    "POST",
+                    url,
+                    content=body,
+                    headers=headers,
+                    timeout=self._attempt_timeout(remaining, final_attempt=final_attempt),
                 ) as response:
                     if response.status_code != 200:
                         # Buffer the body so the decision helper can read the
@@ -3353,12 +3387,11 @@ class SIEClient:
                 ``ServerError`` / ``SIEConnectionError``. A read timeout is
                 never retried: the request was sent and the server may still
                 be processing it, so it raises ``SIEConnectionError``.
-                Note: ``503 MODEL_LOADING``, ``503 LORA_LOADING`` and
-                ``503 RESOURCE_EXHAUSTED`` are retried regardless of this
-                flag — the worker has already accepted the request and is
-                loading the target model/adapter or recovering from
-                transient capacity exhaustion. Their budgets are documented
-                under ``ModelLoadingError`` / ``LoraLoadingError`` /
+                Note: ``503 LORA_LOADING`` is retried regardless of this flag —
+                the worker has already accepted the request and is loading the
+                adapter. ``503 MODEL_LOADING`` and ``503 RESOURCE_EXHAUSTED``
+                follow this flag: when False they raise at once. Their budgets
+                are documented under ``ModelLoadingError`` / ``LoraLoadingError`` /
                 ``ResourceExhaustedError`` below; the
                 ``RESOURCE_EXHAUSTED`` branch can be disabled by passing
                 ``max_oom_retries=0``. The pre-dispatch admission signals
@@ -3375,10 +3408,10 @@ class SIEClient:
             max_oom_retries: Public retry knob capping the number of
                 ``503 RESOURCE_EXHAUSTED`` (server-side OOM) retries. Each
                 retry uses bounded exponential backoff
-                (``compute_oom_backoff``); the SDK also stops retrying
-                early if the next backoff would exhaust
-                ``provision_timeout_s``. ``RESOURCE_EXHAUSTED`` retries
-                run regardless of ``wait_for_capacity``; set
+                (``compute_oom_backoff``); a backoff longer than the remaining
+                ``provision_timeout_s`` is clamped to it and followed by one
+                final attempt. ``RESOURCE_EXHAUSTED`` retries run only when
+                ``wait_for_capacity`` is True; set
                 ``max_oom_retries=0`` to disable them entirely.
                 Default: ``RESOURCE_EXHAUSTED_MAX_RETRIES`` (3).
 
@@ -3395,17 +3428,16 @@ class SIEClient:
                 retries exceed ``provision_timeout_s``.
             ModelLoadingError: If ``503`` ``MODEL_LOADING`` retries exceed
                 ``provision_timeout_s`` during worker-side cold-loading of the
-                target model. Note: this branch retries regardless of
-                ``wait_for_capacity``.
+                target model, when the remaining budget is 50 ms or less, or at
+                once when ``wait_for_capacity=False``.
             LoraLoadingError: If ``503`` ``LORA_LOADING`` retries exhaust the
                 (short, fixed) retry budget. The waits stay within
                 ``provision_timeout_s``. Note: this branch retries
                 regardless of ``wait_for_capacity``.
             ResourceExhaustedError: If ``503`` ``RESOURCE_EXHAUSTED``
-                retries exhaust ``max_oom_retries`` or the next backoff
-                would exhaust ``provision_timeout_s``. Note: this branch
-                retries regardless of ``wait_for_capacity`` unless
-                ``max_oom_retries=0``.
+                retries exhaust ``max_oom_retries``, when the remaining
+                ``provision_timeout_s`` is 50 ms or less, or at once when
+                ``wait_for_capacity=False`` or ``max_oom_retries=0``.
 
         Example:
             >>> # Single item
@@ -3489,8 +3521,9 @@ class SIEClient:
             if remaining <= 0 and not ladder.after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
+            final_attempt = ladder.after_capacity_wait
             ladder.after_capacity_wait = False
-            request_timeout = self._attempt_timeout(remaining)
+            request_timeout = self._attempt_timeout(remaining, final_attempt=final_attempt)
 
             try:
                 response = self._client.post(
@@ -3552,6 +3585,7 @@ class SIEClient:
                 response,
                 start_time=start_time,
                 budget_s=timeout,
+                final_attempt=final_attempt,
                 accept=MSGPACK_CONTENT_TYPE,
             )
 

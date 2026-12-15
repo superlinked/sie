@@ -22,28 +22,43 @@ def _resource_exhausted(retry_after: str | None = None) -> httpx.Response:
     return httpx.Response(503, json=body, headers=headers)
 
 
-def test_oom_decision_returns_the_server_hint_inside_the_budget() -> None:
+@pytest.mark.parametrize(
+    ("elapsed", "retry_after", "expected"),
+    [(10.0, "3", 3.0), (58.0, "5", 2.0), (59.9375, "5", 0.0625)],
+    ids=["inside_the_budget", "clamped_to_the_budget", "clamped_just_over_50ms"],
+)
+def test_oom_decision_returns_the_server_hint_clamped_to_the_budget(
+    elapsed: float, retry_after: str, expected: float
+) -> None:
     delay = next_oom_retry_delay(
-        _resource_exhausted("3"), elapsed=10.0, oom_retries=0, max_oom_retries=3, timeout=60.0, model="m", now=NOW
+        _resource_exhausted(retry_after),
+        elapsed=elapsed,
+        oom_retries=0,
+        max_oom_retries=3,
+        timeout=60.0,
+        model="m",
+        wait_for_capacity=True,
+        now=NOW,
     )
-    assert delay == 3.0
+    assert delay == expected
 
 
 @pytest.mark.parametrize(
-    ("elapsed", "oom_retries", "retry_after"),
-    [(0.0, 3, "1"), (60.0, 0, "1"), (58.0, 0, "5")],
-    ids=["retries_spent", "budget_spent", "wait_would_end_budget"],
+    ("elapsed", "oom_retries", "wait_for_capacity"),
+    [(0.0, 3, True), (60.0, 0, True), (59.96875, 0, True), (0.0, 0, False)],
+    ids=["retries_spent", "budget_spent", "within_50ms_of_the_budget", "not_waiting"],
 )
-def test_oom_decision_raises_when_no_retry_fits(elapsed: float, oom_retries: int, retry_after: str) -> None:
+def test_oom_decision_raises_when_no_retry_fits(elapsed: float, oom_retries: int, wait_for_capacity: bool) -> None:
     with pytest.raises(ResourceExhaustedError) as excinfo:
         next_oom_retry_delay(
-            _resource_exhausted(retry_after),
+            _resource_exhausted("1"),
             elapsed=elapsed,
             oom_retries=oom_retries,
             max_oom_retries=3,
             timeout=60.0,
             model="m",
             now=NOW,
+            wait_for_capacity=wait_for_capacity,
         )
     assert excinfo.value.retries == oom_retries
 
@@ -61,7 +76,14 @@ def test_retry_module_never_sleeps_or_reads_a_clock() -> None:
 
 def test_an_http_date_retry_after_is_measured_against_the_given_now() -> None:
     response = _resource_exhausted(format_datetime(NOW + timedelta(seconds=7), usegmt=True))
-    decide = {"elapsed": 0.0, "max_oom_retries": 3, "timeout": 60.0, "model": "m", "now": NOW}
+    decide = {
+        "elapsed": 0.0,
+        "max_oom_retries": 3,
+        "timeout": 60.0,
+        "model": "m",
+        "now": NOW,
+        "wait_for_capacity": True,
+    }
     assert next_oom_retry_delay(response, oom_retries=0, **decide) == 7.0
     assert next_oom_retry_delay(response, oom_retries=0, **decide) == 7.0
     later = {**decide, "now": NOW + timedelta(seconds=5)}
@@ -89,4 +111,5 @@ def test_a_control_character_in_the_model_name_does_not_reach_the_message() -> N
             timeout=60.0,
             model="m\r\nforged",
             now=NOW,
+            wait_for_capacity=True,
         )

@@ -140,29 +140,30 @@ def next_oom_retry_delay(
     timeout: float,
     model: str,
     now: datetime,
+    wait_for_capacity: bool,
 ) -> float:
     """Return the wait before the next ``RESOURCE_EXHAUSTED`` retry.
 
-    Raises ``ResourceExhaustedError`` when the retry or ``provision_timeout_s``
-    budget is spent. ``oom_retries`` counts completed retries, so
+    Raises ``ResourceExhaustedError`` at once when the caller does not wait
+    for capacity, when the retries are spent, or when no more than
+    ``CAPACITY_FINAL_ATTEMPT_MIN_S`` of ``provision_timeout_s`` is left. A
+    longer wait is clamped to the remaining budget, and the caller makes one
+    final attempt after it. ``oom_retries`` counts completed retries, so
     ``compute_oom_backoff(attempt=oom_retries)`` is the delay before the
     next attempt; without ``Retry-After`` the sequence is 5, 10, 20, then
     30 s capped. ``now`` is the caller's timezone-aware current time, which
     an HTTP-date ``Retry-After`` is measured against. Distinct from MODEL_LOADING: the model is already resident,
     the request just lost the race for compute resources.
     """
-    if oom_retries >= max_oom_retries or elapsed >= timeout:
+    if not wait_for_capacity or oom_retries >= max_oom_retries:
         raise _resource_exhausted(response, oom_retries=oom_retries, model=model, now=now)
-    delay = _shared.compute_oom_backoff(get_retry_after(response, now=now), oom_retries)
+    backoff = _shared.compute_oom_backoff(get_retry_after(response, now=now), oom_retries)
     remaining = timeout - elapsed
-    # A backoff that consumes the rest of the budget would leave no room for
-    # the retried request and let the caller's loop raise a ProvisioningError
-    # that hides the real failure. Surface the capacity exhaustion now.
-    if delay >= remaining:
+    delay = _shared.capacity_retry_delay(backoff, remaining)
+    if delay is None:
         logger.warning(
-            "Server resource exhausted; remaining budget %.1fs < next backoff %.1fs (attempt %d/%d, elapsed: %.1fs, timeout: %.1fs)",
+            "Server resource exhausted; remaining budget %.3fs leaves no room for a final attempt (attempt %d/%d, elapsed: %.1fs, timeout: %.1fs)",
             remaining,
-            delay,
             oom_retries + 1,
             max_oom_retries,
             elapsed,
@@ -181,6 +182,33 @@ def next_oom_retry_delay(
         timeout,
     )
     return delay
+
+
+def _model_loading_delay(
+    response: _HttpResponse,
+    *,
+    monotonic: Callable[[], float],
+    start_time: float,
+    timeout: float,
+    model: str,
+    wait_for_capacity: bool,
+    now: datetime,
+) -> tuple[float, float]:
+    """Return the MODEL_LOADING wait and the elapsed time, or raise.
+
+    Raises at once when the caller does not wait for capacity, or when no
+    more than ``CAPACITY_FINAL_ATTEMPT_MIN_S`` of the budget is left. A longer
+    wait is clamped to the remaining budget, and one final attempt follows.
+    """
+    if not wait_for_capacity:
+        raise _shared.model_loading_not_waited(response, model=model)
+    elapsed = monotonic() - start_time
+    wanted = retry_after_or_default(get_retry_after(response, now=now), MODEL_LOADING_DEFAULT_DELAY_S)
+    delay = _shared.capacity_retry_delay(wanted, timeout - elapsed)
+    if delay is None:
+        msg = f"Model loading timeout after {elapsed:.1f}s for '{_shared.safe_label(model)}'"
+        raise ModelLoadingError(msg, model=model, request=parse_request_metadata(response.headers))
+    return delay, elapsed
 
 
 @dataclass
@@ -259,12 +287,15 @@ def next_idempotent_retry_delay(
             return delay
 
         if error_code == MODEL_LOADING_ERROR_CODE:
-            elapsed = monotonic() - state.start_time
-            if elapsed >= timeout:
-                msg = f"Model loading timeout after {elapsed:.1f}s for '{_shared.safe_label(model)}'"
-                raise ModelLoadingError(msg, model=model, request=parse_request_metadata(response.headers))
-            retry_after = get_retry_after(response, now=now)
-            delay = min(retry_after_or_default(retry_after, MODEL_LOADING_DEFAULT_DELAY_S), timeout - elapsed)
+            delay, elapsed = _model_loading_delay(
+                response,
+                monotonic=monotonic,
+                start_time=state.start_time,
+                timeout=timeout,
+                model=model,
+                wait_for_capacity=wait_for_capacity,
+                now=now,
+            )
             logger.info(
                 "Model loading in progress, retrying in %.1fs (elapsed: %.1fs, timeout: %.1fs)",
                 delay,
@@ -283,8 +314,10 @@ def next_idempotent_retry_delay(
                 timeout=timeout,
                 model=model,
                 now=now,
+                wait_for_capacity=wait_for_capacity,
             )
             state.oom_retries += 1
+            state.after_capacity_wait = True
             state.count_after_wait = True
             return delay
 
@@ -366,21 +399,16 @@ def next_generation_retry_delay(
             return delay
 
         if error_code == MODEL_LOADING_ERROR_CODE:
-            # Retried whatever ``wait_for_capacity`` says: the worker accepted
-            # the request and is loading the model, so nothing was generated.
-            elapsed = monotonic() - state.start_time
-            if elapsed >= timeout:
-                msg = f"Model loading timeout after {elapsed:.1f}s for '{_shared.safe_label(model)}'"
-                raise ModelLoadingError(msg, model=model, request=parse_request_metadata(response.headers))
-            delay = retry_after_or_default(get_retry_after(response, now=now), MODEL_LOADING_DEFAULT_DELAY_S)
-            if delay >= timeout - elapsed:
-                # A wait to the end of the budget would raise a generic
-                # ProvisioningError on the next attempt. Raise the cause now.
-                msg = (
-                    f"Model loading retry delay ({delay:.1f}s) would exceed the "
-                    f"provision timeout ({timeout:.1f}s, {elapsed:.1f}s elapsed) for '{_shared.safe_label(model)}'"
-                )
-                raise ModelLoadingError(msg, model=model, request=parse_request_metadata(response.headers))
+            delay, _ = _model_loading_delay(
+                response,
+                monotonic=monotonic,
+                start_time=state.start_time,
+                timeout=timeout,
+                model=model,
+                wait_for_capacity=wait_for_capacity,
+                now=now,
+            )
+            state.after_capacity_wait = True
             return delay
 
         if error_code == RESOURCE_EXHAUSTED_ERROR_CODE:
@@ -392,8 +420,10 @@ def next_generation_retry_delay(
                 timeout=timeout,
                 model=model,
                 now=now,
+                wait_for_capacity=wait_for_capacity,
             )
             state.oom_retries += 1
+            state.after_capacity_wait = True
             state.count_after_wait = True
             return delay
 
