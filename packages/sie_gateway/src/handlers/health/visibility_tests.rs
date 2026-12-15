@@ -240,3 +240,72 @@ async fn the_cluster_feed_judges_the_upgrading_request() {
         only_local()
     );
 }
+
+/// A worker whose numerical inventory observes a profile of each model.
+async fn numerical_gateway() -> TestGateway {
+    let mut gateway = TestGateway::new(&[LOCAL_ENCODE_MODEL, HYBRID_GENERATE_MODEL]).await;
+    gateway.install_policy(Arc::new(ChatForMarked));
+    {
+        let state = Arc::get_mut(&mut gateway.state).expect("the gateway state is not shared yet");
+        let config = Arc::get_mut(&mut state.config).expect("the gateway config is not shared yet");
+        config.auth_mode = "token".to_string();
+    }
+    let profile = |model: &str| {
+        json!({
+            "model_id": model,
+            "model_contract_sha256": "c".repeat(64),
+            "local_identity": null,
+        })
+    };
+    let inventory = json!({
+        "observed_at_unix_ms": 1,
+        "children": [{
+            "child_index": 0,
+            "status": "observed",
+            "snapshot": {
+                "runtime_instance_id": "9".repeat(64),
+                "complete": true,
+                "profiles": [profile("acme/local"), profile("acme/chat")],
+            },
+        }],
+    });
+    gateway
+        .add_numerical_worker(
+            "both",
+            LOCAL_LANE,
+            &["acme/local", "acme/chat"],
+            true,
+            inventory,
+        )
+        .await;
+    gateway
+}
+
+/// The model ids the first worker's numerical inventory observes.
+fn observed_models(body: &Value) -> Vec<String> {
+    body["workers"][0]["numerical_process_inventory"]["children"][0]["snapshot"]["profiles"]
+        .as_array()
+        .expect("profiles")
+        .iter()
+        .map(|profile| profile["model_id"].as_str().expect("model_id").to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn the_numerical_inventory_observes_only_the_models_the_caller_may_see() {
+    let gateway = numerical_gateway().await;
+    assert_eq!(
+        observed_models(&health_json(&gateway, false).await),
+        ["acme/local"]
+    );
+    assert_eq!(
+        observed_models(&health_json(&gateway, true).await),
+        ["acme/local", "acme/chat"]
+    );
+    let ext =
+        caller_view::judged_extensions(&gateway.state, "/ws/cluster-status", &Extensions::new());
+    assert_eq!(
+        observed_models(&cluster_status_message(&gateway.state, &ext).await),
+        ["acme/local"]
+    );
+}

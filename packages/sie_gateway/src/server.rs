@@ -59,6 +59,11 @@ pub struct SealedRoute {
 pub trait ModelAccessPolicy: Send + Sync {
     /// Whether `resolved_model` (the canonical, alias/`__`/case-resolved id) is
     /// visible to the caller identified in `ext`. `false` ⇒ treat as not found.
+    ///
+    /// A caller with no identity (empty `ext`) must never see more than an
+    /// identified caller. Routes the gateway lets through without
+    /// authenticating them ask with empty extensions, and they fail closed
+    /// only because of this.
     fn visible(&self, resolved_model: &str, ext: &axum::http::Extensions) -> bool;
 
     /// A deployment-wide refusal to SERVE `resolved_model` at all — returned as

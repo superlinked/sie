@@ -48,6 +48,17 @@ pub(super) fn for_caller(
     for worker in &mut cluster.workers {
         worker.loaded_models.retain(|model| visible(model));
         worker.unsupported_models.retain(|model| visible(model));
+        // A profile observation names its model, and its contract and identity
+        // digests describe it, so a hidden model's observation goes whole.
+        let children = worker
+            .numerical_process_inventory
+            .iter_mut()
+            .flat_map(|inventory| inventory.children.iter_mut());
+        for snapshot in children.filter_map(|child| child.snapshot.as_mut()) {
+            snapshot
+                .profiles
+                .retain(|profile| visible(&profile.model_id));
+        }
     }
     pending
         .groups
