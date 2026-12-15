@@ -44,7 +44,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 from torch.nn import functional
-from transformers import AutoModel, AutoTokenizer
+from transformers import AutoConfig, AutoModel, AutoTokenizer
 
 from sie_server.adapters._base_adapter import BaseAdapter
 from sie_server.adapters._spec import AdapterSpec
@@ -100,6 +100,10 @@ class PyTorchEmbeddingAdapter(PEFTLoRAMixin, BaseAdapter):
         uses_legacy_transformers_cache: bool = False,
         use_model_encode: bool = False,
         dense_dim: int | None = None,
+        config_overrides: dict[str, Any] | None = None,
+        dense_dim_field: str = "hidden_size",
+        matryoshka_dims: list[int] | None = None,
+        float16_overflows: bool = False,
     ) -> None:
         r"""Initialize the adapter.
 
@@ -145,8 +149,23 @@ class PyTorchEmbeddingAdapter(PEFTLoRAMixin, BaseAdapter):
                 (#1692). The query/doc template's prefix (everything before
                 ``{text}``) is rendered and passed as the ``instruction``.
             dense_dim: Catalog-declared dense embedding dimension. If provided,
-                validated against the loaded model's hidden size.
+                validated against the loaded model's ``dense_dim_field``.
+            config_overrides: Fields set on the checkpoint's config before the
+                model loads, e.g. ``{"vision_config": None}`` to skip a tower a
+                text-only profile does not serve. A field the config lacks is
+                refused.
+            dense_dim_field: Dotted path of the config field that holds the
+                output width, e.g. ``"text_config.embedding_dim"``.
+            matryoshka_dims: Trained prefix widths. When set, the runtime
+                option ``truncate_dim`` keeps that prefix before normalization.
+            float16_overflows: The checkpoint overflows in float16. Half
+                precision then runs as bfloat16 on CUDA and as float32 elsewhere.
         """
+        if matryoshka_dims is not None and any(
+            isinstance(width, bool) or not isinstance(width, int) or width <= 0 for width in matryoshka_dims
+        ):
+            msg = f"matryoshka_dims must be positive integers, got {matryoshka_dims!r}"
+            raise ValueError(msg)
         self._model_name_or_path = str(model_name_or_path)
         self._pooling = pooling
         self._normalize = normalize
@@ -162,6 +181,10 @@ class PyTorchEmbeddingAdapter(PEFTLoRAMixin, BaseAdapter):
         self._uses_legacy_transformers_cache = uses_legacy_transformers_cache
         self._use_model_encode = use_model_encode
         self._configured_dense_dim = dense_dim
+        self._config_overrides = dict(config_overrides or {})
+        self._dense_dim_field = dense_dim_field
+        self._matryoshka_dims = tuple(matryoshka_dims) if matryoshka_dims is not None else None
+        self._float16_overflows = float16_overflows
 
         self._model: PreTrainedModel | None = None
         self._tokenizer: PreTrainedTokenizerFast | None = None
@@ -209,11 +232,22 @@ class PyTorchEmbeddingAdapter(PEFTLoRAMixin, BaseAdapter):
             **shared_kwargs,
         )
 
+        model_kwargs: dict[str, Any] = {}
+        if self._config_overrides:
+            config = AutoConfig.from_pretrained(self._model_name_or_path, **shared_kwargs)
+            for field, value in self._config_overrides.items():
+                if not hasattr(config, field):
+                    msg = f"{type(config).__name__} has no field {field!r} to override"
+                    raise ValueError(msg)
+                setattr(config, field, value)
+            model_kwargs["config"] = config
+
         # Load model with configured attention implementation
         self._model = AutoModel.from_pretrained(
             self._model_name_or_path,
             torch_dtype=dtype,
             attn_implementation=attn_impl,
+            **model_kwargs,
             **shared_kwargs,
         )
         # Disable KV cache for models using the legacy transformers cache API
@@ -222,14 +256,17 @@ class PyTorchEmbeddingAdapter(PEFTLoRAMixin, BaseAdapter):
         self._model.to(device)
         self._model.eval()
 
-        self._dense_dim = self._validate_or_set_dense_dim(self._model.config.hidden_size)
+        observed: Any = self._model.config
+        for field in self._dense_dim_field.split("."):
+            observed = getattr(observed, field)
+        self._dense_dim = self._validate_or_set_dense_dim(int(observed))
 
     def _validate_or_set_dense_dim(self, observed_dim: int) -> int:
         """Validate observed model width against configured dense_dim."""
         if self._configured_dense_dim is not None and observed_dim != self._configured_dense_dim:
             msg = (
                 "PyTorch embedding dimension mismatch: "
-                f"configured dense_dim={self._configured_dense_dim}, model hidden_size={observed_dim}"
+                f"configured dense_dim={self._configured_dense_dim}, model {self._dense_dim_field}={observed_dim}"
             )
             raise ValueError(msg)
         return observed_dim
@@ -251,6 +288,11 @@ class PyTorchEmbeddingAdapter(PEFTLoRAMixin, BaseAdapter):
         precision = self._compute_precision
         if precision is None:
             precision = "bfloat16" if device.startswith("cuda") else "float32"
+        if self._float16_overflows and precision != "float32":
+            safe = "bfloat16" if device.startswith("cuda") else "float32"
+            if precision == "float16":
+                logger.warning("%s overflows float16. Using %s instead.", self._model_name_or_path, safe)
+            precision = safe
         # NOTE: bf16 is coerced to fp16 on MPS at the loader (MPS bf16 is incomplete in
         # torch and can hang model load). See core/loader.load_adapter.
         dtype = dtype_map.get(precision, torch.float32)
@@ -298,6 +340,7 @@ class PyTorchEmbeddingAdapter(PEFTLoRAMixin, BaseAdapter):
         default_instruction = opts.get("default_instruction", self._default_instruction)
         normalize = opts.get("normalize", self._normalize)
         pooling = opts.get("pooling", self._pooling)
+        truncate_dim = self._resolve_truncate_dim(opts.get("truncate_dim"))
 
         # Validate pooling safety: last_token requires left padding (set at load time)
         if pooling == "last_token" and self._pooling != "last_token":
@@ -351,6 +394,9 @@ class PyTorchEmbeddingAdapter(PEFTLoRAMixin, BaseAdapter):
                 attention_mask = inputs["attention_mask"]
                 embeddings = self._apply_pooling(last_hidden_state, attention_mask, pooling=pooling)
 
+            if truncate_dim is not None:
+                embeddings = embeddings[..., :truncate_dim]
+
             # L2 normalize if configured
             if normalize:
                 embeddings = functional.normalize(embeddings, p=2, dim=-1)
@@ -360,8 +406,17 @@ class PyTorchEmbeddingAdapter(PEFTLoRAMixin, BaseAdapter):
             dense=embeddings_np,
             batch_size=len(items),
             is_query=is_query,
-            dense_dim=self._dense_dim,
+            dense_dim=truncate_dim or self._dense_dim,
         )
+
+    def _resolve_truncate_dim(self, value: object) -> int | None:
+        """The Matryoshka prefix ``options.truncate_dim`` asks for, or ``None`` for the full vector."""
+        if self._matryoshka_dims is None or value is None or value == self._dense_dim:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or value not in self._matryoshka_dims:
+            msg = f"truncate_dim must be one of {self._matryoshka_dims}, got {value!r}"
+            raise ValueError(msg)
+        return value
 
     def _apply_pooling(
         self,
@@ -453,9 +508,7 @@ class PyTorchEmbeddingAdapter(PEFTLoRAMixin, BaseAdapter):
 
         texts = []
         for item in items:
-            if item.text is None:
-                raise ValueError(ERR_REQUIRES_TEXT.format(adapter_name="PyTorchEmbeddingAdapter"))
-            texts.append(item.text)
+            texts.append(_require_text_only(item))
 
         with torch.inference_mode():
             embeddings = model_encode(texts, instruction=prefix, max_length=self._max_seq_length)
@@ -491,10 +544,7 @@ class PyTorchEmbeddingAdapter(PEFTLoRAMixin, BaseAdapter):
         default_instruction = default_instruction if default_instruction is not None else self._default_instruction
         texts = []
         for item in items:
-            if item.text is None:
-                raise ValueError(ERR_REQUIRES_TEXT.format(adapter_name="PyTorchEmbeddingAdapter"))
-
-            text = item.text
+            text = _require_text_only(item)
 
             if is_query and query_template:
                 # Use provided instruction or default
@@ -508,3 +558,23 @@ class PyTorchEmbeddingAdapter(PEFTLoRAMixin, BaseAdapter):
 
             texts.append(text)
         return texts
+
+
+def _require_text_only(item: Item) -> str:
+    """The item's text. Media on the item is refused, never silently dropped."""
+    media = [
+        name
+        for name, present in (
+            ("image", bool(item.images)),
+            ("audio", item.audio is not None),
+            ("video", item.video is not None),
+            ("document", item.document is not None),
+        )
+        if present
+    ]
+    if media:
+        msg = f"PyTorchEmbeddingAdapter encodes text only; the item also carries {', '.join(media)}"
+        raise ValueError(msg)
+    if item.text is None:
+        raise ValueError(ERR_REQUIRES_TEXT.format(adapter_name="PyTorchEmbeddingAdapter"))
+    return item.text

@@ -8,8 +8,9 @@
 # transformers 4.57.6. Do not serve this model from the default bundle.
 #
 # Sentence Transformers >=6.1.0 is the upstream wrapper. The bundle pins
-# sentence-transformers==5.7.0, so the adapter applies the text recipe itself:
-# mean pooling with the prompt included, then L2 normalization in float32.
+# sentence-transformers==5.7.0, so the profile serves the text recipe through
+# the generic transformers encoder: mean pooling with the prompt included, then
+# L2 normalization in float32. AutoModel resolves EmbeddingGemma2Model.
 # Query prompt: "task: search result | query: "
 # Document prompt: "title: none | text: "
 # Matryoshka prefixes, re-normalized after the slice: 128, 256, 512, and the
@@ -19,10 +20,12 @@
 # Text only. Image, audio, and video need EmbeddingGemma2Processor's soft
 # tokens, video-token sampling, and Gemma 4 audio features. SIE's image, frame,
 # and speech-PCM plumbing does not produce those inputs, and this profile
-# drops both towers at load (vision_config=None, audio_config=None).
+# drops both towers at load (config_overrides below). An item that carries
+# media is refused.
 #
 # Float16 overflows this model (NaN activations). The profile asks for
-# bfloat16; off CUDA the adapter uses float32.
+# bfloat16. With float16_overflows below, a float16 request runs as bfloat16
+# on CUDA, and every precision but float32 runs as float32 off CUDA.
 sie_id: google/embeddinggemma-2
 hf_id: google/embeddinggemma-2
 # Pinned to an immutable commit SHA. Resolved 2026-11-01 from the Hub
@@ -48,9 +51,16 @@ profiles:
   default:
     max_batch_tokens: 16384
     compute_precision: bfloat16
-    adapter_path: sie_server.adapters.embedding_gemma2.adapter:EmbeddingGemma2Adapter
+    adapter_path: sie_server.adapters.pytorch_embedding_tf5.adapter:PyTorchEmbeddingTF5Adapter
     adapter_options:
-      loadtime: {}
+      loadtime:
+        pooling: mean
+        config_overrides:
+          vision_config: null
+          audio_config: null
+        dense_dim_field: text_config.embedding_dim
+        matryoshka_dims: [128, 256, 512, 768]
+        float16_overflows: true
       runtime:
         normalize: true
         pooling: mean
