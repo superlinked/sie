@@ -135,8 +135,8 @@ if docker run -d --name sie-translation --gpus all -p 8080:8080 \
   ghcr.io/superlinked/sie-server:latest-cuda12-sglang; then
   # Wait up to five minutes for the server; stop early if the container exits.
   ready() { curl -sfo /dev/null --max-time 5 localhost:8080/readyz; }
-  deadline=$((SECONDS + 300))
-  until ready || [ "$SECONDS" -ge "$deadline" ] ||
+  deadline=$(($(date +%s) + 300))
+  until ready || [ "$(date +%s)" -ge "$deadline" ] ||
     [ "$(docker inspect -f '{{.State.Running}}' sie-translation)" != true ]; do
     sleep 2
   done
