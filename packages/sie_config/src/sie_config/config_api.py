@@ -69,6 +69,10 @@ _MAX_RESOLVE_BODY_BYTES = 16_384
 # is about 3.1 million, so a body within the 1 MiB cap passes this one only
 # through aliases. It also bounds the keys that YAML ``<<`` merges copy.
 _MAX_EXPANDED_CONFIG_SIZE = 4_194_304
+# The deepest model config in the repository, superlinked/pii-redact, nests 8
+# levels. The bundle config hash writer refuses past 255 levels, with the
+# config 4 levels down, and ``yaml.dump`` exhausts the stack past about 330.
+_MAX_CONFIG_DEPTH = 128
 # The longest integer from -(2**63) to 2**64 - 1 without leading zeros or
 # underscores: a sign, ``0b`` and 64 binary digits.
 _MAX_INT_TEXT = 67
@@ -418,8 +422,9 @@ async def _read_capped_body(request: Request, limit: int, message: str) -> bytes
 def _reject_values_json_cannot_carry(config: dict[str, Any]) -> None:
     """Reject with 422 a config holding a value or key JSON cannot carry, naming where.
 
-    That is a mapping or list that holds itself through a YAML alias, a config
-    that passes ``_MAX_EXPANDED_CONFIG_SIZE`` once its aliases are written out,
+    That is a mapping or list that holds itself through a YAML alias, one
+    nested deeper than ``_MAX_CONFIG_DEPTH``, a config that passes
+    ``_MAX_EXPANDED_CONFIG_SIZE`` once its aliases are written out,
     a YAML ``.nan`` or ``.inf``, a key that is not a string, and any other value
     outside mappings, lists, strings, integers, finite floats, booleans, null,
     dates and datetimes, such as ``!!binary``, ``!!set`` or a string with an
@@ -427,6 +432,10 @@ def _reject_values_json_cannot_carry(config: dict[str, Any]) -> None:
     """
     for path, problem in (
         (json_codec.first_cycle(config), "holds a mapping or list that contains it"),
+        (
+            json_codec.first_deeper_than(config, _MAX_CONFIG_DEPTH),
+            f"nests deeper than {_MAX_CONFIG_DEPTH} levels",
+        ),
         (
             json_codec.first_expansion_past(config, _MAX_EXPANDED_CONFIG_SIZE),
             f"is larger than {_MAX_EXPANDED_CONFIG_SIZE} once its aliases are written out",

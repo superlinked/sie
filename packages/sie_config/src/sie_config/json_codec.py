@@ -347,6 +347,66 @@ def first_non_str_key(value: object) -> str | None:
     return _first_path(value, lambda _item: False, lambda key: type(key) is not str)
 
 
+def _first_deeper_than(value: object, limit: int) -> str | None:
+    """The path of the first container nested deeper than ``limit``, counting every alias where it is used.
+
+    The root container is at depth one. The height of each container is kept
+    by id, so a container reached again through an alias is checked at that
+    depth without being walked again.
+    """
+    heights: dict[int, int] = {}
+    steps: list[tuple[object, bool]] = []
+    frames: list[tuple[Iterator[tuple[object, object]], bool, int]] = []
+    tallest: list[int] = []
+    on_path: set[int] = set()
+    item = value
+    while True:
+        if isinstance(item, dict | list | tuple):
+            known = heights.get(id(item))
+            if known is None and (id(item) in on_path or len(frames) + 1 > limit):
+                return _render(steps)
+            if known is None:
+                children: Iterator[tuple[object, object]]
+                if isinstance(item, dict):
+                    children, is_index = iter(item.items()), False
+                else:
+                    children, is_index = enumerate(item), True
+                frames.append((children, is_index, id(item)))
+                on_path.add(id(item))
+                tallest.append(0)
+                steps.append((None, is_index))
+            elif len(frames) + known > limit:
+                return _render(steps)
+            else:
+                tallest[-1] = max(tallest[-1], known)
+        while frames:
+            children, is_index, container = frames[-1]
+            entry = next(children, None)
+            if entry is None:
+                frames.pop()
+                steps.pop()
+                on_path.discard(container)
+                height = 1 + tallest.pop()
+                heights[container] = height
+                if tallest:
+                    tallest[-1] = max(tallest[-1], height)
+                continue
+            step, item = entry
+            steps[-1] = (step, is_index)
+            break
+        else:
+            return None
+
+
+def first_deeper_than(value: object, limit: int) -> str | None:
+    """The dotted path of the first mapping or list nested deeper than ``limit``, or None.
+
+    ``dumps`` writes every alias in full, so an anchor used below another
+    counts at the depth where it is used.
+    """
+    return _first_deeper_than(value, limit)
+
+
 def first_cycle(value: object) -> str | None:
     """The dotted path where ``value`` holds a container inside itself, or None.
 
