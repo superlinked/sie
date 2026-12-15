@@ -34,7 +34,7 @@ import json
 import math
 import re
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 # meteorjson refuses a document nested deeper than this many containers.
@@ -162,48 +162,111 @@ def loads(data: bytes | bytearray | memoryview | str) -> Any:
     return value
 
 
-def _children(value: object) -> list[tuple[str, object]]:
-    if isinstance(value, dict):
-        return [(f"{key}", child) for key, child in value.items()]
-    if isinstance(value, list | tuple):
-        return [(f"[{index}]", child) for index, child in enumerate(value)]
-    return []
+_JSON_SCALARS = (str, int, float, bool, type(None))
+# YAML loads an unquoted date or timestamp as one, and dumps writes it in ISO 8601.
+_ISO_VALUES = (datetime.date, datetime.datetime)
+
+
+def _step_text(step: object) -> str:
+    # A key with an unpaired surrogate is written as its escape, so the path
+    # can go into a JSON answer.
+    return f"{step}".encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _render(steps: list[tuple[object, bool]], *, key_hit: bool = False) -> str:
+    """The dotted path of ``steps``, each a key or an index, built only on a hit."""
+    path = ""
+    for position, (step, is_index) in enumerate(steps):
+        if is_index:
+            path = f"{path}[{step}]"
+            continue
+        last_key = key_hit and position == len(steps) - 1
+        text = repr(step) if last_key and not isinstance(step, str) else _step_text(step)
+        path = f"{path}.{text}" if path else text
+    return path or "<root>"
+
+
+def _first_path(
+    value: object,
+    bad_value: Callable[[object], bool],
+    bad_key: Callable[[object], bool] | None = None,
+) -> str | None:
+    """Depth-first search for the first bad value or mapping key, returning its path.
+
+    The search keeps one iterator and one step per level of the current path,
+    and the ids of the containers it has entered, so a container shared through
+    YAML aliases is walked once. It holds no path per node: the path is
+    rendered from the current steps on a hit.
+    """
+    steps: list[tuple[object, bool]] = []
+    iterators: list[tuple[Iterator[tuple[object, object]], bool]] = []
+    seen: set[int] = set()
+    item = value
+    while True:
+        if bad_value(item):
+            return _render(steps)
+        if isinstance(item, dict | list | tuple) and id(item) not in seen:
+            seen.add(id(item))
+            children: Iterator[tuple[object, object]]
+            if isinstance(item, dict):
+                if bad_key is not None:
+                    for key in item:
+                        if bad_key(key):
+                            return _render([*steps, (key, False)], key_hit=True)
+                children, is_index = iter(item.items()), False
+            else:
+                children, is_index = enumerate(item), True
+            iterators.append((children, is_index))
+            steps.append((None, is_index))
+        while iterators:
+            children, is_index = iterators[-1]
+            entry = next(children, None)
+            if entry is None:
+                iterators.pop()
+                steps.pop()
+                continue
+            step, item = entry
+            steps[-1] = (step, is_index)
+            break
+        else:
+            return None
+
+
+def _is_non_finite(item: object) -> bool:
+    return isinstance(item, float) and not math.isfinite(item)
+
+
+def _is_unsupported(item: object) -> bool:
+    if isinstance(item, str):
+        return _SURROGATE.search(item) is not None
+    if isinstance(item, float):
+        return not math.isfinite(item)
+    return not isinstance(item, (dict, list, *_JSON_SCALARS, *_ISO_VALUES))
 
 
 def first_non_finite(value: object) -> str | None:
     """The dotted path of the first NaN or infinity in ``value``, or None."""
-    pending: list[tuple[str, object]] = [("", value)]
-    seen: set[int] = set()
-    while pending:
-        path, item = pending.pop()
-        if isinstance(item, float) and not math.isfinite(item):
-            return path or "<root>"
-        if id(item) in seen:
-            continue
-        seen.add(id(item))
-        for step, child in reversed(_children(item)):
-            joined = f"{path}{step}" if step.startswith("[") or not path else f"{path}.{step}"
-            pending.append((joined, child))
-    return None
+    return _first_path(value, _is_non_finite)
 
 
 def first_non_str_key(value: object) -> str | None:
     """The dotted path of the first mapping key that is not a ``str``, or None."""
-    pending: list[tuple[str, object]] = [("", value)]
-    seen: set[int] = set()
-    while pending:
-        path, item = pending.pop()
-        if not isinstance(item, dict | list | tuple) or id(item) in seen:
-            continue
-        seen.add(id(item))
-        if isinstance(item, dict):
-            for key in item:
-                if type(key) is not str:
-                    return f"{path}.{key!r}" if path else repr(key)
-        for step, child in reversed(_children(item)):
-            joined = f"{path}{step}" if step.startswith("[") or not path else f"{path}.{step}"
-            pending.append((joined, child))
-    return None
+    return _first_path(value, lambda _item: False, lambda key: type(key) is not str)
+
+
+def first_unsupported_value(value: object) -> str | None:
+    """The dotted path of the first value or key JSON cannot carry, or None.
+
+    JSON carries mappings, lists, strings without unpaired surrogates, integers,
+    finite floats, booleans and null. Dates and datetimes are carried too, as
+    ``dumps`` writes them in ISO 8601. Anything else a YAML document can load,
+    such as bytes (``!!binary``) or sets (``!!set``), is refused here.
+    """
+    return _first_path(
+        value,
+        _is_unsupported,
+        lambda key: not isinstance(key, str) or _SURROGATE.search(key) is not None,
+    )
 
 
 def non_finite_as_null(value: Any) -> Any:

@@ -16,9 +16,11 @@ import logging
 import math
 import random
 import time
+import tracemalloc
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import meteorjson
 import pytest
@@ -633,3 +635,50 @@ def test_capped_read_returns_a_body_within_the_limit() -> None:
     request, _received = _request([b'{"model":', b'"x"}'], [])
 
     assert asyncio.run(config_api._read_capped_body(request, 1 << 20, "too large")) == b'{"model":"x"}'
+
+
+_LONG_KEYS = [f"{depth:04d}" + "k" * 996 for depth in range(20)]
+
+
+def _long_path_above_a_wide_list(width: int, last: object = 0.0) -> dict[str, Any]:
+    value: Any = [0.0] * (width - 1) + [last]
+    for key in reversed(_LONG_KEYS):
+        value = {key: value}
+    return value
+
+
+@pytest.mark.parametrize("walker", ["first_non_finite", "first_non_str_key", "first_unsupported_value"])
+def test_path_walkers_do_not_copy_the_path_into_every_node(walker: str) -> None:
+    # 20 keys of 1000 characters above 2000 elements: a walker that copies the
+    # 20 KB path into each pending element holds about 40 MB at once.
+    config = _long_path_above_a_wide_list(2000)
+    tracemalloc.start()
+    try:
+        assert getattr(json_codec, walker)(config) is None
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 2 << 20
+
+
+def test_path_walkers_render_the_path_of_a_hit_below_a_long_path() -> None:
+    expected = ".".join(_LONG_KEYS) + "[1999]"
+
+    assert json_codec.first_non_finite(_long_path_above_a_wide_list(2000, math.inf)) == expected
+    assert json_codec.first_unsupported_value(_long_path_above_a_wide_list(2000, b"x")) == expected
+    assert json_codec.first_non_str_key(_long_path_above_a_wide_list(2000, {3: 1})) == expected + ".3"
+
+
+def test_first_unsupported_value_names_the_path() -> None:
+    assert json_codec.first_unsupported_value({"a": [1, {"b": {1, 2}}]}) == "a[1].b"
+    assert json_codec.first_unsupported_value({"a": "\ud800"}) == "a"
+    assert json_codec.first_unsupported_value({"a": {"\udc00": 1}}) == "a.\\udc00"
+    assert json_codec.first_unsupported_value(datetime.time(12, 30)) == "<root>"
+    assert (
+        json_codec.first_unsupported_value(
+            {"a": [datetime.date(2024, 1, 1), datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC)]}
+        )
+        is None
+    )
+    assert json_codec.first_unsupported_value({"a": [1, 2.5, True, None, "x", {"b": []}]}) is None
