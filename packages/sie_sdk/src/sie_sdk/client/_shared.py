@@ -16,7 +16,7 @@ from email.utils import parsedate_to_datetime
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from typing import Any, NoReturn, Protocol, cast
-from urllib.parse import SplitResult, parse_qsl, urljoin, urlsplit
+from urllib.parse import SplitResult, parse_qsl, unquote, urljoin, urlsplit
 
 import numpy as np
 from msgpack.exceptions import UnpackException
@@ -176,6 +176,20 @@ def base_url_accepts_origin_credentials(base_url: str) -> bool:
     return origin is not None and origin[0] == "https"
 
 
+def join_base_url(base_url: str, path: str) -> str:
+    """The URL a request for ``path`` goes to, joined to ``base_url`` the way httpx does.
+
+    The base URL's path is kept and ``path`` follows it, so
+    ``https://host/prefix`` and ``/v1/models`` give
+    ``https://host/prefix/v1/models``. An absolute ``path`` is used as it is.
+    The async client joins its URLs here, and the sync client lets httpx join
+    them by the same rule.
+    """
+    if urlsplit(path).scheme:
+        return path
+    return f"{base_url.rstrip('/')}/{path.lstrip('/')}"
+
+
 def validate_base_url(base_url: str) -> None:
     """Reject a malformed ``base_url`` at construction.
 
@@ -322,8 +336,9 @@ def modal_continuation_path(base_url: str, response: _HttpResponse) -> str | Non
     ``Location`` identifies the *same in-flight request*. Following that
     result URL with GET consumes the original response; it does not replay the
     non-idempotent POST. Only the documented attempt-token shape on the exact
-    configured origin is accepted so SDK credentials can never cross an
-    origin boundary.
+    configured origin, under the base URL's own path, is accepted so SDK
+    credentials can never cross an origin boundary. The path returned is
+    relative to the base URL.
     """
     if response.status_code != 303:
         return None
@@ -348,8 +363,28 @@ def modal_continuation_path(base_url: str, response: _HttpResponse) -> str | Non
     if parsed.fragment or len(tokens) != 1 or not tokens[0]:
         return None
 
-    path = parsed.path or "/"
+    path = _path_under_base_url(base_url, parsed.path or "/")
+    if path is None:
+        return None
     return f"{path}?{parsed.query}" if parsed.query else path
+
+
+def _path_under_base_url(base_url: str, path: str) -> str | None:
+    """``path``, from the origin, as a path relative to ``base_url``, or ``None`` outside it.
+
+    Both clients join the returned path to ``base_url`` (see
+    :func:`join_base_url`). A path outside the base URL's own path is refused,
+    and so is any ``.`` or ``..`` segment, percent-encoded or not, which a
+    server could resolve to somewhere else.
+    """
+    if any(segment in {".", ".."} for segment in unquote(path).split("/")):
+        return None
+    prefix = urlsplit(base_url).path.rstrip("/")
+    if not prefix:
+        return path
+    if path != prefix and not path.startswith(f"{prefix}/"):
+        return None
+    return path[len(prefix) :] or "/"
 
 
 def websocket_matches_base_url_origin(base_url: str, websocket_url: str) -> bool:

@@ -151,6 +151,7 @@ from ._shared import (
     get_sdk_version,
     handle_error,
     is_transient_connect_error,
+    join_base_url,
     modal_continuation_path,
     next_stream_retry_delay,
     parse_cost_estimate,
@@ -359,7 +360,8 @@ class SIEAsyncClient:
 
     Args:
         base_url: Base URL of the SIE server (e.g., "http://localhost:8080").
-            A base URL with a query is refused.
+            A path in it is kept: with ``"https://host/sie"`` requests go to
+            ``https://host/sie/v1/...``. A base URL with a query is refused.
             When omitted, the ``SIE_BASE_URL`` environment variable is used;
             without it, SIE Serverless (``https://api.superlinked.com``) is
             used when an API key is available (``api_key`` or ``SIE_API_KEY``).
@@ -504,13 +506,19 @@ class SIEAsyncClient:
                 keepalive_timeout=90,
                 enable_cleanup_closed=True,
             )
+            # No session base_url: aiohttp before 3.11 refuses one with a path,
+            # and later releases drop that path. Requests are joined by
+            # :meth:`_url` instead.
             self._session = aiohttp.ClientSession(
-                base_url=self._base_url,
                 connector=connector,
                 timeout=aiohttp.ClientTimeout(total=self._timeout, sock_connect=self._connect_timeout),
                 headers=self._headers,
             )
         return self._session
+
+    def _url(self, path: str) -> str:
+        """The URL a request for ``path`` goes to (see :func:`join_base_url`)."""
+        return join_base_url(self._base_url, path)
 
     def __del__(self) -> None:
         """Warn if the client was not closed explicitly."""
@@ -677,12 +685,12 @@ class SIEAsyncClient:
             kw["timeout"] = aiohttp.ClientTimeout(total=timeout_s)
         kw["allow_redirects"] = False
         if final is None or "timeout" not in kw:
-            async with self._throttle(), self._ensure_session().post(url, **kw) as resp:
+            async with self._throttle(), self._ensure_session().post(self._url(url), **kw) as resp:
                 body = await resp.read()
                 return _AioResponse(resp.status, body, resp.headers)
         async with (
             self._attempt_slot(kw.pop("timeout"), final) as attempt_timeout,
-            self._ensure_session().post(url, timeout=attempt_timeout, **kw) as resp,
+            self._ensure_session().post(self._url(url), timeout=attempt_timeout, **kw) as resp,
         ):
             body = await resp.read()
             return _AioResponse(resp.status, body, resp.headers)
@@ -698,7 +706,7 @@ class SIEAsyncClient:
         if request_headers:
             kw["headers"] = request_headers
         kw["allow_redirects"] = False
-        async with self._throttle(), self._ensure_session().get(url, **kw) as resp:
+        async with self._throttle(), self._ensure_session().get(self._url(url), **kw) as resp:
             body = await resp.read()
             return _AioResponse(resp.status, body, resp.headers)
 
@@ -713,7 +721,7 @@ class SIEAsyncClient:
         if request_headers:
             kw["headers"] = request_headers
         kw["allow_redirects"] = False
-        async with self._throttle(), self._ensure_session().delete(url, **kw) as resp:
+        async with self._throttle(), self._ensure_session().delete(self._url(url), **kw) as resp:
             body = await resp.read()
             return _AioResponse(resp.status, body, resp.headers)
 
@@ -817,7 +825,7 @@ class SIEAsyncClient:
                 if left <= 0:
                     raise continuation_timeout(budget_s, read_s, final_attempt=final_attempt)
                 async with self._ensure_session().get(
-                    path,
+                    self._url(path),
                     headers=self._headers_for_request(path, {"Accept": accept}, traceparent=traceparent),
                     timeout=self._attempt_timeout(left, min(read_s, left)),
                     allow_redirects=False,
@@ -2289,7 +2297,7 @@ class SIEAsyncClient:
                 async with (
                     self._attempt_slot(request_timeout, final) as attempt_timeout,
                     self._ensure_session().post(
-                        f"/v1/generate/{safe_model}",
+                        self._url(f"/v1/generate/{safe_model}"),
                         data=body,
                         headers=self._headers_for_request(f"/v1/generate/{safe_model}", headers),
                         timeout=attempt_timeout,
@@ -2453,7 +2461,7 @@ class SIEAsyncClient:
                         self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt), final
                     ) as attempt_timeout,
                     self._ensure_session().post(
-                        "/v1/responses",
+                        self._url("/v1/responses"),
                         data=body,
                         headers=self._headers_for_request("/v1/responses", headers),
                         timeout=attempt_timeout,
@@ -2691,7 +2699,7 @@ class SIEAsyncClient:
                         self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt), final
                     ) as attempt_timeout,
                     self._ensure_session().post(
-                        "/v1/chat/completions",
+                        self._url("/v1/chat/completions"),
                         data=body,
                         headers=self._headers_for_request("/v1/chat/completions", headers),
                         timeout=attempt_timeout,
@@ -2966,7 +2974,7 @@ class SIEAsyncClient:
                 async with (
                     self._throttle(),
                     self._ensure_session().post(
-                        url,
+                        self._url(url),
                         data=body,
                         headers=self._headers_for_request(url, headers),
                         # No ``total`` timeout: it would cover the entire SSE

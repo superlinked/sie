@@ -737,7 +737,7 @@ async def test_async_responses_matches_typed_body_metadata_and_origin_headers() 
         "credits_debited": 6,
     }
     call = session.post.call_args
-    assert call.args[0] == "/v1/responses"
+    assert call.args[0] == "https://gateway.example.test/v1/responses"
     assert json.loads(call.kwargs["data"]) == {
         "model": "m",
         "input": "Hi",
@@ -829,7 +829,7 @@ async def test_async_responses_consumes_modal_continuation_without_reposting() -
 
     assert result["status"] == "completed"
     assert session.post.call_count == 1
-    assert session.get.call_args.args[0] == "/v1/responses?__modal_attempt_token=opaque"
+    assert session.get.call_args.args[0] == "https://gateway.example.test/v1/responses?__modal_attempt_token=opaque"
     await client.close()
 
 
@@ -858,7 +858,7 @@ async def test_async_stream_responses_yields_typed_events_until_terminal(
     assert out == [{**event, "sequence_number": i} for i, event in enumerate(events)]
     assert out[-1]["type"] == terminal
     call = session.post.call_args
-    assert call.args[0] == "/v1/responses"
+    assert call.args[0] == "http://localhost:8080/v1/responses"
     assert json.loads(call.kwargs["data"]) == {"model": "m", "input": _INPUT, "stream": True, **_TYPED_FIELDS}
     assert call.kwargs["headers"]["accept"] == "text/event-stream"
     await client.close()

@@ -1,11 +1,194 @@
-"""A base URL with a query, in both clients."""
+"""A base URL with a path prefix, and one with a query, in both clients."""
 
 from __future__ import annotations
 
+import json
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+import httpx
+import msgpack
+import numpy as np
 import pytest
 from sie_sdk import SIEAsyncClient, SIEClient
+from sie_sdk.client._shared import join_base_url, modal_continuation_path
+
+_MSGPACK = {"Content-Type": "application/msgpack"}
+_JSON = {"Content-Type": "application/json"}
+_TOKEN = "__modal_attempt_token"  # noqa: S105 - a query parameter name
+
+
+class _Recorder:
+    """HTTP server that answers scripted replies in order and records each request's method and path."""
+
+    def __init__(self, replies: list[tuple[int, bytes, dict[str, str]]]) -> None:
+        self.replies = list(replies)
+        self.requests: list[tuple[str, str]] = []
+        recorder = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _answer(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                recorder.requests.append((self.command, self.path))
+                status, body, headers = recorder.replies.pop(0) if recorder.replies else (500, b"", {})
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                self._answer()
+
+            def do_POST(self) -> None:
+                self._answer()
+
+            def log_message(self, *_args: object) -> None:
+                return None
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        self.origin = f"http://127.0.0.1:{self._server.server_address[1]}"
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+
+@pytest.fixture
+def recorder() -> Iterator[_Recorder]:
+    server = _Recorder([])
+    yield server
+    server.close()
+
+
+def _encoded() -> tuple[int, bytes, dict[str, str]]:
+    items = [{"id": "a", "dense": {"dims": 4, "values": np.zeros(4, dtype=np.float32)}}]
+    return 200, msgpack.packb({"model": "m", "items": items}, use_bin_type=True), _MSGPACK
+
+
+def _generated() -> tuple[int, bytes, dict[str, str]]:
+    return 200, json.dumps({"model": "m", "text": "ok"}).encode(), _JSON
+
+
+def _redirect(location: str) -> tuple[int, bytes, dict[str, str]]:
+    return 303, b"", {"Location": location}
+
+
+# The async client joins its own URLs. The rule is httpx's, which the sync
+# client uses: the base URL's path is kept, and the request path follows it.
+@pytest.mark.parametrize(
+    "base",
+    [
+        "http://localhost:8080",
+        "http://localhost:8080/",
+        "https://gateway.test/prefix",
+        "https://gateway.test/prefix/",
+        "https://gateway.test/a/b",
+        "https://u:p@gateway.test:8443/prefix",
+    ],
+)
+@pytest.mark.parametrize("path", ["/v1/encode/m", f"/v1/generate/m?{_TOKEN}=t", "v1/models", "/"])
+def test_join_base_url_matches_httpx(base: str, path: str) -> None:
+    with httpx.Client(base_url=base) as client:
+        expected = str(client.build_request("GET", path).url)
+    assert join_base_url(base, path) == expected
+
+
+def test_join_base_url_keeps_an_absolute_url() -> None:
+    assert join_base_url("https://gateway.test/prefix", "https://other.test/x") == "https://other.test/x"
+
+
+def test_sync_request_keeps_the_base_url_path(recorder: _Recorder) -> None:
+    recorder.replies = [_encoded()]
+    with SIEClient(f"{recorder.origin}/prefix") as client:
+        client.encode("m", {"text": "hi"}, wait_for_capacity=False)
+    assert recorder.requests == [("POST", "/prefix/v1/encode/m")]
+
+
+async def test_async_request_keeps_the_base_url_path(recorder: _Recorder) -> None:
+    recorder.replies = [_encoded()]
+    async with SIEAsyncClient(f"{recorder.origin}/prefix") as client:
+        await client.encode("m", {"text": "hi"}, wait_for_capacity=False)
+    assert recorder.requests == [("POST", "/prefix/v1/encode/m")]
+
+
+# A continuation under a prefixed base URL is fetched once under that prefix,
+# whether the server's Location names the prefix or is relative to it.
+_CONTINUATIONS = [f"/prefix/v1/result?{_TOKEN}=t1", f"v1/result?{_TOKEN}=t1"]
+
+
+@pytest.mark.parametrize("location", _CONTINUATIONS)
+def test_sync_continuation_stays_under_the_base_url_path(recorder: _Recorder, location: str) -> None:
+    recorder.replies = [_redirect(location), _generated()]
+    with SIEClient(f"{recorder.origin}/prefix") as client:
+        result = client.generate("m", "hi", max_new_tokens=4)
+    assert result["text"] == "ok"
+    assert recorder.requests == [("POST", "/prefix/v1/generate/m"), ("GET", f"/prefix/v1/result?{_TOKEN}=t1")]
+
+
+@pytest.mark.parametrize("location", _CONTINUATIONS)
+async def test_async_continuation_stays_under_the_base_url_path(recorder: _Recorder, location: str) -> None:
+    recorder.replies = [_redirect(location), _generated()]
+    async with SIEAsyncClient(f"{recorder.origin}/prefix") as client:
+        result = await client.generate("m", "hi", max_new_tokens=4)
+    assert result["text"] == "ok"
+    assert recorder.requests == [("POST", "/prefix/v1/generate/m"), ("GET", f"/prefix/v1/result?{_TOKEN}=t1")]
+
+
+def _continuation(base: str, location: str) -> str | None:
+    return modal_continuation_path(base, httpx.Response(303, headers={"Location": location}))
+
+
+@pytest.mark.parametrize(
+    ("base", "location", "path"),
+    [
+        ("https://gateway.test", f"/v1/result?{_TOKEN}=t", f"/v1/result?{_TOKEN}=t"),
+        ("https://gateway.test", f"https://gateway.test/v1/result?{_TOKEN}=t", f"/v1/result?{_TOKEN}=t"),
+        ("https://gateway.test/prefix", f"/prefix/v1/result?{_TOKEN}=t", f"/v1/result?{_TOKEN}=t"),
+        ("https://gateway.test/prefix", f"v1/result?{_TOKEN}=t", f"/v1/result?{_TOKEN}=t"),
+        ("https://gateway.test/prefix/", f"/prefix/v1/result?{_TOKEN}=t", f"/v1/result?{_TOKEN}=t"),
+        ("https://gateway.test/a/b", f"/a/b/v1/result?{_TOKEN}=t", f"/v1/result?{_TOKEN}=t"),
+    ],
+)
+def test_continuation_path_is_relative_to_the_base_url(base: str, location: str, path: str) -> None:
+    assert _continuation(base, location) == path
+
+
+# The Location of a 303 comes from the server. A result is fetched with the
+# client's credentials only under the configured base URL.
+@pytest.mark.parametrize(
+    "location",
+    [
+        f"https://other.test/prefix/v1/result?{_TOKEN}=t",
+        f"http://gateway.test/prefix/v1/result?{_TOKEN}=t",
+        f"https://gateway.test:8443/prefix/v1/result?{_TOKEN}=t",
+        f"/v1/result?{_TOKEN}=t",
+        f"/other/v1/result?{_TOKEN}=t",
+        f"/prefixed/v1/result?{_TOKEN}=t",
+        f"/prefix/../admin/v1/result?{_TOKEN}=t",
+        f"../admin/v1/result?{_TOKEN}=t",
+        f"/prefix/%2e%2e/admin/v1/result?{_TOKEN}=t",
+        f"/prefix/%2E%2E/admin/v1/result?{_TOKEN}=t",
+        f"/prefix/.%2e/admin/v1/result?{_TOKEN}=t",
+        f"/prefix/%2e%2e%2fadmin/v1/result?{_TOKEN}=t",
+        f"/prefix%2f..%2fadmin/v1/result?{_TOKEN}=t",
+        f"/prefix/v1/%2e/result?{_TOKEN}=t",
+    ],
+)
+def test_continuation_outside_the_base_url_is_refused(location: str) -> None:
+    assert _continuation("https://gateway.test/prefix", location) is None
+
+
+def test_continuation_with_an_encoded_dot_segment_is_refused_at_the_root() -> None:
+    assert _continuation("https://gateway.test", f"/v1/%2e%2e/admin?{_TOKEN}=t") is None
+
 
 # Neither client can use a query in its base URL: httpx puts it in place of
 # the request path, and aiohttp drops it or refuses the URL. Both clients

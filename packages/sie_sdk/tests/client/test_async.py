@@ -38,7 +38,8 @@ class TestSIEAsyncClientInit:
             client._ensure_session()
             mock_session.assert_called_once()
             call_kwargs = mock_session.call_args.kwargs
-            assert call_kwargs["base_url"] == "http://localhost:8080"
+            assert "base_url" not in call_kwargs
+            assert client._url("/v1/models") == "http://localhost:8080/v1/models"
             assert call_kwargs["headers"]["Content-Type"] == "application/msgpack"
             await client.close()
 
