@@ -11235,8 +11235,12 @@ fn unanimous_worker_error_message(errors: &[&publisher::WorkResult], code: &str)
     )
 }
 
+/// The answer to a batch whose every item the worker refused as
+/// `INVALID_INPUT`, at the status the unary table gives that code.
 fn build_invalid_input_response(message: &str) -> Response {
-    build_terminal_client_error_response(StatusCode::BAD_REQUEST, INVALID_INPUT_ERROR_CODE, message)
+    let (status, code) = unary_terminal_client_error(INVALID_INPUT_ERROR_CODE)
+        .expect("the unary table answers INVALID_INPUT");
+    build_terminal_client_error_response(status, code, message)
 }
 
 fn unanimous_client_error_code(errors: &[&publisher::WorkResult]) -> Option<&'static str> {
@@ -14212,3 +14216,6 @@ mod profile_pool_error_tests;
 
 #[cfg(test)]
 mod unary_outcome_tests;
+
+#[cfg(test)]
+mod invalid_input_status_tests;
