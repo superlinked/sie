@@ -43,7 +43,7 @@ import threading
 import time
 import warnings
 import weakref
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
@@ -185,6 +185,7 @@ from ._shared import (
     resolve_base_url,
     resolve_timeouts,
     safe_label,
+    split_base_url_credentials,
     sse_chunk_error,
     sse_chunk_raw_message,
     sse_headers,
@@ -256,6 +257,25 @@ def _confine_injected_client_origin(request: httpx.Request, *, base_url: str) ->
     """Keep a configured transport's credentials on its intended origin."""
     if not request_matches_base_url_origin(base_url, str(request.url)):
         raise httpx.RequestError("configured HTTP client refused a different origin", request=request)
+
+
+class _OriginBasicAuth(httpx.Auth):
+    """Basic auth from the base URL's userinfo, sent only to the base URL's origin.
+
+    httpx sends a base URL's userinfo as Basic auth but keeps it in each
+    request URL, which its request log line and its errors then show. The
+    client sends requests to the base URL without it, and this sends it.
+    """
+
+    def __init__(self, base_url: str, credentials: tuple[str, str]) -> None:
+        self._base_url = base_url
+        self._basic = httpx.BasicAuth(*credentials)
+
+    def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
+        if request_matches_base_url_origin(self._base_url, str(request.url)):
+            yield from self._basic.auth_flow(request)
+        else:
+            yield request
 
 
 def _attach_origin_scoped_headers(
@@ -500,12 +520,18 @@ class SIEClient:
 
         self._headers = headers.copy()
 
+        # Requests go to the base URL without its userinfo, which is sent as
+        # Basic auth instead, so a request URL in a log line or an error
+        # cannot carry it.
+        request_base_url, base_url_auth = split_base_url_credentials(self._base_url)
         client_kwargs: dict[str, Any] = {
-            "base_url": self._base_url,
+            "base_url": request_base_url,
             "timeout": httpx.Timeout(self._timeout, connect=self._connect_timeout),
             "headers": headers,
             "follow_redirects": False,
         }
+        if base_url_auth is not None:
+            client_kwargs["auth"] = _OriginBasicAuth(request_base_url, base_url_auth)
         client_kwargs["event_hooks"] = {
             "request": [
                 partial(

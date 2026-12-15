@@ -28,6 +28,7 @@ from sie_sdk.client._shared import (
     request_under_base_url,
 )
 from sie_sdk.client.errors import PoolError, RequestError, ServerError, SIEConnectionError, SIEError
+from sie_sdk.client.sync import _OriginBasicAuth
 from websockets.asyncio.server import serve
 
 _MSGPACK = {"Content-Type": "application/msgpack"}
@@ -739,6 +740,76 @@ def test_continuation_under_a_userinfo_base_url_is_refused_off_its_origin_or_pat
 )
 def test_continuation_under_an_ipv6_userinfo_base_url(location: str, path: str | None) -> None:
     assert _continuation("https://u:s3cret@[::1]/prefix", location) == path
+
+
+# The sync client's transport logs each request on the httpx logger, and an
+# httpx error keeps its request. Neither may hold the base URL's userinfo, on
+# a request, on its continuation or on a request that fails.
+def _texts_of(error: BaseException) -> list[str]:
+    texts = traceback.format_exception(type(error), error, error.__traceback__)
+    seen: BaseException | None = error
+    while seen is not None:
+        texts += [str(seen), repr(seen)]
+        with contextlib.suppress(RuntimeError, AttributeError):
+            texts.append(str(seen.request.url))  # ty: ignore[unresolved-attribute]
+        seen = seen.__cause__ or seen.__context__
+    return texts
+
+
+def test_sync_userinfo_reaches_no_log_record_or_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.delenv("SIE_API_KEY", raising=False)
+    sent: list[httpx.Request] = []
+
+    def handle(_transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        if request.url.path == "/v1/generate/m":
+            return httpx.Response(303, headers={"Location": f"/v1/result?{_TOKEN}=t1"})
+        if request.url.path == "/v1/result":
+            return httpx.Response(200, json={"model": "m", "text": "ok"})
+        raise httpx.ConnectError("connect failed", request=request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle)
+    caplog.set_level(logging.DEBUG)
+    with SIEClient("https://u:s3cret@gateway.test") as client:
+        assert client.generate("m", "hi", max_new_tokens=4)["text"] == "ok"
+        with pytest.raises(SIEError) as raised:
+            client.list_models()
+    assert [(request.method, request.url.path) for request in sent] == [
+        ("POST", "/v1/generate/m"),
+        ("GET", "/v1/result"),
+        ("GET", "/v1/models"),
+    ]
+    assert [request.headers.get("Authorization") for request in sent] == [_BASIC_AUTH] * 3
+    assert any(record.name == "httpx" for record in caplog.records)
+    texts = [record.getMessage() for record in caplog.records]
+    texts += [record.exc_text or "" for record in caplog.records]
+    texts += [str(request.url) for request in sent]
+    texts += _texts_of(raised.value)
+    assert [text for text in texts if "s3cret" in text] == []
+
+
+# The sync client sends the userinfo as Basic auth only to the base URL's
+# origin, as httpx did when the userinfo was in each request URL.
+def test_sync_userinfo_basic_auth_stays_on_the_base_url_origin() -> None:
+    sent: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200)
+
+    auth = _OriginBasicAuth("https://gateway.test/prefix", ("u", "s3cret"))
+    with httpx.Client(auth=auth, transport=httpx.MockTransport(answer)) as client:
+        for url in [
+            "https://gateway.test/prefix/v1/models",
+            "https://gateway.test/other",
+            "https://other.test/prefix/v1/models",
+            "http://gateway.test/prefix/v1/models",
+            "https://gateway.test:8443/prefix/v1/models",
+        ]:
+            client.get(url)
+    assert [request.headers.get("Authorization") for request in sent] == [_BASIC_AUTH] * 2 + [None] * 3
 
 
 # The async client keeps the userinfo out of each request URL, so an error
