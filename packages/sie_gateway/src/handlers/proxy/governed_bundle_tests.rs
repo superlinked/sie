@@ -63,7 +63,7 @@ impl ModelAccessPolicy for Governs {
     }
 }
 
-async fn gateway(route_bundle: &'static str) -> TestGateway {
+pub(super) async fn gateway(route_bundle: &'static str) -> TestGateway {
     let mut gateway = TestGateway::new(&[HYBRID_GENERATE_MODEL]).await;
     gateway.install_policy(Arc::new(Governs(FixedBundle(route_bundle))));
     gateway.set_request_timeout(0.2);
@@ -96,7 +96,7 @@ async fn answer(response: Response) -> (StatusCode, Value) {
     )
 }
 
-async fn generate_text(gateway: &TestGateway, model: &str) -> (StatusCode, String) {
+pub(super) async fn generate_text(gateway: &TestGateway, model: &str) -> (StatusCode, String) {
     let request = post(
         &format!("/v1/generate/{model}"),
         &json!({"prompt": "hello", "max_new_tokens": 4}),
@@ -109,7 +109,7 @@ async fn generate_text(gateway: &TestGateway, model: &str) -> (StatusCode, Strin
     .await
 }
 
-async fn chat_text(gateway: &TestGateway, model: &str) -> (StatusCode, String) {
+pub(super) async fn chat_text(gateway: &TestGateway, model: &str) -> (StatusCode, String) {
     let request = post(
         "/v1/chat/completions",
         &json!({

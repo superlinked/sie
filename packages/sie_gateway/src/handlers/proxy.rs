@@ -922,8 +922,10 @@ async fn demand_profiles_for_pool(
 
 /// The message of a `503 PROVISIONING` answer. It names the model as the
 /// caller sent it, never what routing resolved it to: machine profiles,
-/// bundles and alias targets are deployment detail.
+/// bundles and alias targets are deployment detail. With no model registered
+/// that name can be anything, so it repeats at most its first 64 characters.
 fn provisioning_message(requested_model: &str) -> String {
+    let requested_model = shown_model(requested_model);
     format!(
         "Capacity for model '{requested_model}' is starting. Retry after the number of seconds in Retry-After."
     )
@@ -2151,7 +2153,7 @@ fn check_governed_bundle(
             Json(json_openai_error(
                 format!(
                     "Bundle override '{}' conflicts with the deployment route for this model",
-                    bundle_override
+                    shown_model(bundle_override)
                 ),
                 oai_type::INVALID_REQUEST,
                 Some("model"),
@@ -4729,7 +4731,10 @@ fn validate_native_generate_pre_admission(
                 (
                     StatusCode::BAD_REQUEST,
                     Json(json_openai_error(
-                        format!("Model '{display_model}' does not support image input"),
+                        format!(
+                            "Model '{}' does not support image input",
+                            shown_model(display_model)
+                        ),
                         oai_type::INVALID_REQUEST,
                         Some("images"),
                         oai_code::UNSUPPORTED_FIELD,
@@ -10020,7 +10025,10 @@ async fn proxy_chat_inner(
         return (
             StatusCode::BAD_REQUEST,
             Json(json_openai_error(
-                format!("Model '{model_name}' does not support grammar (no model info)"),
+                format!(
+                    "Model '{}' does not support grammar (no model info)",
+                    shown_model(&model_name)
+                ),
                 oai_type::INVALID_REQUEST,
                 Some("response_format"),
                 oai_code::UNSUPPORTED_FIELD,
@@ -10034,7 +10042,10 @@ async fn proxy_chat_inner(
         return (
             StatusCode::BAD_REQUEST,
             Json(json_openai_error(
-                format!("Model '{model_name}' does not support tool calling (no model info)"),
+                format!(
+                    "Model '{}' does not support tool calling (no model info)",
+                    shown_model(&model_name)
+                ),
                 oai_type::INVALID_REQUEST,
                 Some("tools"),
                 oai_code::UNSUPPORTED_FIELD,
@@ -10045,7 +10056,10 @@ async fn proxy_chat_inner(
         return (
             StatusCode::BAD_REQUEST,
             Json(json_openai_error(
-                format!("Model '{model_name}' does not support reasoning_effort"),
+                format!(
+                    "Model '{}' does not support reasoning_effort",
+                    shown_model(&model_name)
+                ),
                 oai_type::INVALID_REQUEST,
                 Some("reasoning_effort"),
                 oai_code::UNSUPPORTED_FIELD,
@@ -10062,7 +10076,10 @@ async fn proxy_chat_inner(
         return (
             StatusCode::BAD_REQUEST,
             Json(json_openai_error(
-                format!("Model '{model_name}' does not support image input (no model info)"),
+                format!(
+                    "Model '{}' does not support image input (no model info)",
+                    shown_model(&model_name)
+                ),
                 oai_type::INVALID_REQUEST,
                 Some("messages"),
                 oai_code::UNSUPPORTED_FIELD,
@@ -10077,7 +10094,10 @@ async fn proxy_chat_inner(
         return (
             StatusCode::BAD_REQUEST,
             Json(json_openai_error(
-                format!("Model '{model_name}' does not support video input (no model info)"),
+                format!(
+                    "Model '{}' does not support video input (no model info)",
+                    shown_model(&model_name)
+                ),
                 oai_type::INVALID_REQUEST,
                 Some("messages"),
                 oai_code::UNSUPPORTED_FIELD,
@@ -11413,7 +11433,8 @@ fn build_queue_result_timeout_response(model: &str, timeout_secs: f64) -> Respon
             err_code::GATEWAY_TIMEOUT,
             format!(
                 "Timed out waiting {:.1}s for queued result from model '{}'. The request was published, but no worker result reached the gateway before the deadline.",
-                timeout_secs, model
+                timeout_secs,
+                shown_model(model)
             ),
         )),
     )
@@ -14259,8 +14280,14 @@ mod invalid_input_status_tests;
 mod refusal_echo_tests;
 
 #[cfg(test)]
+mod bundle_override_echo_tests;
+#[cfg(test)]
 mod field_echo_tests;
+#[cfg(test)]
+mod provisioning_echo_tests;
 #[cfg(test)]
 mod slash_echo_tests;
 #[cfg(test)]
 mod unknown_field_tests;
+#[cfg(test)]
+mod unregistered_model_echo_tests;
