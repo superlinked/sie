@@ -940,7 +940,12 @@ class TestProactiveEviction:
 
         await registry.start_memory_monitor()
         try:
-            await asyncio.sleep(0.02)
+            # Eviction drops the model from the registry before its adapter's
+            # unload runs on a worker thread: wait, bounded, for the unload.
+            deadline = asyncio.get_running_loop().time() + 5
+            while not adapter_other.unload.called:
+                assert asyncio.get_running_loop().time() < deadline, "the LRU model was never unloaded"
+                await asyncio.sleep(0.01)
         finally:
             await registry.stop_memory_monitor()
 
@@ -1154,10 +1159,12 @@ class TestProactiveEviction:
 
         await registry.start_memory_monitor()
         try:
-            deadline = asyncio.get_running_loop().time() + 1
-            while registry.is_loaded("model-b"):
-                if asyncio.get_running_loop().time() > deadline:
-                    break
+            # Eviction drops model-b from the registry before its adapter's
+            # unload runs on a worker thread, so wait, bounded, for the unload
+            # itself rather than for `is_loaded` to turn false.
+            deadline = asyncio.get_running_loop().time() + 5
+            while not adapter_b.unload.called:
+                assert asyncio.get_running_loop().time() < deadline, "model-b was never unloaded"
                 await asyncio.sleep(0.01)
             assert started.is_set()
             assert registry.is_loaded("model-a")
