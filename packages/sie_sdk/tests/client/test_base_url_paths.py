@@ -75,7 +75,11 @@ class _Recorder:
 
 
 @pytest.fixture
-def recorder() -> Iterator[_Recorder]:
+def recorder(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Recorder]:
+    # The clients reach the loopback server directly, never through a proxy
+    # named in the environment.
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.setenv(name, "127.0.0.1,localhost")
     server = _Recorder([])
     yield server
     server.close()
