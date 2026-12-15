@@ -2537,6 +2537,28 @@ def sse_headers(resolved_gpu: str | None, pool_name: str | None) -> dict[str, st
     return headers
 
 
+def _sse_error_object(chunk: dict[str, Any]) -> dict[str, Any] | None:
+    """The error object of an SSE error chunk, or ``None`` for any other chunk."""
+    err = chunk.get("error")
+    if chunk.get("type") == "response.failed":
+        response = chunk.get("response")
+        err = response.get("error") if isinstance(response, dict) else None
+        if not isinstance(err, dict):
+            err = {}
+    return err if isinstance(err, dict) else None
+
+
+def sse_chunk_raw_message(chunk: dict[str, Any]) -> str:
+    """The message of an SSE error chunk as the server sent it.
+
+    An error in the first event is raised through ``handle_error``, which
+    cleans and caps it once, so its marker counts the characters the server
+    sent. ``sse_chunk_error`` gives the cleaned and capped text.
+    """
+    err = _sse_error_object(chunk) or {}
+    return str(err.get("message") or "stream error")
+
+
 def sse_chunk_error(chunk: dict[str, Any]) -> tuple[str, str, str | None, int | None] | None:
     """Return ``(code, message, param, retry_after_s)`` for a typed SSE error.
 
@@ -2548,13 +2570,8 @@ def sse_chunk_error(chunk: dict[str, Any]) -> tuple[str, str, str | None, int | 
     engine config's integer ``1..=60`` domain; booleans are integers in
     Python, so exclude them explicitly.
     """
-    err = chunk.get("error")
-    if chunk.get("type") == "response.failed":
-        response = chunk.get("response")
-        err = response.get("error") if isinstance(response, dict) else None
-        if not isinstance(err, dict):
-            err = {}
-    if isinstance(err, dict):
+    err = _sse_error_object(chunk)
+    if err is not None:
         code = str(err.get("code") or "error")
         param = err.get("param")
         retry_after_s = err.get("retry_after_s")
@@ -2568,7 +2585,7 @@ def sse_chunk_error(chunk: dict[str, Any]) -> tuple[str, str, str | None, int | 
         )
         return (
             code,
-            server_text(err.get("message") or "stream error"),
+            server_text(sse_chunk_raw_message(chunk)),
             param if isinstance(param, str) else None,
             validated_retry_after_s,
         )

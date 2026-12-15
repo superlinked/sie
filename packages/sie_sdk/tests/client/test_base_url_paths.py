@@ -27,7 +27,7 @@ from sie_sdk.client._shared import (
     modal_continuation_path,
     request_under_base_url,
 )
-from sie_sdk.client.errors import PoolError, RequestError, SIEConnectionError, SIEError
+from sie_sdk.client.errors import PoolError, RequestError, ServerError, SIEConnectionError, SIEError
 from websockets.asyncio.server import serve
 
 _MSGPACK = {"Content-Type": "application/msgpack"}
@@ -1205,6 +1205,41 @@ async def test_async_stream_chunk_nested_too_deeply_raises_request_error(recorde
         with pytest.raises(RequestError, match=r"Malformed SSE chunk from server \(RecursionError\)"):
             async for _ in client.stream_generate("m", "hi", max_new_tokens=4):
                 pass
+
+
+# An error in the first streamed event is raised through the same handling
+# as an error reply, which cleans and caps the server's text once. Its
+# marker counts the characters the server sent, not those of a text the
+# chunk parser had already cut.
+_LONG_STREAM_ERROR = "a\r\nforged\x1b[31m" + "x" * 5000
+_FIRST_EVENT_ERROR_SSE = (
+    200,
+    b"data: " + json.dumps({"error": {"code": "INTERNAL", "message": _LONG_STREAM_ERROR}}).encode() + b"\n\n",
+    {"Content-Type": "text/event-stream"},
+)
+_FIRST_EVENT_MARKER = f"... [{len(_LONG_STREAM_ERROR) - 3 - SERVER_TEXT_LIMIT} more characters]"
+
+
+def _assert_capped_once(message: str) -> None:
+    assert message.startswith("aforged[31mxxx")
+    assert message.endswith(_FIRST_EVENT_MARKER)
+    assert len(message) == SERVER_TEXT_LIMIT + len(_FIRST_EVENT_MARKER)
+
+
+def test_sync_first_event_error_is_capped_once(recorder: _Recorder) -> None:
+    recorder.replies = [_FIRST_EVENT_ERROR_SSE]
+    with SIEClient(recorder.origin) as client, pytest.raises(ServerError) as raised:
+        list(client.stream_generate("m", "hi", max_new_tokens=4, wait_for_capacity=False))
+    _assert_capped_once(str(raised.value))
+
+
+async def test_async_first_event_error_is_capped_once(recorder: _Recorder) -> None:
+    recorder.replies = [_FIRST_EVENT_ERROR_SSE]
+    async with SIEAsyncClient(recorder.origin) as client:
+        with pytest.raises(ServerError) as raised:
+            async for _ in client.stream_generate("m", "hi", max_new_tokens=4, wait_for_capacity=False):
+                pass
+    _assert_capped_once(str(raised.value))
 
 
 @pytest.mark.parametrize("synchronous", [False, True])

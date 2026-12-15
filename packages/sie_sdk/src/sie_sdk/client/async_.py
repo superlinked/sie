@@ -183,6 +183,7 @@ from ._shared import (
     safe_label,
     split_base_url_credentials,
     sse_chunk_error,
+    sse_chunk_raw_message,
     sse_headers,
     transport_failure_message,
     valid_stream_request_id,
@@ -3083,7 +3084,8 @@ class SIEAsyncClient:
                                                 {
                                                     "error": {
                                                         "code": code,
-                                                        "message": message,
+                                                        # Capped once, by handle_error.
+                                                        "message": sse_chunk_raw_message(chunk),
                                                         "param": param,
                                                         "retry_after_s": retry_after_s,
                                                     }

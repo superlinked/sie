@@ -186,6 +186,7 @@ from ._shared import (
     resolve_timeouts,
     safe_label,
     sse_chunk_error,
+    sse_chunk_raw_message,
     sse_headers,
     transport_failure_message,
     valid_stream_request_id,
@@ -3448,7 +3449,8 @@ class SIEClient:
                                             json={
                                                 "error": {
                                                     "code": code,
-                                                    "message": message,
+                                                    # Capped once, by handle_error.
+                                                    "message": sse_chunk_raw_message(chunk),
                                                     "param": param,
                                                     "retry_after_s": retry_after_s,
                                                 }
