@@ -14278,3 +14278,6 @@ mod governed_bundle_tests;
 
 #[cfg(test)]
 mod profile_pool_error_tests;
+
+#[cfg(test)]
+mod unary_outcome_tests;
