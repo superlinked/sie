@@ -140,6 +140,25 @@ def test_join_base_url_refuses_a_url_off_the_base_url_origin(url: str) -> None:
     assert "other.test" not in str(error.value)
 
 
+# A URL with an ASCII control character is refused, raw anywhere or
+# percent-encoded in its path, absolute or relative.
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://gateway.test/prefix/\t../x",
+        "https://gateway.test/prefix/%09../x",
+        "https://gateway.test/prefix/x%7F",
+        "/v1/x/\n../y",
+        "/v1/x/%0D",
+        "/v1/x?a=\tb",
+        "/v1/x\x00",
+    ],
+)
+def test_join_base_url_refuses_a_control_character(url: str) -> None:
+    with pytest.raises(ValueError, match="control character"):
+        join_base_url("https://gateway.test/prefix", url)
+
+
 def test_sync_request_keeps_the_base_url_path(recorder: _Recorder) -> None:
     recorder.replies = [_encoded()]
     with SIEClient(f"{recorder.origin}/prefix") as client:
@@ -227,6 +246,12 @@ def test_continuation_path_is_relative_to_the_base_url(base: str, location: str,
         f"/prefix/v1//result?{_TOKEN}=t",
         f"/prefix/v1/result/?{_TOKEN}=t",
         f"/prefix/v1/re%20sult?{_TOKEN}=t",
+        f"/prefix/%09../admin/v1/result?{_TOKEN}=t",
+        f"/prefix/v1/%0A../result?{_TOKEN}=t",
+        f"/prefix/v1/..%0D/result?{_TOKEN}=t",
+        f"/prefix/v1/re%00sult?{_TOKEN}=t",
+        f"/prefix/v1/re%7Fsult?{_TOKEN}=t",
+        f"/prefix/\t../\t../admin/v1/result?{_TOKEN}=t",
     ],
 )
 def test_continuation_outside_the_base_url_is_refused(location: str) -> None:
@@ -528,6 +553,25 @@ _HOSTILE_MODELS = [
 ]
 # generate sends the model with "/" turned into "__", so these hold no "/".
 _HOSTILE_GENERATE_MODELS = ["..", "%2e%2e", "..%2F..%2Fm", "..;", "m\\..\\x", "m?x=y", "m#tail"]
+# An ASCII control character, raw or percent-encoded, is refused in both lists.
+# The URL parser of the async client removes a raw tab, CR or LF, so "\t.."
+# would become "..".
+_CONTROL_MODELS = [
+    "\t..",
+    "\n..",
+    "..\r",
+    "\t.",
+    "%09..",
+    "%0A..",
+    "..%0D",
+    "m\x00",
+    "m%00",
+    "m\x1f",
+    "m\x7f",
+    "m%7F",
+]
+_HOSTILE_MODELS += ["\t../\t../\t../tenant-b/m", "org/%09../m", *_CONTROL_MODELS]
+_HOSTILE_GENERATE_MODELS += _CONTROL_MODELS
 _MODEL_CALLS = ["encode", "score", "extract", "get_model"]
 _GENERATE_CALLS = ["generate", "stream_generate"]
 
@@ -577,7 +621,20 @@ async def test_async_model_path_a_proxy_could_move_is_refused(recorder: _Recorde
 # of the path, and the paths the SDK builds pass.
 @pytest.mark.parametrize(
     "path",
-    ["/v1/files/..%2F..%2Fx", "/v1/files/a%5c..%5cb", "/v1/x/..;/y", "/v1/x/%2e%2e%3b/y", "/v1//x", "/v1/./x"],
+    [
+        "/v1/files/..%2F..%2Fx",
+        "/v1/files/a%5c..%5cb",
+        "/v1/x/..;/y",
+        "/v1/x/%2e%2e%3b/y",
+        "/v1//x",
+        "/v1/./x",
+        "/v1/x/\t../y",
+        "/v1/x/%09../y",
+        "/v1/x/..%0D/y",
+        "/v1/x/%0a",
+        "/v1/x\x00",
+        "/v1/x%7f",
+    ],
 )
 def test_check_request_path_refuses_a_path_a_proxy_could_move(path: str) -> None:
     with pytest.raises(ValueError, match="segment"):

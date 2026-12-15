@@ -358,6 +358,10 @@ _REFS_OFF_PREFIX = [
     f"{BASE_URL}/sie/%2e%2e/other/chunk",
     f"{BASE_URL}/sie/v1/..%2Fother/chunk",
     f"{BASE_URL}/sie/v1//chunk",
+    f"{BASE_URL}/sie/v1/%09../chunk",
+    f"{BASE_URL}/sie/v1/..%0D/chunk",
+    f"{BASE_URL}/sie/v1/c%00hunk",
+    f"{BASE_URL}/sie/v1/c%7Fhunk",
 ]
 
 

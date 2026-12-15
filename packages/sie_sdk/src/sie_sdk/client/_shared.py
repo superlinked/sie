@@ -185,9 +185,14 @@ def join_base_url(base_url: str, path: str) -> str:
     ``https://host/prefix/v1/models``. An absolute ``path`` on the base URL's
     origin is used as it is. Any other URL that names a host is refused with
     ``ValueError``, since the request would carry the client's credentials.
-    The async client joins its URLs here, and the sync client lets httpx join
+    So is a URL with an ASCII control character, raw anywhere or after one
+    percent-decoding in its path: aiohttp's URL parser removes a raw tab, CR
+    or LF, which could leave a dot segment. The async client joins its URLs here, and the sync client lets httpx join
     them by the same rule.
     """
+    if _has_control_character(path) or _has_control_character(unquote(path.partition("?")[0])):
+        msg = "request URL has a control character and is not sent"
+        raise ValueError(msg)
     parts = urlsplit(path)
     if parts.scheme or parts.netloc:
         if parts.scheme and request_matches_base_url_origin(base_url, path):
@@ -198,15 +203,22 @@ def join_base_url(base_url: str, path: str) -> str:
     return joined + path.lstrip("/")
 
 
+def _has_control_character(text: str) -> bool:
+    """Whether ``text`` holds an ASCII control character, 0x00 to 0x1F or 0x7F."""
+    return any(char < " " or char == "\x7f" for char in text)
+
+
 def _proxy_could_move(path: str) -> bool:
     """Whether a proxy that decodes ``path`` once could read it as a path outside its own.
 
-    That is so for a ``;`` or a backslash, and for a segment, or a part of one
-    after an encoded slash or backslash, that is empty or made only of dots.
+    That is so for a ``;``, a backslash or an ASCII control character, and for
+    a segment, or a part of one after an encoded slash or backslash, that is
+    empty or made only of dots. A URL parser removes a raw tab, CR or LF, so a
+    control character is refused rather than stripped.
     """
     for segment in path.split("/"):
         decoded = unquote(segment)
-        if ";" in decoded or "\\" in decoded:
+        if ";" in decoded or "\\" in decoded or _has_control_character(decoded):
             return True
         if any(not part.strip(".") for part in decoded.split("/")):
             return True
@@ -221,7 +233,9 @@ def check_request_path(path: str) -> str:
     """
     raw = path.partition("?")[0]
     if raw not in {"", "/"} and _proxy_could_move(raw.removeprefix("/")):
-        msg = "request path has an empty or dot-only segment, a ';' or a backslash, and is not sent"
+        msg = (
+            "request path has an empty or dot-only segment, a ';', a backslash or a control character, and is not sent"
+        )
         raise ValueError(msg)
     return path
 
@@ -233,7 +247,10 @@ def model_path(model: str) -> str:
     quoted. A ``?`` or ``#`` in it would start a query or end the path.
     """
     if "?" in model or "#" in model or _proxy_could_move(model):
-        msg = "model name has an empty or dot-only segment, a ';', '?', '#' or a backslash, and is not sent"
+        msg = (
+            "model name has an empty or dot-only segment, a ';', '?', '#', a backslash or a control character,"
+            " and is not sent"
+        )
         raise ValueError(msg)
     return model
 
