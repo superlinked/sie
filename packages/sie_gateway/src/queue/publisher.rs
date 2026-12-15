@@ -574,6 +574,8 @@ struct WorkItemRef<'a> {
     pub profile_id: &'a str,
     /// The model id the caller asked for, when routing dispatched the work to
     /// another route of it (a profile variant). Absent otherwise.
+    /// Gateway-only: no worker reads it. The work runs on `model_id`, and the
+    /// gateway names the requested model in its response from its own state.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_model: Option<&'a str>,
     pub engine: &'a str,
