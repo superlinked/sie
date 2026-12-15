@@ -360,6 +360,7 @@ class PyTorchEmbeddingAdapter(PEFTLoRAMixin, BaseAdapter):
                 doc_template=doc_template,
                 default_instruction=default_instruction,
                 normalize=normalize,
+                truncate_dim=truncate_dim,
             )
 
         texts = self._format_texts(
@@ -471,6 +472,7 @@ class PyTorchEmbeddingAdapter(PEFTLoRAMixin, BaseAdapter):
         doc_template: str | None,
         default_instruction: str | None,
         normalize: bool,
+        truncate_dim: int | None = None,
     ) -> EncodeOutput:
         r"""Delegate the whole batch to the checkpoint's own ``encode()``.
 
@@ -512,6 +514,8 @@ class PyTorchEmbeddingAdapter(PEFTLoRAMixin, BaseAdapter):
 
         with torch.inference_mode():
             embeddings = model_encode(texts, instruction=prefix, max_length=self._max_seq_length)
+            if truncate_dim is not None:
+                embeddings = embeddings[..., :truncate_dim]
             if normalize:
                 embeddings = functional.normalize(embeddings, p=2, dim=-1)
 
@@ -520,7 +524,7 @@ class PyTorchEmbeddingAdapter(PEFTLoRAMixin, BaseAdapter):
             dense=embeddings_np,
             batch_size=len(items),
             is_query=is_query,
-            dense_dim=self._dense_dim,
+            dense_dim=truncate_dim or self._dense_dim,
         )
 
     def _format_texts(

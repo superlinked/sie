@@ -86,6 +86,18 @@ class TestMatryoshka:
         assert output.dense_dim == 128
         assert pytest.approx(output.dense[0, :2].tolist(), abs=1e-5) == [0.6, 0.8]
 
+    @pytest.mark.parametrize(("truncate_dim", "width"), [(128, 128), (None, 768)])
+    def test_the_model_encode_path_truncates_too(self, truncate_dim: int | None, width: int) -> None:
+        adapter = _adapter(_wide(), matryoshka_dims=[128, 768], use_model_encode=True)
+        model = MagicMock()
+        model.encode.return_value = _wide()[:, 0]
+        adapter._model = model  # ty: ignore[invalid-assignment]
+        output = adapter.encode([Item(text="mars")], ["dense"], options={"truncate_dim": truncate_dim})
+        assert output.dense is not None
+        assert output.dense.shape == (1, width)
+        assert output.dense_dim == width
+        assert pytest.approx(output.dense[0, :2].tolist(), abs=1e-5) == [0.6, 0.8]
+
     def test_truncate_dim_slices_without_normalizing_when_normalize_is_off(self) -> None:
         adapter = _adapter(_wide(), matryoshka_dims=[128, 768], normalize=False)
         output = adapter.encode([Item(text="mars")], ["dense"], options={"truncate_dim": 128})
