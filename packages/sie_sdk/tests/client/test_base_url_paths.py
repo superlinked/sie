@@ -1883,3 +1883,51 @@ def test_pool_name_with_edge_whitespace_fails_construction(client_class: Any, va
     with pytest.raises(ValueError, match="pool name") as raised:
         client_class("https://gateway.test", pool={"name": value, "gpus": {"l4": 1}})
     assert "fake" not in str(raised.value)
+
+
+# A 2xx reply whose body is not JSON, or is nested too deeply to decode,
+# raised the decoder's ValueError or RecursionError out of these calls. Each
+# now raises RequestError as a malformed reply, and the decoder's error,
+# which can hold the body, is neither the cause nor the context.
+_UNDECODABLE_BODIES = [b"{not json, fake-body-marker", b'["fake-body-marker", ' + _DEEP_JSON + b"]"]
+_ESTIMATE_ARGS = ("/v1/encode/BAAI/bge-m3", {"items": [{"text": "Hello"}]})
+_READERS: dict[str, Any] = {
+    "list_models": lambda client: client.list_models(),
+    "estimate": lambda client: client.estimate(*_ESTIMATE_ARGS),
+    "recommend": lambda client: client.recommend("encode"),
+    "get_model": lambda client: client.get_model("m"),
+    "get_capacity": lambda client: client.get_capacity(),
+    "jobs.get": lambda client: client.jobs.get("job-1"),
+    "files.retrieve": lambda client: client.files.retrieve("file-1"),
+    "batches.retrieve": lambda client: client.batches.retrieve("batch-1"),
+    "files.upload": lambda client: client.files.upload(b"{}\n"),
+}
+
+
+def _assert_malformed_reply(raised: pytest.ExceptionInfo[RequestError]) -> None:
+    assert "Malformed" in str(raised.value)
+    assert raised.value.status_code == 200
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    assert "fake-body-marker" not in "".join(traceback.format_exception(raised.value))
+
+
+@pytest.mark.parametrize("body", _UNDECODABLE_BODIES, ids=["not_json", "nested_too_deeply"])
+@pytest.mark.parametrize("reader", list(_READERS))
+def test_sync_reply_that_cannot_be_decoded_raises_request_error(recorder: _Recorder, reader: str, body: bytes) -> None:
+    recorder.replies = [(200, body, _JSON)]
+    with SIEClient(recorder.origin, api_key="") as client, pytest.raises(RequestError) as raised:
+        _READERS[reader](client)
+    _assert_malformed_reply(raised)
+
+
+@pytest.mark.parametrize("body", _UNDECODABLE_BODIES, ids=["not_json", "nested_too_deeply"])
+@pytest.mark.parametrize("reader", list(_READERS))
+async def test_async_reply_that_cannot_be_decoded_raises_request_error(
+    recorder: _Recorder, reader: str, body: bytes
+) -> None:
+    recorder.replies = [(200, body, _JSON)]
+    async with SIEAsyncClient(recorder.origin, api_key="") as client:
+        with pytest.raises(RequestError) as raised:
+            await _READERS[reader](client)
+    _assert_malformed_reply(raised)

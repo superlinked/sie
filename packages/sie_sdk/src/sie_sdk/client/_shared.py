@@ -1839,6 +1839,26 @@ def parse_terminal_json_object(response: _HttpResponse, *, owner: str) -> dict[s
     return data
 
 
+def parse_json_reply(response: _HttpResponse, *, owner: str) -> Any:
+    """A successful reply's JSON body, of any shape.
+
+    A body that is not JSON, or is nested too deeply to decode, raises
+    :class:`RequestError` as :func:`parse_terminal_json_object` does. The
+    decoder's error, which can hold the body, is neither chained nor kept as
+    the context.
+    """
+    malformed = False
+    try:
+        data = response.json()
+    except (TypeError, ValueError, RecursionError):
+        malformed = True
+        data = None
+    if malformed:
+        msg = f"Malformed {owner} JSON response ({_terminal_response_diagnostic(response)})"
+        raise RequestError(msg, status_code=response.status_code, request=parse_request_metadata(response.headers))
+    return data
+
+
 def parse_terminal_msgpack_object(response: _HttpResponse, *, owner: str) -> dict[str, Any]:
     """Parse one successful terminal MessagePack object with content-safe diagnostics."""
     request = parse_request_metadata(response.headers)

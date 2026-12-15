@@ -164,6 +164,7 @@ from ._shared import (
     parse_encode_results,
     parse_extract_results,
     parse_gpu_param,
+    parse_json_reply,
     parse_request_metadata,
     parse_score_result,
     parse_terminal_json_object,
@@ -1752,7 +1753,7 @@ class SIEAsyncClient:
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
 
-        data = response.json()
+        data = parse_json_reply(response, owner="models")
         return data["models"]
 
     async def recommend(
@@ -1786,7 +1787,7 @@ class SIEAsyncClient:
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
 
-        return cast("Recommendation", response.json())
+        return cast("Recommendation", parse_json_reply(response, owner="recommendation"))
 
     async def system_one(
         self,
@@ -1883,7 +1884,7 @@ class SIEAsyncClient:
             raise_if_estimate_unroutable(response)
             handle_error(response)
 
-        return parse_cost_estimate(response.json())
+        return parse_cost_estimate(parse_json_reply(response, owner="estimate"))
 
     async def get_model(self, model: str) -> ModelInfo:
         """Async version of get_model(). See SIEClient.get_model() for details."""
@@ -1907,7 +1908,7 @@ class SIEAsyncClient:
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
 
-        return response.json()
+        return parse_json_reply(response, owner="model")
 
     async def _detect_endpoint_type(self) -> Literal["cluster", "worker"]:
         """Detect whether base_url is a gateway (cluster) or worker endpoint."""
@@ -2024,7 +2025,7 @@ class SIEAsyncClient:
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
 
-        data = response.json()
+        data = parse_json_reply(response, owner="capacity")
 
         # Check if this is a gateway (has 'type': 'gateway') or worker
         if data.get("type") != "gateway":
@@ -3486,7 +3487,7 @@ class _AsyncNamespace:
         self._c._check_server_version(response)
         if not response.content:
             return {}
-        return response.json()
+        return parse_json_reply(response, owner="gateway")
 
 
 class _AsyncJobs(_AsyncNamespace):
@@ -3734,7 +3735,7 @@ class _AsyncFiles(_AsyncNamespace):
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
         self._c._check_server_version(response)
-        return response.json()
+        return parse_json_reply(response, owner="file")
 
     async def create(
         self,

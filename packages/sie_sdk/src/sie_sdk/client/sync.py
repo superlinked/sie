@@ -167,6 +167,7 @@ from ._shared import (
     parse_encode_results,
     parse_extract_results,
     parse_gpu_param,
+    parse_json_reply,
     parse_request_metadata,
     parse_score_result,
     parse_terminal_json_object,
@@ -1704,7 +1705,7 @@ class SIEClient:
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
 
-        data = response.json()
+        data = parse_json_reply(response, owner="models")
         return data["models"]
 
     def system_one(
@@ -1852,7 +1853,7 @@ class SIEClient:
             raise_if_estimate_unroutable(response)
             handle_error(response)
 
-        return parse_cost_estimate(response.json())
+        return parse_cost_estimate(parse_json_reply(response, owner="estimate"))
 
     def recommend(
         self,
@@ -1937,7 +1938,7 @@ class SIEClient:
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
 
-        return cast("Recommendation", response.json())
+        return cast("Recommendation", parse_json_reply(response, owner="recommendation"))
 
     def get_model(self, model: str) -> ModelInfo:
         """Get details for a specific model.
@@ -1984,7 +1985,7 @@ class SIEClient:
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
 
-        return response.json()
+        return parse_json_reply(response, owner="model")
 
     def _detect_endpoint_type(self) -> Literal["cluster", "worker"]:
         """Detect whether base_url is a gateway (cluster) or worker endpoint."""
@@ -2136,7 +2137,7 @@ class SIEClient:
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
 
-        data = response.json()
+        data = parse_json_reply(response, owner="capacity")
 
         # Check if this is a gateway (has 'type': 'gateway') or worker
         if data.get("type") != "gateway":
@@ -3939,7 +3940,7 @@ class _SyncNamespace:
         self._c._check_server_version(response)
         if not response.content:
             return {}
-        return response.json()
+        return parse_json_reply(response, owner="gateway")
 
 
 class _SyncJobs(_SyncNamespace):
@@ -4239,7 +4240,7 @@ class _SyncFiles(_SyncNamespace):
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
         self._c._check_server_version(response)
-        return response.json()
+        return parse_json_reply(response, owner="file")
 
     def create(
         self,
