@@ -23,6 +23,7 @@ L4_TOTAL_BYTES = 23034 * 1024**2
         "Qwen__Qwen3-Embedding-8B",
         "lightonai__LightOnOCR-2-1B",
         "tencent__Hy-MT2-1.8B",
+        "tencent__Hy-MT3-1.8B",
         "intfloat__e5-mistral-7b-instruct",
         "Salesforce__SFR-Embedding-Mistral",
     ],
@@ -54,6 +55,29 @@ def test_hy_mt2_pool_fits_an_l4_with_room_for_translation_batches(tmp_path, monk
     required = budget.required_bytes(device_type="cuda", device_total_bytes=L4_TOTAL_BYTES)
     assert required == math.ceil(params * 2 * 1.05) + (32768 + 512) * 65536 + 3 * GIB
     # Half of the card stays available to co-resident models, and a 10 GB GPU still fits the reservation.
+    assert required < L4_TOTAL_BYTES / 2
+    assert required < 10 * GIB
+    monkeypatch.setattr(_memory, "device_memory", lambda _: (L4_TOTAL_BYTES - GIB, L4_TOTAL_BYTES))
+    assert budget.launch_args(0)[2:] == ["--max-total-tokens", "32768"]
+
+
+def test_hy_mt3_pool_fits_an_l4_with_room_for_translation_batches(tmp_path, monkeypatch):
+    config = load_model_config(MODELS / "tencent__Hy-MT3-1.8B.yaml")
+    assert config.resolve_profile("default").kv_budget_tokens == 32768
+    # Same geometry as Hy-MT2; the pinned checkpoint ties its embeddings, so it stores no lm_head.
+    (tmp_path / "config.json").write_text(
+        json.dumps({"num_hidden_layers": 32, "num_attention_heads": 16, "num_key_value_heads": 4, "head_dim": 128})
+    )
+    params = 1_791_080_448
+    header = json.dumps(
+        {"model.weight": {"dtype": "BF16", "shape": [params], "data_offsets": [0, params * 2]}}
+    ).encode()
+    (tmp_path / "model.safetensors").write_bytes(struct.pack("<Q", len(header)) + header)
+    budget = load_adapter(config, MODELS, device="cuda:0")._memory_budget
+    budget.model_name_or_path = str(tmp_path)
+
+    required = budget.required_bytes(device_type="cuda", device_total_bytes=L4_TOTAL_BYTES)
+    assert required == math.ceil(params * 2 * 1.05) + (32768 + 512) * 65536 + 3 * GIB
     assert required < L4_TOTAL_BYTES / 2
     assert required < 10 * GIB
     monkeypatch.setattr(_memory, "device_memory", lambda _: (L4_TOTAL_BYTES - GIB, L4_TOTAL_BYTES))
