@@ -1565,7 +1565,8 @@ pub async fn proxy_generate(state: State<Arc<AppState>>, req: Request) -> impl I
             .into_response();
     }
     if decoded.contains('/') {
-        let sie_safe = decoded.replace('/', "__");
+        let sie_safe = shown_model(&decoded.replace('/', "__"));
+        let decoded = shown_model(&decoded);
         return (
             StatusCode::BAD_REQUEST,
             Json(json_openai_error(
@@ -14259,3 +14260,5 @@ mod refusal_echo_tests;
 
 #[cfg(test)]
 mod field_echo_tests;
+#[cfg(test)]
+mod slash_echo_tests;
