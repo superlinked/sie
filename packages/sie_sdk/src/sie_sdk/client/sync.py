@@ -534,9 +534,10 @@ class SIEClient:
         :func:`continuation_deadline`). Before any capacity wait that deadline
         is the end of the budget. ``final_attempt`` marks the attempt sent
         right after a capacity wait: the server has accepted it, so its result
-        is fetched until one read timeout after the latest of its send, the end
-        of the budget and the arrival of the 303 that started the continuation. A deadline that runs out, between fetches or during
-        one, raises :class:`ProvisioningError`. Any other timeout raises
+        is fetched until one read timeout after the later of the end of the
+        budget and the arrival of the 303 that started the continuation. A
+        deadline that runs out, between fetches or during one, raises
+        :class:`ProvisioningError`. Any other timeout raises
         :class:`SIEConnectionError`.
 
         ``accepted`` describes a non-idempotent request. An error in a

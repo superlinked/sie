@@ -1820,7 +1820,7 @@ def continuation_timeout(budget_s: float, read_s: float, *, final_attempt: bool)
         return ProvisioningError(f"Provision timeout ({budget_s:.1f}s) exceeded while awaiting request result")
     msg = (
         f"Provision timeout ({budget_s:.1f}s) exceeded, and the accepted request's result did not arrive "
-        f"within one read timeout ({read_s:.1f}s) after the later of its send and the end of the budget"
+        f"within one read timeout ({read_s:.1f}s) after the later of its first redirect and the end of the budget"
     )
     return ProvisioningError(msg)
 
