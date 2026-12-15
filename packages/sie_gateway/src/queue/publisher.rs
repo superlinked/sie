@@ -6646,11 +6646,23 @@ mod tests {
             .expect("encode terminal")
         };
 
-        // Wedge the cleanup path first.
+        // Wedge the cleanup path first, and wait, bounded, until its delete has
+        // started. The handler hands the delete to the cleanup pool without
+        // awaiting it, so only once the delete is parked does the live stream
+        // below show that decode makes progress while cleanup is wedged.
         client
             .publish(subject.clone(), terminal(&wedged, 0).into())
             .await
             .expect("publish wedged terminal");
+        client.flush().await.expect("flush wedged terminal");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while attempted.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the wedged cleanup never reached the store"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
 
         // Then a long interleaved stream for the live request.
         const CHUNKS: u32 = 64;
@@ -6685,18 +6697,7 @@ mod tests {
             outcome.error
         );
 
-        // And the wedged cleanup really did start — off the decode task. The
-        // handler hands the delete to the cleanup pool without awaiting it, so
-        // `live` can complete before the pool's worker has reached the store:
-        // wait for the delete, bounded, rather than assert at this point.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while attempted.lock().unwrap().is_empty() {
-            assert!(
-                Instant::now() < deadline,
-                "the wedged cleanup never reached the store"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        // And the wedged delete is the only one that started, off the decode task.
         assert_eq!(
             attempted.lock().unwrap().clone(),
             vec![format!("{wedged}_0.bin")],
