@@ -6954,7 +6954,16 @@ mod tests {
         // the worker, one fills the queue, everything after that is shed.
         let pool = hanging_cleanup_pool(Arc::clone(&attempted), 1, 1);
         assert!(queue_cleanup(Some(&pool), CleanupWork::Payloads("a".to_string())).is_none());
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Wait, bounded, until the worker has taken `a` and reached the store,
+        // so `b` fills the queue rather than racing `a` for it.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while attempted.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "cleanup of a never reached the store"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert!(queue_cleanup(Some(&pool), CleanupWork::Payloads("b".to_string())).is_none());
 
         // Shed: taken off the caller's hands, but never enqueued. The caller
@@ -7082,11 +7091,23 @@ mod tests {
             .expect("encode terminal")
         };
 
-        // Wedge the cleanup path first.
+        // Wedge the cleanup path first, and wait, bounded, until its delete has
+        // started. The handler hands the delete to the cleanup pool without
+        // awaiting it, so only once the delete is parked does the live stream
+        // below show that decode makes progress while cleanup is wedged.
         client
             .publish(subject.clone(), terminal(&wedged, 0).into())
             .await
             .expect("publish wedged terminal");
+        client.flush().await.expect("flush wedged terminal");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while attempted.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the wedged cleanup never reached the store"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
 
         // Then a long interleaved stream for the live request.
         const CHUNKS: u32 = 64;
@@ -7121,7 +7142,7 @@ mod tests {
             outcome.error
         );
 
-        // And the wedged cleanup really did start — off the decode task.
+        // And the wedged delete is the only one that started, off the decode task.
         assert_eq!(
             attempted.lock().unwrap().clone(),
             vec![format!("{wedged}_0.bin")],
