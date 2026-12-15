@@ -14,6 +14,7 @@ from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+import aiohttp
 import httpx
 import msgpack
 import numpy as np
@@ -587,9 +588,20 @@ async def test_async_request_url_errors_hide_base_url_credentials(
     monkeypatch: pytest.MonkeyPatch, base: str, model: str
 ) -> None:
     monkeypatch.delenv("SIE_API_KEY", raising=False)
+    # Each case must fail before a request is sent. A host that the URL parser
+    # accepted would reach name resolution, which is refused here and fails
+    # the test rather than passing it on a DNS or connection error.
+    resolved: list[object] = []
+
+    async def refuse_resolution(*args: object, **_kwargs: object) -> None:
+        resolved.append(args[1:])
+        raise OSError("name resolution is not allowed in this test")
+
+    monkeypatch.setattr(aiohttp.TCPConnector, "_resolve_host", refuse_resolution)
     async with SIEAsyncClient(base, connect_timeout_s=0.2) as client:
         with pytest.raises(Exception) as error:  # noqa: PT011 - any error, so long as it hides the userinfo
             await client.encode(model, {"text": "hi"}, wait_for_capacity=False, provision_timeout_s=0.5)
+    assert resolved == []
     assert "s3cret" not in "".join(traceback.format_exception(error.value))
     cause: BaseException | None = error.value
     while cause is not None:
