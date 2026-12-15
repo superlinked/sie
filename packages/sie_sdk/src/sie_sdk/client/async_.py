@@ -529,13 +529,15 @@ class SIEAsyncClient:
     def _record_retry(self) -> None:
         self._set_retry_count(self.last_retry_count + 1)
 
-    def _attempt_timeout(self, remaining: float, read_timeout_s: float | None = None) -> aiohttp.ClientTimeout:
+    def _attempt_timeout(
+        self, remaining: float, read_timeout_s: float | None = None, *, final_attempt: bool = False
+    ) -> aiohttp.ClientTimeout:
         """Timeouts for one attempt, capped by the remaining provision budget.
 
         An explicit per-call ``read_timeout_s`` is honoured as given. See
         :func:`attempt_timeout_cap` for the final attempt.
         """
-        cap = attempt_timeout_cap(remaining)
+        cap = attempt_timeout_cap(remaining, final_attempt=final_attempt)
         read = read_timeout_s if read_timeout_s is not None else min(self._timeout, cap)
         return aiohttp.ClientTimeout(
             total=max(remaining, read),
@@ -1366,8 +1368,9 @@ class SIEAsyncClient:
             if remaining <= 0 and not ladder.after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
+            final_attempt = ladder.after_capacity_wait
             ladder.after_capacity_wait = False
-            request_timeout = self._attempt_timeout(remaining)
+            request_timeout = self._attempt_timeout(remaining, final_attempt=final_attempt)
 
             try:
                 response = await self._post(
@@ -1937,8 +1940,9 @@ class SIEAsyncClient:
             if remaining <= 0 and not ladder.after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
+            final_attempt = ladder.after_capacity_wait
             ladder.after_capacity_wait = False
-            request_timeout = self._attempt_timeout(remaining)
+            request_timeout = self._attempt_timeout(remaining, final_attempt=final_attempt)
 
             try:
                 response = await self._post(
@@ -2113,8 +2117,9 @@ class SIEAsyncClient:
             if remaining <= 0 and not ladder.after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
+            final_attempt = ladder.after_capacity_wait
             ladder.after_capacity_wait = False
-            request_timeout = self._attempt_timeout(remaining, read_timeout_s)
+            request_timeout = self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt)
 
             try:
                 async with (
@@ -2266,6 +2271,7 @@ class SIEAsyncClient:
             if remaining <= 0 and not after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
+            final_attempt = after_capacity_wait
             after_capacity_wait = False
             try:
                 async with (
@@ -2274,7 +2280,7 @@ class SIEAsyncClient:
                         "/v1/responses",
                         data=body,
                         headers=self._headers_for_request("/v1/responses", headers),
-                        timeout=self._attempt_timeout(remaining, read_timeout_s),
+                        timeout=self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt),
                         allow_redirects=False,
                     ) as raw,
                 ):
@@ -2491,6 +2497,7 @@ class SIEAsyncClient:
             if remaining <= 0 and not after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
+            final_attempt = after_capacity_wait
             after_capacity_wait = False
             try:
                 async with (
@@ -2499,7 +2506,7 @@ class SIEAsyncClient:
                         "/v1/chat/completions",
                         data=body,
                         headers=self._headers_for_request("/v1/chat/completions", headers),
-                        timeout=self._attempt_timeout(remaining, read_timeout_s),
+                        timeout=self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt),
                         allow_redirects=False,
                     ) as raw,
                 ):
@@ -2757,6 +2764,7 @@ class SIEAsyncClient:
             if remaining <= 0 and not after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
+            final_attempt = after_capacity_wait
             after_capacity_wait = False
             retry_delay: float | None = None
             try:
@@ -2779,8 +2787,10 @@ class SIEAsyncClient:
                         # (per socket read), not total.
                         timeout=aiohttp.ClientTimeout(
                             total=None,
-                            connect=min(self._timeout, attempt_timeout_cap(remaining)),
-                            sock_connect=min(self._connect_timeout, attempt_timeout_cap(remaining)),
+                            connect=min(self._timeout, attempt_timeout_cap(remaining, final_attempt=final_attempt)),
+                            sock_connect=min(
+                                self._connect_timeout, attempt_timeout_cap(remaining, final_attempt=final_attempt)
+                            ),
                             sock_read=self._timeout,
                         ),
                         # aiohttp refuses a line longer than twice ``read_bufsize``.
@@ -3010,8 +3020,9 @@ class SIEAsyncClient:
             if remaining <= 0 and not ladder.after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
+            final_attempt = ladder.after_capacity_wait
             ladder.after_capacity_wait = False
-            request_timeout = self._attempt_timeout(remaining)
+            request_timeout = self._attempt_timeout(remaining, final_attempt=final_attempt)
 
             try:
                 response = await self._post(

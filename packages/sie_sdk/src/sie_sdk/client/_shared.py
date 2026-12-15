@@ -512,14 +512,19 @@ def resolve_timeouts(
     return connect, read
 
 
-def attempt_timeout_cap(remaining: float) -> float:
+def attempt_timeout_cap(remaining: float, *, final_attempt: bool = False) -> float:
     """Seconds that cap the timeouts of one attempt.
 
     Attempts are capped by the remaining provisioning budget. The final
     attempt, made after a capacity wait that used up the budget, is not capped
-    and runs with the client's own timeouts.
+    and runs with the client's own timeouts. ``final_attempt`` marks an attempt
+    made right after a capacity wait. With no more than
+    :data:`CAPACITY_FINAL_ATTEMPT_MIN_S` left it is that final attempt, so a
+    wait that ends a little early cannot leave it a few milliseconds.
     """
-    return remaining if remaining > 0 else math.inf
+    if remaining <= 0 or (final_attempt and remaining <= CAPACITY_FINAL_ATTEMPT_MIN_S):
+        return math.inf
+    return remaining
 
 
 # Pool settings

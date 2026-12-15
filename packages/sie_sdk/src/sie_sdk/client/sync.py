@@ -483,13 +483,15 @@ class SIEClient:
     def _record_retry(self) -> None:
         self._request_state.last_retry_count = self.last_retry_count + 1
 
-    def _attempt_timeout(self, remaining: float, read_timeout_s: float | None = None) -> httpx.Timeout:
+    def _attempt_timeout(
+        self, remaining: float, read_timeout_s: float | None = None, *, final_attempt: bool = False
+    ) -> httpx.Timeout:
         """Timeouts for one attempt, capped by the remaining provision budget.
 
         An explicit per-call ``read_timeout_s`` is honoured as given. See
         :func:`attempt_timeout_cap` for the final attempt.
         """
-        cap = attempt_timeout_cap(remaining)
+        cap = attempt_timeout_cap(remaining, final_attempt=final_attempt)
         read = read_timeout_s if read_timeout_s is not None else min(self._timeout, cap)
         return httpx.Timeout(read, connect=min(self._connect_timeout, cap))
 
@@ -1322,8 +1324,9 @@ class SIEClient:
             if remaining <= 0 and not ladder.after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
+            final_attempt = ladder.after_capacity_wait
             ladder.after_capacity_wait = False
-            request_timeout = self._attempt_timeout(remaining)
+            request_timeout = self._attempt_timeout(remaining, final_attempt=final_attempt)
 
             try:
                 response = self._client.post(
@@ -2190,8 +2193,9 @@ class SIEClient:
             if remaining <= 0 and not ladder.after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
+            final_attempt = ladder.after_capacity_wait
             ladder.after_capacity_wait = False
-            request_timeout = self._attempt_timeout(remaining)
+            request_timeout = self._attempt_timeout(remaining, final_attempt=final_attempt)
 
             try:
                 response = self._client.post(
@@ -2446,8 +2450,9 @@ class SIEClient:
             if remaining <= 0 and not ladder.after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
+            final_attempt = ladder.after_capacity_wait
             ladder.after_capacity_wait = False
-            request_timeout = self._attempt_timeout(remaining, read_timeout_s)
+            request_timeout = self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt)
 
             try:
                 response = self._client.post(
@@ -2660,13 +2665,14 @@ class SIEClient:
             if remaining <= 0 and not after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
+            final_attempt = after_capacity_wait
             after_capacity_wait = False
             try:
                 response = self._client.post(
                     "/v1/responses",
                     content=body,
                     headers=headers,
-                    timeout=self._attempt_timeout(remaining, read_timeout_s),
+                    timeout=self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt),
                 )
             except _CONNECT_PHASE_ERRORS as e:
                 if wait_for_capacity and is_transient_connect_error(e):
@@ -2887,13 +2893,14 @@ class SIEClient:
             if remaining <= 0 and not after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
+            final_attempt = after_capacity_wait
             after_capacity_wait = False
             try:
                 response = self._client.post(
                     "/v1/chat/completions",
                     content=body,
                     headers=headers,
-                    timeout=self._attempt_timeout(remaining, read_timeout_s),
+                    timeout=self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt),
                 )
             except _CONNECT_PHASE_ERRORS as e:
                 if wait_for_capacity and is_transient_connect_error(e):
@@ -3158,11 +3165,16 @@ class SIEClient:
             if remaining <= 0 and not after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
+            final_attempt = after_capacity_wait
             after_capacity_wait = False
             retry_delay: float | None = None
             try:
                 with self._client.stream(
-                    "POST", url, content=body, headers=headers, timeout=self._attempt_timeout(remaining)
+                    "POST",
+                    url,
+                    content=body,
+                    headers=headers,
+                    timeout=self._attempt_timeout(remaining, final_attempt=final_attempt),
                 ) as response:
                     if response.status_code != 200:
                         # Buffer the body so the decision helper can read the
@@ -3482,8 +3494,9 @@ class SIEClient:
             if remaining <= 0 and not ladder.after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
+            final_attempt = ladder.after_capacity_wait
             ladder.after_capacity_wait = False
-            request_timeout = self._attempt_timeout(remaining)
+            request_timeout = self._attempt_timeout(remaining, final_attempt=final_attempt)
 
             try:
                 response = self._client.post(

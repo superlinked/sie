@@ -912,14 +912,29 @@ class _BudgetClockAsyncio:
         return result
 
 
-@pytest.fixture
-def budget_clock(monkeypatch: pytest.MonkeyPatch) -> _BudgetClock:
-    clock = _BudgetClock()
+class _EarlyWakingClock(_BudgetClock):
+    """Budget clock whose sleeps end 15.625 ms early, as a real timer may."""
+
+    def sleep(self, seconds: float) -> None:
+        self.now += max(seconds - 0.015625, 0.0)
+
+
+def _install_clock(monkeypatch: pytest.MonkeyPatch, clock: _BudgetClock) -> _BudgetClock:
     monkeypatch.setattr(sync_module, "time", clock)
     monkeypatch.setattr(async_module, "time", clock)
     monkeypatch.setattr(shared_module, "time", clock)
     monkeypatch.setattr(async_module, "asyncio", _BudgetClockAsyncio(clock))
     return clock
+
+
+@pytest.fixture
+def budget_clock(monkeypatch: pytest.MonkeyPatch) -> _BudgetClock:
+    return _install_clock(monkeypatch, _BudgetClock())
+
+
+@pytest.fixture
+def early_waking_clock(monkeypatch: pytest.MonkeyPatch) -> _BudgetClock:
+    return _install_clock(monkeypatch, _EarlyWakingClock())
 
 
 _REFUSAL_HEADERS = {
@@ -1384,7 +1399,7 @@ def uncapped_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
     `test_timeout.py` tests the cap.
     """
     for module in (sync_module, async_module):
-        monkeypatch.setattr(module, "attempt_timeout_cap", lambda _remaining: math.inf)
+        monkeypatch.setattr(module, "attempt_timeout_cap", lambda _remaining, **_kwargs: math.inf)
 
 
 @pytest.mark.parametrize("operation", _CAPACITY_OPERATIONS)
@@ -1420,6 +1435,41 @@ async def test_async_capacity_rule(stub: _StubServer, budget_clock: _BudgetClock
             error = raised
         retries = client.last_retry_count
     _assert_rung(rung, stub, budget_clock, retries, error)
+
+
+_BUDGET_ENDING_WAITS = {
+    "model_loading": _coded(503, "MODEL_LOADING", "300"),
+    "resource_exhausted": _coded(503, "RESOURCE_EXHAUSTED", "90"),
+    "provisioning": _coded(503, "PROVISIONING", "300"),
+}
+_FINAL_ATTEMPT_BUDGET_S = 20.0
+
+
+# A wait clamped to the end of the budget can wake a little early. The final
+# attempt then still runs with the client's own timeouts, not the few
+# milliseconds left: the success below takes 100 ms to arrive.
+@pytest.mark.parametrize("operation", _CAPACITY_OPERATIONS)
+@pytest.mark.parametrize("wait", list(_BUDGET_ENDING_WAITS))
+def test_sync_final_attempt_after_an_early_wake_is_not_capped(
+    stub: _StubServer, early_waking_clock: _BudgetClock, wait: str, operation: str
+) -> None:
+    stub.replies = [_BUDGET_ENDING_WAITS[wait], replace(_success(operation), delay_s=0.1)]
+    with SIEClient(stub.url) as client:
+        _call_sync(client, operation, provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
+        retries = client.last_retry_count
+    assert (len(stub.paths), early_waking_clock.now, retries) == (2, _FINAL_ATTEMPT_BUDGET_S - 0.015625, 1)
+
+
+@pytest.mark.parametrize("operation", _CAPACITY_OPERATIONS)
+@pytest.mark.parametrize("wait", list(_BUDGET_ENDING_WAITS))
+async def test_async_final_attempt_after_an_early_wake_is_not_capped(
+    stub: _StubServer, early_waking_clock: _BudgetClock, wait: str, operation: str
+) -> None:
+    stub.replies = [_BUDGET_ENDING_WAITS[wait], replace(_success(operation), delay_s=0.1)]
+    async with SIEAsyncClient(stub.url) as client:
+        await _call_async(client, operation, provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
+        retries = client.last_retry_count
+    assert (len(stub.paths), early_waking_clock.now, retries) == (2, _FINAL_ATTEMPT_BUDGET_S - 0.015625, 1)
 
 
 _NOT_WAITING = "not waiting because wait_for_capacity is False"
