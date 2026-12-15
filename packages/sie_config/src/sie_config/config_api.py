@@ -62,12 +62,17 @@ _MAX_ALIAS_BODY_BYTES = 65_536
 # A resolve body is {"model", "bundle"}: two short strings.
 _MAX_RESOLVE_BODY_BYTES = 16_384
 # The size of a model config once every YAML alias is written out: one per
-# mapping, list, scalar and key, plus the length of each string and key. The
-# largest model config in the repository, google/gemma-4-31B-it, is 10,763.
-# This cap is about 390 times that. The densest 1 MiB body without aliases
-# measured, a flow mapping of short keys with no values, is about 1.3 million,
-# so a body within the 1 MiB cap passes this one only through aliases.
+# mapping, list, scalar and key, plus the length of each string and key and at
+# most the characters JSON writes for any other scalar. The largest model config
+# in the repository, google/gemma-4-31B-it, is 11,619. This cap is about 360
+# times that. The densest 1 MiB body without aliases measured, a list of nulls,
+# is about 3.1 million, so a body within the 1 MiB cap passes this one only
+# through aliases. It also bounds the keys that YAML ``<<`` merges copy.
 _MAX_EXPANDED_CONFIG_SIZE = 4_194_304
+# The longest integer from -(2**63) to 2**64 - 1 without leading zeros or
+# underscores: a sign, ``0b`` and 64 binary digits.
+_MAX_INT_TEXT = 67
+_MERGE_TAG = "tag:yaml.org,2002:merge"
 _MAX_ALIASES = 1024
 
 # In-memory idempotency cache: maps Idempotency-Key -> (status_code, response_body, payload_hash).
@@ -440,6 +445,68 @@ def _reject_values_json_cannot_carry(config: dict[str, Any]) -> None:
             )
 
 
+def _yaml_refusal(node: yaml.Node, message: str) -> HTTPException:
+    mark = node.start_mark
+    return HTTPException(
+        status_code=422,
+        detail={
+            "error": "validation_error",
+            "details": [{"message": f"{message} (line {mark.line + 1}, column {mark.column + 1})"}],
+        },
+    )
+
+
+class _RequestLoader(yaml.SafeLoader):
+    """SafeLoader for request bodies that refuses, with 422, YAML that grows while it loads.
+
+    PyYAML builds a ``<<`` merge by copying every key of each merged mapping
+    into the mapping that merges it, so a mapping that merges ten aliases of
+    the one before holds ten copies of its keys, and a chain of them grows
+    tenfold per level inside ``safe_load``. The keys a merge copies are counted
+    before they are copied, and a document whose merges copy more than
+    ``_MAX_EXPANDED_CONFIG_SIZE`` keys is refused. An integer longer than
+    ``_MAX_INT_TEXT`` cannot be in range and is refused before it is converted:
+    a base-60 integer converts in time quadratic in its length, and a decimal
+    one past 4,300 digits raises ValueError.
+    """
+
+    def __init__(self, stream: str) -> None:
+        super().__init__(stream)
+        self._merged_keys = 0
+
+    def flatten_mapping(self, node: yaml.MappingNode) -> None:
+        merging = 0
+        for key_node, value_node in node.value:
+            if key_node.tag != _MERGE_TAG:
+                continue
+            merged = value_node.value if isinstance(value_node, yaml.SequenceNode) else [value_node]
+            for subnode in merged:
+                if not isinstance(subnode, yaml.MappingNode):
+                    continue
+                self.flatten_mapping(subnode)
+                merging += len(subnode.value)
+                if self._merged_keys + merging > _MAX_EXPANDED_CONFIG_SIZE:
+                    raise _yaml_refusal(subnode, f"'<<' merges copy more than {_MAX_EXPANDED_CONFIG_SIZE} keys")
+        self._merged_keys += merging
+        super().flatten_mapping(node)
+
+    def construct_yaml_int(self, node: yaml.ScalarNode) -> int:
+        if len(node.value.replace("_", "")) > _MAX_INT_TEXT:
+            raise _yaml_refusal(node, f"An integer of more than {_MAX_INT_TEXT} characters is out of range")
+        return super().construct_yaml_int(node)
+
+
+_RequestLoader.add_constructor("tag:yaml.org,2002:int", _RequestLoader.construct_yaml_int)
+
+
+def _load_request_yaml(text: str) -> Any:
+    loader = _RequestLoader(text)
+    try:
+        return loader.get_single_data()
+    finally:
+        loader.dispose()
+
+
 def _reject_worker_schema_errors(config: dict[str, Any]) -> None:
     """Reject a body with 422 when a worker's model-config schema would refuse it."""
     details = model_config_schema_errors(config)
@@ -750,7 +817,7 @@ async def add_model(request: Request) -> Response:
 
     try:
         try:
-            config = yaml.safe_load(body.decode())
+            config = _load_request_yaml(body.decode())
         except UnicodeDecodeError as e:
             raise HTTPException(
                 status_code=400,
@@ -1206,7 +1273,7 @@ async def replace_model(request: Request, model_id: str) -> Response:
 
     try:
         try:
-            config = yaml.safe_load(body.decode())
+            config = _load_request_yaml(body.decode())
         except UnicodeDecodeError as e:
             raise HTTPException(
                 status_code=400,
@@ -1884,7 +1951,7 @@ async def _put_alias(request: Request, alias: str) -> Response:
     normalized = _normalize_alias(alias)
     body = await _read_capped_body(request, _MAX_ALIAS_BODY_BYTES, f"Alias body exceeds {_MAX_ALIAS_BODY_BYTES} bytes.")
     try:
-        parsed = yaml.safe_load(body.decode()) if body else None
+        parsed = _load_request_yaml(body.decode()) if body else None
     except (yaml.YAMLError, UnicodeDecodeError) as e:
         raise HTTPException(
             status_code=400,

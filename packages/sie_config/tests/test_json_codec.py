@@ -784,14 +784,14 @@ def test_first_expansion_past_sizes_each_shared_container_once() -> None:
 def _alias_bomb_lines(bomb_size: int, levels: int | None = None) -> str:
     """Runtime lines with anchors ``l0``.. (each ten aliases of the one before) and a ``bomb`` list.
 
-    ``l0`` holds ten zeros, so level ``k`` is 1 + 10 * level ``k-1`` in size:
+    ``l0`` holds ten empty strings, so level ``k`` is 1 + 10 * level ``k-1`` in size:
     11, 111, 1111 and so on. The ``bomb`` list holds aliases of the largest
-    levels that fit, then zeros, so its expanded size is exactly ``bomb_size``.
+    levels that fit, then empty strings, so its expanded size is exactly ``bomb_size``.
     """
     sizes = [11]
     while (levels is None and sizes[-1] * 10 + 1 <= bomb_size) or (levels is not None and len(sizes) < levels):
         sizes.append(sizes[-1] * 10 + 1)
-    lines = ["        l0: &l0 [" + ", ".join(["0"] * 10) + "]"]
+    lines = ["        l0: &l0 [" + ", ".join(["''"] * 10) + "]"]
     lines += [f"        l{k}: &l{k} [" + ", ".join([f"*l{k - 1}"] * 10) + "]" for k in range(1, len(sizes))]
     if levels is None:
         items: list[str] = []
@@ -799,7 +799,7 @@ def _alias_bomb_lines(bomb_size: int, levels: int | None = None) -> str:
         for k in reversed(range(len(sizes))):
             count, remaining = divmod(remaining, sizes[k])
             items += [f"*l{k}"] * count
-        items += ["0"] * remaining
+        items += ["''"] * remaining
         lines.append("        bomb: [" + ", ".join(items) + "]")
     return "\n".join(lines)
 
@@ -811,10 +811,12 @@ def _alias_bomb_lines(bomb_size: int, levels: int | None = None) -> str:
             _alias_bomb_lines(config_api._MAX_EXPANDED_CONFIG_SIZE + 1),
             "profiles.default.adapter_options.runtime.bomb",
         ),
+        # At the cap the bomb fits, and its parent, which also holds the anchors, does not.
+        (_alias_bomb_lines(config_api._MAX_EXPANDED_CONFIG_SIZE), "profiles.default.adapter_options.runtime"),
         # Level 6 is 11,111,111, the first level past the cap.
         (_alias_bomb_lines(0, levels=30), "profiles.default.adapter_options.runtime.l6"),
     ],
-    ids=["just_over_the_cap", "thirty_levels"],
+    ids=["just_over_the_cap", "at_the_cap", "thirty_levels"],
 )
 @pytest.mark.parametrize("method", ["POST", "PUT"])
 def test_write_refuses_an_alias_bomb_and_stores_nothing(
@@ -872,6 +874,136 @@ def test_write_refuses_a_cyclic_config_and_stores_nothing(
     assert client.get("/v1/configs/export").status_code == 200
     replaced = client.put("/v1/configs/models/org/model", content=_model_yaml("org/model", "0.5"))
     assert replaced.status_code in {200, 201}, replaced.text
+
+
+@pytest.mark.parametrize(
+    ("value", "path"),
+    [
+        (2**64 - 1, None),
+        (2**64, "<root>"),
+        (-(2**63), None),
+        (-(2**63) - 1, "<root>"),
+        (True, None),
+        (10**5000, "<root>"),
+    ],
+    ids=["max_u64", "u64_plus_one", "min_i64", "i64_minus_one", "bool", "past_the_str_digit_limit"],
+)
+def test_first_unsupported_value_refuses_integers_outside_what_meteorjson_wrote(value: int, path: str | None) -> None:
+    assert json_codec.first_unsupported_value(value) == path
+
+
+def test_first_expansion_past_counts_the_digits_of_each_integer() -> None:
+    # 2**64 - 1 writes 20 digits: one for the node, one for a sign, 20 digits.
+    value = [2**64 - 1] * 10
+
+    assert json_codec.first_expansion_past(value, 221) is None
+    assert json_codec.first_expansion_past(value, 220) == "<root>"
+
+
+_RUNTIME_N = "profiles.default.adapter_options.runtime.n"
+
+
+@pytest.mark.parametrize(
+    ("runtime_lines", "field", "message"),
+    [
+        ("        n: 18446744073709551616", _RUNTIME_N, "is not a value JSON can carry"),
+        ("        n: -9223372036854775809", _RUNTIME_N, "is not a value JSON can carry"),
+        ("        n: 0x10000000000000000", _RUNTIME_N, "is not a value JSON can carry"),
+        (
+            "        n: &n 18446744073709551616\n        m: [" + ",".join(["*n"] * 1_000) + "]",
+            _RUNTIME_N,
+            "is not a value JSON can carry",
+        ),
+        # The review's body, with 1,000 aliases instead of 340,000.
+        (
+            "        n: &n " + "1" * 4_300 + "\n        m: [" + ",".join(["*n"] * 1_000) + "]",
+            None,
+            "An integer of more than 67 characters is out of range (line 8, column 12)",
+        ),
+        ("        n: 0x" + "f" * 4_000, None, "An integer of more than 67 characters is out of range"),
+        ("        n: " + "1" * 4_301, None, "An integer of more than 67 characters is out of range"),
+        ("        n: 1" + ":1" * 100, None, "An integer of more than 67 characters is out of range"),
+    ],
+    ids=[
+        "u64_plus_one",
+        "i64_minus_one",
+        "hex_u64_plus_one",
+        "aliased_out_of_range",
+        "aliased_4300_digits",
+        "hex_past_the_str_digit_limit",
+        "decimal_past_the_int_digit_limit",
+        "base_60",
+    ],
+)
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_write_refuses_an_integer_outside_what_meteorjson_wrote(
+    tmp_path: Path, method: str, runtime_lines: str, field: str | None, message: str
+) -> None:
+    client = _client(tmp_path)
+    body = _model_yaml("org/model", "0.5").replace("        temperature: 0.5", runtime_lines)
+    if method == "POST":
+        response = client.post("/v1/configs/models", content=body)
+    else:
+        response = client.put("/v1/configs/models/org/model", content=body)
+
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]["details"][0]
+    assert detail.get("field") == field
+    assert message in detail["message"]
+    assert client.app.state.config_store.list_models() == []
+    assert client.get("/v1/configs/export").status_code == 200
+
+
+@pytest.mark.parametrize("value", ["18446744073709551615", "-9223372036854775808", "0xffffffffffffffff", "1_000"])
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_write_accepts_an_integer_in_range_and_export_writes_it(tmp_path: Path, method: str, value: str) -> None:
+    client = _client(tmp_path)
+    body = _model_yaml("org/model", "0.5").replace("        temperature: 0.5", f"        n: {value}")
+    if method == "POST":
+        response = client.post("/v1/configs/models", content=body)
+    else:
+        response = client.put("/v1/configs/models/org/model", content=body)
+
+    assert response.status_code in {200, 201}, response.text
+    models = {model["model_id"]: model for model in client.get("/v1/configs/export").json()["models"]}
+    runtime = models["org/model"]["model_config"]["profiles"]["default"]["adapter_options"]["runtime"]
+    assert runtime["n"] == yaml.safe_load(value)
+
+
+def _merge_chain_lines(levels: int, indent: str) -> str:
+    """Anchors ``l0``.. where each mapping merges ten aliases of the one before.
+
+    PyYAML copies the merged keys into each mapping, so level ``k`` holds
+    2 * 10**k keys while it loads, though it builds a mapping of two keys.
+    """
+    lines = [f"{indent}l0: &l0 {{a: 1, b: 2}}"]
+    lines += [f"{indent}l{k}: &l{k} {{<<: [" + ", ".join([f"*l{k - 1}"] * 10) + "]}" for k in range(1, levels + 1)]
+    return "\n".join(lines)
+
+
+@pytest.mark.parametrize("levels", [7, 12])
+@pytest.mark.parametrize("method", ["POST", "PUT", "PUT alias"])
+def test_write_refuses_a_merge_chain_before_it_grows(tmp_path: Path, method: str, levels: int) -> None:
+    """Level 7 copies 20 million keys and level 12 two trillion, unless refused."""
+    client = _client(tmp_path)
+    if method == "PUT alias":
+        body = "target: org/model\n" + _merge_chain_lines(levels, "")
+        response = client.put("/v1/configs/aliases/short", content=body)
+    else:
+        body = _model_yaml("org/model", "0.5").replace(
+            "        temperature: 0.5", _merge_chain_lines(levels, "        ")
+        )
+        if method == "POST":
+            response = client.post("/v1/configs/models", content=body)
+        else:
+            response = client.put("/v1/configs/models/org/model", content=body)
+
+    assert response.status_code == 422, response.text
+    assert "'<<' merges copy more than 4194304 keys" in response.json()["detail"]["details"][0]["message"]
+    store = client.app.state.config_store
+    assert store.list_models() == []
+    assert store.read_aliases() == {}
+    assert store.read_epoch() == 0
 
 
 @pytest.mark.parametrize("method", ["POST", "PUT"])

@@ -165,6 +165,9 @@ def loads(data: bytes | bytearray | memoryview | str) -> Any:
 _JSON_SCALARS = (str, int, float, bool, type(None))
 # YAML loads an unquoted date or timestamp as one, and dumps writes it in ISO 8601.
 _ISO_VALUES = (datetime.date, datetime.datetime)
+# The integers meteorjson wrote and ``loads`` accepts.
+_MIN_INT = -(2**63)
+_MAX_INT = 2**64 - 1
 
 
 def _step_text(step: object) -> str:
@@ -241,9 +244,20 @@ def _first_path(
 
 
 def _own_size(item: object) -> int:
-    # One per node, plus the length of a string, so a long string written many
-    # times through aliases counts for what it writes.
-    return 1 + len(item) if isinstance(item, str) else 1
+    # One per node, plus at most what JSON writes for a scalar, so a scalar
+    # written many times through aliases counts for what it writes. The digits
+    # of an integer come from its bit length, without converting it.
+    if isinstance(item, str):
+        return 1 + len(item)
+    if isinstance(item, bool) or item is None:
+        return 6
+    if isinstance(item, int):
+        return 3 + (item.bit_length() * 1233 >> 12)
+    if isinstance(item, float):
+        return 1 + len(repr(item))
+    if isinstance(item, datetime.date):
+        return 1 + len(item.isoformat())
+    return 1
 
 
 def _first_expansion_past(value: object, cap: int) -> str | None:
@@ -318,6 +332,8 @@ def _is_unsupported(item: object) -> bool:
         return _SURROGATE.search(item) is not None
     if isinstance(item, float):
         return not math.isfinite(item)
+    if isinstance(item, int) and not isinstance(item, bool):
+        return not _MIN_INT <= item <= _MAX_INT
     return not isinstance(item, (dict, list, *_JSON_SCALARS, *_ISO_VALUES))
 
 
@@ -345,7 +361,8 @@ def first_expansion_past(value: object, cap: int) -> str | None:
     """The dotted path of the first container larger than ``cap`` once its aliases are expanded, or None.
 
     The size counts one per mapping, list, scalar and mapping key, plus the
-    length of each string and key. ``dumps`` writes every alias of a YAML anchor in
+    length of each string and key and at most the characters JSON writes for
+    any other scalar. ``dumps`` writes every alias of a YAML anchor in
     full, so a chain of anchors, each holding several aliases of the one
     before, writes a size exponential in the chain's length.
     """
@@ -355,7 +372,8 @@ def first_expansion_past(value: object, cap: int) -> str | None:
 def first_unsupported_value(value: object) -> str | None:
     """The dotted path of the first value or key JSON cannot carry, or None.
 
-    JSON carries mappings, lists, strings without unpaired surrogates, integers,
+    JSON carries mappings, lists, strings without unpaired surrogates, integers
+    from -(2**63) to 2**64 - 1 (what meteorjson wrote and ``loads`` accepts),
     finite floats, booleans and null. Dates and datetimes are carried too, as
     ``dumps`` writes them in ISO 8601. Anything else a YAML document can load,
     such as bytes (``!!binary``) or sets (``!!set``), is refused here.
