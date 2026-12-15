@@ -4455,8 +4455,27 @@ impl WorkPublisher {
     /// Some({code, message})``; the HTTP handler maps the code to
     /// the canonical OpenAI error envelope and HTTP status.
     fn fail_pending_stream(&self, request_id: &str, code: &str, message: &str) {
-        let Some((_, mut collector)) = self.pending_streams.remove(request_id) else {
-            return;
+        self.fail_pending_stream_if(request_id, code, message, |_| true);
+    }
+
+    /// [`Self::fail_pending_stream`], if `live` holds for the stream when it
+    /// is removed. The check and the removal hold the same map guard, so a
+    /// republish cannot move the stream to another attempt in between.
+    /// `None` when there is no such stream, `Some(false)` when `live` refused.
+    fn fail_pending_stream_if(
+        &self,
+        request_id: &str,
+        code: &str,
+        message: &str,
+        live: impl FnOnce(&StreamCollector) -> bool,
+    ) -> Option<bool> {
+        let mut checked = false;
+        let removed = self.pending_streams.remove_if(request_id, |_, collector| {
+            checked = true;
+            live(collector)
+        });
+        let Some((_, mut collector)) = removed else {
+            return checked.then_some(false);
         };
         let outcome = crate::queue::streaming::StreamOutcome {
             text: String::new(),
@@ -4489,6 +4508,7 @@ impl WorkPublisher {
                 );
             }
         }
+        Some(true)
     }
 
     /// Cancel signal. Publishes an empty message on the core
@@ -5283,24 +5303,23 @@ impl WorkPublisher {
                 request_id,
                 attempt_id,
             } => {
-                let stale = self.pending_streams.get(&request_id).map(|entry| {
-                    undecodable_chunk_is_stale(
-                        entry.current_attempt_id.as_deref(),
-                        entry.abandoned_attempt_id.as_deref(),
-                        attempt_id.as_deref(),
-                    )
-                });
-                match stale {
-                    Some(false) => self.fail_pending_stream(
-                        &request_id,
-                        "transport_failure",
-                        "Worker result transport validation failed",
-                    ),
-                    Some(true) => warn!(
+                let failed = self.fail_pending_stream_if(
+                    &request_id,
+                    "transport_failure",
+                    "Worker result transport validation failed",
+                    |entry| {
+                        !undecodable_chunk_is_stale(
+                            entry.current_attempt_id.as_deref(),
+                            entry.abandoned_attempt_id.as_deref(),
+                            attempt_id.as_deref(),
+                        )
+                    },
+                );
+                if failed == Some(false) {
+                    warn!(
                         request_id = %request_id,
                         "dropping an undecodable chunk from a superseded attempt"
-                    ),
-                    None => {}
+                    );
                 }
             }
             InboxWork::Chunk(chunk) => self.handle_chunk(*chunk).await,
@@ -5634,7 +5653,7 @@ impl WorkPublisher {
     /// On terminal chunks, fire the outcome sender and remove the entry.
     async fn handle_chunk(&self, chunk: ChunkEnvelope) {
         let request_id = chunk.request_id.clone();
-        let applied = {
+        let (applied, generation) = {
             let mut entry = match self.pending_streams.get_mut(&request_id) {
                 Some(e) => e,
                 None => {
@@ -5642,7 +5661,7 @@ impl WorkPublisher {
                     return;
                 }
             };
-            entry.value_mut().apply(chunk)
+            (entry.value_mut().apply(chunk), entry.attempt_generation)
         };
 
         match applied {
@@ -5702,15 +5721,25 @@ impl WorkPublisher {
                 // gateway side: fail the pending stream with
                 // ``transport_failure`` so the client sees an explicit
                 // error rather than a silently shortened completion.
-                warn!(
-                    request_id = %request_id,
-                    "streaming seq gap detected — failing pending stream as transport_failure"
-                );
-                self.fail_pending_stream(
+                // Only the attempt the gap was found in: a republish since
+                // then has moved the stream to a new one.
+                let failed = self.fail_pending_stream_if(
                     &request_id,
                     "transport_failure",
                     "streaming chunk sequence gap (missing chunk between worker and gateway)",
+                    |entry| entry.attempt_generation == generation,
                 );
+                if failed == Some(true) {
+                    warn!(
+                        request_id = %request_id,
+                        "streaming seq gap detected — failed pending stream as transport_failure"
+                    );
+                } else if failed == Some(false) {
+                    debug!(
+                        request_id = %request_id,
+                        "dropping a seq gap from an attempt a republish replaced"
+                    );
+                }
             }
             ChunkApplied::Delta | ChunkApplied::Stale | ChunkApplied::Duplicate => {}
         }
@@ -6754,6 +6783,76 @@ mod tests {
             assert_eq!(error.code, "transport_failure");
             assert_eq!(error.message, "Worker result transport validation failed");
             assert!(!publisher.pending_streams.contains_key("req-stream"));
+        }
+    }
+
+    /// A republish moves a stream to a new attempt. A failure decided for the
+    /// attempt it abandoned must not then remove the collector, or the
+    /// successor's output reaches no one. The check and the removal share one
+    /// map guard, so a republish lands either before the check, which then
+    /// finds the attempt abandoned, or after the removal, with no stream left
+    /// to move.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_republish_racing_a_chunk_failure_never_loses_its_successor() {
+        let publisher = Arc::new(broker_less_publisher().await);
+        for _ in 0..500 {
+            let mut rx = pending_stream(&publisher, Some("att-live"), None);
+            let failing = Arc::clone(&publisher);
+            let failure = tokio::spawn(async move {
+                failing
+                    .apply_inbox_work(chunk_failure(Some("att-live")))
+                    .await;
+            });
+            let republish = spawn_republish(&publisher);
+            failure.await.expect("failure work");
+            let republished = republish.await.expect("republish");
+            let failed = rx.try_recv().is_ok();
+            assert!(
+                !(republished && failed),
+                "a failure for the abandoned attempt ended its successor's stream"
+            );
+            publisher.pending_streams.remove("req-stream");
+        }
+    }
+
+    /// Move the pending stream to a new attempt, as a republish does. True if
+    /// there was a stream to move.
+    fn spawn_republish(publisher: &Arc<WorkPublisher>) -> tokio::task::JoinHandle<bool> {
+        let publisher = Arc::clone(publisher);
+        tokio::spawn(async move {
+            publisher
+                .pending_streams
+                .get_mut("req-stream")
+                .map(|mut entry| entry.bump_attempt_generation())
+                .is_some()
+        })
+    }
+
+    /// The same holds for a sequence gap: it fails the attempt it was found in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_republish_racing_a_sequence_gap_never_loses_its_successor() {
+        let chunk = |seq: u32| -> ChunkEnvelope {
+            serde_json::from_value(serde_json::json!({
+                "kind": "chunk", "request_id": "req-stream", "attempt_id": "att-live",
+                "seq": seq, "text_delta": "x"
+            }))
+            .expect("chunk")
+        };
+        let publisher = Arc::new(broker_less_publisher().await);
+        for _ in 0..500 {
+            let mut rx = pending_stream(&publisher, None, None);
+            publisher.handle_chunk(chunk(0)).await;
+            let gapped = Arc::clone(&publisher);
+            let gap = tokio::spawn(async move { gapped.handle_chunk(chunk(2)).await });
+            let republish = spawn_republish(&publisher);
+            gap.await.expect("gap");
+            let republished = republish.await.expect("republish");
+            let failed = rx.try_recv().is_ok();
+            assert!(
+                !(republished && failed),
+                "a gap in the abandoned attempt ended its successor's stream"
+            );
+            publisher.pending_streams.remove("req-stream");
         }
     }
 
