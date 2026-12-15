@@ -2512,7 +2512,10 @@ fn inbox_work_for_payload(payload: &[u8], is_tracked: impl Fn(&str) -> bool) -> 
     }
 
     // Decode errors are logged by a fixed reason, never by serde's message,
-    // which can repeat a value the worker sent.
+    // which can repeat a value the worker sent. A payload whose request id was
+    // readable before the damage fails that request at once, like a result
+    // that decodes as msgpack but not as a result; one with no readable
+    // request id names no request and is dropped.
     let value: rmpv::Value = match rmp_serde::from_slice(payload) {
         Ok(value) => value,
         Err(e) => {
@@ -2520,7 +2523,9 @@ fn inbox_work_for_payload(payload: &[u8], is_tracked: impl Fn(&str) -> bool) -> 
                 kind = decode_error_kind(&e),
                 "failed to decode inbox payload"
             );
-            return None;
+            return request_id_hint.map(|request_id| InboxWork::ResultDecodeFailure {
+                request_id: request_id.to_string(),
+            });
         }
     };
 
@@ -5009,7 +5014,12 @@ impl WorkPublisher {
         // Removing the collector drops all partial transfer buffers. Keep the
         // HTTP handler as the one result-wait telemetry authority, while the
         // transport still cancels queued work and releases retained payloads.
-        self.finish_abandoned_work(request_id).await;
+        // This runs on the request's inbox shard, so the cancel is published
+        // here, before the input is deleted, and the delete is queued on the
+        // cleanup pool rather than awaited (see `defer_cleanup`).
+        self.publish_work_cancel(request_id).await;
+        self.defer_cleanup(CleanupWork::Payloads(request_id.to_string()))
+            .await;
     }
 
     async fn handle_result_chunk(&self, chunk: ResultChunkV1) {
@@ -6384,6 +6394,92 @@ mod tests {
         let anonymous =
             rmp_serde::to_vec_named(&serde_json::json!({"success": "not-a-bool"})).unwrap();
         assert!(inbox_work_for_payload(&anonymous, |_| true).is_none());
+    }
+
+    /// A payload that is not even valid msgpack fails its request the same way
+    /// when its request id was readable before the damage, and is dropped when
+    /// no request id can be read from it.
+    #[test]
+    fn inbox_work_turns_a_truncated_payload_into_keyed_failure_work() {
+        let whole = rmp_serde::to_vec_named(&serde_json::json!({
+            "request_id": "req-cut",
+            "success": true,
+            "error": "a message long enough to cut",
+        }))
+        .expect("encode result");
+        let truncated = &whole[..whole.len() - 4];
+        assert!(rmp_serde::from_slice::<rmpv::Value>(truncated).is_err());
+        match inbox_work_for_payload(truncated, |_| true) {
+            Some(work @ InboxWork::ResultDecodeFailure { .. }) => {
+                assert_eq!(work.shard_key(), "req-cut");
+            }
+            other => panic!("expected keyed failure work, got {other:?}"),
+        }
+        assert!(inbox_work_for_payload(truncated, |_| false).is_none());
+        let anonymous = rmp_serde::to_vec_named(&serde_json::json!({"success": true})).unwrap();
+        assert!(inbox_work_for_payload(&anonymous[..anonymous.len() - 1], |_| true).is_none());
+    }
+
+    /// Failing a request after a malformed result runs on its inbox shard, so it
+    /// must not await the object-store delete of the request's offloaded
+    /// payloads: it publishes the cancel and queues the delete on the cleanup
+    /// pool, as the other completion paths do.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_result_queues_its_payload_cleanup_off_the_inbox_shard() {
+        let client = async_nats::ConnectOptions::new()
+            .retry_on_initial_connect()
+            .connect("nats://127.0.0.1:1")
+            .await
+            .unwrap();
+        let attempted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let publisher = Arc::new(WorkPublisher::new(
+            jetstream::new(client),
+            "router".to_string(),
+            Arc::new(HangingDeleteStore {
+                attempted: Arc::clone(&attempted),
+            }),
+            Duration::from_secs(60),
+            1024,
+            WorkStreamConfig {
+                max_age: Duration::from_secs(300),
+                storage: jetstream::stream::StorageType::Memory,
+                num_replicas: 1,
+            },
+        ));
+        publisher.cleanup_pool().await;
+        let (collector, rx) = result_collector(1);
+        publisher
+            .pending_results
+            .insert("req-bad".to_string(), collector);
+        record_offloaded_payload_key(
+            &publisher.offloaded_payload_keys,
+            "req-bad",
+            "req-bad_0.bin",
+        );
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            publisher.apply_inbox_work(InboxWork::ResultDecodeFailure {
+                request_id: "req-bad".to_string(),
+            }),
+        )
+        .await
+        .expect("failing the request must not await the object-store delete");
+        let results = rx.await.expect("the request is failed at once");
+        assert_eq!(results[0].error_code.as_deref(), Some("transport_failure"));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while attempted.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the queued cleanup never reached the store"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            attempted.lock().unwrap().clone(),
+            vec!["req-bad_0.bin".to_string()]
+        );
     }
 
     #[test]
