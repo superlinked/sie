@@ -8,6 +8,7 @@ import random
 import re
 import socket
 import ssl
+import string
 import time
 from collections.abc import Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
@@ -369,22 +370,33 @@ def modal_continuation_path(base_url: str, response: _HttpResponse) -> str | Non
     return f"{path}?{parsed.query}" if parsed.query else path
 
 
+# The characters a continuation path may hold after one percent-decoding: an
+# RFC 3986 path character other than ``;`` and ``%``, all ASCII.
+_CONTINUATION_PATH_CHARACTERS = frozenset(string.ascii_letters + string.digits + "-._~!$&'()*+,=:@/")
+
+
 def _path_under_base_url(base_url: str, path: str) -> str | None:
     """``path``, from the origin, as a path relative to ``base_url``, or ``None`` outside it.
 
     Both clients join the returned path to ``base_url`` (see
-    :func:`join_base_url`). A path outside the base URL's own path is refused,
-    and so is any ``.`` or ``..`` segment, percent-encoded or not, which a
-    server could resolve to somewhere else.
+    :func:`join_base_url`). A path outside the base URL's own path is refused.
+    So is one whose part under it, after one percent-decoding, holds a
+    character outside :data:`_CONTINUATION_PATH_CHARACTERS`, such as a
+    backslash, ``;``, ``%`` or any non-ASCII character, or an empty segment or
+    one made only of dots. A server could resolve any of those to somewhere
+    else.
     """
-    if any(segment in {".", ".."} for segment in unquote(path).split("/")):
-        return None
     prefix = urlsplit(base_url).path.rstrip("/")
-    if not prefix:
-        return path
-    if path != prefix and not path.startswith(f"{prefix}/"):
+    if prefix and path != prefix and not path.startswith(f"{prefix}/"):
         return None
-    return path[len(prefix) :] or "/"
+    relative = path[len(prefix) :]
+    decoded = unquote(relative)
+    segments = decoded.split("/")[1:]
+    if not segments or not all(segment.strip(".") for segment in segments):
+        return None
+    if not set(decoded) <= _CONTINUATION_PATH_CHARACTERS:
+        return None
+    return relative
 
 
 def websocket_matches_base_url_origin(base_url: str, websocket_url: str) -> bool:
