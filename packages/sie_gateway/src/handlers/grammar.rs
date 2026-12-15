@@ -66,6 +66,7 @@ pub fn check_capability(
     capabilities: Option<&[String]>,
     model: &str,
 ) -> Result<(), Response> {
+    let model = shown_model(model);
     let kind = grammar_kind_label(grammar);
     let allowed = capabilities.is_some_and(|caps| caps.iter().any(|c| c == kind));
     if allowed {

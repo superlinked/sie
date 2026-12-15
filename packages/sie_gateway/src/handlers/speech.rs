@@ -399,7 +399,10 @@ fn format_speech_response(
     let Some(audio) = data.get("audio") else {
         return Err(SpeechOutcome::Refused(SpeechError::invalid(
             Some("model"),
-            format!("Model '{}' did not return speech audio", request.model),
+            format!(
+                "Model '{}' did not return speech audio",
+                shown_model(&request.model)
+            ),
         )));
     };
     let (Some(audio), Some("wav")) = (audio.as_str(), data.get("format").and_then(Value::as_str))
