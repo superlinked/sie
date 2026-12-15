@@ -298,32 +298,44 @@ async def test_async_connect_failure_hides_base_url_credentials(call: str, monke
     assert isinstance(raised.value.__cause__, aiohttp.ClientConnectionError)
 
 
+_REFUSED_POOL_NAME = (
+    "pool name must not be empty, made only of dots, or hold '/', '\\', ';',"
+    " a control character or a non-ASCII character"
+)
+
+
+# A pool name with a control character is refused before anything is sent,
+# and the error does not repeat it.
 def test_sync_control_characters_in_a_pool_name_do_not_reach_the_message() -> None:
+    sent: list[httpx.Request] = []
+
     def refuse(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
         raise httpx.ConnectError("connect failed", request=request)
 
     with httpx.Client(base_url=BASE, transport=httpx.MockTransport(refuse)) as transport:
         client = SIEClient(BASE, http_client=transport)
-        with pytest.raises(SIEError) as raised:
+        with pytest.raises(ValueError, match="pool name must not") as raised:
             client.create_pool("p\r\nforged", {"l4": 1})
-    assert str(raised.value) == (
-        "Failed to create pool 'pforged': connection error (ConnectError) for POST http://gateway.test/v1/pools"
-    )
+    assert str(raised.value) == _REFUSED_POOL_NAME
+    assert sent == []
 
 
 async def test_async_control_characters_in_a_pool_name_do_not_reach_the_message(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def refuse(*_args: object, **_kwargs: object) -> None:
+    sent: list[object] = []
+
+    async def refuse(*args: object, **_kwargs: object) -> None:
+        sent.append(args)
         raise aiohttp.ClientConnectionError("connect failed")
 
     monkeypatch.setattr(aiohttp.ClientSession, "_request", refuse)
     async with SIEAsyncClient(BASE) as client:
-        with pytest.raises(SIEError) as raised:
+        with pytest.raises(ValueError, match="pool name must not") as raised:
             await client.create_pool("p\r\nforged", {"l4": 1})
-    assert str(raised.value) == (
-        "Failed to create pool 'pforged': connection error (ClientConnectionError) for POST http://gateway.test/v1/pools"
-    )
+    assert str(raised.value) == _REFUSED_POOL_NAME
+    assert sent == []
 
 
 _POOL_CREATIONS = ("pool_on_first_use", "create_pool")
@@ -389,11 +401,12 @@ def test_sync_control_characters_in_a_pool_name_do_not_reach_a_log_line(
 
     with httpx.Client(base_url=BASE, transport=httpx.MockTransport(refuse)) as transport:
         client = SIEClient(BASE, http_client=transport)
-        with pytest.raises(SIEError):
+        with pytest.raises(ValueError, match="pool name must not"):
             client.create_pool("p\r\nforged", {"l4": 1})
         monkeypatch.setattr(client._client, "post", renew)
         client._pool_lease_renewal_loop("p\r\nforged", stop)
-    _assert_pool_logs_are_clean(caplog, "Creating/updating pool 'pforged'", "Failed to renew lease for pool 'pforged'")
+    assert not stop.is_set()
+    _assert_pool_logs_are_clean(caplog, "Lease renewal for pool 'pforged' stopped: the pool name cannot be sent")
 
 
 async def test_async_control_characters_in_a_pool_name_do_not_reach_a_log_line(
@@ -415,11 +428,12 @@ async def test_async_control_characters_in_a_pool_name_do_not_reach_a_log_line(
 
     monkeypatch.setattr(aiohttp.ClientSession, "_request", refuse)
     async with SIEAsyncClient(BASE) as client:
-        with pytest.raises(SIEError):
+        with pytest.raises(ValueError, match="pool name must not"):
             await client.create_pool("p\r\nforged", {"l4": 1})
         monkeypatch.setattr(client, "_post", renew)
         await client._pool_lease_renewal_loop("p\r\nforged")
-    _assert_pool_logs_are_clean(caplog, "Creating/updating pool 'pforged'", "Failed to renew lease for pool 'pforged'")
+    assert next(renewals, None) is not None
+    _assert_pool_logs_are_clean(caplog, "Lease renewal for pool 'pforged' stopped: the pool name cannot be sent")
 
 
 _SERVER_STATE = "ready\x1b[2J\u2028\x85forged"

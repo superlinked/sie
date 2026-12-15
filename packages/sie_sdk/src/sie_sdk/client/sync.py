@@ -437,7 +437,8 @@ class SIEClient:
         # Normalize base_url (remove trailing slash)
         validate_base_url(base_url)
         validate_base_url_credentials(base_url, api_key)
-        if pool is not None:
+        # A spec without a name is refused below, with its own message.
+        if pool is not None and "name" in pool:
             path_segment(pool["name"], "pool name")
         self._base_url = base_url.rstrip("/")
         self._base_url_headers = copy_base_url_headers(base_url_headers)

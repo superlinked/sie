@@ -264,8 +264,16 @@ def path_segment(value: str, label: str) -> str:
     non-ASCII value: ids are opaque ASCII tokens, and a server that normalises
     Unicode could turn one into a dot or a slash.
     """
-    if not value.strip(".") or not value.isascii() or any(char in value for char in "/\\;"):
-        msg = f"{label} must not be empty, made only of dots, or hold '/', '\\', ';' or a non-ASCII character"
+    if (
+        not value.strip(".")
+        or not value.isascii()
+        or _has_control_character(value)
+        or any(char in value for char in "/\\;")
+    ):
+        msg = (
+            f"{label} must not be empty, made only of dots, or hold '/', '\\', ';',"
+            " a control character or a non-ASCII character"
+        )
         raise ValueError(msg)
     return quote(value, safe="")
 

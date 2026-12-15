@@ -387,7 +387,9 @@ _ID_CALLS: dict[str, tuple[str, str]] = {
     "delete_pool": ("DELETE", "/prefix/v1/pools/{}"),
 }
 # Ids are opaque ASCII tokens. A non-ASCII one could turn into a dot or a
-# slash behind a server that normalises Unicode, so it is refused too.
+# slash behind a server that normalises Unicode, so it is refused too, and so
+# is a control character, which the async client's path check refuses after
+# quoting.
 _HOSTILE_IDS = [
     "../../../tenant-b/v1/files/f",
     "..",
@@ -403,6 +405,9 @@ _HOSTILE_IDS = [
     "\uff0e\uff0e",
     "a\uff0fb",
     "caf\u00e9",
+    "a\nb",
+    "a\x00b",
+    "a\x7f",
 ]
 # Sent as they are quoted: one segment that a single decoding cannot split.
 _QUOTED_IDS = {"..%2F..%2Ftenant-b": "..%252F..%252Ftenant-b", "f 1?#": "f%201%3F%23"}
@@ -454,7 +459,7 @@ async def test_async_id_is_one_path_segment(recorder: _Recorder, call: str, valu
 
 # A pool name that create_pool would accept but its lease renewal would refuse
 # is refused at create_pool, before anything is sent.
-_HOSTILE_POOL_NAMES = ["a/b", "..", "pool;x", "pool\u2025"]
+_HOSTILE_POOL_NAMES = ["a/b", "..", "pool;x", "pool\u2025", "pool\n", "pool\x00"]
 
 
 @pytest.mark.parametrize("name", _HOSTILE_POOL_NAMES)
@@ -487,24 +492,37 @@ def test_async_constructor_refuses_a_legacy_pool_name_renewal_could_not_send(rec
     assert recorder.requests == []
 
 
+# A legacy pool spec without a name is refused with the same ValueError as
+# before the name check.
+def test_sync_constructor_refuses_a_legacy_pool_spec_without_a_name() -> None:
+    with pytest.raises(ValueError, match="Pool spec must have 'name' key"):
+        SIEClient("http://gateway.test", pool={"gpus": {"l4": 1}})
+
+
+def test_async_constructor_refuses_a_legacy_pool_spec_without_a_name() -> None:
+    with pytest.raises(ValueError, match="Pool spec must have 'name' key"):
+        SIEAsyncClient("http://gateway.test", pool={"gpus": {"l4": 1}})
+
+
 # A lease renewal for such a name, as from a legacy pool spec, logs once and
 # stops at once, rather than dying without a message on its first renewal.
 def _assert_renewal_stopped(caplog: pytest.LogCaptureFixture) -> None:
     assert any(record.levelno == logging.ERROR and "renewal" in record.getMessage() for record in caplog.records)
 
 
+@pytest.mark.parametrize("name", ["a/b", "a\nb"])
 @pytest.mark.parametrize("legacy", [False, True])
 def test_sync_lease_renewal_for_an_unsendable_pool_name_stops_with_a_log(
-    recorder: _Recorder, caplog: pytest.LogCaptureFixture, legacy: bool
+    recorder: _Recorder, caplog: pytest.LogCaptureFixture, legacy: bool, name: str
 ) -> None:
     with SIEClient(f"{recorder.origin}/prefix") as client:
         stop = threading.Event()
         if legacy:
-            client._pool_spec = {"name": "a/b", "gpus": {"l4": 1}}
+            client._pool_spec = {"name": name, "gpus": {"l4": 1}}
             client._lease_renewal_stop = stop
             thread = threading.Thread(target=client._lease_renewal_loop, daemon=True)
         else:
-            thread = threading.Thread(target=client._pool_lease_renewal_loop, args=("a/b", stop), daemon=True)
+            thread = threading.Thread(target=client._pool_lease_renewal_loop, args=(name, stop), daemon=True)
         started = time.monotonic()
         with caplog.at_level(logging.ERROR):
             thread.start()
@@ -516,17 +534,18 @@ def test_sync_lease_renewal_for_an_unsendable_pool_name_stops_with_a_log(
     assert recorder.requests == []
 
 
+@pytest.mark.parametrize("name", ["a/b", "a\nb"])
 @pytest.mark.parametrize("legacy", [False, True])
 async def test_async_lease_renewal_for_an_unsendable_pool_name_stops_with_a_log(
-    recorder: _Recorder, caplog: pytest.LogCaptureFixture, legacy: bool
+    recorder: _Recorder, caplog: pytest.LogCaptureFixture, legacy: bool, name: str
 ) -> None:
     async with SIEAsyncClient(f"{recorder.origin}/prefix") as client:
         with caplog.at_level(logging.ERROR):
             if legacy:
-                client._pool_spec = {"name": "a/b", "gpus": {"l4": 1}}
+                client._pool_spec = {"name": name, "gpus": {"l4": 1}}
                 await asyncio.wait_for(client._lease_renewal_loop(), timeout=2.0)
             else:
-                await asyncio.wait_for(client._pool_lease_renewal_loop("a/b"), timeout=2.0)
+                await asyncio.wait_for(client._pool_lease_renewal_loop(name), timeout=2.0)
     _assert_renewal_stopped(caplog)
     assert recorder.requests == []
 
