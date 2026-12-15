@@ -3128,13 +3128,20 @@ impl WorkPublisher {
     /// `storage`: JetStream refuses an in-place storage-type change, so a
     /// mismatch is logged as a warning and the stream is left as-is.
     pub async fn ensure_stream(&self, pool: &str) -> Result<Arc<str>, String> {
+        self.ensure_stream_from(pool, Instant::now()).await
+    }
+
+    /// [`Self::ensure_stream`] for a request that `started` then. After a
+    /// reconnect, the wait for the stream's leader comes out of the request's
+    /// retry budget.
+    async fn ensure_stream_from(&self, pool: &str, started: Instant) -> Result<Arc<str>, String> {
         if let Some(existing) = self.ensured_streams.get(pool) {
             return Ok(Arc::clone(&existing));
         }
 
         let name = stream_name(pool);
         if let Some(retrier) = &self.retrier {
-            retrier.wait_for_stream(&name).await?;
+            retrier.wait_for_stream(&name, started).await?;
             if let Some(existing) = self.ensured_streams.get(pool) {
                 return Ok(Arc::clone(&existing));
             }
@@ -3534,7 +3541,7 @@ impl WorkPublisher {
         let gpu = target.machine_profile().to_string();
 
         // Ensure stream exists (cached — first call per pool does admin API, subsequent are free)
-        self.ensure_stream(&pool).await?;
+        self.ensure_stream_from(&pool, started).await?;
 
         // Check backpressure (lock-free read from background-updated cache)
         self.check_backpressure(&pool)?;
@@ -3734,6 +3741,7 @@ impl WorkPublisher {
             subject,
             &published_items,
             shared_delivery,
+            started,
             first_publish,
         );
         let durability = monitor_publish_acks(acks, published_items, resend);
@@ -4085,7 +4093,8 @@ impl WorkPublisher {
         let machine_profile = target.machine_profile().to_string();
         // Reuse the same JetStream stream + backpressure plumbing as
         // the batch path. The stream collector replaces ResultCollector.
-        self.ensure_stream(&pool).await?;
+        let started = Instant::now();
+        self.ensure_stream_from(&pool, started).await?;
         self.check_backpressure(&pool)?;
         // One streamed generation is one queued work item, so it reserves one
         // in-flight unit on its lane.
@@ -4159,7 +4168,7 @@ impl WorkPublisher {
         }
 
         let items = vec![item];
-        let resend = self.resend(&target, subject, &items, delivery, first_publish);
+        let resend = self.resend(&target, subject, &items, delivery, started, first_publish);
         let mut acks = PendingAcks::new(&request_id, "initial generate publish");
         acks.push(0, ack);
         let durability = monitor_publish_acks(acks, items, resend);
@@ -4241,7 +4250,8 @@ impl WorkPublisher {
         let model = target.model().to_string();
         let pool = target.pool().to_string();
         let machine_profile = target.machine_profile().to_string();
-        self.ensure_stream(&pool).await?;
+        let started = Instant::now();
+        self.ensure_stream_from(&pool, started).await?;
         self.check_backpressure(&pool)?;
         // One streamed generation is one queued work item, so it reserves one
         // in-flight unit on its lane.
@@ -4308,7 +4318,7 @@ impl WorkPublisher {
             entry.encoded_payload = Some(item.payload.to_vec());
         }
         let items = vec![item];
-        let resend = self.resend(&target, subject, &items, delivery, first_publish);
+        let resend = self.resend(&target, subject, &items, delivery, started, first_publish);
         let mut acks = PendingAcks::new(&request_id, "initial generate-sse publish");
         acks.push(0, ack);
         let durability = monitor_publish_acks(acks, items, resend);
@@ -4978,6 +4988,7 @@ impl WorkPublisher {
         subject: String,
         items: &[PublishedWorkItem],
         delivery: Arc<Delivery>,
+        started: Instant,
         first_publish: Instant,
     ) -> Option<Resend> {
         let retrier = self.retrier.as_ref()?;
@@ -4987,6 +4998,7 @@ impl WorkPublisher {
             stream: target.stream(),
             subject,
             delivery,
+            started,
             first_publish,
             has_fallback: matches!(target, PublishTarget::Worker { .. }),
             reconnects: retrier.reconnects(),
@@ -9037,6 +9049,7 @@ mod tests {
                 target.subject(),
                 &items,
                 owner.share(),
+                Instant::now(),
                 Instant::now(),
             )
             .expect("resend");

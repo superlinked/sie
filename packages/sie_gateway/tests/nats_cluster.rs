@@ -1213,6 +1213,55 @@ async fn no_wait_for_a_leader_exceeds_the_request_timeout() {
     let (outcome, _) = publish(&streams.publisher, worker_target()).await;
     assert!(outcome.is_err());
     let waited = started.elapsed();
-    assert!(waited >= request_timeout && waited < request_timeout * 2);
+    // A second before the request times out, as a resend would give up.
+    let budget = request_timeout - Duration::from_secs(1);
+    assert!(
+        waited >= budget && waited < request_timeout,
+        "gave up after {waited:?}"
+    );
     assert!(streams.copies().await.is_empty());
+}
+
+/// How long after it starts a request may still be confirmed, when its own
+/// timeout is longer.
+const RETRY_BUDGET: Duration = Duration::from_secs(20);
+
+/// A request that starts just after a reconnect has the same budget as one that
+/// started just before: waiting for a stream leader and sending again share it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_after_a_reconnect_waits_for_a_leader_within_the_retry_budget() {
+    // Longer than a stream check and a first acknowledgement take, shorter
+    // than the budget.
+    const ELECTION: Duration = Duration::from_secs(12);
+    let Some(streams) = ScriptedStreams::start(REQUEST_TIMEOUT).await else {
+        return;
+    };
+    streams.script(|script| {
+        script.has_leader = false;
+        script.to_worker_stream = Answer::Stored;
+        script.to_pool_stream = Answer::Lost;
+    });
+    streams.publisher.clear_caches();
+    let started = Instant::now();
+    let request = |target: PublishTarget| {
+        let publisher = Arc::clone(&streams.publisher);
+        tokio::spawn(async move {
+            let (outcome, _) = publish(&publisher, target).await;
+            (outcome, started.elapsed())
+        })
+    };
+    let (stored, lost) = (request(worker_target()), request(pool_target()));
+    tokio::time::sleep(ELECTION).await;
+    streams.script(|script| script.has_leader = true);
+
+    let (outcome, _) = stored.await.expect("request");
+    outcome.expect("published once the stream has a leader");
+    assert_eq!(streams.copies().await.len(), 1);
+    // What the wait used is not available to send again.
+    let (outcome, waited) = lost.await.expect("request");
+    assert!(outcome.is_err());
+    assert!(
+        waited >= RETRY_BUDGET - Duration::from_secs(1) && waited < RETRY_BUDGET + FIRST_ACK_WAIT,
+        "gave up after {waited:?}"
+    );
 }

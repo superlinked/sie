@@ -44,13 +44,13 @@ use super::publisher::{PendingAcks, PublishAcks, WorkStreamConfig};
 /// connection is replaced: a resend on a slow stream would rule out its timed
 /// fallback to the pool.
 pub(super) const FIRST_ACK_WAIT: Duration = Duration::from_secs(1);
-/// How long after its first publish an item may still be confirmed. It covers
-/// noticing a vanished server (3 s), several reconnect attempts that time out
-/// (1 s each), and a leader election, which can take 10 s.
+/// How long after it starts a request's items may still be confirmed, if the
+/// request's own timeout is not shorter. It covers noticing a vanished server
+/// (3 s), several reconnect attempts that time out (1 s each), and a leader
+/// election, which can take 10 s. A request that starts after a reconnect first
+/// waits for its stream to have a leader, and sends again only within what is
+/// left, so it is not confirmed later than one that started just before.
 pub(super) const RETRY_BUDGET: Duration = Duration::from_secs(20);
-/// How long a request waits for a stream leader before its first publish, if
-/// its own timeout is not shorter.
-const LEADER_WAIT: Duration = Duration::from_secs(10);
 const MIN_REPLICAS: usize = 3;
 /// Part of the duplicate window kept free for a message that is slow to arrive.
 /// A paused server can still deliver the first copy when it resumes.
@@ -229,7 +229,6 @@ pub(super) struct PublishRetrier {
     checks: DashMap<String, CheckSlot>,
     reconnects: watch::Sender<u64>,
     budget: Duration,
-    leader_wait: Duration,
 }
 
 impl PublishRetrier {
@@ -249,7 +248,6 @@ impl PublishRetrier {
                 budget: request_timeout
                     .saturating_sub(Duration::from_secs(1))
                     .min(RETRY_BUDGET),
-                leader_wait: request_timeout.min(LEADER_WAIT),
             })
         })
     }
@@ -271,14 +269,20 @@ impl PublishRetrier {
         self.reconnects.send_modify(|count| *count += 1);
     }
 
-    /// After a reconnect, wait until the stream has a leader that can answer.
-    /// Nothing has been published yet, so this needs no duplicate protection.
-    pub(super) async fn wait_for_stream(&self, stream: &str) -> Result<(), String> {
+    /// After a reconnect, wait until the stream has a leader that can answer,
+    /// within the budget of the request that `started` then. Nothing has been
+    /// published yet, so this needs no duplicate protection.
+    pub(super) async fn wait_for_stream(
+        &self,
+        stream: &str,
+        started: Instant,
+    ) -> Result<(), String> {
         if *self.reconnects.borrow() == 0 {
             return Ok(());
         }
         let mut backoff = INITIAL_BACKOFF;
-        tokio::time::timeout(self.leader_wait, async {
+        let deadline = tokio::time::Instant::from_std(started + self.budget);
+        tokio::time::timeout_at(deadline, async {
             while self.check_stream(stream).await == StreamCheck::NoAnswer {
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -343,6 +347,10 @@ pub(super) struct Resend {
     pub(super) stream: String,
     pub(super) subject: String,
     pub(super) delivery: Arc<Delivery>,
+    /// When the request started. Its budget counts from here, so the wait for
+    /// a stream leader before `first_publish` comes out of it.
+    pub(super) started: Instant,
+    /// The age of the items, for the stream's duplicate window.
     pub(super) first_publish: Instant,
     pub(super) has_fallback: bool,
     pub(super) reconnects: watch::Receiver<u64>,
@@ -362,7 +370,7 @@ impl Resend {
         error: String,
     ) -> Result<(), String> {
         let unconfirmed = items.len();
-        let deadline = tokio::time::Instant::from_std(self.first_publish + self.retrier.budget);
+        let deadline = tokio::time::Instant::from_std(self.started + self.retrier.budget);
         late.report_to(Arc::clone(&self.delivery));
         tokio::select! {
             _ = tokio::time::timeout_at(
