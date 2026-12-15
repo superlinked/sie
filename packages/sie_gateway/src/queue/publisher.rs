@@ -1141,9 +1141,6 @@ pub struct WorkPublisher {
     fallback_buckets: DashMap<String, std::sync::Mutex<TokenBucket>>,
     fallback_rate_per_sec: f64,
     fallback_burst: f64,
-    /// Test seam: the next stream republish does not reach the broker.
-    #[cfg(test)]
-    republish_fault: std::sync::Mutex<Option<RepublishFault>>,
 }
 
 /// A stream republish whose send failed after its attempt began.
@@ -1152,26 +1149,6 @@ struct RepublishFailed {
     /// The generation the rollback returned the stream to. `None` when the
     /// stream had ended or moved past the failed attempt.
     rewound_to: Option<u64>,
-}
-
-/// How [`WorkPublisher::republish_fault`] makes a republish fall short.
-#[cfg(test)]
-struct RepublishFault {
-    /// Refuse at the start, as the fallback rate limiter does. Otherwise the
-    /// send fails once the attempt has begun, and the attempt is rolled back.
-    rate_limited: bool,
-    /// Runs at each [`RepublishStage`], and may move the stream itself.
-    hook: RepublishHook,
-}
-
-#[cfg(test)]
-type RepublishHook = Box<dyn FnMut(&WorkPublisher, RepublishStage) + Send>;
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RepublishStage {
-    Start,
-    RolledBack,
 }
 
 /// Owns a pending collector while `publish_work` may still yield during
@@ -3200,8 +3177,6 @@ impl WorkPublisher {
             fallback_buckets: DashMap::new(),
             fallback_rate_per_sec: FALLBACK_RATE_PER_SEC_DEFAULT,
             fallback_burst: FALLBACK_BURST_DEFAULT,
-            #[cfg(test)]
-            republish_fault: std::sync::Mutex::new(None),
         }
     }
 
@@ -4884,14 +4859,8 @@ impl WorkPublisher {
         reason: &'static str,
         abandoned_attempt_id: Option<&str>,
     ) -> Result<RepublishOutcome, RepublishFailed> {
-        #[cfg(test)]
-        let mut fault = self.republish_fault.lock().unwrap().take();
-        #[cfg(test)]
-        if let Some(fault) = fault.as_mut() {
-            (fault.hook)(self, RepublishStage::Start);
-            if fault.rate_limited {
-                return Ok(RepublishOutcome::RateLimited);
-            }
+        if self.republish_refused_by_test_fault() {
+            return Ok(RepublishOutcome::RateLimited);
         }
         // Take a short lock to: check + flip `republished`, copy out
         // the encoded bytes + the pool subject, bump the attempt
@@ -4944,14 +4913,8 @@ impl WorkPublisher {
             "republishing generate item to pool"
         );
 
-        #[cfg(test)]
-        if let Some(mut fault) = fault {
-            let rewound_to = self.rollback_republish_attempt(request_id, generation);
-            (fault.hook)(self, RepublishStage::RolledBack);
-            return Err(RepublishFailed {
-                error: "republish to pool failed: test".to_string(),
-                rewound_to,
-            });
+        if let Some(failed) = self.republish_failed_by_test_fault(request_id, generation) {
+            return Err(failed);
         }
 
         // Defense-in-depth dedup: stamp a generation-suffixed
@@ -5009,6 +4972,38 @@ impl WorkPublisher {
                 })
             }
         }
+    }
+
+    /// Test seam: true when a test refuses this republish as the fallback
+    /// rate limiter would. Always false outside tests.
+    #[cfg(not(test))]
+    fn republish_refused_by_test_fault(&self) -> bool {
+        false
+    }
+
+    #[cfg(test)]
+    fn republish_refused_by_test_fault(&self) -> bool {
+        tests::republish_fault_at_start(self)
+    }
+
+    /// Test seam: a send failure a test injects once the attempt has begun.
+    /// Always `None` outside tests.
+    #[cfg(not(test))]
+    fn republish_failed_by_test_fault(
+        &self,
+        _request_id: &str,
+        _generation: u64,
+    ) -> Option<RepublishFailed> {
+        None
+    }
+
+    #[cfg(test)]
+    fn republish_failed_by_test_fault(
+        &self,
+        request_id: &str,
+        generation: u64,
+    ) -> Option<RepublishFailed> {
+        tests::republish_fault_after_attempt(self, request_id, generation)
     }
 
     /// The generation the stream was rewound to, if it was.
@@ -7103,7 +7098,7 @@ mod tests {
                 } else {
                     RepublishStage::RolledBack
                 };
-                set_republish_fault(&publisher, rate_limited, move |p, stage| {
+                set_republish_fault(rate_limited, move |p, stage| {
                     if moved && stage == moves_at {
                         move_to_new_attempt(p);
                     }
@@ -7130,7 +7125,7 @@ mod tests {
         let mut rx = republishable_stream(&publisher, Some("att-live"));
         // The first NAK's attempt is in flight when the second NAK arrives.
         let first = move_to_new_attempt(&publisher);
-        set_republish_fault(&publisher, false, move |p, stage| {
+        set_republish_fault(false, move |p, stage| {
             if stage == RepublishStage::Start {
                 // The first NAK's republish fails and rolls back.
                 p.rollback_republish_attempt("req-stream", first);
@@ -7190,15 +7185,64 @@ mod tests {
         rx
     }
 
-    fn set_republish_fault(
-        publisher: &WorkPublisher,
+    /// How the next stream republish on this thread falls short of the
+    /// broker: refused at the start as the fallback rate limiter does, or a
+    /// send that fails once the attempt has begun and is rolled back.
+    struct RepublishFault {
         rate_limited: bool,
-        hook: impl FnMut(&WorkPublisher, RepublishStage) + Send + 'static,
+        /// Runs at each [`RepublishStage`], and may move the stream itself.
+        hook: RepublishHook,
+    }
+
+    type RepublishHook = Box<dyn FnMut(&WorkPublisher, RepublishStage)>;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RepublishStage {
+        Start,
+        RolledBack,
+    }
+
+    thread_local! {
+        static REPUBLISH_FAULT: std::cell::RefCell<Option<RepublishFault>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Arm a fault for the next stream republish on this thread. The tests
+    /// that use it run on a current-thread runtime, so the republish does too.
+    fn set_republish_fault(
+        rate_limited: bool,
+        hook: impl FnMut(&WorkPublisher, RepublishStage) + 'static,
     ) {
-        *publisher.republish_fault.lock().unwrap() = Some(RepublishFault {
+        REPUBLISH_FAULT.set(Some(RepublishFault {
             rate_limited,
             hook: Box::new(hook),
-        });
+        }));
+    }
+
+    pub(super) fn republish_fault_at_start(publisher: &WorkPublisher) -> bool {
+        let Some(mut fault) = REPUBLISH_FAULT.take() else {
+            return false;
+        };
+        (fault.hook)(publisher, RepublishStage::Start);
+        if fault.rate_limited {
+            return true;
+        }
+        REPUBLISH_FAULT.set(Some(fault));
+        false
+    }
+
+    pub(super) fn republish_fault_after_attempt(
+        publisher: &WorkPublisher,
+        request_id: &str,
+        generation: u64,
+    ) -> Option<RepublishFailed> {
+        let mut fault = REPUBLISH_FAULT.take()?;
+        let rewound_to = publisher.rollback_republish_attempt(request_id, generation);
+        (fault.hook)(publisher, RepublishStage::RolledBack);
+        Some(RepublishFailed {
+            error: "republish to pool failed: test".to_string(),
+            rewound_to,
+        })
     }
 
     /// Start a republish attempt on the stream, as a republish in flight does,
