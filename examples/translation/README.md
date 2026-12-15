@@ -134,12 +134,11 @@ if docker run -d --name sie-translation --gpus all -p 8080:8080 \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cuda12-sglang; then
   # Wait up to five minutes for the server; stop early if the container exits.
-  ready() { curl -sfo /dev/null --max-time 5 localhost:8080/readyz; }
+  # An answer counts only if the container is still running after it.
+  running() { [ "$(docker inspect -f '{{.State.Running}}' sie-translation)" = true ]; }
+  ready() { curl -sfo /dev/null --max-time 5 localhost:8080/readyz && running; }
   deadline=$(($(date +%s) + 300))
-  until ready || [ "$(date +%s)" -ge "$deadline" ] ||
-    [ "$(docker inspect -f '{{.State.Running}}' sie-translation)" != true ]; do
-    sleep 2
-  done
+  until ready || [ "$(date +%s)" -ge "$deadline" ] || ! running; do sleep 2; done
   if ready; then
     SIE_BASE_URL=http://localhost:8080 uv run --frozen python run.py
   else
