@@ -1,12 +1,13 @@
 import json
 import shutil
+import time
 import unittest
 from pathlib import Path
 
 from test_classification import ClassificationCase
 
 import score
-from score import folder_revision, load_ocr, ocr_metrics, text_kind
+from score import folder_revision, load_ocr, ocr_metrics, ocr_words, text_kind
 
 FOLDER = Path(__file__).resolve().parent / "ocr-tiny"
 # What org/zero reads off each image: it drops a word of two of them and wraps one in Markdown.
@@ -72,6 +73,18 @@ class MetricsTest(unittest.TestCase):
 
     def test_no_output_reads_no_word(self):
         self.assertEqual(ocr_metrics(["Call Ada."], [""])["word_recall"], 0.0)
+
+    def test_a_table_separator_line_is_markup_and_a_line_with_words_is_not(self):
+        output = "| a | b |\n|---|:--:|\n \t \n- : |\r\n| c - d |"
+        self.assertEqual(ocr_words(output, markup=True), ["a", "b", "c", "-", "d"])
+
+    def test_a_long_run_of_whitespace_before_a_word_is_read_promptly(self):
+        for run in (" " * 4096, "\n" * 50_000):
+            with self.subTest(run=repr(run[:1])):
+                started = time.perf_counter()
+                words = ocr_words(run + "X", markup=True)
+                self.assertLess(time.perf_counter() - started, 1.0)
+                self.assertEqual(words, ["X"])
 
 
 class ReadTest(OcrCase):

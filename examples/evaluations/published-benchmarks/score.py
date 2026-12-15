@@ -96,7 +96,10 @@ IMAGE_FORMATS = {
     ".jpeg": ("jpeg", b"\xff\xd8\xff"),
 }
 # The word rule of examples/ocr-receipts-handwriting: Markdown and HTML around the words do not count against them.
-OCR_MARKUP = (r"<[^>]+>", r"(?m)^\s*[-:| ]+\s*$", r"[|#*_`]|\$+")
+# A table separator line is whitespace around one run of `-`, `:`, `|` and spaces. Its pattern stays within the line
+# and no two of its repeats can take the same character, so a long run of whitespace is read in linear time.
+OCR_SEPARATOR_LINE = r"(?m)^(?:[^\S\n]*[-:|](?: *[-:|])*|[^\S\n ]* )[^\S\n]*$"
+OCR_MARKUP = (r"<[^>]+>", OCR_SEPARATOR_LINE, r"[|#*_`]|\$+")
 OCR_WORD_EDGE = "\"'`()[]{}<>,;:!?"
 QRELS_HEADER = ["query-id", "corpus-id", "score"]
 METRIC_UNIT = "ratio"

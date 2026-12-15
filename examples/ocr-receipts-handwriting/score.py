@@ -71,7 +71,8 @@ def _strip_markup(text: str) -> str:
     import re
 
     text = re.sub(r"<[^>]+>", " ", text)
-    text = re.sub(r"^\s*[-:| ]+\s*$", " ", text, flags=re.MULTILINE)
+    # A table separator line: whitespace around one run of `-`, `:`, `|` and spaces, matched in linear time.
+    text = re.sub(r"^(?:[^\S\n]*[-:|](?: *[-:|])*|[^\S\n ]* )[^\S\n]*$", " ", text, flags=re.MULTILINE)
     return re.sub(r"[|#*_`]|\$+", " ", text)
 
 
