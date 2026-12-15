@@ -148,6 +148,7 @@ from ._shared import (
     build_estimate_envelope,
     build_recommend_body,
     build_responses_body,
+    check_request_path,
     check_version_skew,
     compute_retry_delay,
     continuation_deadline,
@@ -826,7 +827,7 @@ class SIEClient:
             for attempt in range(_LEASE_RENEWAL_MAX_RETRIES):
                 try:
                     response = self._client.post(
-                        f"/v1/pools/{pool_name}/renew",
+                        f"/v1/pools/{quote(pool_name, safe='')}/renew",
                         headers={"Accept": JSON_CONTENT_TYPE},
                     )
                     if response.status_code >= HTTP_CLIENT_ERROR:
@@ -1026,7 +1027,7 @@ class SIEClient:
             for attempt in range(_LEASE_RENEWAL_MAX_RETRIES):
                 try:
                     response = self._client.post(
-                        f"/v1/pools/{pool_name}/renew",
+                        f"/v1/pools/{quote(pool_name, safe='')}/renew",
                         headers={"Accept": JSON_CONTENT_TYPE},
                     )
                     if response.status_code >= HTTP_CLIENT_ERROR:
@@ -1090,7 +1091,7 @@ class SIEClient:
 
         try:
             response = self._client.get(
-                f"/v1/pools/{pool_name}",
+                f"/v1/pools/{quote(pool_name, safe='')}",
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
         except httpx.ConnectError as e:
@@ -1180,7 +1181,7 @@ class SIEClient:
 
         try:
             response = self._client.delete(
-                f"/v1/pools/{pool_name}",
+                f"/v1/pools/{quote(pool_name, safe='')}",
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
         except httpx.ConnectError as e:
@@ -1477,7 +1478,7 @@ class SIEClient:
 
             try:
                 response = self._client.post(
-                    f"/v1/encode/{model}",
+                    check_request_path(f"/v1/encode/{model}"),
                     content=body,
                     headers=headers,
                     timeout=request_timeout,
@@ -1911,7 +1912,7 @@ class SIEClient:
         self._reset_retry_count()
         try:
             response = self._client.get(
-                f"/v1/models/{model}",
+                check_request_path(f"/v1/models/{model}"),
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
         except httpx.ConnectError as e:
@@ -2350,7 +2351,7 @@ class SIEClient:
 
             try:
                 response = self._client.post(
-                    f"/v1/score/{model}",
+                    check_request_path(f"/v1/score/{model}"),
                     content=body,
                     headers=headers,
                     timeout=request_timeout,
@@ -2621,7 +2622,7 @@ class SIEClient:
 
             try:
                 response = self._client.post(
-                    f"/v1/generate/{safe_model}",
+                    check_request_path(f"/v1/generate/{safe_model}"),
                     content=body,
                     headers=headers,
                     timeout=request_timeout,
@@ -3316,7 +3317,7 @@ class SIEClient:
         body = json.dumps(req).encode("utf-8")
         headers = sse_headers(resolved_gpu, pool_name)
         yield from self._stream_sse_chunks(
-            f"/v1/generate/{safe_model}",
+            check_request_path(f"/v1/generate/{safe_model}"),
             body,
             headers,
             model=model,
@@ -3696,7 +3697,7 @@ class SIEClient:
 
             try:
                 response = self._client.post(
-                    f"/v1/extract/{model}",
+                    check_request_path(f"/v1/extract/{model}"),
                     content=body,
                     headers=headers,
                     timeout=request_timeout,
@@ -4165,7 +4166,7 @@ class _SyncFiles(_SyncNamespace):
     def retrieve(self, file_id: str) -> File:
         """Fetch a file's metadata (``GET /v1/files/{id}``)."""
         self._c._reset_retry_count()
-        return self._request_json("GET", f"/v1/files/{file_id}")
+        return self._request_json("GET", f"/v1/files/{quote(file_id, safe='')}")
 
     def list(
         self,
@@ -4217,7 +4218,7 @@ class _SyncFiles(_SyncNamespace):
         self._c._reset_retry_count()
         try:
             response = self._c._client.get(
-                f"/v1/files/{file_id}/content",
+                f"/v1/files/{quote(file_id, safe='')}/content",
                 headers={"Accept": "application/jsonl"},
             )
         except httpx.ConnectError as e:
@@ -4241,7 +4242,7 @@ class _SyncFiles(_SyncNamespace):
     def delete(self, file_id: str) -> FileDeleted:
         """Delete a file (``DELETE /v1/files/{id}``; additive OpenAI-parity surface)."""
         self._c._reset_retry_count()
-        return self._request_json("DELETE", f"/v1/files/{file_id}")
+        return self._request_json("DELETE", f"/v1/files/{quote(file_id, safe='')}")
 
 
 class _SyncBatches(_SyncNamespace):
@@ -4282,7 +4283,7 @@ class _SyncBatches(_SyncNamespace):
     def retrieve(self, batch_id: str) -> Batch:
         """Fetch a batch's status (``GET /v1/batches/{id}``)."""
         self._c._reset_retry_count()
-        return self._request_json("GET", f"/v1/batches/{batch_id}")
+        return self._request_json("GET", f"/v1/batches/{quote(batch_id, safe='')}")
 
     def list(self, *, after: str | None = None, limit: int | None = None) -> Sequence[Batch]:
         """List the org's batches while preserving the historical sequence return."""
@@ -4309,4 +4310,4 @@ class _SyncBatches(_SyncNamespace):
     def cancel(self, batch_id: str) -> Batch:
         """Cancel a batch (``POST /v1/batches/{id}/cancel``; additive OpenAI-parity)."""
         self._c._reset_retry_count()
-        return self._request_json("POST", f"/v1/batches/{batch_id}/cancel")
+        return self._request_json("POST", f"/v1/batches/{quote(batch_id, safe='')}/cancel")

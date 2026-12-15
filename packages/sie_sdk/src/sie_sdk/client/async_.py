@@ -42,7 +42,7 @@ from datetime import datetime, timezone
 from inspect import signature
 from pathlib import Path
 from typing import IO, Any, Literal, cast, overload
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 import aiohttp
 from aiohttp.http_exceptions import LineTooLong
@@ -142,6 +142,7 @@ from ._shared import (
     build_estimate_envelope,
     build_recommend_body,
     build_responses_body,
+    check_request_path,
     check_version_skew,
     compute_retry_delay,
     continuation_deadline,
@@ -517,7 +518,12 @@ class SIEAsyncClient:
         return self._session
 
     def _url(self, path: str) -> str:
-        """The URL a request for ``path`` goes to (see :func:`join_base_url`)."""
+        """The URL a request for ``path`` goes to (see :func:`join_base_url`).
+
+        A relative path must pass :func:`check_request_path`.
+        """
+        if not urlsplit(path).scheme:
+            check_request_path(path)
         return join_base_url(self._base_url, path)
 
     def __del__(self) -> None:
@@ -978,7 +984,7 @@ class SIEAsyncClient:
             for attempt in range(_LEASE_RENEWAL_MAX_RETRIES):
                 try:
                     response = await self._post(
-                        f"/v1/pools/{pool_name}/renew",
+                        f"/v1/pools/{quote(pool_name, safe='')}/renew",
                         headers={"Accept": JSON_CONTENT_TYPE},
                     )
                     if response.status_code >= HTTP_CLIENT_ERROR:
@@ -1219,7 +1225,7 @@ class SIEAsyncClient:
             for attempt in range(_LEASE_RENEWAL_MAX_RETRIES):
                 try:
                     response = await self._post(
-                        f"/v1/pools/{pool_name}/renew",
+                        f"/v1/pools/{quote(pool_name, safe='')}/renew",
                         headers={"Accept": JSON_CONTENT_TYPE},
                     )
                     if response.status_code >= HTTP_CLIENT_ERROR:
@@ -1278,7 +1284,7 @@ class SIEAsyncClient:
 
         try:
             response = await self._get(
-                f"/v1/pools/{pool_name}",
+                f"/v1/pools/{quote(pool_name, safe='')}",
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
         except (aiohttp.ClientError, OSError) as e:
@@ -1364,7 +1370,7 @@ class SIEAsyncClient:
 
         try:
             response = await self._delete(
-                f"/v1/pools/{pool_name}",
+                f"/v1/pools/{quote(pool_name, safe='')}",
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
         except (aiohttp.ClientError, OSError) as e:
@@ -3652,7 +3658,7 @@ class _AsyncFiles(_AsyncNamespace):
     async def retrieve(self, file_id: str) -> File:
         """Async ``files.retrieve`` (``GET /v1/files/{id}``)."""
         self._c._reset_retry_count()
-        return await self._request_json("GET", f"/v1/files/{file_id}")
+        return await self._request_json("GET", f"/v1/files/{quote(file_id, safe='')}")
 
     async def list(
         self,
@@ -3705,7 +3711,7 @@ class _AsyncFiles(_AsyncNamespace):
         self._c._reset_retry_count()
         try:
             response = await self._c._get(
-                f"/v1/files/{file_id}/content",
+                f"/v1/files/{quote(file_id, safe='')}/content",
                 headers={"Accept": "application/jsonl"},
             )
         except _TIMEOUT_ERRORS as e:
@@ -3725,7 +3731,7 @@ class _AsyncFiles(_AsyncNamespace):
     async def delete(self, file_id: str) -> FileDeleted:
         """Async ``files.delete`` (``DELETE /v1/files/{id}``; additive OpenAI-parity)."""
         self._c._reset_retry_count()
-        return await self._request_json("DELETE", f"/v1/files/{file_id}")
+        return await self._request_json("DELETE", f"/v1/files/{quote(file_id, safe='')}")
 
 
 class _AsyncBatches(_AsyncNamespace):
@@ -3753,7 +3759,7 @@ class _AsyncBatches(_AsyncNamespace):
     async def retrieve(self, batch_id: str) -> Batch:
         """Async ``batches.retrieve`` (``GET /v1/batches/{id}``)."""
         self._c._reset_retry_count()
-        return await self._request_json("GET", f"/v1/batches/{batch_id}")
+        return await self._request_json("GET", f"/v1/batches/{quote(batch_id, safe='')}")
 
     async def list(self, *, after: str | None = None, limit: int | None = None) -> Sequence[Batch]:
         """List the org's batches while preserving the historical sequence return."""
@@ -3781,4 +3787,4 @@ class _AsyncBatches(_AsyncNamespace):
     async def cancel(self, batch_id: str) -> Batch:
         """Async ``batches.cancel`` (``POST /v1/batches/{id}/cancel``; additive OpenAI-parity)."""
         self._c._reset_retry_count()
-        return await self._request_json("POST", f"/v1/batches/{batch_id}/cancel")
+        return await self._request_json("POST", f"/v1/batches/{quote(batch_id, safe='')}/cancel")

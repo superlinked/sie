@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import threading
 from collections.abc import Iterator
@@ -14,6 +15,7 @@ import numpy as np
 import pytest
 from sie_sdk import SIEAsyncClient, SIEClient
 from sie_sdk.client._shared import join_base_url, modal_continuation_path
+from sie_sdk.client.errors import SIEError
 
 _MSGPACK = {"Content-Type": "application/msgpack"}
 _JSON = {"Content-Type": "application/json"}
@@ -46,6 +48,9 @@ class _Recorder:
                 self._answer()
 
             def do_POST(self) -> None:
+                self._answer()
+
+            def do_DELETE(self) -> None:
                 self._answer()
 
             def log_message(self, *_args: object) -> None:
@@ -245,3 +250,76 @@ def test_base_url_with_a_query_from_the_environment_is_refused(
     with pytest.raises(ValueError, match="must not have a query") as error:
         client_class()
     _assert_refused_quietly(error)
+
+
+# A file or batch id can come from the server, such as a batch's
+# output_file_id. Each id is sent as one path segment, so it cannot move a
+# request outside the base URL's path.
+_HOSTILE_ID = "../../../tenant-b/v1/files/f"
+_QUOTED_ID = "..%2F..%2F..%2Ftenant-b%2Fv1%2Ffiles%2Ff"
+_ID_CALLS: dict[str, tuple[str, str]] = {
+    "files.retrieve": ("GET", f"/prefix/v1/files/{_QUOTED_ID}"),
+    "files.content": ("GET", f"/prefix/v1/files/{_QUOTED_ID}/content"),
+    "files.delete": ("DELETE", f"/prefix/v1/files/{_QUOTED_ID}"),
+    "batches.retrieve": ("GET", f"/prefix/v1/batches/{_QUOTED_ID}"),
+    "batches.cancel": ("POST", f"/prefix/v1/batches/{_QUOTED_ID}/cancel"),
+    "get_pool": ("GET", f"/prefix/v1/pools/{_QUOTED_ID}"),
+    "delete_pool": ("DELETE", f"/prefix/v1/pools/{_QUOTED_ID}"),
+}
+
+
+def _id_call(client: Any, call: str) -> Any:
+    owner, _, method = call.rpartition(".")
+    target = getattr(client, owner) if owner else client
+    return getattr(target, method)(_HOSTILE_ID)
+
+
+@pytest.mark.parametrize("call", list(_ID_CALLS))
+def test_sync_id_is_one_path_segment(recorder: _Recorder, call: str) -> None:
+    recorder.replies = [(200, b"{}", _JSON)]
+    with SIEClient(f"{recorder.origin}/prefix") as client, contextlib.suppress(SIEError):
+        _id_call(client, call)
+    assert recorder.requests == [_ID_CALLS[call]]
+
+
+@pytest.mark.parametrize("call", list(_ID_CALLS))
+async def test_async_id_is_one_path_segment(recorder: _Recorder, call: str) -> None:
+    recorder.replies = [(200, b"{}", _JSON)]
+    async with SIEAsyncClient(f"{recorder.origin}/prefix") as client:
+        with contextlib.suppress(SIEError):
+            await _id_call(client, call)
+    assert recorder.requests == [_ID_CALLS[call]]
+
+
+# A model name is a path by design, such as "org/name", so it is not quoted.
+# One with an empty, "." or ".." segment, plain or percent-encoded, or a
+# backslash, is refused before anything is sent.
+_HOSTILE_MODELS = ["../../tenant-b/m", "org/../../m", "%2e%2e/%2e%2e/m", "org//m", "org\\..\\m", "m/."]
+_MODEL_CALLS = ["encode", "score", "extract", "get_model"]
+
+
+def _model_call(client: Any, call: str, model: str) -> Any:
+    if call == "encode":
+        return client.encode(model, {"text": "hi"}, wait_for_capacity=False)
+    if call == "score":
+        return client.score(model, {"text": "q"}, [{"text": "hi"}], wait_for_capacity=False)
+    if call == "extract":
+        return client.extract(model, {"text": "hi"}, labels=["person"], wait_for_capacity=False)
+    return client.get_model(model)
+
+
+@pytest.mark.parametrize("call", _MODEL_CALLS)
+@pytest.mark.parametrize("model", _HOSTILE_MODELS)
+def test_sync_model_path_with_a_dot_segment_is_refused(recorder: _Recorder, call: str, model: str) -> None:
+    with SIEClient(f"{recorder.origin}/prefix") as client, pytest.raises(ValueError, match="segment"):
+        _model_call(client, call, model)
+    assert recorder.requests == []
+
+
+@pytest.mark.parametrize("call", _MODEL_CALLS)
+@pytest.mark.parametrize("model", _HOSTILE_MODELS)
+async def test_async_model_path_with_a_dot_segment_is_refused(recorder: _Recorder, call: str, model: str) -> None:
+    async with SIEAsyncClient(f"{recorder.origin}/prefix") as client:
+        with pytest.raises(ValueError, match="segment"):
+            await _model_call(client, call, model)
+    assert recorder.requests == []

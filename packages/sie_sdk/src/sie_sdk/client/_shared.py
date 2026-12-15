@@ -191,6 +191,23 @@ def join_base_url(base_url: str, path: str) -> str:
     return f"{base_url.rstrip('/')}/{path.lstrip('/')}"
 
 
+def check_request_path(path: str) -> str:
+    """``path`` unchanged, or ``ValueError`` if a segment of it could leave the base URL's path.
+
+    A segment that is empty or made only of dots, plain or percent-encoded
+    once, or that holds a backslash, can resolve to a path outside the base
+    URL's own. Each segment is decoded on its own, so an id quoted as one
+    segment (``..%2Fx``) stays one. Request paths built from a model name,
+    which is a path by design, are checked here.
+    """
+    raw = path.partition("?")[0]
+    segments = [unquote(segment) for segment in raw.removeprefix("/").split("/")]
+    if raw not in {"", "/"} and any(not segment.strip(".") or "\\" in segment for segment in segments):
+        msg = "request path has an empty, '.' or '..' segment, or a backslash, and is not sent"
+        raise ValueError(msg)
+    return path
+
+
 def validate_base_url(base_url: str) -> None:
     """Reject a malformed ``base_url`` at construction.
 
