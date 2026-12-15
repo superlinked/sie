@@ -32,8 +32,11 @@ from sie_sdk.client.errors import SIEConnectionError, SIEError
 BASE = "http://gateway.test"
 # Stands in for text a transport error can quote, such as a header value.
 ECHOED = "fake-echoed-secret"
-# A base URL with userinfo and a token query: neither may reach a message.
-CREDENTIALED_BASE = "https://u:p@gateway.test/?token=fake-token-value"
+# A base URL with a token in its userinfo, which may not reach a message.
+CREDENTIALED_BASE = "https://u:p-fake-token-value@gateway.test/"
+# A URL with userinfo and a token query, for the formatter alone: a client
+# refuses a base URL with a query.
+QUERY_URL = "https://u:p@gateway.test/?token=fake-token-value"
 
 _SITES: dict[str, tuple[str, str, Callable[[SIEClient], Any]]] = {
     "pool_on_first_use": ("POST", "/v1/pools", lambda c: c.encode("m", {"text": "hi"})),
@@ -483,7 +486,7 @@ async def test_a_server_version_reaches_the_skew_warning_without_control_charact
 @pytest.mark.parametrize(
     ("base_url", "path", "expected"),
     [
-        (CREDENTIALED_BASE, "/v1/models/m\x1b[2J", "GET https://gateway.test/v1/models/m[2J"),
+        (QUERY_URL, "/v1/models/m\x1b[2J", "GET https://gateway.test/v1/models/m[2J"),
         (BASE, "/v1/files?purpose=batch", "GET http://gateway.test/v1/files"),
         (BASE, "wss://u:p@other.test:8443/v1/ws?token=x", "GET wss://other.test:8443/v1/ws"),
         (BASE, "wss://[::1]:8443/v1/ws#fragment", "GET wss://[::1]:8443/v1/ws"),
@@ -492,7 +495,7 @@ async def test_a_server_version_reaches_the_skew_warning_without_control_charact
     ],
 )
 def test_the_formatter_keeps_only_type_method_origin_and_path(base_url: str, path: str | None, expected: str) -> None:
-    error = ValueError(f"text that names {CREDENTIALED_BASE}")
+    error = ValueError(f"text that names {QUERY_URL}")
     message = transport_failure_message(error, "GET", base_url, path, summary="Failed", hint="Try again.")
     assert message == f"Failed (ValueError) for {expected}. Try again."
 

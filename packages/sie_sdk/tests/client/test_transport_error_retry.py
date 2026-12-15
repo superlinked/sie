@@ -706,7 +706,8 @@ class TestSyncTransportErrorRetryScoreExtract:
 
     # A base_url carrying credentials in userinfo AND a token query param —
     # the log must leak neither. Only the scheme://host:port origin is logged.
-    _CREDENTIALED_BASE_URL = "https://user:s3cr3t-token@gateway.example.test:8443/v1?access_token=querysecret"
+    # A base URL cannot carry a query, so every secret here is in its userinfo.
+    _CREDENTIALED_BASE_URL = "https://access_token:s3cr3t-token-querysecret@gateway.example.test:8443/v1"
 
     @pytest.mark.usefixtures("_no_sleep")
     def test_connect_retry_warning_logs_origin_only(self, caplog: pytest.LogCaptureFixture) -> None:

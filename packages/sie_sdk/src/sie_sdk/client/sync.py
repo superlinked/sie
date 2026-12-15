@@ -338,6 +338,7 @@ class SIEClient:
 
     Args:
         base_url: Base URL of the SIE server (e.g., "http://localhost:8080").
+            A base URL with a query is refused.
             When omitted, the ``SIE_BASE_URL`` environment variable is used;
             without it, SIE Serverless (``https://api.superlinked.com``) is
             used when an API key is available (``api_key`` or ``SIE_API_KEY``).

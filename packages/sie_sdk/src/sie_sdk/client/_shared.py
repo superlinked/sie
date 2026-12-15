@@ -186,7 +186,8 @@ def validate_base_url(base_url: str) -> None:
     A hostless URL such as ``"http:///v1"`` parses with a valid scheme but an
     empty host, which cannot be connected to; reject it here too. A textual or
     out-of-range port (``"http://host:notaport"``, ``"http://host:99999"``)
-    likewise fails here rather than at request time.
+    likewise fails here rather than at request time. A URL with a query is
+    refused too, without showing the query, since neither client can send it.
     """
     shown = url_origin_for_message(base_url)
     msg = (
@@ -203,6 +204,14 @@ def validate_base_url(base_url: str) -> None:
         raise ValueError(msg) from None
     if parts.scheme not in {"http", "https"} or not parts.hostname or _has_at_after_host(parts):
         raise ValueError(msg)
+    # httpx would send the query in place of each request's path, and aiohttp
+    # drops it or refuses the URL, so a token in it would never reach the
+    # server. The message names only the origin.
+    if "?" in base_url:
+        raise ValueError(
+            "base_url must not have a query, which neither client can send, "
+            f"got {f'{shown!r}' if shown else 'a value that is not shown'}"
+        )
 
 
 SIE_BASE_URL_ENV = "SIE_BASE_URL"
