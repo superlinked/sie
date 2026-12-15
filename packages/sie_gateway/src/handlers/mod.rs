@@ -5,9 +5,12 @@ pub mod config_api;
 pub mod decisions;
 pub mod grammar;
 pub mod health;
+pub mod json_body;
 pub mod messages;
 pub mod models;
 pub mod moderations;
+#[cfg(test)]
+mod parse_error_echo_tests;
 pub mod pools;
 pub mod proxy;
 pub mod responses;
