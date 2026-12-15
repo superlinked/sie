@@ -1010,6 +1010,27 @@ class TestAsyncPoolOperations:
         assert await asyncio.wait_for(client.delete_pool("my-pool"), timeout=5) is True
         await client.close()
 
+    # An error while the request is built, here from formatting the GPU spec
+    # for the log, is settled like any other once the slot is reserved.
+    @pytest.mark.asyncio
+    async def test_create_pool_settles_an_error_while_building_the_request(self) -> None:
+        class Unprintable(int):
+            def __repr__(self) -> str:
+                raise ValueError("cannot print")
+
+        client = SIEAsyncClient("http://localhost:8080")
+        client._post = AsyncMock(return_value=_make_json_response({"status": {"state": "active"}}))  # type: ignore
+        gpus = {"l4": Unprintable(1)}
+
+        first = asyncio.create_task(client.create_pool("my-pool", gpus=gpus))
+        second = asyncio.create_task(client.create_pool("my-pool", gpus=gpus))
+        results = await asyncio.wait_for(asyncio.gather(first, second, return_exceptions=True), timeout=5)
+
+        assert all(isinstance(result, ValueError) for result in results)
+        assert "my-pool" not in client._pools
+        client._post.assert_not_awaited()
+        await client.close()
+
     @pytest.mark.asyncio
     async def test_create_pool_cancel_cleans_inflight_entry(self) -> None:
         async def slow_post(*_args: object, **_kwargs: object) -> _AioResponse:

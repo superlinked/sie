@@ -1146,29 +1146,29 @@ class SIEAsyncClient:
 
         assert creation is not None or not reserved_slot
 
-        logger.info(
-            "Creating/updating pool '%s' with gpus=%s, gpu_caps=%s, bundle=%s",
-            safe_label(name),
-            safe_label(str(gpus)),
-            safe_label(str(gpu_caps)),
-            safe_label(str(bundle)),
-        )
-
-        request_body: dict[str, Any] = {"name": name}
-        if gpus is not None:
-            request_body["gpus"] = gpus
-        if gpu_caps is not None:
-            request_body["gpu_caps"] = gpu_caps
-        if queue_pool:
-            request_body["queue_pool"] = queue_pool
-        if bundle:
-            request_body["bundle"] = bundle
-        if minimum_worker_count is not None:
-            request_body["minimum_worker_count"] = minimum_worker_count
-        if pinned_models is not None:
-            request_body["pinned_models"] = pinned_models
-
         try:
+            logger.info(
+                "Creating/updating pool '%s' with gpus=%s, gpu_caps=%s, bundle=%s",
+                safe_label(name),
+                safe_label(str(gpus)),
+                safe_label(str(gpu_caps)),
+                safe_label(str(bundle)),
+            )
+
+            request_body: dict[str, Any] = {"name": name}
+            if gpus is not None:
+                request_body["gpus"] = gpus
+            if gpu_caps is not None:
+                request_body["gpu_caps"] = gpu_caps
+            if queue_pool:
+                request_body["queue_pool"] = queue_pool
+            if bundle:
+                request_body["bundle"] = bundle
+            if minimum_worker_count is not None:
+                request_body["minimum_worker_count"] = minimum_worker_count
+            if pinned_models is not None:
+                request_body["pinned_models"] = pinned_models
+
             try:
                 response = await self._post(
                     "/v1/pools",
