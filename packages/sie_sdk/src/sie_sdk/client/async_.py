@@ -3630,6 +3630,7 @@ class _AsyncJobs(_AsyncNamespace):
         headers = {"Accept": "application/octet-stream"}
         if self._c._base_url_headers and request_under_base_url(self._c._base_url, ref):
             headers.update(self._c._base_url_headers)
+        response = None
         try:
             async with (
                 aiohttp.ClientSession(timeout=timeout) as session,
@@ -3637,11 +3638,14 @@ class _AsyncJobs(_AsyncNamespace):
             ):
                 response = _AioResponse(resp.status, await resp.read(), resp.headers)
         except (aiohttp.InvalidURL, UnicodeError):
-            # A URL the check above let through. Its error quotes the ref.
-            msg = "cannot retrieve a payload-store ref that is not a valid URL"
-            raise RequestError(msg, code="bad_ref", status_code=400) from None
+            # A URL the check above let through. Its error quotes the ref, so
+            # the refusal is raised below, without it as the context.
+            pass
         except (aiohttp.ClientError, OSError, *_TIMEOUT_ERRORS) as e:
             raise SIEConnectionError(transport_failure_message(e, "GET", self._c._base_url, None)) from e
+        if response is None:
+            msg = "cannot retrieve a payload-store ref that is not a valid URL"
+            raise RequestError(msg, code="bad_ref", status_code=400)
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
         return response.content

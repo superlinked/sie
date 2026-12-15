@@ -512,6 +512,7 @@ _INVALID_REFS = [
 def _assert_bad_ref_without_chain(raised: pytest.ExceptionInfo[RequestError]) -> None:
     _assert_bad_ref(raised)
     assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
     assert "fake" not in "".join(traceback.format_exception(raised.value))
 
 
@@ -547,7 +548,8 @@ async def test_async_payload_ref_that_is_not_a_valid_url_is_refused(monkeypatch:
 
 
 # The client's own invalid-URL error is refused the same way, should the
-# check before sending let a URL through.
+# check before sending let a URL through. That error quotes the ref, so it is
+# neither the cause nor the context.
 @pytest.mark.parametrize("ref", _INVALID_REFS[:2])
 def test_sync_invalid_url_error_for_a_ref_is_bad_ref(monkeypatch: pytest.MonkeyPatch, ref: str) -> None:
     monkeypatch.setattr("sie_sdk.client.sync.url_is_not_valid", lambda _url: False)
