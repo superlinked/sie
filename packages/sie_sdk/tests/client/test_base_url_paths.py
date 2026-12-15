@@ -498,6 +498,22 @@ def test_base_url_credentials_with_an_api_key_are_refused(client_class: Any) -> 
     assert error.value.__cause__ is None
 
 
+# Basic auth cannot carry a login with ":", which httpx would send as part
+# of the password and aiohttp refuses at the first request. Both clients
+# refuse it at construction, and the error does not repeat the userinfo.
+@pytest.mark.parametrize("base", ["https://u%3Ax:fake-pw@gateway.test/sie", "https://%3A:fake-pw@gateway.test/sie"])
+@pytest.mark.parametrize("client_class", [SIEClient, SIEAsyncClient])
+def test_base_url_login_with_a_colon_is_refused(client_class: Any, base: str) -> None:
+    with pytest.raises(ValueError, match="login") as error:
+        client_class(base, api_key="")
+    for text in (str(error.value), repr(error.value)):
+        assert "fake" not in text
+        assert "%3A" not in text
+        assert "u:" not in text
+    assert str(error.value).endswith("got 'https://gateway.test'")
+    assert error.value.__cause__ is None
+
+
 # Without an API key, the userinfo is still sent as Basic auth, as before.
 def test_sync_base_url_credentials_are_sent_as_basic_auth(recorder: _Recorder, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("SIE_API_KEY", raising=False)

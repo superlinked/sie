@@ -360,18 +360,23 @@ def validate_base_url(base_url: str) -> None:
 
 
 def validate_base_url_credentials(base_url: str, api_key: str | None) -> None:
-    """Refuse userinfo in ``base_url`` together with an API key.
+    """Refuse userinfo in ``base_url`` together with an API key, or with a ``:`` in its login.
 
     httpx sends the userinfo as Basic auth in place of the key's Bearer
     header, and aiohttp refuses the pair at each request. The message names
     only the origin.
     """
-    if api_key and urlsplit(base_url).username is not None:
-        shown = url_origin_for_message(base_url)
-        raise ValueError(
-            "base_url must not carry credentials when an API key is set, "
-            f"got {f'{shown!r}' if shown else 'a value that is not shown'}"
-        )
+    username = urlsplit(base_url).username
+    if username is None:
+        return
+    shown = url_origin_for_message(base_url)
+    shown = f"{shown!r}" if shown else "a value that is not shown"
+    if api_key:
+        raise ValueError(f"base_url must not carry credentials when an API key is set, got {shown}")
+    # Basic auth ends the login at the first ":". httpx would send the rest as
+    # part of the password, and aiohttp refuses it at the first request.
+    if ":" in unquote(username):
+        raise ValueError(f"base_url userinfo must not have a ':' in its login, got {shown}")
 
 
 SIE_BASE_URL_ENV = "SIE_BASE_URL"
