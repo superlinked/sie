@@ -57,22 +57,56 @@ fn every_field_of_a_full_work_item_is_read_or_listed_as_not_read() {
     );
 }
 
+/// How each field a minimal work item omits reads: the exact value it
+/// defaults to, or `None` for a field written back only when it is set.
+fn minimal_defaults() -> Vec<(&'static str, Option<serde_json::Value>)> {
+    vec![
+        ("admission_pool", Some(serde_json::json!(""))),
+        ("deadline", None),
+        ("fallback_reason", None),
+        ("generate", Some(serde_json::Value::Null)),
+        ("numerical_admission_sha256", None),
+        ("prompt_cache_key", Some(serde_json::Value::Null)),
+        ("routing_key", Some(serde_json::Value::Null)),
+        ("traceparent", Some(serde_json::Value::Null)),
+        ("tracestate", Some(serde_json::Value::Null)),
+    ]
+}
+
 #[test]
 fn a_minimal_work_item_reads_its_fields_and_defaults_the_rest() {
     let minimal = fixture("minimal");
-    let fields = minimal.as_object().expect("an object");
-    for (key, value) in read(&minimal) {
-        match fields.get(&key) {
-            Some(expected) => assert_eq!(&value, expected, "{key} as the sidecar reads it"),
-            None => assert!(
-                matches!(
-                    &value,
-                    serde_json::Value::Null | serde_json::Value::Bool(false)
-                ) || value == "",
-                "{key} is absent from a minimal item, so it reads as its default, not {value}"
-            ),
+    let mut expected = minimal.as_object().expect("an object").clone();
+    for (key, default) in minimal_defaults() {
+        assert!(
+            !expected.contains_key(key),
+            "{key} is in the minimal item, so drop it from minimal_defaults"
+        );
+        if let Some(default) = default {
+            expected.insert(key.to_string(), default);
         }
     }
+    assert_eq!(
+        read(&minimal),
+        expected,
+        "the minimal item as the sidecar reads it"
+    );
+}
+
+#[test]
+fn every_field_a_minimal_work_item_omits_has_an_exact_default() {
+    let full = fixture("full");
+    let minimal = fixture("minimal");
+    let omitted: std::collections::BTreeSet<&str> = full
+        .as_object()
+        .expect("an object")
+        .keys()
+        .map(String::as_str)
+        .filter(|key| minimal.get(*key).is_none() && !not_read(key))
+        .collect();
+    let listed: std::collections::BTreeSet<&str> =
+        minimal_defaults().into_iter().map(|(key, _)| key).collect();
+    assert_eq!(omitted, listed, "the fields minimal_defaults covers");
 }
 
 #[test]
