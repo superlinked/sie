@@ -53,7 +53,7 @@ async fn resolve(model: &str, bundle: Option<&str>) -> (StatusCode, Value) {
         resolve_config(
             State(Arc::clone(&gateway.state)),
             Uri::from_static("/v1/configs/resolve"),
-            Json(request),
+            CappedJson(request),
         )
         .await
         .into_response(),

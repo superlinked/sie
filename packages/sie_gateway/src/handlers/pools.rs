@@ -9,6 +9,7 @@ use std::sync::Arc;
 use tracing::info;
 use utoipa::ToSchema;
 
+use crate::handlers::json_body::CappedJson;
 use crate::handlers::model_suggestions::shown_model;
 use crate::handlers::proxy::resolve_model_spec_with_aliases;
 use crate::http_error::{code as err_code, json_detail};
@@ -118,7 +119,7 @@ fn canonicalize_pinned_models(
 )]
 pub async fn create_pool(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<CreatePoolRequest>,
+    CappedJson(req): CappedJson<CreatePoolRequest>,
 ) -> impl IntoResponse {
     if req.name.is_empty() {
         return (

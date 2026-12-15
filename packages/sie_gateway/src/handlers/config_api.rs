@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map};
 use utoipa::ToSchema;
 
+use crate::handlers::json_body::CappedJson;
 use crate::handlers::model_suggestions::shown_model;
 use crate::handlers::proxy::{
     alias_lora_is_declared, resolve_model_spec_with_aliases, ResolvedModelSpec,
@@ -395,7 +396,7 @@ pub struct ResolveRequest {
 pub async fn resolve_config(
     State(state): State<Arc<AppState>>,
     uri: Uri,
-    Json(req): Json<ResolveRequest>,
+    CappedJson(req): CappedJson<ResolveRequest>,
 ) -> impl IntoResponse {
     // Apply the same job/friendly-alias expansion the inference path uses
     // (proxy.rs ``resolve_model_spec_with_aliases``) so a dry-run with
