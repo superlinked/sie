@@ -2144,3 +2144,44 @@ async def test_async_model_loading_without_waiting_says_why(
     async with SIEAsyncClient(stub.url) as client:
         with pytest.raises(ModelLoadingError, match=_NOT_WAITING):
             await _call_async(client, operation, wait_for_capacity=False, provision_timeout_s=_LADDER_BUDGET_S)
+
+
+# After a capacity wait the final attempt has until one read timeout past the
+# end of the budget. Each test below uses a 20 s budget ended by a
+# model-loading wait, so the final attempt starts at 20 s.
+_SHORT_READ_S = 0.3
+
+
+# The final POST waits for a concurrency slot only until its deadline, 0.3 s
+# after it starts. The slot stays held elsewhere for 2 s.
+@pytest.mark.parametrize("operation", _CONTINUED_OPERATIONS)
+async def test_async_final_post_waits_for_a_slot_only_until_its_deadline(
+    stub: _StubServer, budget_clock: _BudgetClock, operation: str
+) -> None:
+    stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _success(operation)]
+    async with SIEAsyncClient(stub.url, max_concurrency=1, read_timeout_s=_SHORT_READ_S) as client:
+        client._semaphore = _SlowSlot(stub, budget_clock, after=1, hold_s=2.0)  # type: ignore[assignment]
+        started = time.perf_counter()
+        error: SIEError | None = None
+        try:
+            await _call_async(client, operation, provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
+        except SIEError as raised:
+            error = raised
+        waited = time.perf_counter() - started
+    assert type(error) is ProvisioningError
+    assert stub.methods == ["POST"]
+    assert waited < 1.0
+
+
+# A slot that frees with little of the deadline left leaves the final POST
+# only that much time. Here the slot takes 4.9 s of a 5 s read timeout, and
+# the server answers 1 s after the POST arrives.
+async def test_async_final_post_after_a_slot_wait_keeps_to_its_deadline(
+    stub: _StubServer, budget_clock: _BudgetClock
+) -> None:
+    stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], replace(_success("generate"), delay_s=1.0)]
+    async with SIEAsyncClient(stub.url, max_concurrency=1) as client:
+        client._semaphore = _SlowSlot(stub, budget_clock, after=1, clock_s=4.9)  # type: ignore[assignment]
+        with pytest.raises(SIEConnectionError):
+            await _call_async(client, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S, read_timeout_s=5.0)
+    assert stub.methods == ["POST", "POST"]
