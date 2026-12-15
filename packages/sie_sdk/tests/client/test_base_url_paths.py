@@ -163,6 +163,17 @@ def test_join_base_url_refuses_a_control_character(url: str) -> None:
         join_base_url("https://gateway.test/prefix", url)
 
 
+# A surrogate cannot be encoded in a URL. httpx raises UnicodeEncodeError on
+# one and aiohttp's URL parser drops it, so the request would go to another
+# path. It is refused like a control character.
+@pytest.mark.parametrize(
+    "url", ["https://gateway.test/prefix/x\udcff", "/v1/x\ud800", "/v1/x?a=\udfff", "/v1/encode/\ud800"]
+)
+def test_join_base_url_refuses_a_surrogate(url: str) -> None:
+    with pytest.raises(ValueError, match="surrogate"):
+        join_base_url("https://gateway.test/prefix", url)
+
+
 def test_sync_request_keeps_the_base_url_path(recorder: _Recorder) -> None:
     recorder.replies = [_encoded()]
     with SIEClient(f"{recorder.origin}/prefix") as client:
@@ -806,8 +817,11 @@ _CONTROL_MODELS = [
     "m\x7f",
     "m%7F",
 ]
-_HOSTILE_MODELS += ["\t../\t../\t../tenant-b/m", "org/%09../m", *_CONTROL_MODELS]
-_HOSTILE_GENERATE_MODELS += _CONTROL_MODELS
+# A surrogate cannot be sent: httpx raises UnicodeEncodeError on one, and
+# aiohttp's URL parser drops it, which turns "\ud800" into an empty segment.
+_SURROGATE_MODELS = ["\ud800", "m\udcff", "\udfff.."]
+_HOSTILE_MODELS += ["\t../\t../\t../tenant-b/m", "org/%09../m", "org/\udcff", *_CONTROL_MODELS, *_SURROGATE_MODELS]
+_HOSTILE_GENERATE_MODELS += [*_CONTROL_MODELS, *_SURROGATE_MODELS]
 _MODEL_CALLS = ["encode", "score", "extract", "get_model"]
 _GENERATE_CALLS = ["generate", "stream_generate"]
 
@@ -932,6 +946,8 @@ async def test_async_legacy_pool_spec_is_copied_at_construction(recorder: _Recor
         "/v1/x/%0a",
         "/v1/x\x00",
         "/v1/x%7f",
+        "/v1/x\udcff",
+        "/v1/\ud800/y",
     ],
 )
 def test_check_request_path_refuses_a_path_a_proxy_could_move(path: str) -> None:

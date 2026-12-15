@@ -187,11 +187,12 @@ def join_base_url(base_url: str, path: str) -> str:
     ``ValueError``, since the request would carry the client's credentials.
     So is a URL with an ASCII control character, raw anywhere or after one
     percent-decoding in its path: aiohttp's URL parser removes a raw tab, CR
-    or LF, which could leave a dot segment. The async client joins its URLs here, and the sync client lets httpx join
+    or LF, which could leave a dot segment. So is a URL with a surrogate,
+    which no URL can carry: aiohttp's URL parser drops it. The async client joins its URLs here, and the sync client lets httpx join
     them by the same rule.
     """
-    if _has_control_character(path) or _has_control_character(unquote(path.partition("?")[0])):
-        msg = "request URL has a control character and is not sent"
+    if _has_control_character(path) or _has_control_character(unquote(path.partition("?")[0])) or _has_surrogate(path):
+        msg = "request URL has a control character or a surrogate and is not sent"
         raise ValueError(msg)
     parts = urlsplit(path)
     if parts.scheme or parts.netloc:
@@ -208,17 +209,23 @@ def _has_control_character(text: str) -> bool:
     return any(char < " " or char == "\x7f" for char in text)
 
 
+def _has_surrogate(text: str) -> bool:
+    """Whether ``text`` holds a surrogate code point, U+D800 to U+DFFF, which UTF-8 cannot encode."""
+    return any("\ud800" <= char <= "\udfff" for char in text)
+
+
 def _proxy_could_move(path: str) -> bool:
     """Whether a proxy that decodes ``path`` once could read it as a path outside its own.
 
-    That is so for a ``;``, a backslash or an ASCII control character, and for
-    a segment, or a part of one after an encoded slash or backslash, that is
-    empty or made only of dots. A URL parser removes a raw tab, CR or LF, so a
-    control character is refused rather than stripped.
+    That is so for a ``;``, a backslash, an ASCII control character or a
+    surrogate, and for a segment, or a part of one after an encoded slash or
+    backslash, that is empty or made only of dots. A URL parser removes a raw
+    tab, CR or LF and aiohttp's drops a surrogate, so these are refused rather
+    than stripped.
     """
     for segment in path.split("/"):
         decoded = unquote(segment)
-        if ";" in decoded or "\\" in decoded or _has_control_character(decoded):
+        if ";" in decoded or "\\" in decoded or _has_control_character(decoded) or _has_surrogate(decoded):
             return True
         if any(not part.strip(".") for part in decoded.split("/")):
             return True
@@ -236,7 +243,8 @@ def check_request_path(path: str) -> str:
     body = raw.removeprefix("/").removesuffix("/")
     if raw not in {"", "/"} and _proxy_could_move(body):
         msg = (
-            "request path has an empty or dot-only segment, a ';', a backslash or a control character, and is not sent"
+            "request path has an empty or dot-only segment, a ';', a backslash, a control character or a surrogate,"
+            " and is not sent"
         )
         raise ValueError(msg)
     return path
@@ -250,8 +258,8 @@ def model_path(model: str) -> str:
     """
     if "?" in model or "#" in model or _proxy_could_move(model):
         msg = (
-            "model name has an empty or dot-only segment, a ';', '?', '#', a backslash or a control character,"
-            " and is not sent"
+            "model name has an empty or dot-only segment, a ';', '?', '#', a backslash, a control character"
+            " or a surrogate, and is not sent"
         )
         raise ValueError(msg)
     return model
