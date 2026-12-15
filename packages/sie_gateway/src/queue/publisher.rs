@@ -1824,19 +1824,31 @@ fn take_direct_fallback_payloads(
     Some((subject, worker_id, payloads))
 }
 
+/// Why a result for item `idx` would not be stored, checked in store order.
+fn result_item_rejection(
+    collector: &ResultCollector,
+    idx: usize,
+    worker_direct: bool,
+) -> Option<StoreResultOutcome> {
+    if idx >= collector.results.len() {
+        return Some(StoreResultOutcome::OutOfRange);
+    }
+    if worker_direct && collector.direct_fallback_republished_indices.contains(&idx) {
+        return Some(StoreResultOutcome::StaleDirectFallback);
+    }
+    if collector.results[idx].is_some() {
+        return Some(StoreResultOutcome::Duplicate);
+    }
+    None
+}
+
 fn store_result_if_missing(
     collector: &mut ResultCollector,
     result: WorkResult,
 ) -> StoreResultOutcome {
     let idx = result.item_index as usize;
-    if idx >= collector.results.len() {
-        return StoreResultOutcome::OutOfRange;
-    }
-    if result.worker_direct && collector.direct_fallback_republished_indices.contains(&idx) {
-        return StoreResultOutcome::StaleDirectFallback;
-    }
-    if collector.results[idx].is_some() {
-        return StoreResultOutcome::Duplicate;
+    if let Some(rejection) = result_item_rejection(collector, idx, result.worker_direct) {
+        return rejection;
     }
     collector.results[idx] = Some(result);
     collector.delivery.mark_delivered(idx);
@@ -2461,6 +2473,10 @@ enum InboxWork {
     /// that failure has to be ordered against the request's other inbox work.
     ResultDecodeFailure {
         request_id: String,
+        /// The `item_index` and `worker_direct` of a single result, when they
+        /// could be read. `None` for a `result_chunk_v1` envelope or a payload
+        /// that is not valid msgpack.
+        item: Option<(usize, bool)>,
     },
     /// A terminal stream chunk that failed to decode. It fails its stream
     /// unless it came from an attempt the stream has moved past.
@@ -2480,7 +2496,7 @@ impl ShardKeyed for InboxWork {
     fn shard_key(&self) -> &str {
         match self {
             Self::ResultChunk(chunk) => &chunk.request_id,
-            Self::ResultDecodeFailure { request_id } => request_id,
+            Self::ResultDecodeFailure { request_id, .. } => request_id,
             Self::ChunkDecodeFailure { request_id, .. } => request_id,
             Self::Chunk(chunk) => &chunk.request_id,
             Self::Nak(nak) => &nak.request_id,
@@ -2533,6 +2549,7 @@ fn inbox_work_for_payload(payload: &[u8], is_tracked: impl Fn(&str) -> bool) -> 
             );
             return request_id_hint.map(|request_id| InboxWork::ResultDecodeFailure {
                 request_id: request_id.to_string(),
+                item: None,
             });
         }
     };
@@ -2548,6 +2565,7 @@ fn inbox_work_for_payload(payload: &[u8], is_tracked: impl Fn(&str) -> bool) -> 
                 warn!("failed to decode result chunk envelope");
                 request_id_hint.map(|request_id| InboxWork::ResultDecodeFailure {
                     request_id: request_id.to_string(),
+                    item: None,
                 })
             }
         },
@@ -2586,17 +2604,31 @@ fn inbox_work_for_payload(payload: &[u8], is_tracked: impl Fn(&str) -> bool) -> 
         // Anything else (encode/score/extract WorkResults — an array-shaped
         // payload, or a map with an unknown/absent `kind`) flows to the
         // ResultCollector path. A result that fails to decode fails its
-        // request at once instead of leaving it to time out.
-        _ => match rmpv::ext::from_value::<WorkResult>(value) {
-            Ok(result) => Some(InboxWork::Result(Box::new(result))),
-            Err(_) => {
-                telemetry::record_queue_result_decode_failure();
-                warn!("failed to decode inbox result");
-                request_id_hint.map(|request_id| InboxWork::ResultDecodeFailure {
-                    request_id: request_id.to_string(),
-                })
+        // request at once instead of leaving it to time out, unless its item
+        // would not have been stored. Its item is read as the decoder reads
+        // a map: a missing `item_index` is 0, a missing `worker_direct` false.
+        _ => {
+            let item = value.as_map().and_then(|_| {
+                let index = match map_field(&value, "item_index") {
+                    None => 0,
+                    Some(index) => u32::try_from(index.as_u64()?).ok()?,
+                };
+                let worker_direct =
+                    map_field(&value, "worker_direct").and_then(rmpv::Value::as_bool) == Some(true);
+                Some((index as usize, worker_direct))
+            });
+            match rmpv::ext::from_value::<WorkResult>(value) {
+                Ok(result) => Some(InboxWork::Result(Box::new(result))),
+                Err(_) => {
+                    telemetry::record_queue_result_decode_failure();
+                    warn!("failed to decode inbox result");
+                    request_id_hint.map(|request_id| InboxWork::ResultDecodeFailure {
+                        request_id: request_id.to_string(),
+                        item,
+                    })
+                }
             }
-        },
+        }
     }
 }
 
@@ -5308,8 +5340,19 @@ impl WorkPublisher {
     async fn apply_inbox_work(&self, work: InboxWork) {
         match work {
             InboxWork::ResultChunk(chunk) => self.handle_result_chunk(*chunk).await,
-            InboxWork::ResultDecodeFailure { request_id } => {
-                self.fail_result_chunk_request(&request_id).await;
+            InboxWork::ResultDecodeFailure { request_id, item } => {
+                let rejection = item.and_then(|(idx, worker_direct)| {
+                    let entry = self.pending_results.get(&request_id)?;
+                    result_item_rejection(entry.value(), idx, worker_direct)
+                });
+                match rejection {
+                    Some(rejection) => warn!(
+                        request_id = %request_id,
+                        reason = ?rejection,
+                        "ignoring an undecodable result for an item that would not be stored"
+                    ),
+                    None => self.fail_result_chunk_request(&request_id).await,
+                }
             }
             InboxWork::ChunkDecodeFailure {
                 request_id,
@@ -6588,6 +6631,7 @@ mod tests {
             Duration::from_secs(2),
             publisher.apply_inbox_work(InboxWork::ResultDecodeFailure {
                 request_id: "req-bad".to_string(),
+                item: None,
             }),
         )
         .await
@@ -6778,6 +6822,7 @@ mod tests {
             let mut rx = pending_stream(&publisher, current, abandoned);
             let result_failure = InboxWork::ResultDecodeFailure {
                 request_id: "req-stream".to_string(),
+                item: None,
             };
             publisher.apply_inbox_work(result_failure).await;
             if let Some(stale) = stale {
@@ -6866,6 +6911,71 @@ mod tests {
             );
             publisher.pending_streams.remove("req-stream");
         }
+    }
+
+    /// An undecodable single result names its item as the decoder would read
+    /// it: a missing `item_index` is 0 and a missing `worker_direct` is false.
+    /// An unreadable index, or an array-shaped result, names none.
+    #[test]
+    fn an_undecodable_result_names_its_item() {
+        let encode = |value: serde_json::Value| rmp_serde::to_vec_named(&value).unwrap();
+        for (payload, expected) in [
+            (
+                encode(serde_json::json!({"request_id": "req-bad", "item_index": 1,
+                    "worker_direct": true, "success": "not-a-bool"})),
+                Some((1, true)),
+            ),
+            (
+                encode(serde_json::json!({"request_id": "req-bad", "success": "not-a-bool"})),
+                Some((0, false)),
+            ),
+            (
+                encode(serde_json::json!({"request_id": "req-bad", "item_index": "x"})),
+                None,
+            ),
+            (
+                encode(serde_json::json!(["req-bad.1", "req-bad", 1, "not-a-bool"])),
+                None,
+            ),
+        ] {
+            match inbox_work_for_payload(&payload, |_| true) {
+                Some(InboxWork::ResultDecodeFailure { item, .. }) => assert_eq!(item, expected),
+                other => panic!("expected keyed failure work, got {other:?}"),
+            }
+        }
+    }
+
+    /// Undecodable result work is ignored exactly where a decodable result
+    /// would not be stored: an out-of-range item, a worker-direct result for
+    /// an item republished to the pool, or an item already filled. Anywhere
+    /// else it fails the request.
+    #[tokio::test]
+    async fn an_undecodable_result_is_ignored_where_a_decodable_one_would_be() {
+        let publisher = broker_less_publisher().await;
+        let (mut collector, mut rx) = result_collector(3);
+        collector.results[0] = Some(successful_result("req-batch", 0, vec![1]));
+        mark_direct_fallback_republished_indices(&mut collector, [1]);
+        publisher
+            .pending_results
+            .insert("req-batch".to_string(), collector);
+        let failure = |item| InboxWork::ResultDecodeFailure {
+            request_id: "req-batch".to_string(),
+            item: Some(item),
+        };
+        for item in [(3, false), (1, true), (0, false)] {
+            publisher.apply_inbox_work(failure(item)).await;
+            assert!(
+                rx.try_recv().is_err() && publisher.pending_results.contains_key("req-batch"),
+                "{item:?} is ignored"
+            );
+        }
+        publisher.apply_inbox_work(failure((2, false))).await;
+        let results = rx
+            .try_recv()
+            .expect("a live item's failure ends the request");
+        assert!(results
+            .iter()
+            .all(|result| result.error_code.as_deref() == Some("transport_failure")));
     }
 
     #[test]
