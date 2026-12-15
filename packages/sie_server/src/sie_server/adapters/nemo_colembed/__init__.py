@@ -82,6 +82,8 @@ class NemoColEmbedAdapter(BaseAdapter):
         default_preprocessor="charcount",
     )
 
+    half_precision_devices = ("cuda",)
+
     def __init__(
         self,
         model_name_or_path: str | Path,
@@ -316,19 +318,6 @@ class NemoColEmbedAdapter(BaseAdapter):
         except ImportError:
             logger.info("flash_attn not available, using sdpa attention")
             return "sdpa"
-
-    def _resolve_dtype(self) -> torch.dtype:
-        """Resolve dtype based on device and config."""
-        # CPU should use FP32
-        if not self._device or not str(self._device).startswith("cuda"):
-            return torch.float32
-
-        dtype_map = {
-            "float16": torch.float16,
-            "bfloat16": torch.bfloat16,
-            "float32": torch.float32,
-        }
-        return dtype_map.get(self._compute_precision, torch.bfloat16)
 
     def _create_processor(self) -> None:
         """Create preprocessor for image preprocessing.

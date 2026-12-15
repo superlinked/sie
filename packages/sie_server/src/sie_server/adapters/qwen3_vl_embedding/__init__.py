@@ -112,6 +112,8 @@ class Qwen3VLEmbeddingAdapter(BaseAdapter):
         default_preprocessor="image",
     )
 
+    half_precision_devices = ("cuda",)
+
     def __init__(
         self,
         model_name_or_path: str | Path,
@@ -216,16 +218,6 @@ class Qwen3VLEmbeddingAdapter(BaseAdapter):
             )
             raise ValueError(msg)
         return observed_dim
-
-    def _resolve_dtype(self) -> torch.dtype:
-        if not self._device or not str(self._device).startswith("cuda"):
-            return torch.float32
-        dtype_map = {
-            "float16": torch.float16,
-            "bfloat16": torch.bfloat16,
-            "float32": torch.float32,
-        }
-        return dtype_map.get(self._compute_precision, torch.bfloat16)
 
     def _resolve_attn_implementation(self, device: str) -> str | None:
         if not device.startswith("cuda"):

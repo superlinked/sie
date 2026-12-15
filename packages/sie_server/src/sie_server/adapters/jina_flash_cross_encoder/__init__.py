@@ -137,15 +137,6 @@ class JinaFlashCrossEncoderAdapter(FlashBaseAdapter):
         )
         self._tokenizer_max_length = self._max_seq_length
 
-    def _resolve_dtype(self) -> torch.dtype:
-        """Resolve compute dtype."""
-        dtype_map = {
-            "float16": torch.float16,
-            "bfloat16": torch.bfloat16,
-            "float32": torch.float32,
-        }
-        return dtype_map.get(self._compute_precision, torch.bfloat16)
-
     def score(
         self,
         query: Item,

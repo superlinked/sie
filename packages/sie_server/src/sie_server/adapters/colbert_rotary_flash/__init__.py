@@ -212,15 +212,6 @@ class ColBERTRotaryFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
             self._token_dim,
         )
 
-    def _resolve_dtype(self) -> torch.dtype:
-        """Resolve compute dtype (default: bfloat16)."""
-        dtype_map = {
-            "float16": torch.float16,
-            "bfloat16": torch.bfloat16,
-            "float32": torch.float32,
-        }
-        return dtype_map.get(self._compute_precision, torch.bfloat16)
-
     def _resolve_prefix_token_id(self, prefix: str) -> int | None:
         """Resolve a prefix string to a single token ID if possible.
 

@@ -1220,12 +1220,3 @@ class Qwen2FlashCrossEncoderAdapter(FlashBaseAdapter):
             max_tokens=self._graph_tokens,
             name=self._model_name_or_path,
         )
-
-    def _resolve_dtype(self) -> torch.dtype:
-        """Resolve compute dtype."""
-        dtype_map = {
-            "float16": torch.float16,
-            "bfloat16": torch.bfloat16,
-            "float32": torch.float32,
-        }
-        return dtype_map.get(self._compute_precision, torch.bfloat16)

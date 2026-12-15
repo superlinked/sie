@@ -43,6 +43,8 @@ class NLIClassificationFlashAdapter(FlashBaseAdapter):
         unload_fields=("_model", "_tokenizer", "_dtype"),
     )
 
+    half_precision_devices = ("cuda", "mps")
+
     def __init__(
         self,
         model_name_or_path: str | Path,
@@ -150,12 +152,6 @@ class NLIClassificationFlashAdapter(FlashBaseAdapter):
             self._model,
             self._max_length,
         )
-
-    def _resolve_dtype(self) -> torch.dtype:
-        """Resolve compute dtype based on device and precision setting."""
-        if self._device == "cpu":
-            return torch.float32
-        return super()._resolve_dtype()
 
     def _extract_text(self, item: Item) -> str:
         """Extract text from an item."""

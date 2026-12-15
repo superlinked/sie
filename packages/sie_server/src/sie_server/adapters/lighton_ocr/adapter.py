@@ -162,7 +162,7 @@ class LightOnOCRAdapter(ModelAdapter):
         logger.info("LightOnOCR model loaded successfully")
 
     def _resolve_dtype(self, device: str) -> torch.dtype:
-        """Resolve dtype based on device and config."""
+        """Float32 off CUDA. Refuses float16 on CUDA, which gives garbage output, unlike the shared rule."""
         if not device.startswith("cuda"):
             return torch.float32
 

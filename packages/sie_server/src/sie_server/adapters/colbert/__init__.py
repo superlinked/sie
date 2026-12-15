@@ -84,6 +84,9 @@ class ColBERTAdapter(BaseAdapter):
         unload_fields=("_model", "_tokenizer", "_linear", "_actual_token_dim", "_dense_chain", "_muvera"),
     )
 
+    # Not validated for float16 on MPS, unlike bge_m3 and pytorch_embedding.
+    half_precision_devices = ("cuda",)
+
     @staticmethod
     def _coerce_runtime_max_length(raw: Any, ceiling: int) -> int:
         """Return a positive runtime sequence length clamped to ``ceiling``."""
@@ -450,23 +453,6 @@ class ColBERTAdapter(BaseAdapter):
             allow_bias=not self._require_standalone_projection,
             required=self._require_standalone_projection,
         )
-
-    def _resolve_dtype(self) -> torch.dtype:
-        """Resolve compute dtype.
-
-        Off-CUDA (CPU/MPS) ALWAYS uses fp32 for numerical safety — ColBERT is not
-        validated for fp16 on MPS, so unlike ``bge_m3``/``pytorch_embedding`` (which
-        honor an explicit precision off-CUDA for benchmarked models) it ignores
-        ``compute_precision`` off-CUDA. fp16/bf16 are only used on CUDA.
-        """
-        if not self._device or not str(self._device).startswith("cuda"):
-            return torch.float32
-        dtype_map = {
-            "float16": torch.float16,
-            "bfloat16": torch.bfloat16,
-            "float32": torch.float32,
-        }
-        return dtype_map.get(self._compute_precision, torch.float16)
 
     @staticmethod
     def _prefix_token_candidates(prefix: str) -> tuple[str, ...]:

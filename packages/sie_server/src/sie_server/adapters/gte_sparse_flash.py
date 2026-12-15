@@ -66,11 +66,7 @@ class GTESparseFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
         ),
     )
 
-    def _resolve_dtype(self) -> torch.dtype:
-        """Resolve dtype; force float32 on CPU for numerical stability."""
-        if self._device == "cpu":
-            return torch.float32
-        return super()._resolve_dtype()
+    half_precision_devices = ("cuda", "mps")
 
     def __init__(
         self,
