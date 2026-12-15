@@ -3966,12 +3966,11 @@ impl WorkPublisher {
             let score_payload = rmp_serde::to_vec_named(&score_payload_value)
                 .map_err(|e| format!("msgpack encode score payload: {}", e))?;
             let ref_key = format!("{}_score.bin", shared.request_id);
-            // Track before the store write (issue #1471 review): a future dropped
-            // mid-`put` may still have landed the blob, so it must stay eligible
-            // for cleanup.
-            record_offloaded_payload_key(&self.offloaded_payload_keys, shared.request_id, &ref_key);
-            match put_payload_for_plain_queue_key(
+            // Tracked before and after the store write (see `put_tracked_payload`).
+            match put_tracked_payload(
                 self.payload_store.as_ref(),
+                &self.offloaded_payload_keys,
+                shared.request_id,
                 &ref_key,
                 &score_payload,
             )
@@ -4907,18 +4906,11 @@ impl WorkPublisher {
             let item_msgpack = rmp_serde::to_vec_named(&item_value)
                 .map_err(|e| format!("msgpack encode offloaded item: {}", e))?;
             offload_key = format!("{}_{}.bin", shared.request_id, index);
-            // Track the request as offloaded BEFORE the store write: this future
-            // can be dropped mid-`put` when a concurrent sibling publish fails,
-            // yet the object-store write may still have landed.
-            // Recording the id first keeps the blob eligible for cleanup on the
-            // error/timeout unwind (issue #1471 review).
-            record_offloaded_payload_key(
+            // Tracked before and after the store write (see `put_tracked_payload`).
+            match put_tracked_payload(
+                self.payload_store.as_ref(),
                 &self.offloaded_payload_keys,
                 shared.request_id,
-                &offload_key,
-            );
-            match put_payload_for_plain_queue_key(
-                self.payload_store.as_ref(),
                 &offload_key,
                 &item_msgpack,
             )
@@ -5859,6 +5851,28 @@ fn record_offloaded_payload_key(
         .insert(key.to_string());
 }
 
+/// Persist one offloaded payload of `request_id` under `key`, tracked for
+/// cleanup. The key is recorded before the write: the future can be dropped
+/// mid-`put` when a concurrent sibling publish fails, yet the write may still
+/// have landed (issue #1471 review). It is recorded again after a successful
+/// write: a cleanup of the request that ran while the write was in flight (a
+/// malformed sibling result, a timeout) deleted the key and stopped tracking
+/// it, and the blob then landed. Tracked again, it is removed by the periodic
+/// reconcile once the request is no longer pending. For a live request the
+/// second record changes nothing.
+async fn put_tracked_payload(
+    payload_store: &dyn PayloadStore,
+    offloaded: &DashMap<String, BTreeSet<String>>,
+    request_id: &str,
+    key: &str,
+    payload: &[u8],
+) -> Result<String, String> {
+    record_offloaded_payload_key(offloaded, request_id, key);
+    let queue_key = put_payload_for_plain_queue_key(payload_store, key, payload).await?;
+    record_offloaded_payload_key(offloaded, request_id, key);
+    Ok(queue_key)
+}
+
 /// Persist one payload while preserving the queue's plain-key wire contract.
 /// Cloud stores return a canonical full URL for operator visibility, but the
 /// publisher must queue the same safe key that cleanup later deletes.
@@ -6479,6 +6493,74 @@ mod tests {
         assert_eq!(
             attempted.lock().unwrap().clone(),
             vec!["req-bad_0.bin".to_string()]
+        );
+    }
+
+    /// A store whose `put` waits on a gate, so a cleanup can run while the
+    /// write is in flight.
+    struct GatedPutStore {
+        started: tokio::sync::Notify,
+        gate: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl PayloadStore for GatedPutStore {
+        async fn put(&self, _key: &str, _data: &[u8]) -> Result<String, String> {
+            self.started.notify_one();
+            self.gate.notified().await;
+            Ok(String::new())
+        }
+
+        async fn delete(&self, _key: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// A cleanup of the request that runs while a sibling payload's `put` is in
+    /// flight deletes the key and stops tracking it; the blob that `put` then
+    /// lands is tracked again, so the reconcile still removes it.
+    #[tokio::test]
+    async fn a_payload_landing_after_its_requests_cleanup_is_tracked_again() {
+        let store = Arc::new(GatedPutStore {
+            started: tokio::sync::Notify::new(),
+            gate: tokio::sync::Notify::new(),
+        });
+        let offloaded: Arc<DashMap<String, BTreeSet<String>>> = Arc::new(DashMap::new());
+        let put = tokio::spawn({
+            let (store, offloaded) = (Arc::clone(&store), Arc::clone(&offloaded));
+            async move {
+                put_tracked_payload(
+                    store.as_ref(),
+                    &offloaded,
+                    "req-late",
+                    "req-late_1.bin",
+                    b"x",
+                )
+                .await
+            }
+        });
+        store.started.notified().await;
+        cleanup_offloaded_payloads_inner(store.as_ref(), &offloaded, "req-late").await;
+        assert!(
+            offloaded.get("req-late").is_none(),
+            "the cleanup dropped the key"
+        );
+
+        store.gate.notify_one();
+        assert_eq!(
+            put.await.expect("put task"),
+            Ok("req-late_1.bin".to_string())
+        );
+        assert_eq!(
+            offloaded
+                .get("req-late")
+                .map(|keys| keys.iter().cloned().collect::<Vec<_>>()),
+            Some(vec!["req-late_1.bin".to_string()]),
+            "the late blob is tracked again"
+        );
+        assert_eq!(
+            collect_orphaned_offloaded_payload_requests(&offloaded, |_| false),
+            vec!["req-late".to_string()]
         );
     }
 
