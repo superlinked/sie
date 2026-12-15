@@ -130,11 +130,20 @@ from `SIE_API_KEY` and never printed.
 Hy-MT2 runs on the GPU generation image:
 
 ```sh
-docker run -d --gpus all -p 8080:8080 \
+docker run -d --name sie-translation --gpus all -p 8080:8080 \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cuda12-sglang
-until curl -sfo /dev/null localhost:8080/readyz; do sleep 2; done
-SIE_BASE_URL=http://localhost:8080 uv run --frozen python run.py
+# Wait up to five minutes for the server; stop early if the container exits.
+for _ in $(seq 150); do
+  curl -sfo /dev/null localhost:8080/readyz && break
+  [ "$(docker inspect -f '{{.State.Running}}' sie-translation)" = true ] || break
+  sleep 2
+done
+if curl -sfo /dev/null localhost:8080/readyz; then
+  SIE_BASE_URL=http://localhost:8080 uv run --frozen python run.py
+else
+  docker logs --tail 50 sie-translation
+fi
 ```
 
 SIE's [model config](../../packages/sie_server/models/tencent__Hy-MT2-1.8B.yaml)
