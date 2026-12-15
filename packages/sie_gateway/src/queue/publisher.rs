@@ -2706,6 +2706,14 @@ fn queue_cleanup(
     None
 }
 
+/// The deepest nesting the request-id peek walks, the outer map or array
+/// included. Every inbox envelope puts `request_id` among its first fields,
+/// after scalars, so this is far more than any of them needs and well inside
+/// the full decoder's limit of 1024. A payload nested deeper before
+/// `request_id` reads as having no id.
+const REQUEST_ID_PEEK_MAX_DEPTH: usize = 64;
+const _: () = assert!(REQUEST_ID_PEEK_MAX_DEPTH <= 1024);
+
 /// Fast-path extraction of `request_id` from raw msgpack bytes.
 /// Returns None on any parse failure (caller falls back to full deserialization).
 fn extract_request_id_fast(payload: &[u8]) -> Option<&str> {
@@ -2720,7 +2728,7 @@ fn extract_request_id_fast(payload: &[u8]) -> Option<&str> {
         // work_item_id, request_id, item_index, ...
         Marker::FixArray(n) if n >= 2 => {
             // Marker byte consumed 1 byte
-            let data = skip_msgpack_value(&payload[1..])?;
+            let data = skip_msgpack_value(&payload[1..], REQUEST_ID_PEEK_MAX_DEPTH - 1)?;
             let (request_id, _) = read_str_from_slice(data).ok()?;
             Some(request_id)
         }
@@ -2733,7 +2741,7 @@ fn extract_request_id_fast(payload: &[u8]) -> Option<&str> {
             if len < 2 {
                 return None;
             }
-            let data = skip_msgpack_value(&payload[3..])?;
+            let data = skip_msgpack_value(&payload[3..], REQUEST_ID_PEEK_MAX_DEPTH - 1)?;
             let (request_id, _) = read_str_from_slice(data).ok()?;
             Some(request_id)
         }
@@ -2746,7 +2754,7 @@ fn extract_request_id_fast(payload: &[u8]) -> Option<&str> {
             if len < 2 {
                 return None;
             }
-            let data = skip_msgpack_value(&payload[5..])?;
+            let data = skip_msgpack_value(&payload[5..], REQUEST_ID_PEEK_MAX_DEPTH - 1)?;
             let (request_id, _) = read_str_from_slice(data).ok()?;
             Some(request_id)
         }
@@ -2784,19 +2792,22 @@ fn scan_map_for_request_id(mut data: &[u8], num_entries: u32) -> Option<&str> {
         }
 
         // Skip the value
-        data = skip_msgpack_value(data)?;
+        data = skip_msgpack_value(data, REQUEST_ID_PEEK_MAX_DEPTH - 1)?;
     }
     None
 }
 
 /// Skip one msgpack value in the byte slice, returning the remaining bytes.
-fn skip_msgpack_value(data: &[u8]) -> Option<&[u8]> {
+/// `depth` is how many levels of maps and arrays the value may open, itself
+/// included; a value nested deeper reads as unskippable.
+fn skip_msgpack_value(data: &[u8], depth: usize) -> Option<&[u8]> {
     if data.is_empty() {
         return None;
     }
 
     let marker = rmp::decode::read_marker(&mut &data[..]).ok()?;
     let rest = &data[1..]; // after marker byte
+    let inner = depth.checked_sub(1);
 
     match marker {
         Marker::Null | Marker::True | Marker::False => Some(rest),
@@ -2847,64 +2858,70 @@ fn skip_msgpack_value(data: &[u8]) -> Option<&[u8]> {
         }
 
         Marker::FixArray(n) => {
+            let inner = inner?;
             let mut d = rest;
             for _ in 0..n {
-                d = skip_msgpack_value(d)?;
+                d = skip_msgpack_value(d, inner)?;
             }
             Some(d)
         }
         Marker::Array16 => {
+            let inner = inner?;
             if rest.len() < 2 {
                 return None;
             }
             let n = u16::from_be_bytes([rest[0], rest[1]]) as u32;
             let mut d = &rest[2..];
             for _ in 0..n {
-                d = skip_msgpack_value(d)?;
+                d = skip_msgpack_value(d, inner)?;
             }
             Some(d)
         }
         Marker::Array32 => {
+            let inner = inner?;
             if rest.len() < 4 {
                 return None;
             }
             let n = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
             let mut d = &rest[4..];
             for _ in 0..n {
-                d = skip_msgpack_value(d)?;
+                d = skip_msgpack_value(d, inner)?;
             }
             Some(d)
         }
 
         Marker::FixMap(n) => {
+            let inner = inner?;
             let mut d = rest;
             for _ in 0..n {
-                d = skip_msgpack_value(d)?;
-                d = skip_msgpack_value(d)?;
+                d = skip_msgpack_value(d, inner)?;
+                d = skip_msgpack_value(d, inner)?;
             }
             Some(d)
         }
         Marker::Map16 => {
+            let inner = inner?;
             if rest.len() < 2 {
                 return None;
             }
             let n = u16::from_be_bytes([rest[0], rest[1]]) as u32;
             let mut d = &rest[2..];
             for _ in 0..n {
-                d = skip_msgpack_value(d)?;
-                d = skip_msgpack_value(d)?;
+                d = skip_msgpack_value(d, inner)?;
+                d = skip_msgpack_value(d, inner)?;
             }
             Some(d)
         }
         Marker::Map32 => {
+            let inner = inner?;
             if rest.len() < 4 {
                 return None;
             }
             let n = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
             let mut d = &rest[4..];
             for _ in 0..n {
-                d = skip_msgpack_value(d)?;
-                d = skip_msgpack_value(d)?;
+                d = skip_msgpack_value(d, inner)?;
+                d = skip_msgpack_value(d, inner)?;
             }
             Some(d)
         }
@@ -9715,6 +9732,41 @@ mod tests {
         assert_eq!(extract_request_id_fast(&[]), None);
     }
 
+    /// The peek counts nesting as the decoder does, the outer map or array
+    /// included, and reads a payload nested deeper than it allows before
+    /// `request_id` as having no id, without recursing that deep. The full
+    /// decoder (`rmp_serde`) allows 1024 levels.
+    #[test]
+    fn test_extract_request_id_fast_bounds_its_recursion_depth() {
+        fn nested(head: &[u8], levels: usize, tail: &[u8]) -> Vec<u8> {
+            let mut bytes = head.to_vec();
+            bytes.extend(std::iter::repeat_n(0x91, levels));
+            bytes.push(0xc0);
+            bytes.extend_from_slice(tail);
+            bytes
+        }
+        fn map(levels: usize) -> Vec<u8> {
+            nested(b"\x82\xa6nested", levels, b"\xaarequest_id\xa8req-deep")
+        }
+        fn array(levels: usize) -> Vec<u8> {
+            nested(b"\x92", levels, b"\xa8req-deep")
+        }
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                for payload in [map as fn(usize) -> Vec<u8>, array] {
+                    let within = payload(REQUEST_ID_PEEK_MAX_DEPTH - 1);
+                    assert_eq!(extract_request_id_fast(&within), Some("req-deep"));
+                    for levels in [REQUEST_ID_PEEK_MAX_DEPTH, 1025, 1_000_000] {
+                        assert_eq!(extract_request_id_fast(&payload(levels)), None);
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     #[test]
     fn test_extract_request_id_fast_invalid_payload() {
         // 0xff is a negative fixint (-1), not an array/map — returns None
@@ -9785,17 +9837,17 @@ mod tests {
     fn test_skip_msgpack_value_integers() {
         // Positive fixint (0x00..0x7f): single byte
         let data = [0x05, 0xAA]; // fixint 5, then 0xAA
-        let rest = skip_msgpack_value(&data).unwrap();
+        let rest = skip_msgpack_value(&data, REQUEST_ID_PEEK_MAX_DEPTH).unwrap();
         assert_eq!(rest, &[0xAA]);
 
         // Negative fixint (0xe0..0xff): single byte
         let data = [0xe0, 0xBB]; // fixint -32, then 0xBB
-        let rest = skip_msgpack_value(&data).unwrap();
+        let rest = skip_msgpack_value(&data, REQUEST_ID_PEEK_MAX_DEPTH).unwrap();
         assert_eq!(rest, &[0xBB]);
 
         // u16: marker + 2 bytes
         let data = [0xcd, 0x01, 0x00, 0xCC]; // u16(256), then 0xCC
-        let rest = skip_msgpack_value(&data).unwrap();
+        let rest = skip_msgpack_value(&data, REQUEST_ID_PEEK_MAX_DEPTH).unwrap();
         assert_eq!(rest, &[0xCC]);
     }
 
@@ -9803,7 +9855,7 @@ mod tests {
     fn test_skip_msgpack_value_strings() {
         // fixstr "hi" (length 2)
         let data = [0xa2, b'h', b'i', 0xFF];
-        let rest = skip_msgpack_value(&data).unwrap();
+        let rest = skip_msgpack_value(&data, REQUEST_ID_PEEK_MAX_DEPTH).unwrap();
         assert_eq!(rest, &[0xFF]);
     }
 
@@ -9811,17 +9863,17 @@ mod tests {
     fn test_skip_msgpack_value_nil_and_bools() {
         // nil
         let data = [0xc0, 0x01];
-        let rest = skip_msgpack_value(&data).unwrap();
+        let rest = skip_msgpack_value(&data, REQUEST_ID_PEEK_MAX_DEPTH).unwrap();
         assert_eq!(rest, &[0x01]);
 
         // true
         let data = [0xc3, 0x02];
-        let rest = skip_msgpack_value(&data).unwrap();
+        let rest = skip_msgpack_value(&data, REQUEST_ID_PEEK_MAX_DEPTH).unwrap();
         assert_eq!(rest, &[0x02]);
 
         // false
         let data = [0xc2, 0x03];
-        let rest = skip_msgpack_value(&data).unwrap();
+        let rest = skip_msgpack_value(&data, REQUEST_ID_PEEK_MAX_DEPTH).unwrap();
         assert_eq!(rest, &[0x03]);
     }
 
