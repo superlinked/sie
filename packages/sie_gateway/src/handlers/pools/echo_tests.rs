@@ -53,3 +53,33 @@ async fn an_unknown_pool_is_repeated_up_to_64_characters() {
         assert_eq!(body, not_found(&"a".repeat(64)), "{route:?}");
     }
 }
+
+/// The refusal of the pool name `name` at creation.
+async fn invalid_name(name: &str) -> String {
+    let gateway = TestGateway::new(&[LOCAL_ENCODE_MODEL]).await;
+    match gateway
+        .state
+        .pool_manager
+        .create_pool(name, HashMap::new(), None, None, 0, Vec::new())
+        .await
+    {
+        Ok(_) => panic!("{name} was accepted as a pool name"),
+        Err(error) => error.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn an_invalid_pool_name_is_repeated_whole_when_short() {
+    assert!(invalid_name("bad name").await.contains("'bad name'"));
+}
+
+#[tokio::test]
+async fn an_invalid_pool_name_is_cut_at_64_characters() {
+    for unit in ["p", "é"] {
+        let message = invalid_name(&unit.repeat(200)).await;
+        assert!(
+            message.contains(&format!("'{}'", unit.repeat(64))),
+            "{message}"
+        );
+    }
+}

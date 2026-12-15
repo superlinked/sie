@@ -166,6 +166,9 @@ impl std::fmt::Display for InvalidMachineProfileError {
 
 impl std::error::Error for InvalidMachineProfileError {}
 
+/// The most characters of a caller's pool name a refusal repeats.
+const MAX_ECHO_CHARS: usize = 64;
+
 #[derive(Debug)]
 pub struct InvalidPoolNameError {
     pub name: String,
@@ -176,7 +179,7 @@ impl std::fmt::Display for InvalidPoolNameError {
         write!(
             f,
             "Invalid pool name '{}': only [A-Za-z0-9_-] are allowed (max 128 chars)",
-            self.name
+            self.name.chars().take(MAX_ECHO_CHARS).collect::<String>()
         )
     }
 }

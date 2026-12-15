@@ -4702,7 +4702,8 @@ fn validate_native_generate_pre_admission(
                             StatusCode::BAD_REQUEST,
                             Json(json_openai_error(
                                 format!(
-                                    "unknown lora_adapter '{requested_lora}' for model '{display_model}'"
+                                    "unknown lora_adapter '{}' for model '{display_model}'",
+                                    shown_model(requested_lora)
                                 ),
                                 oai_type::INVALID_REQUEST,
                                 Some("lora_adapter"),
@@ -7487,7 +7488,8 @@ fn chat_params_from_json(body: &serde_json::Value) -> ChatParamsResult {
                         other => {
                             return bad(
                                 &format!(
-                                    "messages[{idx}].content[{pi}]: unsupported content part type '{other}'"
+                                    "messages[{idx}].content[{pi}]: unsupported content part type '{}'",
+                                    shown_model(other)
                                 ),
                                 Some(&format!("messages[{idx}].content[{pi}].type")),
                                 oai_code::UNSUPPORTED_FIELD,
@@ -8056,6 +8058,7 @@ fn chat_params_from_json(body: &serde_json::Value) -> ChatParamsResult {
             };
             for key in opts_obj.keys() {
                 if key != "include_usage" {
+                    let key = shown_model(key);
                     return bad(
                         &format!("'stream_options.{key}' is not supported by this endpoint"),
                         Some(&format!("stream_options.{key}")),
@@ -8269,7 +8272,7 @@ fn chat_params_from_json(body: &serde_json::Value) -> ChatParamsResult {
     ];
     for key in obj.keys() {
         if !ACCEPTED.contains(&key.as_str()) {
-            return unsupported(key);
+            return unsupported(&shown_model(key));
         }
     }
 
@@ -9903,7 +9906,10 @@ async fn proxy_chat_inner(
                     return (
                         StatusCode::BAD_REQUEST,
                         Json(json_openai_error(
-                            format!("unknown lora_adapter '{req_lora}' for model '{model_name}'"),
+                            format!(
+                                "unknown lora_adapter '{}' for model '{model_name}'",
+                                shown_model(req_lora)
+                            ),
                             oai_type::INVALID_REQUEST,
                             Some("lora_adapter"),
                             oai_code::UNKNOWN_LORA_ADAPTER,
@@ -10427,6 +10433,7 @@ fn completions_params_from_json(body: &serde_json::Value) -> CompletionsParamsRe
             };
             for key in opts_obj.keys() {
                 if key != "include_usage" {
+                    let key = shown_model(key);
                     return bad(
                         &format!("'stream_options.{key}' is not supported by this endpoint"),
                         Some(&format!("stream_options.{key}")),
@@ -10605,9 +10612,10 @@ fn completions_params_from_json(body: &serde_json::Value) -> CompletionsParamsRe
     ];
     for key in obj.keys() {
         if !ACCEPTED.contains(&key.as_str()) {
+            let key = shown_model(key);
             return bad(
                 &format!("'{key}' is not supported by this endpoint"),
-                Some(key),
+                Some(&key),
                 oai_code::UNSUPPORTED_FIELD,
             );
         }
@@ -11479,6 +11487,15 @@ pub(crate) fn validate_lora_for_profile(
 /// select a LoRA; a model it does not return is not checked.
 /// The 400 `endpoint` answers when `options` select a LoRA adapter that
 /// `model` does not declare.
+/// `value` as a refusal repeats it: JSON, with a string cut to its first 64
+/// characters.
+fn shown_value(value: &Value) -> String {
+    match value.as_str() {
+        Some(text) => Value::String(shown_model(text)).to_string(),
+        None => shown_model(&value.to_string()),
+    }
+}
+
 pub(crate) fn undeclared_lora_refusal(
     state: &AppState,
     endpoint: &str,
@@ -11496,7 +11513,8 @@ pub(crate) fn undeclared_lora_refusal(
         oai_code::UNKNOWN_LORA_ADAPTER,
         Some(key),
         format!(
-            "'{key}' must name a LoRA adapter that model '{display_model}' declares; {value} is not one of them."
+            "'{key}' must name a LoRA adapter that model '{display_model}' declares; {} is not one of them.",
+            shown_value(&value)
         ),
     ))
 }
@@ -13727,7 +13745,10 @@ fn normalize_rerank_options(value: Option<&Value>) -> Result<Map<String, Value>,
         .keys()
         .find(|key| !ALLOWED_OPTIONS.contains(&key.as_str()))
     {
-        return Err(format!("options field '{unknown}' is not supported"));
+        return Err(format!(
+            "options field '{}' is not supported",
+            shown_model(unknown)
+        ));
     }
     if let Some(profile) = options.get("profile").filter(|value| !value.is_null()) {
         profile
@@ -13783,7 +13804,7 @@ fn normalize_rerank_request(
         .keys()
         .find(|key| !allowed_fields.contains(&key.as_str()))
     {
-        return Err(format!("field '{unknown}' is not supported"));
+        return Err(format!("field '{}' is not supported", shown_model(unknown)));
     }
     if version == RerankCompatibilityVersion::V2 {
         for field in ["max_tokens_per_doc", "priority"] {
@@ -14227,3 +14248,6 @@ mod unary_outcome_tests;
 mod invalid_input_status_tests;
 #[cfg(test)]
 mod refusal_echo_tests;
+
+#[cfg(test)]
+mod field_echo_tests;

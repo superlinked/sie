@@ -24,6 +24,7 @@ use crate::http_error::{
 };
 use crate::server::AppState;
 
+use super::model_suggestions::shown_model;
 use super::proxy::{
     invalid_remote_header_response, is_valid_compat_model_id, proxy_request,
     translate_inner_compat_error_with_param, CompatibilityRoute,
@@ -168,8 +169,9 @@ fn parse_speech_request(body: &[u8]) -> Result<SpeechRequest, SpeechError> {
         .into_iter()
         .find(|name| !SUPPORTED_FIELDS.contains(&name.as_str()))
     {
+        let name = shown_model(name);
         return Err(SpeechError::unsupported(
-            name,
+            &name,
             format!(
                 "unsupported field '{name}'; supported fields are model, input, voice, response_format and speed"
             ),
@@ -1146,3 +1148,6 @@ profiles:
         assert_eq!(gateway.dispatcher.dispatched().len(), 1);
     }
 }
+
+#[cfg(test)]
+mod echo_tests;

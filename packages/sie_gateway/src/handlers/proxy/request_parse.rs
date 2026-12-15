@@ -1099,9 +1099,9 @@ pub(super) fn generate_params_from_json(
                 return Err((
                     StatusCode::BAD_REQUEST,
                     Json(json_openai_error(
-                        format!("'{key}' is not supported by this endpoint"),
+                        format!("'{}' is not supported by this endpoint", shown_model(key)),
                         oai_type::INVALID_REQUEST,
-                        Some(key.as_str()),
+                        Some(shown_model(key).as_str()),
                         oai_code::UNSUPPORTED_FIELD,
                     )),
                 )
@@ -1535,9 +1535,9 @@ pub(super) fn generate_params_from_rmpv(
             return Err((
                 StatusCode::BAD_REQUEST,
                 Json(json_openai_error(
-                    format!("'{key}' is not supported by this endpoint"),
+                    format!("'{}' is not supported by this endpoint", shown_model(key)),
                     oai_type::INVALID_REQUEST,
-                    Some(key),
+                    Some(shown_model(key).as_str()),
                     oai_code::UNSUPPORTED_FIELD,
                 )),
             )
@@ -1926,7 +1926,7 @@ fn validate_generate_options_map(
     ];
     for key in options.keys() {
         if !ACCEPTED.contains(&key.as_str()) {
-            let field = format!("options.{key}");
+            let field = format!("options.{}", shown_model(key));
             return Err(sampler_bad_request(
                 format!("'{field}' is not supported by this endpoint"),
                 &field,
@@ -1954,7 +1954,7 @@ fn validate_generate_options_map(
             "min_new_tokens",
         ];
         for (key, value) in sampling {
-            let field = format!("options.default_sampling.{key}");
+            let field = format!("options.default_sampling.{}", shown_model(key));
             if !SAMPLERS.contains(&key.as_str()) {
                 return Err(sampler_bad_request(
                     format!("'{field}' is not supported"),
@@ -2055,7 +2055,8 @@ fn parse_generate_options_field(
         Some(serde_json::Value::String(profile)) => {
             return Err(sampler_bad_request(
                 format!(
-                    "non-default options.profile '{profile}' cannot select a routed model variant; use the 'model:profile' identity"
+                    "non-default options.profile '{}' cannot select a routed model variant; use the 'model:profile' identity",
+                    shown_model(&profile)
                 ),
                 "options.profile",
                 oai_code::INVALID_REQUEST,
@@ -2165,7 +2166,7 @@ fn parse_native_generate_images(
             .keys()
             .find(|key| !matches!(key.as_str(), "data" | "format"))
         {
-            let unknown_param = format!("{param}.{unknown}");
+            let unknown_param = format!("{param}.{}", shown_model(unknown));
             return Err(sampler_bad_request(
                 format!("'{unknown_param}' is not supported"),
                 &unknown_param,
@@ -2255,3 +2256,6 @@ pub(super) fn native_generate_image_input_allowed(
 ) -> bool {
     !params.is_some_and(generate_params_have_images) || model_supports_vision_generation
 }
+
+#[cfg(test)]
+mod echo_tests;
