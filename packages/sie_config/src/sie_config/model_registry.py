@@ -1577,6 +1577,7 @@ class ModelRegistry:
     def add_model_config(
         self,
         config: dict,
+        check_full_config: Callable[[dict], None] | None = None,
     ) -> tuple[list[str], list[str], list[str]]:
         """Add a model config at runtime (from Config API or NATS notification).
 
@@ -1585,6 +1586,9 @@ class ModelRegistry:
 
         Args:
             config: Parsed model config dict with sie_id, profiles, etc.
+            check_full_config: Called, under the registry lock, with the
+                merged model when the append adds a profile or a top-level
+                field; an exception it raises leaves the registry unchanged.
 
         Returns:
             Tuple of (created_profiles, skipped_profiles, affected_bundles).
@@ -1619,10 +1623,12 @@ class ModelRegistry:
             for pname in created_profiles:
                 new_profile_configs[pname] = _canonical_profile_dict(profiles[pname])
 
-            new_full_config, _grows = self._appended_full_config_locked(config, created_profiles)
+            new_full_config, grows = self._appended_full_config_locked(config, created_profiles)
             merged_profiles_full: dict = new_full_config["profiles"]
 
             validate_routing_config(new_full_config)
+            if check_full_config is not None and grows:
+                check_full_config(new_full_config)
 
             new_adapter_modules_set = _adapter_modules_for_profiles(merged_profiles_full)
             route_adapter_modules = _base_route_adapter_modules(merged_profiles_full)

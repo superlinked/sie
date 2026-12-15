@@ -1235,6 +1235,8 @@ def test_a_long_key_is_written_in_explicit_form() -> None:
         ("[1, !!float abc]", 16),
         # Whitespace before the zeros passes the digit guard; int() then refuses more than 4,300 digits.
         pytest.param('!!int " ' + "0" * 5_000 + '1"', 12, id="space_and_5000_zeros"),
+        # A base-60 part's leading zeros pass the digit guard; int() then refuses more than 4,300 digits.
+        pytest.param('!!int "1:' + "0" * 5_000 + '1"', 12, id="base_60_part_of_5000_zeros"),
     ],
 )
 @pytest.mark.parametrize("method", ["POST", "PUT", "PUT alias"])
@@ -1466,6 +1468,29 @@ def test_an_append_to_a_filesystem_model_counts_the_profiles_the_registry_keeps(
     assert client.app.state.config_store.list_models() == []
     assert client.app.state.config_store.read_epoch() == 0
     assert client.app.state.model_registry.get_full_config("org/model")["profiles"].keys() == {"default"}
+
+
+def test_the_registry_checks_the_appended_model_again_as_it_takes_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check before the write and the registry's merge read the registry at two moments.
+
+    The registry checks the model again under its own lock, whatever changed it in between.
+    """
+    client = _client(tmp_path)
+    client.app.state.config_store = None
+    registry = client.app.state.model_registry
+    runtime = "        s: &s " + "x" * 20_000 + "\n        big: [" + ", ".join(["*s"] * 179) + "]"
+    first = _model_yaml("org/model", "0.5").replace("        temperature: 0.5", runtime)
+    second = _model_yaml("org/model", "x" * 700_000).replace("  default:", "  second:")
+    assert client.post("/v1/configs/models", content=first).status_code == 201
+    monkeypatch.setattr(registry, "appended_full_config", lambda config, created_profiles: None)
+
+    response = client.post("/v1/configs/models", content=second)
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["details"][0]["field"] == "profiles"
+    assert registry.get_full_config("org/model")["profiles"].keys() == {"default"}
 
 
 def test_an_unchanged_replay_to_a_model_already_past_the_cap_is_accepted(tmp_path: Path) -> None:

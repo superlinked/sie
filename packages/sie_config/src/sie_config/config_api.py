@@ -1151,8 +1151,13 @@ async def add_model(request: Request) -> Response:
             #    succeed. If it does raise (e.g. OOM, bug), the on-disk
             #    YAML is still the source of truth and will be picked up
             #    by the next `reload()` or service restart.
+            # The registry checks the model again under its own lock, so the
+            # cap holds even if something changed the registry since the
+            # check above.
             try:
-                applied_created, applied_skipped, applied_affected = model_registry.add_model_config(config)
+                applied_created, applied_skipped, applied_affected = model_registry.add_model_config(
+                    config, check_full_config=_reject_past_stored_caps
+                )
             except ValueError as e:  # pragma: no cover -- defense in depth
                 raise HTTPException(
                     status_code=422,
