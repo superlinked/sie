@@ -389,6 +389,13 @@ def _model_yaml(sie_id: str, runtime_value: str) -> str:
     )
 
 
+@pytest.fixture(autouse=True)
+def _no_auth_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Requests here carry no token, so an auth token or production env in the environment would answer 401 or 403."""
+    for name in ("SIE_ADMIN_TOKEN", "SIE_CONFIG_READ_TOKEN", "SIE_AUTH_TOKEN", "SIE_ENV", "SIE_DEPLOYMENT_ENV"):
+        monkeypatch.delenv(name, raising=False)
+
+
 def _client(tmp_path: Path, filesystem_models: dict[str, str] | None = None) -> TestClient:
     bundles_dir = tmp_path / "bundles"
     models_dir = tmp_path / "models"
@@ -954,6 +961,11 @@ _RUNTIME_N = "profiles.default.adapter_options.runtime.n"
         ("        n: 1" + ":1" * 100, None, "An integer of more than 64 base-60 parts is out of range"),
         ("        n: 1" + ":1" * 100_000, None, "An integer of more than 64 base-60 parts is out of range"),
         ('        n: !!int "1:' + "9" * 65 + '"', None, "An integer of more than 64 digits is out of range"),
+        (
+            '        n: !!int "1:' + "\uff10" * 10 + "9" * 65 + '"',
+            None,
+            "An integer of more than 64 digits is out of range",
+        ),
     ],
     ids=[
         "u64_plus_one",
@@ -966,6 +978,7 @@ _RUNTIME_N = "profiles.default.adapter_options.runtime.n"
         "base_60",
         "base_60_of_100000_parts",
         "base_60_part_of_65_digits",
+        "base_60_part_of_65_digits_after_fullwidth_zeros",
     ],
 )
 @pytest.mark.parametrize("method", ["POST", "PUT"])
@@ -1024,6 +1037,11 @@ def test_write_answers_400_for_a_sequence_or_mapping_tagged_int(tmp_path: Path, 
         # int() reads a sign before a part's zeros: 1 * 60 + 1 and 1 * 60 - 1.
         '!!int "1:+' + "0" * 64 + '1"',
         '!!int "1:-' + "0" * 64 + '1"',
+        # int() reads any Unicode decimal digit, so fullwidth and Arabic-Indic
+        # zeros pad as ASCII ones do: 1, 1 * 60 + 1 and 1 * 60 + 1.
+        '!!int "' + "\uff10" * 64 + '1"',
+        '!!int "1:' + "\uff10" * 64 + '1"',
+        '!!int "1:' + "\u0660" * 64 + '1"',
     ],
 )
 @pytest.mark.parametrize("method", ["POST", "PUT"])
@@ -1384,21 +1402,21 @@ def test_resolve_caps_its_body_at_16_kib(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "body",
+    ("body", "error"),
     [
-        b"[]",
-        b"1",
-        b"null",
-        b'"org/model"',
-        b'{"model":1}',
-        b'{"model":["org/model"]}',
-        b'{"model":"org/model","bundle":1}',
+        (b"[]", "parse_error"),
+        (b"1", "parse_error"),
+        (b"null", "parse_error"),
+        (b'"org/model"', "parse_error"),
+        (b'{"model":1}', "invalid_model_spec"),
+        (b'{"model":["org/model"]}', "invalid_model_spec"),
+        (b'{"model":"org/model","bundle":1}', "invalid_model_spec"),
     ],
 )
-def test_resolve_answers_400_for_a_body_of_the_wrong_shape(tmp_path: Path, body: bytes) -> None:
+def test_resolve_answers_400_for_a_body_of_the_wrong_shape(tmp_path: Path, body: bytes, error: str) -> None:
     client = _client(tmp_path, {"org__model": _model_yaml("org/model", "0.5")})
 
     response = client.post("/v1/configs/resolve", content=body)
 
     assert response.status_code == 400
-    assert response.json()["detail"]["error"] in {"parse_error", "invalid_model_spec"}
+    assert response.json()["detail"]["error"] == error

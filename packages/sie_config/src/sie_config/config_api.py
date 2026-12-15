@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import time
+import unicodedata
 from collections import OrderedDict
 from datetime import UTC, datetime
 from typing import Any
@@ -492,6 +493,14 @@ def _yaml_refusal(node: yaml.Node, message: str) -> HTTPException:
     )
 
 
+def _significant_digits(digits: str) -> int:
+    """The length of ``digits`` after its leading zeros, counting any Unicode decimal zero as one."""
+    for index, char in enumerate(digits):
+        if unicodedata.decimal(char, None) != 0:
+            return len(digits) - index
+    return 0
+
+
 class _RequestLoader(yaml.SafeLoader):
     """SafeLoader for request bodies that refuses, with 422, YAML that grows while it loads.
 
@@ -527,14 +536,15 @@ class _RequestLoader(yaml.SafeLoader):
         # leading zeros as octal, hex or binary, which convert in linear time,
         # and int() skips whitespace before them. A base-60 integer converts
         # each part alone, so each part's digits are counted after its own
-        # sign and leading zeros, and the parts are bounded too.
+        # sign and leading zeros, and the parts are bounded too. int() reads
+        # any Unicode decimal digit, so a leading zero is any digit worth 0.
         digits = "".join(str(self.construct_scalar(node)).replace("_", "").split()).lstrip("+-")
         if digits[:2] in ("0b", "0x"):
             digits = digits[2:]
         parts = digits.split(":")
         if len(parts) > _MAX_INT_DIGITS:
             raise _yaml_refusal(node, f"An integer of more than {_MAX_INT_DIGITS} base-60 parts is out of range")
-        if any(len(part.lstrip("+-").lstrip("0")) > _MAX_INT_DIGITS for part in parts):
+        if any(_significant_digits(part.lstrip("+-")) > _MAX_INT_DIGITS for part in parts):
             raise _yaml_refusal(node, f"An integer of more than {_MAX_INT_DIGITS} digits is out of range")
         return super().construct_yaml_int(node)
 
