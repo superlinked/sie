@@ -1119,6 +1119,44 @@ class TestAsyncPoolOperations:
         assert "my-pool" not in client._pools
         await client.close()
 
+    # A delete_pool that waited on a creation removes only that creation's
+    # entry. A creation that begins as the first one fails keeps its own,
+    # and starts its lease renewal once its request succeeds.
+    @pytest.mark.asyncio
+    async def test_delete_pool_leaves_a_creation_begun_after_its_wait(self) -> None:
+        first_release = asyncio.Event()
+        second_release = asyncio.Event()
+        later: list[asyncio.Task[None]] = []
+
+        async def post(*_args: object, **_kwargs: object) -> _AioResponse:
+            if not later:
+                await first_release.wait()
+                later.append(asyncio.create_task(client.create_pool("my-pool", gpus={"l4": 1})))
+                raise ValueError("bad spec")
+            await second_release.wait()
+            return _make_json_response({"status": {"state": "active"}})
+
+        client = SIEAsyncClient("http://localhost:8080")
+        client._post = post  # type: ignore
+        client._delete = AsyncMock(return_value=_make_json_response({}))  # type: ignore
+
+        creating = asyncio.create_task(client.create_pool("my-pool", gpus={"l4": 1}))
+        await asyncio.sleep(0)
+        deleting = asyncio.create_task(client.delete_pool("my-pool"))
+        await asyncio.sleep(0)
+        first_release.set()
+
+        assert await asyncio.wait_for(deleting, timeout=5) is True
+        with pytest.raises(ValueError, match="bad spec"):
+            await asyncio.wait_for(creating, timeout=5)
+        client._delete.assert_awaited_once()
+        assert isinstance(client._pools.get("my-pool"), _PoolCreationInFlight)
+
+        second_release.set()
+        await asyncio.wait_for(later[0], timeout=5)
+        assert isinstance(client._pools["my-pool"], asyncio.Task)
+        await client.close()
+
     @pytest.mark.asyncio
     async def test_create_pool_cancel_cleans_inflight_entry(self) -> None:
         async def slow_post(*_args: object, **_kwargs: object) -> _AioResponse:

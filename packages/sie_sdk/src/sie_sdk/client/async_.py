@@ -210,6 +210,8 @@ logger = logging.getLogger(__name__)
 class _PoolCreationInFlight:
     def __init__(self, future: asyncio.Future[None]) -> None:
         self.future = future
+        # The lease renewal task that replaces this entry once the pool exists.
+        self.renewal: asyncio.Task[None] | None = None
 
 
 _PoolTaskEntry = asyncio.Task[None] | _PoolCreationInFlight
@@ -1225,6 +1227,7 @@ class SIEAsyncClient:
                     name=f"pool-lease-{pool_name}",
                 )
                 self._pools[pool_name] = task
+                creation.renewal = task
             else:
                 return
         logger.debug("Started lease renewal task for pool '%s'", safe_label(pool_name))
@@ -1374,8 +1377,16 @@ class SIEAsyncClient:
                     raise
             except Exception:  # noqa: BLE001, S110 - a creation's own failure, of any type, does not stop the delete
                 pass
+            # Only the entry of the creation waited on is removed: the
+            # creation itself or the renewal task it started. A creation that
+            # began once that one settled keeps its entry.
             async with self._pools_lock:
-                entry = self._pools.pop(pool_name, None)
+                current_entry = self._pools.get(pool_name)
+                if current_entry is not None and (current_entry is entry or current_entry is entry.renewal):
+                    self._pools.pop(pool_name)
+                    entry = current_entry
+                else:
+                    entry = None
 
         if isinstance(entry, asyncio.Task):
             entry.cancel()
