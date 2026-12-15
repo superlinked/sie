@@ -79,6 +79,7 @@ _MAX_EXPANDED_CONFIG_SIZE = 4_194_304
 _MAX_CONFIG_DEPTH = 64
 # The most digits an integer from -(2**63) to 2**64 - 1 has in any base YAML
 # reads, after its sign, ``0b`` or ``0x`` and leading zeros: 64 binary digits.
+# It also bounds the parts of a base-60 integer and the digits of each part.
 _MAX_INT_DIGITS = 64
 _MAX_ALIASES = 1024
 
@@ -524,11 +525,16 @@ class _RequestLoader(yaml.SafeLoader):
     def construct_yaml_int(self, node: yaml.ScalarNode) -> int:
         # construct_scalar refuses a sequence or mapping tagged !!int. YAML reads
         # leading zeros as octal, hex or binary, which convert in linear time,
-        # and int() skips whitespace before them.
+        # and int() skips whitespace before them. A base-60 integer converts
+        # each part alone, so each part's digits are counted after its own
+        # leading zeros, and the parts are bounded too.
         digits = "".join(str(self.construct_scalar(node)).replace("_", "").split()).lstrip("+-")
         if digits[:2] in ("0b", "0x"):
             digits = digits[2:]
-        if len(digits.lstrip("0")) > _MAX_INT_DIGITS:
+        parts = digits.split(":")
+        if len(parts) > _MAX_INT_DIGITS:
+            raise _yaml_refusal(node, f"An integer of more than {_MAX_INT_DIGITS} base-60 parts is out of range")
+        if any(len(part.lstrip("0")) > _MAX_INT_DIGITS for part in parts):
             raise _yaml_refusal(node, f"An integer of more than {_MAX_INT_DIGITS} digits is out of range")
         return super().construct_yaml_int(node)
 
@@ -1063,11 +1069,17 @@ async def add_model(request: Request) -> Response:
             if not config_store:
                 # Without a store the registry merges the append, and export
                 # writes the model it holds.
-                # It keeps the model's fields and profiles and adds the ones it lacks.
+                # It keeps the model's fields and profiles and adds the ones it
+                # lacks. A replay that adds nothing leaves the model as it is,
+                # even one already past the cap, so only growth is checked.
                 existing_full = model_registry.get_full_config(model_id)
                 if existing_full:
-                    profiles = {**config.get("profiles", {}), **existing_full.get("profiles", {})}
-                    _reject_merged_past_expansion_cap({**config, **existing_full, "profiles": profiles})
+                    profiles = existing_full.get("profiles", {})
+                    if any(key not in existing_full for key in config if key != "profiles") or any(
+                        name not in profiles for name in config.get("profiles", {})
+                    ):
+                        merged_profiles = {**config.get("profiles", {}), **profiles}
+                        _reject_merged_past_expansion_cap({**config, **existing_full, "profiles": merged_profiles})
             try:
                 applied_created, applied_skipped, applied_affected = model_registry.add_model_config(config)
             except ValueError as e:  # pragma: no cover -- defense in depth

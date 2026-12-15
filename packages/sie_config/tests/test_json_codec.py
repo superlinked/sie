@@ -951,7 +951,9 @@ _RUNTIME_N = "profiles.default.adapter_options.runtime.n"
         ),
         ("        n: 0x" + "f" * 4_000, None, "An integer of more than 64 digits is out of range"),
         ("        n: " + "1" * 4_301, None, "An integer of more than 64 digits is out of range"),
-        ("        n: 1" + ":1" * 100, None, "An integer of more than 64 digits is out of range"),
+        ("        n: 1" + ":1" * 100, None, "An integer of more than 64 base-60 parts is out of range"),
+        ("        n: 1" + ":1" * 100_000, None, "An integer of more than 64 base-60 parts is out of range"),
+        ('        n: !!int "1:' + "9" * 65 + '"', None, "An integer of more than 64 digits is out of range"),
     ],
     ids=[
         "u64_plus_one",
@@ -962,6 +964,8 @@ _RUNTIME_N = "profiles.default.adapter_options.runtime.n"
         "hex_past_the_str_digit_limit",
         "decimal_past_the_int_digit_limit",
         "base_60",
+        "base_60_of_100000_parts",
+        "base_60_part_of_65_digits",
     ],
 )
 @pytest.mark.parametrize("method", ["POST", "PUT"])
@@ -1014,6 +1018,9 @@ def test_write_answers_400_for_a_sequence_or_mapping_tagged_int(tmp_path: Path, 
         # Whitespace before the zeros: YAML reads these as decimal 1.
         '!!int " ' + "0" * 64 + '1"',
         '!!int "+ ' + "0" * 64 + '1"',
+        # Base 60 converts each part alone, so padded parts load: 1 * 60 + 1.
+        '!!int "1:' + "0" * 64 + '1"',
+        '!!int "1:' + ":".join(["0" * 64 + "1"] * 10) + '"',
     ],
 )
 @pytest.mark.parametrize("method", ["POST", "PUT"])
@@ -1164,6 +1171,30 @@ def test_write_answers_400_for_yaml_nested_too_deeply_to_load(tmp_path: Path, me
 
     assert response.status_code == 400, response.text
     assert response.json()["detail"] == {"error": "parse_error", "message": "Invalid YAML: nested too deeply to load"}
+
+
+def test_an_unchanged_replay_to_a_model_already_past_the_cap_is_accepted(tmp_path: Path) -> None:
+    """A filesystem model may pass the expansion cap; a replay that changes nothing is skipped as before."""
+    runtime = "        s: &s " + "x" * 20_000 + "\n        big: [" + ", ".join(["*s"] * 249) + "]"
+    big = _model_yaml("org/model", "0.5").replace("        temperature: 0.5", runtime)
+    small = _model_yaml("org/model", "0.5").replace("  default:", "  small:").removeprefix("sie_id: org/model\n")
+    client = _client(tmp_path, {"org__model": big + small.removeprefix("profiles:\n")})
+    client.app.state.config_store = None
+    replay = "sie_id: org/model\n" + small
+    growth = replay.replace("  small:", "  third:")
+
+    replayed = client.post("/v1/configs/models", content=replay)
+    grown = client.post("/v1/configs/models", content=growth)
+    with_metadata = client.post("/v1/configs/models", content="hf_id: org/model\n" + replay)
+
+    assert replayed.status_code == 200, replayed.text
+    assert replayed.json()["existing_profiles_skipped"] == ["small"]
+    for refused in (grown, with_metadata):
+        assert refused.status_code == 422, refused.text
+        assert "once its aliases are written out" in refused.json()["detail"]["details"][0]["message"]
+    full = client.app.state.model_registry.get_full_config("org/model")
+    assert full["profiles"].keys() == {"default", "small"}
+    assert "hf_id" not in full
 
 
 @pytest.mark.parametrize("store", [True, False], ids=["config_store", "no_config_store"])
