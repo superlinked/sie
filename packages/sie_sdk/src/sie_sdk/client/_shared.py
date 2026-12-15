@@ -126,6 +126,21 @@ def safe_label(value: str) -> str:
     return _CONTROL_CHARACTERS.sub("", value)
 
 
+SERVER_TEXT_LIMIT = 2048
+
+
+def server_text(value: object) -> str:
+    """``value`` from a server as text for an exception message.
+
+    Control characters are removed, as by ``safe_label``, and text longer
+    than ``SERVER_TEXT_LIMIT`` characters is cut there and marked.
+    """
+    text = safe_label(str(value))
+    if len(text) <= SERVER_TEXT_LIMIT:
+        return text
+    return f"{text[:SERVER_TEXT_LIMIT]}... [{len(text) - SERVER_TEXT_LIMIT} more characters]"
+
+
 def url_origin_for_message(url: str) -> str:
     """Only the ``scheme://host[:port]`` of ``url``, or ``""`` if it has no host.
 
@@ -1771,18 +1786,19 @@ def pool_error_message(response: _HttpResponse) -> str:
 
     That is ``detail`` when it is a string, as FastAPI sends it, or its
     ``message`` when it is an object. Any other JSON body is shown whole, and
-    a body that is not JSON, or nested too deeply to decode, as text.
+    a body that is not JSON, or nested too deeply to decode, as text. The
+    message is cleaned and capped by ``server_text``.
     """
     try:
         data = response.json()
     except (ValueError, RecursionError):
-        return response.text
+        return server_text(response.text)
     detail = data.get("detail") if isinstance(data, dict) else None
     if isinstance(detail, str):
-        return detail
+        return server_text(detail)
     if isinstance(detail, dict) and "message" in detail:
-        return str(detail["message"])
-    return str(data)
+        return server_text(detail["message"])
+    return server_text(data)
 
 
 def pool_reply(response: _HttpResponse) -> dict[str, Any] | None:
@@ -1981,6 +1997,7 @@ def handle_error(response: _HttpResponse) -> NoReturn:
     except (ValueError, KeyError, TypeError, UnpackException):
         # Fall back to raw text
         message = response.text or message
+    message = server_text(message)
 
     header_code = _header_value(response.headers, SIE_ERROR_CODE_HEADER)
     if isinstance(header_code, str) and header_code:

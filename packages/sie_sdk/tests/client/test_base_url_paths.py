@@ -20,7 +20,13 @@ import msgpack
 import numpy as np
 import pytest
 from sie_sdk import SIEAsyncClient, SIEClient
-from sie_sdk.client._shared import check_request_path, join_base_url, modal_continuation_path, request_under_base_url
+from sie_sdk.client._shared import (
+    SERVER_TEXT_LIMIT,
+    check_request_path,
+    join_base_url,
+    modal_continuation_path,
+    request_under_base_url,
+)
 from sie_sdk.client.errors import PoolError, SIEError
 
 _MSGPACK = {"Content-Type": "application/msgpack"}
@@ -1084,6 +1090,43 @@ async def test_async_pool_error_reply_nested_too_deeply_raises_pool_error(record
     recorder.replies = [(400, _DEEP_JSON, _JSON)]
     with pytest.raises(PoolError, match=rf"^Failed to {_POOL_VERBS[operation]} pool 'p': \[\[\["):
         await asyncio.wait_for(_async_pool_call(recorder.origin, operation), timeout=5)
+
+
+# Server text in a pool error is cleaned and capped like any other.
+_POOL_LONG_ERRORS = [
+    pytest.param(json.dumps({"detail": "a\r\nb" + "x" * 5000}).encode(), "abxxx", id="detail"),
+    pytest.param(_DEEP_JSON, "[[[", id="deep"),
+]
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+@pytest.mark.parametrize("operation", list(_POOL_VERBS))
+@pytest.mark.parametrize(("body", "start"), _POOL_LONG_ERRORS)
+def test_sync_pool_error_text_is_cleaned_and_capped(
+    recorder: _Recorder, operation: str, body: bytes, start: str
+) -> None:
+    recorder.replies = [(400, body, _JSON)]
+    with pytest.raises(PoolError) as error:
+        _sync_pool_call(recorder.origin, operation)
+    prefix = f"Failed to {_POOL_VERBS[operation]} pool 'p': "
+    assert str(error.value).startswith(prefix + start)
+    assert "more characters]" in str(error.value)
+    assert len(str(error.value)) < len(prefix) + SERVER_TEXT_LIMIT + 40
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+@pytest.mark.parametrize("operation", list(_POOL_VERBS))
+@pytest.mark.parametrize(("body", "start"), _POOL_LONG_ERRORS)
+async def test_async_pool_error_text_is_cleaned_and_capped(
+    recorder: _Recorder, operation: str, body: bytes, start: str
+) -> None:
+    recorder.replies = [(400, body, _JSON)]
+    with pytest.raises(PoolError) as error:
+        await asyncio.wait_for(_async_pool_call(recorder.origin, operation), timeout=5)
+    prefix = f"Failed to {_POOL_VERBS[operation]} pool 'p': "
+    assert str(error.value).startswith(prefix + start)
+    assert "more characters]" in str(error.value)
+    assert len(str(error.value)) < len(prefix) + SERVER_TEXT_LIMIT + 40
 
 
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")

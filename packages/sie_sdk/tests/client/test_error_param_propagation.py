@@ -3,8 +3,10 @@ from __future__ import annotations
 import time
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 from sie_sdk.client._shared import (
+    SERVER_TEXT_LIMIT,
     handle_error,
     next_stream_retry_delay,
     raise_if_estimate_unroutable,
@@ -20,6 +22,7 @@ from sie_sdk.client.errors import (
     ModelLoadFailedError,
     ProvisioningError,
     RateLimitError,
+    RequestError,
     ResourceExhaustedError,
     ServerError,
     SpendLimitError,
@@ -163,3 +166,29 @@ def test_sse_chunk_error_tolerates_missing_retry_after_s() -> None:
         None,
         None,
     )
+
+
+# Server text in an error message has its control characters removed and is
+# capped, whether it is the error object's message, the error string, the
+# detail or the raw body.
+_LONG_FORGED = "a\r\nforged\x1b[31m" + "x" * 5000
+
+
+@pytest.mark.parametrize(
+    ("response", "error_type"),
+    [
+        (httpx.Response(400, json={"error": {"message": _LONG_FORGED}}), RequestError),
+        (httpx.Response(400, json={"error": _LONG_FORGED}), RequestError),
+        (httpx.Response(400, json={"detail": _LONG_FORGED}), RequestError),
+        (httpx.Response(400, json={"detail": {"message": _LONG_FORGED}}), RequestError),
+        (httpx.Response(500, text=_LONG_FORGED), ServerError),
+    ],
+)
+def test_handle_error_cleans_and_caps_server_text(response: httpx.Response, error_type: type[Exception]) -> None:
+    with pytest.raises(error_type) as error:
+        handle_error(response)
+    message = str(error.value)
+    assert message.startswith("aforged[31mxxx")
+    assert not any(char in message for char in "\r\n\x1b")
+    assert message.endswith(f"... [{len(_LONG_FORGED) - 3 - SERVER_TEXT_LIMIT} more characters]")
+    assert len(message) < SERVER_TEXT_LIMIT + 40
