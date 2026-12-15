@@ -519,6 +519,33 @@ async def test_async_base_url_credentials_are_sent_as_basic_auth(
     assert recorder.authorizations == [f"Basic {base64.b64encode(b'u:s3cret').decode()}"]
 
 
+# Both clients encode the userinfo's Basic auth as UTF-8, as httpx does, so a
+# login or password outside ASCII is sent the same way by either.
+_UTF8_USERINFO = [("u%C3%A9:p", "u\u00e9:p"), ("u:p%E2%82%AC", "u:p\u20ac")]
+
+
+@pytest.mark.parametrize(("userinfo", "decoded"), _UTF8_USERINFO)
+def test_sync_base_url_userinfo_is_sent_as_utf8(
+    recorder: _Recorder, monkeypatch: pytest.MonkeyPatch, userinfo: str, decoded: str
+) -> None:
+    monkeypatch.delenv("SIE_API_KEY", raising=False)
+    recorder.replies = [_encoded()]
+    with SIEClient(recorder.origin.replace("://", f"://{userinfo}@") + "/prefix") as client:
+        client.encode("m", {"text": "hi"}, wait_for_capacity=False)
+    assert recorder.authorizations == [f"Basic {base64.b64encode(decoded.encode()).decode()}"]
+
+
+@pytest.mark.parametrize(("userinfo", "decoded"), _UTF8_USERINFO)
+async def test_async_base_url_userinfo_is_sent_as_utf8(
+    recorder: _Recorder, monkeypatch: pytest.MonkeyPatch, userinfo: str, decoded: str
+) -> None:
+    monkeypatch.delenv("SIE_API_KEY", raising=False)
+    recorder.replies = [_encoded()]
+    async with SIEAsyncClient(recorder.origin.replace("://", f"://{userinfo}@") + "/prefix") as client:
+        await client.encode("m", {"text": "hi"}, wait_for_capacity=False)
+    assert recorder.authorizations == [f"Basic {base64.b64encode(decoded.encode()).decode()}"]
+
+
 # The async client keeps the userinfo out of each request URL, so an error
 # that quotes the URL, or one it causes, cannot carry it.
 @pytest.mark.parametrize(

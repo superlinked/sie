@@ -527,7 +527,8 @@ class SIEAsyncClient:
             # :meth:`_url` instead.
             self._session = aiohttp.ClientSession(
                 connector=connector,
-                auth=aiohttp.BasicAuth(*self._base_url_auth) if self._base_url_auth else None,
+                # UTF-8, as httpx encodes the sync client's Basic auth.
+                auth=aiohttp.BasicAuth(*self._base_url_auth, encoding="utf-8") if self._base_url_auth else None,
                 timeout=aiohttp.ClientTimeout(total=self._timeout, sock_connect=self._connect_timeout),
                 headers=self._headers,
             )
