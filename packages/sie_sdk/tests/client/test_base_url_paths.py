@@ -20,8 +20,15 @@ import msgpack
 import numpy as np
 import pytest
 from sie_sdk import SIEAsyncClient, SIEClient
-from sie_sdk.client._shared import check_request_path, join_base_url, modal_continuation_path, request_under_base_url
-from sie_sdk.client.errors import PoolError, SIEError
+from sie_sdk.client._shared import (
+    SERVER_TEXT_LIMIT,
+    check_request_path,
+    join_base_url,
+    modal_continuation_path,
+    request_under_base_url,
+)
+from sie_sdk.client.errors import PoolError, RequestError, ServerError, SIEConnectionError, SIEError
+from websockets.asyncio.server import serve
 
 _MSGPACK = {"Content-Type": "application/msgpack"}
 _JSON = {"Content-Type": "application/json"}
@@ -1076,7 +1083,9 @@ async def test_async_legacy_pool_spec_is_copied_at_construction(recorder: _Recor
 # raises PoolError, and one whose status is not an object only lacks a state.
 _POOL_VERBS = {"create": "create", "legacy": "create", "get": "get", "delete": "delete"}
 _POOL_ERROR_REPLIES = [(403, b'{"detail": "x"}', "x"), (409, b"[]", "[]")]
-_POOL_REPLIES_NOT_AN_OBJECT = [b"null", b"[]", b"not json"]
+# JSON nested too deeply to decode raises RecursionError, not ValueError.
+_DEEP_JSON = b"[" * 100_000 + b"]" * 100_000
+_POOL_REPLIES_NOT_AN_OBJECT = [b"null", b"[]", b"not json", pytest.param(_DEEP_JSON, id="deep")]
 
 
 def _sync_pool_call(origin: str, operation: str) -> None:
@@ -1130,6 +1139,59 @@ async def test_async_pool_error_reply_raises_pool_error(
 
 
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")
+@pytest.mark.parametrize("operation", list(_POOL_VERBS))
+def test_sync_pool_error_reply_nested_too_deeply_raises_pool_error(recorder: _Recorder, operation: str) -> None:
+    recorder.replies = [(400, _DEEP_JSON, _JSON)]
+    with pytest.raises(PoolError, match=rf"^Failed to {_POOL_VERBS[operation]} pool 'p': \[\[\["):
+        _sync_pool_call(recorder.origin, operation)
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+@pytest.mark.parametrize("operation", list(_POOL_VERBS))
+async def test_async_pool_error_reply_nested_too_deeply_raises_pool_error(recorder: _Recorder, operation: str) -> None:
+    recorder.replies = [(400, _DEEP_JSON, _JSON)]
+    with pytest.raises(PoolError, match=rf"^Failed to {_POOL_VERBS[operation]} pool 'p': \[\[\["):
+        await asyncio.wait_for(_async_pool_call(recorder.origin, operation), timeout=5)
+
+
+# Server text in a pool error is cleaned and capped like any other.
+_POOL_LONG_ERRORS = [
+    pytest.param(json.dumps({"detail": "a\r\nb" + "x" * 5000}).encode(), "abxxx", id="detail"),
+    pytest.param(_DEEP_JSON, "[[[", id="deep"),
+]
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+@pytest.mark.parametrize("operation", list(_POOL_VERBS))
+@pytest.mark.parametrize(("body", "start"), _POOL_LONG_ERRORS)
+def test_sync_pool_error_text_is_cleaned_and_capped(
+    recorder: _Recorder, operation: str, body: bytes, start: str
+) -> None:
+    recorder.replies = [(400, body, _JSON)]
+    with pytest.raises(PoolError) as error:
+        _sync_pool_call(recorder.origin, operation)
+    prefix = f"Failed to {_POOL_VERBS[operation]} pool 'p': "
+    assert str(error.value).startswith(prefix + start)
+    assert "more characters]" in str(error.value)
+    assert len(str(error.value)) < len(prefix) + SERVER_TEXT_LIMIT + 40
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+@pytest.mark.parametrize("operation", list(_POOL_VERBS))
+@pytest.mark.parametrize(("body", "start"), _POOL_LONG_ERRORS)
+async def test_async_pool_error_text_is_cleaned_and_capped(
+    recorder: _Recorder, operation: str, body: bytes, start: str
+) -> None:
+    recorder.replies = [(400, body, _JSON)]
+    with pytest.raises(PoolError) as error:
+        await asyncio.wait_for(_async_pool_call(recorder.origin, operation), timeout=5)
+    prefix = f"Failed to {_POOL_VERBS[operation]} pool 'p': "
+    assert str(error.value).startswith(prefix + start)
+    assert "more characters]" in str(error.value)
+    assert len(str(error.value)) < len(prefix) + SERVER_TEXT_LIMIT + 40
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
 @pytest.mark.parametrize("operation", ["create", "legacy", "get"])
 @pytest.mark.parametrize("body", _POOL_REPLIES_NOT_AN_OBJECT)
 def test_sync_pool_success_reply_that_is_not_an_object_raises_pool_error(
@@ -1169,6 +1231,129 @@ async def test_async_pool_reply_with_a_status_that_is_not_an_object_is_accepted(
     recorder.replies = [(200, b'{"status": "active"}', _JSON), _encoded()]
     await asyncio.wait_for(_async_pool_call(recorder.origin, operation), timeout=5)
     assert recorder.requests[0] == ("POST", "/prefix/v1/pools")
+
+
+# A server reply nested too deeply to decode is treated as one that is not
+# JSON wherever the SDK reads a reply: the endpoint probe, a stream chunk and
+# a status message.
+def test_sync_endpoint_probe_with_a_deeply_nested_reply_is_a_worker(recorder: _Recorder) -> None:
+    recorder.replies = [(200, _DEEP_JSON, _JSON)]
+    with SIEClient(recorder.origin) as client:
+        assert client._detect_endpoint_type() == "worker"
+
+
+async def test_async_endpoint_probe_with_a_deeply_nested_reply_is_a_worker(recorder: _Recorder) -> None:
+    recorder.replies = [(200, _DEEP_JSON, _JSON)]
+    async with SIEAsyncClient(recorder.origin) as client:
+        assert await client._detect_endpoint_type() == "worker"
+
+
+_DEEP_SSE = (200, b"data: " + _DEEP_JSON + b"\n\n", {"Content-Type": "text/event-stream"})
+
+
+def test_sync_stream_chunk_nested_too_deeply_raises_request_error(recorder: _Recorder) -> None:
+    recorder.replies = [_DEEP_SSE]
+    with (
+        SIEClient(recorder.origin) as client,
+        pytest.raises(RequestError, match=r"Malformed SSE chunk from server \(RecursionError\)"),
+    ):
+        list(client.stream_generate("m", "hi", max_new_tokens=4))
+
+
+async def test_async_stream_chunk_nested_too_deeply_raises_request_error(recorder: _Recorder) -> None:
+    recorder.replies = [_DEEP_SSE]
+    async with SIEAsyncClient(recorder.origin) as client:
+        with pytest.raises(RequestError, match=r"Malformed SSE chunk from server \(RecursionError\)"):
+            async for _ in client.stream_generate("m", "hi", max_new_tokens=4):
+                pass
+
+
+# An error in the first streamed event is raised through the same handling
+# as an error reply, which cleans and caps the server's text once. Its
+# marker counts the characters the server sent, not those of a text the
+# chunk parser had already cut.
+_LONG_STREAM_ERROR = "a\r\nforged\x1b[31m" + "x" * 5000
+_FIRST_EVENT_ERROR_SSE = (
+    200,
+    b"data: " + json.dumps({"error": {"code": "INTERNAL", "message": _LONG_STREAM_ERROR}}).encode() + b"\n\n",
+    {"Content-Type": "text/event-stream"},
+)
+_FIRST_EVENT_MARKER = f"... [{len(_LONG_STREAM_ERROR) - 3 - SERVER_TEXT_LIMIT} more characters]"
+
+
+def _assert_capped_once(message: str) -> None:
+    assert message.startswith("aforged[31mxxx")
+    assert message.endswith(_FIRST_EVENT_MARKER)
+    assert len(message) == SERVER_TEXT_LIMIT + len(_FIRST_EVENT_MARKER)
+
+
+def test_sync_first_event_error_is_capped_once(recorder: _Recorder) -> None:
+    recorder.replies = [_FIRST_EVENT_ERROR_SSE]
+    with SIEClient(recorder.origin) as client, pytest.raises(ServerError) as raised:
+        list(client.stream_generate("m", "hi", max_new_tokens=4, wait_for_capacity=False))
+    _assert_capped_once(str(raised.value))
+
+
+async def test_async_first_event_error_is_capped_once(recorder: _Recorder) -> None:
+    recorder.replies = [_FIRST_EVENT_ERROR_SSE]
+    async with SIEAsyncClient(recorder.origin) as client:
+        with pytest.raises(ServerError) as raised:
+            async for _ in client.stream_generate("m", "hi", max_new_tokens=4, wait_for_capacity=False):
+                pass
+    _assert_capped_once(str(raised.value))
+
+
+# The server's text reaches the first-event reply as sent. A lone surrogate
+# in it cannot be encoded as UTF-8, so the reply must still be built, and
+# the typed error raised without the surrogate.
+_SURROGATE_FIRST_EVENT_SSE = (
+    200,
+    b'data: {"error":{"code":"INTERNAL","message":"a\\ud800b"}}\n\n',
+    {"Content-Type": "text/event-stream"},
+)
+
+
+def _assert_surrogate_removed(error: ServerError) -> None:
+    assert str(error) == "ab"
+    assert "\ud800" not in repr(error)
+    assert "\\ud800" not in repr(error)
+
+
+def test_sync_first_event_error_with_a_lone_surrogate_is_typed(recorder: _Recorder) -> None:
+    recorder.replies = [_SURROGATE_FIRST_EVENT_SSE]
+    with SIEClient(recorder.origin) as client, pytest.raises(ServerError) as raised:
+        list(client.stream_generate("m", "hi", max_new_tokens=4, wait_for_capacity=False))
+    _assert_surrogate_removed(raised.value)
+
+
+async def test_async_first_event_error_with_a_lone_surrogate_is_typed(recorder: _Recorder) -> None:
+    recorder.replies = [_SURROGATE_FIRST_EVENT_SSE]
+    async with SIEAsyncClient(recorder.origin) as client:
+        with pytest.raises(ServerError) as raised:
+            async for _ in client.stream_generate("m", "hi", max_new_tokens=4, wait_for_capacity=False):
+                pass
+    _assert_surrogate_removed(raised.value)
+
+
+@pytest.mark.parametrize("synchronous", [False, True])
+async def test_watch_message_nested_too_deeply_raises_connection_error(synchronous: bool) -> None:
+    async def handler(connection: Any) -> None:
+        await connection.send(_DEEP_JSON.decode())
+
+    async with serve(handler, "127.0.0.1", 0) as server:
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        with pytest.raises(SIEConnectionError, match="WebSocket error"):
+            if synchronous:
+
+                def consume() -> list[object]:
+                    with SIEClient(url) as client:
+                        return list(client.watch(mode="worker"))
+
+                await asyncio.to_thread(consume)
+            else:
+                async with SIEAsyncClient(url) as client:
+                    async for _ in client.watch(mode="worker"):
+                        pass
 
 
 # The async client checks every relative path it joins. A query is not part

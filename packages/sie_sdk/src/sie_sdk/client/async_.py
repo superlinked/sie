@@ -183,6 +183,7 @@ from ._shared import (
     safe_label,
     split_base_url_credentials,
     sse_chunk_error,
+    sse_chunk_raw_message,
     sse_headers,
     transport_failure_message,
     valid_stream_request_id,
@@ -1146,29 +1147,29 @@ class SIEAsyncClient:
 
         assert creation is not None or not reserved_slot
 
-        logger.info(
-            "Creating/updating pool '%s' with gpus=%s, gpu_caps=%s, bundle=%s",
-            safe_label(name),
-            safe_label(str(gpus)),
-            safe_label(str(gpu_caps)),
-            safe_label(str(bundle)),
-        )
-
-        request_body: dict[str, Any] = {"name": name}
-        if gpus is not None:
-            request_body["gpus"] = gpus
-        if gpu_caps is not None:
-            request_body["gpu_caps"] = gpu_caps
-        if queue_pool:
-            request_body["queue_pool"] = queue_pool
-        if bundle:
-            request_body["bundle"] = bundle
-        if minimum_worker_count is not None:
-            request_body["minimum_worker_count"] = minimum_worker_count
-        if pinned_models is not None:
-            request_body["pinned_models"] = pinned_models
-
         try:
+            logger.info(
+                "Creating/updating pool '%s' with gpus=%s, gpu_caps=%s, bundle=%s",
+                safe_label(name),
+                safe_label(str(gpus)),
+                safe_label(str(gpu_caps)),
+                safe_label(str(bundle)),
+            )
+
+            request_body: dict[str, Any] = {"name": name}
+            if gpus is not None:
+                request_body["gpus"] = gpus
+            if gpu_caps is not None:
+                request_body["gpu_caps"] = gpu_caps
+            if queue_pool:
+                request_body["queue_pool"] = queue_pool
+            if bundle:
+                request_body["bundle"] = bundle
+            if minimum_worker_count is not None:
+                request_body["minimum_worker_count"] = minimum_worker_count
+            if pinned_models is not None:
+                request_body["pinned_models"] = pinned_models
+
             try:
                 response = await self._post(
                     "/v1/pools",
@@ -1204,11 +1205,12 @@ class SIEAsyncClient:
         except BaseException as e:
             # Once the slot is reserved, any error, cancellation included,
             # clears it and fails the callers waiting on it, so none of them
-            # and no later create_pool or delete_pool waits forever.
+            # and no later create_pool or delete_pool waits forever. Nothing
+            # awaits between the check and the pop, so the lock is not taken:
+            # waiting for it could be cancelled before the callers are failed.
             if reserved_slot and creation is not None:
-                async with self._pools_lock:
-                    if self._pools.get(name) is creation:
-                        self._pools.pop(name, None)
+                if self._pools.get(name) is creation:
+                    self._pools.pop(name, None)
                 _fail_pool_creation(creation.future, e)
             raise
         if reserved_slot and creation is not None:
@@ -1362,8 +1364,16 @@ class SIEAsyncClient:
                 entry = self._pools.pop(pool_name, None)
 
         if isinstance(entry, _PoolCreationInFlight):
-            with contextlib.suppress(asyncio.CancelledError, PoolError, SIEConnectionError):
+            try:
                 await asyncio.shield(entry.future)
+            except asyncio.CancelledError:
+                # The shield keeps the creation running, so its future is
+                # cancelled only when the creation was. Otherwise this caller
+                # was cancelled, and sends no DELETE.
+                if not entry.future.cancelled():
+                    raise
+            except Exception:  # noqa: BLE001, S110 - a creation's own failure, of any type, does not stop the delete
+                pass
             async with self._pools_lock:
                 entry = self._pools.pop(pool_name, None)
 
@@ -1869,7 +1879,7 @@ class SIEAsyncClient:
         if response.status_code == 200:
             try:
                 payload = response.json()
-            except ValueError:
+            except (ValueError, RecursionError):
                 return "worker"
             if isinstance(payload, dict) and payload.get("type") == "gateway":
                 return "cluster"
@@ -1943,7 +1953,7 @@ class SIEAsyncClient:
                 return
             except websockets.exceptions.InvalidStatus as e:
                 raise RequestError(f"WebSocket connection failed: {e.response.status_code}") from e
-            except (websockets.WebSocketException, OSError, json.JSONDecodeError) as e:
+            except (websockets.WebSocketException, OSError, json.JSONDecodeError, RecursionError) as e:
                 raise SIEConnectionError(
                     transport_failure_message(e, "GET", self._base_url, ws_url, summary="WebSocket error")
                 ) from e
@@ -3045,8 +3055,10 @@ class SIEAsyncClient:
                         async for payload in aiter_sse_payloads(_aiter_text_lines(raw.content), completion=completion):
                             try:
                                 chunk = json.loads(payload)
-                            except json.JSONDecodeError as e:
-                                msg = f"Malformed SSE chunk from server ({type(e).__name__} at char {e.pos})"
+                            except (json.JSONDecodeError, RecursionError) as e:
+                                # RecursionError: a chunk nested too deeply to decode.
+                                where = f" at char {e.pos}" if isinstance(e, json.JSONDecodeError) else ""
+                                msg = f"Malformed SSE chunk from server ({type(e).__name__}{where})"
                                 raise RequestError(msg) from e
                             if isinstance(chunk, dict):
                                 err = sse_chunk_error(chunk)
@@ -3072,7 +3084,8 @@ class SIEAsyncClient:
                                                 {
                                                     "error": {
                                                         "code": code,
-                                                        "message": message,
+                                                        # Capped once, by handle_error.
+                                                        "message": sse_chunk_raw_message(chunk),
                                                         "param": param,
                                                         "retry_after_s": retry_after_s,
                                                     }

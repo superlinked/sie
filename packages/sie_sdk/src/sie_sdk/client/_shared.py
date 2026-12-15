@@ -126,6 +126,25 @@ def safe_label(value: str) -> str:
     return _CONTROL_CHARACTERS.sub("", value)
 
 
+SERVER_TEXT_LIMIT = 2048
+# Lone surrogates, which no log or terminal can encode, and the bidi controls
+# that can reorder how the rest of a line reads.
+_SURROGATES_AND_BIDI_CONTROLS = re.compile("[\ud800-\udfff\u202a-\u202e\u2066-\u2069]")
+
+
+def server_text(value: object) -> str:
+    """``value`` from a server as text for an exception message.
+
+    Control characters are removed, as by ``safe_label``, and so are lone
+    surrogates and the bidi controls U+202A to U+202E and U+2066 to U+2069.
+    Text longer than ``SERVER_TEXT_LIMIT`` characters is cut there and marked.
+    """
+    text = _SURROGATES_AND_BIDI_CONTROLS.sub("", safe_label(str(value)))
+    if len(text) <= SERVER_TEXT_LIMIT:
+        return text
+    return f"{text[:SERVER_TEXT_LIMIT]}... [{len(text) - SERVER_TEXT_LIMIT} more characters]"
+
+
 def url_origin_for_message(url: str) -> str:
     """Only the ``scheme://host[:port]`` of ``url``, or ``""`` if it has no host.
 
@@ -905,7 +924,7 @@ def raise_if_estimate_unroutable(response: _HttpResponse) -> None:
     if isinstance(detail, Mapping):
         message = detail.get("message")
     raise EstimateUnroutableError(
-        str(message or "the active rate book cannot price this request"),
+        server_text(message or "the active rate book cannot price this request"),
         code=code,
         param=get_error_param(response),
         request=parse_request_metadata(response.headers),
@@ -1692,10 +1711,11 @@ def parse_terminal_json_object(response: _HttpResponse, *, owner: str) -> dict[s
     malformed = False
     try:
         data = response.json()
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         # Raise only after the parser exception context has been cleared. JSON
         # decoder exceptions can retain the raw response body (for example in
-        # JSONDecodeError.doc), which must never escape through chaining.
+        # JSONDecodeError.doc), which must never escape through chaining. JSON
+        # nested too deeply to decode raises RecursionError.
         malformed = True
         data = None
     if malformed:
@@ -1782,25 +1802,26 @@ def pool_error_message(response: _HttpResponse) -> str:
 
     That is ``detail`` when it is a string, as FastAPI sends it, or its
     ``message`` when it is an object. Any other JSON body is shown whole, and
-    a body that is not JSON as text.
+    a body that is not JSON, or nested too deeply to decode, as text. The
+    message is cleaned and capped by ``server_text``.
     """
     try:
         data = response.json()
-    except ValueError:
-        return response.text
+    except (ValueError, RecursionError):
+        return server_text(response.text)
     detail = data.get("detail") if isinstance(data, dict) else None
     if isinstance(detail, str):
-        return detail
+        return server_text(detail)
     if isinstance(detail, dict) and "message" in detail:
-        return str(detail["message"])
-    return str(data)
+        return server_text(detail["message"])
+    return server_text(data)
 
 
 def pool_reply(response: _HttpResponse) -> dict[str, Any] | None:
-    """A pool success reply, or ``None`` when its body is not a JSON object."""
+    """A pool success reply, or ``None`` when its body is not a JSON object or is nested too deeply to decode."""
     try:
         data = response.json()
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -1837,8 +1858,9 @@ def get_error_detail(response: _HttpResponse) -> dict[str, Any] | None:
             detail = data["detail"]
             if isinstance(detail, dict):
                 return detail
-    except (ValueError, KeyError, TypeError, UnpackException):
-        # Malformed error body — caller treats as "no detail" and falls back.
+    except (ValueError, KeyError, TypeError, UnpackException, RecursionError):
+        # Malformed error body, or JSON nested too deeply to decode — caller
+        # treats as "no detail" and falls back.
         pass
     return None
 
@@ -1892,7 +1914,7 @@ def raise_if_model_load_failed(response: _HttpResponse, model: str | None = None
     except (TypeError, ValueError, OverflowError):
         attempts = 1
     attempts = max(attempts, 1)
-    message = str(detail.get("message") or f"Model '{safe_label(str(model))}' failed to load")
+    message = server_text(detail.get("message") or f"Model '{safe_label(str(model))}' failed to load")
     raise ModelLoadFailedError(
         message,
         model=model,
@@ -1927,7 +1949,7 @@ def raise_if_input_too_long(response: _HttpResponse, model: str | None = None) -
         return
     if detail.get("code") != INPUT_TOO_LONG_ERROR_CODE:
         return
-    message = str(detail.get("message") or "Input exceeds the model's maximum token capacity")
+    message = server_text(detail.get("message") or "Input exceeds the model's maximum token capacity")
     raise InputTooLongError(
         message,
         model=model,
@@ -1989,9 +2011,10 @@ def handle_error(response: _HttpResponse) -> NoReturn:
                 param = detail_param if isinstance(detail_param, str) else None
             else:
                 message = str(detail)
-    except (ValueError, KeyError, TypeError, UnpackException):
-        # Fall back to raw text
+    except (ValueError, KeyError, TypeError, UnpackException, RecursionError):
+        # Fall back to raw text, also for JSON nested too deeply to decode
         message = response.text or message
+    message = server_text(message)
 
     header_code = _header_value(response.headers, SIE_ERROR_CODE_HEADER)
     if isinstance(header_code, str) and header_code:
@@ -2525,6 +2548,28 @@ def sse_headers(resolved_gpu: str | None, pool_name: str | None) -> dict[str, st
     return headers
 
 
+def _sse_error_object(chunk: dict[str, Any]) -> dict[str, Any] | None:
+    """The error object of an SSE error chunk, or ``None`` for any other chunk."""
+    err = chunk.get("error")
+    if chunk.get("type") == "response.failed":
+        response = chunk.get("response")
+        err = response.get("error") if isinstance(response, dict) else None
+        if not isinstance(err, dict):
+            err = {}
+    return err if isinstance(err, dict) else None
+
+
+def sse_chunk_raw_message(chunk: dict[str, Any]) -> str:
+    """The message of an SSE error chunk as the server sent it.
+
+    An error in the first event is raised through ``handle_error``, which
+    cleans and caps it once, so its marker counts the characters the server
+    sent. ``sse_chunk_error`` gives the cleaned and capped text.
+    """
+    err = _sse_error_object(chunk) or {}
+    return str(err.get("message") or "stream error")
+
+
 def sse_chunk_error(chunk: dict[str, Any]) -> tuple[str, str, str | None, int | None] | None:
     """Return ``(code, message, param, retry_after_s)`` for a typed SSE error.
 
@@ -2536,13 +2581,8 @@ def sse_chunk_error(chunk: dict[str, Any]) -> tuple[str, str, str | None, int | 
     engine config's integer ``1..=60`` domain; booleans are integers in
     Python, so exclude them explicitly.
     """
-    err = chunk.get("error")
-    if chunk.get("type") == "response.failed":
-        response = chunk.get("response")
-        err = response.get("error") if isinstance(response, dict) else None
-        if not isinstance(err, dict):
-            err = {}
-    if isinstance(err, dict):
+    err = _sse_error_object(chunk)
+    if err is not None:
         code = str(err.get("code") or "error")
         param = err.get("param")
         retry_after_s = err.get("retry_after_s")
@@ -2556,7 +2596,7 @@ def sse_chunk_error(chunk: dict[str, Any]) -> tuple[str, str, str | None, int | 
         )
         return (
             code,
-            str(err.get("message") or "stream error"),
+            server_text(sse_chunk_raw_message(chunk)),
             param if isinstance(param, str) else None,
             validated_retry_after_s,
         )
