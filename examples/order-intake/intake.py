@@ -66,7 +66,7 @@ QUANTITY = re.compile(
     re.IGNORECASE,
 )
 # A word as written, Tamil and Devanagari vowel signs included, for telling a product word from a unit word.
-WORD = re.compile(r"[^\s\d,.;:()!?]+")
+WORD = re.compile(r"[^\s\d,.;:()\[\]{}\"!?]+")
 NUMBER = re.compile(r"(?:\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})+,\d{3}|\d+)(?:\.\d+)?|\.\d+")
 # Commas (not one between digits), colons, line breaks, sentence ends, list markers and the word
 # "and" in three languages.
@@ -176,16 +176,18 @@ def read_quantity(
     "bags": it is returned as written, never as the catalog's. The product's own span can take that
     word in too ("bags basmati chawal"), so a word inside it is returned for order_line to check. A
     word of another product's span ("sugar 2 onions") names that product, so the unit stays missing.
-    Punctuation before the word does not hide it: "2 (bags) basmati chawal" holds "bags" too.
+    Punctuation before the word does not hide it: "2 (bags) basmati chawal" holds "bags" too. The
+    word is read whole, vowel signs included, and a unit word this example knows ("(kilo)") is its unit.
     """
     value, unit = parse_quantity(match.group(0))
     held = None
-    if unit is None and (word := re.match(r"\W*([^\W\d]+)", part[match.end() :])):
-        at = match.end() + word.start(1)
+    if unit is None and (word := re.match(r"\W*[^\W\d]", part[match.end() :])):
+        at = match.end() + word.end() - 1
+        written = WORD.match(part, at).group(0)
         if product["start"] <= at < product["end"]:
-            held = WORD.match(part, at).group(0)
+            held = written
         elif not any(p["start"] <= at < p["end"] for p in products):
-            unit = word.group(1)
+            unit = UNIT_OF.get(written.lower(), written)
     return value, unit, held
 
 
@@ -263,7 +265,8 @@ def order_line(item: dict[str, Any], min_score: float) -> dict[str, Any]:
     row, quantity, unit = item["row"], item["quantity"], item["unit"]
     held = item.get("word_after_quantity")
     if unit is None and held and held.lower() not in WORD.findall(f"{row['name']} {row['local_names']}".lower()):
-        unit = held  # a word the catalog does not name this product by is no product word: "2 bags basmati chawal"
+        # A word the catalog does not name this product by is no product word: "2 bags basmati chawal".
+        unit = UNIT_OF.get(held.lower(), held)
     if quantity is not None and unit in SMALLER and SMALLER[unit][0] == row["unit"]:
         quantity, unit = quantity / SMALLER[unit][1], SMALLER[unit][0]
     line = {

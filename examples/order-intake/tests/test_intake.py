@@ -288,6 +288,17 @@ class ReviewFixTests(unittest.TestCase):
         )
         self.assertEqual(self.lines("2 (basmati chawal)", ("basmati chawal",)), [("RICE-BASMATI", 2, "kg", None)])
         self.assertEqual(self.lines("2 (kg) basmati chawal", ("basmati chawal",)), [("RICE-BASMATI", 2, "kg", None)])
+        # The word is read whole, Tamil vowel signs included, and a unit word this example knows is read as its unit.
+        self.assertEqual(
+            self.lines("2 மூட்டை பாஸ்மதி அரிசி", ("பாஸ்மதி அரிசி",)),
+            [("RICE-BASMATI", 2, "மூட்டை", "unit 'மூட்டை' not recognised")],
+        )
+        for text in ("2 (kilo) basmati chawal", "2 (KG) basmati chawal", "2 [கிலோ] basmati chawal", '2 "kilo" basmati chawal'):
+            self.assertEqual(self.lines(text, ("basmati chawal",)), [("RICE-BASMATI", 2, "kg", None)], text)
+        self.assertEqual(self.lines("500 (gm) cheeni", ("cheeni",)), [("SUGAR", 0.5, "kg", None)])
+        self.assertEqual(
+            self.lines("2 (kilo basmati chawal)", ("kilo basmati chawal",)), [("RICE-BASMATI", 2, "kg", None)]
+        )
         self.assertEqual(self.lines("one sugar", ("sugar",)), [("SUGAR", 1, "kg", None)])
         self.assertEqual(self.lines("1,500 g sugar", ("sugar",)), [("SUGAR", 1.5, "kg", None)])
         self.assertEqual(self.lines("1,500.5 g sugar", ("sugar",)), [("SUGAR", 1.5005, "kg", None)])
