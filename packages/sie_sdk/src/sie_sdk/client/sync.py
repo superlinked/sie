@@ -626,7 +626,7 @@ class SIEClient:
                     "/v1/pools",
                     summary=f"Failed to create pool '{safe_label(pool_name)}': connection error",
                 )
-                raise PoolError(msg, pool_name=pool_name) from e
+                raise SIEConnectionError(msg) from e
             except httpx.RequestError as e:
                 raise SIEConnectionError(transport_failure_message(e, "POST", self._base_url, "/v1/pools")) from e
 
@@ -828,7 +828,7 @@ class SIEClient:
                 "/v1/pools",
                 summary=f"Failed to create pool '{safe_label(name)}': connection error",
             )
-            raise PoolError(msg, pool_name=name) from e
+            raise SIEConnectionError(msg) from e
         except httpx.RequestError as e:
             raise SIEConnectionError(transport_failure_message(e, "POST", self._base_url, "/v1/pools")) from e
 

@@ -322,6 +322,46 @@ async def test_async_control_characters_in_a_pool_name_do_not_reach_the_message(
     )
 
 
+_POOL_CREATIONS = ("pool_on_first_use", "create_pool")
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+@pytest.mark.parametrize("site", _POOL_CREATIONS)
+def test_sync_refused_pool_creation_raises_a_connection_error(site: str) -> None:
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connect failed", request=request)
+
+    pool = {"name": "p", "gpus": {"l4": 1}} if site == "pool_on_first_use" else None
+    with httpx.Client(base_url=BASE, transport=httpx.MockTransport(refuse)) as transport:
+        client = SIEClient(BASE, http_client=transport, pool=pool)
+        with pytest.raises(SIEError) as raised:
+            _SITES[site][2](client)
+    assert type(raised.value) is SIEConnectionError
+    assert (
+        str(raised.value)
+        == "Failed to create pool 'p': connection error (ConnectError) for POST http://gateway.test/v1/pools"
+    )
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+@pytest.mark.parametrize("site", _POOL_CREATIONS)
+async def test_async_refused_pool_creation_raises_a_connection_error(
+    site: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def refuse(*_args: object, **_kwargs: object) -> None:
+        raise aiohttp.ClientConnectionError("connect failed")
+
+    monkeypatch.setattr(aiohttp.ClientSession, "_request", refuse)
+    pool = {"name": "p", "gpus": {"l4": 1}} if site == "pool_on_first_use" else None
+    async with SIEAsyncClient(BASE, pool=pool) as client:
+        with pytest.raises(SIEError) as raised:
+            await _ASYNC_CALLS[site](client)
+    assert type(raised.value) is SIEConnectionError
+    assert str(raised.value) == (
+        "Failed to create pool 'p': connection error (ClientConnectionError) for POST http://gateway.test/v1/pools"
+    )
+
+
 def _assert_pool_logs_are_clean(caplog: pytest.LogCaptureFixture, *expected: str) -> None:
     for record in caplog.records:
         assert not any(char in record.getMessage() for char in "\r\n\x1b"), record.getMessage()
