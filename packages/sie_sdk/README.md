@@ -468,7 +468,9 @@ attempt runs with the client's own timeouts. After any capacity wait, a
 result the server redirects the next attempt to is fetched with GET, never
 by sending the request again, even once the budget is spent. A call can
 therefore run past `provision_timeout_s` by up to one read timeout for the
-request plus one for each of at most 20 result fetches.
+request plus one more read timeout shared by all result fetches. A result
+fetched this way answers a request the server accepted, so an error in it is
+raised and the request is never sent again.
 
 Admission rejections happen before any work is dispatched, so every
 inference call retries them within `provision_timeout_s`, honouring

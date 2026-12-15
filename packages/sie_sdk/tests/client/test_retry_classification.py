@@ -16,7 +16,7 @@ import json
 import math
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -85,6 +85,8 @@ class _StubServer:
         self.paths: list[str] = []
         self.authorizations: list[str | None] = []
         self.methods: list[str] = []
+        # Called with each request's method before it is answered.
+        self.on_request: Callable[[str], None] | None = None
         self._lock = threading.Lock()
         self._release = threading.Event()
         stub = self
@@ -125,6 +127,8 @@ class _StubServer:
 
     def _next(self, method: str, path: str, authorization: str | None) -> _Reply:
         with self._lock:
+            if self.on_request is not None:
+                self.on_request(method)
             self.methods.append(method)
             self.paths.append(path)
             self.authorizations.append(authorization)
@@ -1526,6 +1530,41 @@ async def test_async_refusal_after_a_continuation_is_not_sent_again(
             error = raised
     assert type(error) is raises
     assert (stub.methods, budget_clock.now) == (["POST", "GET"], 0.0)
+
+
+# Once the budget is spent, continuation fetches together get one client read
+# timeout, not one each. Here each fetch takes 10 s of a 40 s read timeout, so
+# the fifth would start at the end of that allowance and is not sent.
+_READ_TIMEOUT_S = 40.0
+
+
+def _advance_on_get(clock: _BudgetClock, seconds: float) -> Callable[[str], None]:
+    def advance(method: str) -> None:
+        if method == "GET":
+            clock.sleep(seconds)
+
+    return advance
+
+
+def test_sync_continuations_after_the_budget_share_one_read_timeout(
+    stub: _StubServer, budget_clock: _BudgetClock
+) -> None:
+    stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _CONTINUATION]
+    stub.on_request = _advance_on_get(budget_clock, 10.0)
+    with SIEClient(stub.url, read_timeout_s=_READ_TIMEOUT_S) as client, pytest.raises(ProvisioningError):
+        _call_sync(client, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
+    assert stub.methods == ["POST", "POST", "GET", "GET", "GET", "GET"]
+
+
+async def test_async_continuations_after_the_budget_share_one_read_timeout(
+    stub: _StubServer, budget_clock: _BudgetClock
+) -> None:
+    stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _CONTINUATION]
+    stub.on_request = _advance_on_get(budget_clock, 10.0)
+    async with SIEAsyncClient(stub.url, read_timeout_s=_READ_TIMEOUT_S) as client:
+        with pytest.raises(ProvisioningError):
+            await _call_async(client, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
+    assert stub.methods == ["POST", "POST", "GET", "GET", "GET", "GET"]
 
 
 # A wait clamped to the end of the budget can wake a little early. The final

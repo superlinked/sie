@@ -114,6 +114,7 @@ from ._retry import (
     parse_generate_result,
 )
 from ._shared import (
+    CAPACITY_FINAL_ATTEMPT_MIN_S,
     DEFAULT_LEASE_RENEWAL_INTERVAL_S,
     DEFAULT_PROVISION_TIMEOUT_S,
     ESTIMATE_PATH,
@@ -670,8 +671,8 @@ class SIEAsyncClient:
         is spent, always with GET and never by sending the request again, for
         at most :data:`MODAL_CONTINUATION_MAX_HOPS` hops. Each fetch is capped
         by the remaining budget while more than
-        :data:`CAPACITY_FINAL_ATTEMPT_MIN_S` is left, and otherwise runs with
-        the client's own timeouts.
+        :data:`CAPACITY_FINAL_ATTEMPT_MIN_S` is left. After that, all further
+        fetches share one client read timeout.
 
         A response that came back through a continuation answers a request the
         server accepted. An error in it is raised as final (see
@@ -679,23 +680,38 @@ class SIEAsyncClient:
         again. ``model`` names the model in that error.
         """
         continued = False
+        overrun_deadline: float | None = None
         for _ in range(MODAL_CONTINUATION_MAX_HOPS):
             path = modal_continuation_path(self._base_url, response)
             if path is None:
                 if continued:
                     raise_for_accepted_response(response, model=model)
                 return response
-            remaining = budget_s - (time.monotonic() - start_time)
+            now = time.monotonic()
+            remaining = budget_s - (now - start_time)
             if remaining <= 0 and not final_attempt:
                 msg = f"Provision timeout ({budget_s:.1f}s) exceeded while awaiting request result"
                 raise ProvisioningError(msg)
+            if final_attempt and remaining <= CAPACITY_FINAL_ATTEMPT_MIN_S:
+                # The budget is spent. Every fetch from here shares one read
+                # timeout, so a result that keeps redirecting cannot hold the
+                # call for a read timeout per hop.
+                if overrun_deadline is None:
+                    overrun_deadline = now + self._timeout
+                remaining = overrun_deadline - now
+                if remaining <= 0:
+                    msg = (
+                        f"Provision timeout ({budget_s:.1f}s) exceeded, and the accepted request's result "
+                        f"did not arrive within one more read timeout ({self._timeout:.1f}s)"
+                    )
+                    raise ProvisioningError(msg)
             try:
                 async with (
                     self._throttle(),
                     self._ensure_session().get(
                         path,
                         headers=self._headers_for_request(path, {"Accept": accept}, traceparent=traceparent),
-                        timeout=self._attempt_timeout(remaining, final_attempt=final_attempt),
+                        timeout=self._attempt_timeout(remaining),
                         allow_redirects=False,
                     ) as raw,
                 ):
