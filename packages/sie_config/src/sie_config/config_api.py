@@ -15,6 +15,7 @@ from typing import Any
 
 import yaml
 from fastapi import APIRouter, HTTPException, Request, Response
+from yaml.constructor import ConstructorError
 
 from sie_config import json_codec
 from sie_config import metrics as sie_metrics
@@ -78,6 +79,22 @@ _MAX_EXPANDED_CONFIG_SIZE = 4_194_304
 # bundle config hash writer refuses past 255 levels. The deepest model config
 # in the repository, superlinked/pii-redact, nests 8 levels.
 _MAX_CONFIG_DEPTH = 64
+# The most YAML nodes (mappings, lists and scalars, keys included) a model
+# config may hold once its aliases are written out. The gateway reads each
+# stored config with serde_saphyr, whose default budget refuses past 250,000
+# nodes or 1,000,000 events. The cap is 1,000 under that, so a key the server
+# adds that the check missed cannot take a stored config past it. sie-config
+# writes configs without anchors or aliases (``_StoredConfigDumper``), so each
+# node is written once, and with at most two events per node and four per
+# document the event budget holds too. The largest model config in the
+# repository, google/gemma-4-31B-it, holds 986 nodes.
+_MAX_CONFIG_NODES = 249_000
+# The longest mapping key written as a simple ``key: value``. PyYAML writes
+# a key of fewer than 128 characters that way, in double quotes when it holds
+# a character it does not print, each such character escaped as up to ten.
+# serde_saphyr reads a simple key of at most 1,024 characters, so a longer
+# key is written in the explicit ``? key`` form.
+_MAX_SIMPLE_KEY_CHARS = 100
 # The most digits an integer from -(2**63) to 2**64 - 1 has in any base YAML
 # reads, after its sign, ``0b`` or ``0x`` and leading zeros: 64 binary digits.
 # It also bounds the parts of a base-60 integer and the digits of each part.
@@ -425,23 +442,60 @@ async def _read_capped_body(request: Request, limit: int, message: str) -> bytes
 
 
 _PAST_EXPANSION_CAP = f"is larger than {_MAX_EXPANDED_CONFIG_SIZE} once its aliases are written out"
+_PAST_NODE_CAP = f"holds more than {_MAX_CONFIG_NODES} YAML nodes once its aliases are written out"
 
 
-def _reject_merged_past_expansion_cap(merged: dict[str, Any]) -> None:
-    """Reject with 422 an append whose merged model passes ``_MAX_EXPANDED_CONFIG_SIZE``.
+class _StoredConfigDumper(yaml.SafeDumper):
+    """The Dumper for the model YAML sie-config stores, exports and publishes.
 
-    Intake checks the posted profiles alone. A stored model and an append can
-    each fit the cap while the model they make together does not.
+    It writes a value shared through YAML aliases in full at each use, where
+    PyYAML writes an anchor and aliases: the gateway's serde_saphyr refuses
+    100 or more aliases of one anchor, and more than 50,000 in all. It writes
+    a key longer than ``_MAX_SIMPLE_KEY_CHARS`` in the explicit ``? key`` form.
+    A value safe_dump cannot write raises rather than becoming a ``!!python``
+    tag no reader of the stored YAML accepts.
     """
-    path = json_codec.first_expansion_past(merged, _MAX_EXPANDED_CONFIG_SIZE)
-    if path is not None:
-        raise HTTPException(
-            status_code=422,
-            detail={
-                "error": "validation_error",
-                "details": [{"field": path, "message": f"'{path}' {_PAST_EXPANSION_CAP}"}],
-            },
-        )
+
+    def ignore_aliases(self, data: Any) -> bool:  # noqa: ARG002 -- every value, whatever it is
+        return True
+
+    def check_simple_key(self) -> bool:
+        if isinstance(self.event, yaml.ScalarEvent) and len(self.event.value) > _MAX_SIMPLE_KEY_CHARS:
+            return False
+        return super().check_simple_key()
+
+
+def _dump_stored_config(config: dict[str, Any]) -> str:
+    """The YAML sie-config stores for a model config, as the gateway reads it."""
+    return yaml.dump(config, Dumper=_StoredConfigDumper, default_flow_style=False, sort_keys=False)
+
+
+def _stored_yaml(config: dict[str, Any]) -> str:
+    """The YAML a write stores and publishes for ``config``, refusing with 422 a config past the caps."""
+    _reject_past_stored_caps(config)
+    return _dump_stored_config(config)
+
+
+def _reject_past_stored_caps(config: dict[str, Any]) -> None:
+    """Reject with 422 a model config past ``_MAX_EXPANDED_CONFIG_SIZE`` or ``_MAX_CONFIG_NODES``.
+
+    Called on the exact config a write stores or publishes. Intake checks the
+    body, but an append merges it into the stored model and a PUT adds
+    ``sie_id``, so the written config can pass a cap the body fit.
+    """
+    for check, cap, problem in (
+        (json_codec.first_expansion_past, _MAX_EXPANDED_CONFIG_SIZE, _PAST_EXPANSION_CAP),
+        (json_codec.first_node_count_past, _MAX_CONFIG_NODES, _PAST_NODE_CAP),
+    ):
+        path = check(config, cap)
+        if path is not None:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "validation_error",
+                    "details": [{"field": path, "message": f"'{path}' {problem}"}],
+                },
+            )
 
 
 def _reject_values_json_cannot_carry(config: dict[str, Any]) -> None:
@@ -449,7 +503,7 @@ def _reject_values_json_cannot_carry(config: dict[str, Any]) -> None:
 
     That is a mapping or list that holds itself through a YAML alias, one
     nested deeper than ``_MAX_CONFIG_DEPTH``, a config that passes
-    ``_MAX_EXPANDED_CONFIG_SIZE`` once its aliases are written out,
+    ``_MAX_EXPANDED_CONFIG_SIZE`` or ``_MAX_CONFIG_NODES`` once its aliases are written out,
     a YAML ``.nan`` or ``.inf``, a key that is not a string, and any other value
     outside mappings, lists, strings, integers, finite floats, booleans, null,
     dates and datetimes, such as ``!!binary``, ``!!set`` or a string with an
@@ -467,6 +521,7 @@ def _reject_values_json_cannot_carry(config: dict[str, Any]) -> None:
             lambda value: json_codec.first_expansion_past(value, _MAX_EXPANDED_CONFIG_SIZE),
             _PAST_EXPANSION_CAP,
         ),
+        (lambda value: json_codec.first_node_count_past(value, _MAX_CONFIG_NODES), _PAST_NODE_CAP),
         (json_codec.first_non_finite, "is not a finite number"),
         (json_codec.first_non_str_key, "is a mapping key that is not a string"),
         (json_codec.first_unsupported_value, "is not a value JSON can carry"),
@@ -516,12 +571,26 @@ class _RequestLoader(yaml.SafeLoader):
     loads it. An integer of more than ``_MAX_INT_DIGITS`` digits, after its
     sign, radix prefix and leading zeros, cannot be in range and is refused
     before it is converted: a base-60 integer converts in time quadratic in its
-    length, and a decimal one past 4,300 digits raises ValueError.
+    length, and a decimal one past 4,300 digits raises ValueError. A scalar
+    its tag cannot read, such as ``!!int ""`` or ``!!bool maybe``, is a
+    ConstructorError at its position, which the endpoints answer with 400.
     """
 
     def __init__(self, stream: str) -> None:
         super().__init__(stream)
         self._held_keys = 0
+
+    def construct_object(self, node: yaml.Node, deep: bool = False) -> Any:
+        # PyYAML's int, float, bool and timestamp constructors raise these on
+        # text their tag cannot read, where a YAML error is meant.
+        try:
+            return super().construct_object(node, deep=deep)
+        except (ValueError, LookupError, AttributeError, TypeError) as e:
+            if isinstance(node, yaml.ScalarNode):
+                text = repr(node.value[:64])
+            else:
+                text = "this sequence" if isinstance(node, yaml.SequenceNode) else "this mapping"
+            raise ConstructorError(None, None, f"{text} cannot be read as {node.tag}", node.start_mark) from e
 
     def flatten_mapping(self, node: yaml.MappingNode) -> None:
         super().flatten_mapping(node)
@@ -1014,6 +1083,14 @@ async def add_model(request: Request) -> Response:
             #        mutating existing metadata is NOT append-only, so
             #        it must go through an explicit operation, not get
             #        smuggled into a profile-append request.
+            # The registry keeps the model's fields and profiles, filesystem
+            # ones included, and adds what the append lacks. Without a store,
+            # the NATS delta and export write the model it holds, so that model
+            # is checked before anything is written, when the append grows it.
+            appended = model_registry.appended_full_config(config, created_profiles)
+            if appended is not None:
+                _reject_past_stored_caps(appended)
+
             epoch = 0
             config_yaml = ""
             if config_store and created_profiles:
@@ -1064,9 +1141,7 @@ async def add_model(request: Request) -> Response:
                         status_code=422,
                         detail={"error": "validation_error", "details": [{"message": str(e)}]},
                     ) from e
-                _reject_merged_past_expansion_cap(merged_config)
-
-                config_yaml = yaml.dump(merged_config, default_flow_style=False, sort_keys=False)
+                config_yaml = _stored_yaml(merged_config)
 
                 # Disk write BEFORE registry mutation.
                 await _await_committed(asyncio.to_thread(config_store.write_model, model_id, config_yaml))
@@ -1076,22 +1151,13 @@ async def add_model(request: Request) -> Response:
             #    succeed. If it does raise (e.g. OOM, bug), the on-disk
             #    YAML is still the source of truth and will be picked up
             #    by the next `reload()` or service restart.
-            if not config_store:
-                # Without a store the registry merges the append, and export
-                # writes the model it holds.
-                # It keeps the model's fields and profiles and adds the ones it
-                # lacks. A replay that adds nothing leaves the model as it is,
-                # even one already past the cap, so only growth is checked.
-                existing_full = model_registry.get_full_config(model_id)
-                if existing_full:
-                    profiles = existing_full.get("profiles", {})
-                    if any(key not in existing_full for key in config if key != "profiles") or any(
-                        name not in profiles for name in config.get("profiles", {})
-                    ):
-                        merged_profiles = {**config.get("profiles", {}), **profiles}
-                        _reject_merged_past_expansion_cap({**config, **existing_full, "profiles": merged_profiles})
+            # The registry checks the model again under its own lock, so the
+            # cap holds even if something changed the registry since the
+            # check above.
             try:
-                applied_created, applied_skipped, applied_affected = model_registry.add_model_config(config)
+                applied_created, applied_skipped, applied_affected = model_registry.add_model_config(
+                    config, check_full_config=_reject_past_stored_caps
+                )
             except ValueError as e:  # pragma: no cover -- defense in depth
                 raise HTTPException(
                     status_code=422,
@@ -1113,7 +1179,7 @@ async def add_model(request: Request) -> Response:
             if not config_store and created_profiles:
                 merged = model_registry.get_full_config(model_id)
                 if merged is not None:
-                    config_yaml = yaml.dump(merged, default_flow_style=False, sort_keys=False)
+                    config_yaml = _dump_stored_config(merged)
                 else:
                     # Registry did not retain the model (shouldn't happen,
                     # defensive). Fall back to the raw request body so
@@ -1418,7 +1484,8 @@ async def replace_model(request: Request, model_id: str) -> Response:
             epoch = 0
             config_yaml = ""
             if changed:
-                config_yaml = yaml.dump(config, default_flow_style=False, sort_keys=False)
+                # The registry takes this config as it is, sie_id included.
+                config_yaml = _stored_yaml(config)
                 # Persist FIRST (disk is source of truth on restart), then mutate.
                 if config_store:
                     await _await_committed(asyncio.to_thread(config_store.write_model, model_id, config_yaml))
@@ -1433,7 +1500,7 @@ async def replace_model(request: Request, model_id: str) -> Response:
                 # delta (matches add_model's no-store behaviour).
                 merged = model_registry.get_full_config(model_id)
                 if merged is not None:
-                    config_yaml = yaml.dump(merged, default_flow_style=False, sort_keys=False)
+                    config_yaml = _dump_stored_config(merged)
                 if config_store:
                     epoch = await _await_committed(asyncio.to_thread(config_store.increment_epoch))
 
@@ -2301,7 +2368,7 @@ async def export_snapshot(request: Request) -> Response:
             full_config = model_registry.get_full_config(model_name)
             if config_store is None and full_config:
                 model_config = full_config
-                raw_yaml = yaml.dump(full_config, default_flow_style=False, sort_keys=False)
+                raw_yaml = _dump_stored_config(full_config)
             else:
                 raw_yaml = (await asyncio.to_thread(config_store.read_model, model_name)) if config_store else None
 
@@ -2324,7 +2391,7 @@ async def export_snapshot(request: Request) -> Response:
                 if not model_config or not model_config.get("profiles"):
                     if full_config:
                         model_config = full_config
-                        raw_yaml = yaml.dump(full_config, default_flow_style=False, sort_keys=False)
+                        raw_yaml = _dump_stored_config(full_config)
                     elif not model_config:
                         model_config = {"sie_id": model_name}
 
