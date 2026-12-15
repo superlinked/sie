@@ -28,19 +28,19 @@ _TOKEN = "__modal_attempt_token"  # noqa: S105 - a query parameter name
 
 
 class _Recorder:
-    """HTTP server that answers scripted replies in order and records each request's method, path and auth."""
+    """HTTP server that answers scripted replies in order and records each request's method, path, auth and body."""
 
     def __init__(self, replies: list[tuple[int, bytes, dict[str, str]]]) -> None:
         self.replies = list(replies)
         self.requests: list[tuple[str, str]] = []
         self.authorizations: list[str | None] = []
+        self.bodies: list[bytes] = []
         recorder = self
 
         class Handler(BaseHTTPRequestHandler):
             def _answer(self) -> None:
                 length = int(self.headers.get("Content-Length") or 0)
-                if length:
-                    self.rfile.read(length)
+                recorder.bodies.append(self.rfile.read(length) if length else b"")
                 recorder.requests.append((self.command, self.path))
                 recorder.authorizations.append(self.headers.get("Authorization"))
                 status, body, headers = recorder.replies.pop(0) if recorder.replies else (500, b"", {})
@@ -840,6 +840,32 @@ async def test_async_refused_model_creates_no_legacy_pool(recorder: _Recorder, c
             else:
                 await result
     assert recorder.requests == []
+
+
+# Both clients keep their own copy of a legacy pool spec, so a name changed
+# in the caller's dict after construction never reaches the server.
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+def test_sync_legacy_pool_spec_is_copied_at_construction(recorder: _Recorder) -> None:
+    recorder.replies = [(200, b"{}", _JSON), _encoded()]
+    pool: Any = {"name": "eval", "gpus": {"l4": 1}}
+    with SIEClient(f"{recorder.origin}/prefix", pool=pool) as client:
+        pool["name"] = "a/b"
+        pool["gpus"]["l4"] = 9
+        client.encode("m", {"text": "hi"}, wait_for_capacity=False)
+    assert recorder.requests[:2] == [("POST", "/prefix/v1/pools"), ("POST", "/prefix/v1/encode/m")]
+    assert json.loads(recorder.bodies[0]) == {"name": "eval", "gpus": {"l4": 1}}
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+async def test_async_legacy_pool_spec_is_copied_at_construction(recorder: _Recorder) -> None:
+    recorder.replies = [(200, b"{}", _JSON), _encoded()]
+    pool: Any = {"name": "eval", "gpus": {"l4": 1}}
+    async with SIEAsyncClient(f"{recorder.origin}/prefix", pool=pool) as client:
+        pool["name"] = "a/b"
+        pool["gpus"]["l4"] = 9
+        await client.encode("m", {"text": "hi"}, wait_for_capacity=False)
+    assert recorder.requests[:2] == [("POST", "/prefix/v1/pools"), ("POST", "/prefix/v1/encode/m")]
+    assert json.loads(recorder.bodies[0]) == {"name": "eval", "gpus": {"l4": 1}}
 
 
 # The async client checks every relative path it joins. A query is not part

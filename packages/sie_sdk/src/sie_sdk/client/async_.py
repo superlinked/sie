@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import copy
 import json
 import logging
 import time
@@ -450,6 +451,9 @@ class SIEAsyncClient:
         # Normalize base_url (remove trailing slash)
         validate_base_url(base_url)
         validate_base_url_credentials(base_url, api_key)
+        # The spec is copied before it is checked, and the copy is kept, so a
+        # later change to the caller's dict cannot reach the server.
+        pool = copy.deepcopy(pool)
         # A spec without a name is refused below, with its own message.
         if pool is not None and "name" in pool:
             path_segment(pool["name"], "pool name")
