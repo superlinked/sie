@@ -419,7 +419,7 @@ class SIEClient:
         http_client: Optional configured synchronous HTTP client for custom
             transports, proxy/TLS policy, or dynamic authentication. Its base
             URL must match ``base_url`` exactly and redirects must be disabled.
-            SDK headers are added and requests stay confined to the gateway
+            It cannot be combined with userinfo in ``base_url``. SDK headers are added and requests stay confined to the gateway
             origin. Existing hooks, authentication, and transport settings are
             preserved. Pass ``api_key=""`` to avoid SDK environment credentials
             when the HTTP client supplies its own authentication. The SDK owns
@@ -552,6 +552,12 @@ class SIEClient:
         if http_client is None:
             self._client = httpx.Client(**client_kwargs)
         else:
+            # The http_client's own base URL would keep the userinfo in every
+            # request URL, and its requests could not be confined to the origin.
+            if base_url_auth is not None:
+                raise ValueError(
+                    "http_client cannot be combined with userinfo in base_url; configure auth on it instead"
+                )
             if str(http_client.base_url).rstrip("/") != str(httpx.URL(self._base_url)).rstrip("/"):
                 raise ValueError("http_client base URL must match base_url")
             if http_client.is_closed or http_client.follow_redirects:

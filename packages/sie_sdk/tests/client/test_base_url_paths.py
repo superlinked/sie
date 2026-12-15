@@ -1543,6 +1543,26 @@ async def test_watch_message_nested_too_deeply_raises_connection_error(synchrono
                         pass
 
 
+# A configured http_client cannot reach a base URL with userinfo: its own
+# base URL keeps the userinfo in every request URL, and the client could not
+# confine its requests to that origin. The pair is refused at construction,
+# without showing the userinfo, and the http_client is left as it was.
+@pytest.mark.parametrize("base", ["https://u:s3cret@gateway.test", "https://u:s3cret@gateway.test/prefix"])
+def test_sync_http_client_with_a_userinfo_base_url_is_refused(monkeypatch: pytest.MonkeyPatch, base: str) -> None:
+    monkeypatch.delenv("SIE_API_KEY", raising=False)
+    http = httpx.Client(base_url=base)
+    try:
+        with pytest.raises(ValueError, match="http_client") as error:
+            SIEClient(base, http_client=http)
+        assert "s3cret" not in str(error.value)
+        assert "s3cret" not in repr(error.value)
+        assert error.value.__cause__ is None
+        assert http.event_hooks["request"] == []
+        assert "Authorization" not in http.headers
+    finally:
+        http.close()
+
+
 # The async client checks every relative path it joins. A query is not part
 # of the path, and the paths the SDK builds pass.
 @pytest.mark.parametrize(
