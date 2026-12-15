@@ -1020,6 +1020,8 @@ _GENERATE_RUNGS: dict[str, _Rung] = {
         (_coded(503, "MODEL_LOADING", "3"), None), None, 2, 3.0, 1, (("wait_for_capacity", False),)
     ),
     "model_loading_wait_ends_budget": _Rung((_coded(503, "MODEL_LOADING", "300"),), ModelLoadingError, 1, 0.0, 0),
+    # A wait exactly as long as the remaining budget also ends it.
+    "model_loading_wait_equals_budget": _Rung((_coded(503, "MODEL_LOADING", "60"),), ModelLoadingError, 1, 0.0, 0),
     "lora_loading_is_terminal": _Rung((_coded(503, "LORA_LOADING", "2"),), ServerError, 1, 0.0, 0),
     "resource_exhausted_then_success": _Rung((_coded(503, "RESOURCE_EXHAUSTED", "2"), None), None, 2, 2.0, 1),
     "resource_exhausted_retries_spent": _Rung(
