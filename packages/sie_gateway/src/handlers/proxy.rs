@@ -2153,7 +2153,7 @@ fn check_governed_bundle(
             Json(json_openai_error(
                 format!(
                     "Bundle override '{}' conflicts with the deployment route for this model",
-                    bundle_override
+                    shown_model(bundle_override)
                 ),
                 oai_type::INVALID_REQUEST,
                 Some("model"),
@@ -14279,6 +14279,8 @@ mod invalid_input_status_tests;
 #[cfg(test)]
 mod refusal_echo_tests;
 
+#[cfg(test)]
+mod bundle_override_echo_tests;
 #[cfg(test)]
 mod field_echo_tests;
 #[cfg(test)]
