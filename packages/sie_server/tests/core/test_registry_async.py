@@ -72,6 +72,15 @@ def _record_unload(adapter: MagicMock) -> threading.Event:
     return unloaded
 
 
+async def _wait_until(condition: Callable[[], bool], message: str, timeout_s: float = 5.0) -> None:
+    """Wait, bounded, until ``condition`` holds, however slowly the monitor runs."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    while not condition():
+        assert loop.time() < deadline, message
+        await asyncio.sleep(0.01)
+
+
 @pytest.mark.parametrize("mutation", ["add", "remove", "replace"])
 async def test_pinned_executions_delay_config_mutation_without_serializing_readers(mutation: str) -> None:
     registry = ModelRegistry()
@@ -871,8 +880,6 @@ class TestProactiveEviction:
 
     async def test_background_monitor_loop_runs(self) -> None:
         """Background monitor loop runs and checks pressure periodically."""
-        import asyncio
-
         from sie_server.core.memory import MemoryConfig
 
         # Create registry with short check interval for testing
@@ -894,10 +901,7 @@ class TestProactiveEviction:
         with patch.object(registry._memory_manager, "check_pressure", side_effect=counting_check):
             await registry.start_memory_monitor()
             try:
-                # Wait for a few check cycles
-                await asyncio.sleep(0.02)
-                # Should have been called multiple times
-                assert check_count >= 2
+                await _wait_until(lambda: check_count >= 2, "the monitor checked pressure fewer than twice")
             finally:
                 await registry.stop_memory_monitor()
 
@@ -917,11 +921,13 @@ class TestProactiveEviction:
         mock_load_adapter.return_value = mock_adapter
 
         await registry.load_async("model-a", "cpu")
-        registry._memory_manager.check_pressure = MagicMock(return_value=True)
+        check_pressure = registry._memory_manager.check_pressure = MagicMock(return_value=True)
 
         await registry.start_memory_monitor()
         try:
-            await asyncio.sleep(0.02)
+            # A pass checks pressure at most three times before it skips the
+            # sole model, so ten checks span several complete passes.
+            await _wait_until(lambda: check_pressure.call_count >= 10, "the monitor never completed a pass")
         finally:
             await registry.stop_memory_monitor()
 
