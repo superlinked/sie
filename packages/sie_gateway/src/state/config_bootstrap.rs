@@ -1566,7 +1566,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/v1/configs/bundles/default"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
-                "name: default\npriority: 10\nadapters:\n  - sie_server.adapters.pytorch_embedding\n",
+                "name: default\npriority: 10\nadapters:\n  - sie_server.adapters.pytorch_embedding.adapter\n",
             ))
             .mount(&server)
             .await;

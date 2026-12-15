@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-from sie_server.adapters.pytorch_embedding import PyTorchEmbeddingAdapter
+from sie_server.adapters.pytorch_embedding.adapter import PyTorchEmbeddingAdapter
 from sie_server.types.inputs import AudioInput, Item
 
 QUERY_TEMPLATE = "task: search result | query: {text}"
@@ -149,9 +149,9 @@ def _load(adapter: PyTorchEmbeddingAdapter, device: str, model_config: Any, auto
     model.config = model_config
     model.to.return_value = model
     with (
-        patch("sie_server.adapters.pytorch_embedding.AutoTokenizer"),
-        patch("sie_server.adapters.pytorch_embedding.AutoModel") as auto_model,
-        patch("sie_server.adapters.pytorch_embedding.AutoConfig") as auto_config_cls,
+        patch("sie_server.adapters.pytorch_embedding.adapter.AutoTokenizer"),
+        patch("sie_server.adapters.pytorch_embedding.adapter.AutoModel") as auto_model,
+        patch("sie_server.adapters.pytorch_embedding.adapter.AutoConfig") as auto_config_cls,
     ):
         auto_model.from_pretrained.return_value = model
         auto_config_cls.from_pretrained.return_value = auto_config

@@ -6684,7 +6684,7 @@ name: default
 priority: 10
 adapters:
   - sie_server.adapters.sentence_transformer
-  - sie_server.adapters.pytorch_embedding
+  - sie_server.adapters.pytorch_embedding.adapter
 "#,
         )
         .unwrap();
@@ -6700,7 +6700,7 @@ adapters:
         // Same sie_id and profile, different adapter_path: conflict.
         let err = registry
             .add_model_config(cfg_for_test_model(
-                "sie_server.adapters.pytorch_embedding:PyTorchEmbeddingAdapter",
+                "sie_server.adapters.pytorch_embedding.adapter:PyTorchEmbeddingAdapter",
                 4096,
             ))
             .expect_err("plain add_model_config must reject conflicting profile config");
@@ -7056,7 +7056,7 @@ adapters:
                     "default".to_string(),
                     crate::types::model::ProfileConfig {
                         adapter_path: Some(
-                            "sie_server.adapters.pytorch_embedding:PyTorchEmbeddingAdapter"
+                            "sie_server.adapters.pytorch_embedding.adapter:PyTorchEmbeddingAdapter"
                                 .to_string(),
                         ),
                         max_batch_tokens: Some(4096),
@@ -7077,7 +7077,7 @@ adapters:
         let new_bundles = vec![BundleInfo {
             name: "torch".to_string(),
             priority: 10,
-            adapters: vec!["sie_server.adapters.pytorch_embedding".to_string()],
+            adapters: vec!["sie_server.adapters.pytorch_embedding.adapter".to_string()],
             engine: DEFAULT_ENGINE.to_string(),
         }];
         registry
@@ -7261,7 +7261,7 @@ name: default
 priority: 10
 adapters:
   - sie_server.adapters.sentence_transformer
-  - sie_server.adapters.pytorch_embedding
+  - sie_server.adapters.pytorch_embedding.adapter
 "#,
         )
         .unwrap();
@@ -7279,7 +7279,7 @@ adapters:
         // the same profile. Authoritative apply must accept it.
         registry
             .add_model_config_authoritative(cfg_for_test_model(
-                "sie_server.adapters.pytorch_embedding:PyTorchEmbeddingAdapter",
+                "sie_server.adapters.pytorch_embedding.adapter:PyTorchEmbeddingAdapter",
                 8192,
             ))
             .expect("authoritative apply must override on diff, not fail");
@@ -7291,7 +7291,7 @@ adapters:
         // call would hit append-only and return Err.
         let (created, _skipped, _bundles) = registry
             .add_model_config(cfg_for_test_model(
-                "sie_server.adapters.pytorch_embedding:PyTorchEmbeddingAdapter",
+                "sie_server.adapters.pytorch_embedding.adapter:PyTorchEmbeddingAdapter",
                 8192,
             ))
             .expect("replay of the now-stored config must succeed under append-only");

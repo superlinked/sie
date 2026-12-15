@@ -26,7 +26,7 @@ adapters:
 - sie_server.adapters.nemo_colembed
 - sie_server.adapters.nomic_flash
 - sie_server.adapters.owlv2.adapter
-- sie_server.adapters.pytorch_embedding
+- sie_server.adapters.pytorch_embedding.adapter
 - sie_server.adapters.qwen2_flash
 - sie_server.adapters.qwen2_flash_cross_encoder.adapter
 - sie_server.adapters.qwen3_vl_embedding

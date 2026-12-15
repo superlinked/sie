@@ -3,7 +3,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 
 import pytest
-from sie_server.adapters.pytorch_embedding import PyTorchEmbeddingAdapter
+from sie_server.adapters.pytorch_embedding.adapter import PyTorchEmbeddingAdapter
 
 
 class TestPyTorchEmbeddingAdapterRevision:
@@ -23,8 +23,8 @@ class TestPyTorchEmbeddingAdapterRevision:
         mock_tokenizer = MagicMock()
 
         with (
-            patch("sie_server.adapters.pytorch_embedding.AutoTokenizer") as mock_tok_cls,
-            patch("sie_server.adapters.pytorch_embedding.AutoModel") as mock_mdl_cls,
+            patch("sie_server.adapters.pytorch_embedding.adapter.AutoTokenizer") as mock_tok_cls,
+            patch("sie_server.adapters.pytorch_embedding.adapter.AutoModel") as mock_mdl_cls,
         ):
             mock_tok_cls.from_pretrained.return_value = mock_tokenizer
             mock_mdl_cls.from_pretrained.return_value = mock_model
