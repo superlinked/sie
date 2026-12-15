@@ -653,14 +653,21 @@ def test_path_walkers_do_not_copy_the_path_into_every_node(walker: str) -> None:
     # 20 keys of 1000 characters above 2000 elements: a walker that copies the
     # 20 KB path into each pending element holds about 40 MB at once.
     config = _long_path_above_a_wide_list(2000)
-    tracemalloc.start()
+    # Measure from a reset peak, and leave a session started outside the test
+    # (PYTHONTRACEMALLOC) running with its history.
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
     try:
+        tracemalloc.reset_peak()
+        before, _peak = tracemalloc.get_traced_memory()
         assert getattr(json_codec, walker)(config) is None
         _current, peak = tracemalloc.get_traced_memory()
     finally:
-        tracemalloc.stop()
+        if not was_tracing:
+            tracemalloc.stop()
 
-    assert peak < 2 << 20
+    assert peak - before < 2 << 20
 
 
 def test_path_walkers_render_the_path_of_a_hit_below_a_long_path() -> None:
