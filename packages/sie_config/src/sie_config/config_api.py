@@ -77,9 +77,9 @@ _MAX_EXPANDED_CONFIG_SIZE = 4_194_304
 # bundle config hash writer refuses past 255 levels. The deepest model config
 # in the repository, superlinked/pii-redact, nests 8 levels.
 _MAX_CONFIG_DEPTH = 64
-# The longest integer from -(2**63) to 2**64 - 1 without leading zeros or
-# underscores: a sign, ``0b`` and 64 binary digits.
-_MAX_INT_TEXT = 67
+# The most digits an integer from -(2**63) to 2**64 - 1 has in any base YAML
+# reads, after its sign, ``0b`` or ``0x`` and leading zeros: 64 binary digits.
+_MAX_INT_DIGITS = 64
 _MAX_ALIASES = 1024
 
 # In-memory idempotency cache: maps Idempotency-Key -> (status_code, response_body, payload_hash).
@@ -500,10 +500,10 @@ class _RequestLoader(yaml.SafeLoader):
     is made. A document whose mappings hold more than
     ``_MAX_EXPANDED_CONFIG_SIZE`` keys while it loads is refused. Merges run in
     PyYAML's own order, so a document within the cap loads as ``safe_load``
-    loads it. An integer longer than
-    ``_MAX_INT_TEXT`` cannot be in range and is refused before it is converted:
-    a base-60 integer converts in time quadratic in its length, and a decimal
-    one past 4,300 digits raises ValueError.
+    loads it. An integer of more than ``_MAX_INT_DIGITS`` digits, after its
+    sign, radix prefix and leading zeros, cannot be in range and is refused
+    before it is converted: a base-60 integer converts in time quadratic in its
+    length, and a decimal one past 4,300 digits raises ValueError.
     """
 
     def __init__(self, stream: str) -> None:
@@ -519,8 +519,13 @@ class _RequestLoader(yaml.SafeLoader):
             )
 
     def construct_yaml_int(self, node: yaml.ScalarNode) -> int:
-        if len(node.value.replace("_", "")) > _MAX_INT_TEXT:
-            raise _yaml_refusal(node, f"An integer of more than {_MAX_INT_TEXT} characters is out of range")
+        # construct_scalar refuses a sequence or mapping tagged !!int. YAML reads
+        # leading zeros as octal, hex or binary, which convert in linear time.
+        digits = str(self.construct_scalar(node)).replace("_", "").lstrip("+-")
+        if digits[:2] in ("0b", "0x"):
+            digits = digits[2:]
+        if len(digits.lstrip("0")) > _MAX_INT_DIGITS:
+            raise _yaml_refusal(node, f"An integer of more than {_MAX_INT_DIGITS} digits is out of range")
         return super().construct_yaml_int(node)
 
 

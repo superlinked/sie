@@ -940,11 +940,11 @@ _RUNTIME_N = "profiles.default.adapter_options.runtime.n"
         (
             "        n: &n " + "1" * 4_300 + "\n        m: [" + ",".join(["*n"] * 1_000) + "]",
             None,
-            "An integer of more than 67 characters is out of range (line 8, column 12)",
+            "An integer of more than 64 digits is out of range (line 8, column 12)",
         ),
-        ("        n: 0x" + "f" * 4_000, None, "An integer of more than 67 characters is out of range"),
-        ("        n: " + "1" * 4_301, None, "An integer of more than 67 characters is out of range"),
-        ("        n: 1" + ":1" * 100, None, "An integer of more than 67 characters is out of range"),
+        ("        n: 0x" + "f" * 4_000, None, "An integer of more than 64 digits is out of range"),
+        ("        n: " + "1" * 4_301, None, "An integer of more than 64 digits is out of range"),
+        ("        n: 1" + ":1" * 100, None, "An integer of more than 64 digits is out of range"),
     ],
     ids=[
         "u64_plus_one",
@@ -976,7 +976,36 @@ def test_write_refuses_an_integer_outside_what_meteorjson_wrote(
     assert client.get("/v1/configs/export").status_code == 200
 
 
-@pytest.mark.parametrize("value", ["18446744073709551615", "-9223372036854775808", "0xffffffffffffffff", "1_000"])
+@pytest.mark.parametrize("node", ["!!int [1]", "!!int {a: 1}"], ids=["sequence", "mapping"])
+@pytest.mark.parametrize("method", ["POST", "PUT", "PUT alias"])
+def test_write_answers_400_for_a_sequence_or_mapping_tagged_int(tmp_path: Path, method: str, node: str) -> None:
+    client = _client(tmp_path)
+    if method == "PUT alias":
+        response = client.put("/v1/configs/aliases/short", content=f"target: {node}")
+    else:
+        body = _model_yaml("org/model", "0.5").replace("temperature: 0.5", f"n: {node}")
+        if method == "POST":
+            response = client.post("/v1/configs/models", content=body)
+        else:
+            response = client.put("/v1/configs/models/org/model", content=body)
+
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"]["error"] == "parse_error"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "18446744073709551615",
+        "-9223372036854775808",
+        "0xffffffffffffffff",
+        "1_000",
+        # Leading zeros: YAML reads these as octal, hex and binary 1, -255 and -1.
+        "0" * 67 + "1",
+        "-0x" + "0" * 100 + "ff",
+        "-0b" + "0" * 5_000 + "1",
+    ],
+)
 @pytest.mark.parametrize("method", ["POST", "PUT"])
 def test_write_accepts_an_integer_in_range_and_export_writes_it(tmp_path: Path, method: str, value: str) -> None:
     client = _client(tmp_path)
@@ -989,7 +1018,8 @@ def test_write_accepts_an_integer_in_range_and_export_writes_it(tmp_path: Path, 
     assert response.status_code in {200, 201}, response.text
     models = {model["model_id"]: model for model in client.get("/v1/configs/export").json()["models"]}
     runtime = models["org/model"]["model_config"]["profiles"]["default"]["adapter_options"]["runtime"]
-    assert runtime["n"] == yaml.safe_load(value)
+    assert type(runtime["n"]) is int
+    assert runtime["n"] == yaml.safe_load(f"n: {value}")["n"]
 
 
 def _merge_chain_lines(levels: int, indent: str) -> str:
