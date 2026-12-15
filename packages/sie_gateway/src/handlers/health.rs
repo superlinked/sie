@@ -1,7 +1,7 @@
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
+use axum::extract::{Request, State};
 use axum::http::header;
-use axum::http::StatusCode;
+use axum::http::{Extensions, StatusCode};
 use axum::response::{Html, IntoResponse};
 use axum::Json;
 use serde_json::json;
@@ -10,6 +10,8 @@ use std::time::Duration;
 
 use crate::server::AppState;
 
+mod caller_view;
+
 /// Static HTML status page
 #[utoipa::path(
     get,
@@ -17,8 +19,14 @@ use crate::server::AppState;
     tag = "health",
     responses((status = 200, description = "HTML gateway status page", body = String, content_type = "text/html"))
 )]
-pub async fn status_page(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let cluster = state.registry.get_cluster_status().await;
+pub async fn status_page(State(state): State<Arc<AppState>>, req: Request) -> impl IntoResponse {
+    let ext = caller_view::judged_extensions(&state, req.uri().path(), req.extensions());
+    let (cluster, _) = caller_view::for_caller(
+        &state,
+        &ext,
+        state.registry.get_cluster_status().await,
+        Default::default(),
+    );
     let status_str = if cluster.worker_count > 0 {
         "healthy"
     } else {
@@ -125,13 +133,14 @@ pub async fn readyz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     tag = "health",
     responses((status = 200, description = "Gateway cluster health", body = crate::openapi::HealthResponse))
 )]
-pub async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let cluster = state.registry.get_cluster_status().await;
-    let pending_generation = state
-        .work_publisher
-        .as_ref()
-        .map(|publisher| publisher.pending_generation_snapshot())
-        .unwrap_or_default();
+pub async fn health(State(state): State<Arc<AppState>>, req: Request) -> impl IntoResponse {
+    let ext = caller_view::judged_extensions(&state, req.uri().path(), req.extensions());
+    let (cluster, pending_generation) = caller_view::for_caller(
+        &state,
+        &ext,
+        state.registry.get_cluster_status().await,
+        pending_generation(&state),
+    );
     let status_str = if cluster.worker_count > 0 {
         "healthy"
     } else {
@@ -169,33 +178,49 @@ pub async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 pub async fn ws_cluster_status(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
+    req: Request,
 ) -> impl IntoResponse {
-    ws.on_upgrade(|socket| handle_cluster_status_ws(socket, state))
+    let ext = caller_view::judged_extensions(&state, req.uri().path(), req.extensions());
+    ws.on_upgrade(|socket| handle_cluster_status_ws(socket, state, ext))
 }
 
-async fn handle_cluster_status_ws(mut socket: WebSocket, state: Arc<AppState>) {
+/// The generation work pending in this replica's queue.
+fn pending_generation(state: &AppState) -> crate::queue::publisher::PendingGenerationSnapshot {
+    state
+        .work_publisher
+        .as_ref()
+        .map(|publisher| publisher.pending_generation_snapshot())
+        .unwrap_or_default()
+}
+
+/// One `/ws/cluster-status` message, as the caller in `ext` may see it.
+async fn cluster_status_message(state: &AppState, ext: &Extensions) -> serde_json::Value {
+    let (status, pending_generation) = caller_view::for_caller(
+        state,
+        ext,
+        state.registry.get_cluster_status().await,
+        pending_generation(state),
+    );
+    // nested cluster sub-object in WS feed
+    serde_json::json!({
+        "timestamp": status.timestamp,
+        "cluster": {
+            "worker_count": status.worker_count,
+            "gpu_count": status.gpu_count,
+            "models_loaded": status.models_loaded,
+            "total_qps": status.total_qps,
+        },
+        "workers": status.workers,
+        "models": status.models,
+        "pending_generation": pending_generation,
+    })
+}
+
+async fn handle_cluster_status_ws(mut socket: WebSocket, state: Arc<AppState>, ext: Extensions) {
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     loop {
         interval.tick().await;
-        let status = state.registry.get_cluster_status().await;
-        let pending_generation = state
-            .work_publisher
-            .as_ref()
-            .map(|publisher| publisher.pending_generation_snapshot())
-            .unwrap_or_default();
-        // nested cluster sub-object in WS feed
-        let nested = serde_json::json!({
-            "timestamp": status.timestamp,
-            "cluster": {
-                "worker_count": status.worker_count,
-                "gpu_count": status.gpu_count,
-                "models_loaded": status.models_loaded,
-                "total_qps": status.total_qps,
-            },
-            "workers": status.workers,
-            "models": status.models,
-            "pending_generation": pending_generation,
-        });
+        let nested = cluster_status_message(&state, &ext).await;
         let json = match serde_json::to_string(&nested) {
             Ok(j) => j,
             Err(_) => break,
@@ -404,3 +429,6 @@ mod tests {
         assert_eq!(readyz(&app).await, (StatusCode::OK, "ok".to_string()));
     }
 }
+
+#[cfg(test)]
+mod visibility_tests;
