@@ -501,6 +501,12 @@ def test_sync_transport_timeouts_retry_only_before_send(
     assert len(seen) == attempts
 
 
+# aiohttp 3.10 added ConnectionTimeoutError, so a connect timeout can be told
+# from a read timeout and retried. aiohttp 3.9, which the SDK still supports,
+# reports both as ServerTimeoutError, which the client never retries.
+_AIOHTTP_NAMES_CONNECT_TIMEOUTS = hasattr(aiohttp, "ConnectionTimeoutError")
+
+
 class _FirstConnectTimesOut(aiohttp.TCPConnector):
     attempts = 0
 
@@ -522,10 +528,19 @@ async def test_async_connect_timeout_is_retried(
     monkeypatch.setattr(async_module.aiohttp, "TCPConnector", _FirstConnectTimesOut)
     stub.replies = [_success(operation)]
     async with SIEAsyncClient(stub.url) as client:
-        await _call_async(client, operation)
-        assert client.last_retry_count == 1
-    assert _FirstConnectTimesOut.attempts == 2
-    assert len(stub.paths) == 1
+        if _AIOHTTP_NAMES_CONNECT_TIMEOUTS:
+            await _call_async(client, operation)
+            assert client.last_retry_count == 1
+        else:
+            with pytest.raises(SIEConnectionError):
+                await _call_async(client, operation)
+            assert client.last_retry_count == 0
+    if _AIOHTTP_NAMES_CONNECT_TIMEOUTS:
+        assert _FirstConnectTimesOut.attempts == 2
+        assert len(stub.paths) == 1
+    else:
+        assert _FirstConnectTimesOut.attempts == 1
+        assert stub.paths == []
 
 
 def test_timeout_resolution_keeps_timeout_s_meaning() -> None:
