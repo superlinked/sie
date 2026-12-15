@@ -533,3 +533,6 @@ mod tests {
         assert!(out.is_empty());
     }
 }
+
+#[cfg(test)]
+mod echo_tests;
