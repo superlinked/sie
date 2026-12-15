@@ -184,7 +184,8 @@ async def test_idle_eviction_unloads_stale_model(mock_load_adapter: MagicMock) -
     adapters = [make_adapter() for _ in range(2)]
     mock_load_adapter.side_effect = adapters
 
-    reg = _build_registry(idle_evict_s=1)
+    # model-b stays fresh for the whole test, however long a slow runner takes.
+    reg = _build_registry(idle_evict_s=60)
     for name in ["model-a", "model-b"]:
         reg.add_config(_make_config(name=name, hf_id=f"org/{name}"))
         await reg.load_async(name, device="cpu")
