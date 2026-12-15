@@ -1363,8 +1363,16 @@ class SIEAsyncClient:
                 entry = self._pools.pop(pool_name, None)
 
         if isinstance(entry, _PoolCreationInFlight):
-            with contextlib.suppress(asyncio.CancelledError, PoolError, SIEConnectionError):
+            try:
                 await asyncio.shield(entry.future)
+            except asyncio.CancelledError:
+                # The shield keeps the creation running, so its future is
+                # cancelled only when the creation was. Otherwise this caller
+                # was cancelled, and sends no DELETE.
+                if not entry.future.cancelled():
+                    raise
+            except Exception:  # noqa: BLE001, S110 - a creation's own failure, of any type, does not stop the delete
+                pass
             async with self._pools_lock:
                 entry = self._pools.pop(pool_name, None)
 

@@ -1064,6 +1064,61 @@ class TestAsyncPoolOperations:
         assert "my-pool" not in client._pools
         await client.close()
 
+    # A delete_pool caller that is cancelled while a creation is in flight
+    # sends no DELETE, and a creation that fails in any way does not stop
+    # the delete.
+    @pytest.mark.asyncio
+    async def test_cancelled_delete_pool_during_creation_sends_no_delete(self) -> None:
+        release = asyncio.Event()
+
+        async def slow_post(*_args: object, **_kwargs: object) -> _AioResponse:
+            await release.wait()
+            return _make_json_response({"status": {"state": "active"}})
+
+        client = SIEAsyncClient("http://localhost:8080")
+        client._post = slow_post  # type: ignore
+        client._delete = AsyncMock(return_value=_make_json_response({}))  # type: ignore
+
+        creating = asyncio.create_task(client.create_pool("my-pool", gpus={"l4": 1}))
+        await asyncio.sleep(0)
+        deleting = asyncio.create_task(client.delete_pool("my-pool"))
+        await asyncio.sleep(0)
+        deleting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(deleting, timeout=5)
+
+        release.set()
+        await asyncio.wait_for(creating, timeout=5)
+        client._delete.assert_not_awaited()
+        assert not isinstance(client._pools["my-pool"], _PoolCreationInFlight)
+        await client.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", [ValueError("bad spec"), RecursionError("deep")])
+    async def test_delete_pool_proceeds_after_any_creation_failure(self, failure: Exception) -> None:
+        release = asyncio.Event()
+
+        async def failing_post(*_args: object, **_kwargs: object) -> _AioResponse:
+            await release.wait()
+            raise failure
+
+        client = SIEAsyncClient("http://localhost:8080")
+        client._post = failing_post  # type: ignore
+        client._delete = AsyncMock(return_value=_make_json_response({}))  # type: ignore
+
+        creating = asyncio.create_task(client.create_pool("my-pool", gpus={"l4": 1}))
+        await asyncio.sleep(0)
+        deleting = asyncio.create_task(client.delete_pool("my-pool"))
+        await asyncio.sleep(0)
+        release.set()
+
+        assert await asyncio.wait_for(deleting, timeout=5) is True
+        with pytest.raises(type(failure)):
+            await asyncio.wait_for(creating, timeout=5)
+        client._delete.assert_awaited_once()
+        assert "my-pool" not in client._pools
+        await client.close()
+
     @pytest.mark.asyncio
     async def test_create_pool_cancel_cleans_inflight_entry(self) -> None:
         async def slow_post(*_args: object, **_kwargs: object) -> _AioResponse:
