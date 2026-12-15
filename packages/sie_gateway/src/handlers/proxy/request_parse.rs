@@ -539,8 +539,9 @@ fn validate_score_rmpv_map_keys(
             });
         };
         if !seen.insert(key) {
+            let key = shown_model(key);
             let field = if path.is_empty() {
-                key.to_string()
+                key
             } else {
                 format!("{path}.{key}")
             };
@@ -571,8 +572,9 @@ pub(super) fn validate_generate_rmpv_map_keys(
             ));
         };
         if !seen.insert(key) {
+            let key = shown_model(key);
             let field = if path.is_empty() {
-                key.to_string()
+                key
             } else {
                 format!("{path}.{key}")
             };
@@ -593,9 +595,9 @@ pub(super) fn validate_generate_rmpv_json_value(
                 let rmpv::Value::String(key) = key else {
                     unreachable!("map keys were validated above")
                 };
-                let key = key.as_str().expect("map key UTF-8 was validated above");
+                let key = shown_model(key.as_str().expect("map key UTF-8 was validated above"));
                 let child_path = if path.is_empty() {
-                    key.to_string()
+                    key
                 } else {
                     format!("{path}.{key}")
                 };
@@ -1284,8 +1286,10 @@ pub(super) fn generate_params_from_rmpv(
         };
         validate_generate_rmpv_json_value(
             value,
-            key.as_str()
-                .expect("top-level generate key UTF-8 was validated above"),
+            &shown_model(
+                key.as_str()
+                    .expect("top-level generate key UTF-8 was validated above"),
+            ),
         )
         .map_err(validation_response)?;
     }
@@ -2259,3 +2263,5 @@ pub(super) fn native_generate_image_input_allowed(
 
 #[cfg(test)]
 mod echo_tests;
+#[cfg(test)]
+mod key_echo_tests;

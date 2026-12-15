@@ -1,0 +1,134 @@
+//! The MessagePack key checks of native generate and score run before the
+//! unknown-field checks, and repeat the field name they refuse in the message
+//! and, for generate, in `param`. A name over 64 characters is cut to its
+//! first 64, counted in characters, so a multibyte name is cut whole.
+
+use super::*;
+use axum::body::to_bytes;
+
+type Map = Vec<(rmpv::Value, rmpv::Value)>;
+
+fn text(value: &str) -> rmpv::Value {
+    rmpv::Value::from(value)
+}
+
+/// A MessagePack string whose bytes are not UTF-8.
+fn invalid_utf8() -> rmpv::Value {
+    rmpv::decode::read_value(&mut &[0xa1, 0xff][..]).expect("one-byte string")
+}
+
+fn generate(extra: Map) -> Map {
+    let mut map = vec![
+        (text("prompt"), text("hi")),
+        (text("max_new_tokens"), rmpv::Value::from(4)),
+    ];
+    map.extend(extra);
+    map
+}
+
+/// A field `name` holding a map whose one key is `key`.
+fn holding(name: &str, key: rmpv::Value) -> (rmpv::Value, rmpv::Value) {
+    (
+        text(name),
+        rmpv::Value::Map(vec![(key, rmpv::Value::from(0))]),
+    )
+}
+
+/// Generate bodies whose refusal repeats `name`, with the `param` each names.
+fn generate_cases(name: &str) -> Vec<(&'static str, Map, String)> {
+    let doubled = || vec![(text(name), rmpv::Value::from(1)); 2];
+    vec![
+        ("a doubled field", generate(doubled()), name.to_string()),
+        (
+            "a doubled options field",
+            generate(vec![(text("options"), rmpv::Value::Map(doubled()))]),
+            format!("options.{name}"),
+        ),
+        (
+            "a field with a non-string key",
+            generate(vec![holding(name, rmpv::Value::from(1))]),
+            name.to_string(),
+        ),
+        (
+            "a field with a non-UTF-8 key",
+            generate(vec![holding(name, invalid_utf8())]),
+            name.to_string(),
+        ),
+        (
+            "an options field with a non-string key",
+            generate(vec![(
+                text("options"),
+                rmpv::Value::Map(vec![holding(name, rmpv::Value::from(1))]),
+            )]),
+            format!("options.{name}"),
+        ),
+    ]
+}
+
+/// Score bodies whose refusal repeats `name`.
+fn score_cases(name: &str) -> Vec<(&'static str, Map)> {
+    let doubled = || vec![(text(name), rmpv::Value::from(1)); 2];
+    vec![
+        ("a doubled score field", doubled()),
+        (
+            "a doubled score options field",
+            vec![(text("options"), rmpv::Value::Map(doubled()))],
+        ),
+    ]
+}
+
+async fn generate_refusal(case: &str, map: &Map) -> (String, String) {
+    let response = match generate_params_from_rmpv(map) {
+        Ok(_) => panic!("{case}: accepted"),
+        Err(response) => response,
+    };
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{case}");
+    let bytes = to_bytes(response.into_body(), 1 << 22).await.expect("body");
+    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON body");
+    (
+        body["error"]["message"]
+            .as_str()
+            .expect("message")
+            .to_string(),
+        body["error"]["param"].as_str().expect("param").to_string(),
+    )
+}
+
+fn score_refusal(case: &str, map: &Map) -> String {
+    match validate_score_grammar_rmpv(map) {
+        Ok(()) => panic!("{case}: accepted"),
+        Err(message) => message,
+    }
+}
+
+#[tokio::test]
+async fn a_short_name_is_repeated_whole() {
+    for (case, map, param) in generate_cases("short_name") {
+        let (message, answered) = generate_refusal(case, &map).await;
+        assert!(message.contains("short_name"), "{case}: {message}");
+        assert_eq!(answered, param, "{case}");
+    }
+    for (case, map) in score_cases("short_name") {
+        let message = score_refusal(case, &map);
+        assert!(message.contains("short_name"), "{case}: {message}");
+    }
+}
+
+#[tokio::test]
+async fn a_long_name_is_cut_at_64_characters() {
+    for unit in ["k", "é"] {
+        let (long, cut, over) = (unit.repeat(10_000), unit.repeat(64), unit.repeat(65));
+        let expected = generate_cases(&cut);
+        for ((case, map, _), (_, _, param)) in generate_cases(&long).into_iter().zip(expected) {
+            let (message, answered) = generate_refusal(case, &map).await;
+            assert!(message.contains(&cut), "{case}: {message}");
+            assert!(!message.contains(&over), "{case}: {} bytes", message.len());
+            assert_eq!(answered, param, "{case}");
+        }
+        for (case, map) in score_cases(&long) {
+            let message = score_refusal(case, &map);
+            assert!(message.contains(&cut), "{case}: {message}");
+            assert!(!message.contains(&over), "{case}: {} bytes", message.len());
+        }
+    }
+}
