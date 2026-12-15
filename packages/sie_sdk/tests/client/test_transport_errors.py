@@ -267,7 +267,8 @@ def test_sync_connect_failure_hides_base_url_credentials(call: str, monkeypatch:
         raise httpx.ConnectError(f"connect failed for {CREDENTIALED_BASE}", request=request)
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", refuse)
-    with SIEClient(CREDENTIALED_BASE) as client:
+    # An explicit empty key keeps SIE_API_KEY from refusing the userinfo.
+    with SIEClient(CREDENTIALED_BASE, api_key="") as client:
         with pytest.raises(SIEConnectionError) as raised:
             if call == "encode":
                 client.encode("m", {"text": "hi"}, wait_for_capacity=False)
@@ -286,7 +287,7 @@ async def test_async_connect_failure_hides_base_url_credentials(call: str, monke
         raise aiohttp.ClientConnectionError(f"connect failed for {CREDENTIALED_BASE}")
 
     monkeypatch.setattr(aiohttp.ClientSession, "_request", refuse)
-    async with SIEAsyncClient(CREDENTIALED_BASE) as client:
+    async with SIEAsyncClient(CREDENTIALED_BASE, api_key="") as client:
         with pytest.raises(SIEConnectionError) as raised:
             if call == "encode":
                 await client.encode("m", {"text": "hi"}, wait_for_capacity=False)

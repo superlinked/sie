@@ -146,7 +146,7 @@ def test_sync_rejects_origin_credentials_without_secure_absolute_origin(base_url
         patch("sie_sdk.client.sync.httpx.Client"),
         pytest.raises(ValueError, match=r"absolute https|http:// or https://"),
     ):
-        SIEClient(base_url, base_url_headers=EDGE_HEADERS)
+        SIEClient(base_url, api_key="", base_url_headers=EDGE_HEADERS)
 
 
 class _AsyncRaw:
@@ -304,7 +304,7 @@ def test_async_rejects_origin_credentials_without_secure_absolute_origin(base_ur
     # construction-time scheme validation; either ValueError upholds the
     # "no edge headers without a secure absolute origin" property.
     with pytest.raises(ValueError, match=r"absolute https|http:// or https://"):
-        SIEAsyncClient(base_url, base_url_headers=EDGE_HEADERS)
+        SIEAsyncClient(base_url, api_key="", base_url_headers=EDGE_HEADERS)
 
 
 @pytest.mark.parametrize(
