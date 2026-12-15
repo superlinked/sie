@@ -7,6 +7,9 @@
 //! ([`worker_error_openai_code`]), and an output-cap refusal as an invalid
 //! request on `max_tokens` ([`worker_error_openai_code_and_param`]). The
 //! native generate route keeps its own body ([`worker_error_native_type`]).
+//! The unary routes classify a batch whose failed items share one code
+//! ([`unary_retryable_error_code`], [`unary_terminal_client_error`],
+//! [`unary_client_error_code`]).
 
 use axum::http::StatusCode;
 
@@ -49,6 +52,9 @@ pub(super) const RATE_LIMIT_EXCEEDED_RETRY_AFTER: &str = "1";
 /// ``INVALID_INPUT``; see ``sie_server.adapters.errors.InputTooLongError``.
 pub(super) const INPUT_TOO_LONG_ERROR_CODE: &str = "INPUT_TOO_LONG";
 pub(super) const PAYLOAD_TOO_LARGE_ERROR_CODE: &str = err_code::PAYLOAD_TOO_LARGE;
+/// A worker refused an item's input. [`worker_error_http_status`] has no row
+/// for it, so each route that answers it names its own status.
+pub(super) const INVALID_INPUT_ERROR_CODE: &str = "INVALID_INPUT";
 
 /// HTTP status mapping for a worker-emitted terminal error code.
 ///
@@ -174,6 +180,48 @@ pub(crate) fn worker_error_retry_after(
             worker_hint().unwrap_or_else(|| RATE_LIMIT_EXCEEDED_RETRY_AFTER.to_string()),
             err_code::RATE_LIMIT,
         )),
+        _ => None,
+    }
+}
+
+/// The unary routes (encode, score, extract) answer a batch whose failed
+/// items all carry one of these codes with a retryable `503`, and its hint
+/// from [`worker_error_retry_after`]. `rate_limit_exceeded` is retryable on
+/// the generation routes only, and fails a unary batch as a `500`. The set
+/// mirrors the SDK's auto-retry table, see ``sie_sdk.client._shared``.
+pub(crate) fn unary_retryable_error_code(code: &str) -> Option<&'static str> {
+    match code {
+        RESOURCE_EXHAUSTED_ERROR_CODE => Some(RESOURCE_EXHAUSTED_ERROR_CODE),
+        MODEL_LOADING_ERROR_CODE => Some(MODEL_LOADING_ERROR_CODE),
+        LORA_LOADING_ERROR_CODE => Some(LORA_LOADING_ERROR_CODE),
+        QUEUE_FULL_ERROR_CODE => Some(QUEUE_FULL_ERROR_CODE),
+        _ => None,
+    }
+}
+
+/// The caller-fixable codes the unary routes answer with the worker
+/// contract's terminal body, and its status. The status is
+/// [`worker_error_http_status`]'s, except for `INVALID_INPUT`, which that
+/// table has no row for.
+pub(crate) fn unary_terminal_client_error(code: &str) -> Option<(StatusCode, &'static str)> {
+    let canonical = match code {
+        INVALID_INPUT_ERROR_CODE => {
+            return Some((StatusCode::BAD_REQUEST, INVALID_INPUT_ERROR_CODE));
+        }
+        INPUT_TOO_LONG_ERROR_CODE => INPUT_TOO_LONG_ERROR_CODE,
+        PAYLOAD_TOO_LARGE_ERROR_CODE => PAYLOAD_TOO_LARGE_ERROR_CODE,
+        COLD_START_RATE_LIMITED_ERROR_CODE => COLD_START_RATE_LIMITED_ERROR_CODE,
+        _ => return None,
+    };
+    Some((worker_error_http_status(canonical), canonical))
+}
+
+/// The codes the unary routes answer with an `INVALID_REQUEST` body, at the
+/// status [`worker_error_http_status`] gives them.
+pub(crate) fn unary_client_error_code(code: &str) -> Option<&'static str> {
+    match code {
+        "invalid_request" => Some("invalid_request"),
+        "unsupported_field" => Some("unsupported_field"),
         _ => None,
     }
 }
