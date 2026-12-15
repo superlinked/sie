@@ -28,8 +28,8 @@ profiles:
     # (decaying to 0.098) of each running request's unused max_tokens
     # reserved. A translation request (about 80 prompt and 110 output tokens,
     # max_tokens at the 1024 cap) holds about 300 tokens under steady load, so
-    # SGLang ran about 25 at 8192 and runs about 105 at 32768. One L4 still
-    # gains throughput from 64 to 128 in flight. This budget sets only the
+    # kv_budget_tokens 32768 keeps about 105 requests in flight. One L4 gains
+    # throughput from 64 to 128 in flight. This budget sets only the
     # engine's limit: in queue mode the worker sidecar also caps each pull
     # loop at SIE_PULL_LOOP_MAX_OUTSTANDING messages (default: the fetch
     # budget, 64), so a queue worker stays at 64 per pull loop until that
