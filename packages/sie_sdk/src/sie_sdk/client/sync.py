@@ -518,8 +518,14 @@ class SIEClient:
         budget_s: float,
         accept: str = JSON_CONTENT_TYPE,
         traceparent: str | None = None,
+        final_attempt: bool = False,
     ) -> httpx.Response:
-        """Consume bounded same-origin Modal 303 result URLs without replaying POST."""
+        """Consume bounded same-origin Modal 303 result URLs without replaying POST.
+
+        ``final_attempt`` marks the response to the final attempt after a
+        capacity wait. The server has accepted that request, so its result is
+        fetched with the client's own timeouts even when the budget is spent.
+        """
         request_options: dict[str, Any] = {}
         if traceparent is not None:
             request_options["extensions"] = {"sie_encode_traceparent": traceparent}
@@ -528,14 +534,14 @@ class SIEClient:
             if path is None:
                 return response
             remaining = budget_s - (time.monotonic() - start_time)
-            if remaining <= 0:
+            if remaining <= 0 and not final_attempt:
                 msg = f"Provision timeout ({budget_s:.1f}s) exceeded while awaiting request result"
                 raise ProvisioningError(msg)
             try:
                 response = self._client.get(
                     path,
                     headers={"Accept": accept},
-                    timeout=self._attempt_timeout(remaining),
+                    timeout=self._attempt_timeout(remaining, final_attempt=final_attempt),
                     **request_options,
                 )
             except httpx.HTTPError as exc:
@@ -1392,6 +1398,7 @@ class SIEClient:
                 response,
                 start_time=start_time,
                 budget_s=timeout,
+                final_attempt=final_attempt,
                 accept=MSGPACK_CONTENT_TYPE,
                 traceparent=traceparent,
             )
@@ -2257,6 +2264,7 @@ class SIEClient:
                 response,
                 start_time=start_time,
                 budget_s=timeout,
+                final_attempt=final_attempt,
                 accept=MSGPACK_CONTENT_TYPE,
             )
 
@@ -2509,7 +2517,9 @@ class SIEClient:
                     transport_failure_message(e, "POST", self._base_url, f"/v1/generate/{safe_model}")
                 ) from e
 
-            response = self._follow_modal_continuations(response, start_time=start_time, budget_s=timeout)
+            response = self._follow_modal_continuations(
+                response, start_time=start_time, budget_s=timeout, final_attempt=final_attempt
+            )
             raise_if_model_load_failed(response, model=model)
 
             delay = next_generation_retry_delay(
@@ -2699,7 +2709,9 @@ class SIEClient:
             except httpx.RequestError as e:
                 raise SIEConnectionError(transport_failure_message(e, "POST", self._base_url, "/v1/responses")) from e
 
-            response = self._follow_modal_continuations(response, start_time=start_time, budget_s=timeout)
+            response = self._follow_modal_continuations(
+                response, start_time=start_time, budget_s=timeout, final_attempt=final_attempt
+            )
             if response.status_code == 200:
                 break
             delay, oom_retries = next_stream_retry_delay(
@@ -2933,7 +2945,9 @@ class SIEClient:
                     transport_failure_message(e, "POST", self._base_url, "/v1/chat/completions")
                 ) from e
 
-            response = self._follow_modal_continuations(response, start_time=start_time, budget_s=timeout)
+            response = self._follow_modal_continuations(
+                response, start_time=start_time, budget_s=timeout, final_attempt=final_attempt
+            )
             if response.status_code == 200:
                 break
             delay, oom_retries = next_stream_retry_delay(
@@ -3558,6 +3572,7 @@ class SIEClient:
                 response,
                 start_time=start_time,
                 budget_s=timeout,
+                final_attempt=final_attempt,
                 accept=MSGPACK_CONTENT_TYPE,
             )
 

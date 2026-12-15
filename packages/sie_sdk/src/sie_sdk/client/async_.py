@@ -658,14 +658,20 @@ class SIEAsyncClient:
         budget_s: float,
         accept: str = JSON_CONTENT_TYPE,
         traceparent: str | None = None,
+        final_attempt: bool = False,
     ) -> _AioResponse:
-        """Consume bounded same-origin Modal 303 result URLs without replaying POST."""
+        """Consume bounded same-origin Modal 303 result URLs without replaying POST.
+
+        ``final_attempt`` marks the response to the final attempt after a
+        capacity wait. The server has accepted that request, so its result is
+        fetched with the client's own timeouts even when the budget is spent.
+        """
         for _ in range(MODAL_CONTINUATION_MAX_HOPS):
             path = modal_continuation_path(self._base_url, response)
             if path is None:
                 return response
             remaining = budget_s - (time.monotonic() - start_time)
-            if remaining <= 0:
+            if remaining <= 0 and not final_attempt:
                 msg = f"Provision timeout ({budget_s:.1f}s) exceeded while awaiting request result"
                 raise ProvisioningError(msg)
             try:
@@ -674,7 +680,7 @@ class SIEAsyncClient:
                     self._ensure_session().get(
                         path,
                         headers=self._headers_for_request(path, {"Accept": accept}, traceparent=traceparent),
-                        timeout=self._attempt_timeout(remaining),
+                        timeout=self._attempt_timeout(remaining, final_attempt=final_attempt),
                         allow_redirects=False,
                     ) as raw,
                 ):
@@ -1432,6 +1438,7 @@ class SIEAsyncClient:
                 response,
                 start_time=start_time,
                 budget_s=timeout,
+                final_attempt=final_attempt,
                 accept=MSGPACK_CONTENT_TYPE,
                 traceparent=traceparent,
             )
@@ -2003,6 +2010,7 @@ class SIEAsyncClient:
                 response,
                 start_time=start_time,
                 budget_s=timeout,
+                final_attempt=final_attempt,
                 accept=MSGPACK_CONTENT_TYPE,
             )
 
@@ -2166,7 +2174,9 @@ class SIEAsyncClient:
                 )
                 raise SIEConnectionError(msg) from e
 
-            response = await self._follow_modal_continuations(response, start_time=start_time, budget_s=timeout)
+            response = await self._follow_modal_continuations(
+                response, start_time=start_time, budget_s=timeout, final_attempt=final_attempt
+            )
             raise_if_model_load_failed(response, model=model)
 
             delay = next_generation_retry_delay(
@@ -2307,7 +2317,9 @@ class SIEAsyncClient:
                 msg = transport_failure_message(e, "POST", self._base_url, "/v1/responses", summary="Request failed")
                 raise SIEConnectionError(msg) from e
 
-            response = await self._follow_modal_continuations(response, start_time=start_time, budget_s=timeout)
+            response = await self._follow_modal_continuations(
+                response, start_time=start_time, budget_s=timeout, final_attempt=final_attempt
+            )
             if response.status_code == 200:
                 break
             delay, oom_retries = next_stream_retry_delay(
@@ -2539,7 +2551,9 @@ class SIEAsyncClient:
                 )
                 raise SIEConnectionError(msg) from e
 
-            response = await self._follow_modal_continuations(response, start_time=start_time, budget_s=timeout)
+            response = await self._follow_modal_continuations(
+                response, start_time=start_time, budget_s=timeout, final_attempt=final_attempt
+            )
             if response.status_code == 200:
                 break
             delay, oom_retries = next_stream_retry_delay(
@@ -3083,6 +3097,7 @@ class SIEAsyncClient:
                 response,
                 start_time=start_time,
                 budget_s=timeout,
+                final_attempt=final_attempt,
                 accept=MSGPACK_CONTENT_TYPE,
             )
 

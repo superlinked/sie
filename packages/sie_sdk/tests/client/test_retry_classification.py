@@ -84,6 +84,7 @@ class _StubServer:
         self.replies: list[_Reply] = []
         self.paths: list[str] = []
         self.authorizations: list[str | None] = []
+        self.methods: list[str] = []
         self._lock = threading.Lock()
         self._release = threading.Event()
         stub = self
@@ -91,9 +92,12 @@ class _StubServer:
         class _Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
+            def do_GET(self) -> None:
+                self.do_POST()
+
             def do_POST(self) -> None:
                 self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                reply = stub._next(self.path, self.headers.get("Authorization"))
+                reply = stub._next(self.command, self.path, self.headers.get("Authorization"))
                 if reply.delay_s:
                     stub._release.wait(reply.delay_s)
                 try:
@@ -119,8 +123,9 @@ class _StubServer:
         host, port = self._server.server_address[:2]
         return f"http://{host!s}:{port}"
 
-    def _next(self, path: str, authorization: str | None) -> _Reply:
+    def _next(self, method: str, path: str, authorization: str | None) -> _Reply:
         with self._lock:
+            self.methods.append(method)
             self.paths.append(path)
             self.authorizations.append(authorization)
             if len(self.replies) > 1:
@@ -1437,12 +1442,45 @@ async def test_async_capacity_rule(stub: _StubServer, budget_clock: _BudgetClock
     _assert_rung(rung, stub, budget_clock, retries, error)
 
 
+# A capacity wait that reaches the end of the budget is followed by one final
+# POST. If the server accepts it and answers with a continuation, the result is
+# fetched with GET, never by sending the POST again, and never dropped.
+_CONTINUATION = _Reply(303, b"", {"Location": "/v1/result?__modal_attempt_token=t1"})
 _BUDGET_ENDING_WAITS = {
     "model_loading": _coded(503, "MODEL_LOADING", "300"),
     "resource_exhausted": _coded(503, "RESOURCE_EXHAUSTED", "90"),
     "provisioning": _coded(503, "PROVISIONING", "300"),
 }
+_CONTINUED_OPERATIONS = ("encode", "score", "extract", "generate", "responses", "chat_completions")
 _FINAL_ATTEMPT_BUDGET_S = 20.0
+
+
+@pytest.mark.parametrize("operation", _CONTINUED_OPERATIONS)
+@pytest.mark.parametrize("wait", list(_BUDGET_ENDING_WAITS))
+def test_sync_final_attempt_follows_its_continuation(
+    stub: _StubServer, budget_clock: _BudgetClock, wait: str, operation: str
+) -> None:
+    stub.replies = [_BUDGET_ENDING_WAITS[wait], _CONTINUATION, _success(operation)]
+    with SIEClient(stub.url) as client:
+        _call_sync(client, operation, provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
+        retries = client.last_retry_count
+    assert stub.methods == ["POST", "POST", "GET"]
+    assert stub.paths[2] == "/v1/result?__modal_attempt_token=t1"
+    assert (budget_clock.now, retries) == (_FINAL_ATTEMPT_BUDGET_S, 1)
+
+
+@pytest.mark.parametrize("operation", _CONTINUED_OPERATIONS)
+@pytest.mark.parametrize("wait", list(_BUDGET_ENDING_WAITS))
+async def test_async_final_attempt_follows_its_continuation(
+    stub: _StubServer, budget_clock: _BudgetClock, wait: str, operation: str
+) -> None:
+    stub.replies = [_BUDGET_ENDING_WAITS[wait], _CONTINUATION, _success(operation)]
+    async with SIEAsyncClient(stub.url) as client:
+        await _call_async(client, operation, provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
+        retries = client.last_retry_count
+    assert stub.methods == ["POST", "POST", "GET"]
+    assert stub.paths[2] == "/v1/result?__modal_attempt_token=t1"
+    assert (budget_clock.now, retries) == (_FINAL_ATTEMPT_BUDGET_S, 1)
 
 
 # A wait clamped to the end of the budget can wake a little early. The final
