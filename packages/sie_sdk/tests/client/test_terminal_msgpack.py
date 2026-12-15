@@ -8,6 +8,7 @@ from sie_sdk import ProvisioningError, RequestError, ServerError, SIEAsyncClient
 from sie_sdk._msgpack import packb as pack_msgpack
 from sie_sdk.client._shared import get_error_detail, handle_error, parse_terminal_msgpack_object
 from sie_sdk.client.async_ import _AioResponse
+from sie_sdk.client.sync import _BodyLimit
 from typing_extensions import Self
 
 _ATTACKER_BODY = b"attacker-private-response-token"
@@ -107,7 +108,7 @@ def test_sync_terminal_operation_consumes_same_origin_modal_continuation(operati
         path,
         headers={"Accept": "application/msgpack"},
         timeout=httpx.Timeout(150.0, connect=10.0),
-        extensions={"sie_response_deadline": (ANY, True)},
+        extensions={"sie_response_deadline": _BodyLimit(not_after=ANY, whole_body=True)},
     )
 
 

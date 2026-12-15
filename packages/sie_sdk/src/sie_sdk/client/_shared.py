@@ -1814,17 +1814,6 @@ def continuation_deadline(
     return max(budget_end, redirected_at) + read_s
 
 
-def final_attempt_deadline(*, start_time: float, budget_s: float, budget_left: float, read_s: float) -> float:
-    """When the attempt sent after a capacity wait must have its answer.
-
-    That is one read timeout after the later of the attempt's send and the end
-    of the budget. ``budget_left`` is the budget left when the attempt is about
-    to be sent, negative once it is spent. A wait for a concurrency slot or a
-    pooled connection, and the answer however slowly it arrives, fit inside it.
-    """
-    return start_time + budget_s + max(0.0, -budget_left) + read_s
-
-
 def continuation_timeout(budget_s: float, read_s: float, *, final_attempt: bool) -> ProvisioningError:
     """The error for a continuation deadline that ran out, between fetches or during one."""
     if not final_attempt:

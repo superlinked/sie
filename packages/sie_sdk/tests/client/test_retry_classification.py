@@ -2328,3 +2328,29 @@ async def test_async_trickled_final_answer_stops_at_the_deadline(stub: _StubServ
     assert type(error) is SIEConnectionError
     assert stub.methods == ["POST", "POST"]
     assert time.perf_counter() - started < 2.0
+
+
+# A final answer whose headers come late, after a wait for a pooled
+# connection or a slow upload, still has one read timeout for its body. Here
+# the headers come 4.9 s into a 5 s read timeout, and the body takes 1 s more.
+def test_sync_final_answer_whose_headers_come_late_is_returned(stub: _StubServer, budget_clock: _BudgetClock) -> None:
+    answer = _success("generate")
+    step_s = 1.0 / len(answer.body)
+    stub.replies = [
+        _BUDGET_ENDING_WAITS["model_loading"],
+        replace(answer, trickle=(0.005, lambda: budget_clock.sleep(step_s))),
+    ]
+    stub.on_request = _advance_per_request(budget_clock, [0.0, 4.9])
+    error = _run_sync(stub, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S, read_timeout_s=5.0)
+    assert error is None
+    assert stub.methods == ["POST", "POST"]
+
+
+# An empty 303 that comes after the final POST's deadline still starts the
+# continuation, which then has its own read timeout.
+def test_sync_empty_redirect_after_the_deadline_is_followed(stub: _StubServer, budget_clock: _BudgetClock) -> None:
+    stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _CONTINUATION, _success("generate")]
+    stub.on_request = _advance_per_request(budget_clock, [0.0, _READ_TIMEOUT_S + 1.0])
+    error = _run_sync(stub, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S, read_timeout_s=_READ_TIMEOUT_S)
+    assert error is None
+    assert stub.methods == ["POST", "POST", "GET"]
