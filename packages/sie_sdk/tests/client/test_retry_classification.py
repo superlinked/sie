@@ -1944,12 +1944,11 @@ async def test_async_fetch_after_a_slot_wait_checks_the_deadline(stub: _StubServ
     assert stub.methods == ["POST", "POST"]
 
 
-# The final POST's send is when it gets its concurrency slot, not when the
-# call measured the budget. Here the POST waits 30 s for the slot and is sent
-# at 50 s, so the deadline is 50 + 40 s. Its 303 comes at 85 s and the result
-# is still fetched.
+# A final POST can wait for its concurrency slot after the call measured the
+# budget. Here it waits 30 s and is sent at 50 s, and its 303 comes at 85 s.
+# The deadline counts from that 303, so the result is still fetched.
 @pytest.mark.parametrize("operation", _NON_IDEMPOTENT_CONTINUED)
-async def test_async_deadline_counts_from_when_the_final_post_got_its_slot(
+async def test_async_final_post_after_a_slot_wait_still_fetches_its_result(
     stub: _StubServer, budget_clock: _BudgetClock, operation: str
 ) -> None:
     stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _CONTINUATION, _success(operation)]
