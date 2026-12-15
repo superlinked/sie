@@ -772,6 +772,7 @@ class SIEClient:
             >>> result = client.encode("BAAI/bge-m3", {"text": "Hello"}, gpu="eval/l4")
             >>> client.delete_pool("eval")
         """
+        self._reset_retry_count()
         with self._pools_lock:
             already_tracking = name in self._pools
 
@@ -911,6 +912,7 @@ class SIEClient:
             >>> print(f"Pool state: {info['status']['state']}, workers: {len(info['status']['assigned_workers'])}")
         """
         # Determine pool name (new API or legacy)
+        self._reset_retry_count()
         if name is not None:
             pool_name = name
         elif self._pool_spec is not None:
@@ -979,6 +981,7 @@ class SIEClient:
             True
         """
         # Determine pool name (new API or legacy)
+        self._reset_retry_count()
         if name is not None:
             pool_name = name
         elif self._pool_spec is not None:
@@ -1213,11 +1216,11 @@ class SIEClient:
             ...     {"images": ["photo.jpg"]},
             ... )
         """
+        self._reset_retry_count()
         validate_encode_traceparent(traceparent)
         request_options: dict[str, Any] = {}
         if traceparent is not None:
             request_options["extensions"] = {"sie_encode_traceparent": traceparent}
-        self._reset_retry_count()
         # Track if single item was passed
         single_item = not isinstance(items, list)
         items_list = [items] if single_item else items
@@ -1426,6 +1429,7 @@ class SIEClient:
             ...     print(f"{m['name']}: {m['outputs']}")
             bge-m3: ['dense', 'sparse', 'multivector']
         """
+        self._reset_retry_count()
         try:
             response = self._client.get(
                 "/v1/models",
@@ -1492,6 +1496,7 @@ class SIEClient:
             >>> sorted(result["answers"]["spam"])
             ['answer', 'confidence', 'noul', 'type']
         """
+        self._reset_retry_count()
         item, output_schema = system_one_request(state, questions)
         result = self.extract(
             model,
@@ -1694,6 +1699,7 @@ class SIEClient:
             >>> info["dims"]["dense"]
             1024
         """
+        self._reset_retry_count()
         try:
             response = self._client.get(
                 f"/v1/models/{model}",
@@ -1766,6 +1772,7 @@ class SIEClient:
         Yields:
             StatusMessage updates (ClusterStatusMessage or WorkerStatusMessage).
         """
+        self._reset_retry_count()
         from websockets.exceptions import InvalidStatus, WebSocketException
         from websockets.sync.client import connect
 
@@ -1833,6 +1840,7 @@ class SIEClient:
             >>> if capacity["worker_count"] > 0:
             ...     print("L4 workers available")
         """
+        self._reset_retry_count()
         try:
             response = self._client.get(
                 "/health",
@@ -1936,6 +1944,7 @@ class SIEClient:
             >>> # Wait and pre-load a model
             >>> capacity = client.wait_for_capacity("l4", model="BAAI/bge-m3")
         """
+        self._reset_retry_count()
         timeout = timeout_s if timeout_s is not None else DEFAULT_PROVISION_TIMEOUT_S
         start_time = time.monotonic()
 
@@ -2652,6 +2661,7 @@ class SIEClient:
         stream so the worker stops generating. Capacity retries before the
         first event match :meth:`stream_chat_completions`.
         """
+        self._reset_retry_count()
         pool_name, resolved_gpu = self._resolve_pool_and_gpu(gpu)
         body = json.dumps(
             build_responses_body(
@@ -2885,6 +2895,7 @@ class SIEClient:
         ``best_of`` is intentionally not exposed on the streaming surface —
         the gateway rejects ``best_of`` together with ``stream: true``.
         """
+        self._reset_retry_count()
         pool_name, resolved_gpu = self._resolve_pool_and_gpu(gpu)
         body = json.dumps(
             build_chat_body(
@@ -2972,6 +2983,7 @@ class SIEClient:
         Text-only prompts are raw continuation input, as in :meth:`generate`.
         Use :meth:`stream_chat_completions` to apply the served chat template.
         """
+        self._reset_retry_count()
         resolved_grammar = validate_generate_grammar(grammar) if grammar is not None else None
         pool_name, resolved_gpu = self._resolve_pool_and_gpu(gpu)
         safe_model = model.replace("/", "__")
@@ -3560,6 +3572,7 @@ class _SyncJobs(_SyncNamespace):
         ``options["labels"]`` / ``options["output_schema"]``, generate →
         sampling such as ``max_new_tokens``), forwarded as-is.
         """
+        self._c._reset_retry_count()
         body = build_job_body(
             source=source,
             operation=operation,
@@ -3578,10 +3591,12 @@ class _SyncJobs(_SyncNamespace):
 
     def get(self, job_id: str) -> JobStatus:
         """Fetch a job's public status doc (``GET /v1/jobs/{id}``)."""
+        self._c._reset_retry_count()
         return self._request_json("GET", f"/v1/jobs/{quote(job_id, safe='')}")
 
     def list(self) -> Sequence[JobStatus]:
         """List the org's jobs (``GET /v1/jobs``; scoped to the key's org)."""
+        self._c._reset_retry_count()
         data = self._request_json("GET", "/v1/jobs")
         if isinstance(data, dict):
             return data.get("data", [])
@@ -3589,6 +3604,7 @@ class _SyncJobs(_SyncNamespace):
 
     def cancel(self, job_id: str) -> JobStatus:
         """Cancel a job (``POST /v1/jobs/{id}/cancel``); the hold's remainder releases."""
+        self._c._reset_retry_count()
         return self._request_json("POST", f"/v1/jobs/{quote(job_id, safe='')}/cancel")
 
     def results(self, job_id: str) -> JobResults:
@@ -3614,6 +3630,7 @@ class _SyncJobs(_SyncNamespace):
                 bytes could not be decoded (a decode fault), so a garbage ref is
                 not conflated with a genuinely-unpublished chunk.
         """
+        self._c._reset_retry_count()
         refreshes = 0
         while True:
             job = self.get(job_id)
@@ -3690,6 +3707,7 @@ class _SyncJobs(_SyncNamespace):
         actionable without re-reading the doc. The default is unchanged and
         back-compatible: every terminal is returned as-is.
         """
+        self._c._reset_retry_count()
         deadline = time.monotonic() + timeout_s
         while True:
             job = self.get(job_id)
@@ -3772,6 +3790,7 @@ class _SyncFiles(_SyncNamespace):
         (the same inputs OpenAI's ``files.create(file=...)`` accepts);
         ``purpose`` is ``"batch"`` (the only purpose the mode-B store serves).
         """
+        self._c._reset_retry_count()
         content, name = resolve_upload(file, filename)
         query = urlencode({"purpose": purpose, "filename": name})
         headers = {"Accept": JSON_CONTENT_TYPE, "Content-Type": "application/jsonl"}
@@ -3800,10 +3819,12 @@ class _SyncFiles(_SyncNamespace):
         purpose: str = "batch",
     ) -> File:
         """OpenAI-exact alias for :meth:`upload` (``files.create(file=, purpose=)``)."""
+        self._c._reset_retry_count()
         return self.upload(file, purpose=purpose)
 
     def retrieve(self, file_id: str) -> File:
         """Fetch a file's metadata (``GET /v1/files/{id}``)."""
+        self._c._reset_retry_count()
         return self._request_json("GET", f"/v1/files/{file_id}")
 
     def list(
@@ -3815,6 +3836,7 @@ class _SyncFiles(_SyncNamespace):
         purpose: str | None = None,
     ) -> Sequence[File]:
         """List the org's live files with OpenAI cursor/filter arguments."""
+        self._c._reset_retry_count()
         return self.list_page(after=after, limit=limit, order=order, purpose=purpose).get("data", [])
 
     def list_page(
@@ -3826,6 +3848,7 @@ class _SyncFiles(_SyncNamespace):
         purpose: str | None = None,
     ) -> FileList:
         """Return one file cursor page, including pagination metadata."""
+        self._c._reset_retry_count()
         params = {
             key: value
             for key, value in {
@@ -3851,6 +3874,7 @@ class _SyncFiles(_SyncNamespace):
 
     def content(self, file_id: str) -> bytes:
         """Download a file's raw bytes (``GET /v1/files/{id}/content``)."""
+        self._c._reset_retry_count()
         try:
             response = self._c._client.get(
                 f"/v1/files/{file_id}/content",
@@ -3868,6 +3892,7 @@ class _SyncFiles(_SyncNamespace):
 
     def delete(self, file_id: str) -> FileDeleted:
         """Delete a file (``DELETE /v1/files/{id}``; additive OpenAI-parity surface)."""
+        self._c._reset_retry_count()
         return self._request_json("DELETE", f"/v1/files/{file_id}")
 
 
@@ -3896,6 +3921,7 @@ class _SyncBatches(_SyncNamespace):
         with ``purpose="batch"``; ``endpoint`` is ``/v1/embeddings`` (the only
         endpoint the encode-only jobs POC serves).
         """
+        self._c._reset_retry_count()
         body: dict[str, Any] = {
             "input_file_id": input_file_id,
             "endpoint": endpoint,
@@ -3907,14 +3933,17 @@ class _SyncBatches(_SyncNamespace):
 
     def retrieve(self, batch_id: str) -> Batch:
         """Fetch a batch's status (``GET /v1/batches/{id}``)."""
+        self._c._reset_retry_count()
         return self._request_json("GET", f"/v1/batches/{batch_id}")
 
     def list(self, *, after: str | None = None, limit: int | None = None) -> Sequence[Batch]:
         """List the org's batches while preserving the historical sequence return."""
+        self._c._reset_retry_count()
         return self.list_page(after=after, limit=limit).get("data", [])
 
     def list_page(self, *, after: str | None = None, limit: int | None = None) -> BatchList:
         """Return one batch cursor page, including pagination metadata."""
+        self._c._reset_retry_count()
         params = {key: value for key, value in {"after": after, "limit": limit}.items() if value is not None}
         path = f"/v1/batches?{urlencode(params)}" if params else "/v1/batches"
         data = self._request_json("GET", path)
@@ -3931,4 +3960,5 @@ class _SyncBatches(_SyncNamespace):
 
     def cancel(self, batch_id: str) -> Batch:
         """Cancel a batch (``POST /v1/batches/{id}/cancel``; additive OpenAI-parity)."""
+        self._c._reset_retry_count()
         return self._request_json("POST", f"/v1/batches/{batch_id}/cancel")

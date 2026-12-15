@@ -8,6 +8,7 @@ retry code. The response table is shared with the TypeScript SDK through
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import functools
 import json
@@ -729,6 +730,108 @@ async def test_async_call_state_never_reaches_another_client(
         async with SIEAsyncClient(stub.url) as second:
             assert second.last_model_revision is None
             assert second.last_retry_count == 0
+
+
+_NOT_FOUND = _Reply(404, b'{"detail": {"code": "NOT_FOUND", "message": "no such job"}}', {})
+
+
+def test_sync_failed_job_read_clears_the_previous_call_state(stub: _StubServer) -> None:
+    with SIEClient(stub.url) as client:
+        stub.replies = [_with_revision(_encode_ok())]
+        client.encode("m", {"id": "a", "text": "hi"})
+        client._record_retry()
+        stub.replies = [_NOT_FOUND]
+        with pytest.raises(SIEError):
+            client.jobs.get("job-1")
+        assert client.last_model_revision is None
+        assert client.last_retry_count == 0
+
+
+async def test_async_failed_job_read_clears_the_previous_call_state(stub: _StubServer) -> None:
+    async with SIEAsyncClient(stub.url) as client:
+        stub.replies = [_with_revision(_encode_ok())]
+        await client.encode("m", {"id": "a", "text": "hi"})
+        client._record_retry()
+        stub.replies = [_NOT_FOUND]
+        with pytest.raises(SIEError):
+            await client.jobs.get("job-1")
+        assert client.last_model_revision is None
+        assert client.last_retry_count == 0
+
+
+def test_sync_call_rejected_before_sending_clears_the_previous_call_state(stub: _StubServer) -> None:
+    with SIEClient(stub.url) as client:
+        stub.replies = [_with_revision(_encode_ok())]
+        client.encode("m", {"id": "a", "text": "hi"})
+        with pytest.raises(ValueError, match="traceparent"):
+            client.encode("m", {"id": "a", "text": "hi"}, traceparent="not-a-traceparent")
+        assert client.last_model_revision is None
+
+
+async def test_async_call_rejected_before_sending_clears_the_previous_call_state(stub: _StubServer) -> None:
+    async with SIEAsyncClient(stub.url) as client:
+        stub.replies = [_with_revision(_encode_ok())]
+        await client.encode("m", {"id": "a", "text": "hi"})
+        with pytest.raises(ValueError, match="traceparent"):
+            await client.encode("m", {"id": "a", "text": "hi"}, traceparent="not-a-traceparent")
+        assert client.last_model_revision is None
+
+
+# Every public call of the clients and their jobs, files and batches
+# namespaces clears the previous call's retry count and model revision first,
+# before any validation or request, so neither describes a later call.
+_CALL_STATE_CLASSES = {
+    "sync.py": ("SIEClient", "_SyncJobs", "_SyncFiles", "_SyncBatches"),
+    "async_.py": ("SIEAsyncClient", "_AsyncJobs", "_AsyncFiles", "_AsyncBatches"),
+}
+_NOT_A_CALL = {"close"}
+
+
+def _calls_without_reset_first(source: str, classes: tuple[str, ...]) -> list[str]:
+    missing: list[str] = []
+    for node in ast.parse(source).body:
+        if not isinstance(node, ast.ClassDef) or node.name not in classes:
+            continue
+        for method in node.body:
+            if not isinstance(method, ast.FunctionDef | ast.AsyncFunctionDef):
+                continue
+            if method.name.startswith("_") or method.name in _NOT_A_CALL:
+                continue
+            decorators = {ast.unparse(decorator) for decorator in method.decorator_list}
+            if decorators & {"property", "overload", "staticmethod", "classmethod"}:
+                continue
+            body = method.body
+            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+                body = body[1:]
+            first = ast.unparse(body[0]) if body else ""
+            if first not in ("self._reset_retry_count()", "self._c._reset_retry_count()"):
+                missing.append(f"{node.name}.{method.name}")
+    return missing
+
+
+@pytest.mark.parametrize("module", list(_CALL_STATE_CLASSES))
+def test_every_public_call_clears_the_previous_call_state_first(module: str) -> None:
+    source = (Path(sync_module.__file__).parent / module).read_text()
+    assert _calls_without_reset_first(source, _CALL_STATE_CLASSES[module]) == []
+
+
+def test_reset_sweep_flags_a_call_that_validates_first() -> None:
+    planted = (
+        "class SIEClient:\n"
+        "    def encode(self, x):\n"
+        '        """Doc."""\n'
+        "        check(x)\n"
+        "        self._reset_retry_count()\n"
+        "    def score(self, x):\n"
+        "        self._reset_retry_count()\n"
+        "    @property\n"
+        "    def last_retry_count(self):\n"
+        "        return 0\n"
+        "class _SyncJobs:\n"
+        "    def get(self, job_id):\n"
+        "        return self._c._request_json(job_id)\n"
+    )
+    assert _calls_without_reset_first(planted, ("SIEClient", "_SyncJobs")) == ["SIEClient.encode", "_SyncJobs.get"]
 
 
 def _sse_reply() -> _Reply:
