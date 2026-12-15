@@ -497,7 +497,10 @@ class SIEClient:
         """
         cap = attempt_timeout_cap(remaining, final_attempt=final_attempt)
         read = read_timeout_s if read_timeout_s is not None else min(self._timeout, cap)
-        return httpx.Timeout(read, connect=min(self._connect_timeout, cap))
+        connect = min(self._connect_timeout, cap)
+        # After a capacity wait, waiting for a pooled connection counts as
+        # connecting, so it cannot add a read timeout past the budget.
+        return httpx.Timeout(read, connect=connect, pool=connect if final_attempt else read)
 
     def _check_server_version(self, response: httpx.Response) -> None:
         revision = response.headers.get(MODEL_REVISION_HEADER)

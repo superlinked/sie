@@ -2185,3 +2185,34 @@ async def test_async_final_post_after_a_slot_wait_keeps_to_its_deadline(
         with pytest.raises(SIEConnectionError):
             await _call_async(client, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S, read_timeout_s=5.0)
     assert stub.methods == ["POST", "POST"]
+
+
+# In the sync client the final POST waits for a pooled connection no longer
+# than the connect timeout, 0.2 s here, not the 5 s read timeout. The only
+# connection is held by another request from the end of the capacity wait.
+def test_sync_final_post_waits_for_a_pooled_connection_only_as_long_as_connecting(
+    stub: _StubServer, budget_clock: _BudgetClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _success("generate"), _success("generate")]
+    client = SIEClient(stub.url, max_connections=1, connect_timeout_s=0.2, read_timeout_s=5.0)
+    held: list[Any] = []
+    wait = budget_clock.sleep
+
+    def wait_then_hold_the_connection(seconds: float) -> None:
+        wait(seconds)
+        hold = client._client.stream("GET", "/held")
+        hold.__enter__()
+        held.append(hold)
+
+    monkeypatch.setattr(budget_clock, "sleep", wait_then_hold_the_connection)
+    started = time.perf_counter()
+    try:
+        with pytest.raises(SIEConnectionError):
+            _call_sync(client, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
+        waited = time.perf_counter() - started
+    finally:
+        for hold in held:
+            hold.__exit__(None, None, None)
+        client.close()
+    assert stub.methods == ["POST", "GET"]
+    assert waited < 2.0

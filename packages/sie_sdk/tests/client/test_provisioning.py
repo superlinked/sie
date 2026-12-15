@@ -490,7 +490,7 @@ class TestFinalAttemptAtBudgetEnd:
             assert client.last_retry_count == 1
             final_attempt = mock_client.return_value.post.call_args
             assert final_attempt.kwargs["timeout"] == httpx.Timeout(
-                DEFAULT_READ_TIMEOUT_S, connect=DEFAULT_CONNECT_TIMEOUT_S
+                DEFAULT_READ_TIMEOUT_S, connect=DEFAULT_CONNECT_TIMEOUT_S, pool=DEFAULT_CONNECT_TIMEOUT_S
             )
             client.close()
 
