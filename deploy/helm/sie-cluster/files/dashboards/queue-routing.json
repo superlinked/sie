@@ -1276,6 +1276,11 @@
           "expr": "max by (transport) (sie_config_messaging_ready_ratio{namespace=\"$namespace\", service=\"$collector\", endpoint=\"prometheus\", producer_service=\"sie-config\"})",
           "legendFormat": "messaging {{transport}} ready",
           "refId": "G"
+        },
+        {
+          "expr": "sum(rate(sie_config_export_nonfinite_total{namespace=\"$namespace\", service=\"$collector\", endpoint=\"prometheus\", producer_service=\"sie-config\"}[$rate_window]))",
+          "legendFormat": "export non-finite written as null",
+          "refId": "H"
         }
       ]
     },

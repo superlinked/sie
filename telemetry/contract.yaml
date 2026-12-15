@@ -2009,6 +2009,14 @@ metrics:
     attributes: config_store
     prometheus_name: sie_config_store_writes_total
     export: [prometheus, otlp]
+  - name: sie.config.export.nonfinite
+    owner: config
+    facade_event: config.export_non_finite_written
+    type: counter
+    unit: "{model}"
+    attributes: none
+    prometheus_name: sie_config_export_nonfinite_total
+    export: [prometheus, otlp]
   - name: sie.config.messaging.ready
     owner: config
     facade_event: config.messaging_state_changed

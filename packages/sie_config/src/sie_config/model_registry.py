@@ -819,6 +819,16 @@ class ModelRegistry:
                     # mis-route traffic and push diagnosis to the
                     # symptom side.
                     engine = data.get("engine", DEFAULT_ENGINE)
+                    # The bundles hash is written without NaN or infinities,
+                    # so one such bundle would fail every /v1/configs/epoch.
+                    if any(isinstance(v, float) and not math.isfinite(v) for v in (name, priority)):
+                        logger.error(
+                            "Bundle %r at %s declares a name or priority=%r that is not a finite number — skipping load.",
+                            name,
+                            bundle_path,
+                            priority,
+                        )
+                        continue
                     if engine not in KNOWN_ENGINES:
                         logger.error(
                             "Bundle %r at %s declares engine=%r which is not in "
@@ -1237,7 +1247,7 @@ class ModelRegistry:
             }
             for b in sorted(bundles, key=lambda x: x.name)
         ]
-        payload = json.dumps(canonical, sort_keys=True, separators=(",", ":"))
+        payload = json.dumps(canonical, sort_keys=True, separators=(",", ":"), allow_nan=False)
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     def compute_bundle_config_hashes_hash(self) -> str:
@@ -1267,7 +1277,7 @@ class ModelRegistry:
                     "bundle_config_hash": self.compute_bundle_config_hash(bundle_id),
                     "model_pools": model_pools,
                 }
-        payload = json.dumps(by_bundle, sort_keys=True, separators=(",", ":"))
+        payload = json.dumps(by_bundle, sort_keys=True, separators=(",", ":"), allow_nan=False)
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     def get_model_aliases(self) -> dict[str, str]:
@@ -1292,7 +1302,7 @@ class ModelRegistry:
         """
         with self._lock:
             aliases = dict(self._model_aliases)
-        payload = json.dumps(aliases, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        payload = json.dumps(aliases, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     def get_bundle_info(self, bundle: str) -> BundleInfo | None:

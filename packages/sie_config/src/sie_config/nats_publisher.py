@@ -7,9 +7,9 @@ import os
 import socket
 from typing import cast
 
-import meteorjson
 import nats
 
+from sie_config import json_codec
 from sie_config import metrics as sie_metrics
 
 logger = logging.getLogger(__name__)
@@ -373,7 +373,7 @@ class NatsPublisher:
                 "bundle_adapters": adapters_by_bundle,
                 "surfaces": surfaces,
             }
-            encoded = meteorjson.dumps(payload)
+            encoded = json_codec.dumps(payload)
 
             bundle_subject = _BUNDLE_SUBJECT.format(bundle_id=bundle_id)
             try:

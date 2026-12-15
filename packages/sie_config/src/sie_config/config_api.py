@@ -3,18 +3,20 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import json
 import logging
 import os
 import re
 import time
+import unicodedata
 from collections import OrderedDict
 from datetime import UTC, datetime
 from typing import Any
 
-import meteorjson
 import yaml
 from fastapi import APIRouter, HTTPException, Request, Response
 
+from sie_config import json_codec
 from sie_config import metrics as sie_metrics
 from sie_config.config_store import ConfigStore
 from sie_config.model_registry import (
@@ -58,6 +60,28 @@ _ALIAS_LORA_SEPARATOR = "?lora="
 _ALIAS_LORA_PATTERN = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9._/-]*$")
 _MAX_ALIAS_LENGTH = 256
 _MAX_ALIAS_BODY_BYTES = 65_536
+# A resolve body is {"model", "bundle"}: two short strings.
+_MAX_RESOLVE_BODY_BYTES = 16_384
+# The size of a model config once every YAML alias is written out: one per
+# mapping, list, scalar and key, plus the length of each string and key and at
+# most the characters JSON writes for any other scalar. The largest model config
+# in the repository, google/gemma-4-31B-it, is 11,619. This cap is about 360
+# times that. The densest 1 MiB body without aliases measured, a list of nulls,
+# is about 3.1 million, so a body within the 1 MiB cap passes this one only
+# through aliases. It also bounds the keys that YAML ``<<`` merges copy.
+_MAX_EXPANDED_CONFIG_SIZE = 4_194_304
+# The deepest a model config may nest, its root mapping at level 1. The gateway
+# reads each exported config's ``raw_yaml``, and each NATS model delta, with
+# serde_saphyr, whose default budget refuses past 64 levels. It reads the whole
+# export with serde_json, whose default limit refuses 128 levels: the export
+# wraps each ``model_config`` in 3 more, so a config there may reach 124. The
+# bundle config hash writer refuses past 255 levels. The deepest model config
+# in the repository, superlinked/pii-redact, nests 8 levels.
+_MAX_CONFIG_DEPTH = 64
+# The most digits an integer from -(2**63) to 2**64 - 1 has in any base YAML
+# reads, after its sign, ``0b`` or ``0x`` and leading zeros: 64 binary digits.
+# It also bounds the parts of a base-60 integer and the digits of each part.
+_MAX_INT_DIGITS = 64
 _MAX_ALIASES = 1024
 
 # In-memory idempotency cache: maps Idempotency-Key -> (status_code, response_body, payload_hash).
@@ -296,7 +320,7 @@ async def _idempotency_claim(
             if waited_in_flight is not None:
                 return (
                     Response(
-                        content=meteorjson.dumps(
+                        content=json_codec.dumps(
                             {
                                 "error": "idempotent_replay_evicted",
                                 "idempotency_key": idempotency_key,
@@ -352,7 +376,7 @@ def _emit_audit_log(
         body_bytes=body_bytes,
         latency_ms=latency_ms,
     )
-    audit_logger.info(meteorjson.dumps(entry.to_dict()).decode())
+    audit_logger.info(json_codec.dumps(entry.to_dict()).decode())
 
 
 def _validate_model_id(model_id: str) -> None:
@@ -375,6 +399,171 @@ def _validate_model_id(model_id: str) -> None:
                 "message": "Model ID must not end with '/status' (reserved for the gateway status endpoint).",
             },
         )
+
+
+async def _read_capped_body(request: Request, limit: int, message: str) -> bytes:
+    """Read the request body, answering 413 as soon as it is known to exceed ``limit`` bytes.
+
+    A declared ``Content-Length`` over the limit is refused before any read. A
+    chunked body, or one longer than it declared, is refused once the bytes
+    received pass the limit, so the service never buffers more than that.
+    """
+    too_large = HTTPException(status_code=413, detail={"error": "payload_too_large", "message": message})
+    declared = request.headers.get("content-length", "")
+    if declared.isascii() and declared.isdigit():
+        # Leading zeros are dropped and the length compared before int(), which
+        # refuses strings of more than 4300 digits.
+        digits = declared.lstrip("0") or "0"
+        if len(digits) > len(str(limit)) or int(digits) > limit:
+            raise too_large
+    received = bytearray()
+    async for chunk in request.stream():
+        received += chunk
+        if len(received) > limit:
+            raise too_large
+    return bytes(received)
+
+
+_PAST_EXPANSION_CAP = f"is larger than {_MAX_EXPANDED_CONFIG_SIZE} once its aliases are written out"
+
+
+def _reject_merged_past_expansion_cap(merged: dict[str, Any]) -> None:
+    """Reject with 422 an append whose merged model passes ``_MAX_EXPANDED_CONFIG_SIZE``.
+
+    Intake checks the posted profiles alone. A stored model and an append can
+    each fit the cap while the model they make together does not.
+    """
+    path = json_codec.first_expansion_past(merged, _MAX_EXPANDED_CONFIG_SIZE)
+    if path is not None:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "validation_error",
+                "details": [{"field": path, "message": f"'{path}' {_PAST_EXPANSION_CAP}"}],
+            },
+        )
+
+
+def _reject_values_json_cannot_carry(config: dict[str, Any]) -> None:
+    """Reject with 422 a config holding a value or key JSON cannot carry, naming where.
+
+    That is a mapping or list that holds itself through a YAML alias, one
+    nested deeper than ``_MAX_CONFIG_DEPTH``, a config that passes
+    ``_MAX_EXPANDED_CONFIG_SIZE`` once its aliases are written out,
+    a YAML ``.nan`` or ``.inf``, a key that is not a string, and any other value
+    outside mappings, lists, strings, integers, finite floats, booleans, null,
+    dates and datetimes, such as ``!!binary``, ``!!set`` or a string with an
+    unpaired surrogate.
+    """
+    # Each check runs only once the ones before it pass: past the expansion cap,
+    # a later check would walk an aliased value once per use.
+    for check, problem in (
+        (json_codec.first_cycle, "holds a mapping or list that contains it"),
+        (
+            lambda value: json_codec.first_deeper_than(value, _MAX_CONFIG_DEPTH),
+            f"nests deeper than {_MAX_CONFIG_DEPTH} levels",
+        ),
+        (
+            lambda value: json_codec.first_expansion_past(value, _MAX_EXPANDED_CONFIG_SIZE),
+            _PAST_EXPANSION_CAP,
+        ),
+        (json_codec.first_non_finite, "is not a finite number"),
+        (json_codec.first_non_str_key, "is a mapping key that is not a string"),
+        (json_codec.first_unsupported_value, "is not a value JSON can carry"),
+    ):
+        path = check(config)
+        if path is not None:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "validation_error",
+                    "details": [{"field": path, "message": f"'{path}' {problem}"}],
+                },
+            )
+
+
+def _yaml_refusal(node: yaml.Node, message: str) -> HTTPException:
+    mark = node.start_mark
+    return HTTPException(
+        status_code=422,
+        detail={
+            "error": "validation_error",
+            "details": [{"message": f"{message} (line {mark.line + 1}, column {mark.column + 1})"}],
+        },
+    )
+
+
+def _significant_digits(digits: str) -> int:
+    """The length of ``digits`` after its leading zeros, counting any Unicode decimal zero as one."""
+    for index, char in enumerate(digits):
+        if unicodedata.decimal(char, None) != 0:
+            return len(digits) - index
+    return 0
+
+
+class _RequestLoader(yaml.SafeLoader):
+    """SafeLoader for request bodies that refuses, with 422, YAML that grows while it loads.
+
+    PyYAML builds a ``<<`` merge by copying every key of each merged mapping
+    into the mapping that merges it, so a mapping that merges ten aliases of
+    the one before holds ten copies of its keys, and a chain of them grows
+    tenfold per level inside ``safe_load``. PyYAML flattens each merge source
+    before the mapping that merges it copies its keys, so counting the keys of
+    every flattened mapping as its flatten returns counts each copy before it
+    is made. A document whose mappings hold more than
+    ``_MAX_EXPANDED_CONFIG_SIZE`` keys while it loads is refused. Merges run in
+    PyYAML's own order, so a document within the cap loads as ``safe_load``
+    loads it. An integer of more than ``_MAX_INT_DIGITS`` digits, after its
+    sign, radix prefix and leading zeros, cannot be in range and is refused
+    before it is converted: a base-60 integer converts in time quadratic in its
+    length, and a decimal one past 4,300 digits raises ValueError.
+    """
+
+    def __init__(self, stream: str) -> None:
+        super().__init__(stream)
+        self._held_keys = 0
+
+    def flatten_mapping(self, node: yaml.MappingNode) -> None:
+        super().flatten_mapping(node)
+        self._held_keys += len(node.value)
+        if self._held_keys > _MAX_EXPANDED_CONFIG_SIZE:
+            raise _yaml_refusal(
+                node, f"'<<' merges make mappings hold more than {_MAX_EXPANDED_CONFIG_SIZE} keys while loading"
+            )
+
+    def construct_yaml_int(self, node: yaml.ScalarNode) -> int:
+        # construct_scalar refuses a sequence or mapping tagged !!int. YAML reads
+        # leading zeros as octal, hex or binary, which convert in linear time,
+        # and int() skips whitespace before them. A base-60 integer converts
+        # each part alone, so each part's digits are counted after its own
+        # sign and leading zeros, and the parts are bounded too. int() reads
+        # any Unicode decimal digit, so a leading zero is any digit worth 0.
+        digits = "".join(str(self.construct_scalar(node)).replace("_", "").split()).lstrip("+-")
+        if digits[:2] in ("0b", "0x"):
+            digits = digits[2:]
+        parts = digits.split(":")
+        if len(parts) > _MAX_INT_DIGITS:
+            raise _yaml_refusal(node, f"An integer of more than {_MAX_INT_DIGITS} base-60 parts is out of range")
+        if any(_significant_digits(part.lstrip("+-")) > _MAX_INT_DIGITS for part in parts):
+            raise _yaml_refusal(node, f"An integer of more than {_MAX_INT_DIGITS} digits is out of range")
+        return super().construct_yaml_int(node)
+
+
+_RequestLoader.add_constructor("tag:yaml.org,2002:int", _RequestLoader.construct_yaml_int)
+
+
+def _load_request_yaml(text: str) -> Any:
+    """Load a request body with ``_RequestLoader``, refusing YAML nested too deep to load with 400."""
+    loader = _RequestLoader(text)
+    try:
+        return loader.get_single_data()
+    except RecursionError as e:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "parse_error", "message": "Invalid YAML: nested too deeply to load"},
+        ) from e
+    finally:
+        loader.dispose()
 
 
 def _reject_worker_schema_errors(config: dict[str, Any]) -> None:
@@ -648,15 +837,9 @@ async def add_model(request: Request) -> Response:
         )
 
     # Parse YAML body
-    body = await request.body()
-    if len(body) > _MAX_CONFIG_BODY_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail={
-                "error": "payload_too_large",
-                "message": f"Config body exceeds {_MAX_CONFIG_BODY_BYTES} bytes limit.",
-            },
-        )
+    body = await _read_capped_body(
+        request, _MAX_CONFIG_BODY_BYTES, f"Config body exceeds {_MAX_CONFIG_BODY_BYTES} bytes limit."
+    )
 
     # Idempotency-Key support (checked after body read for payload hash).
     # The wait/replay/claim dance is shared with PUT via _idempotency_claim:
@@ -693,7 +876,12 @@ async def add_model(request: Request) -> Response:
 
     try:
         try:
-            config = yaml.safe_load(body.decode())
+            config = _load_request_yaml(body.decode())
+        except UnicodeDecodeError as e:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "parse_error", "message": f"Body is not valid UTF-8: {e.reason} at byte {e.start}"},
+            ) from e
         except yaml.YAMLError as e:
             raise HTTPException(
                 status_code=400,
@@ -705,6 +893,7 @@ async def add_model(request: Request) -> Response:
                 status_code=400,
                 detail={"error": "parse_error", "message": "Expected YAML mapping at top level"},
             )
+        _reject_values_json_cannot_carry(config)
         _reject_worker_schema_errors(config)
 
         # Validate model ID before touching the registry
@@ -875,6 +1064,7 @@ async def add_model(request: Request) -> Response:
                         status_code=422,
                         detail={"error": "validation_error", "details": [{"message": str(e)}]},
                     ) from e
+                _reject_merged_past_expansion_cap(merged_config)
 
                 config_yaml = yaml.dump(merged_config, default_flow_style=False, sort_keys=False)
 
@@ -886,6 +1076,20 @@ async def add_model(request: Request) -> Response:
             #    succeed. If it does raise (e.g. OOM, bug), the on-disk
             #    YAML is still the source of truth and will be picked up
             #    by the next `reload()` or service restart.
+            if not config_store:
+                # Without a store the registry merges the append, and export
+                # writes the model it holds.
+                # It keeps the model's fields and profiles and adds the ones it
+                # lacks. A replay that adds nothing leaves the model as it is,
+                # even one already past the cap, so only growth is checked.
+                existing_full = model_registry.get_full_config(model_id)
+                if existing_full:
+                    profiles = existing_full.get("profiles", {})
+                    if any(key not in existing_full for key in config if key != "profiles") or any(
+                        name not in profiles for name in config.get("profiles", {})
+                    ):
+                        merged_profiles = {**config.get("profiles", {}), **profiles}
+                        _reject_merged_past_expansion_cap({**config, **existing_full, "profiles": merged_profiles})
             try:
                 applied_created, applied_skipped, applied_affected = model_registry.add_model_config(config)
             except ValueError as e:  # pragma: no cover -- defense in depth
@@ -1009,7 +1213,7 @@ async def add_model(request: Request) -> Response:
             "router_id": router_id,
         }
 
-        response_json = meteorjson.dumps(response_body).decode()
+        response_json = json_codec.dumps(response_body).decode()
 
         if idempotency_key and idem is not None:
             await _await_committed(idem.lock.acquire())
@@ -1065,9 +1269,13 @@ def _canonical_config_for_compare(config: dict[str, Any]) -> Any:
 
     Sorts keys at every level so two YAML documents that differ only in key
     order / whitespace compare equal — the PUT no-op gate must not churn the
-    epoch just because the serializer reordered a mapping.
+    epoch just because the serializer reordered a mapping. A config holding a
+    NaN or infinity, which intake now refuses but an older stored config may
+    carry, compares unequal to everything, so a PUT can replace it.
     """
-    return meteorjson.dumps(config, option=meteorjson.OPT_SORT_KEYS)
+    if json_codec.first_non_finite(config) is not None:
+        return object()
+    return json_codec.dumps(config, sort_keys=True)
 
 
 @router.put("/models/{model_id:path}")
@@ -1102,15 +1310,9 @@ async def replace_model(request: Request, model_id: str) -> Response:
             detail={"error": "nats_unavailable", "message": "NATS not connected -- cannot distribute config changes."},
         )
 
-    body = await request.body()
-    if len(body) > _MAX_CONFIG_BODY_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail={
-                "error": "payload_too_large",
-                "message": f"Config body exceeds {_MAX_CONFIG_BODY_BYTES} bytes limit.",
-            },
-        )
+    body = await _read_capped_body(
+        request, _MAX_CONFIG_BODY_BYTES, f"Config body exceeds {_MAX_CONFIG_BODY_BYTES} bytes limit."
+    )
 
     idempotency_key = request.headers.get("Idempotency-Key")
     # Fold the request TARGET (method + model path) into the fingerprint: the
@@ -1145,7 +1347,12 @@ async def replace_model(request: Request, model_id: str) -> Response:
 
     try:
         try:
-            config = yaml.safe_load(body.decode())
+            config = _load_request_yaml(body.decode())
+        except UnicodeDecodeError as e:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "parse_error", "message": f"Body is not valid UTF-8: {e.reason} at byte {e.start}"},
+            ) from e
         except yaml.YAMLError as e:
             raise HTTPException(
                 status_code=400,
@@ -1157,6 +1364,7 @@ async def replace_model(request: Request, model_id: str) -> Response:
                 status_code=400,
                 detail={"error": "parse_error", "message": "Expected YAML mapping at top level"},
             )
+        _reject_values_json_cannot_carry(config)
         _reject_worker_schema_errors(config)
 
         body_sie_id = config.get("sie_id")
@@ -1301,7 +1509,7 @@ async def replace_model(request: Request, model_id: str) -> Response:
             "warnings": warnings,
             "router_id": router_id,
         }
-        response_json = meteorjson.dumps(response_body).decode()
+        response_json = json_codec.dumps(response_body).decode()
         status_code = 200
 
         if idempotency_key and idem is not None and owner_in_flight is not None:
@@ -1490,7 +1698,7 @@ async def delete_model(request: Request, model_id: str) -> Response:
             "epoch": epoch,
             "distribution": "epoch_export",
         }
-        response_json = meteorjson.dumps(response_body).decode()
+        response_json = json_codec.dumps(response_body).decode()
         status_code = 200
 
         if idempotency_key and idem is not None and owner_in_flight is not None:
@@ -1781,7 +1989,7 @@ async def _write_alias(request: Request, alias: str, target: str | None, *, even
         latency_ms=round((time.monotonic() - start_time) * 1000, 2),
         body_bytes=body_bytes,
     )
-    return Response(content=meteorjson.dumps(response_body), status_code=200, media_type="application/json")
+    return Response(content=json_codec.dumps(response_body), status_code=200, media_type="application/json")
 
 
 @router.put("/aliases/{alias:path}")
@@ -1815,14 +2023,9 @@ async def _audited_alias_write(request: Request, alias: str, event: str, write: 
 
 async def _put_alias(request: Request, alias: str) -> Response:
     normalized = _normalize_alias(alias)
-    body = await request.body()
-    if len(body) > _MAX_ALIAS_BODY_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail={"error": "payload_too_large", "message": f"Alias body exceeds {_MAX_ALIAS_BODY_BYTES} bytes."},
-        )
+    body = await _read_capped_body(request, _MAX_ALIAS_BODY_BYTES, f"Alias body exceeds {_MAX_ALIAS_BODY_BYTES} bytes.")
     try:
-        parsed = yaml.safe_load(body.decode()) if body else None
+        parsed = _load_request_yaml(body.decode()) if body else None
     except (yaml.YAMLError, UnicodeDecodeError) as e:
         raise HTTPException(
             status_code=400,
@@ -1858,20 +2061,33 @@ async def resolve_config(request: Request) -> Response:
     _check_read_auth(request)
     model_registry = _require_model_registry(request)
 
-    body = await request.body()
+    body = await _read_capped_body(
+        request, _MAX_RESOLVE_BODY_BYTES, f"Resolve body exceeds {_MAX_RESOLVE_BODY_BYTES} bytes limit."
+    )
     try:
-        data = meteorjson.loads(body) if body else {}
-    except (meteorjson.JSONDecodeError, UnicodeDecodeError) as e:
+        data = json_codec.loads(body) if body else {}
+    except json.JSONDecodeError as e:
         raise HTTPException(
             status_code=400,
             detail={"error": "parse_error", "message": f"Invalid JSON: {e}"},
         ) from e
+    if not isinstance(data, dict):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "parse_error", "message": "Expected a JSON object"},
+        )
 
     model_spec = data.get("model", "")
     if not model_spec:
         raise HTTPException(
             status_code=400,
             detail={"error": "missing_field", "message": "'model' field is required"},
+        )
+    bundle_field = data.get("bundle")
+    if not isinstance(model_spec, str) or not (bundle_field is None or isinstance(bundle_field, str)):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_model_spec", "message": "'model' must be a string and 'bundle' a string or null"},
         )
 
     try:
@@ -1884,7 +2100,7 @@ async def resolve_config(request: Request) -> Response:
 
     # Allow explicit bundle override from request body
     if not bundle_override:
-        bundle_override = data.get("bundle")
+        bundle_override = bundle_field
 
     try:
         resolved_bundle = model_registry.resolve_bundle(model_name, bundle_override)
@@ -1916,7 +2132,7 @@ async def resolve_config(request: Request) -> Response:
     }
 
     return Response(
-        content=meteorjson.dumps(result),
+        content=json_codec.dumps(result),
         status_code=200,
         media_type="application/json",
     )
@@ -2112,6 +2328,17 @@ async def export_snapshot(request: Request) -> Response:
                     elif not model_config:
                         model_config = {"sie_id": model_name}
 
+            non_finite = json_codec.first_non_finite(model_config)
+            if non_finite is not None:
+                # Intake refuses these now, but an older stored or filesystem
+                # config may hold one. Export it as null, as meteorjson wrote it.
+                logger.warning(
+                    "Export writes null for non-finite values in model %s, first at %s",
+                    model_name,
+                    non_finite,
+                )
+                sie_metrics.record_export_non_finite()
+                model_config = json_codec.non_finite_as_null(model_config)
             models.append(
                 {
                     "model_id": model_name,
@@ -2142,4 +2369,4 @@ async def export_snapshot(request: Request) -> Response:
         "models": models,
         "model_aliases": model_aliases,
     }
-    return Response(content=meteorjson.dumps(snapshot), media_type="application/json")
+    return Response(content=json_codec.dumps(snapshot), media_type="application/json")
