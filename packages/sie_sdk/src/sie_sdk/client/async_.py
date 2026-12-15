@@ -166,7 +166,10 @@ from ._shared import (
     parse_terminal_json_object,
     parse_terminal_msgpack_object,
     path_segment,
+    pool_error_message,
     pool_renewal_path,
+    pool_reply,
+    pool_state,
     raise_for_accepted_response,
     raise_if_estimate_unroutable,
     raise_if_input_too_long,
@@ -1167,74 +1170,49 @@ class SIEAsyncClient:
             request_body["pinned_models"] = pinned_models
 
         try:
-            response = await self._post(
-                "/v1/pools",
-                json_data=request_body,
-                headers={"Content-Type": JSON_CONTENT_TYPE, "Accept": JSON_CONTENT_TYPE},
-            )
-        except (aiohttp.ClientError, OSError) as e:
-            msg = transport_failure_message(
-                e,
-                "POST",
-                self._base_url,
-                "/v1/pools",
-                summary=f"Failed to create pool '{safe_label(name)}': connection error",
-            )
-            error = SIEConnectionError(msg)
-            if reserved_slot and creation is not None:
-                async with self._pools_lock:
-                    if self._pools.get(name) is creation:
-                        self._pools.pop(name, None)
-                _fail_pool_creation(creation.future, error)
-            raise error from e
-        except BaseException as e:
-            # Cancellation or any other error, such as one from session setup.
-            if reserved_slot and creation is not None:
-                async with self._pools_lock:
-                    if self._pools.get(name) is creation:
-                        self._pools.pop(name, None)
-                _fail_pool_creation(creation.future, e)
-            raise
-
-        if response.status_code >= HTTP_CLIENT_ERROR:
             try:
-                data = response.json()
-                error_msg = data.get("detail", {}).get("message", str(data))
-            except (ValueError, KeyError):
-                error_msg = response.text
-            msg = f"Failed to create pool '{safe_label(name)}': {error_msg}"
-            error = PoolError(msg, pool_name=name)
-            if reserved_slot and creation is not None:
-                async with self._pools_lock:
-                    if self._pools.get(name) is creation:
-                        self._pools.pop(name, None)
-                _fail_pool_creation(creation.future, error)
-            raise error
+                response = await self._post(
+                    "/v1/pools",
+                    json_data=request_body,
+                    headers={"Content-Type": JSON_CONTENT_TYPE, "Accept": JSON_CONTENT_TYPE},
+                )
+            except (aiohttp.ClientError, OSError) as e:
+                msg = transport_failure_message(
+                    e,
+                    "POST",
+                    self._base_url,
+                    "/v1/pools",
+                    summary=f"Failed to create pool '{safe_label(name)}': connection error",
+                )
+                raise SIEConnectionError(msg) from e
 
-        try:
-            data = response.json()
-        except ValueError as e:
-            if reserved_slot and creation is not None:
-                async with self._pools_lock:
-                    if self._pools.get(name) is creation:
-                        self._pools.pop(name, None)
-                _fail_pool_creation(creation.future, e)
-            raise
-        state = data.get("status", {}).get("state", "unknown")
-        logger.info("Pool '%s' created/updated with state '%s'", safe_label(name), safe_label(str(state)))
+            if response.status_code >= HTTP_CLIENT_ERROR:
+                msg = f"Failed to create pool '{safe_label(name)}': {pool_error_message(response)}"
+                raise PoolError(msg, pool_name=name)
 
-        # Start lease renewal task for this pool if this client is not
-        # already tracking it. Repeated create_pool calls intentionally still
-        # POST so callers can update gpus/gpu_caps on the gateway.
-        if reserved_slot and creation is not None:
-            try:
+            data = pool_reply(response)
+            if data is None:
+                msg = f"Failed to create pool '{safe_label(name)}': the reply is not a JSON object"
+                raise PoolError(msg, pool_name=name)
+            state = pool_state(data)
+            logger.info("Pool '%s' created/updated with state '%s'", safe_label(name), safe_label(state))
+
+            # Start lease renewal task for this pool if this client is not
+            # already tracking it. Repeated create_pool calls intentionally still
+            # POST so callers can update gpus/gpu_caps on the gateway.
+            if reserved_slot and creation is not None:
                 await self._start_pool_lease_renewal(name, creation)
-            except BaseException as e:
+        except BaseException as e:
+            # Once the slot is reserved, any error, cancellation included,
+            # clears it and fails the callers waiting on it, so none of them
+            # and no later create_pool or delete_pool waits forever.
+            if reserved_slot and creation is not None:
                 async with self._pools_lock:
                     if self._pools.get(name) is creation:
                         self._pools.pop(name, None)
                 _fail_pool_creation(creation.future, e)
-                raise
+            raise
+        if reserved_slot and creation is not None:
             _complete_pool_creation(creation.future)
 
     async def _start_pool_lease_renewal(self, pool_name: str, creation: _PoolCreationInFlight) -> None:

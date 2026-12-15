@@ -1760,6 +1760,41 @@ def get_error_code(response: _HttpResponse) -> str | None:
     return normalize_error_code(code) if isinstance(code, str) else None
 
 
+def pool_error_message(response: _HttpResponse) -> str:
+    """The message of a pool error reply.
+
+    That is ``detail`` when it is a string, as FastAPI sends it, or its
+    ``message`` when it is an object. Any other JSON body is shown whole, and
+    a body that is not JSON as text.
+    """
+    try:
+        data = response.json()
+    except ValueError:
+        return response.text
+    detail = data.get("detail") if isinstance(data, dict) else None
+    if isinstance(detail, str):
+        return detail
+    if isinstance(detail, dict) and "message" in detail:
+        return str(detail["message"])
+    return str(data)
+
+
+def pool_reply(response: _HttpResponse) -> dict[str, Any] | None:
+    """A pool success reply, or ``None`` when its body is not a JSON object."""
+    try:
+        data = response.json()
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def pool_state(reply: dict[str, Any]) -> str:
+    """The pool state in a success reply, or ``"unknown"`` when it has none."""
+    status = reply.get("status")
+    state = status.get("state") if isinstance(status, dict) else None
+    return "unknown" if state is None else str(state)
+
+
 def get_error_detail(response: _HttpResponse) -> dict[str, Any] | None:
     """Extract the full error-detail dict from a response body.
 
