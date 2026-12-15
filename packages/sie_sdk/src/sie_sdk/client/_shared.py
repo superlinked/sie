@@ -555,8 +555,12 @@ def _path_under_base_url(base_url: str, path: str) -> str | None:
     prefix, such as ``/a%2Fb`` for ``/a/b``, still never matches. The
     returned path keeps ``path``'s own escapes.
 
-    Under a base URL without a path, the origin root ``/`` is accepted.
+    Under a base URL without a path, the origin root ``/`` is accepted. A
+    path with a surrogate, which a JSON string or an aiohttp header can
+    carry, cannot be quoted and is refused.
     """
+    if any(0xD800 <= ord(char) <= 0xDFFF for char in path):
+        return None
     prefix = _normal_escapes(quote(urlsplit(base_url).path.rstrip("/"), safe=_QUOTED_PATH_SAFE))
     quoted = quote(path, safe=_QUOTED_PATH_SAFE)
     # As many segments of ``quoted`` as the prefix has, each with its "/".

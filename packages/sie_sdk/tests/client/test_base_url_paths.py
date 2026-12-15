@@ -349,6 +349,20 @@ def test_payload_ref_prefix_matches_escaped_unreserved_characters(base: str, ref
     assert request_under_base_url(base, ref) is under
 
 
+# A payload ref that holds a surrogate, which JSON can carry, is not under
+# the base URL, so it gets no edge headers and the check raises nothing.
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "https://gateway.test/p/v1/files/\udcff",
+        "https://gateway.test/p/v1/\ud800/f",
+        "https://gateway.test/p\udfff/v1/files/f",
+    ],
+)
+def test_payload_ref_with_a_surrogate_is_not_under_the_base_url(ref: str) -> None:
+    assert request_under_base_url("https://gateway.test/p", ref) is False
+
+
 # A relative Location is joined to the base URL as it is written, so an empty
 # segment of the base URL's own path stays where it was.
 @pytest.mark.parametrize(
