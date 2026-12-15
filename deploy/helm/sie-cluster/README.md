@@ -322,6 +322,8 @@ helm upgrade --install sie-cluster . --set payloadStore.enabled=false
 
 > **Upgrade note:** installs that already set `payloadStore.url` or `workers.common.clusterCache.url` render the same payload store as before. An install with neither no longer fails to render; it installs without a payload store and prints the warning above.
 
+**Queue mode requires a bucket lifecycle rule on the payload prefix.** `payloadStore.ttlSeconds` in [`values.yaml`](values.yaml) (passed to the gateway as `SIE_PAYLOAD_STORE_TTL`) is the runtime eviction hint; enforce actual deletion via bucket lifecycle rules (S3 / GCS / Azure Blob / OSS) that expire objects under the payload prefix (`/payloads`). The gateway deletes a request's offloaded payloads when the request finishes and retries deletes that fail, but it tracks them in memory. The lifecycle rule is the backstop for payloads it can no longer track: those written before a gateway restart, and a cancelled write that the store commits after the request's cleanup has run.
+
 ### Alibaba Cloud ACK OSS and RRSA
 
 `values-ack.yaml` enables the payload store and configures every OSS-consuming
