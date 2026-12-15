@@ -2,6 +2,7 @@
 //! field checks behind them.
 
 use super::*;
+use crate::handlers::shown_path::extended_path;
 
 /// Parse request body once, extract both raw items and work params for queue mode.
 ///
@@ -539,11 +540,15 @@ fn validate_score_rmpv_map_keys(
             });
         };
         if !seen.insert(key) {
-            let field = if path.is_empty() {
-                key.to_string()
-            } else {
-                format!("{path}.{key}")
-            };
+            let field = extended_path(path, |path| {
+                let key = shown_model(key);
+                if path.is_empty() {
+                    key
+                } else {
+                    format!("{path}.{key}")
+                }
+            })
+            .unwrap_or_else(|| path.to_string());
             return Err(format!("duplicate score request field '{field}'"));
         }
     }
@@ -571,11 +576,15 @@ pub(super) fn validate_generate_rmpv_map_keys(
             ));
         };
         if !seen.insert(key) {
-            let field = if path.is_empty() {
-                key.to_string()
-            } else {
-                format!("{path}.{key}")
-            };
+            let field = extended_path(path, |path| {
+                let key = shown_model(key);
+                if path.is_empty() {
+                    key
+                } else {
+                    format!("{path}.{key}")
+                }
+            })
+            .unwrap_or_else(|| path.to_string());
             return Err((format!("duplicate generate request field '{field}'"), field));
         }
     }
@@ -593,19 +602,22 @@ pub(super) fn validate_generate_rmpv_json_value(
                 let rmpv::Value::String(key) = key else {
                     unreachable!("map keys were validated above")
                 };
-                let key = key.as_str().expect("map key UTF-8 was validated above");
-                let child_path = if path.is_empty() {
-                    key.to_string()
-                } else {
-                    format!("{path}.{key}")
-                };
-                validate_generate_rmpv_json_value(value, &child_path)?;
+                let child_path = extended_path(path, |path| {
+                    let key = shown_model(key.as_str().expect("map key UTF-8 was validated above"));
+                    if path.is_empty() {
+                        key
+                    } else {
+                        format!("{path}.{key}")
+                    }
+                });
+                validate_generate_rmpv_json_value(value, child_path.as_deref().unwrap_or(path))?;
             }
             Ok(())
         }
         rmpv::Value::Array(values) => {
             for (index, value) in values.iter().enumerate() {
-                validate_generate_rmpv_json_value(value, &format!("{path}[{index}]"))?;
+                let child_path = extended_path(path, |path| format!("{path}[{index}]"));
+                validate_generate_rmpv_json_value(value, child_path.as_deref().unwrap_or(path))?;
             }
             Ok(())
         }
@@ -1099,9 +1111,9 @@ pub(super) fn generate_params_from_json(
                 return Err((
                     StatusCode::BAD_REQUEST,
                     Json(json_openai_error(
-                        format!("'{key}' is not supported by this endpoint"),
+                        format!("'{}' is not supported by this endpoint", shown_model(key)),
                         oai_type::INVALID_REQUEST,
-                        Some(key.as_str()),
+                        Some(shown_model(key).as_str()),
                         oai_code::UNSUPPORTED_FIELD,
                     )),
                 )
@@ -1284,8 +1296,10 @@ pub(super) fn generate_params_from_rmpv(
         };
         validate_generate_rmpv_json_value(
             value,
-            key.as_str()
-                .expect("top-level generate key UTF-8 was validated above"),
+            &shown_model(
+                key.as_str()
+                    .expect("top-level generate key UTF-8 was validated above"),
+            ),
         )
         .map_err(validation_response)?;
     }
@@ -1535,9 +1549,9 @@ pub(super) fn generate_params_from_rmpv(
             return Err((
                 StatusCode::BAD_REQUEST,
                 Json(json_openai_error(
-                    format!("'{key}' is not supported by this endpoint"),
+                    format!("'{}' is not supported by this endpoint", shown_model(key)),
                     oai_type::INVALID_REQUEST,
-                    Some(key),
+                    Some(shown_model(key).as_str()),
                     oai_code::UNSUPPORTED_FIELD,
                 )),
             )
@@ -1868,7 +1882,10 @@ fn parse_logit_bias_field(
     for (k, val) in map.iter() {
         if k.parse::<i64>().is_err() {
             return Err(sampler_bad_request(
-                format!("'logit_bias' keys must be token-id integers as strings (got {k:?})"),
+                format!(
+                    "'logit_bias' keys must be token-id integers as strings (got {:?})",
+                    shown_model(k)
+                ),
                 "logit_bias",
                 oai_code::INVALID_REQUEST,
             ));
@@ -1926,7 +1943,7 @@ fn validate_generate_options_map(
     ];
     for key in options.keys() {
         if !ACCEPTED.contains(&key.as_str()) {
-            let field = format!("options.{key}");
+            let field = format!("options.{}", shown_model(key));
             return Err(sampler_bad_request(
                 format!("'{field}' is not supported by this endpoint"),
                 &field,
@@ -1954,7 +1971,7 @@ fn validate_generate_options_map(
             "min_new_tokens",
         ];
         for (key, value) in sampling {
-            let field = format!("options.default_sampling.{key}");
+            let field = format!("options.default_sampling.{}", shown_model(key));
             if !SAMPLERS.contains(&key.as_str()) {
                 return Err(sampler_bad_request(
                     format!("'{field}' is not supported"),
@@ -2055,7 +2072,8 @@ fn parse_generate_options_field(
         Some(serde_json::Value::String(profile)) => {
             return Err(sampler_bad_request(
                 format!(
-                    "non-default options.profile '{profile}' cannot select a routed model variant; use the 'model:profile' identity"
+                    "non-default options.profile '{}' cannot select a routed model variant; use the 'model:profile' identity",
+                    shown_model(&profile)
                 ),
                 "options.profile",
                 oai_code::INVALID_REQUEST,
@@ -2165,7 +2183,7 @@ fn parse_native_generate_images(
             .keys()
             .find(|key| !matches!(key.as_str(), "data" | "format"))
         {
-            let unknown_param = format!("{param}.{unknown}");
+            let unknown_param = format!("{param}.{}", shown_model(unknown));
             return Err(sampler_bad_request(
                 format!("'{unknown_param}' is not supported"),
                 &unknown_param,
@@ -2255,3 +2273,8 @@ pub(super) fn native_generate_image_input_allowed(
 ) -> bool {
     !params.is_some_and(generate_params_have_images) || model_supports_vision_generation
 }
+
+#[cfg(test)]
+mod echo_tests;
+#[cfg(test)]
+mod key_echo_tests;

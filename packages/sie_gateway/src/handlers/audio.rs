@@ -22,6 +22,7 @@ use crate::server::AppState;
 use super::reentry::{copy_inner_headers, copy_native_response_headers};
 use super::serving_disclosure::{DeferredFallbackFinish, FallbackAttempt};
 
+use super::model_suggestions::shown_model;
 use super::proxy::{
     failed_input, failed_input_response, invalid_remote_header_response, is_valid_compat_model_id,
     proxy_request, translate_inner_compat_error, CompatibilityRoute,
@@ -245,6 +246,7 @@ async fn parse_transcription_form(
                 values.insert(name.clone(), read_text_field(field, &name).await?);
             }
             _ => {
+                let name = shown_model(&name);
                 return Err(FormError::unsupported(
                     &name,
                     format!("unsupported field '{name}'"),
@@ -1386,3 +1388,6 @@ mod tests {
         assert_eq!(gateway.dispatcher.dispatched().len(), 1);
     }
 }
+
+#[cfg(test)]
+mod echo_tests;

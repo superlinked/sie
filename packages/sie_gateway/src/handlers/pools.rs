@@ -231,7 +231,7 @@ pub async fn get_pool(
             StatusCode::NOT_FOUND,
             Json(json_detail(
                 err_code::POOL_NOT_FOUND,
-                format!("Pool '{}' not found", name),
+                format!("Pool '{}' not found", shown_model(&name)),
             )),
         )
             .into_response(),
@@ -273,7 +273,7 @@ pub async fn delete_pool(
             StatusCode::NOT_FOUND,
             Json(json_detail(
                 err_code::POOL_NOT_FOUND,
-                format!("Pool '{}' not found", name),
+                format!("Pool '{}' not found", shown_model(&name)),
             )),
         )
             .into_response(),
@@ -310,7 +310,7 @@ pub async fn renew_pool(
             StatusCode::NOT_FOUND,
             Json(json_detail(
                 err_code::POOL_NOT_FOUND,
-                format!("Pool '{}' not found", name),
+                format!("Pool '{}' not found", shown_model(&name)),
             )),
         )
     }

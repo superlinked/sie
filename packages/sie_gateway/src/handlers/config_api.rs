@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map};
 use utoipa::ToSchema;
 
+use crate::handlers::model_suggestions::shown_model;
 use crate::handlers::proxy::{
     alias_lora_is_declared, resolve_model_spec_with_aliases, ResolvedModelSpec,
 };
@@ -137,7 +138,7 @@ fn model_config_response(state: &AppState, id: &str) -> Response {
             StatusCode::NOT_FOUND,
             Json(json_detail(
                 err_code::MODEL_NOT_FOUND,
-                format!("Model '{}' not found", id),
+                format!("Model '{}' not found", shown_model(id)),
             )),
         )
             .into_response();
@@ -336,7 +337,7 @@ pub async fn get_bundle_config(
             StatusCode::NOT_FOUND,
             Json(json_detail(
                 err_code::BUNDLE_NOT_FOUND,
-                format!("Bundle '{}' not found", id),
+                format!("Bundle '{}' not found", shown_model(&id)),
             )),
         )
             .into_response();
@@ -421,7 +422,7 @@ pub async fn resolve_config(
         }
         Err(ResolveError::ModelNotFound(e)) => {
             let mut m = Map::new();
-            m.insert("model".to_string(), json!(model_name));
+            m.insert("model".to_string(), json!(shown_model(&model_name)));
             (
                 StatusCode::NOT_FOUND,
                 Json(json_detail_merge(
@@ -435,7 +436,7 @@ pub async fn resolve_config(
         Err(ResolveError::BundleConflict(e)) => {
             let mut m = Map::new();
             m.insert("model".to_string(), json!(model_name));
-            m.insert("bundle".to_string(), json!(e.bundle));
+            m.insert("bundle".to_string(), json!(shown_model(&e.bundle)));
             m.insert(
                 "compatible_bundles".to_string(),
                 json!(e.compatible_bundles),

@@ -25,11 +25,20 @@ pub struct ModelNotFoundError {
 
 impl std::fmt::Display for ModelNotFoundError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Model not found: {}", self.model)
+        write!(
+            f,
+            "Model not found: {}",
+            self.model.chars().take(MAX_ECHO_CHARS).collect::<String>()
+        )
     }
 }
 
 impl std::error::Error for ModelNotFoundError {}
+
+/// The most characters of the caller's model or bundle that a
+/// [`ModelNotFoundError`] or [`BundleConflictError`] message repeats. The
+/// caller chooses its length.
+const MAX_ECHO_CHARS: usize = 64;
 
 #[derive(Debug)]
 pub struct BundleConflictError {
@@ -43,7 +52,9 @@ impl std::fmt::Display for BundleConflictError {
         write!(
             f,
             "Bundle '{}' does not support model '{}'. Compatible bundles: {:?}",
-            self.bundle, self.model, self.compatible_bundles
+            self.bundle.chars().take(MAX_ECHO_CHARS).collect::<String>(),
+            self.model,
+            self.compatible_bundles
         )
     }
 }

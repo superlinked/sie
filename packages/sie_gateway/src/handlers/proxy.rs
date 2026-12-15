@@ -46,7 +46,7 @@ use crate::types::AuditEntry;
 use crate::middleware::auth::request_token_id;
 
 use super::model_suggestions::{
-    not_found_hint, unknown_model_extra, unknown_model_message, NotFoundHint,
+    not_found_hint, shown_model, unknown_model_extra, unknown_model_message, NotFoundHint,
 };
 use super::retry_after::RetryAfter;
 use super::serving_disclosure::{
@@ -732,7 +732,8 @@ async fn apply_model_pool_default(
         }
     }
     Err(format!(
-        "Model is assigned to pool '{model_pool}', but request targeted pool '{requested_pool}'"
+        "Model is assigned to pool '{model_pool}', but request targeted pool '{}'",
+        shown_model(requested_pool)
     ))
 }
 
@@ -1238,7 +1239,7 @@ fn cold_lane_targets(
 }
 
 fn pool_not_found_message(pool: &str) -> String {
-    format!("Pool '{}' not found", pool)
+    format!("Pool '{}' not found", shown_model(pool))
 }
 
 fn build_pool_not_found_response_for_surface(pool: &str, surface: ProvisioningSurface) -> Response {
@@ -1564,7 +1565,8 @@ pub async fn proxy_generate(state: State<Arc<AppState>>, req: Request) -> impl I
             .into_response();
     }
     if decoded.contains('/') {
-        let sie_safe = decoded.replace('/', "__");
+        let sie_safe = shown_model(&decoded.replace('/', "__"));
+        let decoded = shown_model(&decoded);
         return (
             StatusCode::BAD_REQUEST,
             Json(json_openai_error(
@@ -1852,7 +1854,8 @@ fn parse_profile_and_pool_overrides(
             return Err(ProfilePoolError::PoolMismatch {
                 message: format!(
                     "X-SIE-Pool '{}' conflicts with pool '{}' in X-SIE-MACHINE-PROFILE",
-                    pool_name, inline_pool
+                    shown_model(&pool_name),
+                    shown_model(&inline_pool)
                 ),
             });
         }
@@ -1888,6 +1891,7 @@ fn parse_profile_and_pool_overrides(
 /// The 503 a native route answers for a machine profile this cluster does
 /// not configure.
 fn gpu_not_configured_response(state: &AppState, gpu: &str) -> Response {
+    let gpu = shown_model(gpu);
     let mut m = Map::new();
     m.insert("gpu".to_string(), json!(gpu));
     m.insert(
@@ -1912,7 +1916,7 @@ fn engine_pin_refusal(headers: &HeaderMap, endpoint: &str) -> Option<Response> {
         EnginePinParse::None | EnginePinParse::Some(_) => return None,
         EnginePinParse::Unknown(raw) => format!(
             "X-SIE-Engine value {:?} is not in {:?}",
-            raw,
+            shown_model(&raw),
             crate::types::bundle::KNOWN_ENGINES
         ),
         EnginePinParse::InvalidUtf8 => {
@@ -2190,7 +2194,7 @@ fn governed_profile_and_pool(
             Json(json_openai_error(
                 format!(
                     "X-SIE-Pool '{}' conflicts with the deployment route for this model",
-                    overrides.pool_name
+                    shown_model(&overrides.pool_name)
                 ),
                 oai_type::INVALID_REQUEST,
                 Some("X-SIE-Pool"),
@@ -2205,7 +2209,7 @@ fn governed_profile_and_pool(
             Json(json_openai_error(
                 format!(
                     "X-SIE-MACHINE-PROFILE '{}' conflicts with the deployment route for this model",
-                    overrides.gpu
+                    shown_model(&overrides.gpu)
                 ),
                 oai_type::INVALID_REQUEST,
                 Some("X-SIE-MACHINE-PROFILE"),
@@ -4683,7 +4687,8 @@ fn validate_native_generate_pre_admission(
                             StatusCode::BAD_REQUEST,
                             Json(json_openai_error(
                                 format!(
-                                    "unknown profile '{profile_name}' for model '{display_model}'"
+                                    "unknown profile '{}' for model '{display_model}'",
+                                    shown_model(profile_name)
                                 ),
                                 oai_type::INVALID_REQUEST,
                                 Some("profile"),
@@ -4699,7 +4704,8 @@ fn validate_native_generate_pre_admission(
                             StatusCode::BAD_REQUEST,
                             Json(json_openai_error(
                                 format!(
-                                    "unknown lora_adapter '{requested_lora}' for model '{display_model}'"
+                                    "unknown lora_adapter '{}' for model '{display_model}'",
+                                    shown_model(requested_lora)
                                 ),
                                 oai_type::INVALID_REQUEST,
                                 Some("lora_adapter"),
@@ -7173,8 +7179,9 @@ fn chat_params_from_json(body: &serde_json::Value) -> ChatParamsResult {
             Some(other) => {
                 return bad(
                     &format!(
-                        "messages[{idx}].role must be one of {:?}, got {other:?}",
-                        ALLOWED_ROLES
+                        "messages[{idx}].role must be one of {:?}, got {:?}",
+                        ALLOWED_ROLES,
+                        shown_model(other)
                     ),
                     Some(&format!("messages[{idx}].role")),
                     oai_code::INVALID_REQUEST,
@@ -7223,7 +7230,8 @@ fn chat_params_from_json(body: &serde_json::Value) -> ChatParamsResult {
                         Some(other) => {
                             return bad(
                                 &format!(
-                                    "messages[{idx}].tool_calls[{tci}].type must be \"function\", got {other:?}"
+                                    "messages[{idx}].tool_calls[{tci}].type must be \"function\", got {:?}",
+                                    shown_model(other)
                                 ),
                                 Some(&format!("messages[{idx}].tool_calls[{tci}].type")),
                                 oai_code::INVALID_REQUEST,
@@ -7484,7 +7492,8 @@ fn chat_params_from_json(body: &serde_json::Value) -> ChatParamsResult {
                         other => {
                             return bad(
                                 &format!(
-                                    "messages[{idx}].content[{pi}]: unsupported content part type '{other}'"
+                                    "messages[{idx}].content[{pi}]: unsupported content part type '{}'",
+                                    shown_model(other)
                                 ),
                                 Some(&format!("messages[{idx}].content[{pi}].type")),
                                 oai_code::UNSUPPORTED_FIELD,
@@ -7772,6 +7781,7 @@ fn chat_params_from_json(body: &serde_json::Value) -> ChatParamsResult {
             };
             for key in kwargs.keys() {
                 if !matches!(key.as_str(), "enable_thinking" | "guardian_config") {
+                    let key = shown_model(key);
                     return bad(
                         &format!("unsupported chat_template_kwargs key: {key}"),
                         Some(&format!("chat_template_kwargs.{key}")),
@@ -7798,6 +7808,7 @@ fn chat_params_from_json(body: &serde_json::Value) -> ChatParamsResult {
                 };
                 for key in guardian.keys() {
                     if key != "risk_name" {
+                        let key = shown_model(key);
                         return bad(
                             &format!("unsupported chat_template_kwargs.guardian_config key: {key}"),
                             Some(&format!("chat_template_kwargs.guardian_config.{key}")),
@@ -7985,7 +7996,8 @@ fn chat_params_from_json(body: &serde_json::Value) -> ChatParamsResult {
                 if k.parse::<i64>().is_err() {
                     return bad(
                         &format!(
-                            "'logit_bias' keys must be token-id integers as strings (got {k:?})"
+                            "'logit_bias' keys must be token-id integers as strings (got {:?})",
+                            shown_model(k)
                         ),
                         Some("logit_bias"),
                         oai_code::INVALID_REQUEST,
@@ -8053,6 +8065,7 @@ fn chat_params_from_json(body: &serde_json::Value) -> ChatParamsResult {
             };
             for key in opts_obj.keys() {
                 if key != "include_usage" {
+                    let key = shown_model(key);
                     return bad(
                         &format!("'stream_options.{key}' is not supported by this endpoint"),
                         Some(&format!("stream_options.{key}")),
@@ -8266,7 +8279,7 @@ fn chat_params_from_json(body: &serde_json::Value) -> ChatParamsResult {
     ];
     for key in obj.keys() {
         if !ACCEPTED.contains(&key.as_str()) {
-            return unsupported(key);
+            return unsupported(&shown_model(key));
         }
     }
 
@@ -8497,7 +8510,8 @@ fn validate_chat_tool_choice(v: &serde_json::Value) -> Result<serde_json::Value,
         return match s {
             "auto" | "none" | "required" => Ok(v.clone()),
             other => Err(bad(format!(
-                "'tool_choice' string must be one of \"auto\", \"none\", \"required\" — got {other:?}"
+                "'tool_choice' string must be one of \"auto\", \"none\", \"required\" — got {:?}",
+                shown_model(other)
             ))),
         };
     }
@@ -8677,7 +8691,8 @@ fn translate_response_format(
         other => {
             return Err(bad(
                 format!(
-                    "'response_format.type' = {other:?} is not supported; supported types: {}",
+                    "'response_format.type' = {:?} is not supported; supported types: {}",
+                    shown_model(other),
                     supported_response_format_types()
                 ),
                 "response_format.type",
@@ -9105,7 +9120,10 @@ async fn resolve_generation_route(
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json_openai_error(
-                format!("GPU type '{gpu}' is not configured in this cluster."),
+                format!(
+                    "GPU type '{}' is not configured in this cluster.",
+                    shown_model(&gpu)
+                ),
                 oai_type::SERVER_ERROR,
                 Some("X-SIE-MACHINE-PROFILE"),
                 oai_code::TRANSPORT_FAILURE,
@@ -9897,7 +9915,10 @@ async fn proxy_chat_inner(
                     return (
                         StatusCode::BAD_REQUEST,
                         Json(json_openai_error(
-                            format!("unknown lora_adapter '{req_lora}' for model '{model_name}'"),
+                            format!(
+                                "unknown lora_adapter '{}' for model '{model_name}'",
+                                shown_model(req_lora)
+                            ),
                             oai_type::INVALID_REQUEST,
                             Some("lora_adapter"),
                             oai_code::UNKNOWN_LORA_ADAPTER,
@@ -10421,6 +10442,7 @@ fn completions_params_from_json(body: &serde_json::Value) -> CompletionsParamsRe
             };
             for key in opts_obj.keys() {
                 if key != "include_usage" {
+                    let key = shown_model(key);
                     return bad(
                         &format!("'stream_options.{key}' is not supported by this endpoint"),
                         Some(&format!("stream_options.{key}")),
@@ -10599,9 +10621,10 @@ fn completions_params_from_json(body: &serde_json::Value) -> CompletionsParamsRe
     ];
     for key in obj.keys() {
         if !ACCEPTED.contains(&key.as_str()) {
+            let key = shown_model(key);
             return bad(
                 &format!("'{key}' is not supported by this endpoint"),
-                Some(key),
+                Some(&key),
                 oai_code::UNSUPPORTED_FIELD,
             );
         }
@@ -11473,6 +11496,15 @@ pub(crate) fn validate_lora_for_profile(
 /// select a LoRA; a model it does not return is not checked.
 /// The 400 `endpoint` answers when `options` select a LoRA adapter that
 /// `model` does not declare.
+/// `value` as a refusal repeats it: JSON, with a string cut to its first 64
+/// characters.
+fn shown_value(value: &Value) -> String {
+    match value.as_str() {
+        Some(text) => Value::String(shown_model(text)).to_string(),
+        None => shown_model(&value.to_string()),
+    }
+}
+
 pub(crate) fn undeclared_lora_refusal(
     state: &AppState,
     endpoint: &str,
@@ -11490,7 +11522,8 @@ pub(crate) fn undeclared_lora_refusal(
         oai_code::UNKNOWN_LORA_ADAPTER,
         Some(key),
         format!(
-            "'{key}' must name a LoRA adapter that model '{display_model}' declares; {value} is not one of them."
+            "'{key}' must name a LoRA adapter that model '{display_model}' declares; {} is not one of them.",
+            shown_value(&value)
         ),
     ))
 }
@@ -13721,7 +13754,10 @@ fn normalize_rerank_options(value: Option<&Value>) -> Result<Map<String, Value>,
         .keys()
         .find(|key| !ALLOWED_OPTIONS.contains(&key.as_str()))
     {
-        return Err(format!("options field '{unknown}' is not supported"));
+        return Err(format!(
+            "options field '{}' is not supported",
+            shown_model(unknown)
+        ));
     }
     if let Some(profile) = options.get("profile").filter(|value| !value.is_null()) {
         profile
@@ -13777,7 +13813,7 @@ fn normalize_rerank_request(
         .keys()
         .find(|key| !allowed_fields.contains(&key.as_str()))
     {
-        return Err(format!("field '{unknown}' is not supported"));
+        return Err(format!("field '{}' is not supported", shown_model(unknown)));
     }
     if version == RerankCompatibilityVersion::V2 {
         for field in ["max_tokens_per_doc", "priority"] {
@@ -14221,3 +14257,10 @@ mod unary_outcome_tests;
 mod invalid_input_status_tests;
 #[cfg(test)]
 mod refusal_echo_tests;
+
+#[cfg(test)]
+mod field_echo_tests;
+#[cfg(test)]
+mod slash_echo_tests;
+#[cfg(test)]
+mod unknown_field_tests;

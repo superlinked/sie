@@ -37,6 +37,8 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
 
+use super::model_suggestions::shown_model;
+use super::shown_path::path_tail;
 use crate::http_error::{json_openai_error, openai_code as oai_code, openai_type as oai_type};
 use crate::queue::publisher::GrammarSpec;
 
@@ -178,7 +180,7 @@ impl SchemaRejection {
     fn new(message: String, param: &str, code: &'static str) -> Self {
         Self {
             message,
-            param: param.to_string(),
+            param: path_tail(param),
             code,
         }
     }
@@ -425,7 +427,7 @@ fn resolve_internal_ref<'r, 'v>(
     }
     let Some(target) = root.pointer(pointer) else {
         return Err(SchemaRejection::new(
-            format!("unresolved internal '$ref' {ref_str:?}"),
+            format!("unresolved internal '$ref' {:?}", shown_model(ref_str)),
             ref_param,
             oai_code::INVALID_REQUEST,
         ));
@@ -498,7 +500,10 @@ fn dereference_schema_refs_inner(
                 // checking the cycle after resolution reports the same error.
                 if stack.iter().any(|r| r == ref_str) {
                     return Err(SchemaRejection::new(
-                        format!("recursive '$ref' cycle detected at {ref_str:?}"),
+                        format!(
+                            "recursive '$ref' cycle detected at {:?}",
+                            shown_model(ref_str)
+                        ),
                         &ref_param,
                         oai_code::INVALID_REQUEST,
                     ));
@@ -521,7 +526,7 @@ fn dereference_schema_refs_inner(
                     if k == "$ref" || k == "$defs" || k == "definitions" {
                         continue;
                     }
-                    let child_path = format!("{path}.{k}");
+                    let child_path = format!("{path}.{}", shown_model(k));
                     let child_context = schema_child_context(context, k);
                     siblings.insert(
                         k.clone(),
@@ -552,7 +557,7 @@ fn dereference_schema_refs_inner(
                     if context == SchemaContext::Schema && (k == "$defs" || k == "definitions") {
                         continue;
                     }
-                    let child_path = format!("{path}.{k}");
+                    let child_path = format!("{path}.{}", shown_model(k));
                     let child_context = schema_child_context(context, k);
                     out.insert(
                         k.clone(),
@@ -731,7 +736,7 @@ fn walk_schema_inner(
                 check_schema_keyword_shapes(map, path)?;
             }
             for (k, child) in map {
-                let child_path = format!("{path}.{k}");
+                let child_path = format!("{path}.{}", shown_model(k));
                 let child_depth = if context == SchemaContext::Schema && is_schema_nesting_key(k) {
                     depth + 1
                 } else {
@@ -752,7 +757,10 @@ fn walk_schema_inner(
                     ) {
                         if let Some(members) = child.as_object() {
                             for (name, member) in members {
-                                reject_array_schema(member, &format!("{child_path}.{name}"))?;
+                                reject_array_schema(
+                                    member,
+                                    &format!("{child_path}.{}", shown_model(name)),
+                                )?;
                             }
                         }
                     }
@@ -854,7 +862,8 @@ fn check_type_name(v: &Value, param: &str) -> Result<(), SchemaRejection> {
         Some(name) if SCHEMA_TYPE_NAMES.contains(&name) => Ok(()),
         Some(name) => Err(invalid_schema(
             format!(
-                "'type' {name:?} is not a JSON Schema type; expected one of {}",
+                "'type' {:?} is not a JSON Schema type; expected one of {}",
+                shown_model(name),
                 SCHEMA_TYPE_NAMES.join(", ")
             ),
             param,
@@ -994,7 +1003,10 @@ fn check_schema_keyword_shapes(
                 .is_some_and(|n| n >= 0.0 && n.fract() == 0.0 && n.is_finite());
             if !ok {
                 return Err(invalid_schema(
-                    format!("'{kw}' must be a non-negative integer, got {v}"),
+                    format!(
+                        "'{kw}' must be a non-negative integer, got {}",
+                        shown_model(&v.to_string())
+                    ),
                     &format!("{path}.{kw}"),
                 ));
             }
@@ -2109,3 +2121,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod echo_tests;
