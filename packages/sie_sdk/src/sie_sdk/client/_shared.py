@@ -523,6 +523,8 @@ _CONTINUATION_PATH_CHARACTERS = frozenset(string.ascii_letters + string.digits +
 # digits and "_.-~": the other RFC 3986 path characters, "/" and "%".
 _QUOTED_PATH_SAFE = "!$&'()*+,;=:@/%"
 _PERCENT_ESCAPE = re.compile("%[0-9A-Fa-f]{2}")
+# The characters an escape names in any URL, so an escape of one is that character.
+_UNRESERVED = frozenset(string.ascii_letters + string.digits + "-._~")
 
 
 def _path_under_base_url(base_url: str, path: str) -> str | None:
@@ -538,19 +540,22 @@ def _path_under_base_url(base_url: str, path: str) -> str | None:
 
     Both the base URL's path and ``path`` are quoted once before the prefix
     match, so a literal ``/café`` and an encoded ``/caf%C3%A9`` match each
-    other, and their escapes are compared in upper case, so ``/caf%c3%a9``
-    matches too. An existing escape is kept as it is, so a different prefix
-    still never matches. The returned path keeps ``path``'s own escapes.
+    other. The match is made segment by segment, with an escape of a letter,
+    a digit or ``-._~`` read as that character and every other escape in
+    upper case, so ``/team%2Dblue`` matches ``/team-blue`` and ``/caf%c3%a9``
+    matches too. Any other existing escape is kept as it is, so a different
+    prefix, such as ``/a%2Fb`` for ``/a/b``, still never matches. The
+    returned path keeps ``path``'s own escapes.
 
     Under a base URL without a path, the origin root ``/`` is accepted.
     """
-    prefix = _upper_escapes(quote(urlsplit(base_url).path.rstrip("/"), safe=_QUOTED_PATH_SAFE))
+    prefix = _normal_escapes(quote(urlsplit(base_url).path.rstrip("/"), safe=_QUOTED_PATH_SAFE))
     quoted = quote(path, safe=_QUOTED_PATH_SAFE)
-    compared = _upper_escapes(quoted)
-    if prefix and compared != prefix and not compared.startswith(f"{prefix}/"):
+    # As many segments of ``quoted`` as the prefix has, each with its "/".
+    head = "/".join(quoted.split("/")[: prefix.count("/") + 1])
+    if prefix and _normal_escapes(head) != prefix:
         return None
-    # Upper-casing keeps every length, so this cuts ``quoted`` where ``compared`` matched.
-    relative = quoted[len(prefix) :]
+    relative = quoted[len(head) :]
     if not prefix and relative == "/":
         return relative
     decoded = unquote(relative)
@@ -562,9 +567,14 @@ def _path_under_base_url(base_url: str, path: str) -> str | None:
     return relative
 
 
-def _upper_escapes(path: str) -> str:
-    """``path`` with each percent escape in upper case."""
-    return _PERCENT_ESCAPE.sub(lambda match: match.group(0).upper(), path)
+def _normal_escapes(path: str) -> str:
+    """``path`` with each escape of an unreserved character decoded and every other escape in upper case."""
+
+    def normal(match: re.Match[str]) -> str:
+        char = chr(int(match.group(0)[1:], 16))
+        return char if char in _UNRESERVED else match.group(0).upper()
+
+    return _PERCENT_ESCAPE.sub(normal, path)
 
 
 def websocket_matches_base_url_origin(base_url: str, websocket_url: str) -> bool:

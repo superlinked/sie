@@ -19,7 +19,7 @@ import msgpack
 import numpy as np
 import pytest
 from sie_sdk import SIEAsyncClient, SIEClient
-from sie_sdk.client._shared import check_request_path, join_base_url, modal_continuation_path
+from sie_sdk.client._shared import check_request_path, join_base_url, modal_continuation_path, request_under_base_url
 from sie_sdk.client.errors import SIEError
 
 _MSGPACK = {"Content-Type": "application/msgpack"}
@@ -287,6 +287,43 @@ def test_continuation_outside_the_base_url_is_refused(location: str) -> None:
 
 def test_continuation_with_an_encoded_dot_segment_is_refused_at_the_root() -> None:
     assert _continuation("https://gateway.test", f"/v1/%2e%2e/admin?{_TOKEN}=t") is None
+
+
+# An escape of a letter, a digit or "-._~" names the same character, in the
+# base URL or in the Location. Any other escape is not its character.
+@pytest.mark.parametrize(
+    ("base", "location", "path"),
+    [
+        ("https://gateway.test/team%2Dblue", f"/team-blue/v1/result?{_TOKEN}=t", f"/v1/result?{_TOKEN}=t"),
+        ("https://gateway.test/team-blue", f"/team%2Dblue/v1/result?{_TOKEN}=t", f"/v1/result?{_TOKEN}=t"),
+        ("https://gateway.test/team-blue", f"/team%2dblue/v1/result?{_TOKEN}=t", f"/v1/result?{_TOKEN}=t"),
+        ("https://gateway.test/%7Eteam/a%2Eb", f"/~team/a.b/v1/result?{_TOKEN}=t", f"/v1/result?{_TOKEN}=t"),
+        ("https://gateway.test/Team_1", f"/%54eam%5F%31/v1/result?{_TOKEN}=t", f"/v1/result?{_TOKEN}=t"),
+        ("https://gateway.test/team-blue", f"/team%2Dblue/v1/re%73ult?{_TOKEN}=t", f"/v1/re%73ult?{_TOKEN}=t"),
+        ("https://gateway.test/team%2Dblue", f"/team-bluex/v1/result?{_TOKEN}=t", None),
+        ("https://gateway.test/team%2Dblue", f"/team-blue?{_TOKEN}=t", None),
+        ("https://gateway.test/a%2Fb", f"/a/b/v1/result?{_TOKEN}=t", None),
+        ("https://gateway.test/a/b", f"/a%2Fb/v1/result?{_TOKEN}=t", None),
+        ("https://gateway.test/a%20b", f"/a b/v1/result?{_TOKEN}=t", f"/v1/result?{_TOKEN}=t"),
+        ("https://gateway.test/a%3Bb", f"/a;b/v1/result?{_TOKEN}=t", None),
+        ("https://gateway.test/team-blue", f"/team%252Dblue/v1/result?{_TOKEN}=t", None),
+    ],
+)
+def test_continuation_prefix_matches_escaped_unreserved_characters(base: str, location: str, path: str | None) -> None:
+    assert _continuation(base, location) == path
+
+
+@pytest.mark.parametrize(
+    ("base", "ref", "under"),
+    [
+        ("https://gateway.test/team%2Dblue", "https://gateway.test/team-blue/v1/files/f", True),
+        ("https://gateway.test/team-blue", "https://gateway.test/team%2Dblue/v1/files/f", True),
+        ("https://gateway.test/team-blue", "https://gateway.test/team%2Dbluex/v1/files/f", False),
+        ("https://gateway.test/a/b", "https://gateway.test/a%2Fb/v1/files/f", False),
+    ],
+)
+def test_payload_ref_prefix_matches_escaped_unreserved_characters(base: str, ref: str, under: bool) -> None:
+    assert request_under_base_url(base, ref) is under
 
 
 class _SurrogateRedirect:
