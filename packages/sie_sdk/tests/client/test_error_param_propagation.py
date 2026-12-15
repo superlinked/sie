@@ -12,6 +12,7 @@ from sie_sdk.client._shared import (
     next_stream_retry_delay,
     parse_terminal_json_object,
     raise_if_estimate_unroutable,
+    raise_if_input_too_long,
     raise_if_model_load_failed,
     sse_chunk_error,
 )
@@ -211,3 +212,32 @@ def test_deeply_nested_reply_is_a_body_that_is_not_json() -> None:
     success_reply = httpx.Response(200, content=_DEEP_JSON, headers={"content-type": "application/json"})
     with pytest.raises(RequestError, match="Malformed job JSON response"):
         parse_terminal_json_object(success_reply, owner="job")
+
+
+# The typed errors read from a reply's detail, and an SSE error chunk's
+# message, are cleaned and capped like any other server text.
+def _detail_response(status_code: int, code: str) -> httpx.Response:
+    return httpx.Response(status_code, json={"detail": {"code": code, "message": _LONG_FORGED}})
+
+
+def _assert_cleaned_and_capped(message: str) -> None:
+    assert message.startswith("aforged[31mxxx")
+    assert not any(char in message for char in "\r\n\x1b")
+    assert message.endswith(f"... [{len(_LONG_FORGED) - 3 - SERVER_TEXT_LIMIT} more characters]")
+
+
+def test_typed_errors_from_a_detail_clean_and_cap_server_text() -> None:
+    with pytest.raises(EstimateUnroutableError) as unroutable:
+        raise_if_estimate_unroutable(_detail_response(503, "QUEUE_UNAVAILABLE"))
+    with pytest.raises(ModelLoadFailedError) as load_failed:
+        raise_if_model_load_failed(_detail_response(502, "MODEL_LOAD_FAILED"), model="m")
+    with pytest.raises(InputTooLongError) as too_long:
+        raise_if_input_too_long(_detail_response(400, "INPUT_TOO_LONG"), model="m")
+    for error in (unroutable, load_failed, too_long):
+        _assert_cleaned_and_capped(str(error.value))
+
+
+def test_sse_error_chunk_cleans_and_caps_server_text() -> None:
+    parsed = sse_chunk_error({"error": {"code": "INTERNAL", "message": _LONG_FORGED}})
+    assert parsed is not None
+    _assert_cleaned_and_capped(parsed[1])

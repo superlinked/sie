@@ -909,7 +909,7 @@ def raise_if_estimate_unroutable(response: _HttpResponse) -> None:
     if isinstance(detail, Mapping):
         message = detail.get("message")
     raise EstimateUnroutableError(
-        str(message or "the active rate book cannot price this request"),
+        server_text(message or "the active rate book cannot price this request"),
         code=code,
         param=get_error_param(response),
         request=parse_request_metadata(response.headers),
@@ -1899,7 +1899,7 @@ def raise_if_model_load_failed(response: _HttpResponse, model: str | None = None
     except (TypeError, ValueError, OverflowError):
         attempts = 1
     attempts = max(attempts, 1)
-    message = str(detail.get("message") or f"Model '{safe_label(str(model))}' failed to load")
+    message = server_text(detail.get("message") or f"Model '{safe_label(str(model))}' failed to load")
     raise ModelLoadFailedError(
         message,
         model=model,
@@ -1934,7 +1934,7 @@ def raise_if_input_too_long(response: _HttpResponse, model: str | None = None) -
         return
     if detail.get("code") != INPUT_TOO_LONG_ERROR_CODE:
         return
-    message = str(detail.get("message") or "Input exceeds the model's maximum token capacity")
+    message = server_text(detail.get("message") or "Input exceeds the model's maximum token capacity")
     raise InputTooLongError(
         message,
         model=model,
@@ -2564,7 +2564,7 @@ def sse_chunk_error(chunk: dict[str, Any]) -> tuple[str, str, str | None, int | 
         )
         return (
             code,
-            str(err.get("message") or "stream error"),
+            server_text(err.get("message") or "stream error"),
             param if isinstance(param, str) else None,
             validated_retry_after_s,
         )
