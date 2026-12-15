@@ -60,6 +60,18 @@ async def _drain_background_tasks(registry: ModelRegistry) -> None:
     assert not still_pending, f"background tasks did not settle: {len(still_pending)} pending"
 
 
+def _record_unload(adapter: MagicMock) -> threading.Event:
+    """Return an event that is set once ``adapter.unload`` has been called and counted.
+
+    A mock sets ``called`` before it increments ``call_count``, so a test that polls
+    ``called`` from another thread can see an unload whose count is still zero. The
+    side effect runs only after the mock has recorded the call.
+    """
+    unloaded = threading.Event()
+    adapter.unload.side_effect = lambda *_args, **_kwargs: unloaded.set()
+    return unloaded
+
+
 @pytest.mark.parametrize("mutation", ["add", "remove", "replace"])
 async def test_pinned_executions_delay_config_mutation_without_serializing_readers(mutation: str) -> None:
     registry = ModelRegistry()
@@ -933,6 +945,7 @@ class TestProactiveEviction:
         adapter_pinned = mock_adapter_factory()
         adapter_other = mock_adapter_factory()
         mock_load_adapter.side_effect = [adapter_pinned, adapter_other]
+        other_unloaded = _record_unload(adapter_other)
 
         await registry.load_async("model-pinned", "cpu")
         await registry.load_async("model-other", "cpu")
@@ -940,7 +953,12 @@ class TestProactiveEviction:
 
         await registry.start_memory_monitor()
         try:
-            await asyncio.sleep(0.02)
+            # Eviction drops the model from the registry before its adapter's
+            # unload runs on a worker thread: wait, bounded, for the unload.
+            deadline = asyncio.get_running_loop().time() + 5
+            while not other_unloaded.is_set():
+                assert asyncio.get_running_loop().time() < deadline, "the LRU model was never unloaded"
+                await asyncio.sleep(0.01)
         finally:
             await registry.stop_memory_monitor()
 
@@ -1146,6 +1164,7 @@ class TestProactiveEviction:
         adapter_a.release_optional_memory.side_effect = release_a
         adapter_b.release_optional_memory.side_effect = release_b
         mock_load_adapter.side_effect = [adapter_a, adapter_b]
+        b_unloaded = _record_unload(adapter_b)
 
         registry._memory_manager.check_pressure = MagicMock(return_value=False)
         await registry.load_async("model-a", "cpu")
@@ -1154,10 +1173,17 @@ class TestProactiveEviction:
 
         await registry.start_memory_monitor()
         try:
-            deadline = asyncio.get_running_loop().time() + 1
+            # The stuck release must not hold up the eviction: model-b leaves the
+            # registry within a second. Its adapter's unload then runs on a
+            # worker thread, so wait for that separately, bounded.
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 1
             while registry.is_loaded("model-b"):
-                if asyncio.get_running_loop().time() > deadline:
-                    break
+                assert loop.time() < deadline, "model-b was not evicted within a second"
+                await asyncio.sleep(0.01)
+            deadline = loop.time() + 5
+            while not b_unloaded.is_set():
+                assert loop.time() < deadline, "model-b was never unloaded"
                 await asyncio.sleep(0.01)
             assert started.is_set()
             assert registry.is_loaded("model-a")
