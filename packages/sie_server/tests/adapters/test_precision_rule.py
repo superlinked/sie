@@ -16,7 +16,6 @@ _ADAPTERS = Path(__file__).resolve().parents[2] / "src" / "sie_server" / "adapte
 # The only bodies of ``_resolve_dtype`` left, and why each one differs from the shared rule.
 _DECLARED_EXCEPTIONS = {
     "_base_adapter.py:BaseAdapter": "the shared rule",
-    "embedding_gemma2/adapter.py:EmbeddingGemma2Adapter": "the model overflows float16",
     "glm_ocr/__init__.py:GlmOcrAdapter": "not a BaseAdapter, float16 on CUDA gives garbage output",
     "lighton_ocr/adapter.py:LightOnOCRAdapter": "not a BaseAdapter, float16 on CUDA gives garbage output",
 }
@@ -110,7 +109,6 @@ _PINNED = {
     "decision_lora.adapter:DecisionLoraAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
     "docling.adapter:DoclingAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
     "donut:DonutAdapter": ((F32, F32, F32), (F32, F32, F32), (F16, BF16, F32)),
-    "embedding_gemma2.adapter:EmbeddingGemma2Adapter": ((F32, F32, F32), (F32, F32, F32), (BF16, BF16, F32)),
     "fake.adapter:FakeAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
     "florence2:Florence2Adapter": ((F32, F32, F32), (F32, F32, F32), (F16, BF16, F32)),
     "gliclass.runtime_lora:GLiClassLoraAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
@@ -158,7 +156,8 @@ _PINNED = {
     "pplx_decider.adapter:PerplexityDecisionAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
     "pplx_decider.runtime_lora:PerplexityDecisionLoraAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
     "privacy_filter.adapter:PrivacyFilterAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
-    "pytorch_embedding:PyTorchEmbeddingAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "pytorch_embedding.adapter:PyTorchEmbeddingAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "pytorch_embedding_tf5.adapter:PyTorchEmbeddingTF5Adapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
     "qwen2_flash:Qwen2FlashAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
     "qwen2_flash_cross_encoder.adapter:Qwen2FlashCrossEncoderAdapter": (
         (F16, BF16, F32),
