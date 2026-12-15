@@ -522,9 +522,14 @@ class SIEClient:
     ) -> httpx.Response:
         """Consume bounded same-origin Modal 303 result URLs without replaying POST.
 
-        ``final_attempt`` marks the response to the final attempt after a
-        capacity wait. The server has accepted that request, so its result is
-        fetched with the client's own timeouts even when the budget is spent.
+        ``final_attempt`` marks the response to any attempt made right after a
+        capacity wait, whether or not the wait ended the budget. The server has
+        accepted that request, so its result is fetched even once the budget
+        is spent, always with GET and never by sending the request again, for
+        at most :data:`MODAL_CONTINUATION_MAX_HOPS` hops. Each fetch is capped
+        by the remaining budget while more than
+        :data:`CAPACITY_FINAL_ATTEMPT_MIN_S` is left, and otherwise runs with
+        the client's own timeouts.
         """
         request_options: dict[str, Any] = {}
         if traceparent is not None:
@@ -2398,8 +2403,12 @@ class SIEClient:
                 terminal 503.
             provision_timeout_s: Maximum time to wait for capacity. A wait
                 that reaches it is followed by one final attempt with the
-                client's own timeouts, so the call can run past it by one
-                attempt's read timeout.
+                client's own timeouts. After any capacity wait, a result the
+                server redirects that attempt to is fetched with GET even
+                once the budget is spent. The call can therefore run past
+                ``provision_timeout_s`` by up to one read timeout for the
+                request plus one for each of at most
+                ``MODAL_CONTINUATION_MAX_HOPS`` (20) result fetches.
             max_oom_retries: Maximum number of worker-side
                 ``503 RESOURCE_EXHAUSTED`` retries.
             read_timeout_s: Seconds to wait for the complete response once

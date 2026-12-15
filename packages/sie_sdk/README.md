@@ -464,9 +464,11 @@ next section for the `RESOURCE_EXHAUSTED` budget):
 For both codes, every call follows one rule. A wait longer than the rest
 of `provision_timeout_s` is cut to fit, and one final attempt follows it.
 When 50 ms or less of the budget is left, the SDK raises instead. The final
-attempt runs with the client's own timeouts, and a result the server
-redirects it to is still fetched, so a call can run past
-`provision_timeout_s` by one attempt's read timeout.
+attempt runs with the client's own timeouts. After any capacity wait, a
+result the server redirects the next attempt to is fetched with GET, never
+by sending the request again, even once the budget is spent. A call can
+therefore run past `provision_timeout_s` by up to one read timeout for the
+request plus one for each of at most 20 result fetches.
 
 Admission rejections happen before any work is dispatched, so every
 inference call retries them within `provision_timeout_s`, honouring

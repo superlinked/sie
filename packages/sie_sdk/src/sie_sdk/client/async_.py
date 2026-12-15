@@ -662,9 +662,14 @@ class SIEAsyncClient:
     ) -> _AioResponse:
         """Consume bounded same-origin Modal 303 result URLs without replaying POST.
 
-        ``final_attempt`` marks the response to the final attempt after a
-        capacity wait. The server has accepted that request, so its result is
-        fetched with the client's own timeouts even when the budget is spent.
+        ``final_attempt`` marks the response to any attempt made right after a
+        capacity wait, whether or not the wait ended the budget. The server has
+        accepted that request, so its result is fetched even once the budget
+        is spent, always with GET and never by sending the request again, for
+        at most :data:`MODAL_CONTINUATION_MAX_HOPS` hops. Each fetch is capped
+        by the remaining budget while more than
+        :data:`CAPACITY_FINAL_ATTEMPT_MIN_S` is left, and otherwise runs with
+        the client's own timeouts.
         """
         for _ in range(MODAL_CONTINUATION_MAX_HOPS):
             path = modal_continuation_path(self._base_url, response)
