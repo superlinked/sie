@@ -509,6 +509,10 @@ def modal_continuation_path(base_url: str, response: _HttpResponse) -> str | Non
 # RFC 3986 path character other than ``;`` and ``%``, all ASCII.
 _CONTINUATION_PATH_CHARACTERS = frozenset(string.ascii_letters + string.digits + "-._~!$&'()*+,=:@/")
 
+# The characters one quoting of a path leaves as they are, beyond letters,
+# digits and "_.-~": the other RFC 3986 path characters, "/" and "%".
+_QUOTED_PATH_SAFE = "!$&'()*+,;=:@/%"
+
 
 def _path_under_base_url(base_url: str, path: str) -> str | None:
     """``path``, from the origin, as a path relative to ``base_url``, or ``None`` outside it.
@@ -520,8 +524,14 @@ def _path_under_base_url(base_url: str, path: str) -> str | None:
     backslash, ``;``, ``%`` or any non-ASCII character, or an empty segment or
     one made only of dots. A server could resolve any of those to somewhere
     else.
+
+    Both the base URL's path and ``path`` are quoted once before the prefix
+    match, so a literal ``/café`` and an encoded ``/caf%C3%A9`` match each
+    other. An existing escape is kept as it is, so a different prefix still
+    never matches.
     """
-    prefix = urlsplit(base_url).path.rstrip("/")
+    prefix = quote(urlsplit(base_url).path.rstrip("/"), safe=_QUOTED_PATH_SAFE)
+    path = quote(path, safe=_QUOTED_PATH_SAFE)
     if prefix and path != prefix and not path.startswith(f"{prefix}/"):
         return None
     relative = path[len(prefix) :]

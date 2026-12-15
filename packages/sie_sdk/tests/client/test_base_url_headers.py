@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 from sie_sdk import SIEAsyncClient, SIEClient
-from sie_sdk.client._shared import modal_continuation_path
+from sie_sdk.client._shared import modal_continuation_path, request_under_base_url
 from typing_extensions import Self
 
 BASE_URL = "https://gateway.example.test"
@@ -406,3 +406,38 @@ async def test_async_ref_under_the_base_url_path_gets_edge_headers() -> None:
 @pytest.mark.parametrize("ref", _REFS_OFF_PREFIX)
 async def test_async_ref_off_the_base_url_path_is_fetched_without_edge_headers(ref: str) -> None:
     assert await _async_ref_headers(ref) == {"Accept": "application/octet-stream"}
+
+
+# A base URL path with a non-ASCII character may be written literally or
+# percent-encoded, and so may a Location or a ref. Both are the same path, so
+# each form matches the other. A different prefix still never matches.
+_CAFE_BASES = ["https://gateway.test/caf\u00e9", "https://gateway.test/caf%C3%A9"]
+_CAFE_PREFIXES = ["/caf\u00e9", "/caf%C3%A9"]
+_OTHER_CAFE_PREFIXES = ["/cafe", "/caf%C3%A8", "/caf\u00e9s", "/caf%25C3%25A9", "/caf%C3"]
+
+
+@pytest.mark.parametrize("base", _CAFE_BASES)
+@pytest.mark.parametrize("prefix", _CAFE_PREFIXES)
+def test_continuation_under_a_non_ascii_base_path_matches_either_form(base: str, prefix: str) -> None:
+    response = MagicMock(
+        status_code=303, headers={"location": f"{prefix}/v1/result?__modal_attempt_token=t"}, content=b""
+    )
+
+    assert modal_continuation_path(base, response) == "/v1/result?__modal_attempt_token=t"
+
+
+@pytest.mark.parametrize("base", _CAFE_BASES)
+@pytest.mark.parametrize("prefix", _CAFE_PREFIXES)
+def test_ref_under_a_non_ascii_base_path_matches_either_form(base: str, prefix: str) -> None:
+    assert request_under_base_url(base, f"https://gateway.test{prefix}/v1/jobs/job/chunk")
+
+
+@pytest.mark.parametrize("base", _CAFE_BASES)
+@pytest.mark.parametrize("prefix", _OTHER_CAFE_PREFIXES)
+def test_a_different_non_ascii_prefix_never_matches(base: str, prefix: str) -> None:
+    response = MagicMock(
+        status_code=303, headers={"location": f"{prefix}/v1/result?__modal_attempt_token=t"}, content=b""
+    )
+
+    assert modal_continuation_path(base, response) is None
+    assert not request_under_base_url(base, f"https://gateway.test{prefix}/v1/jobs/job/chunk")
