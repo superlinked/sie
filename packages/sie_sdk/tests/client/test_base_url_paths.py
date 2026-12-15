@@ -574,6 +574,78 @@ async def test_async_base_url_userinfo_is_sent_as_utf8(
     assert recorder.authorizations == [f"Basic {base64.b64encode(decoded.encode()).decode()}"]
 
 
+# Under a base URL with userinfo, a 303 continuation is followed like any
+# other: on the base URL's origin, under its path, with the same Basic auth.
+_BASIC_AUTH = f"Basic {base64.b64encode(b'u:s3cret').decode()}"
+_USERINFO_CONTINUATIONS = [*_CONTINUATIONS, f"{{origin}}/prefix/v1/result?{_TOKEN}=t1"]
+
+
+@pytest.mark.parametrize("location", _USERINFO_CONTINUATIONS)
+def test_sync_continuation_under_a_userinfo_base_url_is_followed(
+    recorder: _Recorder, monkeypatch: pytest.MonkeyPatch, location: str
+) -> None:
+    monkeypatch.delenv("SIE_API_KEY", raising=False)
+    recorder.replies = [_redirect(location.format(origin=recorder.origin)), _generated()]
+    with SIEClient(recorder.origin.replace("://", "://u:s3cret@") + "/prefix") as client:
+        result = client.generate("m", "hi", max_new_tokens=4)
+    assert result["text"] == "ok"
+    assert recorder.requests == [("POST", "/prefix/v1/generate/m"), ("GET", f"/prefix/v1/result?{_TOKEN}=t1")]
+    assert recorder.authorizations == [_BASIC_AUTH, _BASIC_AUTH]
+
+
+@pytest.mark.parametrize("location", _USERINFO_CONTINUATIONS)
+async def test_async_continuation_under_a_userinfo_base_url_is_followed(
+    recorder: _Recorder, monkeypatch: pytest.MonkeyPatch, location: str
+) -> None:
+    monkeypatch.delenv("SIE_API_KEY", raising=False)
+    recorder.replies = [_redirect(location.format(origin=recorder.origin)), _generated()]
+    async with SIEAsyncClient(recorder.origin.replace("://", "://u:s3cret@") + "/prefix") as client:
+        result = await client.generate("m", "hi", max_new_tokens=4)
+    assert result["text"] == "ok"
+    assert recorder.requests == [("POST", "/prefix/v1/generate/m"), ("GET", f"/prefix/v1/result?{_TOKEN}=t1")]
+    assert recorder.authorizations == [_BASIC_AUTH, _BASIC_AUTH]
+
+
+_USERINFO_BASE = "https://u:s3cret@gateway.test/prefix"
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        f"/prefix/v1/result?{_TOKEN}=t",
+        f"v1/result?{_TOKEN}=t",
+        f"https://gateway.test/prefix/v1/result?{_TOKEN}=t",
+        f"https://GATEWAY.TEST:443/prefix/v1/result?{_TOKEN}=t",
+    ],
+)
+def test_continuation_under_a_userinfo_base_url_is_relative_to_it(location: str) -> None:
+    assert _continuation(_USERINFO_BASE, location) == f"/v1/result?{_TOKEN}=t"
+
+
+# The origin still has to match exactly once the userinfo is set aside, and a
+# Location that carries userinfo of its own is never followed.
+@pytest.mark.parametrize(
+    "location",
+    [
+        f"https://other.test/prefix/v1/result?{_TOKEN}=t",
+        f"http://gateway.test/prefix/v1/result?{_TOKEN}=t",
+        f"https://gateway.test:8443/prefix/v1/result?{_TOKEN}=t",
+        f"//other.test/prefix/v1/result?{_TOKEN}=t",
+        f"https://u:s3cret@gateway.test/prefix/v1/result?{_TOKEN}=t",
+        f"https://other:x@gateway.test/prefix/v1/result?{_TOKEN}=t",
+        f"https://u:s3cret@other.test/prefix/v1/result?{_TOKEN}=t",
+        f"https://gateway.test@other.test/prefix/v1/result?{_TOKEN}=t",
+        f"//u:s3cret@gateway.test/prefix/v1/result?{_TOKEN}=t",
+        f"/other/v1/result?{_TOKEN}=t",
+        f"/prefix/../other/v1/result?{_TOKEN}=t",
+        f"/prefix/%2e%2e/other/v1/result?{_TOKEN}=t",
+        "/prefix/v1/result",
+    ],
+)
+def test_continuation_under_a_userinfo_base_url_is_refused_off_its_origin_or_path(location: str) -> None:
+    assert _continuation(_USERINFO_BASE, location) is None
+
+
 # The async client keeps the userinfo out of each request URL, so an error
 # that quotes the URL, or one it causes, cannot carry it.
 @pytest.mark.parametrize(
