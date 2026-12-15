@@ -130,21 +130,26 @@ from `SIE_API_KEY` and never printed.
 Hy-MT2 runs on the GPU generation image:
 
 ```sh
-docker run -d --name sie-translation --gpus all -p 8080:8080 \
+if docker run -d --name sie-translation --gpus all -p 8080:8080 \
   -v sie-hf-cache:/app/.cache/huggingface \
-  ghcr.io/superlinked/sie-server:latest-cuda12-sglang
-# Wait up to five minutes for the server; stop early if the container exits.
-for _ in $(seq 150); do
-  curl -sfo /dev/null localhost:8080/readyz && break
-  [ "$(docker inspect -f '{{.State.Running}}' sie-translation)" = true ] || break
-  sleep 2
-done
-if curl -sfo /dev/null localhost:8080/readyz; then
-  SIE_BASE_URL=http://localhost:8080 uv run --frozen python run.py
-else
-  docker logs --tail 50 sie-translation
+  ghcr.io/superlinked/sie-server:latest-cuda12-sglang; then
+  # Wait up to five minutes for the server; stop early if the container exits.
+  ready() { curl -sfo /dev/null --max-time 5 localhost:8080/readyz; }
+  deadline=$((SECONDS + 300))
+  until ready || [ "$SECONDS" -ge "$deadline" ] ||
+    [ "$(docker inspect -f '{{.State.Running}}' sie-translation)" != true ]; do
+    sleep 2
+  done
+  if ready; then
+    SIE_BASE_URL=http://localhost:8080 uv run --frozen python run.py
+  else
+    docker logs --tail 50 sie-translation
+  fi
 fi
 ```
+
+The server keeps running for further calls. `docker rm -f sie-translation`
+stops and removes it, which a second `docker run` under that name needs first.
 
 SIE's [model config](../../packages/sie_server/models/tencent__Hy-MT2-1.8B.yaml)
 pins Hugging Face revision `9a341cd1b679d3efd23b46e847b01745a71ed792` and
