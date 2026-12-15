@@ -218,6 +218,18 @@ class _PoolCreationInFlight:
 _PoolTaskEntry = asyncio.Task[None] | _PoolCreationInFlight
 
 
+def _caller_cancelling() -> bool:
+    """Whether a cancellation of the current task is pending.
+
+    Python 3.11 and later count them with ``Task.cancelling()``. Python 3.10
+    cannot tell, and this is always ``False`` there.
+    """
+    if sys.version_info >= (3, 11):
+        task = asyncio.current_task()
+        return task is not None and task.cancelling() > 0
+    return False
+
+
 def _complete_pool_creation(future: asyncio.Future[None]) -> None:
     if not future.done():
         future.set_result(None)
@@ -1378,8 +1390,7 @@ class SIEAsyncClient:
                 # cancelled in the same step as the creation cannot be told
                 # apart.
                 if sys.version_info >= (3, 11):
-                    task = asyncio.current_task()
-                    if task is not None and task.cancelling():
+                    if _caller_cancelling():
                         raise
                 elif not entry.future.cancelled():
                     raise
@@ -1402,6 +1413,11 @@ class SIEAsyncClient:
                 await entry
             except asyncio.CancelledError:
                 pass
+            # The renewal task returns when cancelled, so a cancellation of
+            # this caller during the wait can come back as a normal return.
+            # A cancelled caller sends no DELETE.
+            if _caller_cancelling():
+                raise asyncio.CancelledError
 
         # Also handle legacy pool cleanup if this is the legacy pool
         if self._pool_spec is not None and pool_name == self._pool_spec.get("name"):

@@ -1187,6 +1187,30 @@ class TestAsyncPoolOperations:
         assert "my-pool" not in client._pools
         await client.close()
 
+    # The lease renewal task returns when cancelled, so a cancellation of the
+    # delete_pool caller that arrives while it waits for that task can come
+    # back as a normal return. On Python 3.11 and later the caller still
+    # stops there, and sends no DELETE.
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(sys.version_info < (3, 11), reason="Task.cancelling() is new in Python 3.11")
+    async def test_delete_pool_cancelled_while_stopping_renewal_sends_no_delete(self) -> None:
+        client = SIEAsyncClient("http://localhost:8080")
+        client._post = AsyncMock(return_value=_make_json_response({"status": {"state": "active"}}))  # type: ignore
+        client._delete = AsyncMock(return_value=_make_json_response({}))  # type: ignore
+        await client.create_pool("my-pool", gpus={"l4": 1})
+        renewal = client._pools["my-pool"]
+        assert isinstance(renewal, asyncio.Task)
+
+        deleting = asyncio.create_task(client.delete_pool("my-pool"))
+        await asyncio.sleep(0)
+        deleting.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(deleting, timeout=5)
+        assert renewal.done()
+        client._delete.assert_not_awaited()
+        await client.close()
+
     @pytest.mark.asyncio
     async def test_create_pool_cancel_cleans_inflight_entry(self) -> None:
         async def slow_post(*_args: object, **_kwargs: object) -> _AioResponse:
