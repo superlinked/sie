@@ -330,6 +330,25 @@ def url_cannot_be_sent(url: str) -> bool:
     return _has_control_character(url) or _has_surrogate(url)
 
 
+def url_is_not_valid(url: str) -> bool:
+    """Whether ``url`` does not parse, has an invalid port, or has a host that cannot be IDNA-encoded.
+
+    httpx and aiohttp raise errors of their own for these, some only when they
+    resolve the host, such as ``UnicodeError`` for an empty label or one
+    longer than 63 characters.
+    """
+    try:
+        parts = urlsplit(url)
+        _ = parts.port
+        host = parts.hostname
+        if not host:
+            return True
+        host.encode("idna")
+    except (ValueError, UnicodeError):
+        return True
+    return False
+
+
 def request_under_base_url(base_url: str, request_url: str) -> bool:
     """Whether ``request_url`` is on the origin of ``base_url`` and under its path.
 

@@ -192,6 +192,7 @@ from ._shared import (
     sse_headers,
     transport_failure_message,
     url_cannot_be_sent,
+    url_is_not_valid,
     valid_stream_request_id,
     validate_base_url,
     validate_base_url_credentials,
@@ -4149,6 +4150,9 @@ class _SyncJobs(_SyncNamespace):
         if url_cannot_be_sent(ref):
             msg = "cannot retrieve a payload-store ref that holds a control character or a surrogate"
             raise RequestError(msg, code="bad_ref", status_code=400)
+        if url_is_not_valid(ref):
+            msg = "cannot retrieve a payload-store ref that is not a valid URL"
+            raise RequestError(msg, code="bad_ref", status_code=400)
         headers = {"Accept": "application/octet-stream"}
         if self._c._base_url_headers and request_under_base_url(self._c._base_url, ref):
             headers.update(self._c._base_url_headers)
@@ -4159,6 +4163,10 @@ class _SyncJobs(_SyncNamespace):
                 timeout=self._c._client.timeout,
                 follow_redirects=False,
             )
+        except (httpx.InvalidURL, UnicodeError):
+            # A URL the check above let through. Its error quotes the ref.
+            msg = "cannot retrieve a payload-store ref that is not a valid URL"
+            raise RequestError(msg, code="bad_ref", status_code=400) from None
         except httpx.RequestError as e:
             raise SIEConnectionError(transport_failure_message(e, "GET", self._c._base_url, None)) from e
         if response.status_code >= HTTP_CLIENT_ERROR:

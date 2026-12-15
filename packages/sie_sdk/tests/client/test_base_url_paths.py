@@ -497,6 +497,74 @@ async def test_async_payload_ref_that_cannot_be_sent_is_refused(monkeypatch: pyt
     assert sent == []
 
 
+# A ref that is not a valid URL, such as an unclosed IPv6 literal, an empty
+# host label or a label longer than 63 characters, raised httpx.InvalidURL or
+# UnicodeError out of the sync client, and InvalidUrlClientError or
+# UnicodeError out of the async one. Both refuse it as bad_ref, without the
+# ref in the error or its chain, and send nothing.
+_INVALID_REFS = [
+    "https://[::1/p/v1/files/f?sig=fake-signature",
+    "https://fake\u00e4..test/p/v1/files/f",
+    "https://" + "a" * 300 + ".test/p/v1/files/f?sig=fake-signature",
+]
+
+
+def _assert_bad_ref_without_chain(raised: pytest.ExceptionInfo[RequestError]) -> None:
+    _assert_bad_ref(raised)
+    assert raised.value.__cause__ is None
+    assert "fake" not in "".join(traceback.format_exception(raised.value))
+
+
+@pytest.mark.parametrize("ref", _INVALID_REFS)
+def test_sync_payload_ref_that_is_not_a_valid_url_is_refused(monkeypatch: pytest.MonkeyPatch, ref: str) -> None:
+    sent: list[httpx.Request] = []
+
+    def answer(_transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, content=b"payload")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", answer)
+    with SIEClient("https://gateway.test/p", api_key="") as client, pytest.raises(RequestError) as raised:
+        client.jobs._read_ref(ref)
+    _assert_bad_ref_without_chain(raised)
+    assert sent == []
+
+
+@pytest.mark.parametrize("ref", _INVALID_REFS)
+async def test_async_payload_ref_that_is_not_a_valid_url_is_refused(monkeypatch: pytest.MonkeyPatch, ref: str) -> None:
+    resolved: list[object] = []
+
+    async def refuse_resolution(*args: object, **_kwargs: object) -> None:
+        resolved.append(args[1:])
+        raise OSError("name resolution is not allowed in this test")
+
+    monkeypatch.setattr(aiohttp.TCPConnector, "_resolve_host", refuse_resolution)
+    async with SIEAsyncClient("https://gateway.test/p", api_key="") as client:
+        with pytest.raises(RequestError) as raised:
+            await client.jobs._read_ref(ref)
+    _assert_bad_ref_without_chain(raised)
+    assert resolved == []
+
+
+# The client's own invalid-URL error is refused the same way, should the
+# check before sending let a URL through.
+@pytest.mark.parametrize("ref", _INVALID_REFS[:2])
+def test_sync_invalid_url_error_for_a_ref_is_bad_ref(monkeypatch: pytest.MonkeyPatch, ref: str) -> None:
+    monkeypatch.setattr("sie_sdk.client.sync.url_is_not_valid", lambda _url: False)
+    with SIEClient("https://gateway.test/p", api_key="") as client, pytest.raises(RequestError) as raised:
+        client.jobs._read_ref(ref)
+    _assert_bad_ref_without_chain(raised)
+
+
+@pytest.mark.parametrize("ref", _INVALID_REFS[:2])
+async def test_async_invalid_url_error_for_a_ref_is_bad_ref(monkeypatch: pytest.MonkeyPatch, ref: str) -> None:
+    monkeypatch.setattr("sie_sdk.client.async_.url_is_not_valid", lambda _url: False)
+    async with SIEAsyncClient("https://gateway.test/p", api_key="") as client:
+        with pytest.raises(RequestError) as raised:
+            await client.jobs._read_ref(ref)
+    _assert_bad_ref_without_chain(raised)
+
+
 # A relative Location is joined to the base URL as it is written, so an empty
 # segment of the base URL's own path stays where it was.
 @pytest.mark.parametrize(

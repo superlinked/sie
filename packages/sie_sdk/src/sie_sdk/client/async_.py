@@ -188,6 +188,7 @@ from ._shared import (
     sse_headers,
     transport_failure_message,
     url_cannot_be_sent,
+    url_is_not_valid,
     valid_stream_request_id,
     validate_base_url,
     validate_base_url_credentials,
@@ -3622,6 +3623,9 @@ class _AsyncJobs(_AsyncNamespace):
         if url_cannot_be_sent(ref):
             msg = "cannot retrieve a payload-store ref that holds a control character or a surrogate"
             raise RequestError(msg, code="bad_ref", status_code=400)
+        if url_is_not_valid(ref):
+            msg = "cannot retrieve a payload-store ref that is not a valid URL"
+            raise RequestError(msg, code="bad_ref", status_code=400)
         timeout = aiohttp.ClientTimeout(total=self._c._timeout)
         headers = {"Accept": "application/octet-stream"}
         if self._c._base_url_headers and request_under_base_url(self._c._base_url, ref):
@@ -3632,6 +3636,10 @@ class _AsyncJobs(_AsyncNamespace):
                 session.get(ref, headers=headers, allow_redirects=False) as resp,
             ):
                 response = _AioResponse(resp.status, await resp.read(), resp.headers)
+        except (aiohttp.InvalidURL, UnicodeError):
+            # A URL the check above let through. Its error quotes the ref.
+            msg = "cannot retrieve a payload-store ref that is not a valid URL"
+            raise RequestError(msg, code="bad_ref", status_code=400) from None
         except (aiohttp.ClientError, OSError, *_TIMEOUT_ERRORS) as e:
             raise SIEConnectionError(transport_failure_message(e, "GET", self._c._base_url, None)) from e
         if response.status_code >= HTTP_CLIENT_ERROR:
