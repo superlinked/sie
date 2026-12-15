@@ -1787,14 +1787,14 @@ def get_error_code(response: _HttpResponse) -> str | None:
         Error code string, or None if not found.
     """
     header_code = _header_value(response.headers, SIE_ERROR_CODE_HEADER)
-    if isinstance(header_code, str) and header_code:
-        return header_code
+    if isinstance(header_code, str) and safe_label(header_code):
+        return safe_label(header_code)
 
     detail = get_error_detail(response)
     if detail is None:
         return None
     code = detail.get("code")
-    return normalize_error_code(code) if isinstance(code, str) else None
+    return normalize_error_code(safe_label(code)) if isinstance(code, str) else None
 
 
 def pool_error_message(response: _HttpResponse) -> str:
@@ -1871,7 +1871,7 @@ def get_error_param(response: _HttpResponse) -> str | None:
     if detail is None:
         return None
     param = detail.get("param")
-    return param if isinstance(param, str) else None
+    return safe_label(param) if isinstance(param, str) else None
 
 
 def raise_if_model_load_failed(response: _HttpResponse, model: str | None = None) -> None:
@@ -2016,11 +2016,14 @@ def handle_error(response: _HttpResponse) -> NoReturn:
         message = response.text or message
     message = server_text(message)
 
+    # The code and the param are server text too, kept as their types.
     header_code = _header_value(response.headers, SIE_ERROR_CODE_HEADER)
-    if isinstance(header_code, str) and header_code:
-        code = header_code
+    if isinstance(header_code, str) and safe_label(header_code):
+        code = safe_label(header_code)
     else:
-        code = normalize_error_code(code)
+        code = normalize_error_code(safe_label(code) if isinstance(code, str) else code)
+    if param is not None:
+        param = safe_label(param)
 
     request = parse_request_metadata(response.headers)
 
@@ -2055,8 +2058,8 @@ def handle_error(response: _HttpResponse) -> NoReturn:
         raise RelayUnavailableError(
             message,
             code=code,
-            key_region=key_region if isinstance(key_region, str) else None,
-            deployment_region=deployment_region if isinstance(deployment_region, str) else None,
+            key_region=safe_label(key_region) if isinstance(key_region, str) else None,
+            deployment_region=safe_label(deployment_region) if isinstance(deployment_region, str) else None,
             param=param,
             request=request,
         )
@@ -2583,7 +2586,7 @@ def sse_chunk_error(chunk: dict[str, Any]) -> tuple[str, str, str | None, int | 
     """
     err = _sse_error_object(chunk)
     if err is not None:
-        code = str(err.get("code") or "error")
+        code = safe_label(str(err.get("code") or "error"))
         param = err.get("param")
         retry_after_s = err.get("retry_after_s")
         validated_retry_after_s = (
@@ -2597,7 +2600,7 @@ def sse_chunk_error(chunk: dict[str, Any]) -> tuple[str, str, str | None, int | 
         return (
             code,
             server_text(sse_chunk_raw_message(chunk)),
-            param if isinstance(param, str) else None,
+            safe_label(param) if isinstance(param, str) else None,
             validated_retry_after_s,
         )
     return None
