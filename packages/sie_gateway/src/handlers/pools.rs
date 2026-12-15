@@ -581,6 +581,8 @@ mod tests {
 mod echo_tests;
 
 #[cfg(test)]
+mod identity_tests;
+#[cfg(test)]
 mod pin_spelling_tests;
 #[cfg(test)]
 mod visibility_tests;

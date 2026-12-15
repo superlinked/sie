@@ -1408,3 +1408,6 @@ mod visibility_tests;
 
 #[cfg(test)]
 mod resolve_visibility_tests;
+
+#[cfg(test)]
+mod identity_tests;
