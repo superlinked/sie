@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import functools
+import gc
 import json
 import threading
 import time
@@ -730,6 +731,23 @@ async def test_async_call_state_never_reaches_another_client(
         async with SIEAsyncClient(stub.url) as second:
             assert second.last_model_revision is None
             assert second.last_retry_count == 0
+
+
+async def test_async_call_state_is_released_with_its_client(stub: _StubServer) -> None:
+    def entries() -> int:
+        counts = async_module._LAST_RETRY_COUNTS.get()
+        revisions = async_module._LAST_MODEL_REVISIONS.get()
+        return len(counts or {}) + len(revisions or {})
+
+    before = entries()
+    client = SIEAsyncClient(stub.url)
+    stub.replies = [_with_revision(_encode_ok())]
+    await client.encode("m", {"id": "a", "text": "hi"})
+    assert entries() == before + 2
+    await client.close()
+    del client
+    gc.collect()
+    assert entries() == before
 
 
 _NOT_FOUND = _Reply(404, b'{"detail": {"code": "NOT_FOUND", "message": "no such job"}}', {})

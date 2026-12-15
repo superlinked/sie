@@ -31,11 +31,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
-import itertools
 import json
 import logging
 import time
 import warnings
+import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from datetime import datetime, timezone
 from inspect import signature
@@ -246,17 +246,17 @@ _SENT_REQUEST_TIMEOUT_ERRORS: tuple[type[BaseException], ...] = (
 
 _LEASE_RENEWAL_MAX_RETRIES = 5
 
-# Per-task retry counts keyed by client. Each update stores a new dict, so
+# Per-task retry counts keyed by client. Each update stores a new mapping, so
 # a task spawned from this context never shares counts with its parent. The
-# key is a number no other client in the process gets, not `id(client)`,
-# which a new client may reuse after an old one is collected.
-_CLIENT_KEYS = itertools.count()
-_LAST_RETRY_COUNTS: contextvars.ContextVar[dict[int, int] | None] = contextvars.ContextVar(
-    "sie_sdk_async_last_retry_counts", default=None
+# mapping holds each client weakly: a collected client's entry goes away with
+# it, in every copy, so it neither accumulates nor reaches a later client that
+# Python gives the same `id`.
+_LAST_RETRY_COUNTS: contextvars.ContextVar[weakref.WeakKeyDictionary[SIEAsyncClient, int] | None] = (
+    contextvars.ContextVar("sie_sdk_async_last_retry_counts", default=None)
 )
 # Per-task model revisions keyed by client, stored like the retry counts.
-_LAST_MODEL_REVISIONS: contextvars.ContextVar[dict[int, str | None] | None] = contextvars.ContextVar(
-    "sie_sdk_async_last_model_revisions", default=None
+_LAST_MODEL_REVISIONS: contextvars.ContextVar[weakref.WeakKeyDictionary[SIEAsyncClient, str | None] | None] = (
+    contextvars.ContextVar("sie_sdk_async_last_model_revisions", default=None)
 )
 
 
@@ -398,7 +398,6 @@ class SIEAsyncClient:
         api_key = resolve_api_key(api_key, base_url)
         # Normalize base_url (remove trailing slash)
         validate_base_url(base_url)
-        self._state_key = next(_CLIENT_KEYS)
         self._base_url = base_url.rstrip("/")
         self._base_url_headers = copy_base_url_headers(base_url_headers)
         if self._base_url_headers and not base_url_accepts_origin_credentials(self._base_url):
@@ -495,7 +494,7 @@ class SIEAsyncClient:
         through ``asyncio.gather``) records its count in that task only.
         """
         counts = _LAST_RETRY_COUNTS.get()
-        return counts.get(self._state_key, 0) if counts else 0
+        return counts.get(self, 0) if counts else 0
 
     @property
     def last_model_revision(self) -> str | None:
@@ -509,16 +508,16 @@ class SIEAsyncClient:
         gateway SSE, whose headers precede the terminal execution evidence.
         """
         revisions = _LAST_MODEL_REVISIONS.get()
-        return revisions.get(self._state_key) if revisions else None
+        return revisions.get(self) if revisions else None
 
     def _set_model_revision(self, value: str | None) -> None:
-        revisions = dict(_LAST_MODEL_REVISIONS.get() or {})
-        revisions[self._state_key] = value
+        revisions = weakref.WeakKeyDictionary(_LAST_MODEL_REVISIONS.get() or {})
+        revisions[self] = value
         _LAST_MODEL_REVISIONS.set(revisions)
 
     def _set_retry_count(self, value: int) -> None:
-        counts = dict(_LAST_RETRY_COUNTS.get() or {})
-        counts[self._state_key] = value
+        counts = weakref.WeakKeyDictionary(_LAST_RETRY_COUNTS.get() or {})
+        counts[self] = value
         _LAST_RETRY_COUNTS.set(counts)
 
     def _reset_retry_count(self) -> None:
