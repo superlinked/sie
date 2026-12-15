@@ -2234,10 +2234,11 @@ mod tests {
     }
 
     /// The most YAML nodes (mappings, lists and scalars, keys included) a
-    /// model config `sie-config` accepts may hold: serde_saphyr's default
-    /// `max_nodes`. sie-config writes raw_yaml without anchors or aliases, so
-    /// each node is written, and read, once.
-    const SIE_CONFIG_MAX_NODES: usize = 250_000;
+    /// model config `sie-config` stores may hold, 1,000 under serde_saphyr's
+    /// default `max_nodes`. sie-config writes raw_yaml without anchors or
+    /// aliases, so each node is written, and read, once.
+    const SIE_CONFIG_MAX_NODES: usize = 249_000;
+    const SERDE_SAPHYR_MAX_NODES: usize = 250_000;
 
     /// A model config of `nodes` YAML nodes as sie-config writes it: 15 nodes
     /// down to the list `runtime.x`, which holds `nodes - 15` copies of `item`.
@@ -2259,18 +2260,22 @@ mod tests {
         // per node a config without aliases has: about 500,000 here, half of
         // serde_saphyr's default max_events.
         for item in ["0", "[]"] {
-            let model = ExportedModel {
-                model_id: "big/model".to_string(),
-                raw_yaml: Some(config_of_nodes(SIE_CONFIG_MAX_NODES, item)),
-                model_config: None,
-                surfaces: None,
-            };
-            let config = parse_exported_model(&model).unwrap().unwrap();
-            assert_eq!(config.name, "big/model");
+            for nodes in [SIE_CONFIG_MAX_NODES, SERDE_SAPHYR_MAX_NODES] {
+                let model = ExportedModel {
+                    model_id: "big/model".to_string(),
+                    raw_yaml: Some(config_of_nodes(nodes, item)),
+                    model_config: None,
+                    surfaces: None,
+                };
+                let config = parse_exported_model(&model).unwrap().unwrap();
+                assert_eq!(config.name, "big/model");
+            }
 
             let model = ExportedModel {
-                raw_yaml: Some(config_of_nodes(SIE_CONFIG_MAX_NODES + 1, item)),
-                ..model
+                model_id: "big/model".to_string(),
+                raw_yaml: Some(config_of_nodes(SERDE_SAPHYR_MAX_NODES + 1, item)),
+                model_config: None,
+                surfaces: None,
             };
             let error = parse_exported_model(&model).unwrap_err();
             assert!(error.contains("Nodes { nodes: 250001 }"), "{error}");

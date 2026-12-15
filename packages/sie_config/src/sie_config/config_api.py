@@ -82,12 +82,13 @@ _MAX_CONFIG_DEPTH = 64
 # The most YAML nodes (mappings, lists and scalars, keys included) a model
 # config may hold once its aliases are written out. The gateway reads each
 # stored config with serde_saphyr, whose default budget refuses past 250,000
-# nodes or 1,000,000 events. sie-config writes configs without anchors or
-# aliases (``_StoredConfigDumper``), so each node is written once, and with
-# at most two events per node and four per document the event budget holds
-# too. The largest model config in the repository, google/gemma-4-31B-it,
-# holds 986 nodes.
-_MAX_CONFIG_NODES = 250_000
+# nodes or 1,000,000 events. The cap is 1,000 under that, so a key the server
+# adds that the check missed cannot take a stored config past it. sie-config
+# writes configs without anchors or aliases (``_StoredConfigDumper``), so each
+# node is written once, and with at most two events per node and four per
+# document the event budget holds too. The largest model config in the
+# repository, google/gemma-4-31B-it, holds 986 nodes.
+_MAX_CONFIG_NODES = 249_000
 # The longest mapping key written as a simple ``key: value``. PyYAML writes
 # a key of fewer than 128 characters that way, in double quotes when it holds
 # a character it does not print, each such character escaped as up to ten.
@@ -444,13 +445,15 @@ _PAST_EXPANSION_CAP = f"is larger than {_MAX_EXPANDED_CONFIG_SIZE} once its alia
 _PAST_NODE_CAP = f"holds more than {_MAX_CONFIG_NODES} YAML nodes once its aliases are written out"
 
 
-class _StoredConfigDumper(yaml.Dumper):
+class _StoredConfigDumper(yaml.SafeDumper):
     """The Dumper for the model YAML sie-config stores, exports and publishes.
 
     It writes a value shared through YAML aliases in full at each use, where
     PyYAML writes an anchor and aliases: the gateway's serde_saphyr refuses
     100 or more aliases of one anchor, and more than 50,000 in all. It writes
     a key longer than ``_MAX_SIMPLE_KEY_CHARS`` in the explicit ``? key`` form.
+    A value safe_dump cannot write raises rather than becoming a ``!!python``
+    tag no reader of the stored YAML accepts.
     """
 
     def ignore_aliases(self, data: Any) -> bool:  # noqa: ARG002 -- every value, whatever it is
@@ -467,17 +470,24 @@ def _dump_stored_config(config: dict[str, Any]) -> str:
     return yaml.dump(config, Dumper=_StoredConfigDumper, default_flow_style=False, sort_keys=False)
 
 
-def _reject_merged_past_expansion_cap(merged: dict[str, Any]) -> None:
-    """Reject with 422 an append whose merged model passes ``_MAX_EXPANDED_CONFIG_SIZE`` or ``_MAX_CONFIG_NODES``.
+def _stored_yaml(config: dict[str, Any]) -> str:
+    """The YAML a write stores and publishes for ``config``, refusing with 422 a config past the caps."""
+    _reject_past_stored_caps(config)
+    return _dump_stored_config(config)
 
-    Intake checks the posted profiles alone. A stored model and an append can
-    each fit the caps while the model they make together does not.
+
+def _reject_past_stored_caps(config: dict[str, Any]) -> None:
+    """Reject with 422 a model config past ``_MAX_EXPANDED_CONFIG_SIZE`` or ``_MAX_CONFIG_NODES``.
+
+    Called on the exact config a write stores or publishes. Intake checks the
+    body, but an append merges it into the stored model and a PUT adds
+    ``sie_id``, so the written config can pass a cap the body fit.
     """
     for check, cap, problem in (
         (json_codec.first_expansion_past, _MAX_EXPANDED_CONFIG_SIZE, _PAST_EXPANSION_CAP),
         (json_codec.first_node_count_past, _MAX_CONFIG_NODES, _PAST_NODE_CAP),
     ):
-        path = check(merged, cap)
+        path = check(config, cap)
         if path is not None:
             raise HTTPException(
                 status_code=422,
@@ -1123,9 +1133,7 @@ async def add_model(request: Request) -> Response:
                         status_code=422,
                         detail={"error": "validation_error", "details": [{"message": str(e)}]},
                     ) from e
-                _reject_merged_past_expansion_cap(merged_config)
-
-                config_yaml = _dump_stored_config(merged_config)
+                config_yaml = _stored_yaml(merged_config)
 
                 # Disk write BEFORE registry mutation.
                 await _await_committed(asyncio.to_thread(config_store.write_model, model_id, config_yaml))
@@ -1135,22 +1143,13 @@ async def add_model(request: Request) -> Response:
             #    succeed. If it does raise (e.g. OOM, bug), the on-disk
             #    YAML is still the source of truth and will be picked up
             #    by the next `reload()` or service restart.
-            if not config_store:
-                # Without a store the registry merges the append, and export
-                # writes the model it holds.
-                # It keeps the model's fields and profiles and adds the ones it
-                # lacks. A replay that adds nothing leaves the model as it is,
-                # even one already past the cap, so only growth is checked.
-                existing_full = model_registry.get_full_config(model_id)
-                if existing_full:
-                    profiles = existing_full.get("profiles", {})
-                    if any(key not in existing_full for key in config if key != "profiles") or any(
-                        name not in profiles for name in config.get("profiles", {})
-                    ):
-                        merged_profiles = {**config.get("profiles", {}), **profiles}
-                        _reject_merged_past_expansion_cap({**config, **existing_full, "profiles": merged_profiles})
+            # Without a store the registry merges the append, and the NATS
+            # delta and export write the model it holds, so that model is
+            # checked before the registry takes it, when the append grows it.
             try:
-                applied_created, applied_skipped, applied_affected = model_registry.add_model_config(config)
+                applied_created, applied_skipped, applied_affected = model_registry.add_model_config(
+                    config, check_full_config=None if config_store else _reject_past_stored_caps
+                )
             except ValueError as e:  # pragma: no cover -- defense in depth
                 raise HTTPException(
                     status_code=422,
@@ -1477,7 +1476,8 @@ async def replace_model(request: Request, model_id: str) -> Response:
             epoch = 0
             config_yaml = ""
             if changed:
-                config_yaml = _dump_stored_config(config)
+                # The registry takes this config as it is, sie_id included.
+                config_yaml = _stored_yaml(config)
                 # Persist FIRST (disk is source of truth on restart), then mutate.
                 if config_store:
                     await _await_committed(asyncio.to_thread(config_store.write_model, model_id, config_yaml))

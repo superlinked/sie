@@ -1529,6 +1529,7 @@ class ModelRegistry:
     def add_model_config(
         self,
         config: dict,
+        check_full_config: Callable[[dict], None] | None = None,
     ) -> tuple[list[str], list[str], list[str]]:
         """Add a model config at runtime (from Config API or NATS notification).
 
@@ -1537,6 +1538,10 @@ class ModelRegistry:
 
         Args:
             config: Parsed model config dict with sie_id, profiles, etc.
+            check_full_config: Called with the model's merged config before
+                the registry takes it, when the append adds a profile or a
+                top-level field; an exception it raises leaves the registry
+                unchanged.
 
         Returns:
             Tuple of (created_profiles, skipped_profiles, affected_bundles).
@@ -1586,11 +1591,13 @@ class ModelRegistry:
             # `_model_profile_configs` would silently drop non-hash keys,
             # since that cache only holds the canonical 4-field subset.
             new_full_config: dict = dict(self._model_full_configs.get(sie_id, {}))
+            grows = bool(created_profiles)
             for key, value in config.items():
                 if key == "profiles":
                     continue
                 if key not in new_full_config:
                     new_full_config[key] = value
+                    grows = True
             merged_profiles_full: dict = dict(new_full_config.get("profiles", {}))
             for pname in created_profiles:
                 incoming = profiles.get(pname)
@@ -1601,6 +1608,8 @@ class ModelRegistry:
                 new_full_config["sie_id"] = sie_id
 
             validate_routing_config(new_full_config)
+            if check_full_config is not None and grows:
+                check_full_config(new_full_config)
 
             new_adapter_modules_set = _adapter_modules_for_profiles(merged_profiles_full)
             route_adapter_modules = _base_route_adapter_modules(merged_profiles_full)

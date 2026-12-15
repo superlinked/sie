@@ -890,7 +890,7 @@ def test_write_refuses_an_alias_bomb_and_stores_nothing(
         # 131 uses of a list of 1,000 empty strings: about 131,000 nodes, and as much in size.
         (
             "        a: &a [" + ", ".join(["''"] * 1_000) + "]\n        b: [" + ", ".join(["*a"] * 130) + "]",
-            "holds more than 250000 YAML nodes once its aliases are written out",
+            "holds more than 249000 YAML nodes once its aliases are written out",
         ),
     ],
     ids=["size", "nodes"],
@@ -1111,7 +1111,7 @@ def test_write_refuses_a_config_of_more_yaml_nodes_than_the_gateway_reads(
     assert response.status_code == 422, response.text
     detail = response.json()["detail"]["details"][0]
     assert detail["field"] == field
-    assert "holds more than 250000 YAML nodes once its aliases are written out" in detail["message"]
+    assert "holds more than 249000 YAML nodes once its aliases are written out" in detail["message"]
     assert client.app.state.config_store.list_models() == []
 
 
@@ -1122,15 +1122,47 @@ def test_write_accepts_a_config_of_exactly_the_node_cap(tmp_path: Path) -> None:
     def body(items: int) -> str:
         return _model_yaml("org/model", "[" + ", ".join(["0"] * items) + "]")
 
-    refused = client.post("/v1/configs/models", content=body(250_000 - base + 1))
-    accepted = client.post("/v1/configs/models", content=body(250_000 - base))
+    refused = client.post("/v1/configs/models", content=body(249_000 - base + 1))
+    accepted = client.post("/v1/configs/models", content=body(249_000 - base))
 
     assert refused.status_code == 422, refused.text
     assert accepted.status_code == 201, accepted.text
     stored = client.app.state.config_store.read_model("org/model")
-    assert _yaml_nodes(stored) == 250_000
+    assert _yaml_nodes(stored) == 249_000
     [exported] = client.get("/v1/configs/export").json()["models"]
-    assert _yaml_nodes(exported["raw_yaml"]) == 250_000
+    assert _yaml_nodes(exported["raw_yaml"]) == 249_000
+
+
+@pytest.mark.parametrize("store", [True, False], ids=["config_store", "no_config_store"])
+def test_put_counts_the_sie_id_it_adds_toward_the_node_cap(tmp_path: Path, store: bool) -> None:
+    """A PUT body without sie_id gains sie_id: <id>, two nodes, before it is stored and published."""
+    client = _client(tmp_path)
+    if not store:
+        client.app.state.config_store = None
+
+    def body(items: int) -> str:
+        return _model_yaml("org/model", "[" + ", ".join(["0"] * items) + "]").removeprefix("sie_id: org/model\n")
+
+    base = _yaml_nodes(body(0))
+    refused = client.put("/v1/configs/models/org/model", content=body(249_000 - base))
+    accepted = client.put("/v1/configs/models/org/model", content=body(249_000 - base - 2))
+
+    assert refused.status_code == 422, refused.text
+    detail = refused.json()["detail"]["details"][0]
+    assert detail["field"] == "<root>"
+    assert "holds more than 249000 YAML nodes once its aliases are written out" in detail["message"]
+    assert accepted.status_code in (200, 201), accepted.text
+    [exported] = client.get("/v1/configs/export").json()["models"]
+    assert _yaml_nodes(exported["raw_yaml"]) == 249_000
+    if store:
+        assert _yaml_nodes(client.app.state.config_store.read_model("org/model")) == 249_000
+
+
+def test_the_stored_config_dumper_writes_only_what_safe_dump_writes() -> None:
+    """yaml.Dumper wrote !!python/tuple and !!python/object tags, which no reader of the stored YAML accepts."""
+    assert config_api._dump_stored_config({"x": (1, 2)}) == "x:\n- 1\n- 2\n"
+    with pytest.raises(yaml.representer.RepresenterError):
+        config_api._dump_stored_config({"x": object()})
 
 
 _ONE_ANCHOR_150_ALIASES = "        a: &a [1]\n        b: [" + ", ".join(["*a"] * 150) + "]"
@@ -1201,6 +1233,8 @@ def test_a_long_key_is_written_in_explicit_form() -> None:
         ("!!timestamp x", 12),
         ("!!timestamp 2020-13-01", 12),
         ("[1, !!float abc]", 16),
+        # Whitespace before the zeros passes the digit guard; int() then refuses more than 4,300 digits.
+        pytest.param('!!int " ' + "0" * 5_000 + '1"', 12, id="space_and_5000_zeros"),
     ],
 )
 @pytest.mark.parametrize("method", ["POST", "PUT", "PUT alias"])
