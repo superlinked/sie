@@ -2354,3 +2354,39 @@ def test_sync_empty_redirect_after_the_deadline_is_followed(stub: _StubServer, b
     error = _run_sync(stub, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S, read_timeout_s=_READ_TIMEOUT_S)
     assert error is None
     assert stub.methods == ["POST", "POST", "GET"]
+
+
+# Any attempt, not only the final one, has a limit on its whole answer: the
+# later of the end of the budget and one read timeout after the headers, as
+# the async client's total timeout gives. Here the budget is 0.5 s and the
+# server sends a byte every 0.25 s while 0.3 s passes on the budget clock.
+@pytest.mark.parametrize("operation", _CONTINUED_OPERATIONS)
+def test_sync_trickled_first_answer_stops_after_the_budget(
+    stub: _StubServer, budget_clock: _BudgetClock, operation: str
+) -> None:
+    stub.replies = [_trickled(_success(operation), budget_clock)]
+    started = time.perf_counter()
+    error = _run_sync(stub, operation, {"read_timeout_s": _SHORT_READ_S}, provision_timeout_s=0.5)
+    assert type(error) is SIEConnectionError
+    assert stub.methods == ["POST"]
+    assert time.perf_counter() - started < 2.0
+
+
+@pytest.mark.parametrize("operation", _CONTINUED_OPERATIONS)
+async def test_async_trickled_first_answer_stops_after_the_budget(
+    stub: _StubServer, budget_clock: _BudgetClock, operation: str
+) -> None:
+    stub.replies = [_trickled(_success(operation), budget_clock)]
+    started = time.perf_counter()
+    error = await _run_async(stub, operation, {"read_timeout_s": _SHORT_READ_S}, provision_timeout_s=0.5)
+    assert type(error) is SIEConnectionError
+    assert stub.methods == ["POST"]
+    assert time.perf_counter() - started < 2.0
+
+
+# A streaming call yields events as they come, so its body has no limit. The
+# stream here takes far longer than the budget and the read timeout together.
+def test_sync_streaming_call_has_no_body_limit(stub: _StubServer, budget_clock: _BudgetClock) -> None:
+    stub.replies = [replace(_success("stream_generate"), trickle=(0.002, lambda: budget_clock.sleep(1.0)))]
+    error = _run_sync(stub, "stream_generate", {"read_timeout_s": _SHORT_READ_S}, provision_timeout_s=0.5)
+    assert error is None

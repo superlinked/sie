@@ -326,11 +326,10 @@ def _read_body_within_deadline(response: httpx.Response) -> None:
         )
 
 
-def _with_body_limit(limit: _BodyLimit | None, options: Mapping[str, Any] | None = None) -> dict[str, Any]:
+def _with_body_limit(limit: _BodyLimit, options: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Request options that make the response hook apply ``limit``."""
     merged = dict(options or {})
-    if limit is not None:
-        merged["extensions"] = {**merged.get("extensions", {}), _RESPONSE_DEADLINE: limit}
+    merged["extensions"] = {**merged.get("extensions", {}), _RESPONSE_DEADLINE: limit}
     return merged
 
 
@@ -578,16 +577,16 @@ class SIEClient:
 
     def _attempt_body_limit(
         self, start_time: float, budget_s: float, read_timeout_s: float | None = None, *, final_attempt: bool
-    ) -> _BodyLimit | None:
-        """The limit on the final attempt's answer, else ``None``.
+    ) -> _BodyLimit:
+        """The limit on an attempt's answer, as the async client's total timeout gives.
 
         The body has one read timeout after its headers arrive, and never less
-        than until one read timeout past the end of the budget.
+        than until the end of the budget. The final attempt's answer, sent once
+        the budget may be spent, has one read timeout more than that.
         """
-        if not final_attempt:
-            return None
         read_s = read_timeout_s if read_timeout_s is not None else self._timeout
-        return _BodyLimit(not_after=start_time + budget_s + read_s, after_headers_s=read_s)
+        not_after = start_time + budget_s + (read_s if final_attempt else 0.0)
+        return _BodyLimit(not_after=not_after, after_headers_s=read_s)
 
     def _check_server_version(self, response: httpx.Response) -> None:
         revision = response.headers.get(MODEL_REVISION_HEADER)
