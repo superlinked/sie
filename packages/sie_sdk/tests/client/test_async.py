@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1029,6 +1030,38 @@ class TestAsyncPoolOperations:
         assert all(isinstance(result, ValueError) for result in results)
         assert "my-pool" not in client._pools
         client._post.assert_not_awaited()
+        await client.close()
+
+    # The failed creation is settled without waiting for the pool lock, so a
+    # creating caller cancelled while another task holds that lock cannot
+    # leave the callers waiting on it.
+    @pytest.mark.asyncio
+    async def test_create_pool_settles_without_waiting_for_the_pool_lock(self) -> None:
+        release = asyncio.Event()
+
+        async def failing_post(*_args: object, **_kwargs: object) -> _AioResponse:
+            await release.wait()
+            raise ValueError("session setup failed")
+
+        client = SIEAsyncClient("http://localhost:8080")
+        client._post = failing_post  # type: ignore
+
+        first = asyncio.create_task(client.create_pool("my-pool", gpus={"l4": 1}))
+        await asyncio.sleep(0)
+        second = asyncio.create_task(client.create_pool("my-pool", gpus={"l4": 1}))
+        await asyncio.sleep(0)
+        await client._pools_lock.acquire()
+        release.set()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        first.cancel()
+        with contextlib.suppress(asyncio.CancelledError, ValueError):
+            await first
+        client._pools_lock.release()
+
+        with pytest.raises(ValueError, match="session setup failed"):
+            await asyncio.wait_for(second, timeout=5)
+        assert "my-pool" not in client._pools
         await client.close()
 
     @pytest.mark.asyncio

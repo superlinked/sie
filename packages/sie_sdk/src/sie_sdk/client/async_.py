@@ -1204,11 +1204,12 @@ class SIEAsyncClient:
         except BaseException as e:
             # Once the slot is reserved, any error, cancellation included,
             # clears it and fails the callers waiting on it, so none of them
-            # and no later create_pool or delete_pool waits forever.
+            # and no later create_pool or delete_pool waits forever. Nothing
+            # awaits between the check and the pop, so the lock is not taken:
+            # waiting for it could be cancelled before the callers are failed.
             if reserved_slot and creation is not None:
-                async with self._pools_lock:
-                    if self._pools.get(name) is creation:
-                        self._pools.pop(name, None)
+                if self._pools.get(name) is creation:
+                    self._pools.pop(name, None)
                 _fail_pool_creation(creation.future, e)
             raise
         if reserved_slot and creation is not None:
