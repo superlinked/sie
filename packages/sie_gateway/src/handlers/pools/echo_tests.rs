@@ -1,5 +1,5 @@
 //! Pins the pool routes' answer for a pool name they do not hold. The answer
-//! repeats the name from the path.
+//! repeats at most the first 64 characters of the name from the path.
 
 use super::*;
 use crate::handlers::test_support::{TestGateway, LOCAL_ENCODE_MODEL};
@@ -41,5 +41,15 @@ async fn an_unknown_pool_is_repeated_whole_when_short() {
         let (status, body) = answer(route, "zz-short").await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{route:?}");
         assert_eq!(body, not_found("zz-short"), "{route:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_pool_is_repeated_up_to_64_characters() {
+    let name = format!("{}{}", "a".repeat(64), "b".repeat(200));
+    for route in ROUTES {
+        let (status, body) = answer(route, &name).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{route:?}");
+        assert_eq!(body, not_found(&"a".repeat(64)), "{route:?}");
     }
 }

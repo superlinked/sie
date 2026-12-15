@@ -1,6 +1,6 @@
 //! Pins the config routes' answer for a model or bundle they do not hold, and
 //! for a resolve whose bundle does not serve the model. Each answer repeats
-//! the caller's id.
+//! at most the first 64 characters of the caller's id.
 
 use super::*;
 use crate::handlers::test_support::{TestGateway, LOCAL_ENCODE_MODEL};
@@ -101,5 +101,31 @@ async fn each_answer_repeats_a_short_id_whole() {
     assert_eq!(
         resolve("acme/local", Some("zz-short")).await,
         (StatusCode::CONFLICT, resolve_conflict("zz-short"))
+    );
+}
+
+#[tokio::test]
+async fn each_answer_repeats_a_long_id_up_to_64_characters() {
+    let long = format!("{}{}", "a".repeat(64), "b".repeat(200));
+    let shown = "a".repeat(64);
+    assert_eq!(
+        model_config(&long).await,
+        (StatusCode::NOT_FOUND, model_not_found(&shown))
+    );
+    assert_eq!(
+        model_config(&format!("{long}/status")).await,
+        (StatusCode::NOT_FOUND, model_not_found(&shown))
+    );
+    assert_eq!(
+        bundle_config(&long).await,
+        (StatusCode::NOT_FOUND, bundle_not_found(&shown))
+    );
+    assert_eq!(
+        resolve(&long, None).await,
+        (StatusCode::NOT_FOUND, resolve_not_found(&shown))
+    );
+    assert_eq!(
+        resolve("acme/local", Some(&long)).await,
+        (StatusCode::CONFLICT, resolve_conflict(&shown))
     );
 }

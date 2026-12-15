@@ -1,7 +1,8 @@
 //! Pins the refusals that repeat a value the caller chose: a pool, machine
 //! profile or engine header, or the bundle of a `bundle:/model` string. Each
-//! row reaches one refusal and holds its status and message for a short
-//! value.
+//! row reaches one refusal and holds its status and message. A refusal
+//! repeats at most the value's first 64 characters, as a model-not-found
+//! message does.
 
 use super::*;
 use crate::handlers::test_support::{
@@ -304,4 +305,30 @@ async fn the_native_unconfigured_profile_names_the_value_whole() {
         .expect("row");
     let (_, body) = answer(row, "zz-short").await;
     assert_eq!(body["detail"]["gpu"], "zz-short");
+}
+
+/// 128 characters: the longest pool name the allowlist admits, so every row
+/// reaches its refusal.
+fn long_value() -> String {
+    format!("{}{}", "a".repeat(64), "b".repeat(64))
+}
+
+#[tokio::test]
+async fn each_refusal_repeats_a_long_value_up_to_64_characters() {
+    let shown = "a".repeat(64);
+    for row in ROWS {
+        let (status, body) = answer(row, &long_value()).await;
+        assert_eq!(status, row.status, "{}", row.name);
+        assert_eq!(message(&body), (row.message)(&shown), "{}", row.name);
+    }
+}
+
+#[tokio::test]
+async fn the_native_unconfigured_profile_names_up_to_64_characters() {
+    let row = ROWS
+        .iter()
+        .find(|row| row.name == "unconfigured machine profile, native")
+        .expect("row");
+    let (_, body) = answer(row, &long_value()).await;
+    assert_eq!(body["detail"]["gpu"], "a".repeat(64));
 }

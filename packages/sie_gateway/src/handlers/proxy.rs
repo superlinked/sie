@@ -46,7 +46,7 @@ use crate::types::AuditEntry;
 use crate::middleware::auth::request_token_id;
 
 use super::model_suggestions::{
-    not_found_hint, unknown_model_extra, unknown_model_message, NotFoundHint,
+    not_found_hint, shown_model, unknown_model_extra, unknown_model_message, NotFoundHint,
 };
 use super::retry_after::RetryAfter;
 use super::serving_disclosure::{
@@ -732,7 +732,8 @@ async fn apply_model_pool_default(
         }
     }
     Err(format!(
-        "Model is assigned to pool '{model_pool}', but request targeted pool '{requested_pool}'"
+        "Model is assigned to pool '{model_pool}', but request targeted pool '{}'",
+        shown_model(requested_pool)
     ))
 }
 
@@ -1238,7 +1239,7 @@ fn cold_lane_targets(
 }
 
 fn pool_not_found_message(pool: &str) -> String {
-    format!("Pool '{}' not found", pool)
+    format!("Pool '{}' not found", shown_model(pool))
 }
 
 fn build_pool_not_found_response_for_surface(pool: &str, surface: ProvisioningSurface) -> Response {
@@ -1852,7 +1853,8 @@ fn parse_profile_and_pool_overrides(
             return Err(ProfilePoolError::PoolMismatch {
                 message: format!(
                     "X-SIE-Pool '{}' conflicts with pool '{}' in X-SIE-MACHINE-PROFILE",
-                    pool_name, inline_pool
+                    shown_model(&pool_name),
+                    shown_model(&inline_pool)
                 ),
             });
         }
@@ -1888,6 +1890,7 @@ fn parse_profile_and_pool_overrides(
 /// The 503 a native route answers for a machine profile this cluster does
 /// not configure.
 fn gpu_not_configured_response(state: &AppState, gpu: &str) -> Response {
+    let gpu = shown_model(gpu);
     let mut m = Map::new();
     m.insert("gpu".to_string(), json!(gpu));
     m.insert(
@@ -1912,7 +1915,7 @@ fn engine_pin_refusal(headers: &HeaderMap, endpoint: &str) -> Option<Response> {
         EnginePinParse::None | EnginePinParse::Some(_) => return None,
         EnginePinParse::Unknown(raw) => format!(
             "X-SIE-Engine value {:?} is not in {:?}",
-            raw,
+            shown_model(&raw),
             crate::types::bundle::KNOWN_ENGINES
         ),
         EnginePinParse::InvalidUtf8 => {
@@ -2190,7 +2193,7 @@ fn governed_profile_and_pool(
             Json(json_openai_error(
                 format!(
                     "X-SIE-Pool '{}' conflicts with the deployment route for this model",
-                    overrides.pool_name
+                    shown_model(&overrides.pool_name)
                 ),
                 oai_type::INVALID_REQUEST,
                 Some("X-SIE-Pool"),
@@ -2205,7 +2208,7 @@ fn governed_profile_and_pool(
             Json(json_openai_error(
                 format!(
                     "X-SIE-MACHINE-PROFILE '{}' conflicts with the deployment route for this model",
-                    overrides.gpu
+                    shown_model(&overrides.gpu)
                 ),
                 oai_type::INVALID_REQUEST,
                 Some("X-SIE-MACHINE-PROFILE"),
@@ -9105,7 +9108,10 @@ async fn resolve_generation_route(
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json_openai_error(
-                format!("GPU type '{gpu}' is not configured in this cluster."),
+                format!(
+                    "GPU type '{}' is not configured in this cluster.",
+                    shown_model(&gpu)
+                ),
                 oai_type::SERVER_ERROR,
                 Some("X-SIE-MACHINE-PROFILE"),
                 oai_code::TRANSPORT_FAILURE,
