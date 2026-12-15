@@ -1759,6 +1759,16 @@ metrics:
     attributes: gateway_queue_result_chunk_rejection
     prometheus_name: sie_gateway_queue_result_chunk_rejections_total
     export: [prometheus, otlp]
+  # Single-message results on the inbox that failed to decode. No attributes,
+  # so nothing a worker sent becomes a dimension.
+  - name: sie.gateway.queue.result.decode_failures
+    owner: gateway
+    facade_event: gateway.queue_result_decode_failed
+    type: counter
+    unit: "{result}"
+    attributes: none
+    prometheus_name: sie_gateway_queue_result_decode_failures_total
+    export: [prometheus, otlp]
   - name: sie.gateway.queue.result_chunk.transfers_completed
     owner: gateway
     facade_event: gateway.queue_result_chunk_event

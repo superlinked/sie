@@ -56,6 +56,8 @@ pub const QUEUE_RESULT_CHUNK_BYTES_RECEIVED_METRIC_NAME: &str =
     "sie.gateway.queue.result_chunk.bytes_received";
 pub const QUEUE_RESULT_CHUNK_REJECTIONS_METRIC_NAME: &str =
     "sie.gateway.queue.result_chunk.rejections";
+pub const QUEUE_RESULT_DECODE_FAILURES_METRIC_NAME: &str =
+    "sie.gateway.queue.result.decode_failures";
 pub const QUEUE_RESULT_CHUNK_TRANSFERS_COMPLETED_METRIC_NAME: &str =
     "sie.gateway.queue.result_chunk.transfers_completed";
 pub const QUEUE_RESULT_CHUNK_DUPLICATES_METRIC_NAME: &str =
@@ -881,6 +883,7 @@ struct GatewayTelemetry {
     queue_result_chunks_received: Counter<u64>,
     queue_result_chunk_bytes_received: Counter<u64>,
     queue_result_chunk_rejections: Counter<u64>,
+    queue_result_decode_failures: Counter<u64>,
     queue_result_chunk_transfers_completed: Counter<u64>,
     queue_result_chunk_duplicates: Counter<u64>,
     queue_result_chunk_retry_replacements: Counter<u64>,
@@ -1110,6 +1113,13 @@ impl GatewayTelemetry {
                     "Rejected WorkResult chunk transfers by bounded validation reason.",
                 )
                 .with_unit("{rejection}")
+                .build(),
+            queue_result_decode_failures: meter
+                .u64_counter(QUEUE_RESULT_DECODE_FAILURES_METRIC_NAME)
+                .with_description(
+                    "Single-message WorkResults on the gateway inbox that failed to decode.",
+                )
+                .with_unit("{result}")
                 .build(),
             queue_result_chunk_transfers_completed: meter
                 .u64_counter(QUEUE_RESULT_CHUNK_TRANSFERS_COMPLETED_METRIC_NAME)
@@ -1367,6 +1377,10 @@ impl GatewayTelemetry {
     fn record_queue_result_chunk_rejection(&self, reason: QueueResultChunkRejectionReason) {
         self.queue_result_chunk_rejections
             .add(1, &[KeyValue::new("reason", reason.as_str())]);
+    }
+
+    fn record_queue_result_decode_failure(&self) {
+        self.queue_result_decode_failures.add(1, &[]);
     }
 
     fn record_queue_result_chunk_event(&self, event: QueueResultChunkEvent) {
@@ -2196,6 +2210,21 @@ pub fn record_queue_result_chunk_rejection(reason: QueueResultChunkRejectionReas
     let _ = record_queue_result_chunk_rejection_to(telemetry(), reason);
 }
 
+fn record_queue_result_decode_failure_to(target: Option<&GatewayTelemetry>) -> bool {
+    let Some(target) = target else {
+        return false;
+    };
+    target.record_queue_result_decode_failure();
+    true
+}
+
+/// Count one single-message result on the inbox that failed to decode. The
+/// counter carries no attributes, so nothing the worker sent becomes a metric
+/// dimension.
+pub fn record_queue_result_decode_failure() {
+    let _ = record_queue_result_decode_failure_to(telemetry());
+}
+
 fn record_queue_result_chunk_event_to(
     target: Option<&GatewayTelemetry>,
     event: QueueResultChunkEvent,
@@ -2765,6 +2794,31 @@ mod tests {
         let points: Vec<_> = sum.data_points().collect();
         assert_eq!(points.len(), 1);
         assert_eq!(points[0].value(), 2);
+        assert_eq!(points[0].attributes().count(), 0);
+    }
+
+    #[test]
+    fn result_decode_failures_export_one_attribute_free_counter() {
+        assert!(!record_queue_result_decode_failure_to(None));
+
+        let (telemetry, exporter, provider) = metric_points();
+        assert!(record_queue_result_decode_failure_to(Some(&telemetry)));
+
+        provider.force_flush().expect("force_flush");
+        let resource_metrics = exporter.get_finished_metrics().expect("finished metrics");
+        let metric = resource_metrics
+            .iter()
+            .flat_map(|resource| resource.scope_metrics())
+            .flat_map(|scope| scope.metrics())
+            .find(|metric| metric.name() == QUEUE_RESULT_DECODE_FAILURES_METRIC_NAME)
+            .expect("decode failure counter exported");
+        assert_eq!(metric.unit(), "{result}");
+        let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
+            panic!("decode failure counter must be a u64 sum");
+        };
+        let points: Vec<_> = sum.data_points().collect();
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].value(), 1);
         assert_eq!(points[0].attributes().count(), 0);
     }
 
