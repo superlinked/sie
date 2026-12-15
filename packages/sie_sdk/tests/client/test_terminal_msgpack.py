@@ -107,7 +107,7 @@ def test_sync_terminal_operation_consumes_same_origin_modal_continuation(operati
     client_cls.return_value.get.assert_called_once_with(
         path,
         headers={"Accept": "application/msgpack"},
-        timeout=httpx.Timeout(150.0, connect=10.0),
+        timeout=httpx.Timeout(180.0, connect=10.0),
         extensions={"sie_response_deadline": _BodyLimit(not_after=ANY, whole_body=True)},
     )
 

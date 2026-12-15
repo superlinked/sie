@@ -366,9 +366,10 @@ class SIEClient:
             10). A connection that cannot be established is retried under
             ``wait_for_capacity``.
         read_timeout_s: Seconds to wait for response data once a request is
-            sent (default: 150, longer than the gateway's default 120 s
-            request deadline). A read timeout is never retried, because the
-            server may still be processing the request.
+            sent (default: 180, longer than the gateway's default 120 s
+            request deadline and than the 150 s after which the server
+            redirects a long request to its result). A read timeout is never
+            retried, because the server may still be processing the request.
         remote: ``"forbid"`` sends ``X-SIE-Remote: forbid`` with every request, so
             no request is served through a remote upstream. A model served
             locally answers from local capacity, including ``503 MODEL_LOADING``
