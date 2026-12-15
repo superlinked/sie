@@ -1160,6 +1160,25 @@ def test_write_accepts_an_anchor_reused_through_aliases(tmp_path: Path, method: 
     assert runtime["c"] == {"temperature": 0.5, "top_p": 0.8}
 
 
+@pytest.mark.parametrize(
+    "fields",
+    ["priority: .nan", "priority: .inf", "priority: -.inf", "name: .nan\npriority: 5"],
+    ids=["nan_priority", "inf_priority", "negative_inf_priority", "nan_name"],
+)
+def test_a_bundle_whose_priority_or_name_is_not_finite_is_skipped(tmp_path: Path, fields: str) -> None:
+    """The bundles hash refuses NaN and infinities, so one such bundle made /v1/configs/epoch answer 500."""
+    client = _client(tmp_path)
+    (tmp_path / "bundles" / "bad.yaml").write_text(f"{fields}\nadapters: [sie_server.adapters.bert_flash]\n")
+    registry = client.app.state.model_registry
+
+    registry.reload()
+
+    assert registry.list_bundles() == ["default"]
+    response = client.get("/v1/configs/epoch")
+    assert response.status_code == 200, response.text
+    assert response.json()["bundles_hash"]
+
+
 @pytest.mark.parametrize("method", ["POST", "PUT"])
 def test_write_refuses_invalid_utf8_with_400(tmp_path: Path, method: str) -> None:
     client = _client(tmp_path)

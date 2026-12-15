@@ -819,6 +819,16 @@ class ModelRegistry:
                     # mis-route traffic and push diagnosis to the
                     # symptom side.
                     engine = data.get("engine", DEFAULT_ENGINE)
+                    # The bundles hash is written without NaN or infinities,
+                    # so one such bundle would fail every /v1/configs/epoch.
+                    if any(isinstance(v, float) and not math.isfinite(v) for v in (name, priority)):
+                        logger.error(
+                            "Bundle %r at %s declares a name or priority=%r that is not a finite number — skipping load.",
+                            name,
+                            bundle_path,
+                            priority,
+                        )
+                        continue
                     if engine not in KNOWN_ENGINES:
                         logger.error(
                             "Bundle %r at %s declares engine=%r which is not in "
