@@ -5804,6 +5804,7 @@ mod tests {
     use super::*;
 
     mod work_item_fixture;
+    mod work_result_fixture;
 
     #[test]
     fn verified_target_keeps_both_fences_and_rejects_legacy_downgrade() {

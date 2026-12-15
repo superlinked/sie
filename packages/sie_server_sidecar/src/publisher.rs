@@ -917,6 +917,8 @@ mod tests {
     };
     use crate::work_types::ResultChunkV1;
 
+    mod work_result_fixture;
+
     fn outcome() -> ItemOutcome {
         ItemOutcome {
             work_item_id: "req-1.0".into(),

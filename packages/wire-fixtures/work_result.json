@@ -1,0 +1,48 @@
+{
+  "description": "The result a worker publishes on the gateway's reply subject for one work item: a msgpack map with named keys, written here as JSON. The worker engine sends `units` to its sidecar as a named map too, and the sidecar passes it on. `full` carries every field the worker sidecar writes, in the order it writes them, each one set. It pins the field set and the value types, not a result a worker would send: no real result carries an error next to a body and units. `minimal` is the error result the sidecar writes when an item fails before it runs: the fields it leaves out when they are unset are absent, and the others are null, false or empty. `result_msgpack` is a msgpack bin, written here as the list of its bytes. A JSON null is a msgpack nil, a JSON number with a fraction is a msgpack float and any other JSON number is a msgpack integer.",
+  "full": {
+    "work_item_id": "req-1.0",
+    "request_id": "req-1",
+    "item_index": 0,
+    "success": false,
+    "result_msgpack": [129, 161, 120, 1],
+    "error": "the worker queue is full",
+    "error_code": "QUEUE_FULL",
+    "inference_ms": 17.5,
+    "queue_ms": 4.25,
+    "processing_ms": 0.0,
+    "worker_id": "worker-1",
+    "tokenization_ms": 1.5,
+    "postprocessing_ms": 0.25,
+    "payload_fetch_ms": 2.5,
+    "units": {
+      "input_tokens": 11,
+      "pages": 2,
+      "images": 3,
+      "audio_ms": 4000,
+      "pairs": 5,
+      "content_input_tokens": 6,
+      "output_tokens": 7
+    },
+    "worker_direct": true,
+    "executed_bundle_config_hash": "hash-1",
+    "retry_after_s": 2
+  },
+  "minimal": {
+    "work_item_id": "req-2.0",
+    "request_id": "req-2",
+    "item_index": 0,
+    "success": false,
+    "result_msgpack": [],
+    "error": "model failed to load",
+    "error_code": "MODEL_LOAD_FAILED",
+    "inference_ms": null,
+    "queue_ms": null,
+    "processing_ms": null,
+    "worker_id": "worker-1",
+    "tokenization_ms": null,
+    "postprocessing_ms": null,
+    "payload_fetch_ms": null,
+    "worker_direct": false
+  }
+}

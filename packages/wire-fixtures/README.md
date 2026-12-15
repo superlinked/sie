@@ -75,6 +75,17 @@ executable.
   and a worker reads, as the JSON form of its named msgpack map: `full` with
   every field the gateway writes, in its order, and `minimal` with the fields
   it leaves out when unset absent.
+- `work_result.json` — the result a worker publishes for one work item and
+  the gateway reads, with its `units`, as the JSON form of its named msgpack
+  map: `full` with every field the worker sidecar writes, in its order, and
+  `minimal`, the error result the sidecar writes when an item fails before it
+  runs. Every encoder of the result and of `UnitCounts` writes a named map, so
+  a reader binds each value by its key and field order does not matter on the
+  wire. That is why the gateway may declare the tail of `UnitCounts` in another
+  order than the engine and the sidecar, and may read `gpu_second`, which
+  neither writes: a field one side lacks is left out by the writer and read as
+  absent. A positional array would bind values by index, so no encoder may
+  write one.
 - `worker_status.json` — the worker heartbeat the sidecar publishes on
   `sie.health.<worker_id>`: the exact `fields` it sends, the
   `omitted_when_empty` fields it leaves out when empty, and a fully populated
@@ -115,6 +126,9 @@ fixture set. Current consumers:
   `packages/sie_sdk/tests/test_work_item_fixture.py` asserts that the keys of
   the `WorkItem` TypedDict are those of `full` in `work_item.json`, and that
   `minimal` carries every required key.
+  `packages/sie_sdk/tests/test_work_result_fixture.py` asserts the same for
+  the `WorkResult` TypedDict and `work_result.json`, less the keys it lists as
+  not declared or not written.
 - TypeScript SDK — `packages/sie_ts_sdk/tests/sdkRequests.test.ts` (issues every
   `sdk_requests.json` case through the client with a stubbed `fetch` and
   compares the request it sent; a case the SDK has no call for fails),
@@ -151,10 +165,22 @@ fixture set. Current consumers:
   `packages/sie_server/tests/api/test_remote_chat.py` (the reasons and messages
   the server sends are `upstream_failure_reasons.json`), and
   `packages/sie_server/tests/processors/test_remote_chat.py` (a worker whose
-  upstream answered 402 publishes its worker terminal error).
+  upstream answered 402 publishes its worker terminal error), and
+  `packages/sie_server/tests/test_work_result_fixture.py` (the engine's
+  `UnitCounts` has the fields of `units` in `work_result.json`, in order, and
+  its IPC encoder writes them as a named map).
 - Gateway — `packages/sie_gateway/src/queue/publisher/tests/work_item_fixture.rs`
   (the work item `WorkItemRef` encodes is `full` and `minimal` of
-  `work_item.json`, key for key and in order).
+  `work_item.json`, key for key and in order), and
+  `packages/sie_gateway/src/queue/publisher/tests/work_result_fixture.rs` (the
+  inbox decodes both cases of `work_result.json`, reads every field of them,
+  reads the fields its `NOT_WRITTEN` list names as absent, and binds `units`
+  by key in any order).
+- Worker sidecar — `packages/sie_server_sidecar/src/publisher/tests/work_result_fixture.rs`
+  (the work-queue encoder and the local-ingest answer encoder write `full` and
+  `minimal` of `work_result.json` as named maps, key for key and in order, and
+  the compact error that replaces an over-limit result keeps the fields of
+  `full`).
 - Worker sidecar — `packages/sie_server_sidecar/src/work_types/tests/work_item_fixture.rs`
   (`WorkItem` decodes both cases of `work_item.json` and reads every field of
   them but the ones its `NOT_READ` list names with a reason; a minimal item
