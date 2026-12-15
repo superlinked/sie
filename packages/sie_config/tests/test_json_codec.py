@@ -1013,32 +1013,33 @@ def _nested(levels: int, inner: object = 0) -> object:
 
 
 def test_first_deeper_than_counts_an_alias_at_the_depth_where_it_is_used() -> None:
-    assert json_codec.first_deeper_than(_nested(128), 128) is None
-    assert json_codec.first_deeper_than(_nested(129), 128) == "[0]" * 128
+    assert json_codec.first_deeper_than(_nested(64), 64) is None
+    assert json_codec.first_deeper_than(_nested(65), 64) == "[0]" * 64
 
-    # The anchor is met first at depth 2 and fits there. Used 50 levels lower, it does not.
-    anchor = _nested(100)
-    value = {"shallow": anchor, "deep": _nested(50, anchor)}
-    assert json_codec.first_deeper_than(value, 128) == "deep" + "[0]" * 50
+    # The anchor is met first at depth 2 and fits there. Used 30 levels lower, it does not.
+    anchor = _nested(40)
+    value = {"shallow": anchor, "deep": _nested(30, anchor)}
+    assert json_codec.first_deeper_than(value, 64) == "deep" + "[0]" * 30
 
     cyclic: list[object] = []
     cyclic.append(cyclic)
-    assert json_codec.first_deeper_than(cyclic, 128) == "[0]"
+    assert json_codec.first_deeper_than(cyclic, 64) == "[0]"
 
 
 def _nested_yaml(levels: int) -> str:
     return "[" * levels + "]" * levels
 
 
-# The runtime mapping is at depth 5, so a list nested 123 levels in it reaches depth 128.
+# The runtime mapping is at depth 5, so a list nested 59 levels in it reaches depth 64.
 @pytest.mark.parametrize(
     ("runtime_lines", "field"),
     [
-        (f"        x: {_nested_yaml(124)}", "profiles.default.adapter_options.runtime.x" + "[0]" * 123),
-        (f"        x: {_nested_yaml(300)}", "profiles.default.adapter_options.runtime.x" + "[0]" * 123),
+        (f"        x: {_nested_yaml(60)}", "profiles.default.adapter_options.runtime.x" + "[0]" * 59),
+        (f"        x: {_nested_yaml(300)}", "profiles.default.adapter_options.runtime.x" + "[0]" * 59),
+        # The anchor reaches depth 35 where it is defined, and depth 75 where it is used.
         (
-            f"        a: &a {_nested_yaml(100)}\n        x: " + "[" * 50 + "*a" + "]" * 50,
-            "profiles.default.adapter_options.runtime.x" + "[0]" * 50,
+            f"        a: &a {_nested_yaml(30)}\n        x: " + "[" * 40 + "*a" + "]" * 40,
+            "profiles.default.adapter_options.runtime.x" + "[0]" * 40,
         ),
     ],
     ids=["one_past_the_cap", "three_hundred_levels", "anchor_used_deeper"],
@@ -1062,7 +1063,7 @@ def test_write_refuses_a_config_nested_past_the_cap_and_stores_nothing(
     assert response.status_code == 422, response.text
     detail = response.json()["detail"]["details"][0]
     assert detail["field"] == field
-    assert "nests deeper than 128 levels" in detail["message"]
+    assert "nests deeper than 64 levels" in detail["message"]
     store = client.app.state.config_store
     assert store.list_models() == []
     assert store.read_epoch() == 0
@@ -1072,7 +1073,7 @@ def test_write_refuses_a_config_nested_past_the_cap_and_stores_nothing(
 @pytest.mark.parametrize("method", ["POST", "PUT"])
 def test_write_accepts_a_config_nested_to_the_cap(tmp_path: Path, method: str) -> None:
     client = _client(tmp_path)
-    body = _model_yaml("org/model", "0.5").replace("        temperature: 0.5", f"        x: {_nested_yaml(123)}")
+    body = _model_yaml("org/model", "0.5").replace("        temperature: 0.5", f"        x: {_nested_yaml(59)}")
     if method == "POST":
         response = client.post("/v1/configs/models", content=body)
     else:
@@ -1081,7 +1082,7 @@ def test_write_accepts_a_config_nested_to_the_cap(tmp_path: Path, method: str) -
     assert response.status_code in {200, 201}, response.text
     models = {model["model_id"]: model for model in client.get("/v1/configs/export").json()["models"]}
     runtime = models["org/model"]["model_config"]["profiles"]["default"]["adapter_options"]["runtime"]
-    assert runtime["x"] == yaml.safe_load(_nested_yaml(123))
+    assert runtime["x"] == yaml.safe_load(_nested_yaml(59))
 
 
 @pytest.mark.parametrize("method", ["POST", "PUT", "PUT alias"])

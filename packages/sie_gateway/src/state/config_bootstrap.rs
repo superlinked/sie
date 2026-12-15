@@ -2143,6 +2143,118 @@ mod tests {
         assert!(yaml.contains("pool: customer-a"));
     }
 
+    /// The deepest model config `sie-config` accepts: its root mapping is
+    /// level 1, and a mapping or list below level 64 is refused at intake.
+    const SIE_CONFIG_MAX_DEPTH: usize = 64;
+
+    fn nested_lists(levels: usize) -> String {
+        format!("{}{}", "[".repeat(levels), "]".repeat(levels))
+    }
+
+    /// A model config nested `depth` levels, as YAML and as JSON. The root,
+    /// `profiles`, `default`, `adapter_options` and `runtime` are levels 1 to
+    /// 5, and `runtime.x` holds lists down to level `depth`.
+    fn config_nested_to(depth: usize) -> (String, serde_json::Value) {
+        let lists = depth - 5;
+        let yaml = format!(
+            "sie_id: deep/model\nprofiles:\n  default:\n    adapter_path: sie_server.adapters.sentence_transformer:Adapter\n    adapter_options:\n      runtime:\n        x: {}\n",
+            nested_lists(lists)
+        );
+        let json = serde_json::json!({
+            "sie_id": "deep/model",
+            "profiles": {
+                "default": {
+                    "adapter_path": "sie_server.adapters.sentence_transformer:Adapter",
+                    "adapter_options": {
+                        "runtime": {"x": serde_json::from_str::<serde_json::Value>(&nested_lists(lists)).unwrap()}
+                    },
+                }
+            },
+        });
+        (yaml, json)
+    }
+
+    #[test]
+    fn serde_json_and_serde_saphyr_nesting_limits() {
+        // The export is read with serde_json's default recursion limit, and
+        // each raw_yaml (and each NATS model delta) with serde_saphyr's
+        // default budget. Both count the outermost array as level 1.
+        assert!(serde_json::from_str::<serde_json::Value>(&nested_lists(127)).is_ok());
+        assert!(serde_json::from_str::<serde_json::Value>(&nested_lists(128)).is_err());
+        assert!(serde_saphyr::from_str::<serde_json::Value>(&nested_lists(64)).is_ok());
+        assert!(serde_saphyr::from_str::<serde_json::Value>(&nested_lists(65)).is_err());
+    }
+
+    #[test]
+    fn parse_exported_model_reads_a_config_nested_to_the_sie_config_cap() {
+        let (yaml, json) = config_nested_to(SIE_CONFIG_MAX_DEPTH);
+        for model in [
+            ExportedModel {
+                model_id: "deep/model".to_string(),
+                raw_yaml: Some(yaml),
+                model_config: None,
+                surfaces: None,
+            },
+            ExportedModel {
+                model_id: "deep/model".to_string(),
+                raw_yaml: None,
+                model_config: Some(json),
+                surfaces: None,
+            },
+        ] {
+            let config = parse_exported_model(&model).unwrap().unwrap();
+            assert_eq!(config.name, "deep/model");
+        }
+
+        // One level more is past serde_saphyr's default budget.
+        let (yaml, _) = config_nested_to(SIE_CONFIG_MAX_DEPTH + 1);
+        let model = ExportedModel {
+            model_id: "deep/model".to_string(),
+            raw_yaml: Some(yaml),
+            model_config: None,
+            surfaces: None,
+        };
+        assert!(parse_exported_model(&model).is_err());
+    }
+
+    #[tokio::test]
+    async fn bootstrap_installs_an_export_holding_a_config_nested_to_the_sie_config_cap() {
+        let server = MockServer::start().await;
+        let (registry, _tmp) = make_registry();
+        mount_default_bundles(&server).await;
+        mount_default_epoch(&server, 0, "deadbeef").await;
+
+        // sie-config exports each config as `models[i].model_config`, three
+        // levels below the snapshot root, beside the same config as raw_yaml.
+        let (yaml, json) = config_nested_to(SIE_CONFIG_MAX_DEPTH);
+        let body = serde_json::json!({
+            "snapshot_version": 1,
+            "epoch": 3,
+            "generated_at": "2026-04-17T00:00:00Z",
+            "models": [{
+                "model_id": "deep/model",
+                "raw_yaml": yaml,
+                "model_config": json,
+                "affected_bundles": ["default"],
+            }],
+        });
+        Mock::given(method("GET"))
+            .and(path("/v1/configs/export"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .mount(&server)
+            .await;
+
+        let client = BootstrapClient::new(server.uri(), None).unwrap();
+        let outcome = client.bootstrap(registry.as_ref()).await.unwrap();
+        assert_eq!(outcome.epoch, 3);
+        assert_eq!(outcome.applied, 1);
+        assert_eq!(outcome.failed, 0);
+        assert_eq!(
+            registry.get_model_profile_names("deep/model"),
+            vec!["default".to_string()]
+        );
+    }
+
     #[tokio::test]
     async fn bootstrap_skips_entry_without_config_body() {
         let server = MockServer::start().await;

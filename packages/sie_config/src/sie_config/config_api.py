@@ -69,10 +69,14 @@ _MAX_RESOLVE_BODY_BYTES = 16_384
 # is about 3.1 million, so a body within the 1 MiB cap passes this one only
 # through aliases. It also bounds the keys that YAML ``<<`` merges copy.
 _MAX_EXPANDED_CONFIG_SIZE = 4_194_304
-# The deepest model config in the repository, superlinked/pii-redact, nests 8
-# levels. The bundle config hash writer refuses past 255 levels, with the
-# config 4 levels down, and ``yaml.dump`` exhausts the stack past about 330.
-_MAX_CONFIG_DEPTH = 128
+# The deepest a model config may nest, its root mapping at level 1. The gateway
+# reads each exported config's ``raw_yaml``, and each NATS model delta, with
+# serde_saphyr, whose default budget refuses past 64 levels. It reads the whole
+# export with serde_json, whose default limit refuses 128 levels: the export
+# wraps each ``model_config`` in 3 more, so a config there may reach 124. The
+# bundle config hash writer refuses past 255 levels. The deepest model config
+# in the repository, superlinked/pii-redact, nests 8 levels.
+_MAX_CONFIG_DEPTH = 64
 # The longest integer from -(2**63) to 2**64 - 1 without leading zeros or
 # underscores: a sign, ``0b`` and 64 binary digits.
 _MAX_INT_TEXT = 67
