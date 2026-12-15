@@ -112,6 +112,9 @@ fixture set. Current consumers:
   `packages/sie_sdk/tests/client/test_sdk_requests.py` issues every
   `sdk_requests.json` case through the sync and the async client against a
   local HTTP server and compares the request that arrived.
+  `packages/sie_sdk/tests/test_work_item_fixture.py` asserts that the keys of
+  the `WorkItem` TypedDict are those of `full` in `work_item.json`, and that
+  `minimal` carries every required key.
 - TypeScript SDK — `packages/sie_ts_sdk/tests/sdkRequests.test.ts` (issues every
   `sdk_requests.json` case through the client with a stubbed `fetch` and
   compares the request it sent; a case the SDK has no call for fails),
