@@ -497,6 +497,67 @@ def test_base_url_with_a_query_from_the_environment_is_refused(
     _assert_refused_quietly(error)
 
 
+# httpx and yarl remove a "." or ".." segment from the base URL's path, so
+# requests would go to another path than the one continuations and refs are
+# checked against, and ".." would move them up. Both clients refuse such a
+# base URL at construction, raw or percent-encoded in either hex case, and
+# the error names only the origin.
+_DOT_SEGMENT_BASES = [
+    "https://gateway.test/edge/./tenant",
+    "https://gateway.test/edge/../tenant",
+    "https://gateway.test/edge/%2e/tenant",
+    "https://gateway.test/edge/%2E%2e/tenant",
+    "https://gateway.test/edge/.%2E/tenant",
+    "https://gateway.test/edge/.",
+    "https://gateway.test/edge/./",
+    "https://gateway.test/..",
+    "https://gateway.test/edge/%2e%2e%2Ftenant",
+    "https://u:p@gateway.test/edge/./tenant",
+]
+_DOT_SEGMENT_REFUSAL = "base_url path must not have a '.' or '..' segment, got 'https://gateway.test'"
+
+
+@pytest.mark.parametrize("client_class", [SIEClient, SIEAsyncClient])
+@pytest.mark.parametrize("base", _DOT_SEGMENT_BASES)
+def test_base_url_with_a_dot_segment_is_refused(monkeypatch: pytest.MonkeyPatch, client_class: Any, base: str) -> None:
+    monkeypatch.delenv("SIE_API_KEY", raising=False)
+    with pytest.raises(ValueError, match="segment") as error:
+        client_class(base, api_key="")
+    assert str(error.value) == _DOT_SEGMENT_REFUSAL
+    for text in (str(error.value), repr(error.value)):
+        assert "edge" not in text
+        assert "u:p" not in text
+    assert error.value.__cause__ is None
+
+
+@pytest.mark.parametrize("client_class", [SIEClient, SIEAsyncClient])
+def test_base_url_with_a_dot_segment_from_the_environment_is_refused(
+    monkeypatch: pytest.MonkeyPatch, client_class: Any
+) -> None:
+    monkeypatch.setenv("SIE_BASE_URL", "https://gateway.test/edge/../tenant")
+    with pytest.raises(ValueError, match="segment") as error:
+        client_class()
+    assert str(error.value) == _DOT_SEGMENT_REFUSAL
+
+
+# Segments that only hold dots among other characters, more than two dots,
+# or a doubly encoded dot are not dot segments, and httpx sends them as they
+# are.
+@pytest.mark.parametrize(
+    "base",
+    [
+        "https://gateway.test/edge/.../tenant",
+        "https://gateway.test/edge/.hidden",
+        "https://gateway.test/edge./tenant",
+        "https://gateway.test/edge/%252e/tenant",
+        "https://gateway.test/v1.2/",
+    ],
+)
+async def test_base_url_with_dots_in_a_segment_is_accepted(base: str) -> None:
+    SIEClient(base, api_key="").close()
+    await SIEAsyncClient(base, api_key="").close()
+
+
 # userinfo becomes Basic auth in both httpx and aiohttp, which replaces or
 # refuses an API key's Bearer header. Both clients refuse the pair, and the
 # error does not repeat the userinfo.
