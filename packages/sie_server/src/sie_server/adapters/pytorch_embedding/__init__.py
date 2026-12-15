@@ -383,8 +383,13 @@ class PyTorchEmbeddingAdapter(PEFTLoRAMixin, BaseAdapter):
         pooling = pooling if pooling is not None else self._pooling
 
         if pooling == "cls":
-            # CLS token is always at position 0
-            return hidden_state[:, 0]
+            # The first real token of each row. Padding is fixed at load time
+            # from the load-time pooling, so a profile that picks "cls" only at
+            # runtime runs on a left-padded batch, where position 0 is padding
+            # for every row shorter than the longest.
+            first = attention_mask.to(torch.int64).argmax(dim=1)
+            rows = torch.arange(hidden_state.shape[0], device=hidden_state.device)
+            return hidden_state[rows, first]
 
         if pooling == "mean":
             # Mean of non-padding tokens
