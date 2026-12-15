@@ -1944,12 +1944,11 @@ async def test_async_fetch_after_a_slot_wait_checks_the_deadline(stub: _StubServ
     assert stub.methods == ["POST", "POST"]
 
 
-# The final POST's send is when it gets its concurrency slot, not when the
-# call measured the budget. Here the POST waits 30 s for the slot and is sent
-# at 50 s, so the deadline is 50 + 40 s. Its 303 comes at 85 s and the result
-# is still fetched.
+# A final POST can wait for its concurrency slot after the call measured the
+# budget. Here it waits 30 s and is sent at 50 s, and its 303 comes at 85 s.
+# The deadline counts from that 303, so the result is still fetched.
 @pytest.mark.parametrize("operation", _NON_IDEMPOTENT_CONTINUED)
-async def test_async_deadline_counts_from_when_the_final_post_got_its_slot(
+async def test_async_final_post_after_a_slot_wait_still_fetches_its_result(
     stub: _StubServer, budget_clock: _BudgetClock, operation: str
 ) -> None:
     stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _CONTINUATION, _success(operation)]
@@ -1962,21 +1961,75 @@ async def test_async_deadline_counts_from_when_the_final_post_got_its_slot(
     assert (stub.methods, budget_clock.now) == (["POST", "POST", "GET"], 85.0)
 
 
-# A slot held elsewhere is waited for only until the deadline. The final POST
-# leaves 50 ms of it, and the slot stays held for 2 s of real time.
+# A slot held elsewhere is waited for only until the deadline. The final
+# POST's 303 sets the deadline 40 s later, and the first fetch takes all but
+# 50 ms of it. The slot for the second fetch stays held for 2 s of real time.
 async def test_async_slot_wait_stops_at_the_deadline(stub: _StubServer, budget_clock: _BudgetClock) -> None:
-    stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _CONTINUATION, _success("generate")]
-    stub.on_request = _advance_per_request(budget_clock, [0.0, _READ_TIMEOUT_S - 0.05])
+    stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _CONTINUATION, _CONTINUATION, _success("generate")]
+    stub.on_request = _advance_per_request(budget_clock, [0.0, 0.0, _READ_TIMEOUT_S - 0.05])
     async with SIEAsyncClient(stub.url, max_concurrency=1) as client:
-        client._semaphore = _SlowSlot(stub, budget_clock, after=2, hold_s=2.0)  # type: ignore[assignment]
+        client._semaphore = _SlowSlot(stub, budget_clock, after=3, hold_s=2.0)  # type: ignore[assignment]
         started = time.perf_counter()
         with pytest.raises(ProvisioningError):
             await _call_async(
                 client, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S, read_timeout_s=_READ_TIMEOUT_S
             )
         waited = time.perf_counter() - started
-    assert stub.methods == ["POST", "POST"]
+    assert stub.methods == ["POST", "POST", "GET"]
     assert waited < 1.0
+
+
+# The server answers a long request with its 303 at about the client's read
+# timeout. With the default timeouts the final attempt's 303 comes 150 s after
+# its send, and fetching the result takes 100 s more. The fetches get one read
+# timeout from that 303, so the result is returned.
+def test_sync_default_timeouts_fetch_the_result_after_a_late_redirect(
+    stub: _StubServer, budget_clock: _BudgetClock
+) -> None:
+    stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _CONTINUATION, _success("generate")]
+    stub.on_request = _advance_per_request(budget_clock, [0.0, DEFAULT_READ_TIMEOUT_S, 100.0])
+    error = _run_sync(stub, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
+    assert error is None
+    assert (stub.methods, budget_clock.now) == (["POST", "POST", "GET"], 270.0)
+
+
+async def test_async_default_timeouts_fetch_the_result_after_a_late_redirect(
+    stub: _StubServer, budget_clock: _BudgetClock
+) -> None:
+    stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _CONTINUATION, _success("generate")]
+    stub.on_request = _advance_per_request(budget_clock, [0.0, DEFAULT_READ_TIMEOUT_S, 100.0])
+    error = await _run_async(stub, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
+    assert error is None
+    assert (stub.methods, budget_clock.now) == (["POST", "POST", "GET"], 270.0)
+
+
+# A result that keeps redirecting cannot stretch the call. The final POST's
+# 303 comes at 170 s and each fetch takes 50 s and answers 303 again. The
+# fetches stop one read timeout after that first 303, at 320 s: the budget
+# plus one read timeout for the request and one for its result.
+_REDIRECT_LOOP_BOUND_S = _FINAL_ATTEMPT_BUDGET_S + 2 * DEFAULT_READ_TIMEOUT_S
+
+
+def test_sync_repeated_redirects_stop_one_read_timeout_after_the_first(
+    stub: _StubServer, budget_clock: _BudgetClock
+) -> None:
+    stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _CONTINUATION]
+    stub.on_request = _advance_per_request(budget_clock, [0.0, DEFAULT_READ_TIMEOUT_S] + [50.0] * 20)
+    error = _run_sync(stub, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
+    assert type(error) is ProvisioningError
+    assert stub.methods == ["POST", "POST", "GET", "GET", "GET"]
+    assert budget_clock.now == _REDIRECT_LOOP_BOUND_S
+
+
+async def test_async_repeated_redirects_stop_one_read_timeout_after_the_first(
+    stub: _StubServer, budget_clock: _BudgetClock
+) -> None:
+    stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _CONTINUATION]
+    stub.on_request = _advance_per_request(budget_clock, [0.0, DEFAULT_READ_TIMEOUT_S] + [50.0] * 20)
+    error = await _run_async(stub, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
+    assert type(error) is ProvisioningError
+    assert stub.methods == ["POST", "POST", "GET", "GET", "GET"]
+    assert budget_clock.now == _REDIRECT_LOOP_BOUND_S
 
 
 # A final attempt sent with budget left starts the deadline only when the

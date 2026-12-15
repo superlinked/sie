@@ -520,7 +520,6 @@ class SIEClient:
         *,
         start_time: float,
         budget_s: float,
-        budget_left_at_send: float,
         accept: str = JSON_CONTENT_TYPE,
         traceparent: str | None = None,
         read_timeout_s: float | None = None,
@@ -535,9 +534,10 @@ class SIEClient:
         :func:`continuation_deadline`). Before any capacity wait that deadline
         is the end of the budget. ``final_attempt`` marks the attempt sent
         right after a capacity wait: the server has accepted it, so its result
-        is fetched until one read timeout after the later of its send and the
-        end of the budget. A deadline that runs out, between fetches or during
-        one, raises :class:`ProvisioningError`. Any other timeout raises
+        is fetched until one read timeout after the later of the end of the
+        budget and the arrival of the 303 that started the continuation. A
+        deadline that runs out, between fetches or during one, raises
+        :class:`ProvisioningError`. Any other timeout raises
         :class:`SIEConnectionError`.
 
         ``accepted`` describes a non-idempotent request. An error in a
@@ -551,13 +551,8 @@ class SIEClient:
         if traceparent is not None:
             request_options["extensions"] = {"sie_encode_traceparent": traceparent}
         read_s = read_timeout_s if read_timeout_s is not None else self._timeout
-        deadline = continuation_deadline(
-            start_time=start_time,
-            budget_s=budget_s,
-            budget_left_at_send=budget_left_at_send,
-            read_s=read_s,
-            final_attempt=final_attempt,
-        )
+        # Set by the first redirect, so a response that is not one reads no clock.
+        deadline: float | None = None
         continued = False
         for _ in range(MODAL_CONTINUATION_MAX_HOPS):
             path = modal_continuation_path(self._base_url, response)
@@ -565,7 +560,16 @@ class SIEClient:
                 if continued and accepted is not None:
                     raise_for_accepted_response(response, accepted)
                 return response
-            left = deadline - time.monotonic()
+            now = time.monotonic()
+            if deadline is None:
+                deadline = continuation_deadline(
+                    start_time=start_time,
+                    budget_s=budget_s,
+                    redirected_at=now,
+                    read_s=read_s,
+                    final_attempt=final_attempt,
+                )
+            left = deadline - now
             if left <= 0:
                 raise continuation_timeout(budget_s, read_s, final_attempt=final_attempt)
             try:
@@ -1437,7 +1441,6 @@ class SIEClient:
                 response,
                 start_time=start_time,
                 budget_s=timeout,
-                budget_left_at_send=remaining,
                 final_attempt=final_attempt,
                 accepted=None,
                 accept=MSGPACK_CONTENT_TYPE,
@@ -2305,7 +2308,6 @@ class SIEClient:
                 response,
                 start_time=start_time,
                 budget_s=timeout,
-                budget_left_at_send=remaining,
                 final_attempt=final_attempt,
                 accepted=None,
                 accept=MSGPACK_CONTENT_TYPE,
@@ -2571,7 +2573,6 @@ class SIEClient:
                 response,
                 start_time=start_time,
                 budget_s=timeout,
-                budget_left_at_send=remaining,
                 read_timeout_s=read_timeout_s,
                 final_attempt=final_attempt,
                 accepted=AcceptedRequest(model=model, gpu=resolved_gpu, oom_retries=ladder.oom_retries),
@@ -2770,7 +2771,6 @@ class SIEClient:
                 response,
                 start_time=start_time,
                 budget_s=timeout,
-                budget_left_at_send=remaining,
                 read_timeout_s=read_timeout_s,
                 final_attempt=final_attempt,
                 accepted=AcceptedRequest(model=model, gpu=resolved_gpu, oom_retries=oom_retries),
@@ -3012,7 +3012,6 @@ class SIEClient:
                 response,
                 start_time=start_time,
                 budget_s=timeout,
-                budget_left_at_send=remaining,
                 read_timeout_s=read_timeout_s,
                 final_attempt=final_attempt,
                 accepted=AcceptedRequest(model=model, gpu=resolved_gpu, oom_retries=oom_retries),
@@ -3641,7 +3640,6 @@ class SIEClient:
                 response,
                 start_time=start_time,
                 budget_s=timeout,
-                budget_left_at_send=remaining,
                 final_attempt=final_attempt,
                 accepted=None,
                 accept=MSGPACK_CONTENT_TYPE,

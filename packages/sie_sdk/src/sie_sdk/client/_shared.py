@@ -1796,20 +1796,22 @@ def raise_for_accepted_response(response: _HttpResponse, accepted: AcceptedReque
 
 
 def continuation_deadline(
-    *, start_time: float, budget_s: float, budget_left_at_send: float, read_s: float, final_attempt: bool
+    *, start_time: float, budget_s: float, redirected_at: float, read_s: float, final_attempt: bool
 ) -> float:
     """The monotonic time after which no continuation fetch is made or waited for.
 
     Before any capacity wait this is the end of the budget. The attempt sent
     after a capacity wait has its result fetched until one read timeout after
-    the later of its send and the end of the budget: as long as the POST could
-    have waited for the result itself. ``budget_left_at_send`` is the budget
-    left when the attempt was sent, negative once it is spent.
+    the later of the end of the budget and ``redirected_at``, when the 303
+    that started the continuation arrived. That is never before the attempt
+    was sent. The server sends that 303 at about the default read timeout, so
+    counting from the send could leave no time to fetch the result. A result
+    that keeps redirecting does not move the deadline.
     """
     budget_end = start_time + budget_s
     if not final_attempt:
         return budget_end
-    return budget_end + max(0.0, -budget_left_at_send) + read_s
+    return max(budget_end, redirected_at) + read_s
 
 
 def continuation_timeout(budget_s: float, read_s: float, *, final_attempt: bool) -> ProvisioningError:
@@ -1818,7 +1820,7 @@ def continuation_timeout(budget_s: float, read_s: float, *, final_attempt: bool)
         return ProvisioningError(f"Provision timeout ({budget_s:.1f}s) exceeded while awaiting request result")
     msg = (
         f"Provision timeout ({budget_s:.1f}s) exceeded, and the accepted request's result did not arrive "
-        f"within one read timeout ({read_s:.1f}s) after the later of its send and the end of the budget"
+        f"within one read timeout ({read_s:.1f}s) after the later of its first redirect and the end of the budget"
     )
     return ProvisioningError(msg)
 
