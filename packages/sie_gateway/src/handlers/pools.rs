@@ -1,5 +1,5 @@
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::{Path, Request, State};
+use axum::http::{Extensions, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use serde::Deserialize;
@@ -14,6 +14,7 @@ use crate::http_error::{code as err_code, json_detail};
 use crate::server::AppState;
 use crate::state::model_registry::ModelRegistry;
 use crate::state::pool_manager::{PoolLimitError, DEFAULT_POOL_NAME};
+use crate::types::pool::Pool;
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreatePoolRequest {
@@ -206,9 +207,27 @@ fn create_pool_error_response(
     tag = "pools",
     responses((status = 200, description = "Pools visible to this gateway replica", body = crate::openapi::PoolListResponse))
 )]
-pub async fn list_pools(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let pools = state.pool_manager.list_pools().await;
+pub async fn list_pools(State(state): State<Arc<AppState>>, req: Request) -> impl IntoResponse {
+    let pools: Vec<Pool> = state
+        .pool_manager
+        .list_pools()
+        .await
+        .into_iter()
+        .map(|pool| pool_for_caller(&state, pool, req.extensions()))
+        .collect();
     (StatusCode::OK, Json(json!({"pools": pools})))
+}
+
+/// `pool` as the caller in `ext` may see it: its pinned models are only those
+/// the deployment's access policy lets the caller see, as `/v1/models` lists
+/// them. Unchanged when the deployment installs no access policy.
+fn pool_for_caller(state: &AppState, mut pool: Pool, ext: &Extensions) -> Pool {
+    if let Some(policy) = state.model_access_policy.as_ref() {
+        pool.spec
+            .pinned_models
+            .retain(|model| policy.visible(model, ext));
+    }
+    pool
 }
 
 #[utoipa::path(
@@ -224,9 +243,13 @@ pub async fn list_pools(State(state): State<Arc<AppState>>) -> impl IntoResponse
 pub async fn get_pool(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
+    req: Request,
 ) -> impl IntoResponse {
     match state.pool_manager.get_pool(&name).await {
-        Some(pool) => (StatusCode::OK, Json(json!(pool))).into_response(),
+        Some(pool) => {
+            let pool = pool_for_caller(&state, pool, req.extensions());
+            (StatusCode::OK, Json(json!(pool))).into_response()
+        }
         None => (
             StatusCode::NOT_FOUND,
             Json(json_detail(
@@ -536,3 +559,6 @@ mod tests {
 
 #[cfg(test)]
 mod echo_tests;
+
+#[cfg(test)]
+mod visibility_tests;

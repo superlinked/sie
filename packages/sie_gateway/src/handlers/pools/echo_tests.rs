@@ -22,7 +22,9 @@ async fn answer(route: Route, name: &str) -> (StatusCode, Value) {
     let gateway = TestGateway::new(&[LOCAL_ENCODE_MODEL]).await;
     let (state, name) = (State(Arc::clone(&gateway.state)), Path(name.to_string()));
     let response: Response = match route {
-        Route::Get => get_pool(state, name).await.into_response(),
+        Route::Get => get_pool(state, name, Request::default())
+            .await
+            .into_response(),
         Route::Renew => renew_pool(state, name).await.into_response(),
         Route::Delete => delete_pool(state, name).await.into_response(),
     };

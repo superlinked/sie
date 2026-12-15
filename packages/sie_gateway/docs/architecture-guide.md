@@ -393,6 +393,8 @@ The gateway serves these endpoints directly out of its in-memory `ModelRegistry`
 - `GET /v1/configs/bundles/{id}` — YAML document describing the bundle.
 - `POST /v1/configs/resolve` — resolves a `bundle:/model`-style spec to a specific bundle and returns its compatible bundles and profile names.
 
+When a deployment installs a model access policy, the three model reads answer a caller only about the models that policy lets the caller see, as `/v1/models` does. A hidden model is left out of the list, and reading its config or its status answers exactly what an unknown id answers. `GET /v1/pools` and `GET /v1/pools/{name}` likewise leave hidden models out of `pinned_models`. `POST /v1/configs/resolve` takes the admin token, and its operators see every model.
+
 `sie-config` serves the same shapes (`GET /v1/configs/models`, `/models/{id}`, `/bundles`, `/bundles/{id}`, `POST /v1/configs/resolve`) backed by its authoritative store. In a healthy steady state the two views match.
 
 `GET /v1/configs/models/{id}/status` is gateway-only. `sie-config` has no worker registry; it cannot answer per-replica readiness.
