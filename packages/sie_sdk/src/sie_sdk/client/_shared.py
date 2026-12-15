@@ -516,14 +516,14 @@ def resolve_timeouts(
 def attempt_timeout_cap(remaining: float, *, final_attempt: bool = False) -> float:
     """Seconds that cap the timeouts of one attempt.
 
-    Attempts are capped by the remaining provisioning budget. The final
-    attempt, made after a capacity wait that used up the budget, is not capped
-    and runs with the client's own timeouts. ``final_attempt`` marks an attempt
-    made right after a capacity wait. With no more than
-    :data:`CAPACITY_FINAL_ATTEMPT_MIN_S` left it is that final attempt, so a
-    wait that ends a little early cannot leave it a few milliseconds.
+    Attempts are capped by the remaining provisioning budget. An attempt made
+    right after a capacity wait (``final_attempt``) is not capped and runs
+    with the client's own timeouts, however much of the budget is left. The
+    server may accept it and bill it, so its answer keeps the whole read
+    timeout. It is sent before the end of the budget, so that answer still
+    comes by one read timeout past it.
     """
-    if remaining <= 0 or (final_attempt and remaining <= CAPACITY_FINAL_ATTEMPT_MIN_S):
+    if remaining <= 0 or final_attempt:
         return math.inf
     return remaining
 

@@ -16,12 +16,14 @@ class TestTimeoutEnforcement:
     individual HTTP requests might block for longer than expected.
     """
 
-    def test_per_request_timeout_capped_to_remaining_provision_time(self) -> None:
-        """Per-request timeout is capped to remaining provision time.
+    def test_first_attempt_capped_and_attempt_after_wait_keeps_client_timeouts(self) -> None:
+        """The first attempt is capped to the remaining provision time.
 
-        This prevents a single hanging request from exceeding the overall
-        provision_timeout_s. The safeguard was added to prevent scenarios where
-        httpx timeout > provision_timeout, causing requests to block indefinitely.
+        That keeps a single hanging request from running past
+        provision_timeout_s when the client's own timeout is longer. The
+        attempt after a capacity wait may be accepted and billed, so it gets
+        the client's own timeouts. It is sent inside the budget, so its answer
+        still comes by one read timeout past the end of it.
         """
         mock_response_503 = MagicMock()
         mock_response_503.status_code = 503
@@ -43,16 +45,18 @@ class TestTimeoutEnforcement:
             client = SIEClient("http://localhost:8080", timeout_s=300.0)
             client.encode("bge-m3", {"text": "hello"}, provision_timeout_s=0.5)
 
-            # Verify that per-request timeout was passed to httpx
-            # (should be capped to remaining provision time, not 300s)
-            calls = mock_client.return_value.post.call_args_list
-            for call in calls:
-                # Every phase of the timeout should be present and <= provision_timeout_s
-                timeout_used = call.kwargs.get("timeout")
-                assert isinstance(timeout_used, httpx.Timeout), "Per-request timeout should be set"
-                for phase in (timeout_used.connect, timeout_used.read, timeout_used.write, timeout_used.pool):
-                    assert phase is not None
-                    assert phase <= 0.5, f"Request timeout {phase}s should be <= provision_timeout 0.5s"
+            # The first attempt's timeout is capped to the remaining provision
+            # time, not 300s.
+            first, after_wait = mock_client.return_value.post.call_args_list
+            timeout_used = first.kwargs.get("timeout")
+            assert isinstance(timeout_used, httpx.Timeout), "Per-request timeout should be set"
+            for phase in (timeout_used.connect, timeout_used.read, timeout_used.write, timeout_used.pool):
+                assert phase is not None
+                assert phase <= 0.5, f"Request timeout {phase}s should be <= provision_timeout 0.5s"
+            # The attempt after the capacity wait may be accepted and billed,
+            # so it keeps the client's own timeouts. It is sent inside the
+            # budget, so its answer still comes by one read timeout past it.
+            assert after_wait.kwargs.get("timeout") == httpx.Timeout(300.0, connect=300.0, pool=300.0)
 
             client.close()
 

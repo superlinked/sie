@@ -2330,6 +2330,36 @@ async def test_async_trickled_final_answer_stops_at_the_deadline(stub: _StubServ
     assert time.perf_counter() - started < 2.0
 
 
+# An attempt sent after a capacity wait with some of the budget left keeps the
+# client's whole read timeout. The first POST takes 18.7 s of a 20 s budget
+# and asks for a 1 s wait, so the next one is sent with 0.3 s left. Its answer
+# comes 0.6 s later, after the end of the budget but well inside the default
+# read timeout, which the call does not set.
+def _late_answer_after_a_short_wait(stub: _StubServer, clock: _BudgetClock, operation: str) -> None:
+    stub.replies = [_coded(503, "MODEL_LOADING", "1"), replace(_success(operation), delay_s=0.6)]
+    stub.on_request = _advance_per_request(clock, [18.7, 0.6])
+
+
+@pytest.mark.parametrize("operation", _CONTINUED_OPERATIONS)
+def test_sync_answer_after_a_short_wait_keeps_the_read_timeout(
+    stub: _StubServer, budget_clock: _BudgetClock, operation: str
+) -> None:
+    _late_answer_after_a_short_wait(stub, budget_clock, operation)
+    error = _run_sync(stub, operation, provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
+    assert error is None
+    assert stub.methods == ["POST", "POST"]
+
+
+@pytest.mark.parametrize("operation", _CONTINUED_OPERATIONS)
+async def test_async_answer_after_a_short_wait_keeps_the_read_timeout(
+    stub: _StubServer, budget_clock: _BudgetClock, operation: str
+) -> None:
+    _late_answer_after_a_short_wait(stub, budget_clock, operation)
+    error = await _run_async(stub, operation, provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
+    assert error is None
+    assert stub.methods == ["POST", "POST"]
+
+
 # A final answer whose headers come late, after a wait for a pooled
 # connection or a slow upload, still has one read timeout for its body. Here
 # the headers come 4.9 s into a 5 s read timeout, and the body takes 1 s more.
