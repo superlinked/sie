@@ -1517,22 +1517,29 @@ def test_an_unchanged_replay_to_a_model_already_past_the_cap_is_accepted(tmp_pat
     assert "hf_id" not in full
 
 
+@pytest.mark.parametrize("new_profile", [True, False], ids=["new_profile", "repeated_profile"])
 @pytest.mark.parametrize("store", [True, False], ids=["config_store", "no_config_store"])
 def test_an_append_is_refused_when_the_metadata_it_adds_takes_the_model_past_the_cap(
-    tmp_path: Path, store: bool
+    tmp_path: Path, store: bool, new_profile: bool
 ) -> None:
-    """The registry adds an appended top-level field the model lacks, such as hf_id, so the check includes it."""
+    """The registry adds an appended top-level field the model lacks, such as hf_id, so the check includes it.
+
+    That holds when the append repeats the model's profile, adds no profile, and adds only the field.
+    """
     client = _client(tmp_path)
     if not store:
         client.app.state.config_store = None
     # 180 uses of a 20,000-character string: about 3.6 million in size.
     runtime = "        s: &s " + "x" * 20_000 + "\n        big: [" + ", ".join(["*s"] * 179) + "]"
     first = _model_yaml("org/model", "0.5").replace("        temperature: 0.5", runtime)
-    second = (
-        _model_yaml("org/model", "0.5")
-        .replace("  default:", "  second:")
-        .replace("profiles:", "hf_id: " + "h" * 700_000 + "\nprofiles:")
-    )
+    if new_profile:
+        second = _model_yaml("org/model", "0.5").replace("  default:", "  second:")
+        second = second.replace("profiles:", "hf_id: " + "h" * 700_000 + "\nprofiles:")
+    else:
+        # Each body is about 4 million in size, within the cap; the model
+        # holding both fields is about 4.4 million.
+        second = first.replace("profiles:", "hf_id: " + "h" * 400_000 + "\nprofiles:")
+        first = first.replace("profiles:", "description: " + "d" * 400_000 + "\nprofiles:")
 
     assert client.post("/v1/configs/models", content=first).status_code == 201
     response = client.post("/v1/configs/models", content=second)
