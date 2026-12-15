@@ -59,6 +59,8 @@ _ALIAS_LORA_SEPARATOR = "?lora="
 _ALIAS_LORA_PATTERN = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9._/-]*$")
 _MAX_ALIAS_LENGTH = 256
 _MAX_ALIAS_BODY_BYTES = 65_536
+# A resolve body is {"model", "bundle"}: two short strings.
+_MAX_RESOLVE_BODY_BYTES = 16_384
 _MAX_ALIASES = 1024
 
 # In-memory idempotency cache: maps Idempotency-Key -> (status_code, response_body, payload_hash).
@@ -1905,7 +1907,7 @@ async def resolve_config(request: Request) -> Response:
     model_registry = _require_model_registry(request)
 
     body = await _read_capped_body(
-        request, _MAX_CONFIG_BODY_BYTES, f"Resolve body exceeds {_MAX_CONFIG_BODY_BYTES} bytes limit."
+        request, _MAX_RESOLVE_BODY_BYTES, f"Resolve body exceeds {_MAX_RESOLVE_BODY_BYTES} bytes limit."
     )
     try:
         data = json_codec.loads(body) if body else {}
@@ -1914,12 +1916,23 @@ async def resolve_config(request: Request) -> Response:
             status_code=400,
             detail={"error": "parse_error", "message": f"Invalid JSON: {e}"},
         ) from e
+    if not isinstance(data, dict):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "parse_error", "message": "Expected a JSON object"},
+        )
 
     model_spec = data.get("model", "")
     if not model_spec:
         raise HTTPException(
             status_code=400,
             detail={"error": "missing_field", "message": "'model' field is required"},
+        )
+    bundle_field = data.get("bundle")
+    if not isinstance(model_spec, str) or not (bundle_field is None or isinstance(bundle_field, str)):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_model_spec", "message": "'model' must be a string and 'bundle' a string or null"},
         )
 
     try:
@@ -1932,7 +1945,7 @@ async def resolve_config(request: Request) -> Response:
 
     # Allow explicit bundle override from request body
     if not bundle_override:
-        bundle_override = data.get("bundle")
+        bundle_override = bundle_field
 
     try:
         resolved_bundle = model_registry.resolve_bundle(model_name, bundle_override)

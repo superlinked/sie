@@ -410,8 +410,9 @@ def _client(tmp_path: Path, filesystem_models: dict[str, str] | None = None) -> 
 @pytest.mark.parametrize(
     "body",
     [
-        b"[" * 100_000,
-        b'{"model":' * 100_000,
+        # Deeper than the limit and within the 16 KiB resolve cap.
+        b"[" * 10_000,
+        b'{"model":' * 1_500,
         b'{"model":NaN}',
         b'{"model":"\\ud800"}',
         b'\xef\xbb\xbf{"model":"x"}',
@@ -747,3 +748,38 @@ def test_write_refuses_invalid_utf8_with_400(tmp_path: Path, method: str) -> Non
 
     assert response.status_code == 400
     assert response.json()["detail"]["error"] == "parse_error"
+
+
+def test_resolve_caps_its_body_at_16_kib(tmp_path: Path) -> None:
+    client = _client(tmp_path)
+
+    def body(size: int) -> bytes:
+        return b'{"model":"' + b"a" * (size - len(b'{"model":""}')) + b'"}'
+
+    within = client.post("/v1/configs/resolve", content=body(16 << 10))
+    over = client.post("/v1/configs/resolve", content=body((16 << 10) + 1))
+
+    assert within.status_code == 404
+    assert over.status_code == 413
+    assert over.json()["detail"]["error"] == "payload_too_large"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"[]",
+        b"1",
+        b"null",
+        b'"org/model"',
+        b'{"model":1}',
+        b'{"model":["org/model"]}',
+        b'{"model":"org/model","bundle":1}',
+    ],
+)
+def test_resolve_answers_400_for_a_body_of_the_wrong_shape(tmp_path: Path, body: bytes) -> None:
+    client = _client(tmp_path, {"org__model": _model_yaml("org/model", "0.5")})
+
+    response = client.post("/v1/configs/resolve", content=body)
+
+    assert response.status_code == 400
+    assert response.json()["detail"]["error"] in {"parse_error", "invalid_model_spec"}
