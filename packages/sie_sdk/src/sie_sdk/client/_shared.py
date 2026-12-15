@@ -17,7 +17,7 @@ from email.utils import parsedate_to_datetime
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from typing import Any, NoReturn, Protocol, cast
-from urllib.parse import SplitResult, parse_qsl, unquote, urljoin, urlsplit
+from urllib.parse import SplitResult, parse_qsl, unquote, urljoin, urlsplit, urlunsplit
 
 import numpy as np
 from msgpack.exceptions import UnpackException
@@ -182,13 +182,20 @@ def join_base_url(base_url: str, path: str) -> str:
 
     The base URL's path is kept and ``path`` follows it, so
     ``https://host/prefix`` and ``/v1/models`` give
-    ``https://host/prefix/v1/models``. An absolute ``path`` is used as it is.
+    ``https://host/prefix/v1/models``. An absolute ``path`` on the base URL's
+    origin is used as it is. Any other URL that names a host is refused with
+    ``ValueError``, since the request would carry the client's credentials.
     The async client joins its URLs here, and the sync client lets httpx join
     them by the same rule.
     """
-    if urlsplit(path).scheme:
-        return path
-    return f"{base_url.rstrip('/')}/{path.lstrip('/')}"
+    parts = urlsplit(path)
+    if parts.scheme or parts.netloc:
+        if parts.scheme and request_matches_base_url_origin(base_url, path):
+            return path
+        msg = "request URL is not on the base URL's origin"
+        raise ValueError(msg)
+    joined = base_url if base_url.endswith("/") else base_url + "/"
+    return joined + path.lstrip("/")
 
 
 def check_request_path(path: str) -> str:
@@ -208,6 +215,20 @@ def check_request_path(path: str) -> str:
     return path
 
 
+def split_base_url_credentials(base_url: str) -> tuple[str, tuple[str, str] | None]:
+    """``base_url`` without its userinfo, and that userinfo as a decoded login and password.
+
+    The async client sends each request to a URL without the userinfo, and the
+    userinfo as Basic auth, as aiohttp did with it in the URL. An error that
+    quotes a request URL then cannot carry it.
+    """
+    parts = urlsplit(base_url)
+    if parts.username is None:
+        return base_url, None
+    netloc = parts.netloc.rpartition("@")[2]
+    return urlunsplit(parts._replace(netloc=netloc)), (unquote(parts.username), unquote(parts.password or ""))
+
+
 def validate_base_url(base_url: str) -> None:
     """Reject a malformed ``base_url`` at construction.
 
@@ -218,8 +239,9 @@ def validate_base_url(base_url: str) -> None:
     A hostless URL such as ``"http:///v1"`` parses with a valid scheme but an
     empty host, which cannot be connected to; reject it here too. A textual or
     out-of-range port (``"http://host:notaport"``, ``"http://host:99999"``)
-    likewise fails here rather than at request time. A URL with a query is
-    refused too, without showing the query, since neither client can send it.
+    likewise fails here rather than at request time. A URL with a query or a
+    fragment is refused too, without showing either: neither client can send
+    a query, and the async client would put its request path in a fragment.
     """
     shown = url_origin_for_message(base_url)
     msg = (
@@ -239,9 +261,24 @@ def validate_base_url(base_url: str) -> None:
     # httpx would send the query in place of each request's path, and aiohttp
     # drops it or refuses the URL, so a token in it would never reach the
     # server. The message names only the origin.
-    if "?" in base_url:
+    if "?" in base_url or "#" in base_url:
         raise ValueError(
-            "base_url must not have a query, which neither client can send, "
+            "base_url must not have a query or a fragment, "
+            f"got {f'{shown!r}' if shown else 'a value that is not shown'}"
+        )
+
+
+def validate_base_url_credentials(base_url: str, api_key: str | None) -> None:
+    """Refuse userinfo in ``base_url`` together with an API key.
+
+    httpx sends the userinfo as Basic auth in place of the key's Bearer
+    header, and aiohttp refuses the pair at each request. The message names
+    only the origin.
+    """
+    if api_key and urlsplit(base_url).username is not None:
+        shown = url_origin_for_message(base_url)
+        raise ValueError(
+            "base_url must not carry credentials when an API key is set, "
             f"got {f'{shown!r}' if shown else 'a value that is not shown'}"
         )
 

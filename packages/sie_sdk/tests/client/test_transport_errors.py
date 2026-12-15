@@ -32,7 +32,8 @@ from sie_sdk.client.errors import SIEConnectionError, SIEError
 BASE = "http://gateway.test"
 # Stands in for text a transport error can quote, such as a header value.
 ECHOED = "fake-echoed-secret"
-# A base URL with a token in its userinfo, which may not reach a message.
+# A base URL with a token in its userinfo, which may not reach a message. It
+# carries no API key: a client refuses userinfo together with one.
 CREDENTIALED_BASE = "https://u:p-fake-token-value@gateway.test/"
 # A URL with userinfo and a token query, for the formatter alone: a client
 # refuses a base URL with a query.
@@ -266,7 +267,7 @@ def test_sync_connect_failure_hides_base_url_credentials(call: str, monkeypatch:
         raise httpx.ConnectError(f"connect failed for {CREDENTIALED_BASE}", request=request)
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", refuse)
-    with SIEClient(CREDENTIALED_BASE, api_key="fake-key") as client:
+    with SIEClient(CREDENTIALED_BASE) as client:
         with pytest.raises(SIEConnectionError) as raised:
             if call == "encode":
                 client.encode("m", {"text": "hi"}, wait_for_capacity=False)
@@ -285,7 +286,7 @@ async def test_async_connect_failure_hides_base_url_credentials(call: str, monke
         raise aiohttp.ClientConnectionError(f"connect failed for {CREDENTIALED_BASE}")
 
     monkeypatch.setattr(aiohttp.ClientSession, "_request", refuse)
-    async with SIEAsyncClient(CREDENTIALED_BASE, api_key="fake-key") as client:
+    async with SIEAsyncClient(CREDENTIALED_BASE) as client:
         with pytest.raises(SIEConnectionError) as raised:
             if call == "encode":
                 await client.encode("m", {"text": "hi"}, wait_for_capacity=False)

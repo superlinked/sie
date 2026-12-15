@@ -1,10 +1,12 @@
-"""A base URL with a path prefix, and one with a query, in both clients."""
+"""A base URL with a path prefix, userinfo, a query or a fragment, in both clients."""
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 import threading
+import traceback
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -23,11 +25,12 @@ _TOKEN = "__modal_attempt_token"  # noqa: S105 - a query parameter name
 
 
 class _Recorder:
-    """HTTP server that answers scripted replies in order and records each request's method and path."""
+    """HTTP server that answers scripted replies in order and records each request's method, path and auth."""
 
     def __init__(self, replies: list[tuple[int, bytes, dict[str, str]]]) -> None:
         self.replies = list(replies)
         self.requests: list[tuple[str, str]] = []
+        self.authorizations: list[str | None] = []
         recorder = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -36,6 +39,7 @@ class _Recorder:
                 if length:
                     self.rfile.read(length)
                 recorder.requests.append((self.command, self.path))
+                recorder.authorizations.append(self.headers.get("Authorization"))
                 status, body, headers = recorder.replies.pop(0) if recorder.replies else (500, b"", {})
                 self.send_response(status)
                 for name, value in headers.items():
@@ -97,17 +101,39 @@ def _redirect(location: str) -> tuple[int, bytes, dict[str, str]]:
         "https://gateway.test/prefix/",
         "https://gateway.test/a/b",
         "https://u:p@gateway.test:8443/prefix",
+        "https://gateway.test/prefix//",
+        "https://gateway.test//",
     ],
 )
-@pytest.mark.parametrize("path", ["/v1/encode/m", f"/v1/generate/m?{_TOKEN}=t", "v1/models", "/"])
+@pytest.mark.parametrize(
+    "path", ["/v1/encode/m", f"/v1/generate/m?{_TOKEN}=t", "v1/models", "/", "/prefix//evil.test/x"]
+)
 def test_join_base_url_matches_httpx(base: str, path: str) -> None:
     with httpx.Client(base_url=base) as client:
         expected = str(client.build_request("GET", path).url)
     assert join_base_url(base, path) == expected
 
 
-def test_join_base_url_keeps_an_absolute_url() -> None:
-    assert join_base_url("https://gateway.test/prefix", "https://other.test/x") == "https://other.test/x"
+def test_join_base_url_keeps_an_absolute_url_on_the_base_url_origin() -> None:
+    assert join_base_url("https://gateway.test/prefix", "https://gateway.test/x") == "https://gateway.test/x"
+
+
+# An absolute URL on another origin, or a URL that names a host but no
+# scheme, is refused rather than sent with the client's credentials.
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://other.test/x",
+        "http://gateway.test/x",
+        "https://gateway.test:8443/x",
+        "//other.test/x",
+        "//gateway.test/x",
+    ],
+)
+def test_join_base_url_refuses_a_url_off_the_base_url_origin(url: str) -> None:
+    with pytest.raises(ValueError, match="origin") as error:
+        join_base_url("https://gateway.test/prefix", url)
+    assert "other.test" not in str(error.value)
 
 
 def test_sync_request_keeps_the_base_url_path(recorder: _Recorder) -> None:
@@ -208,14 +234,18 @@ def test_continuation_with_an_encoded_dot_segment_is_refused_at_the_root() -> No
 
 
 # Neither client can use a query in its base URL: httpx puts it in place of
-# the request path, and aiohttp drops it or refuses the URL. Both clients
-# refuse one at construction, and the error does not repeat it.
+# the request path, and aiohttp drops it or refuses the URL. A fragment in it
+# takes the async client's request path. Both clients refuse either at
+# construction, and the error does not repeat it.
 _QUERY_BASES = [
     "https://gateway.test/?token=fake-query-secret",
     "https://gateway.test?token=fake-query-secret",
     "https://gateway.test/prefix?token=fake-query-secret",
     "https://u:p@gateway.test/?token=fake-query-secret",
     "https://gateway.test/?",
+    "https://gateway.test/#token=fake-query-secret",
+    "https://gateway.test/prefix#token=fake-query-secret",
+    "https://gateway.test#",
 ]
 
 
@@ -230,14 +260,14 @@ def _assert_refused_quietly(error: pytest.ExceptionInfo[ValueError]) -> None:
 
 @pytest.mark.parametrize("base", _QUERY_BASES)
 def test_sync_client_refuses_a_base_url_with_a_query(base: str) -> None:
-    with pytest.raises(ValueError, match="must not have a query") as error:
+    with pytest.raises(ValueError, match="must not have a query or a fragment") as error:
         SIEClient(base)
     _assert_refused_quietly(error)
 
 
 @pytest.mark.parametrize("base", _QUERY_BASES)
 async def test_async_client_refuses_a_base_url_with_a_query(base: str) -> None:
-    with pytest.raises(ValueError, match="must not have a query") as error:
+    with pytest.raises(ValueError, match="must not have a query or a fragment") as error:
         SIEAsyncClient(base)
     _assert_refused_quietly(error)
 
@@ -247,9 +277,67 @@ def test_base_url_with_a_query_from_the_environment_is_refused(
     monkeypatch: pytest.MonkeyPatch, client_class: Any
 ) -> None:
     monkeypatch.setenv("SIE_BASE_URL", "https://gateway.test/?token=fake-query-secret")
-    with pytest.raises(ValueError, match="must not have a query") as error:
+    with pytest.raises(ValueError, match="must not have a query or a fragment") as error:
         client_class()
     _assert_refused_quietly(error)
+
+
+# userinfo becomes Basic auth in both httpx and aiohttp, which replaces or
+# refuses an API key's Bearer header. Both clients refuse the pair, and the
+# error does not repeat the userinfo.
+@pytest.mark.parametrize("client_class", [SIEClient, SIEAsyncClient])
+def test_base_url_credentials_with_an_api_key_are_refused(client_class: Any) -> None:
+    with pytest.raises(ValueError, match="credentials") as error:
+        client_class("https://u:s3cret@gateway.test/sie", api_key="fake-key")
+    for text in (str(error.value), repr(error.value)):
+        assert "s3cret" not in text
+        assert "u:" not in text
+    assert error.value.__cause__ is None
+
+
+# Without an API key, the userinfo is still sent as Basic auth, as before.
+def test_sync_base_url_credentials_are_sent_as_basic_auth(recorder: _Recorder, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SIE_API_KEY", raising=False)
+    recorder.replies = [_encoded()]
+    with SIEClient(recorder.origin.replace("://", "://u:s3cret@") + "/prefix") as client:
+        client.encode("m", {"text": "hi"}, wait_for_capacity=False)
+    assert recorder.requests == [("POST", "/prefix/v1/encode/m")]
+    assert recorder.authorizations == [f"Basic {base64.b64encode(b'u:s3cret').decode()}"]
+
+
+async def test_async_base_url_credentials_are_sent_as_basic_auth(
+    recorder: _Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("SIE_API_KEY", raising=False)
+    recorder.replies = [_encoded()]
+    async with SIEAsyncClient(recorder.origin.replace("://", "://u:s3cret@") + "/prefix") as client:
+        await client.encode("m", {"text": "hi"}, wait_for_capacity=False)
+    assert recorder.requests == [("POST", "/prefix/v1/encode/m")]
+    assert recorder.authorizations == [f"Basic {base64.b64encode(b'u:s3cret').decode()}"]
+
+
+# The async client keeps the userinfo out of each request URL, so an error
+# that quotes the URL, or one it causes, cannot carry it.
+@pytest.mark.parametrize(
+    ("base", "model"),
+    [
+        ("https://u:s3cret@a\u200b.test/sie", "m"),
+        ("https://u:s3cret@xn--a.xn--b\u200b.test/sie", "m"),
+        ("https://u:s3cret@gw.test/sie", "\ud800"),
+    ],
+)
+async def test_async_request_url_errors_hide_base_url_credentials(
+    monkeypatch: pytest.MonkeyPatch, base: str, model: str
+) -> None:
+    monkeypatch.delenv("SIE_API_KEY", raising=False)
+    async with SIEAsyncClient(base, connect_timeout_s=0.2) as client:
+        with pytest.raises(Exception) as error:  # noqa: PT011 - any error, so long as it hides the userinfo
+            await client.encode(model, {"text": "hi"}, wait_for_capacity=False, provision_timeout_s=0.5)
+    assert "s3cret" not in "".join(traceback.format_exception(error.value))
+    cause: BaseException | None = error.value
+    while cause is not None:
+        assert "s3cret" not in repr(cause)
+        cause = cause.__cause__ or cause.__context__
 
 
 # A file or batch id can come from the server, such as a batch's

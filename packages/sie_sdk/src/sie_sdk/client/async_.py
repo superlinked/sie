@@ -173,11 +173,13 @@ from ._shared import (
     resolve_base_url,
     resolve_timeouts,
     safe_label,
+    split_base_url_credentials,
     sse_chunk_error,
     sse_headers,
     transport_failure_message,
     valid_stream_request_id,
     validate_base_url,
+    validate_base_url_credentials,
     validate_batch_result_count,
     validate_encode_traceparent,
     validate_generate_grammar,
@@ -443,7 +445,9 @@ class SIEAsyncClient:
         api_key = resolve_api_key(api_key, base_url)
         # Normalize base_url (remove trailing slash)
         validate_base_url(base_url)
+        validate_base_url_credentials(base_url, api_key)
         self._base_url = base_url.rstrip("/")
+        self._request_base_url, self._base_url_auth = split_base_url_credentials(self._base_url)
         self._base_url_headers = copy_base_url_headers(base_url_headers)
         if self._base_url_headers and not base_url_accepts_origin_credentials(self._base_url):
             msg = "base_url_headers require an absolute https base_url without embedded credentials"
@@ -512,6 +516,7 @@ class SIEAsyncClient:
             # :meth:`_url` instead.
             self._session = aiohttp.ClientSession(
                 connector=connector,
+                auth=aiohttp.BasicAuth(*self._base_url_auth) if self._base_url_auth else None,
                 timeout=aiohttp.ClientTimeout(total=self._timeout, sock_connect=self._connect_timeout),
                 headers=self._headers,
             )
@@ -520,11 +525,12 @@ class SIEAsyncClient:
     def _url(self, path: str) -> str:
         """The URL a request for ``path`` goes to (see :func:`join_base_url`).
 
-        A relative path must pass :func:`check_request_path`.
+        It never holds the base URL's userinfo, which the session sends as
+        Basic auth, and a relative path must pass :func:`check_request_path`.
         """
         if not urlsplit(path).scheme:
             check_request_path(path)
-        return join_base_url(self._base_url, path)
+        return join_base_url(self._request_base_url, path)
 
     def __del__(self) -> None:
         """Warn if the client was not closed explicitly."""

@@ -213,17 +213,19 @@ async def test_async_headers_are_exact_origin_and_redirects_are_disabled() -> No
     supplied["Modal-Key"] = "wk-mutated"
     with patch.object(client, "_ensure_session", return_value=session):
         await client._get("/v1/models")
-        await client._get("https://attacker.example/v1/models")
+        # A URL on another origin is refused before anything is sent, so it
+        # cannot carry the edge headers or any other credential.
+        with pytest.raises(ValueError, match="origin"):
+            await client._get("https://attacker.example/v1/models")
 
     same_kwargs = session.get_calls[0][1]
     assert same_kwargs["headers"]["Modal-Key"] == "wk-test"
     assert same_kwargs["headers"]["Modal-Secret"] == "ws-test"
     assert same_kwargs["allow_redirects"] is False
-
-    cross_kwargs = session.get_calls[1][1]
-    assert "Modal-Key" not in cross_kwargs.get("headers", {})
-    assert "Modal-Secret" not in cross_kwargs.get("headers", {})
-    assert cross_kwargs["allow_redirects"] is False
+    assert len(session.get_calls) == 1
+    cross_headers = client._headers_for_request("https://attacker.example/v1/models", None)
+    assert "Modal-Key" not in cross_headers
+    assert "Modal-Secret" not in cross_headers
     assert client._headers_for_request("/v1/score", {"Modal-Key": "wk-overridden"})["Modal-Key"] == "wk-test"
     assert client._websocket_headers("wss://gateway.example.test/ws/status")["Modal-Secret"] == "ws-test"
     assert "Modal-Secret" not in client._websocket_headers("wss://attacker.example/ws/status")
