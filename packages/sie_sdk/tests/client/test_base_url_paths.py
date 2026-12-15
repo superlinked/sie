@@ -200,6 +200,25 @@ async def test_async_continuation_stays_under_the_base_url_path(recorder: _Recor
     assert recorder.requests == [("POST", "/prefix/v1/generate/m"), ("GET", f"/prefix/v1/result?{_TOKEN}=t1")]
 
 
+# A byte in the Location that is not UTF-8 refuses the continuation in both
+# clients, so the 303 is answered as one that cannot be followed.
+def test_sync_continuation_with_a_byte_that_is_not_utf8_is_not_followed(recorder: _Recorder) -> None:
+    recorder.replies = [_redirect(f"/prefix/v1/re\xffsult?{_TOKEN}=t1")]
+    with SIEClient(f"{recorder.origin}/prefix") as client, pytest.raises(SIEError) as raised:
+        client.generate("m", "hi", max_new_tokens=4)
+    assert "303" in str(raised.value)
+    assert recorder.requests == [("POST", "/prefix/v1/generate/m")]
+
+
+async def test_async_continuation_with_a_byte_that_is_not_utf8_is_not_followed(recorder: _Recorder) -> None:
+    recorder.replies = [_redirect(f"/prefix/v1/re\xffsult?{_TOKEN}=t1")]
+    async with SIEAsyncClient(f"{recorder.origin}/prefix") as client:
+        with pytest.raises(SIEError) as raised:
+            await client.generate("m", "hi", max_new_tokens=4)
+    assert "303" in str(raised.value)
+    assert recorder.requests == [("POST", "/prefix/v1/generate/m")]
+
+
 def _continuation(base: str, location: str) -> str | None:
     return modal_continuation_path(base, httpx.Response(303, headers={"Location": location}))
 
@@ -268,6 +287,34 @@ def test_continuation_outside_the_base_url_is_refused(location: str) -> None:
 
 def test_continuation_with_an_encoded_dot_segment_is_refused_at_the_root() -> None:
     assert _continuation("https://gateway.test", f"/v1/%2e%2e/admin?{_TOKEN}=t") is None
+
+
+class _SurrogateRedirect:
+    status_code = 303
+    content = b""
+    text = ""
+
+    def __init__(self, location: str) -> None:
+        self.headers = {"Location": location}
+
+    def json(self) -> Any:
+        return None
+
+
+# aiohttp keeps a header byte that is not UTF-8 as a surrogate. A Location
+# that holds one is refused like any other the SDK cannot send.
+@pytest.mark.parametrize(
+    "location",
+    [
+        f"/prefix/v1/re\udcffsult?{_TOKEN}=t",
+        f"/prefix/v1/result?{_TOKEN}=t\udcff",
+        f"https://gateway.test\udcff/prefix/v1/result?{_TOKEN}=t",
+        f"v1/re\ud800sult?{_TOKEN}=t",
+        f"/prefix/v1/result\udfff?{_TOKEN}=t",
+    ],
+)
+def test_continuation_with_a_surrogate_is_refused(location: str) -> None:
+    assert modal_continuation_path("https://gateway.test/prefix", _SurrogateRedirect(location)) is None
 
 
 # Neither client can use a query in its base URL: httpx puts it in place of

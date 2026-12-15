@@ -489,7 +489,9 @@ def modal_continuation_path(base_url: str, response: _HttpResponse) -> str | Non
     location = _header_value(response.headers, "Location")
     if not isinstance(location, str) or not location or len(location) > 8192:
         return None
-    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in location):
+    # aiohttp keeps a header byte that is not UTF-8 as a surrogate, which no
+    # URL can carry.
+    if any(ord(char) < 0x20 or ord(char) == 0x7F or 0xD800 <= ord(char) <= 0xDFFF for char in location):
         return None
 
     try:
