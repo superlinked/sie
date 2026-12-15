@@ -1,0 +1,58 @@
+sie_id: "tencent/Hy-MT3-1.8B"
+hf_id: "tencent/Hy-MT3-1.8B"
+hf_revision: 3e6f986e50bc409f31168973183bf653b236174d
+inputs:
+  text: true
+  image: false
+  audio: false
+  video: false
+tasks:
+  encode: null
+  score: null
+  extract: null
+  generate:
+    context_length: 4096
+    max_output_tokens: 1024
+    capabilities:
+      grammar: []
+      streaming: true
+      tools: false
+    chat_template_kwargs: {}
+max_sequence_length: 4096
+profiles:
+  default:
+    max_batch_tokens: 8192
+    # The KV budget is the SGLang pool size (--max-total-tokens), and the pool
+    # bounds how many requests SGLang runs at once: it admits a request only
+    # while the pool can hold its prompt plus max_tokens, and keeps 0.7
+    # (decaying to 0.098) of each running request's unused max_tokens
+    # reserved. A translation request (about 80 prompt and 110 output tokens,
+    # max_tokens at the 1024 cap) holds about 300 tokens under steady load, so
+    # kv_budget_tokens 32768 keeps about 105 requests in flight. One L4 gains
+    # throughput from 64 to 128 in flight. This budget sets only the
+    # engine's limit: in queue mode the worker sidecar also caps each pull
+    # loop at SIE_PULL_LOOP_MAX_OUTSTANDING messages (default: the fetch
+    # budget, 64), so a queue worker stays at 64 per pull loop until that
+    # cap is raised.
+    # Reservation in bf16: 3.5 GiB weights (tied embeddings, 1.79B
+    # parameters) + 2.0 GiB KV (64 KiB per token) + 3 GiB headroom, about
+    # 8.5 GiB, so a 10 GB GPU still fits it; 65536 would need about 10.5 GiB.
+    kv_budget_tokens: 32768
+    compute_precision: bfloat16
+    adapter_path: sie_server.adapters.sglang.generation:SGLangGenerationAdapter
+    adapter_options:
+      loadtime:
+        served_model_name: tencent/Hy-MT3-1.8B
+        grammar_backend: xgrammar
+        disable_piecewise_cuda_graph: true
+        trust_remote_code: false
+      runtime:
+        default_sampling:
+          temperature: 0.7
+          top_p: 0.8
+          top_k: 20
+        first_chunk_timeout_s: 180
+        inter_chunk_timeout_s: 10
+        overall_timeout_s: 600
+        stop_tokens:
+          - "<｜hy_place▁holder▁no▁2｜>"
