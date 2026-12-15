@@ -715,6 +715,22 @@ async def test_async_model_revision_is_scoped_to_the_calling_task(stub: _StubSer
         assert client.last_model_revision is None
 
 
+async def test_async_call_state_never_reaches_another_client(
+    stub: _StubServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Python may give a new object the id of a collected one. Every client
+    # here gets the same id, so state keyed by id would leak between them.
+    monkeypatch.setattr(async_module, "id", lambda _obj: 1, raising=False)
+    async with SIEAsyncClient(stub.url) as first:
+        stub.replies = [_with_revision(_encode_ok())]
+        await first.encode("m", {"id": "a", "text": "hi"})
+        first._record_retry()
+        assert first.last_model_revision == _REVISION
+        async with SIEAsyncClient(stub.url) as second:
+            assert second.last_model_revision is None
+            assert second.last_retry_count == 0
+
+
 def _sse_reply() -> _Reply:
     chunk = {"request_id": "r", "seq": 0, "text_delta": "ok", "done": True}
     return _Reply(200, f"data: {json.dumps(chunk)}\n\n".encode(), {"Content-Type": "text/event-stream"})
