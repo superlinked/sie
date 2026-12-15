@@ -507,7 +507,11 @@ class SIEClient:
             http_client.headers.update(headers)
             http_client.event_hooks["request"].append(partial(_confine_injected_client_origin, base_url=self._base_url))
             http_client.event_hooks["request"].extend(client_kwargs.get("event_hooks", {}).get("request", []))
-            http_client.event_hooks["response"].append(_read_body_within_deadline)
+            # Several clients may share one http_client, and the hook must
+            # bound a body once.
+            response_hooks = http_client.event_hooks["response"]
+            if not any(hook is _read_body_within_deadline for hook in response_hooks):
+                response_hooks.append(_read_body_within_deadline)
             self._client = http_client
         # Per-thread request evidence lets benchmark callers account for SDK
         # retries without changing normal response payloads.

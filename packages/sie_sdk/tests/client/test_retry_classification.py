@@ -2390,3 +2390,12 @@ def test_sync_streaming_call_has_no_body_limit(stub: _StubServer, budget_clock: 
     stub.replies = [replace(_success("stream_generate"), trickle=(0.002, lambda: budget_clock.sleep(1.0)))]
     error = _run_sync(stub, "stream_generate", {"read_timeout_s": _SHORT_READ_S}, provision_timeout_s=0.5)
     assert error is None
+
+
+# An http_client shared by several clients gets the body hook once.
+def test_sync_injected_client_gets_the_body_hook_once(stub: _StubServer) -> None:
+    with httpx.Client(base_url=stub.url) as http:
+        # Both clients are kept: a client that is collected closes the http_client.
+        clients = [SIEClient(stub.url, http_client=http) for _ in range(2)]
+        assert http.event_hooks["response"].count(sync_module._read_body_within_deadline) == 1
+        assert len(clients) == 2
