@@ -6027,12 +6027,13 @@ fn record_offloaded_payload_key(
 /// Persist one offloaded payload of `request_id` under `key`, tracked for
 /// cleanup. The key is recorded before the write: the future can be dropped
 /// mid-`put` when a concurrent sibling publish fails, yet the write may still
-/// have landed (issue #1471 review). It is recorded again after a successful
-/// write: a cleanup of the request that ran while the write was in flight (a
-/// malformed sibling result, a timeout) deleted the key and stopped tracking
-/// it, and the blob then landed. Tracked again, it is removed by the periodic
-/// reconcile once the request is no longer pending. For a live request the
-/// second record changes nothing.
+/// have landed (issue #1471 review). It is recorded again once the write ends,
+/// however it ends (success, error, panic or cancellation): a cleanup of the
+/// request that ran while the write was in flight (a malformed sibling result,
+/// a timeout) deleted the key and stopped tracking it, and the blob may have
+/// landed anyway. Tracked again, it is removed by the periodic reconcile once
+/// the request is no longer pending; deleting a missing object succeeds in
+/// every store. For a live request the second record changes nothing.
 async fn put_tracked_payload(
     payload_store: &dyn PayloadStore,
     offloaded: &DashMap<String, BTreeSet<String>>,
@@ -6041,9 +6042,27 @@ async fn put_tracked_payload(
     payload: &[u8],
 ) -> Result<String, String> {
     record_offloaded_payload_key(offloaded, request_id, key);
-    let queue_key = put_payload_for_plain_queue_key(payload_store, key, payload).await?;
-    record_offloaded_payload_key(offloaded, request_id, key);
-    Ok(queue_key)
+    let _record_again = RecordPayloadKeyOnDrop {
+        offloaded,
+        request_id,
+        key,
+    };
+    put_payload_for_plain_queue_key(payload_store, key, payload).await
+}
+
+/// Records an offloaded payload key when dropped, so the record runs on every
+/// way out of the write, unwinding and cancellation included. It is a
+/// synchronous map insert.
+struct RecordPayloadKeyOnDrop<'a> {
+    offloaded: &'a DashMap<String, BTreeSet<String>>,
+    request_id: &'a str,
+    key: &'a str,
+}
+
+impl Drop for RecordPayloadKeyOnDrop<'_> {
+    fn drop(&mut self) {
+        record_offloaded_payload_key(self.offloaded, self.request_id, self.key);
+    }
 }
 
 /// Persist one payload while preserving the queue's plain-key wire contract.
@@ -6736,6 +6755,76 @@ mod tests {
             collect_orphaned_offloaded_payload_requests(&offloaded, |_| false),
             vec!["req-late".to_string()]
         );
+    }
+
+    /// A store whose `put` waits on a gate, then fails or panics, and which
+    /// records its deletes.
+    struct FailingPutStore {
+        started: tokio::sync::Notify,
+        gate: tokio::sync::Notify,
+        panics: bool,
+        deleted: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl PayloadStore for FailingPutStore {
+        async fn put(&self, _key: &str, _data: &[u8]) -> Result<String, String> {
+            self.started.notify_one();
+            self.gate.notified().await;
+            assert!(!self.panics, "store write panicked");
+            Err("store write failed".to_string())
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), String> {
+            self.deleted.lock().unwrap().push(key.to_string());
+            Ok(())
+        }
+    }
+
+    /// A write that is cancelled, fails or panics may still have landed, so
+    /// once it ends its key is tracked again even if a cleanup of the request
+    /// dropped it while the write was in flight. The reconcile then deletes it.
+    #[tokio::test]
+    async fn a_payload_write_that_does_not_succeed_leaves_its_key_tracked() {
+        for outcome in ["cancelled", "error", "panic"] {
+            let store = Arc::new(FailingPutStore {
+                started: tokio::sync::Notify::new(),
+                gate: tokio::sync::Notify::new(),
+                panics: outcome == "panic",
+                deleted: std::sync::Mutex::new(Vec::new()),
+            });
+            let offloaded: Arc<DashMap<String, BTreeSet<String>>> = Arc::new(DashMap::new());
+            let write = tokio::spawn({
+                let (store, offloaded) = (Arc::clone(&store), Arc::clone(&offloaded));
+                async move {
+                    put_tracked_payload(store.as_ref(), &offloaded, "req-x", "req-x_1.bin", b"x")
+                        .await
+                }
+            });
+            store.started.notified().await;
+            cleanup_offloaded_payloads_inner(store.as_ref(), &offloaded, "req-x").await;
+            assert!(
+                offloaded.get("req-x").is_none(),
+                "the cleanup dropped the key"
+            );
+
+            match outcome {
+                "cancelled" => write.abort(),
+                _ => store.gate.notify_one(),
+            }
+            match write.await {
+                Err(join) => assert!(join.is_cancelled() || join.is_panic(), "{outcome}"),
+                Ok(result) => assert!(result.is_err(), "{outcome}"),
+            }
+            assert_eq!(
+                collect_orphaned_offloaded_payload_requests(&offloaded, |_| false),
+                vec!["req-x".to_string()],
+                "{outcome}: the key is tracked again"
+            );
+            cleanup_offloaded_payloads_inner(store.as_ref(), &offloaded, "req-x").await;
+            assert!(offloaded.get("req-x").is_none(), "{outcome}: reconciled");
+            assert_eq!(store.deleted.lock().unwrap().len(), 2, "{outcome}");
+        }
     }
 
     /// A terminal chunk that fails to decode, such as one whose usage block
