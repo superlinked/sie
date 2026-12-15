@@ -540,12 +540,15 @@ fn validate_score_rmpv_map_keys(
             });
         };
         if !seen.insert(key) {
-            let key = shown_model(key);
-            let field = if path.is_empty() {
-                key
-            } else {
-                format!("{path}.{key}")
-            };
+            let field = extended_path(path, |path| {
+                let key = shown_model(key);
+                if path.is_empty() {
+                    key
+                } else {
+                    format!("{path}.{key}")
+                }
+            })
+            .unwrap_or_else(|| path.to_string());
             return Err(format!("duplicate score request field '{field}'"));
         }
     }
@@ -573,12 +576,15 @@ pub(super) fn validate_generate_rmpv_map_keys(
             ));
         };
         if !seen.insert(key) {
-            let key = shown_model(key);
-            let field = if path.is_empty() {
-                key
-            } else {
-                format!("{path}.{key}")
-            };
+            let field = extended_path(path, |path| {
+                let key = shown_model(key);
+                if path.is_empty() {
+                    key
+                } else {
+                    format!("{path}.{key}")
+                }
+            })
+            .unwrap_or_else(|| path.to_string());
             return Err((format!("duplicate generate request field '{field}'"), field));
         }
     }

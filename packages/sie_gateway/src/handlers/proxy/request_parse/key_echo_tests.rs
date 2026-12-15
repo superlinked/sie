@@ -210,3 +210,22 @@ async fn a_deeper_array_path_stops_at_256_characters() {
     let (_, param) = generate_refusal("an array path over the bound", &map).await;
     assert_eq!(param, format!("{head}…"));
 }
+
+#[tokio::test]
+async fn a_doubled_key_under_a_capped_path_stops_at_256_characters() {
+    let doubled = rmpv::Value::Map(vec![(text(&"k".repeat(100)), rmpv::Value::from(1)); 2]);
+    let options = (0..1_000).fold(doubled, |inner, _| {
+        rmpv::Value::Map(vec![(text("a"), inner)])
+    });
+    let map = generate(vec![(text("options"), options)]);
+    let head: String = format!("options{}", ".a".repeat(1_000))
+        .chars()
+        .take(256)
+        .collect();
+    let (message, param) = generate_refusal("a doubled key under a capped path", &map).await;
+    assert_eq!(param, format!("{head}…"));
+    assert_eq!(
+        message,
+        format!("duplicate generate request field '{head}…'")
+    );
+}
