@@ -344,3 +344,61 @@ def test_modal_continuation_accepts_only_exact_origin_attempt_urls(location: str
     response = MagicMock(status_code=303, headers={"location": location}, content=b"")
 
     assert modal_continuation_path("https://gateway.example.test", response) == expected
+
+
+# Under a base URL with a path, a payload-store ref on the same origin gets the
+# edge headers only when it is under that path, by the rules a continuation
+# must meet. Any other ref is still fetched, without them.
+PREFIXED_BASE_URL = f"{BASE_URL}/sie"
+_REF_UNDER_PREFIX = f"{BASE_URL}/sie/v1/jobs/job/chunk?sig=a/../b"
+_REFS_OFF_PREFIX = [
+    f"{BASE_URL}/v1/jobs/job/chunk",
+    f"{BASE_URL}/sieve/v1/jobs/job/chunk",
+    f"{BASE_URL}/sie/../other/chunk",
+    f"{BASE_URL}/sie/%2e%2e/other/chunk",
+    f"{BASE_URL}/sie/v1/..%2Fother/chunk",
+    f"{BASE_URL}/sie/v1//chunk",
+]
+
+
+def _sync_ref_headers(ref: str) -> dict[str, str]:
+    response = MagicMock(status_code=200, content=b"payload")
+    with (
+        patch("sie_sdk.client.sync.httpx.Client"),
+        patch("sie_sdk.client.sync.httpx.get", return_value=response) as ref_get,
+    ):
+        client = SIEClient(PREFIXED_BASE_URL, base_url_headers=EDGE_HEADERS)
+        assert client.jobs._read_ref(ref) == b"payload"
+        client.close()
+    assert ref_get.call_args.args == (ref,)
+    return ref_get.call_args.kwargs["headers"]
+
+
+async def _async_ref_headers(ref: str) -> dict[str, str]:
+    session = _ExternalRefSession()
+    with patch("sie_sdk.client.async_.aiohttp.ClientSession", return_value=session):
+        client = SIEAsyncClient(PREFIXED_BASE_URL, base_url_headers=EDGE_HEADERS)
+        assert await client.jobs._read_ref(ref) == b"{}"
+        await client.close()
+    assert [url for url, _ in session.get_calls] == [ref]
+    return session.get_calls[0][1]["headers"]
+
+
+def test_sync_ref_under_the_base_url_path_gets_edge_headers() -> None:
+    assert _sync_ref_headers(_REF_UNDER_PREFIX) == {"Accept": "application/octet-stream", **EDGE_HEADERS}
+
+
+@pytest.mark.parametrize("ref", _REFS_OFF_PREFIX)
+def test_sync_ref_off_the_base_url_path_is_fetched_without_edge_headers(ref: str) -> None:
+    assert _sync_ref_headers(ref) == {"Accept": "application/octet-stream"}
+
+
+@pytest.mark.asyncio
+async def test_async_ref_under_the_base_url_path_gets_edge_headers() -> None:
+    assert await _async_ref_headers(_REF_UNDER_PREFIX) == {"Accept": "application/octet-stream", **EDGE_HEADERS}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ref", _REFS_OFF_PREFIX)
+async def test_async_ref_off_the_base_url_path_is_fetched_without_edge_headers(ref: str) -> None:
+    assert await _async_ref_headers(ref) == {"Accept": "application/octet-stream"}

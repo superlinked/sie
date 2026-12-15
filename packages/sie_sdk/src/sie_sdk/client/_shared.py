@@ -243,12 +243,40 @@ def path_segment(value: str, label: str) -> str:
 
     A proxy such as nginx decodes a quoted ``/`` and resolves dot segments, so
     a value that is empty, made only of dots, or holds ``/``, a backslash or
-    ``;`` is refused with ``ValueError``, which names it by ``label``.
+    ``;`` is refused with ``ValueError``, which names it by ``label``. So is a
+    non-ASCII value: ids are opaque ASCII tokens, and a server that normalises
+    Unicode could turn one into a dot or a slash.
     """
-    if not value.strip(".") or any(char in value for char in "/\\;"):
-        msg = f"{label} must not be empty, made only of dots, or hold '/', '\\' or ';'"
+    if not value.strip(".") or not value.isascii() or any(char in value for char in "/\\;"):
+        msg = f"{label} must not be empty, made only of dots, or hold '/', '\\', ';' or a non-ASCII character"
         raise ValueError(msg)
     return quote(value, safe="")
+
+
+def pool_renewal_path(pool_name: str) -> str | None:
+    """The lease renewal path for ``pool_name``, or ``None``, after an error log, if it cannot be sent.
+
+    A renewal loop stops on ``None`` rather than dying on the ``ValueError``
+    of :func:`path_segment` at its first renewal.
+    """
+    try:
+        return f"/v1/pools/{path_segment(pool_name, 'pool name')}/renew"
+    except ValueError:
+        _logger.error("Lease renewal for pool '%s' stopped: the pool name cannot be sent", safe_label(pool_name))
+        return None
+
+
+def request_under_base_url(base_url: str, request_url: str) -> bool:
+    """Whether ``request_url`` is on the origin of ``base_url`` and under its path.
+
+    The path must meet the rules a continuation path meets (see
+    :func:`_path_under_base_url`). A payload-store ref gets the edge headers
+    only then.
+    """
+    if not request_matches_base_url_origin(base_url, request_url):
+        return False
+    path = urlsplit(urljoin(f"{base_url.rstrip('/')}/", request_url)).path
+    return _path_under_base_url(base_url, path or "/") is not None
 
 
 def split_base_url_credentials(base_url: str) -> tuple[str, tuple[str, str] | None]:

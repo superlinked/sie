@@ -169,12 +169,14 @@ from ._shared import (
     parse_terminal_json_object,
     parse_terminal_msgpack_object,
     path_segment,
+    pool_renewal_path,
     raise_for_accepted_response,
     raise_if_estimate_unroutable,
     raise_if_input_too_long,
     raise_if_model_load_failed,
     read_timeout_message,
     request_matches_base_url_origin,
+    request_under_base_url,
     resolve_api_key,
     resolve_base_url,
     resolve_timeouts,
@@ -824,13 +826,16 @@ class SIEClient:
             return
 
         pool_name = self._pool_spec["name"]
+        renew_path = pool_renewal_path(pool_name)
+        if renew_path is None:
+            return
 
         while not self._lease_renewal_stop.wait(timeout=DEFAULT_LEASE_RENEWAL_INTERVAL_S):
             last_error: Exception | None = None
             for attempt in range(_LEASE_RENEWAL_MAX_RETRIES):
                 try:
                     response = self._client.post(
-                        f"/v1/pools/{path_segment(pool_name, 'pool name')}/renew",
+                        renew_path,
                         headers={"Accept": JSON_CONTENT_TYPE},
                     )
                     if response.status_code >= HTTP_CLIENT_ERROR:
@@ -937,6 +942,7 @@ class SIEClient:
             >>> client.delete_pool("eval")
         """
         self._reset_retry_count()
+        path_segment(name, "pool name")
         with self._pools_lock:
             already_tracking = name in self._pools
 
@@ -1025,12 +1031,15 @@ class SIEClient:
 
     def _pool_lease_renewal_loop(self, pool_name: str, stop_event: threading.Event) -> None:
         """Background thread loop to renew pool lease."""
+        renew_path = pool_renewal_path(pool_name)
+        if renew_path is None:
+            return
         while not stop_event.wait(timeout=DEFAULT_LEASE_RENEWAL_INTERVAL_S):
             last_error: Exception | None = None
             for attempt in range(_LEASE_RENEWAL_MAX_RETRIES):
                 try:
                     response = self._client.post(
-                        f"/v1/pools/{path_segment(pool_name, 'pool name')}/renew",
+                        renew_path,
                         headers={"Accept": JSON_CONTENT_TYPE},
                     )
                     if response.status_code >= HTTP_CLIENT_ERROR:
@@ -4070,8 +4079,9 @@ class _SyncJobs(_SyncNamespace):
         The server chooses the ref, so any other value is refused: a path would
         make the client open a local file of the server's choosing. Refs are
         fetched without the client's ``Authorization`` header.
-        An exact gateway-origin capability ref receives the configured edge
-        headers (for example Modal proxy auth); external refs remain bare. Ref
+        A capability ref on the exact gateway origin and under the base URL's
+        path receives the configured edge headers (for example Modal proxy
+        auth); any other ref remains bare. Ref
         redirects are never followed, so neither credential can reach a redirect
         target.
         """
@@ -4079,7 +4089,7 @@ class _SyncJobs(_SyncNamespace):
             msg = "cannot retrieve a payload-store ref that is not an http(s) URL"
             raise RequestError(msg, code="bad_ref", status_code=400)
         headers = {"Accept": "application/octet-stream"}
-        if self._c._base_url_headers and request_matches_base_url_origin(self._c._base_url, ref):
+        if self._c._base_url_headers and request_under_base_url(self._c._base_url, ref):
             headers.update(self._c._base_url_headers)
         try:
             response = httpx.get(
