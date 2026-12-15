@@ -209,12 +209,13 @@ fn create_pool_error_response(
     responses((status = 200, description = "Pools visible to this gateway replica", body = crate::openapi::PoolListResponse))
 )]
 pub async fn list_pools(State(state): State<Arc<AppState>>, req: Request) -> impl IntoResponse {
+    let aliases = state.model_aliases();
     let pools: Vec<Pool> = state
         .pool_manager
         .list_pools()
         .await
         .into_iter()
-        .map(|pool| pool_for_caller(&state, pool, req.extensions()))
+        .map(|pool| pool_for_caller(&state, &aliases, pool, req.extensions()))
         .collect();
     (StatusCode::OK, Json(json!({"pools": pools})))
 }
@@ -225,15 +226,25 @@ pub async fn list_pools(State(state): State<Arc<AppState>>, req: Request) -> imp
 ///
 /// A static pool's pins are stored as written, so a pin can be an alias or
 /// another spelling of a model id. The policy judges each pin as the id it
-/// resolves to, as the inference routes resolve a model.
-fn pool_for_caller(state: &AppState, mut pool: Pool, ext: &Extensions) -> Pool {
+/// resolves to with `aliases` and the registry, as the inference routes
+/// resolve a model. A pin that resolves to no registered model is left out,
+/// so a pin is hidden while the registry loads.
+fn pool_for_caller(
+    state: &AppState,
+    aliases: &HashMap<String, String>,
+    mut pool: Pool,
+    ext: &Extensions,
+) -> Pool {
     if let Some(policy) = state.model_access_policy.as_ref() {
-        let aliases = state.model_aliases();
+        let registry = &state.model_registry;
         pool.spec.pinned_models.retain(|pin| {
-            let resolved = resolve_model_spec_with_aliases(&aliases, pin, |model| {
-                state.model_registry.resolve_canonical_model_name(model)
+            let resolved = resolve_model_spec_with_aliases(aliases, pin, |model| {
+                registry.resolve_canonical_model_name(model)
             });
-            policy.visible(&resolved.model, ext)
+            registry
+                .resolve_canonical_model_name(&resolved.model)
+                .is_some()
+                && policy.visible(&resolved.model, ext)
         });
     }
     pool
@@ -256,7 +267,7 @@ pub async fn get_pool(
 ) -> impl IntoResponse {
     match state.pool_manager.get_pool(&name).await {
         Some(pool) => {
-            let pool = pool_for_caller(&state, pool, req.extensions());
+            let pool = pool_for_caller(&state, &state.model_aliases(), pool, req.extensions());
             (StatusCode::OK, Json(json!(pool))).into_response()
         }
         None => (

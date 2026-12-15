@@ -19,22 +19,25 @@ impl ModelAccessPolicy for HidesChat {
     }
 }
 
-/// The spellings of `acme/chat` a pool can pin: an alias, another case and
-/// the double-underscore form.
-const HIDDEN_SPELLINGS: [&str; 3] = ["friendly-chat", "ACME/CHAT", "acme__chat"];
+/// The spellings of `acme/chat` a pool can pin: an alias, an alias with a
+/// profile, another case, the double-underscore form and a bundle spec.
+const HIDDEN_SPELLINGS: [&str; 5] = [
+    "friendly-chat",
+    "friendly-chat:fast",
+    "ACME/CHAT",
+    "acme__chat",
+    "somebundle:/acme/chat",
+];
 
-/// A gateway with the alias `friendly-chat` for `acme/chat` and the pool
-/// `eval`, which pins `acme/local` and each spelling of `acme/chat`.
-async fn gateway(hides_chat: bool) -> TestGateway {
-    let mut gateway = TestGateway::new(&[LOCAL_ENCODE_MODEL, HYBRID_GENERATE_MODEL]).await;
+/// A gateway that registers `models`, with the alias `friendly-chat` for
+/// `acme/chat`, and the pool `eval`, which pins `pins`.
+async fn gateway_pinning(models: &[&str], hides_chat: bool, pins: &[&str]) -> TestGateway {
+    let mut gateway = TestGateway::new(models).await;
     gateway.add_model_alias("friendly-chat", "acme/chat");
     if hides_chat {
         gateway.install_policy(Arc::new(HidesChat));
     }
-    let pins = std::iter::once("acme/local")
-        .chain(HIDDEN_SPELLINGS)
-        .map(str::to_string)
-        .collect();
+    let pins = pins.iter().map(|pin| pin.to_string()).collect();
     gateway
         .state
         .pool_manager
@@ -49,6 +52,20 @@ async fn gateway(hides_chat: bool) -> TestGateway {
         .await
         .expect("pool");
     gateway
+}
+
+/// A gateway with both models, whose pool `eval` pins `acme/local` and each
+/// spelling of `acme/chat`.
+async fn gateway(hides_chat: bool) -> TestGateway {
+    let pins: Vec<&str> = std::iter::once("acme/local")
+        .chain(HIDDEN_SPELLINGS)
+        .collect();
+    gateway_pinning(
+        &[LOCAL_ENCODE_MODEL, HYBRID_GENERATE_MODEL],
+        hides_chat,
+        &pins,
+    )
+    .await
 }
 
 fn get(uri: &str) -> Request {
@@ -103,4 +120,29 @@ async fn without_a_policy_each_pin_is_named_as_written() {
     every.extend(HIDDEN_SPELLINGS);
     assert_eq!(listed, json!(every));
     assert_eq!(detail, json!(every));
+}
+
+/// A pin that resolves to no registered model is left out under a policy,
+/// whatever its text names, rather than judged as written.
+#[tokio::test]
+async fn a_pin_that_resolves_to_no_model_is_left_out() {
+    let pins = ["acme/local", "acme/chat:typo", "acme/local:typo"];
+    let gateway = gateway_pinning(&[LOCAL_ENCODE_MODEL, HYBRID_GENERATE_MODEL], true, &pins).await;
+    let (listed, detail) = pinned(&gateway).await;
+    assert_eq!(listed, json!(["acme/local"]));
+    assert_eq!(detail, json!(["acme/local"]));
+}
+
+/// Before the registry holds any model, a policy leaves every pin out. With
+/// no policy, each pin is named as written.
+#[tokio::test]
+async fn before_the_registry_loads_every_pin_is_left_out_under_a_policy() {
+    let pins = ["acme/local", "acme/chat"];
+    // A pool with no pin to name leaves `pinned_models` out of its spec.
+    let (listed, detail) = pinned(&gateway_pinning(&[], true, &pins).await).await;
+    assert_eq!(listed, Value::Null);
+    assert_eq!(detail, Value::Null);
+    let (listed, detail) = pinned(&gateway_pinning(&[], false, &pins).await).await;
+    assert_eq!(listed, json!(pins));
+    assert_eq!(detail, json!(pins));
 }
