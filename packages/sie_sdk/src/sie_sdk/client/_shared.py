@@ -1669,7 +1669,7 @@ def admission_retry_delay(
 
     Retry timing mirrors :func:`provisioning_retry_delay`: the server-supplied
     ``Retry-After`` is honored verbatim, and only the SDK's own fallback default
-    is jittered. Give-up mirrors :func:`_handle_oom_retry`: when the budget is
+    is jittered. Give-up mirrors ``next_oom_retry_delay``: when the budget is
     spent OR the next wait would consume the rest of it (leaving no room for the
     retried request to run), the typed root cause is surfaced NOW instead of
     sleeping the budget away and letting the outer loop's ``remaining <= 0``

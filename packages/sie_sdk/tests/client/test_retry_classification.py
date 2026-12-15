@@ -1003,3 +1003,110 @@ async def test_async_idempotent_ladder_rungs(
             error = raised
         retries = client.last_retry_count
     _assert_rung(rung, stub, budget_clock, retries, error)
+
+
+# Every response rung of the buffered generate ladder. Generation is not
+# idempotent, so a 504 is terminal and a model-loading wait that would end the
+# budget raises at once.
+_GENERATE_RUNGS: dict[str, _Rung] = {
+    "provisioning_then_success": _Rung((_coded(503, "PROVISIONING", "7"), None), None, 2, 7.0, 1),
+    "provisioning_without_waiting": _Rung(
+        (_coded(503, "PROVISIONING", "7"),), ProvisioningError, 1, 0.0, 0, (("wait_for_capacity", False),)
+    ),
+    "provisioning_wait_ends_budget": _Rung((_coded(503, "PROVISIONING", "300"),), ProvisioningError, 2, 60.0, 1),
+    "model_loading_then_success": _Rung((_coded(503, "MODEL_LOADING", "3"), None), None, 2, 3.0, 1),
+    "model_loading_default_wait": _Rung((_coded(503, "MODEL_LOADING"), None), None, 2, 5.0, 1),
+    "model_loading_without_waiting": _Rung(
+        (_coded(503, "MODEL_LOADING", "3"), None), None, 2, 3.0, 1, (("wait_for_capacity", False),)
+    ),
+    "model_loading_wait_ends_budget": _Rung((_coded(503, "MODEL_LOADING", "300"),), ModelLoadingError, 1, 0.0, 0),
+    "lora_loading_is_terminal": _Rung((_coded(503, "LORA_LOADING", "2"),), ServerError, 1, 0.0, 0),
+    "resource_exhausted_then_success": _Rung((_coded(503, "RESOURCE_EXHAUSTED", "2"), None), None, 2, 2.0, 1),
+    "resource_exhausted_retries_spent": _Rung(
+        (_coded(503, "RESOURCE_EXHAUSTED", "2"),), ResourceExhaustedError, 2, 2.0, 1, (("max_oom_retries", 1),)
+    ),
+    "resource_exhausted_wait_ends_budget": _Rung(
+        (_coded(503, "RESOURCE_EXHAUSTED", "90"),), ResourceExhaustedError, 1, 0.0, 0, (("provision_timeout_s", 20.0),)
+    ),
+    "rate_limit_then_success": _Rung((_coded(429, "RATE_LIMIT", "4"), None), None, 2, 4.0, 1),
+    "rate_limit_wait_ends_budget": _Rung((_coded(429, "RATE_LIMIT", "90"),), RateLimitError, 1, 0.0, 0),
+    "queue_full_then_success": _Rung((_coded(503, "QUEUE_FULL", "5"), None), None, 2, 5.0, 1),
+    "gateway_timeout_is_terminal": _Rung((_coded(504, "GATEWAY_TIMEOUT", "5"),), ServerError, 1, 0.0, 0),
+    "model_load_failed": _Rung((_fixture_case("model_load_failed"),), ModelLoadFailedError, 1, 0.0, 0),
+    "internal_error": _Rung((_fixture_case("internal_error"),), ServerError, 1, 0.0, 0),
+    "input_too_long": _Rung((_fixture_case("input_too_long"),), InputTooLongError, 1, 0.0, 0),
+    "budget_spent_before_send": _Rung((None,), ProvisioningError, 0, 0.0, 0, (("provision_timeout_s", 0.0),)),
+}
+
+
+@pytest.mark.parametrize("name", list(_GENERATE_RUNGS))
+def test_sync_generate_ladder_rungs(stub: _StubServer, budget_clock: _BudgetClock, name: str) -> None:
+    rung = _GENERATE_RUNGS[name]
+    stub.replies = _rung_replies(rung, "generate")
+    kwargs = {"provision_timeout_s": _LADDER_BUDGET_S, **dict(rung.kwargs)}
+    client = SIEClient(stub.url)
+    error: BaseException | None = None
+    try:
+        _call_sync(client, "generate", **kwargs)
+    except SIEError as raised:
+        error = raised
+    finally:
+        client.close()
+    _assert_rung(rung, stub, budget_clock, client.last_retry_count, error)
+
+
+@pytest.mark.parametrize("name", list(_GENERATE_RUNGS))
+async def test_async_generate_ladder_rungs(stub: _StubServer, budget_clock: _BudgetClock, name: str) -> None:
+    rung = _GENERATE_RUNGS[name]
+    stub.replies = _rung_replies(rung, "generate")
+    kwargs = {"provision_timeout_s": _LADDER_BUDGET_S, **dict(rung.kwargs)}
+    error: BaseException | None = None
+    async with SIEAsyncClient(stub.url) as client:
+        try:
+            await _call_async(client, "generate", **kwargs)
+        except SIEError as raised:
+            error = raised
+        retries = client.last_retry_count
+    _assert_rung(rung, stub, budget_clock, retries, error)
+
+
+# The messages that say why generate stopped, for the rungs that share an
+# error type with another stop.
+_GENERATE_MESSAGES: dict[str, tuple[tuple[_Reply, ...], type[SIEError], str]] = {
+    "gateway_timeout": (
+        (_coded(504, "GATEWAY_TIMEOUT", "5"),),
+        ServerError,
+        "Not retried because generation is non-idempotent",
+    ),
+    "model_loading_after_capacity_wait": (
+        (_coded(503, "PROVISIONING", "300"), _coded(503, "MODEL_LOADING", "3")),
+        ModelLoadingError,
+        r"Model loading timeout after 60\.0s",
+    ),
+    "model_loading_wait_ends_budget": (
+        (_coded(503, "MODEL_LOADING", "300"),),
+        ModelLoadingError,
+        "would exceed the provision timeout",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", list(_GENERATE_MESSAGES))
+def test_sync_generate_stop_messages(stub: _StubServer, budget_clock: _BudgetClock, name: str) -> None:
+    replies, raises, match = _GENERATE_MESSAGES[name]
+    stub.replies = list(replies)
+    client = SIEClient(stub.url)
+    try:
+        with pytest.raises(raises, match=match):
+            _call_sync(client, "generate", provision_timeout_s=_LADDER_BUDGET_S)
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("name", list(_GENERATE_MESSAGES))
+async def test_async_generate_stop_messages(stub: _StubServer, budget_clock: _BudgetClock, name: str) -> None:
+    replies, raises, match = _GENERATE_MESSAGES[name]
+    stub.replies = list(replies)
+    async with SIEAsyncClient(stub.url) as client:
+        with pytest.raises(raises, match=match):
+            await _call_async(client, "generate", provision_timeout_s=_LADDER_BUDGET_S)
