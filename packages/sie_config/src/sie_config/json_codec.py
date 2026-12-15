@@ -175,15 +175,15 @@ def _step_text(step: object) -> str:
 
 def _render(steps: list[tuple[object, bool]], *, key_hit: bool = False) -> str:
     """The dotted path of ``steps``, each a key or an index, built only on a hit."""
-    path = ""
+    parts: list[str] = []
     for position, (step, is_index) in enumerate(steps):
         if is_index:
-            path = f"{path}[{step}]"
+            parts.append(f"[{step}]")
             continue
         last_key = key_hit and position == len(steps) - 1
         text = repr(step) if last_key and not isinstance(step, str) else _step_text(step)
-        path = f"{path}.{text}" if path else text
-    return path or "<root>"
+        parts.append(f".{text}" if parts else text)
+    return "".join(parts) or "<root>"
 
 
 def _first_path(
