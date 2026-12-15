@@ -170,6 +170,8 @@ class ModelLoadingError(SIEError):
         model: The model that was requested.
         request: Request metadata of the last refusal, when it carried any
             (see :class:`ProvisioningError`).
+        retry_after: The server's ``Retry-After`` hint, in seconds, when the
+            error is raised without waiting. ``None`` otherwise.
     """
 
     def __init__(
@@ -178,10 +180,12 @@ class ModelLoadingError(SIEError):
         *,
         model: str | None = None,
         request: RequestMetadata | None = None,
+        retry_after: float | None = None,
     ) -> None:
         super().__init__(message)
         self.model = model
         self.request = request
+        self.retry_after = retry_after
 
 
 class ModelLoadFailedError(ServerError):

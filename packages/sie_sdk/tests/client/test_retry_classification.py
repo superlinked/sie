@@ -1514,6 +1514,27 @@ _NOT_WAITING = "not waiting because wait_for_capacity is False"
 
 
 @pytest.mark.parametrize("operation", _CAPACITY_OPERATIONS)
+def test_sync_model_loading_without_waiting_carries_the_retry_hint(
+    stub: _StubServer, budget_clock: _BudgetClock, operation: str
+) -> None:
+    stub.replies = [_coded(503, "MODEL_LOADING", "3")]
+    with SIEClient(stub.url) as client, pytest.raises(ModelLoadingError) as raised:
+        _call_sync(client, operation, wait_for_capacity=False, provision_timeout_s=_LADDER_BUDGET_S)
+    assert raised.value.retry_after == 3.0
+
+
+@pytest.mark.parametrize("operation", _CAPACITY_OPERATIONS)
+async def test_async_model_loading_without_waiting_carries_the_retry_hint(
+    stub: _StubServer, budget_clock: _BudgetClock, operation: str
+) -> None:
+    stub.replies = [_coded(503, "MODEL_LOADING", "3")]
+    async with SIEAsyncClient(stub.url) as client:
+        with pytest.raises(ModelLoadingError) as raised:
+            await _call_async(client, operation, wait_for_capacity=False, provision_timeout_s=_LADDER_BUDGET_S)
+    assert raised.value.retry_after == 3.0
+
+
+@pytest.mark.parametrize("operation", _CAPACITY_OPERATIONS)
 def test_sync_model_loading_without_waiting_says_why(
     stub: _StubServer, budget_clock: _BudgetClock, operation: str
 ) -> None:

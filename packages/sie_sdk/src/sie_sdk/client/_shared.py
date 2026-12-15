@@ -1052,7 +1052,9 @@ def capacity_retry_delay(delay: float, remaining: float) -> float | None:
 def model_loading_not_waited(response: _HttpResponse, *, model: str) -> ModelLoadingError:
     """The error for MODEL_LOADING when the caller passed ``wait_for_capacity=False``."""
     msg = f"Model '{safe_label(model)}' is loading; not waiting because wait_for_capacity is False"
-    return ModelLoadingError(msg, model=model, request=parse_request_metadata(response.headers))
+    return ModelLoadingError(
+        msg, model=model, request=parse_request_metadata(response.headers), retry_after=get_retry_after(response)
+    )
 
 
 def compute_oom_backoff(
