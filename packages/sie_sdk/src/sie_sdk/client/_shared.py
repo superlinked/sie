@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import errno
+import json
 import logging
 import math
 import os
@@ -808,6 +809,7 @@ from .errors import (
     RequestError,
     ResourceExhaustedError,
     ServerError,
+    SIEConnectionError,
     SpendLimitError,
 )
 
@@ -1857,6 +1859,22 @@ def parse_json_reply(response: _HttpResponse, *, owner: str) -> Any:
         msg = f"Malformed {owner} JSON response ({_terminal_response_diagnostic(response)})"
         raise RequestError(msg, status_code=response.status_code, request=parse_request_metadata(response.headers))
     return data
+
+
+def watch_message_data(message: str | bytes, base_url: str, websocket_url: str) -> Any:
+    """A ``watch()`` message decoded as UTF-8 JSON.
+
+    A message that is not UTF-8, not JSON or nested too deeply to decode
+    raises :class:`SIEConnectionError`. The decoder's error, which can hold
+    the message, is neither chained nor kept as the context.
+    """
+    try:
+        return json.loads(message.decode("utf-8") if isinstance(message, bytes) else message)
+    except (ValueError, RecursionError) as e:
+        failure = e
+    raise SIEConnectionError(
+        transport_failure_message(failure, "GET", base_url, websocket_url, summary="WebSocket error")
+    )
 
 
 def parse_terminal_msgpack_object(response: _HttpResponse, *, owner: str) -> dict[str, Any]:

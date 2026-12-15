@@ -1529,17 +1529,19 @@ def test_sync_stream_chunk_nested_too_deeply_raises_request_error(recorder: _Rec
     recorder.replies = [_DEEP_SSE]
     with (
         SIEClient(recorder.origin) as client,
-        pytest.raises(RequestError, match=r"Malformed SSE chunk from server \(RecursionError\)"),
+        pytest.raises(RequestError, match=r"Malformed SSE chunk from server \(RecursionError\)") as raised,
     ):
         list(client.stream_generate("m", "hi", max_new_tokens=4))
+    _assert_without_chain(raised)
 
 
 async def test_async_stream_chunk_nested_too_deeply_raises_request_error(recorder: _Recorder) -> None:
     recorder.replies = [_DEEP_SSE]
     async with SIEAsyncClient(recorder.origin) as client:
-        with pytest.raises(RequestError, match=r"Malformed SSE chunk from server \(RecursionError\)"):
+        with pytest.raises(RequestError, match=r"Malformed SSE chunk from server \(RecursionError\)") as raised:
             async for _ in client.stream_generate("m", "hi", max_new_tokens=4):
                 pass
+    _assert_without_chain(raised)
 
 
 # An error in the first streamed event is raised through the same handling
@@ -1609,14 +1611,60 @@ async def test_async_first_event_error_with_a_lone_surrogate_is_typed(recorder: 
     _assert_surrogate_removed(raised.value)
 
 
+# A chunk that is not JSON raises RequestError too. The decoder's error holds
+# the chunk, so it is neither the cause nor the context.
+_NOT_JSON_SSE = (200, b"data: {not json, fake-body-marker\n\n", {"Content-Type": "text/event-stream"})
+
+
+def _assert_without_chain(raised: pytest.ExceptionInfo[Any]) -> None:
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    assert "fake-body-marker" not in "".join(traceback.format_exception(raised.value))
+
+
+def test_sync_stream_chunk_that_is_not_json_raises_request_error(recorder: _Recorder) -> None:
+    recorder.replies = [_NOT_JSON_SSE]
+    with (
+        SIEClient(recorder.origin) as client,
+        pytest.raises(RequestError, match=r"Malformed SSE chunk from server \(JSONDecodeError at char 1\)") as raised,
+    ):
+        list(client.stream_generate("m", "hi", max_new_tokens=4))
+    _assert_without_chain(raised)
+
+
+async def test_async_stream_chunk_that_is_not_json_raises_request_error(recorder: _Recorder) -> None:
+    recorder.replies = [_NOT_JSON_SSE]
+    async with SIEAsyncClient(recorder.origin) as client:
+        with pytest.raises(
+            RequestError, match=r"Malformed SSE chunk from server \(JSONDecodeError at char 1\)"
+        ) as raised:
+            async for _ in client.stream_generate("m", "hi", max_new_tokens=4):
+                pass
+    _assert_without_chain(raised)
+
+
+# A watch() message nested too deeply to decode, not JSON, or not UTF-8
+# raises SIEConnectionError. The decoder's error holds the message, so it is
+# neither the cause nor the context.
+@pytest.mark.parametrize(
+    "message",
+    [
+        _DEEP_JSON.decode(),
+        "{not json, fake-body-marker",
+        b"fake-body-marker \xff",
+    ],
+    ids=["nested_too_deeply", "not_json", "not_utf8"],
+)
 @pytest.mark.parametrize("synchronous", [False, True])
-async def test_watch_message_nested_too_deeply_raises_connection_error(synchronous: bool) -> None:
+async def test_watch_message_that_cannot_be_decoded_raises_connection_error(
+    synchronous: bool, message: str | bytes
+) -> None:
     async def handler(connection: Any) -> None:
-        await connection.send(_DEEP_JSON.decode())
+        await connection.send(message)
 
     async with serve(handler, "127.0.0.1", 0) as server:
         url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
-        with pytest.raises(SIEConnectionError, match="WebSocket error"):
+        with pytest.raises(SIEConnectionError, match="WebSocket error") as raised:
             if synchronous:
 
                 def consume() -> list[object]:
@@ -1628,6 +1676,7 @@ async def test_watch_message_nested_too_deeply_raises_connection_error(synchrono
                 async with SIEAsyncClient(url) as client:
                     async for _ in client.watch(mode="worker"):
                         pass
+    _assert_without_chain(raised)
 
 
 # A configured http_client cannot reach a base URL with userinfo: its own
