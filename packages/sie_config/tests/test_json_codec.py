@@ -1021,7 +1021,10 @@ def test_write_refuses_a_merge_chain_before_it_grows(tmp_path: Path, method: str
             response = client.put("/v1/configs/models/org/model", content=body)
 
     assert response.status_code == 422, response.text
-    assert "'<<' merges copy more than 4194304 keys" in response.json()["detail"]["details"][0]["message"]
+    assert (
+        "'<<' merges make mappings hold more than 4194304 keys while loading"
+        in response.json()["detail"]["details"][0]["message"]
+    )
     store = client.app.state.config_store
     assert store.list_models() == []
     assert store.read_aliases() == {}
@@ -1121,6 +1124,41 @@ def test_write_answers_400_for_yaml_nested_too_deeply_to_load(tmp_path: Path, me
 
     assert response.status_code == 400, response.text
     assert response.json()["detail"] == {"error": "parse_error", "message": "Invalid YAML: nested too deeply to load"}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "outer: &a {<<: [&b {<<: *a}, {k: 1}]}\ninner: *b",
+        "b: &b {k: 1}\nx: &a {<<: *a, <<: *b}",
+        "b: &b {k: 1}\nx: &a {<<: *b, <<: *a}",
+        "x: &a {<<: &b {<<: *a}}\ny: *b",
+        "a: &a {k: 1, j: 1}\nb: &b {k: 2}\nc: {<<: [*b, *a], j: 3}",
+        "a: &a {k: 1}\nb: &b {<<: *a, j: 2}\nc: {<<: *b, i: 3}\nd: *b",
+    ],
+    ids=[
+        "merge_source_merging_its_merger",
+        "self_merge_before_another",
+        "self_merge_after_another",
+        "mutual",
+        "list_precedence",
+        "chain",
+    ],
+)
+def test_the_request_loader_merges_as_safe_load_does(text: str) -> None:
+    assert config_api._load_request_yaml(text) == yaml.safe_load(text)
+
+
+def test_the_request_loader_counts_a_mapping_merging_itself_many_times() -> None:
+    # 2,100 keys merged 2,100 times: 4.41 million copies, for a two-key mapping on each side.
+    keys = ", ".join(f"k{i}: 1" for i in range(2_100))
+    text = f"a: &a {{{keys}, <<: [" + ", ".join(["*a"] * 2_100) + "]}"
+
+    with pytest.raises(HTTPException) as refusal:
+        config_api._load_request_yaml(text)
+
+    assert refusal.value.status_code == 422
+    assert "'<<' merges make mappings hold more than 4194304 keys" in str(refusal.value.detail)
 
 
 @pytest.mark.parametrize(

@@ -80,7 +80,6 @@ _MAX_CONFIG_DEPTH = 64
 # The longest integer from -(2**63) to 2**64 - 1 without leading zeros or
 # underscores: a sign, ``0b`` and 64 binary digits.
 _MAX_INT_TEXT = 67
-_MERGE_TAG = "tag:yaml.org,2002:merge"
 _MAX_ALIASES = 1024
 
 # In-memory idempotency cache: maps Idempotency-Key -> (status_code, response_body, payload_hash).
@@ -495,9 +494,13 @@ class _RequestLoader(yaml.SafeLoader):
     PyYAML builds a ``<<`` merge by copying every key of each merged mapping
     into the mapping that merges it, so a mapping that merges ten aliases of
     the one before holds ten copies of its keys, and a chain of them grows
-    tenfold per level inside ``safe_load``. The keys a merge copies are counted
-    before they are copied, and a document whose merges copy more than
-    ``_MAX_EXPANDED_CONFIG_SIZE`` keys is refused. An integer longer than
+    tenfold per level inside ``safe_load``. PyYAML flattens each merge source
+    before the mapping that merges it copies its keys, so counting the keys of
+    every flattened mapping as its flatten returns counts each copy before it
+    is made. A document whose mappings hold more than
+    ``_MAX_EXPANDED_CONFIG_SIZE`` keys while it loads is refused. Merges run in
+    PyYAML's own order, so a document within the cap loads as ``safe_load``
+    loads it. An integer longer than
     ``_MAX_INT_TEXT`` cannot be in range and is refused before it is converted:
     a base-60 integer converts in time quadratic in its length, and a decimal
     one past 4,300 digits raises ValueError.
@@ -505,33 +508,15 @@ class _RequestLoader(yaml.SafeLoader):
 
     def __init__(self, stream: str) -> None:
         super().__init__(stream)
-        self._merged_keys = 0
-        self._flattening: set[int] = set()
+        self._held_keys = 0
 
     def flatten_mapping(self, node: yaml.MappingNode) -> None:
-        # A mapping that merges itself, directly or through another, is met
-        # again while it is being flattened. PyYAML has removed its ``<<`` by
-        # then and finds nothing more to merge, so skipping it loads the same.
-        if id(node) in self._flattening:
-            return
-        self._flattening.add(id(node))
-        try:
-            merging = 0
-            for key_node, value_node in node.value:
-                if key_node.tag != _MERGE_TAG:
-                    continue
-                merged = value_node.value if isinstance(value_node, yaml.SequenceNode) else [value_node]
-                for subnode in merged:
-                    if not isinstance(subnode, yaml.MappingNode):
-                        continue
-                    self.flatten_mapping(subnode)
-                    merging += len(subnode.value)
-                    if self._merged_keys + merging > _MAX_EXPANDED_CONFIG_SIZE:
-                        raise _yaml_refusal(subnode, f"'<<' merges copy more than {_MAX_EXPANDED_CONFIG_SIZE} keys")
-            self._merged_keys += merging
-            super().flatten_mapping(node)
-        finally:
-            self._flattening.discard(id(node))
+        super().flatten_mapping(node)
+        self._held_keys += len(node.value)
+        if self._held_keys > _MAX_EXPANDED_CONFIG_SIZE:
+            raise _yaml_refusal(
+                node, f"'<<' merges make mappings hold more than {_MAX_EXPANDED_CONFIG_SIZE} keys while loading"
+            )
 
     def construct_yaml_int(self, node: yaml.ScalarNode) -> int:
         if len(node.value.replace("_", "")) > _MAX_INT_TEXT:
