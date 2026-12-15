@@ -1,5 +1,5 @@
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::{Path, Request, State};
+use axum::http::{Extensions, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use serde::Deserialize;
@@ -10,10 +10,12 @@ use tracing::info;
 use utoipa::ToSchema;
 
 use crate::handlers::model_suggestions::shown_model;
+use crate::handlers::proxy::resolve_model_spec_with_aliases;
 use crate::http_error::{code as err_code, json_detail};
 use crate::server::AppState;
 use crate::state::model_registry::ModelRegistry;
 use crate::state::pool_manager::{PoolLimitError, DEFAULT_POOL_NAME};
+use crate::types::pool::Pool;
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreatePoolRequest {
@@ -206,9 +208,46 @@ fn create_pool_error_response(
     tag = "pools",
     responses((status = 200, description = "Pools visible to this gateway replica", body = crate::openapi::PoolListResponse))
 )]
-pub async fn list_pools(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let pools = state.pool_manager.list_pools().await;
+pub async fn list_pools(State(state): State<Arc<AppState>>, req: Request) -> impl IntoResponse {
+    let aliases = state.model_aliases();
+    let pools: Vec<Pool> = state
+        .pool_manager
+        .list_pools()
+        .await
+        .into_iter()
+        .map(|pool| pool_for_caller(&state, &aliases, pool, req.extensions()))
+        .collect();
     (StatusCode::OK, Json(json!({"pools": pools})))
+}
+
+/// `pool` as the caller in `ext` may see it: its pinned models are only those
+/// the deployment's access policy lets the caller see, as `/v1/models` lists
+/// them. Unchanged when the deployment installs no access policy.
+///
+/// A static pool's pins are stored as written, so a pin can be an alias or
+/// another spelling of a model id. The policy judges each pin as the id it
+/// resolves to with `aliases` and the registry, as the inference routes
+/// resolve a model. A pin that resolves to no registered model is left out,
+/// so a pin is hidden while the registry loads.
+fn pool_for_caller(
+    state: &AppState,
+    aliases: &HashMap<String, String>,
+    mut pool: Pool,
+    ext: &Extensions,
+) -> Pool {
+    if let Some(policy) = state.model_access_policy.as_ref() {
+        let registry = &state.model_registry;
+        pool.spec.pinned_models.retain(|pin| {
+            let resolved = resolve_model_spec_with_aliases(aliases, pin, |model| {
+                registry.resolve_canonical_model_name(model)
+            });
+            registry
+                .resolve_canonical_model_name(&resolved.model)
+                .is_some()
+                && policy.visible(&resolved.model, ext)
+        });
+    }
+    pool
 }
 
 #[utoipa::path(
@@ -224,9 +263,13 @@ pub async fn list_pools(State(state): State<Arc<AppState>>) -> impl IntoResponse
 pub async fn get_pool(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
+    req: Request,
 ) -> impl IntoResponse {
     match state.pool_manager.get_pool(&name).await {
-        Some(pool) => (StatusCode::OK, Json(json!(pool))).into_response(),
+        Some(pool) => {
+            let pool = pool_for_caller(&state, &state.model_aliases(), pool, req.extensions());
+            (StatusCode::OK, Json(json!(pool))).into_response()
+        }
         None => (
             StatusCode::NOT_FOUND,
             Json(json_detail(
@@ -536,3 +579,10 @@ mod tests {
 
 #[cfg(test)]
 mod echo_tests;
+
+#[cfg(test)]
+mod identity_tests;
+#[cfg(test)]
+mod pin_spelling_tests;
+#[cfg(test)]
+mod visibility_tests;

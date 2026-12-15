@@ -21,7 +21,12 @@ async fn json_body(response: Response) -> (StatusCode, Value) {
 async fn model_config(id: &str) -> (StatusCode, Value) {
     let gateway = gateway().await;
     json_body(
-        get_model_config_or_status(State(Arc::clone(&gateway.state)), Path(id.to_string())).await,
+        get_model_config_or_status(
+            State(Arc::clone(&gateway.state)),
+            Path(id.to_string()),
+            Request::default(),
+        )
+        .await,
     )
     .await
 }
@@ -45,9 +50,13 @@ async fn resolve(model: &str, bundle: Option<&str>) -> (StatusCode, Value) {
         bundle: bundle.map(str::to_string),
     };
     json_body(
-        resolve_config(State(Arc::clone(&gateway.state)), Json(request))
-            .await
-            .into_response(),
+        resolve_config(
+            State(Arc::clone(&gateway.state)),
+            Uri::from_static("/v1/configs/resolve"),
+            Json(request),
+        )
+        .await
+        .into_response(),
     )
     .await
 }

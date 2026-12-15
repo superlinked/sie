@@ -16,12 +16,17 @@
 //!
 //! All handlers below are pure in-memory reads — the gateway does not own a
 //! persistent config store.
+//!
+//! The model reads answer a caller only about the models the deployment's
+//! access policy lets that caller see, as `/v1/models` does: a hidden model is
+//! left out of the list and reads as a missing one. The admin-only resolve is
+//! not filtered, because its callers are operators.
 
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::{Path, Request, State};
+use axum::http::{Extensions, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -34,8 +39,10 @@ use crate::handlers::proxy::{
 };
 
 use crate::http_error::{code as err_code, json_detail, json_detail_merge};
+use crate::middleware::auth::skips_authentication;
 use crate::server::AppState;
 use crate::state::model_registry::{ModelNotFoundError, ResolveError};
+use crate::types::model::ModelEntry;
 
 fn yaml_response<T: Serialize>(status: StatusCode, value: &T) -> Response {
     let body = match serde_saphyr::to_string(value) {
@@ -66,11 +73,16 @@ fn yaml_response<T: Serialize>(status: StatusCode, value: &T) -> Response {
     tag = "config",
     responses((status = 200, description = "Model configs visible to this gateway replica", body = crate::openapi::ConfigModelsResponse))
 )]
-pub async fn get_model_configs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+pub async fn get_model_configs(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+) -> impl IntoResponse {
+    let ext = req.extensions();
     let models: Vec<serde_json::Value> = state
         .model_registry
         .list_models()
         .into_iter()
+        .filter(|model_name| caller_sees(&state, model_name, ext))
         .map(|model_name| {
             let profiles = state.model_registry.get_model_profile_names(&model_name);
             json!({
@@ -121,19 +133,38 @@ pub async fn get_model_configs(State(state): State<Arc<AppState>>) -> impl IntoR
 pub async fn get_model_config_or_status(
     State(state): State<Arc<AppState>>,
     Path(raw): Path<String>,
+    req: Request,
 ) -> Response {
+    let ext = req.extensions();
     if let Some(stripped) = raw.strip_suffix("/status") {
-        if state.model_registry.get_model_info(stripped).is_some() {
-            return model_status_response(state.as_ref(), stripped).await;
+        if let Some(model_info) = visible_model_info(state.as_ref(), stripped, ext) {
+            return model_status_response(state.as_ref(), &model_info).await;
         }
-        // `stripped` is not a model — fall through to treat the full
-        // path (with the `/status` suffix) as a potential model id.
+        // `stripped` is not a model this caller may see — fall through to
+        // treat the full path (with the `/status` suffix) as a potential
+        // model id, exactly as for a missing model.
     }
-    model_config_response(state.as_ref(), &raw)
+    model_config_response(state.as_ref(), &raw, ext)
 }
 
-fn model_config_response(state: &AppState, id: &str) -> Response {
-    let Some(model_info) = state.model_registry.get_model_info(id) else {
+/// Whether the caller in `ext` may see `model_name`, a registry name. Always
+/// true when the deployment installs no access policy.
+fn caller_sees(state: &AppState, model_name: &str, ext: &Extensions) -> bool {
+    state
+        .model_access_policy
+        .as_ref()
+        .is_none_or(|policy| policy.visible(model_name, ext))
+}
+
+/// The registry entry for `id`, or `None` when the registry holds none or the
+/// caller in `ext` may not see it, so a hidden model reads as a missing one.
+fn visible_model_info(state: &AppState, id: &str, ext: &Extensions) -> Option<ModelEntry> {
+    let model_info = state.model_registry.get_model_info(id)?;
+    caller_sees(state, &model_info.name, ext).then_some(model_info)
+}
+
+fn model_config_response(state: &AppState, id: &str, ext: &Extensions) -> Response {
+    let Some(model_info) = visible_model_info(state, id, ext) else {
         return (
             StatusCode::NOT_FOUND,
             Json(json_detail(
@@ -165,19 +196,8 @@ fn model_config_response(state: &AppState, id: &str) -> Response {
 /// owns persistence and fan-out, not the worker registry. Keeping this here
 /// preserves the split — `sie-config` is "is it persisted?", the gateway is
 /// "is it live on this replica?".
-async fn model_status_response(state: &AppState, id: &str) -> Response {
-    let Some(model_info) = state.model_registry.get_model_info(id) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json_detail(
-                err_code::MODEL_NOT_FOUND,
-                format!("Model '{}' not found", id),
-            )),
-        )
-            .into_response();
-    };
-
-    let status = compute_model_status(state, &model_info).await;
+async fn model_status_response(state: &AppState, model_info: &ModelEntry) -> Response {
+    let status = compute_model_status(state, model_info).await;
     (StatusCode::OK, Json(status)).into_response()
 }
 
@@ -374,6 +394,7 @@ pub struct ResolveRequest {
 )]
 pub async fn resolve_config(
     State(state): State<Arc<AppState>>,
+    uri: Uri,
     Json(req): Json<ResolveRequest>,
 ) -> impl IntoResponse {
     // Apply the same job/friendly-alias expansion the inference path uses
@@ -384,7 +405,24 @@ pub async fn resolve_config(
     let resolved = resolve_model_spec_with_aliases(&state.model_aliases(), &req.model, |m| {
         state.model_registry.resolve_canonical_model_name(m)
     });
-    let outcome = if alias_lora_is_declared(&state, &resolved) {
+    // The admin token sees every model. A request the gateway let through
+    // without authenticating it is judged as an anonymous caller, and a model
+    // hidden from that caller resolves as an id the registry does not hold.
+    let hidden = skips_authentication(&state.config, uri.path())
+        && state
+            .model_access_policy
+            .as_ref()
+            .is_some_and(|policy| !policy.visible(&resolved.model, &Extensions::new()));
+    let resolved = if hidden {
+        resolve_model_spec_with_aliases(&state.model_aliases(), &req.model, |_| None)
+    } else {
+        resolved
+    };
+    let outcome = if hidden {
+        Err(ResolveError::ModelNotFound(ModelNotFoundError {
+            model: resolved.model.clone(),
+        }))
+    } else if alias_lora_is_declared(&state, &resolved) {
         let bundle_override = if resolved.bundle.is_empty() {
             req.bundle.as_deref()
         } else {
@@ -1364,3 +1402,12 @@ mod tests {
 
 #[cfg(test)]
 mod echo_tests;
+
+#[cfg(test)]
+mod visibility_tests;
+
+#[cfg(test)]
+mod resolve_visibility_tests;
+
+#[cfg(test)]
+mod identity_tests;

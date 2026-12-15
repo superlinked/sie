@@ -142,9 +142,7 @@ where
                 return inner.call(req).await;
             }
 
-            if config.auth_exempt_operational
-                && (EXEMPT_OPERATIONAL_PATHS.contains(&path) || path.starts_with("/ws/"))
-            {
+            if is_exempt_operational(&config, path) {
                 return inner.call(req).await;
             }
 
@@ -238,6 +236,21 @@ fn record_admission_rejection(req: &Request<Body>, outcome: AdmissionOutcome) {
     if let Some(slot) = req.extensions().get::<AdmissionOutcomeSlot>() {
         slot.set(outcome);
     }
+}
+
+/// Whether `SIE_AUTH_EXEMPT_OPERATIONAL` exempts `path` from authentication:
+/// the status page, rich `/health` and the `/ws/*` feeds.
+fn is_exempt_operational(config: &Config, path: &str) -> bool {
+    config.auth_exempt_operational
+        && (EXEMPT_OPERATIONAL_PATHS.contains(&path) || path.starts_with("/ws/"))
+}
+
+/// Whether the middleware lets a request for `path` through without
+/// authenticating it, because authentication is off or the path is an
+/// exempt operational route. A handler that answers per caller must then
+/// answer as for an anonymous caller.
+pub(crate) fn skips_authentication(config: &Config, path: &str) -> bool {
+    !is_auth_enabled(&config.auth_mode) || is_exempt_operational(config, path)
 }
 
 /// Returns true when `auth_mode` should make the middleware enforce auth.
