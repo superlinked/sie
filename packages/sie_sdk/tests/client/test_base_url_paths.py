@@ -209,6 +209,8 @@ def _continuation(base: str, location: str) -> str | None:
         ("https://gateway.test/prefix", f"v1/result?{_TOKEN}=t", f"/v1/result?{_TOKEN}=t"),
         ("https://gateway.test/prefix/", f"/prefix/v1/result?{_TOKEN}=t", f"/v1/result?{_TOKEN}=t"),
         ("https://gateway.test/a/b", f"/a/b/v1/result?{_TOKEN}=t", f"/v1/result?{_TOKEN}=t"),
+        ("https://gateway.test", f"/?{_TOKEN}=t", f"/?{_TOKEN}=t"),
+        ("https://gateway.test/", f"https://gateway.test/?{_TOKEN}=t", f"/?{_TOKEN}=t"),
     ],
 )
 def test_continuation_path_is_relative_to_the_base_url(base: str, location: str, path: str) -> None:
@@ -245,6 +247,8 @@ def test_continuation_path_is_relative_to_the_base_url(base: str, location: str,
         f"/prefix//evil.test/v1/result?{_TOKEN}=t",
         f"/prefix/v1//result?{_TOKEN}=t",
         f"/prefix/v1/result/?{_TOKEN}=t",
+        f"/prefix/?{_TOKEN}=t",
+        f"/prefix?{_TOKEN}=t",
         f"/prefix/v1/re%20sult?{_TOKEN}=t",
         f"/prefix/%09../admin/v1/result?{_TOKEN}=t",
         f"/prefix/v1/%0A../result?{_TOKEN}=t",

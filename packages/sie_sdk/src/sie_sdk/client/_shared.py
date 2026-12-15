@@ -520,6 +520,7 @@ _CONTINUATION_PATH_CHARACTERS = frozenset(string.ascii_letters + string.digits +
 # The characters one quoting of a path leaves as they are, beyond letters,
 # digits and "_.-~": the other RFC 3986 path characters, "/" and "%".
 _QUOTED_PATH_SAFE = "!$&'()*+,;=:@/%"
+_PERCENT_ESCAPE = re.compile("%[0-9A-Fa-f]{2}")
 
 
 def _path_under_base_url(base_url: str, path: str) -> str | None:
@@ -535,14 +536,21 @@ def _path_under_base_url(base_url: str, path: str) -> str | None:
 
     Both the base URL's path and ``path`` are quoted once before the prefix
     match, so a literal ``/café`` and an encoded ``/caf%C3%A9`` match each
-    other. An existing escape is kept as it is, so a different prefix still
-    never matches.
+    other, and their escapes are compared in upper case, so ``/caf%c3%a9``
+    matches too. An existing escape is kept as it is, so a different prefix
+    still never matches. The returned path keeps ``path``'s own escapes.
+
+    Under a base URL without a path, the origin root ``/`` is accepted.
     """
-    prefix = quote(urlsplit(base_url).path.rstrip("/"), safe=_QUOTED_PATH_SAFE)
-    path = quote(path, safe=_QUOTED_PATH_SAFE)
-    if prefix and path != prefix and not path.startswith(f"{prefix}/"):
+    prefix = _upper_escapes(quote(urlsplit(base_url).path.rstrip("/"), safe=_QUOTED_PATH_SAFE))
+    quoted = quote(path, safe=_QUOTED_PATH_SAFE)
+    compared = _upper_escapes(quoted)
+    if prefix and compared != prefix and not compared.startswith(f"{prefix}/"):
         return None
-    relative = path[len(prefix) :]
+    # Upper-casing keeps every length, so this cuts ``quoted`` where ``compared`` matched.
+    relative = quoted[len(prefix) :]
+    if not prefix and relative == "/":
+        return relative
     decoded = unquote(relative)
     segments = decoded.split("/")[1:]
     if not segments or not all(segment.strip(".") for segment in segments):
@@ -550,6 +558,11 @@ def _path_under_base_url(base_url: str, path: str) -> str | None:
     if not set(decoded) <= _CONTINUATION_PATH_CHARACTERS:
         return None
     return relative
+
+
+def _upper_escapes(path: str) -> str:
+    """``path`` with each percent escape in upper case."""
+    return _PERCENT_ESCAPE.sub(lambda match: match.group(0).upper(), path)
 
 
 def websocket_matches_base_url_origin(base_url: str, websocket_url: str) -> bool:

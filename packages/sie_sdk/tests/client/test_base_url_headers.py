@@ -411,8 +411,9 @@ async def test_async_ref_off_the_base_url_path_is_fetched_without_edge_headers(r
 # A base URL path with a non-ASCII character may be written literally or
 # percent-encoded, and so may a Location or a ref. Both are the same path, so
 # each form matches the other. A different prefix still never matches.
-_CAFE_BASES = ["https://gateway.test/caf\u00e9", "https://gateway.test/caf%C3%A9"]
-_CAFE_PREFIXES = ["/caf\u00e9", "/caf%C3%A9"]
+# Percent escapes match in either case.
+_CAFE_BASES = ["https://gateway.test/caf\u00e9", "https://gateway.test/caf%C3%A9", "https://gateway.test/caf%c3%a9"]
+_CAFE_PREFIXES = ["/caf\u00e9", "/caf%C3%A9", "/caf%c3%a9"]
 _OTHER_CAFE_PREFIXES = ["/cafe", "/caf%C3%A8", "/caf\u00e9s", "/caf%25C3%25A9", "/caf%C3"]
 
 
