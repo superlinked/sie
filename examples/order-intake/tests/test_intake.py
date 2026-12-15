@@ -87,6 +87,9 @@ class ParsingTests(unittest.TestCase):
             "one sugar": (1, None),
             "1.5 litre doodh": (1.5, "l"),
             ".5 kg cheeni": (0.5, "kg"),  # a leading decimal point is part of the number, not 5 kg
+            "1,500 g cheeni": (1500, "g"),  # a thousands separator is part of the number
+            "1,00,000 g": (100000, "g"),  # so is Indian digit grouping
+            "2,5 kg cheeni": (None, "kg"),  # a comma that groups no thousands is no number this reads
             "item.5 kg": (None, None),  # digits right after a dot in a word start no quantity
             "Also some tomatoes": (None, None),
             "kal subah tak bhej do": (None, None),  # "do" is a number word only before a unit
@@ -101,6 +104,10 @@ class ParsingTests(unittest.TestCase):
         )
         self.assertEqual(intake.segments(HINDI_ENGLISH), expected.split("|"))
         self.assertEqual(intake.segments("- Toor dal 2 kg\n- Milk 1.5 L"), ["Toor dal 2 kg", "Milk 1.5 L"])
+        # A comma inside a number does not cut the segment; a comma between items does.
+        self.assertEqual(
+            intake.segments("1,500 g cheeni, 2 kg namak,3 kg atta"), ["1,500 g cheeni", "2 kg namak", "3 kg atta"]
+        )
 
 
 class PipelineTests(unittest.TestCase):
@@ -255,6 +262,16 @@ class ReviewFixTests(unittest.TestCase):
         )
         self.assertEqual(self.lines("2 பாஸ்மதி அரிசி", ("பாஸ்மதி அரிசி",)), [("RICE-BASMATI", 2, "kg", None)])
         self.assertEqual(self.lines("one sugar", ("sugar",)), [("SUGAR", 1, "kg", None)])
+        self.assertEqual(self.lines("1,500 g sugar", ("sugar",)), [("SUGAR", 1.5, "kg", None)])
+        client = FakeClient(products=("sugar",))
+        order = intake.intake(client, client, "text", "2,5 kg sugar", min_score=0.5)
+        self.assertEqual([line["review"] for line in order["lines"]], ["no quantity given"])
+        self.assertEqual(order["review"], ["'2,5 kg' in '2,5 kg sugar' is not a number this example reads"])
+        # Without a product span the segment gives no line, and the number is still reported.
+        order = intake.intake(FakeClient(), FakeClient(), "text", "2,5 kg sugar", min_score=0.5)
+        self.assertEqual(
+            (order["lines"], order["review"]), ([], ["'2,5 kg' in '2,5 kg sugar' is not a number this example reads"])
+        )
         # The word after a quantity that names the next product is not this product's unit.
         self.assertEqual(
             self.lines("sugar 2 onions 4 kg", ("sugar", "onions")),
