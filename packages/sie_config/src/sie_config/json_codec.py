@@ -260,11 +260,12 @@ def _own_size(item: object) -> int:
     return 1
 
 
-def _first_expansion_past(value: object, cap: int) -> str | None:
+def _first_expansion_past(value: object, cap: int, weigh: Callable[[object], int] = _own_size) -> str | None:
     """The path of the first container whose size, with every alias expanded, passes ``cap``.
 
-    The size of a mapping is one, plus one and the length of each key, plus
-    the size of each value. A list is one plus the size of each item. A container shared through YAML aliases is sized once and its
+    The size of a mapping is one, plus the weight of each key, plus the size
+    of each value. A list is one plus the size of each item, and a scalar is
+    its weight. A container shared through YAML aliases is sized once and its
     size is kept by id, so the work is linear in the distinct containers, not
     in the expanded size. The first container found past the cap is the
     deepest one on its path. A container met again while it is on the current
@@ -285,7 +286,7 @@ def _first_expansion_past(value: object, cap: int) -> str | None:
                 children: Iterator[tuple[object, object]]
                 if isinstance(item, dict):
                     children, is_index = iter(item.items()), False
-                    total = 1 + sum(_own_size(key) for key in item)
+                    total = 1 + sum(weigh(key) for key in item)
                 else:
                     children, is_index = enumerate(item), True
                     total = 1
@@ -298,7 +299,7 @@ def _first_expansion_past(value: object, cap: int) -> str | None:
             else:
                 totals[-1] += known
         elif totals:
-            totals[-1] += _own_size(item)
+            totals[-1] += weigh(item)
         else:
             return None
         while frames:
@@ -427,6 +428,21 @@ def first_expansion_past(value: object, cap: int) -> str | None:
     before, writes a size exponential in the chain's length.
     """
     return _first_expansion_past(value, cap)
+
+
+def _one(_item: object) -> int:
+    return 1
+
+
+def first_node_count_past(value: object, cap: int) -> str | None:
+    """The dotted path of the first container of more than ``cap`` YAML nodes once its aliases are expanded, or None.
+
+    A node is a mapping, a list or a scalar, a mapping key included: what a
+    YAML parser emits a start or scalar event for. YAML written without
+    anchors or aliases holds each expanded node once. Shared containers are
+    counted once each, as in ``first_expansion_past``.
+    """
+    return _first_expansion_past(value, cap, _one)
 
 
 def first_unsupported_value(value: object) -> str | None:

@@ -765,6 +765,33 @@ def test_first_cycle_names_where_a_container_holds_itself(text: str, path: str |
     assert json_codec.first_cycle(yaml.safe_load(text)) == path
 
 
+def test_first_node_count_past_counts_each_mapping_list_scalar_and_key() -> None:
+    # The root, key a, the list, two scalars, key b, the empty mapping: 7 nodes.
+    config = {"a": [1, "x"], "b": {}}
+
+    assert json_codec.first_node_count_past(config, 7) is None
+    assert json_codec.first_node_count_past(config, 6) == "<root>"
+
+
+def test_first_node_count_past_counts_a_shared_container_at_each_use() -> None:
+    shared = [0] * 1_000
+    config = {"runtime": {"a": shared, "b": [shared] * 300}}
+
+    assert json_codec.first_node_count_past(config, 250_000) == "runtime.b"
+    assert json_codec.first_node_count_past(config, 302_306) is None
+
+
+def test_first_node_count_past_answers_at_once_for_an_alias_chain() -> None:
+    level: list[Any] = [0] * 10
+    for _ in range(200):
+        level = [level] * 10
+    started = time.monotonic()
+
+    # Level k holds (10 ** (k + 2) - 1) / 9 nodes, so level 5, 195 lists below x, is the first past the cap.
+    assert json_codec.first_node_count_past({"x": level}, 250_000) == "x" + "[0]" * 195
+    assert time.monotonic() - started < 1
+
+
 def test_first_expansion_past_counts_every_alias_in_full() -> None:
     leaf = ["ab"]  # 1 for the list, 1 + 2 for the string
     value = {"k": [leaf, leaf, leaf]}  # 1, plus 1 + 1 for the key, plus 1 + 3 * 4
@@ -852,13 +879,31 @@ def test_write_refuses_an_alias_bomb_and_stores_nothing(
     assert client.get("/v1/configs/export").status_code == 200
 
 
+@pytest.mark.parametrize(
+    ("runtime_lines", "message"),
+    [
+        # 110 uses of a 20,000-character string: about 2.2 million in size, in 112 nodes.
+        (
+            "        s: &s " + "x" * 20_000 + "\n        big: [" + ", ".join(["*s"] * 109) + "]",
+            "is larger than 4194304 once its aliases are written out",
+        ),
+        # 131 uses of a list of 1,000 empty strings: about 131,000 nodes, and as much in size.
+        (
+            "        a: &a [" + ", ".join(["''"] * 1_000) + "]\n        b: [" + ", ".join(["*a"] * 130) + "]",
+            "holds more than 250000 YAML nodes once its aliases are written out",
+        ),
+    ],
+    ids=["size", "nodes"],
+)
 @pytest.mark.parametrize("store", [True, False], ids=["config_store", "no_config_store"])
-def test_an_append_is_refused_when_the_merged_model_passes_the_expansion_cap(tmp_path: Path, store: bool) -> None:
-    """Each profile fits the cap, so each POST alone is accepted, but the model they make together does not."""
+def test_an_append_is_refused_when_the_merged_model_passes_a_cap(
+    tmp_path: Path, store: bool, runtime_lines: str, message: str
+) -> None:
+    """Each profile fits the caps, so each POST alone is accepted, but the model they make together does not."""
     client = _client(tmp_path)
     if not store:
         client.app.state.config_store = None
-    profile = _model_yaml("org/model", "0.5").replace("        temperature: 0.5", _alias_bomb_lines(1_500_000))
+    profile = _model_yaml("org/model", "0.5").replace("        temperature: 0.5", runtime_lines)
 
     first = client.post("/v1/configs/models", content=profile)
     second = client.post("/v1/configs/models", content=profile.replace("  default:", "  second:"))
@@ -867,7 +912,7 @@ def test_an_append_is_refused_when_the_merged_model_passes_the_expansion_cap(tmp
     assert second.status_code == 422, second.text
     detail = second.json()["detail"]["details"][0]
     assert detail["field"] == "profiles"
-    assert "once its aliases are written out" in detail["message"]
+    assert message in detail["message"]
     assert client.app.state.model_registry.get_full_config("org/model")["profiles"].keys() == {"default"}
     if store:
         assert yaml.safe_load(client.get("/v1/configs/models/org/model").text)["profiles"].keys() == {"default"}
@@ -1015,6 +1060,133 @@ def test_write_answers_400_for_a_sequence_or_mapping_tagged_int(tmp_path: Path, 
 
     assert response.status_code == 400, response.text
     assert response.json()["detail"]["error"] == "parse_error"
+
+
+_EVENT_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+def _yaml_nodes(text: str) -> int:
+    """The YAML nodes a parser reads from ``text``: each mapping, list and scalar, keys included."""
+    events = yaml.parse(text, Loader=_EVENT_LOADER)
+    return sum(isinstance(event, yaml.ScalarEvent | yaml.CollectionStartEvent) for event in events)
+
+
+def _assert_written_without_aliases(text: str) -> None:
+    for event in yaml.parse(text, Loader=_EVENT_LOADER):
+        assert not isinstance(event, yaml.AliasEvent)
+        assert getattr(event, "anchor", None) is None
+
+
+_MANY_ZEROS = "        x: [" + ", ".join(["0"] * 300_000) + "]"
+_ALIASED_LIST = "        a: &a [" + ", ".join(["0"] * 1_000) + "]\n        b: [" + ", ".join(["*a"] * 300) + "]"
+_MERGED_MAPPING = (
+    "        m: &m {"
+    + ", ".join(f"k{i}: 0" for i in range(1_000))
+    + "}\n"
+    + "".join(f"        n{i}: {{<<: *m}}\n" for i in range(300))
+).rstrip("\n")
+
+
+@pytest.mark.parametrize(
+    ("runtime_lines", "field"),
+    [
+        (_MANY_ZEROS, "profiles.default.adapter_options.runtime.x"),
+        (_ALIASED_LIST, "profiles.default.adapter_options.runtime.b"),
+        (_MERGED_MAPPING, "profiles.default.adapter_options.runtime"),
+    ],
+    ids=["list", "aliases", "merges"],
+)
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_write_refuses_a_config_of_more_yaml_nodes_than_the_gateway_reads(
+    tmp_path: Path, method: str, runtime_lines: str, field: str
+) -> None:
+    """serde_saphyr refuses YAML of more than 250,000 nodes, so such a config failed the gateway's export parse."""
+    client = _client(tmp_path)
+    body = _model_yaml("org/model", "0.5").replace("        temperature: 0.5", runtime_lines)
+    if method == "POST":
+        response = client.post("/v1/configs/models", content=body)
+    else:
+        response = client.put("/v1/configs/models/org/model", content=body)
+
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]["details"][0]
+    assert detail["field"] == field
+    assert "holds more than 250000 YAML nodes once its aliases are written out" in detail["message"]
+    assert client.app.state.config_store.list_models() == []
+
+
+def test_write_accepts_a_config_of_exactly_the_node_cap(tmp_path: Path) -> None:
+    client = _client(tmp_path)
+    base = _yaml_nodes(_model_yaml("org/model", "[]"))
+
+    def body(items: int) -> str:
+        return _model_yaml("org/model", "[" + ", ".join(["0"] * items) + "]")
+
+    refused = client.post("/v1/configs/models", content=body(250_000 - base + 1))
+    accepted = client.post("/v1/configs/models", content=body(250_000 - base))
+
+    assert refused.status_code == 422, refused.text
+    assert accepted.status_code == 201, accepted.text
+    stored = client.app.state.config_store.read_model("org/model")
+    assert _yaml_nodes(stored) == 250_000
+    [exported] = client.get("/v1/configs/export").json()["models"]
+    assert _yaml_nodes(exported["raw_yaml"]) == 250_000
+
+
+_ONE_ANCHOR_150_ALIASES = "        a: &a [1]\n        b: [" + ", ".join(["*a"] * 150) + "]"
+_60000_ALIASES = "        a: &a [1]\n        b: [" + ", ".join(["*a"] * 60_000) + "]"
+_MERGES_SHARING_A_LIST = "        m: &m {k: [1]}\n" + "".join(f"        n{i}: {{<<: *m}}\n" for i in range(150)).rstrip(
+    "\n"
+)
+
+
+@pytest.mark.parametrize(
+    "runtime_lines",
+    [_ONE_ANCHOR_150_ALIASES, _60000_ALIASES, _MERGES_SHARING_A_LIST],
+    ids=["one_anchor_150_aliases", "60000_aliases", "merges_sharing_a_list"],
+)
+@pytest.mark.parametrize(
+    ("method", "store"),
+    [("POST", True), ("PUT", True), ("POST", False)],
+    ids=["post", "put", "post_without_config_store"],
+)
+def test_a_value_shared_through_aliases_is_written_in_full_at_each_use(
+    tmp_path: Path, method: str, store: bool, runtime_lines: str
+) -> None:
+    """PyYAML wrote a shared value as an anchor and an alias per use.
+
+    serde_saphyr refuses 100 or more aliases of one anchor and more than 50,000 in all.
+    """
+    client = _client(tmp_path)
+    if not store:
+        client.app.state.config_store = None
+    body = _model_yaml("org/model", "0.5").replace("        temperature: 0.5", runtime_lines)
+    if method == "POST":
+        response = client.post("/v1/configs/models", content=body)
+    else:
+        response = client.put("/v1/configs/models/org/model", content=body)
+
+    assert response.status_code in (200, 201), response.text
+    written = [client.get("/v1/configs/export").json()["models"][0]["raw_yaml"]]
+    if store:
+        written.append(client.app.state.config_store.read_model("org/model"))
+    for text in written:
+        _assert_written_without_aliases(text)
+        assert yaml.safe_load(text) == yaml.safe_load(body)
+
+
+def test_a_long_key_is_written_in_explicit_form() -> None:
+    """PyYAML escapes a character it does not print as up to ten characters.
+
+    serde_saphyr reads a simple key of at most 1,024 characters.
+    """
+    for key, explicit in [("\U0010ffff" * 100, False), ("\U0010ffff" * 101, True), ("a" * 121, True)]:
+        text = config_api._dump_stored_config({key: 1})
+
+        assert text.startswith("? ") is explicit
+        assert yaml.safe_load(text) == {key: 1}
+        if not explicit:
+            assert len(text.splitlines()[0]) <= 1_024
 
 
 @pytest.mark.parametrize(

@@ -2217,6 +2217,104 @@ mod tests {
         assert!(parse_exported_model(&model).is_err());
     }
 
+    #[test]
+    fn serde_saphyr_counts_block_nested_sequences_as_it_counts_flow_ones() {
+        // sie-config writes raw_yaml in block style, where lists nested in
+        // lists are `- - - []`. serde_saphyr counts their depth as it counts
+        // `[[[]]]`, so the intake depth cap holds for the stored form too.
+        let block = |depth: usize| {
+            let lists = depth - 5;
+            format!(
+                "sie_id: deep/model\nprofiles:\n  default:\n    adapter_path: sie_server.adapters.sentence_transformer:Adapter\n    adapter_options:\n      runtime:\n        x:\n        {}[]\n",
+                "- ".repeat(lists - 1)
+            )
+        };
+        assert!(serde_saphyr::from_str::<ModelConfig>(&block(SIE_CONFIG_MAX_DEPTH)).is_ok());
+        assert!(serde_saphyr::from_str::<ModelConfig>(&block(SIE_CONFIG_MAX_DEPTH + 1)).is_err());
+    }
+
+    /// The most YAML nodes (mappings, lists and scalars, keys included) a
+    /// model config `sie-config` accepts may hold: serde_saphyr's default
+    /// `max_nodes`. sie-config writes raw_yaml without anchors or aliases, so
+    /// each node is written, and read, once.
+    const SIE_CONFIG_MAX_NODES: usize = 250_000;
+
+    /// A model config of `nodes` YAML nodes as sie-config writes it: 15 nodes
+    /// down to the list `runtime.x`, which holds `nodes - 15` copies of `item`.
+    fn config_of_nodes(nodes: usize, item: &str) -> String {
+        let mut yaml = String::from(
+            "sie_id: big/model\nprofiles:\n  default:\n    adapter_path: sie_server.adapters.sentence_transformer:Adapter\n    adapter_options:\n      runtime:\n        x:\n",
+        );
+        for _ in 0..nodes - 15 {
+            yaml.push_str("        - ");
+            yaml.push_str(item);
+            yaml.push('\n');
+        }
+        yaml
+    }
+
+    #[test]
+    fn parse_exported_model_reads_the_largest_config_sie_config_accepts() {
+        // A list of empty lists writes two events per node, the most events
+        // per node a config without aliases has: about 500,000 here, half of
+        // serde_saphyr's default max_events.
+        for item in ["0", "[]"] {
+            let model = ExportedModel {
+                model_id: "big/model".to_string(),
+                raw_yaml: Some(config_of_nodes(SIE_CONFIG_MAX_NODES, item)),
+                model_config: None,
+                surfaces: None,
+            };
+            let config = parse_exported_model(&model).unwrap().unwrap();
+            assert_eq!(config.name, "big/model");
+
+            let model = ExportedModel {
+                raw_yaml: Some(config_of_nodes(SIE_CONFIG_MAX_NODES + 1, item)),
+                ..model
+            };
+            let error = parse_exported_model(&model).unwrap_err();
+            assert!(error.contains("Nodes { nodes: 250001 }"), "{error}");
+        }
+    }
+
+    #[test]
+    fn serde_saphyr_refuses_the_aliases_pyyaml_writes_for_a_shared_value() {
+        // PyYAML writes a value shared through YAML aliases with an anchor
+        // and an alias per use. 100 or more aliases of one anchor pass
+        // serde_saphyr's default alias/anchor ratio of 10, so sie-config
+        // writes raw_yaml without them.
+        let shared = |uses: usize| {
+            format!(
+                "sie_id: m\nprofiles:\n  default:\n    adapter_path: sie_server.adapters.sentence_transformer:Adapter\n    adapter_options:\n      runtime:\n        a: &id001\n        - 1\n        b:\n{}",
+                "        - *id001\n".repeat(uses - 1)
+            )
+        };
+        assert!(serde_saphyr::from_str::<ModelConfig>(&shared(10)).is_ok());
+        let error = serde_saphyr::from_str::<ModelConfig>(&shared(151))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("AliasAnchorRatio { aliases: 150, anchors: 1 }"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn serde_saphyr_reads_a_long_escaped_key_only_in_explicit_form() {
+        // PyYAML writes a key of fewer than 128 characters as a simple key,
+        // escaping in double quotes a character it does not print as up to
+        // ten. serde_saphyr reads a simple key of at most 1,024 characters,
+        // so sie-config writes a key of more than 100 characters in the
+        // explicit `? key` form.
+        let key = |chars: usize| format!("\"{}\"", "\\U0010FFFF".repeat(chars));
+        let simple = |chars: usize| format!("{}: 1\n", key(chars));
+        assert!(serde_saphyr::from_str::<serde_json::Value>(&simple(100)).is_ok());
+        assert!(serde_saphyr::from_str::<serde_json::Value>(&simple(121)).is_err());
+        let explicit = format!("? {}\n: 1\n", key(127));
+        let value = serde_saphyr::from_str::<serde_json::Value>(&explicit).unwrap();
+        assert_eq!(value.as_object().unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn bootstrap_installs_an_export_holding_a_config_nested_to_the_sie_config_cap() {
         let server = MockServer::start().await;

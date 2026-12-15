@@ -79,6 +79,21 @@ _MAX_EXPANDED_CONFIG_SIZE = 4_194_304
 # bundle config hash writer refuses past 255 levels. The deepest model config
 # in the repository, superlinked/pii-redact, nests 8 levels.
 _MAX_CONFIG_DEPTH = 64
+# The most YAML nodes (mappings, lists and scalars, keys included) a model
+# config may hold once its aliases are written out. The gateway reads each
+# stored config with serde_saphyr, whose default budget refuses past 250,000
+# nodes or 1,000,000 events. sie-config writes configs without anchors or
+# aliases (``_StoredConfigDumper``), so each node is written once, and with
+# at most two events per node and four per document the event budget holds
+# too. The largest model config in the repository, google/gemma-4-31B-it,
+# holds 986 nodes.
+_MAX_CONFIG_NODES = 250_000
+# The longest mapping key written as a simple ``key: value``. PyYAML writes
+# a key of fewer than 128 characters that way, in double quotes when it holds
+# a character it does not print, each such character escaped as up to ten.
+# serde_saphyr reads a simple key of at most 1,024 characters, so a longer
+# key is written in the explicit ``? key`` form.
+_MAX_SIMPLE_KEY_CHARS = 100
 # The most digits an integer from -(2**63) to 2**64 - 1 has in any base YAML
 # reads, after its sign, ``0b`` or ``0x`` and leading zeros: 64 binary digits.
 # It also bounds the parts of a base-60 integer and the digits of each part.
@@ -426,23 +441,51 @@ async def _read_capped_body(request: Request, limit: int, message: str) -> bytes
 
 
 _PAST_EXPANSION_CAP = f"is larger than {_MAX_EXPANDED_CONFIG_SIZE} once its aliases are written out"
+_PAST_NODE_CAP = f"holds more than {_MAX_CONFIG_NODES} YAML nodes once its aliases are written out"
+
+
+class _StoredConfigDumper(yaml.Dumper):
+    """The Dumper for the model YAML sie-config stores, exports and publishes.
+
+    It writes a value shared through YAML aliases in full at each use, where
+    PyYAML writes an anchor and aliases: the gateway's serde_saphyr refuses
+    100 or more aliases of one anchor, and more than 50,000 in all. It writes
+    a key longer than ``_MAX_SIMPLE_KEY_CHARS`` in the explicit ``? key`` form.
+    """
+
+    def ignore_aliases(self, data: Any) -> bool:  # noqa: ARG002 -- every value, whatever it is
+        return True
+
+    def check_simple_key(self) -> bool:
+        if isinstance(self.event, yaml.ScalarEvent) and len(self.event.value) > _MAX_SIMPLE_KEY_CHARS:
+            return False
+        return super().check_simple_key()
+
+
+def _dump_stored_config(config: dict[str, Any]) -> str:
+    """The YAML sie-config stores for a model config, as the gateway reads it."""
+    return yaml.dump(config, Dumper=_StoredConfigDumper, default_flow_style=False, sort_keys=False)
 
 
 def _reject_merged_past_expansion_cap(merged: dict[str, Any]) -> None:
-    """Reject with 422 an append whose merged model passes ``_MAX_EXPANDED_CONFIG_SIZE``.
+    """Reject with 422 an append whose merged model passes ``_MAX_EXPANDED_CONFIG_SIZE`` or ``_MAX_CONFIG_NODES``.
 
     Intake checks the posted profiles alone. A stored model and an append can
-    each fit the cap while the model they make together does not.
+    each fit the caps while the model they make together does not.
     """
-    path = json_codec.first_expansion_past(merged, _MAX_EXPANDED_CONFIG_SIZE)
-    if path is not None:
-        raise HTTPException(
-            status_code=422,
-            detail={
-                "error": "validation_error",
-                "details": [{"field": path, "message": f"'{path}' {_PAST_EXPANSION_CAP}"}],
-            },
-        )
+    for check, cap, problem in (
+        (json_codec.first_expansion_past, _MAX_EXPANDED_CONFIG_SIZE, _PAST_EXPANSION_CAP),
+        (json_codec.first_node_count_past, _MAX_CONFIG_NODES, _PAST_NODE_CAP),
+    ):
+        path = check(merged, cap)
+        if path is not None:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "validation_error",
+                    "details": [{"field": path, "message": f"'{path}' {problem}"}],
+                },
+            )
 
 
 def _reject_values_json_cannot_carry(config: dict[str, Any]) -> None:
@@ -450,7 +493,7 @@ def _reject_values_json_cannot_carry(config: dict[str, Any]) -> None:
 
     That is a mapping or list that holds itself through a YAML alias, one
     nested deeper than ``_MAX_CONFIG_DEPTH``, a config that passes
-    ``_MAX_EXPANDED_CONFIG_SIZE`` once its aliases are written out,
+    ``_MAX_EXPANDED_CONFIG_SIZE`` or ``_MAX_CONFIG_NODES`` once its aliases are written out,
     a YAML ``.nan`` or ``.inf``, a key that is not a string, and any other value
     outside mappings, lists, strings, integers, finite floats, booleans, null,
     dates and datetimes, such as ``!!binary``, ``!!set`` or a string with an
@@ -468,6 +511,7 @@ def _reject_values_json_cannot_carry(config: dict[str, Any]) -> None:
             lambda value: json_codec.first_expansion_past(value, _MAX_EXPANDED_CONFIG_SIZE),
             _PAST_EXPANSION_CAP,
         ),
+        (lambda value: json_codec.first_node_count_past(value, _MAX_CONFIG_NODES), _PAST_NODE_CAP),
         (json_codec.first_non_finite, "is not a finite number"),
         (json_codec.first_non_str_key, "is a mapping key that is not a string"),
         (json_codec.first_unsupported_value, "is not a value JSON can carry"),
@@ -1081,7 +1125,7 @@ async def add_model(request: Request) -> Response:
                     ) from e
                 _reject_merged_past_expansion_cap(merged_config)
 
-                config_yaml = yaml.dump(merged_config, default_flow_style=False, sort_keys=False)
+                config_yaml = _dump_stored_config(merged_config)
 
                 # Disk write BEFORE registry mutation.
                 await _await_committed(asyncio.to_thread(config_store.write_model, model_id, config_yaml))
@@ -1128,7 +1172,7 @@ async def add_model(request: Request) -> Response:
             if not config_store and created_profiles:
                 merged = model_registry.get_full_config(model_id)
                 if merged is not None:
-                    config_yaml = yaml.dump(merged, default_flow_style=False, sort_keys=False)
+                    config_yaml = _dump_stored_config(merged)
                 else:
                     # Registry did not retain the model (shouldn't happen,
                     # defensive). Fall back to the raw request body so
@@ -1433,7 +1477,7 @@ async def replace_model(request: Request, model_id: str) -> Response:
             epoch = 0
             config_yaml = ""
             if changed:
-                config_yaml = yaml.dump(config, default_flow_style=False, sort_keys=False)
+                config_yaml = _dump_stored_config(config)
                 # Persist FIRST (disk is source of truth on restart), then mutate.
                 if config_store:
                     await _await_committed(asyncio.to_thread(config_store.write_model, model_id, config_yaml))
@@ -1448,7 +1492,7 @@ async def replace_model(request: Request, model_id: str) -> Response:
                 # delta (matches add_model's no-store behaviour).
                 merged = model_registry.get_full_config(model_id)
                 if merged is not None:
-                    config_yaml = yaml.dump(merged, default_flow_style=False, sort_keys=False)
+                    config_yaml = _dump_stored_config(merged)
                 if config_store:
                     epoch = await _await_committed(asyncio.to_thread(config_store.increment_epoch))
 
@@ -2316,7 +2360,7 @@ async def export_snapshot(request: Request) -> Response:
             full_config = model_registry.get_full_config(model_name)
             if config_store is None and full_config:
                 model_config = full_config
-                raw_yaml = yaml.dump(full_config, default_flow_style=False, sort_keys=False)
+                raw_yaml = _dump_stored_config(full_config)
             else:
                 raw_yaml = (await asyncio.to_thread(config_store.read_model, model_name)) if config_store else None
 
@@ -2339,7 +2383,7 @@ async def export_snapshot(request: Request) -> Response:
                 if not model_config or not model_config.get("profiles"):
                     if full_config:
                         model_config = full_config
-                        raw_yaml = yaml.dump(full_config, default_flow_style=False, sort_keys=False)
+                        raw_yaml = _dump_stored_config(full_config)
                     elif not model_config:
                         model_config = {"sie_id": model_name}
 
