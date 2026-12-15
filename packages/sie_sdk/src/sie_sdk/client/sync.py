@@ -43,6 +43,7 @@ import time
 import warnings
 import weakref
 from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
 from inspect import signature
@@ -262,6 +263,76 @@ def _attach_origin_scoped_headers(
             request.headers.pop("tracestate", None)
 
 
+# Request extension holding the request's :class:`_BodyLimit`. Read by
+# :func:`_read_body_within_deadline`.
+_RESPONSE_DEADLINE = "sie_response_deadline"
+
+
+@dataclass(frozen=True)
+class _BodyLimit:
+    """When a response body must have arrived, fixed once its headers have.
+
+    The deadline is the later of ``not_after``, a monotonic time, and
+    ``after_headers_s`` after the headers arrive. A wait for a connection, a
+    slow upload or a late answer then never takes time from the body. With
+    ``whole_body`` a body whose end arrives after the deadline is refused too.
+    """
+
+    not_after: float
+    after_headers_s: float = 0.0
+    whole_body: bool = False
+
+
+class _BodyWithinDeadline(httpx.SyncByteStream):
+    """A response body that is read only until a monotonic deadline.
+
+    httpx's read timeout limits each read, so a server that sends a byte just
+    inside it could hold a response open indefinitely. The deadline is checked
+    as each piece arrives and, with ``whole_body``, once the body ends.
+    Passing it raises :class:`httpx.ReadTimeout`.
+    """
+
+    def __init__(
+        self, body: httpx.SyncByteStream, *, deadline: float, whole_body: bool, request: httpx.Request
+    ) -> None:
+        self._body = body
+        self._deadline = deadline
+        self._whole_body = whole_body
+        self._request = request
+
+    def __iter__(self) -> Iterator[bytes]:
+        for chunk in self._body:
+            self._check()
+            yield chunk
+        if self._whole_body:
+            self._check()
+
+    def close(self) -> None:
+        self._body.close()
+
+    def _check(self) -> None:
+        if time.monotonic() >= self._deadline:
+            msg = "The response did not finish before the call's deadline"
+            raise httpx.ReadTimeout(msg, request=self._request)
+
+
+def _read_body_within_deadline(response: httpx.Response) -> None:
+    """Response hook: bound the body of a request that carries a :class:`_BodyLimit`."""
+    limit = response.request.extensions.get(_RESPONSE_DEADLINE)
+    if isinstance(limit, _BodyLimit) and isinstance(response.stream, httpx.SyncByteStream):
+        deadline = max(limit.not_after, time.monotonic() + limit.after_headers_s)
+        response.stream = _BodyWithinDeadline(
+            response.stream, deadline=deadline, whole_body=limit.whole_body, request=response.request
+        )
+
+
+def _with_body_limit(limit: _BodyLimit, options: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Request options that make the response hook apply ``limit``."""
+    merged = dict(options or {})
+    merged["extensions"] = {**merged.get("extensions", {}), _RESPONSE_DEADLINE: limit}
+    return merged
+
+
 class SIEClient:
     """Client for the Search Inference Engine.
 
@@ -416,7 +487,8 @@ class SIEClient:
                     base_url=self._base_url,
                     headers=self._base_url_headers,
                 )
-            ]
+            ],
+            "response": [_read_body_within_deadline],
         }
         if max_connections is not None:
             client_kwargs["limits"] = httpx.Limits(
@@ -435,6 +507,13 @@ class SIEClient:
             http_client.headers.update(headers)
             http_client.event_hooks["request"].append(partial(_confine_injected_client_origin, base_url=self._base_url))
             http_client.event_hooks["request"].extend(client_kwargs.get("event_hooks", {}).get("request", []))
+            # Several clients may share one http_client, and the hook must
+            # bound a body once. It runs before the http_client's own response
+            # hooks: httpx keeps a body a hook reads, so a hook that read it
+            # first would read it with no limit.
+            response_hooks = http_client.event_hooks["response"]
+            if not any(hook is _read_body_within_deadline for hook in response_hooks):
+                http_client.event_hooks["response"] = [_read_body_within_deadline, *response_hooks]
             self._client = http_client
         # Per-thread request evidence lets benchmark callers account for SDK
         # retries without changing normal response payloads.
@@ -497,7 +576,23 @@ class SIEClient:
         """
         cap = attempt_timeout_cap(remaining, final_attempt=final_attempt)
         read = read_timeout_s if read_timeout_s is not None else min(self._timeout, cap)
-        return httpx.Timeout(read, connect=min(self._connect_timeout, cap))
+        connect = min(self._connect_timeout, cap)
+        # After a capacity wait, waiting for a pooled connection counts as
+        # connecting, so it cannot add a read timeout past the budget.
+        return httpx.Timeout(read, connect=connect, pool=connect if final_attempt else read)
+
+    def _attempt_body_limit(
+        self, start_time: float, budget_s: float, read_timeout_s: float | None = None, *, final_attempt: bool
+    ) -> _BodyLimit:
+        """The limit on an attempt's answer, as the async client's total timeout gives.
+
+        The body has one read timeout after its headers arrive, and never less
+        than until the end of the budget. The final attempt's answer, sent once
+        the budget may be spent, has one read timeout more than that.
+        """
+        read_s = read_timeout_s if read_timeout_s is not None else self._timeout
+        not_after = start_time + budget_s + (read_s if final_attempt else 0.0)
+        return _BodyLimit(not_after=not_after, after_headers_s=read_s)
 
     def _check_server_version(self, response: httpx.Response) -> None:
         revision = response.headers.get(MODEL_REVISION_HEADER)
@@ -577,7 +672,7 @@ class SIEClient:
                     path,
                     headers={"Accept": accept},
                     timeout=self._attempt_timeout(left, min(read_s, left)),
-                    **request_options,
+                    **_with_body_limit(_BodyLimit(not_after=deadline, whole_body=True), request_options),
                 )
             except httpx.TimeoutException as exc:
                 if time.monotonic() >= deadline:
@@ -1383,7 +1478,9 @@ class SIEClient:
                     content=body,
                     headers=headers,
                     timeout=request_timeout,
-                    **request_options,
+                    **_with_body_limit(
+                        self._attempt_body_limit(start_time, timeout, final_attempt=final_attempt), request_options
+                    ),
                 )
             except _CONNECT_PHASE_ERRORS as e:
                 if wait_for_capacity and is_transient_connect_error(e):
@@ -2250,7 +2347,11 @@ class SIEClient:
 
             try:
                 response = self._client.post(
-                    f"/v1/score/{model}", content=body, headers=headers, timeout=request_timeout
+                    f"/v1/score/{model}",
+                    content=body,
+                    headers=headers,
+                    timeout=request_timeout,
+                    **_with_body_limit(self._attempt_body_limit(start_time, timeout, final_attempt=final_attempt)),
                 )
             except _CONNECT_PHASE_ERRORS as e:
                 if wait_for_capacity and is_transient_connect_error(e):
@@ -2445,10 +2546,11 @@ class SIEClient:
                 that reaches it is followed by one final attempt with the
                 client's own timeouts. After any capacity wait, a result the
                 server redirects that attempt to is fetched with GET even
-                once the budget is spent. The call can therefore run past
-                ``provision_timeout_s`` by up to one read timeout for the
-                request plus one more read timeout shared by all result
-                fetches.
+                once the budget is spent. The call can then run past
+                ``provision_timeout_s`` by about the connect timeout, one
+                read timeout for the request and one more shared by all
+                result fetches. Uploads, headers and interim ``1xx``
+                responses are limited only per write or per read.
             max_oom_retries: Maximum number of worker-side
                 ``503 RESOURCE_EXHAUSTED`` retries.
             read_timeout_s: Seconds to wait for the complete response once
@@ -2520,6 +2622,9 @@ class SIEClient:
                     content=body,
                     headers=headers,
                     timeout=request_timeout,
+                    **_with_body_limit(
+                        self._attempt_body_limit(start_time, timeout, read_timeout_s, final_attempt=final_attempt)
+                    ),
                 )
             except _CONNECT_PHASE_ERRORS as e:
                 # A connect-phase failure happens *before* the request is
@@ -2741,6 +2846,9 @@ class SIEClient:
                     content=body,
                     headers=headers,
                     timeout=self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt),
+                    **_with_body_limit(
+                        self._attempt_body_limit(start_time, timeout, read_timeout_s, final_attempt=final_attempt)
+                    ),
                 )
             except _CONNECT_PHASE_ERRORS as e:
                 if wait_for_capacity and is_transient_connect_error(e):
@@ -2976,6 +3084,9 @@ class SIEClient:
                     content=body,
                     headers=headers,
                     timeout=self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt),
+                    **_with_body_limit(
+                        self._attempt_body_limit(start_time, timeout, read_timeout_s, final_attempt=final_attempt)
+                    ),
                 )
             except _CONNECT_PHASE_ERRORS as e:
                 if wait_for_capacity and is_transient_connect_error(e):
@@ -3582,7 +3693,11 @@ class SIEClient:
 
             try:
                 response = self._client.post(
-                    f"/v1/extract/{model}", content=body, headers=headers, timeout=request_timeout
+                    f"/v1/extract/{model}",
+                    content=body,
+                    headers=headers,
+                    timeout=request_timeout,
+                    **_with_body_limit(self._attempt_body_limit(start_time, timeout, final_attempt=final_attempt)),
                 )
             except _CONNECT_PHASE_ERRORS as e:
                 if wait_for_capacity and is_transient_connect_error(e):

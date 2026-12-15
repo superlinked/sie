@@ -37,6 +37,7 @@ import time
 import warnings
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from inspect import signature
 from pathlib import Path
@@ -222,6 +223,39 @@ def _fail_pool_creation(future: asyncio.Future[None], exc: BaseException) -> Non
 # aiohttp raises `asyncio.TimeoutError`, which Python 3.10 keeps apart from the
 # builtin `TimeoutError`; from 3.11 the two are the same class.
 _TIMEOUT_ERRORS: tuple[type[BaseException], ...] = (TimeoutError, asyncio.TimeoutError)
+
+
+@dataclass(frozen=True)
+class _FinalAttempt:
+    """The attempt sent after a capacity wait, which the server may accept and bill.
+
+    Its waits for a concurrency slot and for a connection share one connect
+    timeout (``connect_s``). Its answer then has one read timeout (``read_s``)
+    after the later of the end of the budget and the moment it holds the
+    slot, so no wait before sending shortens it.
+    """
+
+    budget_end: float
+    connect_s: float
+    read_s: float
+    gpu: str | None
+
+    def timeout(self, timeout: aiohttp.ClientTimeout, *, waited_s: float) -> aiohttp.ClientTimeout:
+        """``timeout`` for the attempt once it holds the slot, after ``waited_s`` waiting for it.
+
+        aiohttp reads a limit of 0 as no limit, so the connect phase keeps at
+        least 1 ms.
+        """
+        connect_s = max(self.connect_s - waited_s, 0.001)
+        answer_s = max(self.budget_end - time.monotonic(), 0.0) + self.read_s
+        sock_connect = connect_s if timeout.sock_connect is None else min(timeout.sock_connect, connect_s)
+        return aiohttp.ClientTimeout(
+            total=connect_s + answer_s,
+            connect=connect_s,
+            sock_connect=sock_connect,
+            sock_read=timeout.sock_read,
+        )
+
 
 # Failures before the request reached the server; retried under
 # `wait_for_capacity=True` on every path. aiohttp raises
@@ -563,6 +597,58 @@ class SIEAsyncClient:
         else:
             yield
 
+    @contextlib.asynccontextmanager
+    async def _attempt_slot(
+        self, timeout: aiohttp.ClientTimeout, final: _FinalAttempt | None
+    ) -> AsyncIterator[aiohttp.ClientTimeout]:
+        """Hold a concurrency slot for one attempt, and yield the attempt's timeouts.
+
+        A final attempt (see :class:`_FinalAttempt`) waits for the slot only
+        within its connect timeout. If none frees it raises
+        :class:`ProvisioningError` without sending. Its timeouts are measured
+        once it holds the slot. Any other attempt waits as long as it takes and
+        keeps ``timeout``.
+        """
+        if final is None:
+            async with self._throttle():
+                yield timeout
+            return
+        semaphore = self._semaphore
+        started = time.monotonic()
+        if semaphore is not None:
+            try:
+                await asyncio.wait_for(semaphore.acquire(), timeout=final.connect_s)
+            except _TIMEOUT_ERRORS as exc:
+                msg = (
+                    f"No concurrency slot became free within the connect timeout ({final.connect_s:.1f}s), "
+                    "so the final attempt was not sent"
+                )
+                raise ProvisioningError(msg, gpu=final.gpu) from exc
+        try:
+            yield final.timeout(timeout, waited_s=time.monotonic() - started)
+        finally:
+            if semaphore is not None:
+                semaphore.release()
+
+    def _final_attempt(
+        self,
+        start_time: float,
+        budget_s: float,
+        read_timeout_s: float | None = None,
+        *,
+        gpu: str | None,
+        final_attempt: bool,
+    ) -> _FinalAttempt | None:
+        """The attempt's limits if it is the final one (see :class:`_FinalAttempt`), else ``None``."""
+        if not final_attempt:
+            return None
+        return _FinalAttempt(
+            budget_end=start_time + budget_s,
+            connect_s=self._connect_timeout,
+            read_s=read_timeout_s if read_timeout_s is not None else self._timeout,
+            gpu=gpu,
+        )
+
     async def _post(
         self,
         url: str,
@@ -573,6 +659,7 @@ class SIEAsyncClient:
         timeout_s: float | None = None,
         client_timeout: aiohttp.ClientTimeout | None = None,
         traceparent: str | None = None,
+        final: _FinalAttempt | None = None,
     ) -> _AioResponse:
         kw: dict[str, Any] = {}
         if data is not None:
@@ -587,7 +674,14 @@ class SIEAsyncClient:
         elif timeout_s is not None:
             kw["timeout"] = aiohttp.ClientTimeout(total=timeout_s)
         kw["allow_redirects"] = False
-        async with self._throttle(), self._ensure_session().post(url, **kw) as resp:
+        if final is None or "timeout" not in kw:
+            async with self._throttle(), self._ensure_session().post(url, **kw) as resp:
+                body = await resp.read()
+                return _AioResponse(resp.status, body, resp.headers)
+        async with (
+            self._attempt_slot(kw.pop("timeout"), final) as attempt_timeout,
+            self._ensure_session().post(url, timeout=attempt_timeout, **kw) as resp,
+        ):
             body = await resp.read()
             return _AioResponse(resp.status, body, resp.headers)
 
@@ -1437,6 +1531,7 @@ class SIEAsyncClient:
                     data=body,
                     headers=headers,
                     client_timeout=request_timeout,
+                    final=self._final_attempt(start_time, timeout, gpu=resolved_gpu, final_attempt=final_attempt),
                     traceparent=traceparent,
                 )
             except _RETRYABLE_TRANSPORT_ERRORS as e:
@@ -2011,6 +2106,7 @@ class SIEAsyncClient:
                     data=body,
                     headers=headers,
                     client_timeout=request_timeout,
+                    final=self._final_attempt(start_time, timeout, gpu=resolved_gpu, final_attempt=final_attempt),
                 )
             except _RETRYABLE_TRANSPORT_ERRORS as e:
                 if wait_for_capacity:
@@ -2185,13 +2281,16 @@ class SIEAsyncClient:
             request_timeout = self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt)
 
             try:
+                final = self._final_attempt(
+                    start_time, timeout, read_timeout_s, gpu=resolved_gpu, final_attempt=final_attempt
+                )
                 async with (
-                    self._throttle(),
+                    self._attempt_slot(request_timeout, final) as attempt_timeout,
                     self._ensure_session().post(
                         f"/v1/generate/{safe_model}",
                         data=body,
                         headers=self._headers_for_request(f"/v1/generate/{safe_model}", headers),
-                        timeout=request_timeout,
+                        timeout=attempt_timeout,
                         allow_redirects=False,
                     ) as raw,
                 ):
@@ -2218,7 +2317,7 @@ class SIEAsyncClient:
                     e, "POST", self._base_url, f"/v1/generate/{safe_model}", summary="Failed to connect"
                 )
                 raise SIEConnectionError(msg) from e
-            except (aiohttp.ClientError, OSError) as e:
+            except (aiohttp.ClientError, OSError, *_TIMEOUT_ERRORS) as e:
                 # Every other transport failure, including read timeouts and
                 # peer resets, can fire after the request body was sent, so the
                 # worker may already be — or have finished — generating.
@@ -2344,13 +2443,18 @@ class SIEAsyncClient:
             final_attempt = after_capacity_wait
             after_capacity_wait = False
             try:
+                final = self._final_attempt(
+                    start_time, timeout, read_timeout_s, gpu=resolved_gpu, final_attempt=final_attempt
+                )
                 async with (
-                    self._throttle(),
+                    self._attempt_slot(
+                        self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt), final
+                    ) as attempt_timeout,
                     self._ensure_session().post(
                         "/v1/responses",
                         data=body,
                         headers=self._headers_for_request("/v1/responses", headers),
-                        timeout=self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt),
+                        timeout=attempt_timeout,
                         allow_redirects=False,
                     ) as raw,
                 ):
@@ -2373,7 +2477,7 @@ class SIEAsyncClient:
                         continue
                 msg = transport_failure_message(e, "POST", self._base_url, "/v1/responses", summary="Failed to connect")
                 raise SIEConnectionError(msg) from e
-            except (aiohttp.ClientError, OSError) as e:
+            except (aiohttp.ClientError, OSError, *_TIMEOUT_ERRORS) as e:
                 msg = transport_failure_message(e, "POST", self._base_url, "/v1/responses", summary="Request failed")
                 raise SIEConnectionError(msg) from e
 
@@ -2577,13 +2681,18 @@ class SIEAsyncClient:
             final_attempt = after_capacity_wait
             after_capacity_wait = False
             try:
+                final = self._final_attempt(
+                    start_time, timeout, read_timeout_s, gpu=resolved_gpu, final_attempt=final_attempt
+                )
                 async with (
-                    self._throttle(),
+                    self._attempt_slot(
+                        self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt), final
+                    ) as attempt_timeout,
                     self._ensure_session().post(
                         "/v1/chat/completions",
                         data=body,
                         headers=self._headers_for_request("/v1/chat/completions", headers),
-                        timeout=self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt),
+                        timeout=attempt_timeout,
                         allow_redirects=False,
                     ) as raw,
                 ):
@@ -2608,7 +2717,7 @@ class SIEAsyncClient:
                     e, "POST", self._base_url, "/v1/chat/completions", summary="Failed to connect"
                 )
                 raise SIEConnectionError(msg) from e
-            except (aiohttp.ClientError, OSError) as e:
+            except (aiohttp.ClientError, OSError, *_TIMEOUT_ERRORS) as e:
                 # Non-idempotent: a mid-flight failure may already have started
                 # a generation, so surface it instead of silently re-running.
                 msg = transport_failure_message(
@@ -3114,6 +3223,7 @@ class SIEAsyncClient:
                     data=body,
                     headers=headers,
                     client_timeout=request_timeout,
+                    final=self._final_attempt(start_time, timeout, gpu=resolved_gpu, final_attempt=final_attempt),
                 )
             except _RETRYABLE_TRANSPORT_ERRORS as e:
                 if wait_for_capacity:

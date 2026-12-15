@@ -461,10 +461,11 @@ next section for the `RESOURCE_EXHAUSTED` budget):
   retries run out, and at once when `wait_for_capacity` is `False`. Pass
   `max_oom_retries=0` to disable these retries and fail fast.
 
-For both codes, every call follows one rule. A wait longer than the rest
-of `provision_timeout_s` is cut to fit, and one final attempt follows it.
-When 50 ms or less of the budget is left, the SDK raises instead. The final
-attempt runs with the client's own timeouts. After any capacity wait, a
+For both codes, every call follows one rule. A wait longer than the rest of
+`provision_timeout_s` is cut to fit, and one final attempt follows it. When
+50 ms or less of the budget is left, the SDK raises instead. Every attempt
+after a capacity wait, the final one included, runs with the client's own
+timeouts, however much of the budget is left. After any capacity wait, a
 result the server redirects the next attempt to is fetched with GET, never
 by sending the request again, even once the budget is spent. Those fetches
 use the call's read timeout (`read_timeout_s`, else the client's) and stop
@@ -472,15 +473,28 @@ one read timeout after the later of the first redirect and the end of the
 budget. The server sends that redirect at about the default read timeout, so
 the result still has a full read timeout to arrive, and further redirects do
 not move the deadline. The time a call runs past `provision_timeout_s` is
-then bounded by about two read timeouts: one for the request and one for its
-result. That bound leaves out any wait for a concurrency slot
-(`max_concurrency`) or a pooled connection (`max_connections`). In the sync
-client the read timeout limits each read, not a whole response. If the
-deadline runs out, between fetches or during one, the SDK raises
-`ProvisioningError`. A result fetched this way answers a request the
-server accepted. For `generate`, `responses` and `chat_completions` an error
-in it is raised and the request is never sent again. `encode`, `score` and
-`extract` are idempotent, so their usual retry rules apply to it.
+then bounded by about the connect timeout and two read timeouts. The final
+attempt waits for a concurrency slot (`max_concurrency`) or a pooled
+connection (`max_connections`) only within the connect timeout, and is not
+sent if none frees. Its answer then has one read timeout, counted from the
+later of the end of the budget and the end of those waits. In the sync
+client its body also has one read timeout after its headers arrive. An
+earlier attempt's answer has until the later of the end of the budget and
+one read timeout, counted from when the request is sent in the async client
+and from when the headers arrive in the sync client. In the async client an
+earlier attempt also waits for a concurrency slot without a limit. These
+limits cover the whole response, so a server that sends it a little at a
+time cannot keep it open indefinitely. The sync client checks them as each
+piece of the body arrives, so a read already under way can end up to one
+read timeout late. Uploads, headers and interim `1xx` responses are limited
+only per write or per read, not by these limits. If the deadline runs out,
+between fetches or during one, the SDK raises `ProvisioningError`. That
+includes a fetch whose headers arrive before the deadline but whose body
+ends after it, so a large `encode` or `extract` result can be lost. A result
+fetched this way answers a request the server accepted. For `generate`,
+`responses` and `chat_completions` an error in it is raised and the request
+is never sent again. `encode`, `score` and `extract` are idempotent, so
+their usual retry rules apply to it.
 
 Admission rejections happen before any work is dispatched, so every
 inference call retries them within `provision_timeout_s`, honouring

@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import traceback
 from types import MappingProxyType
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -22,6 +22,7 @@ from sie_sdk.client._retry import parse_generate_result
 from sie_sdk.client._shared import MODAL_CONTINUATION_MAX_HOPS, validate_generate_grammar
 from sie_sdk.client.async_ import _AioResponse
 from sie_sdk.client.errors import ModelLoadingError, ProvisioningError, RequestError, ServerError
+from sie_sdk.client.sync import _BodyLimit
 
 
 def _ok_response(payload: dict, headers: dict[str, str] | None = None) -> MagicMock:
@@ -497,6 +498,7 @@ class TestSyncGenerate:
             "/v1/generate/m?__modal_attempt_token=opaque",
             headers={"Accept": "application/json"},
             timeout=httpx.Timeout(150.0, connect=10.0),
+            extensions={"sie_response_deadline": _BodyLimit(not_after=ANY, whole_body=True)},
         )
         assert client.last_retry_count == 0
 
