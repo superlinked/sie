@@ -34,7 +34,9 @@ class WorkItem(_WorkItemRequired, total=False):
         profile_id: Profile name (e.g., ``"default"``).
         display_model: The model id the caller asked for, when the gateway dispatched the
             work to another route of it, such as a profile variant. Absent otherwise.
+        engine: Inference engine of the route (e.g., ``"pytorch"``). Older gateways omit it.
         pool_name: Target pool (e.g., ``"default"``).
+        admission_pool: Logical pool the item was admitted to. Absent when empty.
         machine_profile: Required GPU type (e.g., ``"l4"``). Workers validate this.
         bundle_config_hash: Expected bundle config hash from the gateway's ModelRegistry.
             Workers compare this against their own computed hash and NAK items with
@@ -64,10 +66,15 @@ class WorkItem(_WorkItemRequired, total=False):
             a local route that refused it; names the refusal. The worker answers such an item
             with an error result when the backend requests a retry. Admission and
             readiness barriers retain their existing retry behavior.
+        numerical_admission_sha256: Present only on an admitted numerical remote attempt.
+        accepts_result_chunks: Whether the gateway accepts a result as ``result_chunk_v1``
+            envelopes. Absent or false means one ``WorkResult`` message.
     """
 
     bundle_config_hash: str
     display_model: str
+    engine: str
+    admission_pool: str
 
     # Item payload (inline or reference)
     item: dict[str, Any] | None
@@ -93,6 +100,9 @@ class WorkItem(_WorkItemRequired, total=False):
     # ``adapter.generate(...)``. Keys: prompt (str), max_new_tokens (int),
     # temperature (float), top_p (float), stop (list[str]).
     generate: dict[str, Any] | None
+    # Routing and prompt-cache hints, carried next to ``generate``.
+    routing_key: str | None
+    prompt_cache_key: str | None
 
     # W3C Trace Context propagation. Populated by the gateway
     # when it has an active span (extracted from the inbound
@@ -110,6 +120,8 @@ class WorkItem(_WorkItemRequired, total=False):
 
     deadline: float
     fallback_reason: str
+    numerical_admission_sha256: str
+    accepts_result_chunks: bool
 
 
 class _WorkResultRequired(TypedDict):
