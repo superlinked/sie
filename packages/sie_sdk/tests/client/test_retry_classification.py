@@ -50,6 +50,7 @@ from sie_sdk.client._shared import (
     DEFAULT_PROVISION_TIMEOUT_S,
     DEFAULT_READ_TIMEOUT_S,
     LORA_LOADING_MAX_RETRIES,
+    MODAL_CONTINUATION_MAX_HOPS,
     get_retry_after,
     resolve_timeouts,
 )
@@ -1486,50 +1487,220 @@ async def test_async_final_attempt_follows_its_continuation(
     assert (budget_clock.now, retries) == (_FINAL_ATTEMPT_BUDGET_S, 1)
 
 
+def _run_sync(
+    stub: _StubServer, operation: str, client_kwargs: dict[str, Any] | None = None, **kwargs: Any
+) -> SIEError | None:
+    with SIEClient(stub.url, **(client_kwargs or {})) as client:
+        try:
+            _call_sync(client, operation, **kwargs)
+        except SIEError as raised:
+            return raised
+    return None
+
+
+async def _run_async(
+    stub: _StubServer, operation: str, client_kwargs: dict[str, Any] | None = None, **kwargs: Any
+) -> SIEError | None:
+    async with SIEAsyncClient(stub.url, **(client_kwargs or {})) as client:
+        try:
+            await _call_async(client, operation, **kwargs)
+        except SIEError as raised:
+            return raised
+    return None
+
+
+def _model_load_failed() -> _Reply:
+    body = {"detail": {"code": "MODEL_LOAD_FAILED", "message": "gated", "error_class": "GATED", "permanent": True}}
+    return _Reply(502, json.dumps(body).encode(), dict(_JSON_HEADERS))
+
+
 # A response that came back through a continuation answers a request the
-# server already accepted. A refusal in it is final: the SDK raises its typed
-# error and never sends the POST again, which could run the request twice.
+# server already accepted. For generate, responses and chat_completions, which
+# are not idempotent, an error in it is final: the SDK raises its typed error
+# and never sends the POST again, which could run the request twice.
+_NON_IDEMPOTENT_CONTINUED = ("generate", "responses", "chat_completions")
 _ACCEPTED_REFUSALS: dict[str, tuple[_Reply, type[SIEError]]] = {
     "provisioning": (_coded(503, "PROVISIONING", "1"), ProvisioningError),
     "queue_full": (_coded(503, "QUEUE_FULL", "1"), ServerError),
     "rate_limit": (_coded(429, "RATE_LIMIT", "1"), RateLimitError),
     "model_loading": (_coded(503, "MODEL_LOADING", "1"), ModelLoadingError),
     "resource_exhausted": (_coded(503, "RESOURCE_EXHAUSTED", "1"), ResourceExhaustedError),
+    "gateway_timeout": (_coded(504, "GATEWAY_TIMEOUT", "1"), ServerError),
+    "lora_loading": (_lora_loading(), ServerError),
+    "model_load_failed": (_model_load_failed(), ModelLoadFailedError),
 }
 
 
-@pytest.mark.parametrize("operation", _CONTINUED_OPERATIONS)
+@pytest.mark.parametrize("operation", _NON_IDEMPOTENT_CONTINUED)
 @pytest.mark.parametrize("refusal", list(_ACCEPTED_REFUSALS))
 def test_sync_refusal_after_a_continuation_is_not_sent_again(
     stub: _StubServer, budget_clock: _BudgetClock, refusal: str, operation: str
 ) -> None:
     reply, raises = _ACCEPTED_REFUSALS[refusal]
     stub.replies = [_CONTINUATION, reply, _success(operation)]
-    error: SIEError | None = None
-    with SIEClient(stub.url) as client:
-        try:
-            _call_sync(client, operation, provision_timeout_s=_LADDER_BUDGET_S)
-        except SIEError as raised:
-            error = raised
+    error = _run_sync(stub, operation, provision_timeout_s=_LADDER_BUDGET_S)
     assert type(error) is raises
     assert (stub.methods, budget_clock.now) == (["POST", "GET"], 0.0)
 
 
-@pytest.mark.parametrize("operation", _CONTINUED_OPERATIONS)
+@pytest.mark.parametrize("operation", _NON_IDEMPOTENT_CONTINUED)
 @pytest.mark.parametrize("refusal", list(_ACCEPTED_REFUSALS))
 async def test_async_refusal_after_a_continuation_is_not_sent_again(
     stub: _StubServer, budget_clock: _BudgetClock, refusal: str, operation: str
 ) -> None:
     reply, raises = _ACCEPTED_REFUSALS[refusal]
     stub.replies = [_CONTINUATION, reply, _success(operation)]
-    error: SIEError | None = None
-    async with SIEAsyncClient(stub.url) as client:
-        try:
-            await _call_async(client, operation, provision_timeout_s=_LADDER_BUDGET_S)
-        except SIEError as raised:
-            error = raised
+    error = await _run_async(stub, operation, provision_timeout_s=_LADDER_BUDGET_S)
     assert type(error) is raises
     assert (stub.methods, budget_clock.now) == (["POST", "GET"], 0.0)
+
+
+# encode, score and extract are idempotent, so a refusal that came back through
+# a continuation follows their usual rule and the request is sent again. A
+# failed model load is still raised at once.
+_IDEMPOTENT_RETRIED = {
+    "provisioning": _coded(503, "PROVISIONING", "1"),
+    "gateway_timeout": _coded(504, "GATEWAY_TIMEOUT", "1"),
+    "lora_loading": _lora_loading(),
+}
+
+
+@pytest.mark.parametrize("operation", _IDEMPOTENT_OPERATIONS)
+@pytest.mark.parametrize("refusal", list(_IDEMPOTENT_RETRIED))
+def test_sync_idempotent_call_is_sent_again_after_a_continued_refusal(
+    stub: _StubServer, budget_clock: _BudgetClock, refusal: str, operation: str
+) -> None:
+    stub.replies = [_CONTINUATION, _IDEMPOTENT_RETRIED[refusal], _success(operation)]
+    error = _run_sync(stub, operation, provision_timeout_s=_LADDER_BUDGET_S, options={"lora": "adapter-a"})
+    assert error is None
+    assert stub.methods == ["POST", "GET", "POST"]
+
+
+@pytest.mark.parametrize("operation", _IDEMPOTENT_OPERATIONS)
+@pytest.mark.parametrize("refusal", list(_IDEMPOTENT_RETRIED))
+async def test_async_idempotent_call_is_sent_again_after_a_continued_refusal(
+    stub: _StubServer, budget_clock: _BudgetClock, refusal: str, operation: str
+) -> None:
+    stub.replies = [_CONTINUATION, _IDEMPOTENT_RETRIED[refusal], _success(operation)]
+    error = await _run_async(stub, operation, provision_timeout_s=_LADDER_BUDGET_S, options={"lora": "adapter-a"})
+    assert error is None
+    assert stub.methods == ["POST", "GET", "POST"]
+
+
+@pytest.mark.parametrize("operation", _IDEMPOTENT_OPERATIONS)
+def test_sync_idempotent_call_raises_a_continued_model_load_failure(
+    stub: _StubServer, budget_clock: _BudgetClock, operation: str
+) -> None:
+    stub.replies = [_CONTINUATION, _model_load_failed(), _success(operation)]
+    error = _run_sync(stub, operation, provision_timeout_s=_LADDER_BUDGET_S)
+    assert type(error) is ModelLoadFailedError
+    assert stub.methods == ["POST", "GET"]
+
+
+@pytest.mark.parametrize("operation", _IDEMPOTENT_OPERATIONS)
+async def test_async_idempotent_call_raises_a_continued_model_load_failure(
+    stub: _StubServer, budget_clock: _BudgetClock, operation: str
+) -> None:
+    stub.replies = [_CONTINUATION, _model_load_failed(), _success(operation)]
+    error = await _run_async(stub, operation, provision_timeout_s=_LADDER_BUDGET_S)
+    assert type(error) is ModelLoadFailedError
+    assert stub.methods == ["POST", "GET"]
+
+
+# The error raised for a continued refusal carries what the ladder's own error
+# carries: the GPU on ProvisioningError, and the retries already made on
+# ResourceExhaustedError.
+def test_sync_continued_refusal_keeps_gpu_and_retries(stub: _StubServer, budget_clock: _BudgetClock) -> None:
+    stub.replies = [_CONTINUATION, _coded(503, "PROVISIONING", "1")]
+    error = _run_sync(stub, "generate", provision_timeout_s=_LADDER_BUDGET_S, gpu="l4")
+    assert isinstance(error, ProvisioningError)
+    assert error.gpu == "l4"
+    stub.methods.clear()
+    stub.replies = [_coded(503, "RESOURCE_EXHAUSTED", "1"), _CONTINUATION, _coded(503, "RESOURCE_EXHAUSTED", "1")]
+    error = _run_sync(stub, "generate", provision_timeout_s=_LADDER_BUDGET_S)
+    assert isinstance(error, ResourceExhaustedError)
+    assert error.retries == 1
+    assert stub.methods == ["POST", "POST", "GET"]
+
+
+async def test_async_continued_refusal_keeps_gpu_and_retries(stub: _StubServer, budget_clock: _BudgetClock) -> None:
+    stub.replies = [_CONTINUATION, _coded(503, "PROVISIONING", "1")]
+    error = await _run_async(stub, "generate", provision_timeout_s=_LADDER_BUDGET_S, gpu="l4")
+    assert isinstance(error, ProvisioningError)
+    assert error.gpu == "l4"
+    stub.methods.clear()
+    stub.replies = [_coded(503, "RESOURCE_EXHAUSTED", "1"), _CONTINUATION, _coded(503, "RESOURCE_EXHAUSTED", "1")]
+    error = await _run_async(stub, "generate", provision_timeout_s=_LADDER_BUDGET_S)
+    assert isinstance(error, ResourceExhaustedError)
+    assert error.retries == 1
+    assert stub.methods == ["POST", "POST", "GET"]
+
+
+# extract names the model in InputTooLongError, also when the answer came back
+# through a continuation.
+def test_sync_continued_input_too_long_names_the_model(stub: _StubServer, budget_clock: _BudgetClock) -> None:
+    stub.replies = [_CONTINUATION, _coded(400, "INPUT_TOO_LONG")]
+    error = _run_sync(stub, "extract", provision_timeout_s=_LADDER_BUDGET_S)
+    assert isinstance(error, InputTooLongError)
+    assert error.model == "m"
+
+
+async def test_async_continued_input_too_long_names_the_model(stub: _StubServer, budget_clock: _BudgetClock) -> None:
+    stub.replies = [_CONTINUATION, _coded(400, "INPUT_TOO_LONG")]
+    error = await _run_async(stub, "extract", provision_timeout_s=_LADDER_BUDGET_S)
+    assert isinstance(error, InputTooLongError)
+    assert error.model == "m"
+
+
+# An error on the last allowed hop is raised like one on the first.
+def test_sync_refusal_on_the_last_hop_is_raised(stub: _StubServer, budget_clock: _BudgetClock) -> None:
+    stub.replies = [_CONTINUATION] * MODAL_CONTINUATION_MAX_HOPS + [
+        _coded(503, "PROVISIONING", "1"),
+        _success("generate"),
+    ]
+    error = _run_sync(stub, "generate", provision_timeout_s=_LADDER_BUDGET_S)
+    assert type(error) is ProvisioningError
+    assert stub.methods == ["POST"] + ["GET"] * MODAL_CONTINUATION_MAX_HOPS
+
+
+async def test_async_refusal_on_the_last_hop_is_raised(stub: _StubServer, budget_clock: _BudgetClock) -> None:
+    stub.replies = [_CONTINUATION] * MODAL_CONTINUATION_MAX_HOPS + [
+        _coded(503, "PROVISIONING", "1"),
+        _success("generate"),
+    ]
+    error = await _run_async(stub, "generate", provision_timeout_s=_LADDER_BUDGET_S)
+    assert type(error) is ProvisioningError
+    assert stub.methods == ["POST"] + ["GET"] * MODAL_CONTINUATION_MAX_HOPS
+
+
+# A refusal through the continuation of the final attempt, after a wait that
+# ended the budget, is raised too.
+def test_sync_refusal_after_the_final_attempt_continues_is_raised(
+    stub: _StubServer, budget_clock: _BudgetClock
+) -> None:
+    stub.replies = [
+        _BUDGET_ENDING_WAITS["model_loading"],
+        _CONTINUATION,
+        _coded(503, "PROVISIONING", "1"),
+        _success("generate"),
+    ]
+    error = _run_sync(stub, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
+    assert type(error) is ProvisioningError
+    assert (stub.methods, budget_clock.now) == (["POST", "POST", "GET"], _FINAL_ATTEMPT_BUDGET_S)
+
+
+async def test_async_refusal_after_the_final_attempt_continues_is_raised(
+    stub: _StubServer, budget_clock: _BudgetClock
+) -> None:
+    stub.replies = [
+        _BUDGET_ENDING_WAITS["model_loading"],
+        _CONTINUATION,
+        _coded(503, "PROVISIONING", "1"),
+        _success("generate"),
+    ]
+    error = await _run_async(stub, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
+    assert type(error) is ProvisioningError
+    assert (stub.methods, budget_clock.now) == (["POST", "POST", "GET"], _FINAL_ATTEMPT_BUDGET_S)
 
 
 # Once the budget is spent, continuation fetches together get one client read
@@ -1565,6 +1736,144 @@ async def test_async_continuations_after_the_budget_share_one_read_timeout(
         with pytest.raises(ProvisioningError):
             await _call_async(client, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
     assert stub.methods == ["POST", "POST", "GET", "GET", "GET", "GET"]
+
+
+def _advance_per_request(clock: _BudgetClock, seconds: list[float]) -> Callable[[str], None]:
+    """Move the budget clock by the next amount on each request, then by 0."""
+    pending = list(seconds)
+
+    def advance(_method: str) -> None:
+        clock.sleep(pending.pop(0) if pending else 0.0)
+
+    return advance
+
+
+# The final attempt's result may take as long as the call's own read timeout.
+# With read_timeout_s=600, a 303 after 150 s and a result fetch of 150 s more
+# still return the result.
+def test_sync_final_attempt_result_waits_for_the_calls_read_timeout(
+    stub: _StubServer, budget_clock: _BudgetClock
+) -> None:
+    stub.replies = [_coded(503, "MODEL_LOADING", "300"), _CONTINUATION, _CONTINUATION, _success("generate")]
+    stub.on_request = _advance_per_request(budget_clock, [0.0, 150.0, 150.0, 150.0])
+    error = _run_sync(stub, "generate", provision_timeout_s=60.0, read_timeout_s=600.0)
+    assert error is None
+    assert (stub.methods, budget_clock.now) == (["POST", "POST", "GET", "GET"], 510.0)
+
+
+async def test_async_final_attempt_result_waits_for_the_calls_read_timeout(
+    stub: _StubServer, budget_clock: _BudgetClock
+) -> None:
+    stub.replies = [_coded(503, "MODEL_LOADING", "300"), _CONTINUATION, _CONTINUATION, _success("generate")]
+    stub.on_request = _advance_per_request(budget_clock, [0.0, 150.0, 150.0, 150.0])
+    error = await _run_async(stub, "generate", provision_timeout_s=60.0, read_timeout_s=600.0)
+    assert error is None
+    assert (stub.methods, budget_clock.now) == (["POST", "POST", "GET", "GET"], 510.0)
+
+
+# The deadline is the end of the budget plus the read timeout: 20 + 40 s. The
+# first fetch leaves 62.5 ms of it, and the second takes 200 ms of real time,
+# so the deadline ends during that fetch. That raises ProvisioningError, as
+# when it ends between fetches.
+def test_sync_deadline_ending_during_a_fetch_raises_provisioning_error(
+    stub: _StubServer, budget_clock: _BudgetClock
+) -> None:
+    stub.replies = [
+        _BUDGET_ENDING_WAITS["model_loading"],
+        _CONTINUATION,
+        _CONTINUATION,
+        replace(_success("generate"), delay_s=0.2),
+    ]
+    stub.on_request = _advance_per_request(budget_clock, [0.0, 0.0, 39.9375])
+    error = _run_sync(stub, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S, read_timeout_s=_READ_TIMEOUT_S)
+    assert type(error) is ProvisioningError
+    assert stub.methods == ["POST", "POST", "GET", "GET"]
+
+
+async def test_async_deadline_ending_during_a_fetch_raises_provisioning_error(
+    stub: _StubServer, budget_clock: _BudgetClock
+) -> None:
+    stub.replies = [
+        _BUDGET_ENDING_WAITS["model_loading"],
+        _CONTINUATION,
+        _CONTINUATION,
+        replace(_success("generate"), delay_s=0.2),
+    ]
+    stub.on_request = _advance_per_request(budget_clock, [0.0, 0.0, 39.9375])
+    error = await _run_async(
+        stub, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S, read_timeout_s=_READ_TIMEOUT_S
+    )
+    assert type(error) is ProvisioningError
+    assert stub.methods == ["POST", "POST", "GET", "GET"]
+
+
+# Before any capacity wait, fetches are capped by the budget. A fetch the end
+# of the budget cuts short raises ProvisioningError too.
+def test_sync_budget_ending_during_a_fetch_raises_provisioning_error(
+    stub: _StubServer, budget_clock: _BudgetClock
+) -> None:
+    stub.replies = [_CONTINUATION, replace(_success("generate"), delay_s=0.2)]
+    stub.on_request = _advance_per_request(budget_clock, [_FINAL_ATTEMPT_BUDGET_S - 0.0625])
+    error = _run_sync(stub, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
+    assert type(error) is ProvisioningError
+    assert stub.methods == ["POST", "GET"]
+
+
+async def test_async_budget_ending_during_a_fetch_raises_provisioning_error(
+    stub: _StubServer, budget_clock: _BudgetClock
+) -> None:
+    stub.replies = [_CONTINUATION, replace(_success("generate"), delay_s=0.2)]
+    stub.on_request = _advance_per_request(budget_clock, [_FINAL_ATTEMPT_BUDGET_S - 0.0625])
+    error = await _run_async(stub, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
+    assert type(error) is ProvisioningError
+    assert stub.methods == ["POST", "GET"]
+
+
+class _SlowSlot:
+    """A concurrency slot that, once ``after`` requests were sent, takes ``seconds`` of budget clock to get."""
+
+    def __init__(self, stub: _StubServer, clock: _BudgetClock, *, after: int, seconds: float) -> None:
+        self._stub, self._clock, self._after, self._seconds = stub, clock, after, seconds
+
+    async def __aenter__(self) -> None:
+        if len(self._stub.methods) == self._after:
+            self._clock.sleep(self._seconds)
+
+    async def __aexit__(self, *_exc: object) -> None:
+        return None
+
+
+# A fetch that waits for a concurrency slot checks the deadline once it has the
+# slot. Here the slot frees 45 s after the final POST, past the 40 s deadline.
+async def test_async_fetch_after_a_slot_wait_checks_the_deadline(stub: _StubServer, budget_clock: _BudgetClock) -> None:
+    stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _CONTINUATION, _success("generate")]
+    async with SIEAsyncClient(stub.url, max_concurrency=1) as client:
+        client._semaphore = _SlowSlot(stub, budget_clock, after=2, seconds=45.0)  # type: ignore[assignment]
+        with pytest.raises(ProvisioningError):
+            await _call_async(
+                client, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S, read_timeout_s=_READ_TIMEOUT_S
+            )
+    assert stub.methods == ["POST", "POST"]
+
+
+# A final attempt sent with budget left starts the deadline only when the
+# budget ends: a 3 s wait, then fetches of 7 s each against a 60 s budget and a
+# 40 s read timeout. The deadline is 60 + 40 s, so fetches start at 3, 10, ...,
+# 94, and the one due at 101 is not sent.
+def test_sync_deadline_starts_when_the_budget_ends(stub: _StubServer, budget_clock: _BudgetClock) -> None:
+    stub.replies = [_coded(503, "MODEL_LOADING", "3"), _CONTINUATION]
+    stub.on_request = _advance_on_get(budget_clock, 7.0)
+    error = _run_sync(stub, "generate", provision_timeout_s=60.0, read_timeout_s=_READ_TIMEOUT_S)
+    assert type(error) is ProvisioningError
+    assert stub.methods == ["POST", "POST"] + ["GET"] * 14
+
+
+async def test_async_deadline_starts_when_the_budget_ends(stub: _StubServer, budget_clock: _BudgetClock) -> None:
+    stub.replies = [_coded(503, "MODEL_LOADING", "3"), _CONTINUATION]
+    stub.on_request = _advance_on_get(budget_clock, 7.0)
+    error = await _run_async(stub, "generate", provision_timeout_s=60.0, read_timeout_s=_READ_TIMEOUT_S)
+    assert type(error) is ProvisioningError
+    assert stub.methods == ["POST", "POST"] + ["GET"] * 14
 
 
 # A wait clamped to the end of the budget can wake a little early. The final

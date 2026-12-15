@@ -114,7 +114,6 @@ from ._retry import (
     parse_generate_result,
 )
 from ._shared import (
-    CAPACITY_FINAL_ATTEMPT_MIN_S,
     DEFAULT_LEASE_RENEWAL_INTERVAL_S,
     DEFAULT_PROVISION_TIMEOUT_S,
     ESTIMATE_PATH,
@@ -133,6 +132,7 @@ from ._shared import (
     RESOURCE_EXHAUSTED_MAX_RETRIES,
     SDK_VERSION_HEADER,
     SERVER_VERSION_HEADER,
+    AcceptedRequest,
     attach_gateway_timing,
     attach_request_metadata,
     attempt_timeout_cap,
@@ -143,6 +143,8 @@ from ._shared import (
     build_responses_body,
     check_version_skew,
     compute_retry_delay,
+    continuation_deadline,
+    continuation_timeout,
     convert_score_images_for_wire,
     copy_base_url_headers,
     get_sdk_version,
@@ -658,65 +660,67 @@ class SIEAsyncClient:
         *,
         start_time: float,
         budget_s: float,
+        budget_left_at_send: float,
         accept: str = JSON_CONTENT_TYPE,
         traceparent: str | None = None,
+        read_timeout_s: float | None = None,
         final_attempt: bool = False,
-        model: str | None = None,
+        accepted: AcceptedRequest | None = None,
     ) -> _AioResponse:
         """Consume bounded same-origin Modal 303 result URLs without replaying POST.
 
-        ``final_attempt`` marks the response to any attempt made right after a
-        capacity wait, whether or not the wait ended the budget. The server has
-        accepted that request, so its result is fetched even once the budget
-        is spent, always with GET and never by sending the request again, for
-        at most :data:`MODAL_CONTINUATION_MAX_HOPS` hops. Each fetch is capped
-        by the remaining budget while more than
-        :data:`CAPACITY_FINAL_ATTEMPT_MIN_S` is left. After that, all further
-        fetches share one client read timeout.
+        Each fetch uses GET with the attempt's read timeout (``read_timeout_s``,
+        else the client's), for at most :data:`MODAL_CONTINUATION_MAX_HOPS`
+        hops, and no fetch is made or waited for past one deadline (see
+        :func:`continuation_deadline`). Before any capacity wait that deadline
+        is the end of the budget. ``final_attempt`` marks the attempt sent
+        right after a capacity wait: the server has accepted it, so its result
+        is fetched until one read timeout after the later of its send and the
+        end of the budget. A deadline that runs out, between fetches, while a
+        fetch waits for a concurrency slot or during a fetch, raises
+        :class:`ProvisioningError`.
 
-        A response that came back through a continuation answers a request the
-        server accepted. An error in it is raised as final (see
-        :func:`raise_for_accepted_response`), so no retry ladder sends the POST
-        again. ``model`` names the model in that error.
+        ``accepted`` is given for a non-idempotent request. An error in a
+        response that came back through a continuation is then raised as
+        final (see :func:`raise_for_accepted_response`), so no retry ladder
+        sends the POST again. Without it the response goes back to the
+        caller's ladder, which may send an idempotent request again.
         """
+        read_s = read_timeout_s if read_timeout_s is not None else self._timeout
+        deadline = continuation_deadline(
+            start_time=start_time,
+            budget_s=budget_s,
+            budget_left_at_send=budget_left_at_send,
+            read_s=read_s,
+            final_attempt=final_attempt,
+        )
         continued = False
-        overrun_deadline: float | None = None
         for _ in range(MODAL_CONTINUATION_MAX_HOPS):
             path = modal_continuation_path(self._base_url, response)
             if path is None:
-                if continued:
-                    raise_for_accepted_response(response, model=model)
+                if continued and accepted is not None:
+                    raise_for_accepted_response(response, accepted)
                 return response
-            now = time.monotonic()
-            remaining = budget_s - (now - start_time)
-            if remaining <= 0 and not final_attempt:
-                msg = f"Provision timeout ({budget_s:.1f}s) exceeded while awaiting request result"
-                raise ProvisioningError(msg)
-            if final_attempt and remaining <= CAPACITY_FINAL_ATTEMPT_MIN_S:
-                # The budget is spent. Every fetch from here shares one read
-                # timeout, so a result that keeps redirecting cannot hold the
-                # call for a read timeout per hop.
-                if overrun_deadline is None:
-                    overrun_deadline = now + self._timeout
-                remaining = overrun_deadline - now
-                if remaining <= 0:
-                    msg = (
-                        f"Provision timeout ({budget_s:.1f}s) exceeded, and the accepted request's result "
-                        f"did not arrive within one more read timeout ({self._timeout:.1f}s)"
-                    )
-                    raise ProvisioningError(msg)
+            left = read_s
             try:
-                async with (
-                    self._throttle(),
-                    self._ensure_session().get(
+                async with self._throttle():
+                    # Measured once the slot is held, so a wait for it counts.
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise continuation_timeout(budget_s, read_s, final_attempt=final_attempt)
+                    async with self._ensure_session().get(
                         path,
                         headers=self._headers_for_request(path, {"Accept": accept}, traceparent=traceparent),
-                        timeout=self._attempt_timeout(remaining),
+                        timeout=self._attempt_timeout(left, min(read_s, left)),
                         allow_redirects=False,
-                    ) as raw,
-                ):
-                    content = await raw.read()
-                    response = _AioResponse(raw.status, content, raw.headers)
+                    ) as raw:
+                        content = await raw.read()
+                        response = _AioResponse(raw.status, content, raw.headers)
+            except _TIMEOUT_ERRORS as exc:
+                if left < read_s:
+                    raise continuation_timeout(budget_s, read_s, final_attempt=final_attempt) from exc
+                msg = f"Failed to retrieve the in-flight generation result: {type(exc).__name__}"
+                raise SIEConnectionError(msg) from exc
             except (aiohttp.ClientError, OSError) as exc:
                 msg = f"Failed to retrieve the in-flight generation result: {type(exc).__name__}"
                 raise SIEConnectionError(msg) from exc
@@ -724,7 +728,8 @@ class SIEAsyncClient:
         if modal_continuation_path(self._base_url, response) is not None:
             msg = f"Provisioning result remained in flight after {MODAL_CONTINUATION_MAX_HOPS} continuation hops"
             raise ProvisioningError(msg)
-        raise_for_accepted_response(response, model=model)
+        if accepted is not None:
+            raise_for_accepted_response(response, accepted)
         return response
 
     def _resolve_gpu(self, gpu: str | None) -> str | None:
@@ -1471,8 +1476,8 @@ class SIEAsyncClient:
                 response,
                 start_time=start_time,
                 budget_s=timeout,
+                budget_left_at_send=remaining,
                 final_attempt=final_attempt,
-                model=model,
                 accept=MSGPACK_CONTENT_TYPE,
                 traceparent=traceparent,
             )
@@ -2044,8 +2049,8 @@ class SIEAsyncClient:
                 response,
                 start_time=start_time,
                 budget_s=timeout,
+                budget_left_at_send=remaining,
                 final_attempt=final_attempt,
-                model=model,
                 accept=MSGPACK_CONTENT_TYPE,
             )
 
@@ -2210,7 +2215,13 @@ class SIEAsyncClient:
                 raise SIEConnectionError(msg) from e
 
             response = await self._follow_modal_continuations(
-                response, start_time=start_time, budget_s=timeout, final_attempt=final_attempt, model=model
+                response,
+                start_time=start_time,
+                budget_s=timeout,
+                budget_left_at_send=remaining,
+                read_timeout_s=read_timeout_s,
+                final_attempt=final_attempt,
+                accepted=AcceptedRequest(model=model, gpu=resolved_gpu, oom_retries=ladder.oom_retries),
             )
             raise_if_model_load_failed(response, model=model)
 
@@ -2353,7 +2364,13 @@ class SIEAsyncClient:
                 raise SIEConnectionError(msg) from e
 
             response = await self._follow_modal_continuations(
-                response, start_time=start_time, budget_s=timeout, final_attempt=final_attempt, model=model
+                response,
+                start_time=start_time,
+                budget_s=timeout,
+                budget_left_at_send=remaining,
+                read_timeout_s=read_timeout_s,
+                final_attempt=final_attempt,
+                accepted=AcceptedRequest(model=model, gpu=resolved_gpu, oom_retries=oom_retries),
             )
             if response.status_code == 200:
                 break
@@ -2587,7 +2604,13 @@ class SIEAsyncClient:
                 raise SIEConnectionError(msg) from e
 
             response = await self._follow_modal_continuations(
-                response, start_time=start_time, budget_s=timeout, final_attempt=final_attempt, model=model
+                response,
+                start_time=start_time,
+                budget_s=timeout,
+                budget_left_at_send=remaining,
+                read_timeout_s=read_timeout_s,
+                final_attempt=final_attempt,
+                accepted=AcceptedRequest(model=model, gpu=resolved_gpu, oom_retries=oom_retries),
             )
             if response.status_code == 200:
                 break
@@ -3132,8 +3155,8 @@ class SIEAsyncClient:
                 response,
                 start_time=start_time,
                 budget_s=timeout,
+                budget_left_at_send=remaining,
                 final_attempt=final_attempt,
-                model=model,
                 accept=MSGPACK_CONTENT_TYPE,
             )
 
