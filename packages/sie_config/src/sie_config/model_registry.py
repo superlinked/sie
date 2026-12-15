@@ -1526,10 +1526,57 @@ class ModelRegistry:
 
         return created_profiles, skipped_profiles, affected_bundles
 
+    def appended_full_config(self, config: dict, created_profiles: Iterable[str]) -> dict | None:
+        """The full model config ``add_model_config`` would hold after appending ``config``.
+
+        ``created_profiles`` are the profiles validation reported as new.
+        Returns None when the append adds no profile and no top-level field,
+        so the model would stay as it is.
+        """
+        with self._lock:
+            full_config, grows = self._appended_full_config_locked(config, created_profiles)
+            return full_config if grows else None
+
+    def _appended_full_config_locked(self, config: dict, created_profiles: Iterable[str]) -> tuple[dict, bool]:
+        """The appended full model config, and whether the append adds a profile or a top-level field."""
+        sie_id = config["sie_id"]
+        profiles = config["profiles"]
+        # Append-only merge of the full model config. Non-profile
+        # top-level fields from the new body are added if absent and
+        # preserved if already present; conflicts on existing
+        # non-profile fields are rejected in config_api before we get
+        # here, so a simple "incoming fills in gaps" semantic is safe.
+        #
+        # Profiles: only *newly created* profiles are inserted from
+        # the incoming body (their full raw dict, so non-hash fields
+        # like `extends`, `model_name`, `revision`, custom keys are
+        # preserved). Existing profiles are left untouched in
+        # `merged_profiles_full` — their original raw form was stored
+        # on the first write and overwriting them from
+        # `_model_profile_configs` would silently drop non-hash keys,
+        # since that cache only holds the canonical 4-field subset.
+        new_full_config: dict = dict(self._model_full_configs.get(sie_id, {}))
+        grows = False
+        for key, value in config.items():
+            if key == "profiles":
+                continue
+            if key not in new_full_config:
+                new_full_config[key] = value
+                grows = True
+        merged_profiles_full: dict = dict(new_full_config.get("profiles", {}))
+        for pname in created_profiles:
+            incoming = profiles.get(pname)
+            if isinstance(incoming, dict):
+                merged_profiles_full[pname] = dict(incoming)
+                grows = True
+        new_full_config["profiles"] = merged_profiles_full
+        if "sie_id" not in new_full_config:
+            new_full_config["sie_id"] = sie_id
+        return new_full_config, grows
+
     def add_model_config(
         self,
         config: dict,
-        check_full_config: Callable[[dict], None] | None = None,
     ) -> tuple[list[str], list[str], list[str]]:
         """Add a model config at runtime (from Config API or NATS notification).
 
@@ -1538,10 +1585,6 @@ class ModelRegistry:
 
         Args:
             config: Parsed model config dict with sie_id, profiles, etc.
-            check_full_config: Called with the model's merged config before
-                the registry takes it, when the append adds a profile or a
-                top-level field; an exception it raises leaves the registry
-                unchanged.
 
         Returns:
             Tuple of (created_profiles, skipped_profiles, affected_bundles).
@@ -1576,40 +1619,10 @@ class ModelRegistry:
             for pname in created_profiles:
                 new_profile_configs[pname] = _canonical_profile_dict(profiles[pname])
 
-            # Append-only merge of the full model config. Non-profile
-            # top-level fields from the new body are added if absent and
-            # preserved if already present; conflicts on existing
-            # non-profile fields are rejected in config_api before we get
-            # here, so a simple "incoming fills in gaps" semantic is safe.
-            #
-            # Profiles: only *newly created* profiles are inserted from
-            # the incoming body (their full raw dict, so non-hash fields
-            # like `extends`, `model_name`, `revision`, custom keys are
-            # preserved). Existing profiles are left untouched in
-            # `merged_profiles_full` — their original raw form was stored
-            # on the first write and overwriting them from
-            # `_model_profile_configs` would silently drop non-hash keys,
-            # since that cache only holds the canonical 4-field subset.
-            new_full_config: dict = dict(self._model_full_configs.get(sie_id, {}))
-            grows = bool(created_profiles)
-            for key, value in config.items():
-                if key == "profiles":
-                    continue
-                if key not in new_full_config:
-                    new_full_config[key] = value
-                    grows = True
-            merged_profiles_full: dict = dict(new_full_config.get("profiles", {}))
-            for pname in created_profiles:
-                incoming = profiles.get(pname)
-                if isinstance(incoming, dict):
-                    merged_profiles_full[pname] = dict(incoming)
-            new_full_config["profiles"] = merged_profiles_full
-            if "sie_id" not in new_full_config:
-                new_full_config["sie_id"] = sie_id
+            new_full_config, _grows = self._appended_full_config_locked(config, created_profiles)
+            merged_profiles_full: dict = new_full_config["profiles"]
 
             validate_routing_config(new_full_config)
-            if check_full_config is not None and grows:
-                check_full_config(new_full_config)
 
             new_adapter_modules_set = _adapter_modules_for_profiles(merged_profiles_full)
             route_adapter_modules = _base_route_adapter_modules(merged_profiles_full)

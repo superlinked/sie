@@ -1447,6 +1447,27 @@ def test_write_answers_400_for_yaml_nested_too_deeply_to_load(tmp_path: Path, me
     assert response.json()["detail"] == {"error": "parse_error", "message": "Invalid YAML: nested too deeply to load"}
 
 
+def test_an_append_to_a_filesystem_model_counts_the_profiles_the_registry_keeps(tmp_path: Path) -> None:
+    """With a store, the stored YAML of a filesystem model holds only the appended profiles, and the registry
+    also keeps the filesystem ones, so the model the registry takes is checked before anything is written.
+    """
+    # 180 uses of a 20,000-character string: about 3.6 million in size.
+    runtime = "        s: &s " + "x" * 20_000 + "\n        big: [" + ", ".join(["*s"] * 179) + "]"
+    filesystem = _model_yaml("org/model", "0.5").replace("        temperature: 0.5", runtime)
+    client = _client(tmp_path, {"org__model": filesystem})
+    second = _model_yaml("org/model", "x" * 700_000).replace("  default:", "  second:")
+
+    response = client.post("/v1/configs/models", content=second)
+
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]["details"][0]
+    assert detail["field"] == "profiles"
+    assert "is larger than 4194304 once its aliases are written out" in detail["message"]
+    assert client.app.state.config_store.list_models() == []
+    assert client.app.state.config_store.read_epoch() == 0
+    assert client.app.state.model_registry.get_full_config("org/model")["profiles"].keys() == {"default"}
+
+
 def test_an_unchanged_replay_to_a_model_already_past_the_cap_is_accepted(tmp_path: Path) -> None:
     """A filesystem model may pass the expansion cap; a replay that changes nothing is skipped as before."""
     runtime = "        s: &s " + "x" * 20_000 + "\n        big: [" + ", ".join(["*s"] * 249) + "]"

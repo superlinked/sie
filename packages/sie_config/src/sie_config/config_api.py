@@ -1083,6 +1083,14 @@ async def add_model(request: Request) -> Response:
             #        mutating existing metadata is NOT append-only, so
             #        it must go through an explicit operation, not get
             #        smuggled into a profile-append request.
+            # The registry keeps the model's fields and profiles, filesystem
+            # ones included, and adds what the append lacks. Without a store,
+            # the NATS delta and export write the model it holds, so that model
+            # is checked before anything is written, when the append grows it.
+            appended = model_registry.appended_full_config(config, created_profiles)
+            if appended is not None:
+                _reject_past_stored_caps(appended)
+
             epoch = 0
             config_yaml = ""
             if config_store and created_profiles:
@@ -1143,13 +1151,8 @@ async def add_model(request: Request) -> Response:
             #    succeed. If it does raise (e.g. OOM, bug), the on-disk
             #    YAML is still the source of truth and will be picked up
             #    by the next `reload()` or service restart.
-            # Without a store the registry merges the append, and the NATS
-            # delta and export write the model it holds, so that model is
-            # checked before the registry takes it, when the append grows it.
             try:
-                applied_created, applied_skipped, applied_affected = model_registry.add_model_config(
-                    config, check_full_config=None if config_store else _reject_past_stored_caps
-                )
+                applied_created, applied_skipped, applied_affected = model_registry.add_model_config(config)
             except ValueError as e:  # pragma: no cover -- defense in depth
                 raise HTTPException(
                     status_code=422,
