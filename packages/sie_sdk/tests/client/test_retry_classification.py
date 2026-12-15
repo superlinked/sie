@@ -2429,3 +2429,58 @@ def test_sync_injected_client_gets_the_body_hook_once(stub: _StubServer) -> None
         clients = [SIEClient(stub.url, http_client=http) for _ in range(2)]
         assert http.event_hooks["response"].count(sync_module._read_body_within_deadline) == 1
         assert len(clients) == 2
+
+
+def _read_in_hook(response: httpx.Response) -> None:
+    """A response hook of the caller's own that reads the body, as a logging hook may."""
+    response.read()
+
+
+def _tag_in_hook(response: httpx.Response) -> None:
+    """A second response hook of the caller's own, to check their order is kept."""
+
+
+# The body hook runs before the http_client's own response hooks. httpx runs
+# them in order and keeps the body a hook reads, so a hook that ran first
+# would read a trickled body with no limit.
+def test_sync_injected_client_runs_the_body_hook_first(stub: _StubServer) -> None:
+    with httpx.Client(base_url=stub.url, event_hooks={"response": [_read_in_hook, _tag_in_hook]}) as http:
+        client = SIEClient(stub.url, http_client=http)
+        assert http.event_hooks["response"] == [sync_module._read_body_within_deadline, _read_in_hook, _tag_in_hook]
+        assert client is not None
+
+
+@pytest.mark.parametrize("operation", _CONTINUED_OPERATIONS)
+def test_sync_injected_client_with_a_reading_hook_stops_after_the_budget(
+    stub: _StubServer, budget_clock: _BudgetClock, operation: str
+) -> None:
+    stub.replies = [_trickled(_success(operation), budget_clock)]
+    started = time.perf_counter()
+    with httpx.Client(
+        base_url=stub.url, timeout=httpx.Timeout(_SHORT_READ_S), event_hooks={"response": [_read_in_hook]}
+    ) as http:
+        error = _run_sync(
+            stub, operation, {"http_client": http, "read_timeout_s": _SHORT_READ_S}, provision_timeout_s=0.5
+        )
+    assert type(error) is SIEConnectionError
+    assert stub.methods == ["POST"]
+    assert time.perf_counter() - started < 2.0
+
+
+def test_sync_injected_client_with_a_reading_hook_stops_the_result_at_the_deadline(
+    stub: _StubServer, budget_clock: _BudgetClock
+) -> None:
+    stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _CONTINUATION, _trickled(_success("generate"), budget_clock)]
+    started = time.perf_counter()
+    with httpx.Client(
+        base_url=stub.url, timeout=httpx.Timeout(_SHORT_READ_S), event_hooks={"response": [_read_in_hook]}
+    ) as http:
+        error = _run_sync(
+            stub,
+            "generate",
+            {"http_client": http, "read_timeout_s": _SHORT_READ_S},
+            provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S,
+        )
+    assert type(error) is ProvisioningError
+    assert stub.methods == ["POST", "POST", "GET"]
+    assert time.perf_counter() - started < 2.0

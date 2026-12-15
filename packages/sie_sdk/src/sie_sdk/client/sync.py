@@ -508,10 +508,12 @@ class SIEClient:
             http_client.event_hooks["request"].append(partial(_confine_injected_client_origin, base_url=self._base_url))
             http_client.event_hooks["request"].extend(client_kwargs.get("event_hooks", {}).get("request", []))
             # Several clients may share one http_client, and the hook must
-            # bound a body once.
+            # bound a body once. It runs before the http_client's own response
+            # hooks: httpx keeps a body a hook reads, so a hook that read it
+            # first would read it with no limit.
             response_hooks = http_client.event_hooks["response"]
             if not any(hook is _read_body_within_deadline for hook in response_hooks):
-                response_hooks.append(_read_body_within_deadline)
+                http_client.event_hooks["response"] = [_read_body_within_deadline, *response_hooks]
             self._client = http_client
         # Per-thread request evidence lets benchmark callers account for SDK
         # retries without changing normal response payloads.
