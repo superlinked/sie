@@ -402,10 +402,17 @@ async def _read_capped_body(request: Request, limit: int, message: str) -> bytes
 
 
 def _reject_values_json_cannot_carry(config: dict[str, Any]) -> None:
-    """Reject with 422 a config holding a YAML ``.nan``, ``.inf`` or non-string key, naming where."""
+    """Reject with 422 a config holding a value or key JSON cannot carry, naming where.
+
+    That is a YAML ``.nan`` or ``.inf``, a key that is not a string, and any
+    other value outside mappings, lists, strings, integers, finite floats,
+    booleans, null, dates and datetimes, such as ``!!binary``, ``!!set`` or a
+    string with an unpaired surrogate.
+    """
     for path, problem in (
         (json_codec.first_non_finite(config), "is not a finite number"),
         (json_codec.first_non_str_key(config), "is a mapping key that is not a string"),
+        (json_codec.first_unsupported_value(config), "is not a value JSON can carry"),
     ):
         if path is not None:
             raise HTTPException(
@@ -728,6 +735,11 @@ async def add_model(request: Request) -> Response:
     try:
         try:
             config = yaml.safe_load(body.decode())
+        except UnicodeDecodeError as e:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "parse_error", "message": f"Body is not valid UTF-8: {e.reason} at byte {e.start}"},
+            ) from e
         except yaml.YAMLError as e:
             raise HTTPException(
                 status_code=400,
@@ -1179,6 +1191,11 @@ async def replace_model(request: Request, model_id: str) -> Response:
     try:
         try:
             config = yaml.safe_load(body.decode())
+        except UnicodeDecodeError as e:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "parse_error", "message": f"Body is not valid UTF-8: {e.reason} at byte {e.start}"},
+            ) from e
         except yaml.YAMLError as e:
             raise HTTPException(
                 status_code=400,

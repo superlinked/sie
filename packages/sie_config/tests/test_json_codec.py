@@ -682,3 +682,68 @@ def test_first_unsupported_value_names_the_path() -> None:
         is None
     )
     assert json_codec.first_unsupported_value({"a": [1, 2.5, True, None, "x", {"b": []}]}) is None
+
+
+@pytest.mark.parametrize(
+    "runtime_line",
+    [
+        "temperature: !!binary aGk=",
+        "temperature: !!set {a: null}",
+        'temperature: "\\uD800"',
+        '"\\uDC00": 1',
+    ],
+    ids=["binary", "set", "lone_surrogate", "lone_surrogate_key"],
+)
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_write_refuses_a_yaml_value_json_cannot_carry_and_export_still_works(
+    tmp_path: Path, method: str, runtime_line: str
+) -> None:
+    client = _client(tmp_path, {"org__good": _model_yaml("org/good", "0.5")})
+    body = _model_yaml("org/model", "0.5").replace("temperature: 0.5", runtime_line)
+    if method == "POST":
+        response = client.post("/v1/configs/models", content=body)
+    else:
+        response = client.put("/v1/configs/models/org/model", content=body)
+
+    assert response.status_code == 422
+    assert response.json()["detail"]["error"] == "validation_error"
+    assert response.json()["detail"]["details"][0]["field"].startswith("profiles.default.adapter_options.runtime")
+    assert client.get("/v1/configs/models/org/model").status_code == 404
+    assert client.get("/v1/configs/export").status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("value", "exported"),
+    [("2024-01-01", "2024-01-01"), ("2024-01-01 12:30:00", "2024-01-01T12:30:00")],
+    ids=["date", "datetime"],
+)
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_write_accepts_a_yaml_date_and_export_writes_it_in_iso_8601(
+    tmp_path: Path, method: str, value: str, exported: str
+) -> None:
+    client = _client(tmp_path)
+    body = _model_yaml("org/model", "0.5").replace(
+        "        temperature: 0.5", f"        temperature: 0.5\n        released: {value}"
+    )
+    if method == "POST":
+        response = client.post("/v1/configs/models", content=body)
+    else:
+        response = client.put("/v1/configs/models/org/model", content=body)
+
+    assert response.status_code in {200, 201}, response.text
+    models = {model["model_id"]: model for model in client.get("/v1/configs/export").json()["models"]}
+    runtime = models["org/model"]["model_config"]["profiles"]["default"]["adapter_options"]["runtime"]
+    assert runtime["released"] == exported
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_write_refuses_invalid_utf8_with_400(tmp_path: Path, method: str) -> None:
+    client = _client(tmp_path)
+    body = _model_yaml("org/model", "0.5").encode() + b"# \xff\n"
+    if method == "POST":
+        response = client.post("/v1/configs/models", content=body)
+    else:
+        response = client.put("/v1/configs/models/org/model", content=body)
+
+    assert response.status_code == 400
+    assert response.json()["detail"]["error"] == "parse_error"
