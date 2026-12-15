@@ -497,7 +497,7 @@ class TestSyncGenerate:
         mock_client.return_value.get.assert_called_once_with(
             "/v1/generate/m?__modal_attempt_token=opaque",
             headers={"Accept": "application/json"},
-            timeout=httpx.Timeout(150.0, connect=10.0),
+            timeout=httpx.Timeout(180.0, connect=10.0),
             extensions={"sie_response_deadline": _BodyLimit(not_after=ANY, whole_body=True)},
         )
         assert client.last_retry_count == 0

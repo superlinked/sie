@@ -2027,15 +2027,60 @@ async def test_async_slot_wait_stops_at_the_deadline(stub: _StubServer, budget_c
     assert waited < 1.0
 
 
-# The server answers a long request with its 303 at about the client's read
-# timeout. With the default timeouts the final attempt's 303 comes 150 s after
-# its send, and fetching the result takes 100 s more. The fetches get one read
-# timeout from that 303, so the result is returned.
+# The server answers a request still running after 150 s with a 303 to its
+# result, counted from when it received the request. The client counts its read
+# timeout from when it sent the request, so that 303 reaches it a little after
+# 150 s, and a result fetch that runs as long is redirected the same way. With
+# the default timeouts the client must still be waiting then. These tests run
+# 100 times faster: the default read timeout and the server's redirect point
+# are scaled down alike, and each 303 comes 50 ms after the redirect point.
+_SERVER_REDIRECT_AFTER_S = 150.0
+_TIME_SCALE = 100.0
+_LATE_REDIRECT = replace(_CONTINUATION, delay_s=_SERVER_REDIRECT_AFTER_S / _TIME_SCALE + 0.05)
+_LONG_OPERATIONS = ("generate", "responses", "chat_completions")
+
+
+@pytest.fixture
+def scaled_default_read_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(shared_module, "DEFAULT_READ_TIMEOUT_S", DEFAULT_READ_TIMEOUT_S / _TIME_SCALE)
+
+
+def test_default_read_timeout_outlasts_the_server_redirect() -> None:
+    assert DEFAULT_READ_TIMEOUT_S >= _SERVER_REDIRECT_AFTER_S + 15.0
+
+
+@pytest.mark.usefixtures("scaled_default_read_timeout")
+@pytest.mark.parametrize("redirects", [1, 2])
+@pytest.mark.parametrize("operation", _LONG_OPERATIONS)
+def test_sync_default_read_timeout_waits_for_the_server_redirect(
+    stub: _StubServer, operation: str, redirects: int
+) -> None:
+    stub.replies = [_LATE_REDIRECT] * redirects + [_success(operation)]
+    error = _run_sync(stub, operation)
+    assert error is None
+    assert stub.methods == ["POST"] + ["GET"] * redirects
+
+
+@pytest.mark.usefixtures("scaled_default_read_timeout")
+@pytest.mark.parametrize("redirects", [1, 2])
+@pytest.mark.parametrize("operation", _LONG_OPERATIONS)
+async def test_async_default_read_timeout_waits_for_the_server_redirect(
+    stub: _StubServer, operation: str, redirects: int
+) -> None:
+    stub.replies = [_LATE_REDIRECT] * redirects + [_success(operation)]
+    error = await _run_async(stub, operation)
+    assert error is None
+    assert stub.methods == ["POST"] + ["GET"] * redirects
+
+
+# The final attempt's 303 comes at the server's redirect point, 150 s after its
+# send, and fetching the result takes 100 s more. With the default timeouts the
+# fetches get one read timeout from that 303, so the result is returned.
 def test_sync_default_timeouts_fetch_the_result_after_a_late_redirect(
     stub: _StubServer, budget_clock: _BudgetClock
 ) -> None:
     stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _CONTINUATION, _success("generate")]
-    stub.on_request = _advance_per_request(budget_clock, [0.0, DEFAULT_READ_TIMEOUT_S, 100.0])
+    stub.on_request = _advance_per_request(budget_clock, [0.0, _SERVER_REDIRECT_AFTER_S, 100.0])
     error = _run_sync(stub, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
     assert error is None
     assert (stub.methods, budget_clock.now) == (["POST", "POST", "GET"], 270.0)
@@ -2045,24 +2090,27 @@ async def test_async_default_timeouts_fetch_the_result_after_a_late_redirect(
     stub: _StubServer, budget_clock: _BudgetClock
 ) -> None:
     stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _CONTINUATION, _success("generate")]
-    stub.on_request = _advance_per_request(budget_clock, [0.0, DEFAULT_READ_TIMEOUT_S, 100.0])
+    stub.on_request = _advance_per_request(budget_clock, [0.0, _SERVER_REDIRECT_AFTER_S, 100.0])
     error = await _run_async(stub, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
     assert error is None
     assert (stub.methods, budget_clock.now) == (["POST", "POST", "GET"], 270.0)
 
 
 # A result that keeps redirecting cannot stretch the call. The final POST's
-# 303 comes at 170 s and each fetch takes 50 s and answers 303 again. The
-# fetches stop one read timeout after that first 303, at 320 s: the budget
-# plus one read timeout for the request and one for its result.
-_REDIRECT_LOOP_BOUND_S = _FINAL_ATTEMPT_BUDGET_S + 2 * DEFAULT_READ_TIMEOUT_S
+# 303 comes at 170 s and each fetch takes 60 s and answers 303 again. The
+# fetches stop one read timeout after that first 303, at 350 s: the budget,
+# the server's 150 s for the request and one read timeout for its result.
+_REDIRECT_LOOP_BOUND_S = _FINAL_ATTEMPT_BUDGET_S + _SERVER_REDIRECT_AFTER_S + DEFAULT_READ_TIMEOUT_S
+_REDIRECT_LOOP_FETCH_S = DEFAULT_READ_TIMEOUT_S / 3
 
 
 def test_sync_repeated_redirects_stop_one_read_timeout_after_the_first(
     stub: _StubServer, budget_clock: _BudgetClock
 ) -> None:
     stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _CONTINUATION]
-    stub.on_request = _advance_per_request(budget_clock, [0.0, DEFAULT_READ_TIMEOUT_S] + [50.0] * 20)
+    stub.on_request = _advance_per_request(
+        budget_clock, [0.0, _SERVER_REDIRECT_AFTER_S] + [_REDIRECT_LOOP_FETCH_S] * 20
+    )
     error = _run_sync(stub, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
     assert type(error) is ProvisioningError
     assert stub.methods == ["POST", "POST", "GET", "GET", "GET"]
@@ -2073,7 +2121,9 @@ async def test_async_repeated_redirects_stop_one_read_timeout_after_the_first(
     stub: _StubServer, budget_clock: _BudgetClock
 ) -> None:
     stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _CONTINUATION]
-    stub.on_request = _advance_per_request(budget_clock, [0.0, DEFAULT_READ_TIMEOUT_S] + [50.0] * 20)
+    stub.on_request = _advance_per_request(
+        budget_clock, [0.0, _SERVER_REDIRECT_AFTER_S] + [_REDIRECT_LOOP_FETCH_S] * 20
+    )
     error = await _run_async(stub, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
     assert type(error) is ProvisioningError
     assert stub.methods == ["POST", "POST", "GET", "GET", "GET"]

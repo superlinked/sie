@@ -490,9 +490,14 @@ DEFAULT_RETRY_DELAY_S = 5.0  # Retry every 5 seconds if no Retry-After header
 
 # Per-attempt transport timeouts. The read timeout must outlast the gateway's
 # default 120 s request deadline so its typed 504 reaches the caller before
-# the client gives up on a request the server is still running.
+# the client gives up on a request the server is still running. It must also
+# outlast the 150 s after which the server answers a request still running
+# with a 303 to its result (see :func:`modal_continuation_path`). The server
+# counts from when it receives the request and the client from when it sends
+# it, so that 303 arrives a little after 150 s, and a result fetch that runs
+# as long is redirected the same way.
 DEFAULT_CONNECT_TIMEOUT_S = 10.0
-DEFAULT_READ_TIMEOUT_S = 150.0
+DEFAULT_READ_TIMEOUT_S = 180.0
 
 
 def resolve_timeouts(
@@ -1804,8 +1809,9 @@ def continuation_deadline(
     after a capacity wait has its result fetched until one read timeout after
     the later of the end of the budget and ``redirected_at``, when the 303
     that started the continuation arrived. That is never before the attempt
-    was sent. The server sends that 303 at about the default read timeout, so
-    counting from the send could leave no time to fetch the result. A result
+    was sent. The server sends that 303 about 150 s after it receives the
+    request, so counting from the send could leave little time to fetch the
+    result. A result
     that keeps redirecting does not move the deadline.
     """
     budget_end = start_time + budget_s

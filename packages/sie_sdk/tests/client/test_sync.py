@@ -18,7 +18,7 @@ class TestSIEClientInit:
             mock_client.assert_called_once()
             call_kwargs = mock_client.call_args.kwargs
             assert call_kwargs["base_url"] == "http://localhost:8080"
-            assert call_kwargs["timeout"] == httpx.Timeout(150.0, connect=10.0)
+            assert call_kwargs["timeout"] == httpx.Timeout(180.0, connect=10.0)
             assert call_kwargs["headers"]["Content-Type"] == "application/msgpack"
             assert "limits" not in call_kwargs
             client.close()

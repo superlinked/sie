@@ -470,9 +470,9 @@ result the server redirects the next attempt to is fetched with GET, never
 by sending the request again, even once the budget is spent. Those fetches
 use the call's read timeout (`read_timeout_s`, else the client's) and stop
 one read timeout after the later of the first redirect and the end of the
-budget. The server sends that redirect at about the default read timeout, so
-the result still has a full read timeout to arrive, and further redirects do
-not move the deadline. The time a call runs past `provision_timeout_s` is
+budget. The server sends that redirect about 150 s after it receives the
+request, before the default read timeout, so the result still has a full read
+timeout to arrive, and further redirects do not move the deadline. The time a call runs past `provision_timeout_s` is
 then bounded by about the connect timeout and two read timeouts. The final
 attempt waits for a concurrency slot (`max_concurrency`) or a pooled
 connection (`max_connections`) only within the connect timeout, and is not
@@ -529,9 +529,12 @@ retries it. Branch on `.code`:
 ### Timeouts
 
 Each attempt has a connect timeout (`connect_timeout_s`, default 10 s)
-and a read timeout (`read_timeout_s`, default 150 s, longer than the
-gateway's default 120 s request deadline). `timeout_s` sets both at
-once. A connection that cannot be established is retried under
+and a read timeout (`read_timeout_s`, default 180 s). The read timeout is
+longer than the gateway's default 120 s request deadline. It is also longer
+than the 150 s after which the server answers a request still running with a
+redirect to its result, so the client is still waiting when that redirect
+arrives. A read timeout of 150 s or less can give up just before it.
+`timeout_s` sets both at once. A connection that cannot be established is retried under
 `wait_for_capacity`. A read timeout is never retried, because the server
 may still be processing the request. Buffered `generate`,
 `chat_completions` and `responses` accept a per-call `read_timeout_s`;
