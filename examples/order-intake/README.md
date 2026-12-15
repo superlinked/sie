@@ -49,22 +49,33 @@ served there as `lightonai/LightOnOCR-2-1B:transformers`, and the other four
 models are in the default bundle. Start one server of each:
 
 ```sh
-docker run -d --name sie-default -p 8080:8080 -v sie-hf-cache:/app/.cache/huggingface \
-  ghcr.io/superlinked/sie-server:latest-cpu-default
-docker run -d --name sie-transformers5 -p 8081:8080 -v sie-hf-cache:/app/.cache/huggingface \
-  ghcr.io/superlinked/sie-server:latest-cpu-transformers5
-# Wait up to five minutes for both servers; stop early if a container exits.
-ready() { curl -sfo /dev/null localhost:8080/readyz && curl -sfo /dev/null localhost:8081/readyz; }
-running() { [ "$(docker inspect -f '{{.State.Running}}' sie-default sie-transformers5)" = "$(printf 'true\ntrue')" ]; }
-for _ in $(seq 150); do ready && break; running || break; sleep 2; done
-if ready; then
-  SIE_BASE_URL=http://localhost:8080 SIE_OCR_BASE_URL=http://localhost:8081 \
-    uv run --frozen python intake.py --samples --min-score 0 \
-    --ocr-model lightonai/LightOnOCR-2-1B:transformers
-else
-  docker logs --tail 50 sie-default; docker logs --tail 50 sie-transformers5
+if docker run -d --name sie-default -p 8080:8080 -v sie-hf-cache:/app/.cache/huggingface \
+    ghcr.io/superlinked/sie-server:latest-cpu-default &&
+  docker run -d --name sie-transformers5 -p 8081:8080 -v sie-hf-cache:/app/.cache/huggingface \
+    ghcr.io/superlinked/sie-server:latest-cpu-transformers5; then
+  # Wait up to five minutes for both servers; stop early if a container exits.
+  ready() {
+    curl -sfo /dev/null --max-time 5 localhost:8080/readyz &&
+      curl -sfo /dev/null --max-time 5 localhost:8081/readyz
+  }
+  running() {
+    [ "$(docker inspect -f '{{.State.Running}}' sie-default sie-transformers5)" = "$(printf 'true\ntrue')" ]
+  }
+  deadline=$((SECONDS + 300))
+  until ready || [ "$SECONDS" -ge "$deadline" ] || ! running; do sleep 2; done
+  if ready; then
+    SIE_BASE_URL=http://localhost:8080 SIE_OCR_BASE_URL=http://localhost:8081 \
+      uv run --frozen python intake.py --samples --min-score 0 \
+      --ocr-model lightonai/LightOnOCR-2-1B:transformers
+  else
+    docker logs --tail 50 sie-default; docker logs --tail 50 sie-transformers5
+  fi
 fi
 ```
+
+The servers keep running for further messages. `docker rm -f sie-default
+sie-transformers5` stops and removes them, which a second `docker run` under
+those names needs first.
 
 On a GPU Qwen3 Reranker returns a probability, which the default `--min-score
 0.5` is set for. Without a GPU SIE serves it through a fallback whose scores are
