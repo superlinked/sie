@@ -341,6 +341,7 @@ def validate_base_url(base_url: str) -> None:
     likewise fails here rather than at request time. A URL with a query or a
     fragment is refused too, without showing either: neither client can send
     a query, and the async client would put its request path in a fragment.
+    So is a path with a ``.`` or ``..`` segment, raw or percent-encoded.
     """
     shown = url_origin_for_message(base_url)
     msg = (
@@ -363,6 +364,16 @@ def validate_base_url(base_url: str) -> None:
     if "?" in base_url or "#" in base_url:
         raise ValueError(
             "base_url must not have a query or a fragment, "
+            f"got {f'{shown!r}' if shown else 'a value that is not shown'}"
+        )
+    # httpx and yarl remove a "." or ".." segment, so requests would go to
+    # another path than the one continuations and refs are checked against,
+    # and ".." would move them up. As for request paths, a part after an
+    # encoded slash counts, since a proxy may decode it. The message names
+    # only the origin.
+    if any(part in {".", ".."} for segment in parts.path.split("/") for part in unquote(segment).split("/")):
+        raise ValueError(
+            "base_url path must not have a '.' or '..' segment, "
             f"got {f'{shown!r}' if shown else 'a value that is not shown'}"
         )
 
