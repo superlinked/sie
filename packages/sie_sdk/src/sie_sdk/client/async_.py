@@ -34,6 +34,7 @@ import contextvars
 import copy
 import json
 import logging
+import sys
 import time
 import warnings
 import weakref
@@ -1370,10 +1371,17 @@ class SIEAsyncClient:
             try:
                 await asyncio.shield(entry.future)
             except asyncio.CancelledError:
-                # The shield keeps the creation running, so its future is
-                # cancelled only when the creation was. Otherwise this caller
-                # was cancelled, and sends no DELETE.
-                if not entry.future.cancelled():
+                # A cancelled caller sends no DELETE. Python 3.11 and later
+                # count the cancellations requested for this task. On 3.10,
+                # the shield keeps the creation running, so its future is
+                # cancelled only when the creation was, but a caller
+                # cancelled in the same step as the creation cannot be told
+                # apart.
+                if sys.version_info >= (3, 11):
+                    task = asyncio.current_task()
+                    if task is not None and task.cancelling():
+                        raise
+                elif not entry.future.cancelled():
                     raise
             except Exception:  # noqa: BLE001, S110 - a creation's own failure, of any type, does not stop the delete
                 pass

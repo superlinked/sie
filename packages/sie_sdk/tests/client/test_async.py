@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import json
+import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
@@ -1155,6 +1156,35 @@ class TestAsyncPoolOperations:
         second_release.set()
         await asyncio.wait_for(later[0], timeout=5)
         assert isinstance(client._pools["my-pool"], asyncio.Task)
+        await client.close()
+
+    # On Python 3.11 and later, a delete_pool caller cancelled in the same
+    # step as the creation it waits on still sends no DELETE. Python 3.10
+    # cannot tell the two cancellations apart then.
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(sys.version_info < (3, 11), reason="Task.cancelling() is new in Python 3.11")
+    async def test_delete_pool_cancelled_with_its_creation_sends_no_delete(self) -> None:
+        async def slow_post(*_args: object, **_kwargs: object) -> _AioResponse:
+            await asyncio.Event().wait()
+            return _make_json_response({"status": {"state": "active"}})
+
+        client = SIEAsyncClient("http://localhost:8080")
+        client._post = slow_post  # type: ignore
+        client._delete = AsyncMock(return_value=_make_json_response({}))  # type: ignore
+
+        creating = asyncio.create_task(client.create_pool("my-pool", gpus={"l4": 1}))
+        await asyncio.sleep(0)
+        deleting = asyncio.create_task(client.delete_pool("my-pool"))
+        await asyncio.sleep(0)
+        creating.cancel()
+        deleting.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(deleting, timeout=5)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(creating, timeout=5)
+        client._delete.assert_not_awaited()
+        assert "my-pool" not in client._pools
         await client.close()
 
     @pytest.mark.asyncio
