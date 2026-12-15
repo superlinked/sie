@@ -127,15 +127,19 @@ def safe_label(value: str) -> str:
 
 
 SERVER_TEXT_LIMIT = 2048
+# Lone surrogates, which no log or terminal can encode, and the bidi controls
+# that can reorder how the rest of a line reads.
+_SURROGATES_AND_BIDI_CONTROLS = re.compile("[\ud800-\udfff\u202a-\u202e\u2066-\u2069]")
 
 
 def server_text(value: object) -> str:
     """``value`` from a server as text for an exception message.
 
-    Control characters are removed, as by ``safe_label``, and text longer
-    than ``SERVER_TEXT_LIMIT`` characters is cut there and marked.
+    Control characters are removed, as by ``safe_label``, and so are lone
+    surrogates and the bidi controls U+202A to U+202E and U+2066 to U+2069.
+    Text longer than ``SERVER_TEXT_LIMIT`` characters is cut there and marked.
     """
-    text = safe_label(str(value))
+    text = _SURROGATES_AND_BIDI_CONTROLS.sub("", safe_label(str(value)))
     if len(text) <= SERVER_TEXT_LIMIT:
         return text
     return f"{text[:SERVER_TEXT_LIMIT]}... [{len(text) - SERVER_TEXT_LIMIT} more characters]"

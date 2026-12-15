@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import time
 from unittest.mock import MagicMock
 
@@ -241,3 +242,14 @@ def test_sse_error_chunk_cleans_and_caps_server_text() -> None:
     parsed = sse_chunk_error({"error": {"code": "INTERNAL", "message": _LONG_FORGED}})
     assert parsed is not None
     _assert_cleaned_and_capped(parsed[1])
+
+
+# Server text also loses lone surrogates, which no log or terminal can encode,
+# and the bidi controls U+202A to U+202E and U+2066 to U+2069, which can
+# reorder how the rest of a line reads.
+def test_server_text_removes_lone_surrogates_and_bidi_controls() -> None:
+    text = "a\u202ab\u202bc\u202cd\u202de\u202ef\u2066g\u2067h\u2068i\u2069j\ud800k\udfffl"
+    response = httpx.Response(400, content=json.dumps({"detail": text}).encode())
+    with pytest.raises(RequestError) as error:
+        handle_error(response)
+    assert str(error.value) == "abcdefghijkl"
