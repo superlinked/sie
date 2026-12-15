@@ -4686,7 +4686,8 @@ fn validate_native_generate_pre_admission(
                             StatusCode::BAD_REQUEST,
                             Json(json_openai_error(
                                 format!(
-                                    "unknown profile '{profile_name}' for model '{display_model}'"
+                                    "unknown profile '{}' for model '{display_model}'",
+                                    shown_model(profile_name)
                                 ),
                                 oai_type::INVALID_REQUEST,
                                 Some("profile"),
@@ -7177,8 +7178,9 @@ fn chat_params_from_json(body: &serde_json::Value) -> ChatParamsResult {
             Some(other) => {
                 return bad(
                     &format!(
-                        "messages[{idx}].role must be one of {:?}, got {other:?}",
-                        ALLOWED_ROLES
+                        "messages[{idx}].role must be one of {:?}, got {:?}",
+                        ALLOWED_ROLES,
+                        shown_model(other)
                     ),
                     Some(&format!("messages[{idx}].role")),
                     oai_code::INVALID_REQUEST,
@@ -7227,7 +7229,8 @@ fn chat_params_from_json(body: &serde_json::Value) -> ChatParamsResult {
                         Some(other) => {
                             return bad(
                                 &format!(
-                                    "messages[{idx}].tool_calls[{tci}].type must be \"function\", got {other:?}"
+                                    "messages[{idx}].tool_calls[{tci}].type must be \"function\", got {:?}",
+                                    shown_model(other)
                                 ),
                                 Some(&format!("messages[{idx}].tool_calls[{tci}].type")),
                                 oai_code::INVALID_REQUEST,
@@ -7777,6 +7780,7 @@ fn chat_params_from_json(body: &serde_json::Value) -> ChatParamsResult {
             };
             for key in kwargs.keys() {
                 if !matches!(key.as_str(), "enable_thinking" | "guardian_config") {
+                    let key = shown_model(key);
                     return bad(
                         &format!("unsupported chat_template_kwargs key: {key}"),
                         Some(&format!("chat_template_kwargs.{key}")),
@@ -7803,6 +7807,7 @@ fn chat_params_from_json(body: &serde_json::Value) -> ChatParamsResult {
                 };
                 for key in guardian.keys() {
                     if key != "risk_name" {
+                        let key = shown_model(key);
                         return bad(
                             &format!("unsupported chat_template_kwargs.guardian_config key: {key}"),
                             Some(&format!("chat_template_kwargs.guardian_config.{key}")),
@@ -7990,7 +7995,8 @@ fn chat_params_from_json(body: &serde_json::Value) -> ChatParamsResult {
                 if k.parse::<i64>().is_err() {
                     return bad(
                         &format!(
-                            "'logit_bias' keys must be token-id integers as strings (got {k:?})"
+                            "'logit_bias' keys must be token-id integers as strings (got {:?})",
+                            shown_model(k)
                         ),
                         Some("logit_bias"),
                         oai_code::INVALID_REQUEST,
@@ -8503,7 +8509,8 @@ fn validate_chat_tool_choice(v: &serde_json::Value) -> Result<serde_json::Value,
         return match s {
             "auto" | "none" | "required" => Ok(v.clone()),
             other => Err(bad(format!(
-                "'tool_choice' string must be one of \"auto\", \"none\", \"required\" — got {other:?}"
+                "'tool_choice' string must be one of \"auto\", \"none\", \"required\" — got {:?}",
+                shown_model(other)
             ))),
         };
     }
@@ -8683,7 +8690,8 @@ fn translate_response_format(
         other => {
             return Err(bad(
                 format!(
-                    "'response_format.type' = {other:?} is not supported; supported types: {}",
+                    "'response_format.type' = {:?} is not supported; supported types: {}",
+                    shown_model(other),
                     supported_response_format_types()
                 ),
                 "response_format.type",

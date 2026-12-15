@@ -30,6 +30,7 @@ use axum::Json;
 use serde_json::{json, Map, Value};
 use tracing::warn;
 
+use super::model_suggestions::shown_model;
 use crate::http_error::GatewayOwnedFault;
 use crate::server::AppState;
 use crate::state::model_registry::{SURFACE_DECISIONS, SURFACE_FIXED_QUESTIONS};
@@ -128,10 +129,11 @@ pub(crate) fn normalize_request(parsed: &Value) -> Result<SystemOneRequest, Inva
     }
     let mut normalized = Map::new();
     for (qid, question) in questions {
+        let shown = shown_model(qid);
         let Some(question) = question.as_object() else {
             return Err(invalid(
-                &["questions", qid],
-                format!("question {qid:?} must be an object"),
+                &["questions", &shown],
+                format!("question {shown:?} must be an object"),
             ));
         };
         let mut question = question.clone();
@@ -142,23 +144,23 @@ pub(crate) fn normalize_request(parsed: &Value) -> Result<SystemOneRequest, Inva
             if let Some(levels) = question.get("criteria").and_then(Value::as_array) {
                 if levels.is_empty() {
                     return Err(invalid(
-                        &["questions", qid, "criteria"],
-                        format!("score question {qid:?} has no levels"),
+                        &["questions", &shown, "criteria"],
+                        format!("score question {shown:?} has no levels"),
                     ));
                 }
                 if levels.len() > MAX_SCORE_LEVELS {
                     return Err(invalid(
-                        &["questions", qid, "criteria"],
+                        &["questions", &shown, "criteria"],
                         format!(
-                            "score question {qid:?} has {} levels; at most {MAX_SCORE_LEVELS} are allowed",
+                            "score question {shown:?} has {} levels; at most {MAX_SCORE_LEVELS} are allowed",
                             levels.len()
                         ),
                     ));
                 }
                 if levels.iter().any(Value::is_null) {
                     return Err(invalid(
-                        &["questions", qid, "criteria"],
-                        format!("score question {qid:?} has a null level"),
+                        &["questions", &shown, "criteria"],
+                        format!("score question {shown:?} has a null level"),
                     ));
                 }
             }
@@ -321,11 +323,12 @@ pub(crate) fn response_from_extract(
         .ok_or_else(|| "extract response item has no data".to_string())?;
     let mut answers = Map::new();
     for qid in questions.keys() {
+        let shown = shown_model(qid);
         let answer = data
             .get(qid)
             .and_then(Value::as_object)
-            .ok_or_else(|| format!("model returned no answer for question {qid:?}"))?;
-        let answer = to_answer(answer).map_err(|error| format!("question {qid:?}: {error}"))?;
+            .ok_or_else(|| format!("model returned no answer for question {shown:?}"))?;
+        let answer = to_answer(answer).map_err(|error| format!("question {shown:?}: {error}"))?;
         answers.insert(qid.clone(), Value::Object(answer));
     }
     // The queued extract reply carries no `usage`, so this is 0 on a cluster;
@@ -1547,3 +1550,6 @@ profiles:
         assert_eq!(gateway.dispatcher.dispatched().len(), 1);
     }
 }
+
+#[cfg(test)]
+mod echo_tests;

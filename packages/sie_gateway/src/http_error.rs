@@ -19,6 +19,8 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Map, Value};
 
+use crate::handlers::model_suggestions::shown_model;
+
 /// Response-extension marker: this error response is a fault the GATEWAY owns,
 /// produced AFTER the worker already ran, and the client receives none of the
 /// work it paid for.
@@ -111,7 +113,11 @@ pub fn route_not_found(method: &Method, path: &str) -> Response {
         StatusCode::NOT_FOUND,
         Json(json_detail(
             code::NOT_FOUND,
-            format!("No route matches {method} {path}."),
+            format!(
+                "No route matches {} {}.",
+                shown_model(method.as_str()),
+                shown_model(path)
+            ),
         )),
     )
         .into_response()
@@ -133,6 +139,7 @@ pub fn method_not_allowed(method: &Method, path: &str, allow: Option<&HeaderValu
                 .join(", ")
         })
         .filter(|allowed| !allowed.is_empty());
+    let (method, path) = (shown_model(method.as_str()), shown_model(path));
     let message = match allowed {
         Some(allowed) => {
             format!("Method {method} is not allowed on {path}. Allowed methods: {allowed}.")
@@ -1172,3 +1179,6 @@ mod request_id_on_error_tests {
         assert_eq!(records[0]["status"], 400);
     }
 }
+
+#[cfg(test)]
+mod echo_tests;

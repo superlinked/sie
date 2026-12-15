@@ -1872,7 +1872,10 @@ fn parse_logit_bias_field(
     for (k, val) in map.iter() {
         if k.parse::<i64>().is_err() {
             return Err(sampler_bad_request(
-                format!("'logit_bias' keys must be token-id integers as strings (got {k:?})"),
+                format!(
+                    "'logit_bias' keys must be token-id integers as strings (got {:?})",
+                    shown_model(k)
+                ),
                 "logit_bias",
                 oai_code::INVALID_REQUEST,
             ));

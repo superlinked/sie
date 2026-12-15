@@ -69,6 +69,46 @@ async fn parser_refusals(value: &str) -> Vec<(&'static str, String, String)> {
         })))
         .await,
     );
+    let message = |message: Value| chat(json!({"model": "acme/chat", "messages": [message]}));
+    push(
+        "chat role",
+        refusal(message(json!({"role": value, "content": "hi"}))).await,
+    );
+    push(
+        "chat tool call type",
+        refusal(message(json!({
+            "role": "assistant",
+            "content": "hi",
+            "tool_calls": [{"id": "c1", "type": value, "function": {"name": "f", "arguments": "{}"}}],
+        })))
+        .await,
+    );
+    push(
+        "chat logit_bias",
+        refusal(chat(chat_body(json!({"logit_bias": { value: 1 }})))).await,
+    );
+    push(
+        "chat tool_choice",
+        refusal(chat(chat_body(json!({"tool_choice": value})))).await,
+    );
+    push(
+        "chat response_format",
+        refusal(chat(chat_body(json!({"response_format": {"type": value}})))).await,
+    );
+    push(
+        "chat chat_template_kwargs",
+        refusal(chat(chat_body(
+            json!({"chat_template_kwargs": { value: true }}),
+        )))
+        .await,
+    );
+    push(
+        "chat guardian_config",
+        refusal(chat(chat_body(
+            json!({"chat_template_kwargs": {"guardian_config": { value: "x" }}}),
+        )))
+        .await,
+    );
     let completion = |extra: Value| {
         let mut body = json!({"model": "acme/chat", "prompt": "hi"});
         body.as_object_mut()

@@ -132,3 +132,33 @@ async fn a_long_name_is_cut_at_64_characters() {
         }
     }
 }
+
+/// Native generate refuses a `logit_bias` key that is not a token id, and
+/// repeats it.
+#[tokio::test]
+async fn a_long_logit_bias_key_is_cut_at_64_characters() {
+    let refusal = |key: &str| match generate_params_from_json(
+        &json!({"prompt": "hi", "max_new_tokens": 4, "logit_bias": { key: 1 }}),
+    ) {
+        Ok(_) => panic!("accepted"),
+        Err(response) => response,
+    };
+    let short = generate_refusal_message(refusal("short_key")).await;
+    assert!(short.contains("short_key"), "{short}");
+    for unit in ["k", "é"] {
+        let (long, cut, over) = (unit.repeat(10_000), unit.repeat(64), unit.repeat(65));
+        let message = generate_refusal_message(refusal(&long)).await;
+        assert!(message.contains(&cut), "{unit}: {message}");
+        assert!(!message.contains(&over), "{unit}: {} bytes", message.len());
+    }
+}
+
+async fn generate_refusal_message(response: Response) -> String {
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = to_bytes(response.into_body(), 1 << 22).await.expect("body");
+    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON body");
+    body["error"]["message"]
+        .as_str()
+        .expect("message")
+        .to_string()
+}

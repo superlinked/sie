@@ -17,6 +17,7 @@ use serde_json::{json, Map, Value};
 use crate::http_error::GatewayOwnedFault;
 use crate::server::AppState;
 
+use super::model_suggestions::shown_model;
 use super::proxy::{
     is_openai_compat_forwarded_header, is_openai_compat_inner_request_header,
     is_valid_compat_model_id, request_body_error, worker_error_http_status,
@@ -86,8 +87,9 @@ fn text<'a>(value: Option<&'a Value>, param: &str) -> Result<&'a str, Invalid> {
 fn fields(value: &Map<String, Value>, allowed: &[&str], param: &str) -> Result<(), Invalid> {
     for key in value.keys() {
         if !allowed.contains(&key.as_str()) {
+            let key = shown_model(key);
             let param = if param.is_empty() {
-                key.clone()
+                key
             } else {
                 format!("{param}.{key}")
             };
@@ -3000,3 +3002,6 @@ profiles:
         assert_inner_request_headers(&inner);
     }
 }
+
+#[cfg(test)]
+mod echo_tests;

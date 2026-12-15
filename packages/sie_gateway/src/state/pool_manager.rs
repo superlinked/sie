@@ -159,7 +159,11 @@ impl std::fmt::Display for InvalidMachineProfileError {
         write!(
             f,
             "Unknown machine profiles: {:?}. Valid profiles: {:?}",
-            self.invalid_profiles, self.valid_profiles
+            self.invalid_profiles
+                .iter()
+                .map(|name| name.chars().take(MAX_ECHO_CHARS).collect::<String>())
+                .collect::<Vec<_>>(),
+            self.valid_profiles
         )
     }
 }
@@ -196,7 +200,7 @@ impl std::fmt::Display for UnknownQueuePoolError {
         write!(
             f,
             "Unknown backing queue_pool '{}': non-default queue pools must be declared under queueRouting.staticQueuePools",
-            self.queue_pool
+            self.queue_pool.chars().take(MAX_ECHO_CHARS).collect::<String>()
         )
     }
 }
@@ -3413,3 +3417,6 @@ mod tests {
         assert_eq!(floors.get("company-a"), Some(&5));
     }
 }
+
+#[cfg(test)]
+mod echo_tests;
