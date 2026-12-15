@@ -2396,7 +2396,10 @@ class SIEClient:
                 ``Retry-After`` and capped by ``provision_timeout_s``; on
                 give-up they raise ``RateLimitError`` (429) or the server's
                 terminal 503.
-            provision_timeout_s: Maximum time to wait for capacity.
+            provision_timeout_s: Maximum time to wait for capacity. A wait
+                that reaches it is followed by one final attempt with the
+                client's own timeouts, so the call can run past it by one
+                attempt's read timeout.
             max_oom_retries: Maximum number of worker-side
                 ``503 RESOURCE_EXHAUSTED`` retries.
             read_timeout_s: Seconds to wait for the complete response once
@@ -2617,8 +2620,9 @@ class SIEClient:
             safety_identifier: Optional opaque privacy-preserving safety id.
             gpu: Target GPU type or pool spec; see :meth:`encode`.
             wait_for_capacity: Auto-retry ``503 PROVISIONING`` responses
-                under ``provision_timeout_s``. Worker-side model loading and
-                resource-exhaustion retries follow their own bounded policies.
+                under ``provision_timeout_s``. ``503 MODEL_LOADING`` and
+                ``503 RESOURCE_EXHAUSTED`` follow this flag too: when False
+                they raise at once.
             provision_timeout_s: Maximum time to wait for capacity.
             max_oom_retries: Maximum number of worker-side
                 ``503 RESOURCE_EXHAUSTED`` retries.

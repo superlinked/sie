@@ -164,7 +164,13 @@ class ModelLoadingError(SIEError):
 
     Raised when:
     - Server returns 503 with MODEL_LOADING code
-    - Retry limit is exceeded
+    - Retry limit is exceeded, or the caller passed
+      ``wait_for_capacity=False``, in which case it is raised at once with
+      the server's ``retry_after``
+
+    It is not a :class:`ProvisioningError`. A caller that passes
+    ``wait_for_capacity=False`` and catches ``ProvisioningError`` must catch
+    this error too.
 
     Attributes:
         model: The model that was requested.
