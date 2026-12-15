@@ -107,6 +107,10 @@ def copy_base_url_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
         if has_control_character(value):
             msg = f"invalid control character in base_url_headers value for {name!r}"
             raise ValueError(msg)
+        # httpx sends header values as ASCII. The value is not repeated.
+        if not value.isascii():
+            msg = f"base_url_headers value for {name!r} must be ASCII"
+            raise ValueError(msg)
         normalized_names.add(normalized)
         copied[name] = value
     return copied
