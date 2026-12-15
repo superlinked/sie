@@ -1930,6 +1930,19 @@ async def test_async_connect_timeout_before_the_deadline_raises_connection_error
     assert stub.methods == ["POST", "POST"]
 
 
+def _record_post_timeouts(monkeypatch: pytest.MonkeyPatch) -> list[aiohttp.ClientTimeout | None]:
+    """Record the aiohttp timeout each async POST is sent with."""
+    recorded: list[aiohttp.ClientTimeout | None] = []
+    post = aiohttp.ClientSession.post
+
+    def record(self: aiohttp.ClientSession, url: Any, **kwargs: Any) -> Any:
+        recorded.append(kwargs.get("timeout"))
+        return post(self, url, **kwargs)
+
+    monkeypatch.setattr(aiohttp.ClientSession, "post", record)
+    return recorded
+
+
 class _SlowSlot:
     """A concurrency slot that is slow to get once ``after`` requests were sent.
 
@@ -1973,20 +1986,27 @@ async def test_async_fetch_after_a_slot_wait_checks_the_deadline(stub: _StubServ
 
 
 # A final POST can wait for its concurrency slot after the call measured the
-# budget. Here it waits 30 s and is sent at 50 s, and its 303 comes at 85 s.
-# The deadline counts from that 303, so the result is still fetched.
+# budget. Here it waits 30 s of a 35 s connect timeout and is sent at 50 s,
+# and its 303 comes at 85 s. The deadline counts from that 303, so the result
+# is still fetched. aiohttp's own limit for the POST, in real time, still
+# leaves a whole read timeout after the slot wait.
 @pytest.mark.parametrize("operation", _NON_IDEMPOTENT_CONTINUED)
 async def test_async_final_post_after_a_slot_wait_still_fetches_its_result(
-    stub: _StubServer, budget_clock: _BudgetClock, operation: str
+    stub: _StubServer, budget_clock: _BudgetClock, operation: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _CONTINUATION, _success(operation)]
     stub.on_request = _advance_per_request(budget_clock, [0.0, 35.0])
-    async with SIEAsyncClient(stub.url, max_concurrency=1) as client:
+    limits = _record_post_timeouts(monkeypatch)
+    async with SIEAsyncClient(stub.url, max_concurrency=1, connect_timeout_s=35.0) as client:
         client._semaphore = _SlowSlot(stub, budget_clock, after=1, clock_s=30.0)  # type: ignore[assignment]
         await _call_async(
             client, operation, provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S, read_timeout_s=_READ_TIMEOUT_S
         )
     assert (stub.methods, budget_clock.now) == (["POST", "POST", "GET"], 85.0)
+    final_post = limits[-1]
+    assert final_post is not None
+    assert final_post.total is not None
+    assert final_post.total >= _READ_TIMEOUT_S
 
 
 # A slot held elsewhere is waited for only until the deadline. The final
@@ -2180,39 +2200,46 @@ async def test_async_model_loading_without_waiting_says_why(
 _SHORT_READ_S = 0.3
 
 
-# The final POST waits for a concurrency slot only until its deadline, 0.3 s
-# after it starts. The slot stays held elsewhere for 2 s.
+# The final POST waits for a concurrency slot no longer than the connect
+# timeout, 0.3 s here, and is then not sent. The slot stays held elsewhere for
+# 2 s.
 @pytest.mark.parametrize("operation", _CONTINUED_OPERATIONS)
-async def test_async_final_post_waits_for_a_slot_only_until_its_deadline(
+async def test_async_final_post_waits_for_a_slot_only_as_long_as_connecting(
     stub: _StubServer, budget_clock: _BudgetClock, operation: str
 ) -> None:
     stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _success(operation)]
-    async with SIEAsyncClient(stub.url, max_concurrency=1, read_timeout_s=_SHORT_READ_S) as client:
+    async with SIEAsyncClient(stub.url, max_concurrency=1, connect_timeout_s=_SHORT_READ_S) as client:
         client._semaphore = _SlowSlot(stub, budget_clock, after=1, hold_s=2.0)  # type: ignore[assignment]
         started = time.perf_counter()
         error: SIEError | None = None
         try:
-            await _call_async(client, operation, provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S)
+            await _call_async(client, operation, provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S, gpu="l4")
         except SIEError as raised:
             error = raised
         waited = time.perf_counter() - started
     assert type(error) is ProvisioningError
+    assert error.gpu == "l4"
     assert stub.methods == ["POST"]
     assert waited < 1.0
 
 
-# A slot that frees with little of the deadline left leaves the final POST
-# only that much time. Here the slot takes 4.9 s of a 5 s read timeout, and
-# the server answers 1 s after the POST arrives.
-async def test_async_final_post_after_a_slot_wait_keeps_to_its_deadline(
+# A slot wait does not shorten the final POST's own wait for its answer. The
+# slot takes 0.9 s of a 1 s connect timeout, and the server answers the POST
+# with a 303 after 0.5 s of real time, inside the 1 s read timeout. aiohttp
+# times the POST in real time, so this fails if the slot wait is taken out of
+# the read timeout.
+async def test_async_final_post_accepted_after_a_slot_wait_has_its_303_followed(
     stub: _StubServer, budget_clock: _BudgetClock
 ) -> None:
-    stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], replace(_success("generate"), delay_s=1.0)]
-    async with SIEAsyncClient(stub.url, max_concurrency=1) as client:
-        client._semaphore = _SlowSlot(stub, budget_clock, after=1, clock_s=4.9)  # type: ignore[assignment]
-        with pytest.raises(SIEConnectionError):
-            await _call_async(client, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S, read_timeout_s=5.0)
-    assert stub.methods == ["POST", "POST"]
+    stub.replies = [
+        _BUDGET_ENDING_WAITS["model_loading"],
+        replace(_CONTINUATION, delay_s=0.5),
+        _success("generate"),
+    ]
+    async with SIEAsyncClient(stub.url, max_concurrency=1, connect_timeout_s=1.0) as client:
+        client._semaphore = _SlowSlot(stub, budget_clock, after=1, clock_s=0.9)  # type: ignore[assignment]
+        await _call_async(client, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S, read_timeout_s=1.0)
+    assert stub.methods == ["POST", "POST", "GET"]
 
 
 # In the sync client the final POST waits for a pooled connection no longer
@@ -2285,11 +2312,18 @@ def test_sync_trickled_final_answer_stops_at_the_deadline(stub: _StubServer, bud
     assert time.perf_counter() - started < 2.0
 
 
+# In the async client the final POST's whole-request limit also leaves room
+# for its connect timeout, which a wait for a pooled connection may use, so
+# that is short here too.
 async def test_async_trickled_final_answer_stops_at_the_deadline(stub: _StubServer, budget_clock: _BudgetClock) -> None:
     stub.replies = [_BUDGET_ENDING_WAITS["model_loading"], _trickled(_success("generate"), budget_clock)]
     started = time.perf_counter()
     error = await _run_async(
-        stub, "generate", provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S, read_timeout_s=_SHORT_READ_S
+        stub,
+        "generate",
+        {"connect_timeout_s": _SHORT_READ_S},
+        provision_timeout_s=_FINAL_ATTEMPT_BUDGET_S,
+        read_timeout_s=_SHORT_READ_S,
     )
     assert type(error) is SIEConnectionError
     assert stub.methods == ["POST", "POST"]

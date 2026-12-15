@@ -37,6 +37,7 @@ import time
 import warnings
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from inspect import signature
 from pathlib import Path
@@ -147,7 +148,6 @@ from ._shared import (
     continuation_timeout,
     convert_score_images_for_wire,
     copy_base_url_headers,
-    final_attempt_deadline,
     get_sdk_version,
     handle_error,
     is_transient_connect_error,
@@ -225,25 +225,36 @@ def _fail_pool_creation(future: asyncio.Future[None], exc: BaseException) -> Non
 _TIMEOUT_ERRORS: tuple[type[BaseException], ...] = (TimeoutError, asyncio.TimeoutError)
 
 
-def _within(timeout: aiohttp.ClientTimeout, deadline: float | None) -> aiohttp.ClientTimeout:
-    """``timeout`` with each limit cut to the time left before ``deadline``.
+@dataclass(frozen=True)
+class _FinalAttempt:
+    """The attempt sent after a capacity wait, which the server may accept and bill.
 
-    Evaluated once the request holds its concurrency slot, so the wait for it
-    counts. aiohttp reads a limit of 0 as no limit, so at least 1 ms is left.
+    Its waits for a concurrency slot and for a connection share one connect
+    timeout (``connect_s``). Its answer then has one read timeout (``read_s``)
+    after the later of the end of the budget and the moment it holds the
+    slot, so no wait before sending shortens it.
     """
-    if deadline is None:
-        return timeout
-    left = max(deadline - time.monotonic(), 0.001)
 
-    def cut(limit: float | None) -> float:
-        return left if limit is None else min(limit, left)
+    budget_end: float
+    connect_s: float
+    read_s: float
+    gpu: str | None
 
-    return aiohttp.ClientTimeout(
-        total=cut(timeout.total),
-        connect=cut(timeout.connect),
-        sock_read=cut(timeout.sock_read),
-        sock_connect=cut(timeout.sock_connect),
-    )
+    def timeout(self, timeout: aiohttp.ClientTimeout, *, waited_s: float) -> aiohttp.ClientTimeout:
+        """``timeout`` for the attempt once it holds the slot, after ``waited_s`` waiting for it.
+
+        aiohttp reads a limit of 0 as no limit, so the connect phase keeps at
+        least 1 ms.
+        """
+        connect_s = max(self.connect_s - waited_s, 0.001)
+        answer_s = max(self.budget_end - time.monotonic(), 0.0) + self.read_s
+        sock_connect = connect_s if timeout.sock_connect is None else min(timeout.sock_connect, connect_s)
+        return aiohttp.ClientTimeout(
+            total=connect_s + answer_s,
+            connect=connect_s,
+            sock_connect=sock_connect,
+            sock_read=timeout.sock_read,
+        )
 
 
 # Failures before the request reached the server; retried under
@@ -578,46 +589,65 @@ class SIEAsyncClient:
     # ------------------------------------------------------------------
 
     @contextlib.asynccontextmanager
-    async def _throttle(self, deadline: float | None = None) -> AsyncIterator[None]:
-        """Acquire the concurrency semaphore if configured, else no-op.
-
-        With ``deadline``, a monotonic time, the slot is waited for only until
-        then, and :class:`ProvisioningError` is raised if none is free.
-        """
-        semaphore = self._semaphore
-        if semaphore is None:
-            yield
-            return
-        if deadline is None:
-            async with semaphore:
+    async def _throttle(self) -> AsyncIterator[None]:
+        """Acquire the concurrency semaphore if configured, else no-op."""
+        if self._semaphore is not None:
+            async with self._semaphore:
                 yield
-            return
-        msg = "No concurrency slot became free before the final attempt's deadline"
-        try:
-            await asyncio.wait_for(semaphore.acquire(), timeout=max(deadline - time.monotonic(), 0.0))
-        except _TIMEOUT_ERRORS as exc:
-            raise ProvisioningError(msg) from exc
-        try:
-            if time.monotonic() >= deadline:
-                raise ProvisioningError(msg)
+        else:
             yield
-        finally:
-            semaphore.release()
 
-    def _final_deadline(
+    @contextlib.asynccontextmanager
+    async def _attempt_slot(
+        self, timeout: aiohttp.ClientTimeout, final: _FinalAttempt | None
+    ) -> AsyncIterator[aiohttp.ClientTimeout]:
+        """Hold a concurrency slot for one attempt, and yield the attempt's timeouts.
+
+        A final attempt (see :class:`_FinalAttempt`) waits for the slot only
+        within its connect timeout. If none frees it raises
+        :class:`ProvisioningError` without sending. Its timeouts are measured
+        once it holds the slot. Any other attempt waits as long as it takes and
+        keeps ``timeout``.
+        """
+        if final is None:
+            async with self._throttle():
+                yield timeout
+            return
+        semaphore = self._semaphore
+        started = time.monotonic()
+        if semaphore is not None:
+            try:
+                await asyncio.wait_for(semaphore.acquire(), timeout=final.connect_s)
+            except _TIMEOUT_ERRORS as exc:
+                msg = (
+                    f"No concurrency slot became free within the connect timeout ({final.connect_s:.1f}s), "
+                    "so the final attempt was not sent"
+                )
+                raise ProvisioningError(msg, gpu=final.gpu) from exc
+        try:
+            yield final.timeout(timeout, waited_s=time.monotonic() - started)
+        finally:
+            if semaphore is not None:
+                semaphore.release()
+
+    def _final_attempt(
         self,
         start_time: float,
         budget_s: float,
-        budget_left: float,
         read_timeout_s: float | None = None,
         *,
+        gpu: str | None,
         final_attempt: bool,
-    ) -> float | None:
-        """The final attempt's deadline (see :func:`final_attempt_deadline`), else ``None``."""
+    ) -> _FinalAttempt | None:
+        """The attempt's limits if it is the final one (see :class:`_FinalAttempt`), else ``None``."""
         if not final_attempt:
             return None
-        read_s = read_timeout_s if read_timeout_s is not None else self._timeout
-        return final_attempt_deadline(start_time=start_time, budget_s=budget_s, budget_left=budget_left, read_s=read_s)
+        return _FinalAttempt(
+            budget_end=start_time + budget_s,
+            connect_s=self._connect_timeout,
+            read_s=read_timeout_s if read_timeout_s is not None else self._timeout,
+            gpu=gpu,
+        )
 
     async def _post(
         self,
@@ -629,7 +659,7 @@ class SIEAsyncClient:
         timeout_s: float | None = None,
         client_timeout: aiohttp.ClientTimeout | None = None,
         traceparent: str | None = None,
-        deadline: float | None = None,
+        final: _FinalAttempt | None = None,
     ) -> _AioResponse:
         kw: dict[str, Any] = {}
         if data is not None:
@@ -644,12 +674,16 @@ class SIEAsyncClient:
         elif timeout_s is not None:
             kw["timeout"] = aiohttp.ClientTimeout(total=timeout_s)
         kw["allow_redirects"] = False
-        async with self._throttle(deadline):
-            if "timeout" in kw:
-                kw["timeout"] = _within(kw["timeout"], deadline)
-            async with self._ensure_session().post(url, **kw) as resp:
+        if final is None or "timeout" not in kw:
+            async with self._throttle(), self._ensure_session().post(url, **kw) as resp:
                 body = await resp.read()
                 return _AioResponse(resp.status, body, resp.headers)
+        async with (
+            self._attempt_slot(kw.pop("timeout"), final) as attempt_timeout,
+            self._ensure_session().post(url, timeout=attempt_timeout, **kw) as resp,
+        ):
+            body = await resp.read()
+            return _AioResponse(resp.status, body, resp.headers)
 
     async def _get(
         self,
@@ -1497,7 +1531,7 @@ class SIEAsyncClient:
                     data=body,
                     headers=headers,
                     client_timeout=request_timeout,
-                    deadline=self._final_deadline(start_time, timeout, remaining, final_attempt=final_attempt),
+                    final=self._final_attempt(start_time, timeout, gpu=resolved_gpu, final_attempt=final_attempt),
                     traceparent=traceparent,
                 )
             except _RETRYABLE_TRANSPORT_ERRORS as e:
@@ -2072,7 +2106,7 @@ class SIEAsyncClient:
                     data=body,
                     headers=headers,
                     client_timeout=request_timeout,
-                    deadline=self._final_deadline(start_time, timeout, remaining, final_attempt=final_attempt),
+                    final=self._final_attempt(start_time, timeout, gpu=resolved_gpu, final_attempt=final_attempt),
                 )
             except _RETRYABLE_TRANSPORT_ERRORS as e:
                 if wait_for_capacity:
@@ -2247,16 +2281,16 @@ class SIEAsyncClient:
             request_timeout = self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt)
 
             try:
-                deadline = self._final_deadline(
-                    start_time, timeout, remaining, read_timeout_s, final_attempt=final_attempt
+                final = self._final_attempt(
+                    start_time, timeout, read_timeout_s, gpu=resolved_gpu, final_attempt=final_attempt
                 )
                 async with (
-                    self._throttle(deadline),
+                    self._attempt_slot(request_timeout, final) as attempt_timeout,
                     self._ensure_session().post(
                         f"/v1/generate/{safe_model}",
                         data=body,
                         headers=self._headers_for_request(f"/v1/generate/{safe_model}", headers),
-                        timeout=_within(request_timeout, deadline),
+                        timeout=attempt_timeout,
                         allow_redirects=False,
                     ) as raw,
                 ):
@@ -2409,18 +2443,18 @@ class SIEAsyncClient:
             final_attempt = after_capacity_wait
             after_capacity_wait = False
             try:
-                deadline = self._final_deadline(
-                    start_time, timeout, remaining, read_timeout_s, final_attempt=final_attempt
+                final = self._final_attempt(
+                    start_time, timeout, read_timeout_s, gpu=resolved_gpu, final_attempt=final_attempt
                 )
                 async with (
-                    self._throttle(deadline),
+                    self._attempt_slot(
+                        self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt), final
+                    ) as attempt_timeout,
                     self._ensure_session().post(
                         "/v1/responses",
                         data=body,
                         headers=self._headers_for_request("/v1/responses", headers),
-                        timeout=_within(
-                            self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt), deadline
-                        ),
+                        timeout=attempt_timeout,
                         allow_redirects=False,
                     ) as raw,
                 ):
@@ -2647,18 +2681,18 @@ class SIEAsyncClient:
             final_attempt = after_capacity_wait
             after_capacity_wait = False
             try:
-                deadline = self._final_deadline(
-                    start_time, timeout, remaining, read_timeout_s, final_attempt=final_attempt
+                final = self._final_attempt(
+                    start_time, timeout, read_timeout_s, gpu=resolved_gpu, final_attempt=final_attempt
                 )
                 async with (
-                    self._throttle(deadline),
+                    self._attempt_slot(
+                        self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt), final
+                    ) as attempt_timeout,
                     self._ensure_session().post(
                         "/v1/chat/completions",
                         data=body,
                         headers=self._headers_for_request("/v1/chat/completions", headers),
-                        timeout=_within(
-                            self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt), deadline
-                        ),
+                        timeout=attempt_timeout,
                         allow_redirects=False,
                     ) as raw,
                 ):
@@ -3189,7 +3223,7 @@ class SIEAsyncClient:
                     data=body,
                     headers=headers,
                     client_timeout=request_timeout,
-                    deadline=self._final_deadline(start_time, timeout, remaining, final_attempt=final_attempt),
+                    final=self._final_attempt(start_time, timeout, gpu=resolved_gpu, final_attempt=final_attempt),
                 )
             except _RETRYABLE_TRANSPORT_ERRORS as e:
                 if wait_for_capacity:
