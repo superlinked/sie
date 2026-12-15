@@ -1233,6 +1233,11 @@ def parse_gpu_param(gpu: str) -> tuple[str | None, str]:
         >>> parse_gpu_param("l4")
         (None, "l4")
     """
+    # Both parts are sent as headers, so neither may hold a character a
+    # header cannot carry. The value is not repeated.
+    if not gpu.isascii() or has_control_character(gpu):
+        msg = "gpu must be ASCII without control characters to be sent as a header"
+        raise ValueError(msg)
     if "/" in gpu:
         parts = gpu.split("/", 1)
         return parts[0], parts[1]

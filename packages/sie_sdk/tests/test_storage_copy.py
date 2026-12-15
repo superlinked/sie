@@ -5,6 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from azure.core.exceptions import HttpResponseError
 from botocore.exceptions import ClientError
 from google.api_core.exceptions import Forbidden
@@ -269,6 +270,24 @@ class TestAzureServerSideCopy:
         assert backend.try_server_side_copy(self.SRC, self.DST) is True
         ((_, kwargs),) = dst_container.blob_clients["models/a.bin"].copy_calls
         assert kwargs == {"source_authorization": "Bearer tok-123"}
+
+    # The token becomes a header value. One that is not ASCII, or holds a
+    # control character, made the transport raise an encoder error quoting
+    # it. It is refused before any copy starts, without being repeated.
+    @pytest.mark.parametrize("token", ["\u201cfake-token\u201d", "fake-token\u00a0x", "fake-token\r\nX-Injected: 1"])
+    def test_token_that_cannot_be_a_header_is_refused(self, token: str) -> None:
+        backend, _, dst_container = _azure_backend_with_fakes()
+        backend._account_auth["sieacct"] = (
+            "token",
+            SimpleNamespace(get_token=lambda _scope: SimpleNamespace(token=token)),
+        )
+
+        with pytest.raises(ValueError, match="storage token") as raised:
+            backend.try_server_side_copy(self.SRC, self.DST)
+        assert "fake-token" not in str(raised.value)
+        assert raised.value.__cause__ is None
+        assert raised.value.__context__ is None
+        assert dst_container.get_blob_client("models/a.bin").copy_calls == []
 
     def test_sas_credential_rides_on_source_url(self) -> None:
         backend, src_container, dst_container = _azure_backend_with_fakes()

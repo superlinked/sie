@@ -1774,3 +1774,27 @@ def test_the_environment_key_is_scoped_to_an_idn_origin_in_either_form(monkeypat
     monkeypatch.setenv("SIE_BASE_URL", _IDN_WIRE)
     assert resolve_api_key(None, _IDN_BASE) == "env-key"
     assert resolve_api_key(None, "https://bucher.test") is None
+
+
+# The gpu argument, and the pool name it may name, are sent as headers.
+# A value that is not ASCII, or holds a control character, made httpx raise
+# an encoder error quoting it, or could add a header. Both clients refuse
+# it before sending, without repeating it.
+_UNSENDABLE_GPUS = ["fake-gpu\r\nX-Injected: 1", "fake-pool\u00e9/l4", "l4-fake\u201c"]
+
+
+@pytest.mark.parametrize("gpu", _UNSENDABLE_GPUS)
+def test_sync_gpu_that_cannot_be_a_header_is_refused(recorder: _Recorder, gpu: str) -> None:
+    with SIEClient(recorder.origin, api_key="") as client, pytest.raises(ValueError, match="gpu") as raised:
+        client.encode("m", {"text": "hi"}, gpu=gpu, wait_for_capacity=False)
+    assert "fake" not in str(raised.value)
+    assert recorder.requests == []
+
+
+@pytest.mark.parametrize("gpu", _UNSENDABLE_GPUS)
+async def test_async_gpu_that_cannot_be_a_header_is_refused(recorder: _Recorder, gpu: str) -> None:
+    async with SIEAsyncClient(recorder.origin, api_key="") as client:
+        with pytest.raises(ValueError, match="gpu") as raised:
+            await client.encode("m", {"text": "hi"}, gpu=gpu, wait_for_capacity=False)
+    assert "fake" not in str(raised.value)
+    assert recorder.requests == []

@@ -1296,8 +1296,13 @@ class AzureBlobBackend(StorageBackend):
             if "?" not in source_url:
                 source_url = f"{source_url}?{credential}"
         elif kind == "token":
-            token = credential.get_token("https://storage.azure.com/.default")
-            copy_kwargs["source_authorization"] = f"Bearer {token.token}"
+            token = credential.get_token("https://storage.azure.com/.default").token
+            # The token becomes a header value. The transport quotes one it
+            # cannot send in its own error, so it is refused here unrepeated.
+            if not token.isascii() or _CONTROL_CHARACTERS.search(token):
+                msg = "the storage token cannot be sent as a header: it is not ASCII or holds a control character"
+                raise ValueError(msg)
+            copy_kwargs["source_authorization"] = f"Bearer {token}"
 
         logger.debug(
             "Server-side copy abfs://%s@%s/%s to abfs://%s@%s/%s",
