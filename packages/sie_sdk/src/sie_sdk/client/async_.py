@@ -1181,7 +1181,8 @@ class SIEAsyncClient:
                         self._pools.pop(name, None)
                 _fail_pool_creation(creation.future, error)
             raise error from e
-        except asyncio.CancelledError as e:
+        except BaseException as e:
+            # Cancellation or any other error, such as one from session setup.
             if reserved_slot and creation is not None:
                 async with self._pools_lock:
                     if self._pools.get(name) is creation:
@@ -1204,7 +1205,15 @@ class SIEAsyncClient:
                 _fail_pool_creation(creation.future, error)
             raise error
 
-        data = response.json()
+        try:
+            data = response.json()
+        except ValueError as e:
+            if reserved_slot and creation is not None:
+                async with self._pools_lock:
+                    if self._pools.get(name) is creation:
+                        self._pools.pop(name, None)
+                _fail_pool_creation(creation.future, e)
+            raise
         state = data.get("status", {}).get("state", "unknown")
         logger.info("Pool '%s' created/updated with state '%s'", safe_label(name), safe_label(str(state)))
 
@@ -1214,7 +1223,7 @@ class SIEAsyncClient:
         if reserved_slot and creation is not None:
             try:
                 await self._start_pool_lease_renewal(name, creation)
-            except asyncio.CancelledError as e:
+            except BaseException as e:
                 async with self._pools_lock:
                     if self._pools.get(name) is creation:
                         self._pools.pop(name, None)

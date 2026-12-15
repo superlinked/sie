@@ -918,6 +918,47 @@ class TestAsyncPoolOperations:
         assert "my-pool" not in client._pools
         await client.close()
 
+    # Any other error in the creating call, such as one from session setup, a
+    # success reply that is not JSON, or one that starts the lease renewal,
+    # still fails the waiting caller and clears the in-flight entry, so a
+    # later call is not left waiting.
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", ["raise", "not_json", "lease_start"])
+    async def test_concurrent_create_pool_propagates_any_inflight_failure(self, failure: str) -> None:
+        release = asyncio.Event()
+
+        async def failing_post(*_args: object, **_kwargs: object) -> _AioResponse:
+            await release.wait()
+            if failure == "raise":
+                raise ValueError("session setup failed")
+            if failure == "lease_start":
+                return _make_json_response({"name": "my-pool", "status": {"state": "active"}})
+            return _AioResponse(200, b"not json", {"content-type": "application/json"})
+
+        async def failing_lease_start(*_args: object) -> None:
+            raise ValueError("lease start failed")
+
+        client = SIEAsyncClient("http://localhost:8080")
+        client._post = failing_post  # type: ignore
+        if failure == "lease_start":
+            client._start_pool_lease_renewal = failing_lease_start  # type: ignore
+
+        first = asyncio.create_task(client.create_pool("my-pool", gpus={"l4": 1}))
+        await asyncio.sleep(0)
+        second = asyncio.create_task(client.create_pool("my-pool", gpus={"l4": 1}))
+        await asyncio.sleep(0)
+        assert not second.done()
+
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(first, second, return_exceptions=True), timeout=5)
+
+        assert all(isinstance(result, ValueError) for result in results)
+        assert "my-pool" not in client._pools
+        third = asyncio.create_task(client.create_pool("my-pool", gpus={"l4": 1}))
+        with pytest.raises(ValueError, match=r"session setup failed|Expecting value|lease start failed"):
+            await asyncio.wait_for(third, timeout=5)
+        await client.close()
+
     @pytest.mark.asyncio
     async def test_create_pool_cancel_cleans_inflight_entry(self) -> None:
         async def slow_post(*_args: object, **_kwargs: object) -> _AioResponse:
