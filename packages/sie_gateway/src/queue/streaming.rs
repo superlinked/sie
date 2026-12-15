@@ -263,14 +263,41 @@ pub struct UsageBlock {
     pub upstream_usage: Option<UpstreamTokenUsage>,
 }
 
-/// Token counts an upstream reported for a generation it served.
+/// Token counts an upstream reported for a generation it served. Read by
+/// field name only, like [`WorkerUsageBlock`].
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(remote = "Self")]
 pub struct UpstreamTokenUsage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     /// Clamped to `prompt_tokens` when decoded.
     #[serde(default)]
     pub cached_tokens: Option<u32>,
+}
+
+impl<'de> Deserialize<'de> for UpstreamTokenUsage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct NamedUpstreamUsage;
+
+        impl<'de> serde::de::Visitor<'de> for NamedUpstreamUsage {
+            type Value = UpstreamTokenUsage;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("upstream token counts keyed by field name")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                UpstreamTokenUsage::deserialize(serde::de::value::MapAccessDeserializer::new(
+                    crate::queue::publisher::NamedKeys(map),
+                ))
+            }
+        }
+
+        deserializer.deserialize_any(NamedUpstreamUsage)
+    }
 }
 
 impl UsageBlock {
@@ -1753,6 +1780,43 @@ mod tests {
         let decoded: UsageBlock = rmp_serde::from_slice(&encode(named)).expect("named usage");
         assert_eq!(decoded.prompt_tokens, 3);
         assert_eq!(decoded.gpu_second, Some(7));
+    }
+
+    /// The upstream's own counts are read by name too: an array, or a map
+    /// with an integer key, is refused rather than bound by field index.
+    #[test]
+    fn upstream_usage_is_read_by_name_only() {
+        let usage = |upstream: rmpv::Value| {
+            let mut bytes = Vec::new();
+            rmpv::encode::write_value(
+                &mut bytes,
+                &rmpv::Value::Map(vec![
+                    ("prompt_tokens".into(), 3.into()),
+                    ("upstream_usage".into(), upstream),
+                ]),
+            )
+            .expect("encode usage block");
+            rmp_serde::from_slice::<UsageBlock>(&bytes)
+        };
+        let positional = rmpv::Value::Array(vec![10.into(), 4.into(), 2.into()]);
+        let integer_keys = rmpv::Value::Map(vec![(0.into(), 10.into()), (1.into(), 4.into())]);
+        for refused in [positional, integer_keys] {
+            assert!(usage(refused.clone()).is_err(), "{refused} is refused");
+        }
+        let named = rmpv::Value::Map(vec![
+            ("prompt_tokens".into(), 10.into()),
+            ("completion_tokens".into(), 4.into()),
+            ("cached_tokens".into(), 2.into()),
+        ]);
+        let decoded = usage(named).expect("named upstream usage");
+        assert_eq!(
+            decoded.upstream_usage,
+            Some(UpstreamTokenUsage {
+                prompt_tokens: 10,
+                completion_tokens: 4,
+                cached_tokens: Some(2),
+            })
+        );
     }
 
     #[test]

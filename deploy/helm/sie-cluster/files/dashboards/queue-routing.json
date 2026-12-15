@@ -1333,6 +1333,11 @@
           "refId": "C"
         },
         {
+          "expr": "sum(rate(sie_gateway_queue_result_decode_failures_total{namespace=\"$namespace\", service=\"$collector\", endpoint=\"prometheus\", producer_service=\"sie-gateway\"}[$rate_window]))",
+          "legendFormat": "single-result decode failures/sec",
+          "refId": "J"
+        },
+        {
           "expr": "sum(rate(sie_gateway_queue_result_chunk_transfers_completed_total{namespace=\"$namespace\", service=\"$collector\", endpoint=\"prometheus\", producer_service=\"sie-gateway\"}[$rate_window]))",
           "legendFormat": "transfers completed/sec",
           "refId": "D"

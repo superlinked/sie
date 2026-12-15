@@ -2462,6 +2462,13 @@ enum InboxWork {
     ResultDecodeFailure {
         request_id: String,
     },
+    /// A terminal stream chunk that failed to decode. It fails its stream
+    /// unless it came from an attempt the stream has moved past.
+    ChunkDecodeFailure {
+        request_id: String,
+        /// Empty when the chunk had none, `None` when it was not a string.
+        attempt_id: Option<String>,
+    },
     Chunk(Box<ChunkEnvelope>),
     Nak(Box<NakEnvelope>),
     Result(Box<WorkResult>),
@@ -2474,6 +2481,7 @@ impl ShardKeyed for InboxWork {
         match self {
             Self::ResultChunk(chunk) => &chunk.request_id,
             Self::ResultDecodeFailure { request_id } => request_id,
+            Self::ChunkDecodeFailure { request_id, .. } => request_id,
             Self::Chunk(chunk) => &chunk.request_id,
             Self::Nak(nak) => &nak.request_id,
             Self::Result(result) => &result.request_id,
@@ -2543,14 +2551,28 @@ fn inbox_work_for_payload(payload: &[u8], is_tracked: impl Fn(&str) -> bool) -> 
                 })
             }
         },
-        // Chunk envelopes feed the streaming aggregator.
-        Some("chunk") => match rmpv::ext::from_value::<ChunkEnvelope>(value) {
-            Ok(chunk) => Some(InboxWork::Chunk(Box::new(chunk))),
-            Err(_) => {
-                warn!("failed to decode chunk envelope");
-                None
+        // Chunk envelopes feed the streaming aggregator. A terminal chunk
+        // that fails to decode fails its stream at once; a lost non-terminal
+        // chunk shows up as a sequence gap at the next one.
+        Some("chunk") => {
+            let terminal = map_field(&value, "done").and_then(rmpv::Value::as_bool) == Some(true);
+            let attempt_id = terminal.then(|| match map_field(&value, "attempt_id") {
+                None => Some(String::new()),
+                Some(attempt_id) => attempt_id.as_str().map(str::to_string),
+            });
+            match rmpv::ext::from_value::<ChunkEnvelope>(value) {
+                Ok(chunk) => Some(InboxWork::Chunk(Box::new(chunk))),
+                Err(_) => {
+                    warn!(terminal, "failed to decode chunk envelope");
+                    request_id_hint
+                        .zip(attempt_id)
+                        .map(|(request_id, attempt_id)| InboxWork::ChunkDecodeFailure {
+                            request_id: request_id.to_string(),
+                            attempt_id,
+                        })
+                }
             }
-        },
+        }
         // Worker-emitted NAK. The publisher republishes the cached work item
         // to the pool subject; if the republish fails we surface a
         // transport-style terminal outcome to the HTTP handler.
@@ -2568,6 +2590,7 @@ fn inbox_work_for_payload(payload: &[u8], is_tracked: impl Fn(&str) -> bool) -> 
         _ => match rmpv::ext::from_value::<WorkResult>(value) {
             Ok(result) => Some(InboxWork::Result(Box::new(result))),
             Err(_) => {
+                telemetry::record_queue_result_decode_failure();
                 warn!("failed to decode inbox result");
                 request_id_hint.map(|request_id| InboxWork::ResultDecodeFailure {
                     request_id: request_id.to_string(),
@@ -2575,6 +2598,15 @@ fn inbox_work_for_payload(payload: &[u8], is_tracked: impl Fn(&str) -> bool) -> 
             }
         },
     }
+}
+
+/// One field of a decoded msgpack map, read before the typed decode.
+fn map_field<'a>(value: &'a rmpv::Value, key: &str) -> Option<&'a rmpv::Value> {
+    value
+        .as_map()?
+        .iter()
+        .find(|(field, _)| field.as_str() == Some(key))
+        .map(|(_, field_value)| field_value)
 }
 
 /// A fixed label for an inbox decode error: the error's own message can
@@ -2927,6 +2959,22 @@ fn nak_is_stale(
     match current_attempt_id {
         Some(current) => current != nak_attempt_id,
         None => abandoned_attempt_id.is_some_and(|abandoned| abandoned == nak_attempt_id),
+    }
+}
+
+/// Whether an undecodable stream chunk came from an attempt the stream has
+/// moved past, by the rule `StreamCollector::apply` drops a decodable chunk:
+/// once an attempt has latched, any other attempt id is stale, including one
+/// that could not be read (`None`); before that, only the recorded abandoned
+/// attempt is.
+fn undecodable_chunk_is_stale(
+    current_attempt_id: Option<&str>,
+    abandoned_attempt_id: Option<&str>,
+    attempt_id: Option<&str>,
+) -> bool {
+    match current_attempt_id {
+        Some(current) => attempt_id != Some(current),
+        None => attempt_id.is_some() && attempt_id == abandoned_attempt_id,
     }
 }
 
@@ -5231,6 +5279,30 @@ impl WorkPublisher {
             InboxWork::ResultDecodeFailure { request_id } => {
                 self.fail_result_chunk_request(&request_id).await;
             }
+            InboxWork::ChunkDecodeFailure {
+                request_id,
+                attempt_id,
+            } => {
+                let stale = self.pending_streams.get(&request_id).map(|entry| {
+                    undecodable_chunk_is_stale(
+                        entry.current_attempt_id.as_deref(),
+                        entry.abandoned_attempt_id.as_deref(),
+                        attempt_id.as_deref(),
+                    )
+                });
+                match stale {
+                    Some(false) => self.fail_pending_stream(
+                        &request_id,
+                        "transport_failure",
+                        "Worker result transport validation failed",
+                    ),
+                    Some(true) => warn!(
+                        request_id = %request_id,
+                        "dropping an undecodable chunk from a superseded attempt"
+                    ),
+                    None => {}
+                }
+            }
             InboxWork::Chunk(chunk) => self.handle_chunk(*chunk).await,
             InboxWork::Nak(nak) => self.handle_nak(*nak).await,
             InboxWork::Result(result) => self.handle_result(*result).await,
@@ -6379,7 +6451,7 @@ mod tests {
             assert!(
                 matches!(
                     inbox_work_for_payload(&result, |_| true),
-                    Some(InboxWork::ResultDecodeFailure { ref request_id }) if request_id == "req-1"
+                    Some(InboxWork::ResultDecodeFailure { ref request_id, .. }) if request_id == "req-1"
                 ),
                 "a result with units {units} fails its request"
             );
@@ -6562,6 +6634,127 @@ mod tests {
             collect_orphaned_offloaded_payload_requests(&offloaded, |_| false),
             vec!["req-late".to_string()]
         );
+    }
+
+    /// A terminal chunk that fails to decode, such as one whose usage block
+    /// is refused, fails its stream at once. A non-terminal chunk that fails
+    /// to decode is dropped, as before: the gap it leaves fails the stream at
+    /// the next chunk.
+    #[test]
+    fn inbox_work_turns_an_undecodable_terminal_chunk_into_keyed_failure_work() {
+        let chunk = |done: bool, attempt_id: Option<rmpv::Value>| {
+            let mut fields = vec![
+                ("kind".into(), "chunk".into()),
+                ("request_id".into(), "req-stream".into()),
+                ("seq".into(), 0.into()),
+                ("done".into(), done.into()),
+                ("usage".into(), rmpv::Value::Map(vec![(4.into(), 7.into())])),
+            ];
+            fields.extend(attempt_id.map(|attempt_id| ("attempt_id".into(), attempt_id)));
+            let mut bytes = Vec::new();
+            rmpv::encode::write_value(&mut bytes, &rmpv::Value::Map(fields)).expect("encode");
+            bytes
+        };
+        for (attempt_id, expected) in [
+            (Some("att-1".into()), Some("att-1")),
+            (None, Some("")),
+            (Some(7.into()), None),
+        ] {
+            match inbox_work_for_payload(&chunk(true, attempt_id), |_| true) {
+                Some(ref work @ InboxWork::ChunkDecodeFailure { ref attempt_id, .. }) => {
+                    assert_eq!(work.shard_key(), "req-stream");
+                    assert_eq!(
+                        attempt_id.as_deref(),
+                        expected,
+                        "the failure names its attempt"
+                    );
+                }
+                other => panic!("expected keyed failure work, got {other:?}"),
+            }
+        }
+        assert!(inbox_work_for_payload(&chunk(false, None), |_| true).is_none());
+    }
+
+    async fn broker_less_publisher() -> WorkPublisher {
+        let client = async_nats::ConnectOptions::new()
+            .retry_on_initial_connect()
+            .connect("nats://127.0.0.1:1")
+            .await
+            .unwrap();
+        WorkPublisher::new(
+            jetstream::new(client),
+            "router".to_string(),
+            Arc::new(crate::queue::payload_store::DisabledPayloadStore),
+            Duration::from_secs(60),
+            1024,
+            WorkStreamConfig {
+                max_age: Duration::from_secs(300),
+                storage: jetstream::stream::StorageType::Memory,
+                num_replicas: 1,
+            },
+        )
+    }
+
+    fn pending_stream(
+        publisher: &WorkPublisher,
+        current: Option<&str>,
+        abandoned: Option<&str>,
+    ) -> oneshot::Receiver<crate::queue::streaming::StreamOutcome> {
+        let (tx, rx) = oneshot::channel();
+        let mut collector = StreamCollector::new(tx, "m".to_string(), "default".to_string());
+        collector.current_attempt_id = current.map(str::to_string);
+        collector.abandoned_attempt_id = abandoned.map(str::to_string);
+        publisher
+            .pending_streams
+            .insert("req-stream".to_string(), collector);
+        rx
+    }
+
+    fn chunk_failure(attempt_id: Option<&str>) -> InboxWork {
+        InboxWork::ChunkDecodeFailure {
+            request_id: "req-stream".to_string(),
+            attempt_id: attempt_id.map(str::to_string),
+        }
+    }
+
+    /// Chunk decode-failure work from the live attempt answers a pending
+    /// stream at once with `transport_failure`. Work from an attempt the
+    /// stream has moved past cannot: it is stale by the rule
+    /// `StreamCollector::apply` drops a decodable chunk, so once an attempt
+    /// has latched any other attempt id, including an empty or unreadable one,
+    /// and before that the recorded abandoned attempt. Nor can a result's or
+    /// a `result_chunk_v1` envelope's decode failure keyed to the stream.
+    #[tokio::test]
+    async fn only_the_live_attempts_chunk_failure_fails_a_stream() {
+        let publisher = broker_less_publisher().await;
+        for (current, abandoned, stale) in [
+            (None, None, None),
+            (Some("att-live"), None, Some(Some("att-old"))),
+            (Some("att-live"), None, Some(Some(""))),
+            (Some("att-live"), None, Some(None)),
+            (None, Some("att-old"), Some(Some("att-old"))),
+        ] {
+            let mut rx = pending_stream(&publisher, current, abandoned);
+            let result_failure = InboxWork::ResultDecodeFailure {
+                request_id: "req-stream".to_string(),
+            };
+            publisher.apply_inbox_work(result_failure).await;
+            if let Some(stale) = stale {
+                publisher.apply_inbox_work(chunk_failure(stale)).await;
+            }
+            assert!(
+                rx.try_recv().is_err() && publisher.pending_streams.contains_key("req-stream"),
+                "current={current:?} abandoned={abandoned:?} attempt={stale:?}: still live"
+            );
+            publisher
+                .apply_inbox_work(chunk_failure(Some("att-live")))
+                .await;
+            let outcome = rx.try_recv().expect("the live attempt's failure ends it");
+            let error = outcome.error.expect("a transport failure");
+            assert_eq!(error.code, "transport_failure");
+            assert_eq!(error.message, "Worker result transport validation failed");
+            assert!(!publisher.pending_streams.contains_key("req-stream"));
+        }
     }
 
     #[test]
