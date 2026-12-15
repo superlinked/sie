@@ -499,9 +499,15 @@ def modal_continuation_path(base_url: str, response: _HttpResponse) -> str | Non
     credentials can never cross an origin boundary. The path returned is
     relative to the base URL. A relative ``Location`` is read against the
     base URL as written, so an empty segment of its path is kept.
+
+    A base URL's userinfo is set aside for the match: the client sends it as
+    Basic auth with each request to that origin, the continuation included.
+    Scheme, host and port must still match exactly, and a ``Location`` that
+    carries userinfo of its own never matches.
     """
     if response.status_code != 303:
         return None
+    base_url = split_base_url_credentials(base_url)[0]
     location = _header_value(response.headers, "Location")
     if not isinstance(location, str) or not location or len(location) > 8192:
         return None
