@@ -190,23 +190,30 @@ def _first_path(
     value: object,
     bad_value: Callable[[object], bool],
     bad_key: Callable[[object], bool] | None = None,
+    *,
+    refuse_cycles: bool = False,
 ) -> str | None:
     """Depth-first search for the first bad value or mapping key, returning its path.
 
     The search keeps one iterator and one step per level of the current path,
     and the ids of the containers it has entered, so a container shared through
     YAML aliases is walked once. It holds no path per node: the path is
-    rendered from the current steps on a hit.
+    rendered from the current steps on a hit. With ``refuse_cycles``, a
+    container met again while it is on the current path is a hit.
     """
     steps: list[tuple[object, bool]] = []
-    iterators: list[tuple[Iterator[tuple[object, object]], bool]] = []
+    iterators: list[tuple[Iterator[tuple[object, object]], bool, int]] = []
     seen: set[int] = set()
+    on_path: set[int] = set()
     item = value
     while True:
         if bad_value(item):
             return _render(steps)
+        if refuse_cycles and isinstance(item, dict | list | tuple) and id(item) in on_path:
+            return _render(steps)
         if isinstance(item, dict | list | tuple) and id(item) not in seen:
             seen.add(id(item))
+            on_path.add(id(item))
             children: Iterator[tuple[object, object]]
             if isinstance(item, dict):
                 if bad_key is not None:
@@ -216,14 +223,84 @@ def _first_path(
                 children, is_index = iter(item.items()), False
             else:
                 children, is_index = enumerate(item), True
-            iterators.append((children, is_index))
+            iterators.append((children, is_index, id(item)))
             steps.append((None, is_index))
         while iterators:
-            children, is_index = iterators[-1]
+            children, is_index, container = iterators[-1]
             entry = next(children, None)
             if entry is None:
                 iterators.pop()
                 steps.pop()
+                on_path.discard(container)
+                continue
+            step, item = entry
+            steps[-1] = (step, is_index)
+            break
+        else:
+            return None
+
+
+def _own_size(item: object) -> int:
+    # One per node, plus the length of a string, so a long string written many
+    # times through aliases counts for what it writes.
+    return 1 + len(item) if isinstance(item, str) else 1
+
+
+def _first_expansion_past(value: object, cap: int) -> str | None:
+    """The path of the first container whose size, with every alias expanded, passes ``cap``.
+
+    The size of a mapping is one, plus one and the length of each key, plus
+    the size of each value. A list is one plus the size of each item. A container shared through YAML aliases is sized once and its
+    size is kept by id, so the work is linear in the distinct containers, not
+    in the expanded size. The first container found past the cap is the
+    deepest one on its path. A container met again while it is on the current
+    path also passes the cap, as its expansion has no end.
+    """
+    sizes: dict[int, int] = {}
+    steps: list[tuple[object, bool]] = []
+    frames: list[tuple[Iterator[tuple[object, object]], bool, int]] = []
+    totals: list[int] = []
+    on_path: set[int] = set()
+    item = value
+    while True:
+        if isinstance(item, dict | list | tuple):
+            known = sizes.get(id(item))
+            if known is None and id(item) in on_path:
+                return _render(steps)
+            if known is None:
+                children: Iterator[tuple[object, object]]
+                if isinstance(item, dict):
+                    children, is_index = iter(item.items()), False
+                    total = 1 + sum(_own_size(key) for key in item)
+                else:
+                    children, is_index = enumerate(item), True
+                    total = 1
+                if total > cap:
+                    return _render(steps)
+                frames.append((children, is_index, id(item)))
+                on_path.add(id(item))
+                totals.append(total)
+                steps.append((None, is_index))
+            else:
+                totals[-1] += known
+        elif totals:
+            totals[-1] += _own_size(item)
+        else:
+            return None
+        while frames:
+            if totals[-1] > cap:
+                steps.pop()
+                return _render(steps)
+            children, is_index, container = frames[-1]
+            entry = next(children, None)
+            if entry is None:
+                frames.pop()
+                steps.pop()
+                on_path.discard(container)
+                size = totals.pop()
+                sizes[container] = size
+                if totals:
+                    totals[-1] += size
                 continue
             step, item = entry
             steps[-1] = (step, is_index)
@@ -252,6 +329,27 @@ def first_non_finite(value: object) -> str | None:
 def first_non_str_key(value: object) -> str | None:
     """The dotted path of the first mapping key that is not a ``str``, or None."""
     return _first_path(value, lambda _item: False, lambda key: type(key) is not str)
+
+
+def first_cycle(value: object) -> str | None:
+    """The dotted path where ``value`` holds a container inside itself, or None.
+
+    YAML can load ``&a {x: *a}``, a mapping that holds itself. JSON cannot
+    carry it, and ``dumps`` refuses it. A container reached twice through
+    aliases without holding itself is not a cycle.
+    """
+    return _first_path(value, lambda _item: False, refuse_cycles=True)
+
+
+def first_expansion_past(value: object, cap: int) -> str | None:
+    """The dotted path of the first container larger than ``cap`` once its aliases are expanded, or None.
+
+    The size counts one per mapping, list, scalar and mapping key, plus the
+    length of each string and key. ``dumps`` writes every alias of a YAML anchor in
+    full, so a chain of anchors, each holding several aliases of the one
+    before, writes a size exponential in the chain's length.
+    """
+    return _first_expansion_past(value, cap)
 
 
 def first_unsupported_value(value: object) -> str | None:

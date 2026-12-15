@@ -61,6 +61,13 @@ _MAX_ALIAS_LENGTH = 256
 _MAX_ALIAS_BODY_BYTES = 65_536
 # A resolve body is {"model", "bundle"}: two short strings.
 _MAX_RESOLVE_BODY_BYTES = 16_384
+# The size of a model config once every YAML alias is written out: one per
+# mapping, list, scalar and key, plus the length of each string and key. The
+# largest model config in the repository, google/gemma-4-31B-it, is 10,763.
+# This cap is about 390 times that. The densest 1 MiB body without aliases
+# measured, a flow mapping of short keys with no values, is about 1.3 million,
+# so a body within the 1 MiB cap passes this one only through aliases.
+_MAX_EXPANDED_CONFIG_SIZE = 4_194_304
 _MAX_ALIASES = 1024
 
 # In-memory idempotency cache: maps Idempotency-Key -> (status_code, response_body, payload_hash).
@@ -406,12 +413,19 @@ async def _read_capped_body(request: Request, limit: int, message: str) -> bytes
 def _reject_values_json_cannot_carry(config: dict[str, Any]) -> None:
     """Reject with 422 a config holding a value or key JSON cannot carry, naming where.
 
-    That is a YAML ``.nan`` or ``.inf``, a key that is not a string, and any
-    other value outside mappings, lists, strings, integers, finite floats,
-    booleans, null, dates and datetimes, such as ``!!binary``, ``!!set`` or a
-    string with an unpaired surrogate.
+    That is a mapping or list that holds itself through a YAML alias, a config
+    that passes ``_MAX_EXPANDED_CONFIG_SIZE`` once its aliases are written out,
+    a YAML ``.nan`` or ``.inf``, a key that is not a string, and any other value
+    outside mappings, lists, strings, integers, finite floats, booleans, null,
+    dates and datetimes, such as ``!!binary``, ``!!set`` or a string with an
+    unpaired surrogate.
     """
     for path, problem in (
+        (json_codec.first_cycle(config), "holds a mapping or list that contains it"),
+        (
+            json_codec.first_expansion_past(config, _MAX_EXPANDED_CONFIG_SIZE),
+            f"is larger than {_MAX_EXPANDED_CONFIG_SIZE} once its aliases are written out",
+        ),
         (json_codec.first_non_finite(config), "is not a finite number"),
         (json_codec.first_non_str_key(config), "is a mapping key that is not a string"),
         (json_codec.first_unsupported_value(config), "is not a value JSON can carry"),

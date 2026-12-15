@@ -737,6 +737,167 @@ def test_write_accepts_a_yaml_date_and_export_writes_it_in_iso_8601(
     assert runtime["released"] == exported
 
 
+@pytest.mark.parametrize(
+    ("text", "path"),
+    [
+        ("loop: &a {x: *a}", "loop.x"),
+        ("loop: &a [1, *a]", "loop[1]"),
+        ("p: &p {q: &q {r: *p}}", "p.q.r"),
+        ("d: &d {t: 1}\na: *d\nb: [*d, *d]", None),
+    ],
+    ids=["self_mapping", "self_list", "mutual", "shared_not_cyclic"],
+)
+def test_first_cycle_names_where_a_container_holds_itself(text: str, path: str | None) -> None:
+    assert json_codec.first_cycle(yaml.safe_load(text)) == path
+
+
+def test_first_expansion_past_counts_every_alias_in_full() -> None:
+    leaf = ["ab"]  # 1 for the list, 1 + 2 for the string
+    value = {"k": [leaf, leaf, leaf]}  # 1, plus 1 + 1 for the key, plus 1 + 3 * 4
+
+    assert json_codec.first_expansion_past(value, 16) is None
+    assert json_codec.first_expansion_past(value, 15) == "<root>"
+    assert json_codec.first_expansion_past(value, 12) == "k"
+    assert json_codec.first_expansion_past(value, 3) == "k[0]"
+
+    cyclic: list[object] = []
+    cyclic.append(cyclic)
+    assert json_codec.first_cycle(cyclic) == "[0]"
+    assert json_codec.first_expansion_past(cyclic, 10**6) == "[0]"
+
+
+def test_first_expansion_past_sizes_each_shared_container_once() -> None:
+    # 200 levels of ten aliases of the level below expand to about 10**200
+    # nodes. Sizing each list once by id answers at once.
+    level: list[object] = [0] * 10
+    for _ in range(200):
+        level = [level] * 10
+
+    assert json_codec.first_expansion_past(level, 10**250) is None
+    # The top level is about 1.1 * 10**201 and the one below it about 1.1 * 10**200.
+    assert json_codec.first_expansion_past(level, 10**201) == "<root>"
+    # The deepest level past 10**150 is the 149th above the zeros, 51 below the top.
+    assert json_codec.first_expansion_past(level, 10**150) == "[0]" * 51
+    assert json_codec.first_cycle(level) is None
+
+
+def _alias_bomb_lines(bomb_size: int, levels: int | None = None) -> str:
+    """Runtime lines with anchors ``l0``.. (each ten aliases of the one before) and a ``bomb`` list.
+
+    ``l0`` holds ten zeros, so level ``k`` is 1 + 10 * level ``k-1`` in size:
+    11, 111, 1111 and so on. The ``bomb`` list holds aliases of the largest
+    levels that fit, then zeros, so its expanded size is exactly ``bomb_size``.
+    """
+    sizes = [11]
+    while (levels is None and sizes[-1] * 10 + 1 <= bomb_size) or (levels is not None and len(sizes) < levels):
+        sizes.append(sizes[-1] * 10 + 1)
+    lines = ["        l0: &l0 [" + ", ".join(["0"] * 10) + "]"]
+    lines += [f"        l{k}: &l{k} [" + ", ".join([f"*l{k - 1}"] * 10) + "]" for k in range(1, len(sizes))]
+    if levels is None:
+        items: list[str] = []
+        remaining = bomb_size - 1
+        for k in reversed(range(len(sizes))):
+            count, remaining = divmod(remaining, sizes[k])
+            items += [f"*l{k}"] * count
+        items += ["0"] * remaining
+        lines.append("        bomb: [" + ", ".join(items) + "]")
+    return "\n".join(lines)
+
+
+@pytest.mark.parametrize(
+    ("runtime_lines", "field"),
+    [
+        (
+            _alias_bomb_lines(config_api._MAX_EXPANDED_CONFIG_SIZE + 1),
+            "profiles.default.adapter_options.runtime.bomb",
+        ),
+        # Level 6 is 11,111,111, the first level past the cap.
+        (_alias_bomb_lines(0, levels=30), "profiles.default.adapter_options.runtime.l6"),
+    ],
+    ids=["just_over_the_cap", "thirty_levels"],
+)
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_write_refuses_an_alias_bomb_and_stores_nothing(
+    tmp_path: Path, method: str, runtime_lines: str, field: str
+) -> None:
+    client = _client(tmp_path)
+    body = _model_yaml("org/model", "0.5").replace("        temperature: 0.5", runtime_lines)
+    if method == "POST":
+        response = client.post("/v1/configs/models", content=body)
+    else:
+        response = client.put("/v1/configs/models/org/model", content=body)
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["details"][0]["field"] == field
+    assert "once its aliases are written out" in response.json()["detail"]["details"][0]["message"]
+    store = client.app.state.config_store
+    assert store.list_models() == []
+    assert store.read_epoch() == 0
+    assert client.get("/v1/configs/export").status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("runtime_line", "field"),
+    [
+        ("loop: &a {x: *a}", "loop.x"),
+        ("loop: &a [1, *a]", "loop[1]"),
+        ("p: &p {q: &q {r: *p}}", "p.q.r"),
+    ],
+    ids=["self_mapping", "self_list", "mutual"],
+)
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_write_refuses_a_cyclic_config_and_stores_nothing(
+    tmp_path: Path, method: str, runtime_line: str, field: str
+) -> None:
+    """A cyclic config was stored, the epoch bumped, and the write then answered 500.
+
+    Every later export, and every PUT of that model, answered 500 too. Now
+    nothing is stored and the epoch does not move.
+    """
+    client = _client(tmp_path)
+    body = _model_yaml("org/model", "0.5").replace("temperature: 0.5", runtime_line)
+    if method == "POST":
+        response = client.post("/v1/configs/models", content=body)
+    else:
+        response = client.put("/v1/configs/models/org/model", content=body)
+
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]["details"][0]
+    assert detail["field"] == f"profiles.default.adapter_options.runtime.{field}"
+    assert "holds a mapping or list that contains it" in detail["message"]
+    assert client.get("/v1/configs/models/org/model").status_code == 404
+    store = client.app.state.config_store
+    assert store.list_models() == []
+    assert store.read_epoch() == 0
+    assert client.get("/v1/configs/export").status_code == 200
+    replaced = client.put("/v1/configs/models/org/model", content=_model_yaml("org/model", "0.5"))
+    assert replaced.status_code in {200, 201}, replaced.text
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_write_accepts_an_anchor_reused_through_aliases(tmp_path: Path, method: str) -> None:
+    client = _client(tmp_path)
+    runtime_lines = (
+        "        defaults: &d {temperature: 0.5, top_p: 0.9}\n"
+        "        a: *d\n"
+        "        b: [*d, *d]\n"
+        "        c: {<<: *d, top_p: 0.8}"
+    )
+    body = _model_yaml("org/model", "0.5").replace("        temperature: 0.5", runtime_lines)
+    if method == "POST":
+        response = client.post("/v1/configs/models", content=body)
+    else:
+        response = client.put("/v1/configs/models/org/model", content=body)
+
+    assert response.status_code in {200, 201}, response.text
+    models = {model["model_id"]: model for model in client.get("/v1/configs/export").json()["models"]}
+    runtime = models["org/model"]["model_config"]["profiles"]["default"]["adapter_options"]["runtime"]
+    defaults = {"temperature": 0.5, "top_p": 0.9}
+    assert runtime["a"] == defaults
+    assert runtime["b"] == [defaults, defaults]
+    assert runtime["c"] == {"temperature": 0.5, "top_p": 0.8}
+
+
 @pytest.mark.parametrize("method", ["POST", "PUT"])
 def test_write_refuses_invalid_utf8_with_400(tmp_path: Path, method: str) -> None:
     client = _client(tmp_path)
