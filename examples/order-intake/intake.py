@@ -61,6 +61,8 @@ QUANTITY = re.compile(
     rf"(?<!\w)(?:(\d+(?:\.\d+)?|{'|'.join(ENGLISH_NUMBERS)})\s*({_UNIT})?|({'|'.join(HINDI_NUMBERS)})\s+({_UNIT}))(?!\w)",
     re.IGNORECASE,
 )
+# A word as written, Tamil and Devanagari vowel signs included, for telling a product word from a unit word.
+WORD = re.compile(r"[^\s\d,.;:()!?]+")
 # Commas, colons, line breaks, sentence ends, list markers and the word "and" in three languages.
 SEPARATORS = re.compile(r"[,;:\n]|(?<!\d)\.(?!\d)|\s(?:and|aur|और|மற்றும்|&|\+)\s", re.I)
 
@@ -94,7 +96,8 @@ def load_catalog(path: Path = DATA / "catalog.csv") -> list[dict[str, Any]]:
 
 
 class ReadError(Exception):
-    """A step that SIE reported as failed for this message, as a reason a person can act on."""
+    """A step that SIE reported as failed for this message. It stops the run: an order with a step
+    missing cannot be trusted, so no part of it is returned."""
 
 
 def check(result: dict[str, Any], step: str) -> dict[str, Any]:
@@ -152,15 +155,24 @@ def pair(products: list[dict[str, Any]], quantities: list[re.Match]) -> list[re.
     return paired
 
 
-def read_quantity(part: str, match: re.Match, products: list[dict[str, Any]]) -> tuple[float | None, str | None]:
-    """The value and unit of a quantity. A word after a bare number that is no product is a unit
-    this example does not know, such as "bags": it is returned as written, never as the catalog's."""
+def read_quantity(
+    part: str, match: re.Match, products: list[dict[str, Any]]
+) -> tuple[float | None, str | None, str | None]:
+    """The value and unit of a quantity, and the word after a bare number when a product span holds it.
+
+    A word after a bare number that is no product is a unit this example does not know, such as
+    "bags": it is returned as written, never as the catalog's. A span can take that word in too
+    ("bags basmati chawal"), so a word inside it is returned for order_line to check.
+    """
     value, unit = parse_quantity(match.group(0))
+    held = None
     if unit is None and (word := re.match(r"\s*([^\W\d]+)", part[match.end() :])):
         at = match.end() + word.start(1)
-        if not any(p["start"] <= at < p["end"] for p in products):
+        if any(p["start"] <= at < p["end"] for p in products):
+            held = WORD.match(part, at).group(0)
+        else:
             unit = word.group(1)
-    return value, unit
+    return value, unit, held
 
 
 def mentions(client: SIEClient, parts: list[str]) -> tuple[list[dict[str, Any]], list[str]]:
@@ -170,11 +182,7 @@ def mentions(client: SIEClient, parts: list[str]) -> tuple[list[dict[str, Any]],
     results = client.extract(NER, [{"text": part} for part in parts], labels=LABELS, **WAIT)
     found, problems = [], []
     for part, result in zip(parts, results, strict=True):
-        try:
-            entities = check(result, f"entity extraction of {part!r}").get("entities", [])
-        except ReadError as exc:
-            problems.append(str(exc))
-            continue
+        entities = check(result, f"entity extraction of {part!r}").get("entities", [])
         products = sorted((e for e in entities if e["label"] == "product"), key=lambda e: e["start"])
         # Quantities come from the parser, not GLiNER, so a number word GLiNER skips is still seen.
         quantities = list(QUANTITY.finditer(part))
@@ -194,10 +202,19 @@ def mentions(client: SIEClient, parts: list[str]) -> tuple[list[dict[str, Any]],
             # A quantity no product took points at a product GLiNER missed: report it, do not drop it.
             problems += [f"{q.group(0)!r} in {part!r} went to no product" for q in quantities if q not in paired]
         for product, quantity in zip(products, paired, strict=True):
-            value, unit = read_quantity(part, quantity, products) if quantity else (None, None)
+            value, unit, held = read_quantity(part, quantity, products) if quantity else (None, None, None)
             # The reranker reads the whole segment, unless it names more than one product.
             query = part if len(products) == 1 else product["text"]
-            found.append({"segment": part, "mention": product["text"], "query": query, "quantity": value, "unit": unit})
+            found.append(
+                {
+                    "segment": part,
+                    "mention": product["text"],
+                    "query": query,
+                    "quantity": value,
+                    "unit": unit,
+                    "word_after_quantity": held,
+                }
+            )
     return found, problems
 
 
@@ -225,6 +242,9 @@ def match(client: SIEClient, catalog: list[dict[str, Any]], found: list[dict[str
 def order_line(item: dict[str, Any], min_score: float) -> dict[str, Any]:
     """A structured order line, or one marked for review with the reason."""
     row, quantity, unit = item["row"], item["quantity"], item["unit"]
+    held = item.get("word_after_quantity")
+    if unit is None and held and held.lower() not in WORD.findall(f"{row['name']} {row['local_names']}".lower()):
+        unit = held  # a word the catalog does not name this product by is no product word: "2 bags basmati chawal"
     if unit in SMALLER and SMALLER[unit][0] == row["unit"]:
         quantity, unit = quantity / SMALLER[unit][1], SMALLER[unit][0]
     line = {
@@ -251,14 +271,9 @@ def order_line(item: dict[str, Any], min_score: float) -> dict[str, Any]:
 def intake(
     client: SIEClient, ocr_client: SIEClient, kind: str, payload: str, min_score: float, ocr_model: str = OCR
 ) -> dict[str, Any]:
-    text = ""
-    try:
-        text = read_message(client, ocr_client, kind, payload, ocr_model)
-        found, problems = mentions(client, segments(text))
-        lines = [order_line(item, min_score) for item in match(client, load_catalog(), found)]
-    except ReadError as exc:
-        # A failed step leaves no order to trust: the whole message goes to a person.
-        return {"kind": kind, "text": text, "lines": [], "total": 0, "review": [str(exc)]}
+    text = read_message(client, ocr_client, kind, payload, ocr_model)
+    found, problems = mentions(client, segments(text))
+    lines = [order_line(item, min_score) for item in match(client, load_catalog(), found)]
     order = {
         "kind": kind,
         "text": text,
@@ -293,6 +308,9 @@ def main(argv: list[str] | None = None) -> int:
         for kind, payload in jobs:
             order = intake(client, ocr_client, kind, payload, args.min_score, args.ocr_model)
             print(json.dumps(order, ensure_ascii=False, indent=2))
+    except ReadError as exc:  # its text is the step, the segment and the error code, never the SDK's message
+        print(f"Failed: {exc}", file=sys.stderr)
+        return 1
     except Exception as exc:  # noqa: BLE001 - SDK error text can carry request context; print only its kind.
         print(f"Failed: {type(exc).__name__} {getattr(exc, 'status_code', '')}".rstrip(), file=sys.stderr)
         return 1

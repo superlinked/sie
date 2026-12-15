@@ -182,18 +182,35 @@ class ReviewFixTests(unittest.TestCase):
         order = intake.intake(FakeClient(products=products), FakeClient(), "text", text, min_score=0.5)
         return [(line["sku"], line["quantity"], line["unit"], line.get("review")) for line in order["lines"]]
 
-    def test_a_per_item_error_sends_the_message_to_review(self) -> None:
-        photo = str(intake.DATA / "handwritten-order.png")
-        order = intake.intake(FakeClient(), FakeClient(fail=(intake.OCR,)), "photo", photo, min_score=0.5)
-        self.assertEqual((order["lines"], order["review"]), ([], ["OCR failed: INVALID_INPUT"]))
-        voice = str(intake.DATA / "voice-note.wav")
-        order = intake.intake(FakeClient(fail=(intake.SPEECH,)), FakeClient(), "voice", voice, min_score=0.5)
-        self.assertEqual(order["review"], ["transcription failed: INVALID_INPUT"])
-        # A failed segment gives no fallback line, and the rest of the message is still read.
+    def test_a_per_item_error_stops_the_run(self) -> None:
+        photo, voice = str(intake.DATA / "handwritten-order.png"), str(intake.DATA / "voice-note.wav")
+        failing = {
+            "OCR failed: INVALID_INPUT": (FakeClient(), FakeClient(fail=(intake.OCR,)), "photo", photo),
+            "transcription failed: INVALID_INPUT": (FakeClient(fail=(intake.SPEECH,)), FakeClient(), "voice", voice),
+            # One failed segment leaves an order with a line missing: nothing of it is returned.
+            "entity extraction of '2 kg namak' failed: INVALID_INPUT": (
+                FakeClient(products=("cheeni",), fail=("2 kg namak",)),
+                FakeClient(),
+                "text",
+                "1 kg cheeni, 2 kg namak",
+            ),
+        }
+        for reason, (client, ocr, kind, payload) in failing.items():
+            with self.subTest(reason=reason):
+                with self.assertRaises(intake.ReadError) as raised:
+                    intake.intake(client, ocr, kind, payload, min_score=0.5)
+                self.assertEqual(str(raised.exception), reason)
+
+        stdout, stderr = io.StringIO(), io.StringIO()
         client = FakeClient(products=("cheeni",), fail=("2 kg namak",))
-        order = intake.intake(client, client, "text", "1 kg cheeni, 2 kg namak", min_score=0.5)
-        self.assertEqual([line["sku"] for line in order["lines"]], ["SUGAR"])
-        self.assertEqual(order["review"], ["entity extraction of '2 kg namak' failed: INVALID_INPUT"])
+        with (
+            mock.patch.object(intake, "SIEClient", lambda *args, **kwargs: client),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            self.assertEqual(intake.main(["--text", "1 kg cheeni, 2 kg namak"]), 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue().strip(), "Failed: entity extraction of '2 kg namak' failed: INVALID_INPUT")
 
     def test_each_quantity_goes_to_one_product_in_either_order(self) -> None:
         expected = [("SUGAR", 2, "kg", None), ("ONION", 4, "kg", None)]
@@ -225,6 +242,17 @@ class ReviewFixTests(unittest.TestCase):
             self.lines("2 bags basmati chawal", ("basmati chawal",)), [("RICE-BASMATI", 2, "bags", review)]
         )
         self.assertEqual(self.lines("2 bags basmati chawal", ()), [("RICE-BASMATI", 2, "bags", review)])
+        # GLiNER can take the unit word into the product span: a word the catalog does not name the product by
+        # is still no product word.
+        self.assertEqual(
+            self.lines("2 bags basmati chawal", ("bags basmati chawal",)), [("RICE-BASMATI", 2, "bags", review)]
+        )
+        self.assertEqual(
+            self.lines("2 மூட்டை பாஸ்மதி அரிசி", ("மூட்டை பாஸ்மதி அரிசி",)),
+            [("RICE-BASMATI", 2, "மூட்டை", "unit 'மூட்டை' not recognised")],
+        )
+        self.assertEqual(self.lines("2 பாஸ்மதி அரிசி", ("பாஸ்மதி அரிசி",)), [("RICE-BASMATI", 2, "kg", None)])
+        self.assertEqual(self.lines("one sugar", ("sugar",)), [("SUGAR", 1, "kg", None)])
         self.assertEqual(self.lines("2 basmati chawal", ("basmati chawal",)), [("RICE-BASMATI", 2, "kg", None)])
 
     def test_the_photo_fixture_draws_without_the_system_fonts(self) -> None:

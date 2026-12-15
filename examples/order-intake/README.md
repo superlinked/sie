@@ -23,8 +23,9 @@ Quantities are parsed, digits or number words, and each goes to the nearest
 product on its side, never across another product. A line goes to review when its score is
 below `--min-score`, when it has no quantity, when its unit is unknown (such as
 "bags", never read as the catalog's unit), or when its unit is not the one the
-catalog sells by. When SIE reports a failed item, the reason is listed under
-`review`, and a message whose transcription, OCR or embedding failed has no lines. The catalog,
+catalog sells by. When SIE reports a failed item at any step, the run stops
+with exit status 1 and prints the step and its error code: an order with a
+step missing is not printed. The catalog,
 [data/catalog.csv](data/catalog.csv), has 16 grocery items with a unit, a price
 in rupees and local names in romanised Hindi and Tamil. Swap in your own.
 
@@ -38,7 +39,8 @@ SIE_API_KEY=sk-sie-... uv run --frozen python intake.py --samples
 With `SIE_API_KEY` set and no `SIE_BASE_URL`, the client calls SIE Serverless,
 with `SIE_BASE_URL` that server or cluster. `--samples` runs the five messages
 in [data/](data/). `--text`, `--voice` and `--photo` take one message. The key is
-never printed, and a failure prints only the error type and status.
+never printed, and a failure prints only the error type and status, or the
+step and error code of a failed item.
 
 ### On your own machine
 
