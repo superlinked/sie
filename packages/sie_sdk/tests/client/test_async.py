@@ -598,6 +598,27 @@ class TestAsyncExtract:
         await client.close()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("body", "message"),
+        [
+            ({"model": "gliner"}, "items is not a list of objects"),
+            (
+                {"model": "gliner", "items": [{"entities": [{"text": "Apple", "label": "org"}]}]},
+                "entity score is missing",
+            ),
+        ],
+    )
+    async def test_extract_rejects_malformed_response(self, body: dict, message: str) -> None:
+        client = SIEAsyncClient("http://localhost:8080")
+        client._post = AsyncMock(return_value=_make_msgpack_response(body))  # type: ignore
+        with pytest.raises(RequestError) as caught:
+            await client.extract("gliner", {"text": "Apple info"}, labels=["org"])
+        assert str(caught.value) == f"Malformed extract response: {message}"
+        assert caught.value.__cause__ is None
+        assert caught.value.__context__ is None
+        await client.close()
+
+    @pytest.mark.asyncio
     async def test_extract_converts_document_to_wire_format(self) -> None:
         """Async extract converts document inputs and returns parsed `data`."""
         resp = _make_msgpack_response(

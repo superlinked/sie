@@ -3409,7 +3409,7 @@ class SIEAsyncClient:
 
         response_data = parse_terminal_msgpack_object(response, owner="extract")
 
-        results = parse_extract_results(response_data["items"])
+        results = parse_extract_results(response_data.get("items"))
         response_model = response_data.get("model")
         if isinstance(response_model, str) and response_model:
             for result in results:

@@ -1010,6 +1010,32 @@ class TestExtract:
             assert all("request" not in result for result in results)
             client.close()
 
+    @pytest.mark.parametrize(
+        ("body", "message"),
+        [
+            ({"model": "gliner"}, "items is not a list of objects"),
+            (
+                {"model": "gliner", "items": [{"entities": [{"text": "Apple", "label": "org"}]}]},
+                "entity score is missing",
+            ),
+        ],
+    )
+    def test_extract_rejects_malformed_response(self, body: dict, message: str) -> None:
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.headers = {}
+        mock_response.content = msgpack.packb(body, use_bin_type=True)
+
+        with patch("sie_sdk.client.sync.httpx.Client") as mock_client:
+            mock_client.return_value.post.return_value = mock_response
+            client = SIEClient("http://localhost:8080")
+            with pytest.raises(RequestError) as caught:
+                client.extract("gliner", {"text": "Apple info"}, labels=["org"])
+            assert str(caught.value) == f"Malformed extract response: {message}"
+            assert caught.value.__cause__ is None
+            assert caught.value.__context__ is None
+            client.close()
+
     def test_extract_with_labels(self) -> None:
         """extract() passes labels correctly."""
         mock_response = MagicMock()
