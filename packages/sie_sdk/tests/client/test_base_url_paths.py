@@ -1731,6 +1731,15 @@ def test_a_host_the_transports_would_send_differently_matches_nothing() -> None:
     assert not request_matches_base_url_origin(_IDN_BASE, f"{fullwidth}/v1/models")
 
 
+@pytest.mark.parametrize("client_class", [SIEClient, SIEAsyncClient])
+def test_base_url_headers_on_a_host_that_cannot_be_compared_say_so(client_class: Any) -> None:
+    with pytest.raises(
+        ValueError, match=r"^base_url_headers need a base_url host both transports send the same way"
+    ) as raised:
+        client_class("https://\uff42\u00fccher.test", base_url_headers={"X-Edge": "edge"})
+    assert "\uff42" not in str(raised.value)
+
+
 def test_sync_idn_base_url_userinfo_is_sent_only_to_its_host() -> None:
     sent: list[httpx.Request] = []
 

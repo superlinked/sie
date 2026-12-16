@@ -248,6 +248,23 @@ def base_url_accepts_origin_credentials(base_url: str) -> bool:
     return origin is not None and origin[0] == "https"
 
 
+def check_base_url_headers_origin(base_url: str) -> None:
+    """Refuse ``base_url_headers`` for a base URL they cannot be confined to, saying why."""
+    if base_url_accepts_origin_credentials(base_url):
+        return
+    try:
+        host = urlsplit(base_url).hostname
+    except ValueError:
+        host = None
+    if host and _transport_host(host) is None:
+        msg = (
+            "base_url_headers need a base_url host both transports send the same way, and this host cannot be compared"
+        )
+    else:
+        msg = "base_url_headers require an absolute https base_url without embedded credentials"
+    raise ValueError(msg)
+
+
 def join_base_url(base_url: str, path: str) -> str:
     """The URL a request for ``path`` goes to, joined to ``base_url`` the way httpx does.
 
