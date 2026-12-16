@@ -167,6 +167,7 @@ from ._shared import (
     parse_encode_results,
     parse_extract_results,
     parse_gpu_param,
+    parse_json_reply,
     parse_request_metadata,
     parse_score_result,
     parse_terminal_json_object,
@@ -200,6 +201,7 @@ from ._shared import (
     validate_batch_result_count,
     validate_encode_traceparent,
     validate_generate_grammar,
+    watch_message_data,
     websocket_matches_base_url_origin,
 )
 from ._sse import SSECompletion, iter_sse_payloads
@@ -1704,7 +1706,7 @@ class SIEClient:
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
 
-        data = response.json()
+        data = parse_json_reply(response, owner="models")
         return data["models"]
 
     def system_one(
@@ -1852,7 +1854,7 @@ class SIEClient:
             raise_if_estimate_unroutable(response)
             handle_error(response)
 
-        return parse_cost_estimate(response.json())
+        return parse_cost_estimate(parse_json_reply(response, owner="estimate"))
 
     def recommend(
         self,
@@ -1937,7 +1939,7 @@ class SIEClient:
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
 
-        return cast("Recommendation", response.json())
+        return cast("Recommendation", parse_json_reply(response, owner="recommendation"))
 
     def get_model(self, model: str) -> ModelInfo:
         """Get details for a specific model.
@@ -1984,7 +1986,7 @@ class SIEClient:
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
 
-        return response.json()
+        return parse_json_reply(response, owner="model")
 
     def _detect_endpoint_type(self) -> Literal["cluster", "worker"]:
         """Detect whether base_url is a gateway (cluster) or worker endpoint."""
@@ -2066,12 +2068,7 @@ class SIEClient:
                 proxy_options: dict[str, Any] = {"proxy": None} if "proxy" in signature(connect).parameters else {}
                 with connect(ws_url, additional_headers=self._websocket_headers(ws_url), **proxy_options) as ws:
                     for message in ws:
-                        if isinstance(message, bytes):
-                            payload = message.decode("utf-8")
-                        else:
-                            payload = message
-                        data = json.loads(payload)
-                        yield data
+                        yield watch_message_data(message, self._base_url, ws_url)
                 return
             except InvalidStatus as e:
                 status = (
@@ -2084,7 +2081,7 @@ class SIEClient:
                 raise SIEConnectionError(
                     transport_failure_message(e, "GET", self._base_url, ws_url, summary="WebSocket error")
                 ) from e
-            except (OSError, json.JSONDecodeError, RecursionError) as e:
+            except OSError as e:
                 raise SIEConnectionError(
                     transport_failure_message(e, "GET", self._base_url, ws_url, summary="WebSocket error")
                 ) from e
@@ -2136,7 +2133,7 @@ class SIEClient:
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
 
-        data = response.json()
+        data = parse_json_reply(response, owner="capacity")
 
         # Check if this is a gateway (has 'type': 'gateway') or worker
         if data.get("type") != "gateway":
@@ -3461,13 +3458,17 @@ class SIEClient:
                                 chat_choices = 1
                         completion = SSECompletion(chat_choices=chat_choices, responses=url == "/v1/responses")
                         for payload in iter_sse_payloads(response.iter_lines(), completion=completion):
+                            malformed = None
                             try:
                                 chunk = json.loads(payload)
                             except (json.JSONDecodeError, RecursionError) as e:
                                 # RecursionError: a chunk nested too deeply to decode.
                                 where = f" at char {e.pos}" if isinstance(e, json.JSONDecodeError) else ""
-                                msg = f"Malformed SSE chunk from server ({type(e).__name__}{where})"
-                                raise RequestError(msg) from e
+                                malformed = f"Malformed SSE chunk from server ({type(e).__name__}{where})"
+                                chunk = None
+                            if malformed is not None:
+                                # Raised here, so the decoder's error, which holds the chunk, is not the context.
+                                raise RequestError(malformed)
                             if isinstance(chunk, dict):
                                 err = sse_chunk_error(chunk)
                                 if err is not None:
@@ -3939,7 +3940,7 @@ class _SyncNamespace:
         self._c._check_server_version(response)
         if not response.content:
             return {}
-        return response.json()
+        return parse_json_reply(response, owner="gateway")
 
 
 class _SyncJobs(_SyncNamespace):
@@ -4239,7 +4240,7 @@ class _SyncFiles(_SyncNamespace):
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
         self._c._check_server_version(response)
-        return response.json()
+        return parse_json_reply(response, owner="file")
 
     def create(
         self,
