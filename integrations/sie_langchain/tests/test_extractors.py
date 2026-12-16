@@ -118,3 +118,70 @@ async def test_aextract_raises_on_item_error(
         await extractor._arun(extract_error_text)
 
     assert excinfo.value.code == extract_item_error["code"]
+
+
+def _entity_result(**offsets: object) -> dict[str, object]:
+    entity = {"text": "John", "label": "person", "score": 0.9, "start": 0, "end": 4, **offsets}
+    return {"entities": [entity], "relations": [], "classifications": [], "objects": []}
+
+
+@pytest.mark.parametrize("offset", ["5" * 5000, "four", "4", 4.0, True])
+@pytest.mark.parametrize("field", ["start", "end"])
+def test_an_entity_offset_that_is_not_an_integer_is_a_malformed_response(
+    mock_sie_client: NonCallableMagicMock, field: str, offset: object
+) -> None:
+    mock_sie_client.extract.side_effect = None
+    mock_sie_client.extract.return_value = _entity_result(**{field: offset})
+    extractor = SIEExtractor(client=mock_sie_client, model="test-ner", labels=["PERSON"])
+
+    with pytest.raises(RequestError, match=f"entity {field} is not an integer"):
+        extractor._run("John")
+
+
+def test_an_entity_without_offsets_reads_as_offset_zero(mock_sie_client: NonCallableMagicMock) -> None:
+    mock_sie_client.extract.side_effect = None
+    mock_sie_client.extract.return_value = _entity_result(start=None, end=None)
+    extractor = SIEExtractor(client=mock_sie_client, model="test-ner", labels=["PERSON"])
+
+    entity = extractor._run("John")["entities"][0]
+
+    assert (entity["start"], entity["end"]) == (0, 0)
+
+
+_SCORED = {
+    "entities": ("entity", {"text": "John", "label": "person", "start": 0, "end": 4}),
+    "relations": ("relation", {"head": "John", "tail": "Acme", "relation": "works_at"}),
+    "classifications": ("classification", {"label": "news"}),
+    "objects": ("object", {"label": "cat", "bbox": [0, 0, 1, 1]}),
+}
+_NOT_SCORES = ["0.9", "nine", "9" * 5000, True, float("nan"), float("inf"), 10**400, None]
+
+
+def _scored_result(field: str, score: object) -> dict[str, object]:
+    result: dict[str, object] = {"entities": [], "relations": [], "classifications": [], "objects": []}
+    result[field] = [{**_SCORED[field][1], "score": score}]
+    return result
+
+
+@pytest.mark.parametrize("score", _NOT_SCORES)
+@pytest.mark.parametrize("field", list(_SCORED))
+def test_a_score_that_is_not_a_finite_number_is_a_malformed_response(
+    mock_sie_client: NonCallableMagicMock, field: str, score: object
+) -> None:
+    mock_sie_client.extract.side_effect = None
+    mock_sie_client.extract.return_value = _scored_result(field, score)
+    extractor = SIEExtractor(client=mock_sie_client, model="test-ner", labels=["PERSON"])
+
+    with pytest.raises(RequestError, match=f"{_SCORED[field][0]} score is not a finite number"):
+        extractor._run("John")
+
+
+@pytest.mark.parametrize("field", list(_SCORED))
+def test_an_integer_score_reads_as_a_float(mock_sie_client: NonCallableMagicMock, field: str) -> None:
+    mock_sie_client.extract.side_effect = None
+    mock_sie_client.extract.return_value = _scored_result(field, 1)
+    extractor = SIEExtractor(client=mock_sie_client, model="test-ner", labels=["PERSON"])
+
+    score = extractor._run("John")[field][0]["score"]
+
+    assert (score, type(score)) == (1.0, float)

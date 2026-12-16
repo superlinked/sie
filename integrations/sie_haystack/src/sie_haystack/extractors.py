@@ -6,6 +6,8 @@ and detected objects from text.
 
 from __future__ import annotations
 
+import contextlib
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -21,6 +23,28 @@ def _raise_for_item_error(result: Any) -> None:
     if isinstance(error, Mapping):
         msg = f"Extraction failed: {error.get('message')}"
         raise RequestError(msg, code=error.get("code"), request=result.get("request"))
+
+
+def _offset(value: Any, name: str) -> int:
+    """An entity's character offset, 0 when it has none; any other non-integer is a malformed reply."""
+    if value is None:
+        return 0
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    msg = f"Malformed extract response: entity {name} is not an integer"
+    raise RequestError(msg)
+
+
+def _score(value: Any, kind: str) -> float:
+    """A result's score; one that is not a finite number is a malformed reply."""
+    score = math.nan
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        with contextlib.suppress(OverflowError):
+            score = float(value)
+    if not math.isfinite(score):
+        msg = f"Malformed extract response: {kind} score is not a finite number"
+        raise RequestError(msg)
+    return score
 
 
 @dataclass
@@ -191,9 +215,9 @@ class SIEExtractor:
                     Entity(
                         text=item.get("text", ""),
                         label=item.get("label", ""),
-                        score=float(item.get("score") or 0.0),
-                        start=int(item.get("start") or 0),
-                        end=int(item.get("end") or 0),
+                        score=_score(item.get("score", 0.0), "entity"),
+                        start=_offset(item.get("start"), "start"),
+                        end=_offset(item.get("end"), "end"),
                     )
                 )
             else:
@@ -201,9 +225,9 @@ class SIEExtractor:
                     Entity(
                         text=getattr(item, "text", ""),
                         label=getattr(item, "label", ""),
-                        score=float(getattr(item, "score", None) or 0.0),
-                        start=int(getattr(item, "start", None) or 0),
-                        end=int(getattr(item, "end", None) or 0),
+                        score=_score(getattr(item, "score", 0.0), "entity"),
+                        start=_offset(getattr(item, "start", None), "start"),
+                        end=_offset(getattr(item, "end", None), "end"),
                     )
                 )
         return entities
@@ -219,7 +243,7 @@ class SIEExtractor:
                         head=item.get("head", ""),
                         tail=item.get("tail", ""),
                         relation=item.get("relation", ""),
-                        score=float(item.get("score") or 0.0),
+                        score=_score(item.get("score", 0.0), "relation"),
                     )
                 )
             else:
@@ -228,7 +252,7 @@ class SIEExtractor:
                         head=getattr(item, "head", ""),
                         tail=getattr(item, "tail", ""),
                         relation=getattr(item, "relation", ""),
-                        score=float(getattr(item, "score", None) or 0.0),
+                        score=_score(getattr(item, "score", 0.0), "relation"),
                     )
                 )
         return relations
@@ -242,14 +266,14 @@ class SIEExtractor:
                 classifications.append(
                     Classification(
                         label=item.get("label", ""),
-                        score=float(item.get("score") or 0.0),
+                        score=_score(item.get("score", 0.0), "classification"),
                     )
                 )
             else:
                 classifications.append(
                     Classification(
                         label=getattr(item, "label", ""),
-                        score=float(getattr(item, "score", None) or 0.0),
+                        score=_score(getattr(item, "score", 0.0), "classification"),
                     )
                 )
         return classifications
@@ -263,7 +287,7 @@ class SIEExtractor:
                 objects.append(
                     DetectedObject(
                         label=item.get("label", ""),
-                        score=float(item.get("score") or 0.0),
+                        score=_score(item.get("score", 0.0), "object"),
                         bbox=item.get("bbox", []),
                     )
                 )
@@ -271,7 +295,7 @@ class SIEExtractor:
                 objects.append(
                     DetectedObject(
                         label=getattr(item, "label", ""),
-                        score=float(getattr(item, "score", None) or 0.0),
+                        score=_score(getattr(item, "score", 0.0), "object"),
                         bbox=getattr(item, "bbox", []),
                     )
                 )
