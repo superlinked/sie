@@ -13,6 +13,10 @@ from sie_sdk.client.async_ import _AioResponse, _PoolCreationInFlight
 from sie_sdk.client.errors import PoolError
 from typing_extensions import Self
 
+# A body usage block that malformed-extract errors must not read: like other
+# malformed terminal bodies, they carry header metadata only.
+_BODY_USAGE = {"credits_charged": 9, "rate_book_version": "book-from-body", "pages": 4}
+
 
 def _make_response(status_code: int = 200, content: bytes = b"", headers: dict | None = None) -> _AioResponse:
     return _AioResponse(status_code, content, headers or {})
@@ -610,10 +614,13 @@ class TestAsyncExtract:
     )
     async def test_extract_rejects_malformed_response(self, body: dict, message: str) -> None:
         client = SIEAsyncClient("http://localhost:8080")
-        client._post = AsyncMock(return_value=_make_msgpack_response(body))  # type: ignore
+        headers = {"X-SIE-Request-ID": "req-bad-extract", "X-SIE-Credits-Debited": "3"}
+        client._post = AsyncMock(return_value=_make_msgpack_response({**body, "usage": _BODY_USAGE}, headers=headers))  # type: ignore
         with pytest.raises(RequestError) as caught:
             await client.extract("gliner", {"text": "Apple info"}, labels=["org"])
         assert str(caught.value) == f"Malformed extract response: {message}"
+        assert caught.value.request == {"id": "req-bad-extract", "credits_debited": 3}
+        assert caught.value.status_code == 200
         assert caught.value.__cause__ is None
         assert caught.value.__context__ is None
         await client.close()

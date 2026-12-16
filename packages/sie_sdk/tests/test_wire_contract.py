@@ -181,6 +181,18 @@ def test_extract_parser_rejects_items_that_are_not_a_list_of_objects(items: obje
     _assert_malformed_extract(items, "items is not a list of objects")
 
 
+@pytest.mark.parametrize(
+    "items",
+    [None, [{"entities": None}], [{"entities": [{"text": "Apple", "label": "org"}]}]],
+)
+def test_extract_parser_errors_carry_request_metadata_and_status(items: object) -> None:
+    request: RequestMetadata = {"id": "req-1"}
+    with pytest.raises(RequestError) as caught:
+        parse_extract_results(items, request=request, status_code=200)
+    assert caught.value.request == request
+    assert caught.value.status_code == 200
+
+
 def test_extract_parser_passes_required_values_through_unchecked() -> None:
     [result] = parse_extract_results(
         [
