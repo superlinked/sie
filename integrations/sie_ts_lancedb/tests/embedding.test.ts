@@ -875,6 +875,31 @@ describe("SIEReranker", () => {
     expect(batch.getChild("_relevance_score")?.get(0)).toBe(0.5);
   });
 
+  it("rerankHybrid scores a configured _relevance_score column and then replaces it", async () => {
+    const mockScore = mockScores([{ itemId: "0", score: 0.5 }]);
+    const vecResults = new arrow.Table({
+      _relevance_score: arrow.vectorFromArray(["Doc A"], new arrow.Utf8()),
+      _rowid: arrow.vectorFromArray([0n], new arrow.Uint64()),
+    }).batches[0];
+    const ftsResults = vecResults?.slice(0, 0);
+    if (!vecResults || !ftsResults) {
+      throw new Error("Failed to build result batches");
+    }
+
+    const batch = await new SIEReranker({ column: "_relevance_score" }).rerankHybrid(
+      "query",
+      vecResults,
+      ftsResults,
+    );
+
+    expect(mockScore.mock.calls[0]?.[2]).toEqual([{ id: "0", text: "Doc A" }]);
+    expect(batch.schema.fields.map((field) => [field.name, String(field.type)])).toEqual([
+      ["_rowid", "Uint64"],
+      ["_relevance_score", "Float32"],
+    ]);
+    expect(batch.getChild("_relevance_score")?.get(0)).toBe(0.5);
+  });
+
   it("rerankHybrid makes a field nullable when either side allows null", async () => {
     mockScores([
       { itemId: "0", score: 0.2 },

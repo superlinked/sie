@@ -453,7 +453,7 @@ export class SIEReranker {
     const { rows } = merged;
     // With no rows nothing is scored, and LanceDB passes batches without the
     // table's columns when neither sub-query matched.
-    if (rows.length > 0 && !fields.some((field) => field.name === this.column)) {
+    if (rows.length > 0 && !merged.fields.some((field) => field.name === this.column)) {
       throw new Error(`SIEReranker: the search results have no column "${this.column}" to score`);
     }
 
