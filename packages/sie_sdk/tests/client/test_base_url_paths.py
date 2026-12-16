@@ -19,9 +19,11 @@ import httpx
 import msgpack
 import numpy as np
 import pytest
+import yarl
 from sie_sdk import SIEAsyncClient, SIEClient
 from sie_sdk.client._shared import (
     SERVER_TEXT_LIMIT,
+    _transport_host,
     check_request_path,
     join_base_url,
     modal_continuation_path,
@@ -1738,6 +1740,40 @@ def test_base_url_headers_on_a_host_that_cannot_be_compared_say_so(client_class:
     ) as raised:
         client_class("https://\uff42\u00fccher.test", base_url_headers={"X-Edge": "edge"})
     assert "\uff42" not in str(raised.value)
+
+
+def test_a_trailing_dot_names_a_different_host() -> None:
+    assert _transport_host("b.test.") == "b.test."
+    assert not request_matches_base_url_origin("https://b.test", "https://b.test./v1/models")
+    assert not request_matches_base_url_origin("https://b.test.", "https://b.test/v1/models")
+
+
+# _transport_host encodes with yarl.URL.build, and aiohttp sends what
+# yarl.URL(str) parses. The two must give the same host.
+@pytest.mark.parametrize(
+    "host",
+    [
+        "b\u00fccher.test",
+        "B\u00dcCHER.test",
+        "xn--bcher-kva.test",
+        "b\u0430cher.test",
+        "\uff42\u00fccher.test",
+        "::1",
+        "b.test.",
+    ],
+)
+def test_yarl_builds_and_parses_a_host_alike(host: str) -> None:
+    url = f"http://[{host}]/" if ":" in host else f"http://{host}/"
+    assert yarl.URL.build(scheme="http", host=host).raw_host == yarl.URL(url).raw_host
+
+
+def test_the_transports_encode_a_fullwidth_host_differently() -> None:
+    # The premise of matching only through a form both would send.
+    host = "\uff42\u00fccher.test"
+    with pytest.raises(httpx.InvalidURL):
+        httpx.URL(scheme="http", host=host)
+    assert yarl.URL.build(scheme="http", host=host).raw_host == "xn--bcher-kva.test"
+    assert _transport_host(host) is None
 
 
 def test_sync_idn_base_url_userinfo_is_sent_only_to_its_host() -> None:
