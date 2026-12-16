@@ -783,6 +783,172 @@ describe("SIEReranker", () => {
     expect(floats?.data[0]?.dictionary?.length).toBe(6);
   });
 
+  it("rerankHybrid keeps signed zero in a float dictionary", async () => {
+    mockScores([
+      { itemId: "0", score: 0.2 },
+      { itemId: "1", score: 0.1 },
+    ]);
+    const type = new arrow.Dictionary(new arrow.Float64(), new arrow.Int32());
+    const vecResults = new arrow.Table({
+      text: arrow.vectorFromArray(["Doc A", "Doc B"], new arrow.Utf8()),
+      value: arrow.makeVector(
+        arrow.makeData({
+          type,
+          length: 2,
+          nullCount: 0,
+          data: Int32Array.from([0, 1]),
+          dictionary: arrow.vectorFromArray([0, -0], new arrow.Float64()),
+        }),
+      ),
+      _rowid: arrow.vectorFromArray([0n, 1n], new arrow.Uint64()),
+    }).batches[0];
+    const ftsResults = vecResults?.slice(0, 0);
+    if (!vecResults || !ftsResults) {
+      throw new Error("Failed to build result batches");
+    }
+
+    const batch = await new SIEReranker().rerankHybrid("query", vecResults, ftsResults);
+
+    const values = [batch.getChild("value")?.get(0), batch.getChild("value")?.get(1)];
+    expect([Object.is(values[0], 0), Object.is(values[1], -0)]).toEqual([true, true]);
+  });
+
+  it("rerankHybrid reports a dictionary whose merged values exceed its index type", async () => {
+    mockScores([]);
+    const type = new arrow.Dictionary(new arrow.Utf8(), new arrow.Int8());
+    const labels = (prefix: string, count: number) =>
+      arrow.makeVector(
+        arrow.makeData({
+          type,
+          length: count,
+          nullCount: 0,
+          data: Int8Array.from({ length: count }, (_, i) => i),
+          dictionary: arrow.vectorFromArray(
+            Array.from({ length: count }, (_, i) => `${prefix}${i}`),
+            new arrow.Utf8(),
+          ),
+        }),
+      );
+    const side = (prefix: string, count: number, firstRowId: number) =>
+      new arrow.Table({
+        text: arrow.vectorFromArray(
+          Array.from({ length: count }, (_, i) => `${prefix} ${i}`),
+          new arrow.Utf8(),
+        ),
+        label: labels(prefix, count),
+        _rowid: arrow.vectorFromArray(
+          Array.from({ length: count }, (_, i) => BigInt(firstRowId + i)),
+          new arrow.Uint64(),
+        ),
+      }).batches[0];
+    // 64 + 65 distinct labels: more than the 128 an Int8 index can address.
+    const vecResults = side("v", 64, 0);
+    const ftsResults = side("f", 65, 1000);
+    if (!vecResults || !ftsResults) {
+      throw new Error("Failed to build result batches");
+    }
+
+    await expect(new SIEReranker().rerankHybrid("query", vecResults, ftsResults)).rejects.toThrow(
+      'column "label"',
+    );
+  });
+
+  it("rerankHybrid replaces an input _relevance_score column", async () => {
+    mockScores([{ itemId: "0", score: 0.5 }]);
+    const vecResults = new arrow.Table({
+      text: arrow.vectorFromArray(["Doc A"], new arrow.Utf8()),
+      _relevance_score: arrow.vectorFromArray([100], new arrow.Float64()),
+      _rowid: arrow.vectorFromArray([0n], new arrow.Uint64()),
+    }).batches[0];
+    const ftsResults = vecResults?.slice(0, 0);
+    if (!vecResults || !ftsResults) {
+      throw new Error("Failed to build result batches");
+    }
+
+    const batch = await new SIEReranker().rerankHybrid("query", vecResults, ftsResults);
+
+    expect(batch.schema.fields.map((field) => [field.name, String(field.type)])).toEqual([
+      ["text", "Utf8"],
+      ["_rowid", "Uint64"],
+      ["_relevance_score", "Float32"],
+    ]);
+    expect(batch.getChild("_relevance_score")?.get(0)).toBe(0.5);
+  });
+
+  it("rerankHybrid makes a field nullable when either side allows null", async () => {
+    mockScores([
+      { itemId: "0", score: 0.2 },
+      { itemId: "1", score: 0.1 },
+    ]);
+    const vecResults = new arrow.Table(
+      new arrow.Schema([
+        new arrow.Field("text", new arrow.Utf8(), false),
+        new arrow.Field("label", new arrow.Utf8(), false),
+        new arrow.Field("_rowid", new arrow.Uint64(), false),
+      ]),
+      {
+        text: arrow.vectorFromArray(["Doc A"], new arrow.Utf8()),
+        label: arrow.vectorFromArray(["a"], new arrow.Utf8()),
+        _rowid: arrow.vectorFromArray([0n], new arrow.Uint64()),
+      },
+    ).batches[0];
+    const ftsResults = new arrow.Table(
+      new arrow.Schema([
+        new arrow.Field("text", new arrow.Utf8(), false),
+        new arrow.Field("label", new arrow.Utf8(), true),
+        new arrow.Field("_rowid", new arrow.Uint64(), false),
+      ]),
+      {
+        text: arrow.vectorFromArray(["Doc B"], new arrow.Utf8()),
+        label: arrow.vectorFromArray([null], new arrow.Utf8()),
+        _rowid: arrow.vectorFromArray([1n], new arrow.Uint64()),
+      },
+    ).batches[0];
+    if (!vecResults || !ftsResults) {
+      throw new Error("Failed to build result batches");
+    }
+
+    const batch = await new SIEReranker().rerankHybrid("query", vecResults, ftsResults);
+
+    expect(batch.schema.fields.map((field) => [field.name, field.nullable])).toEqual([
+      ["text", false],
+      ["label", true],
+      ["_rowid", false],
+      ["_relevance_score", true],
+    ]);
+    expect(batch.getChild("label")?.toArray()).toEqual(["a", null]);
+  });
+
+  it("rerankHybrid returns an empty batch when nothing matched and the results have no text column", async () => {
+    const mockScore = mockScores([]);
+    // The schemas LanceDB passes when neither sub-query matched anything.
+    const empty = (score: string) =>
+      new arrow.Table({
+        [score]: arrow.vectorFromArray([], new arrow.Float32()),
+        _rowid: arrow.vectorFromArray([], new arrow.Uint64()),
+      }).batches[0] ??
+      new arrow.RecordBatch(
+        new arrow.Schema([
+          new arrow.Field(score, new arrow.Float32(), true),
+          new arrow.Field("_rowid", new arrow.Uint64(), true),
+        ]),
+      );
+    const batch = await new SIEReranker().rerankHybrid(
+      "query",
+      empty("_distance"),
+      empty("_score"),
+    );
+
+    expect(batch.numRows).toBe(0);
+    expect(batch.schema.fields.map((field) => field.name)).toEqual([
+      "_distance",
+      "_rowid",
+      "_score",
+      "_relevance_score",
+    ]);
+    expect(mockScore).not.toHaveBeenCalled();
+  });
+
   it("rerankHybrid returns an empty batch with a score column without calling the server", async () => {
     const mockScore = mockScores([]);
     const empty = new arrow.Table({

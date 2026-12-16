@@ -81,6 +81,12 @@ describe("SIEReranker in a LanceDB hybrid query", () => {
     ]);
   });
 
+  it("returns no rows, without failing, when the filter matches nothing", async () => {
+    const rows = await hybrid(RELEVANCE).where("text = 'no such document'").limit(2).toArray();
+
+    expect(rows).toEqual([]);
+  });
+
   it("ranks a row the reply left unscored last, with a null score", async () => {
     const { "green apple": _, ...withoutGreenApple } = RELEVANCE;
 

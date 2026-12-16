@@ -286,10 +286,11 @@ function plainValue(
 
 /**
  * A key that tells plain dictionary values apart. Arrow's dictionary builder
- * keys a value by `${value}`, which gives every struct value the same key and
- * lists such as `["a,b"]` and `["a", "b"]` the same key, so a dictionary of a
- * nested type is keyed by this serialization instead. Numbers JSON cannot
- * write (NaN, the infinities, -0) are tagged so they stay distinct.
+ * keys a value by `${value}`, which gives every struct value the same key,
+ * lists such as `["a,b"]` and `["a", "b"]` the same key, and 0 and -0 the
+ * same key, so every dictionary is keyed by this serialization instead.
+ * Numbers JSON cannot write (NaN, the infinities, -0) are tagged so they stay
+ * distinct.
  */
 function dictionaryKey(value: unknown): string {
   return JSON.stringify(value, (_, item) => {
@@ -315,12 +316,35 @@ function builderOptions(
   arrow: typeof import("apache-arrow"),
   type: import("apache-arrow").DataType,
 ) {
-  const nested = arrow.DataType.isDictionary(type) && (type.dictionary.children ?? []).length > 0;
   return {
     type,
     nullValues: [null, undefined],
-    ...(nested ? { dictionaryHashFunction: dictionaryKey } : {}),
+    ...(arrow.DataType.isDictionary(type) ? { dictionaryHashFunction: dictionaryKey } : {}),
   };
+}
+
+/**
+ * Throws if the values of dictionary column `name`, merged from both result
+ * sets, need an index its index type cannot hold.
+ */
+function checkDictionaryIndices(
+  arrow: typeof import("apache-arrow"),
+  name: string,
+  type: import("apache-arrow").DataType,
+  column: import("apache-arrow").Vector,
+) {
+  if (!arrow.DataType.isDictionary(type)) {
+    return;
+  }
+  const { bitWidth, isSigned } = type.indices;
+  const maxIndex = 2 ** (isSigned ? bitWidth - 1 : bitWidth) - 1;
+  const size = column.data[0]?.dictionary?.length ?? 0;
+  if (size - 1 > maxIndex) {
+    throw new Error(
+      `SIEReranker: column "${name}" has ${size} distinct values after merging, ` +
+        `more than its ${type.indices} dictionary index can address`,
+    );
+  }
 }
 
 /**
@@ -422,9 +446,14 @@ export class SIEReranker {
   ): Promise<import("apache-arrow").RecordBatch> {
     const arrow = lanceArrow();
 
-    // Merge vector and FTS results, deduplicating by _rowid
-    const { fields, rows } = this.mergeResults(vecResults, ftsResults);
-    if (!fields.some((field) => field.name === this.column)) {
+    // Merge vector and FTS results, deduplicating by _rowid. An input
+    // _relevance_score column is replaced by the one computed here.
+    const merged = this.mergeResults(vecResults, ftsResults);
+    const fields = merged.fields.filter((field) => field.name !== "_relevance_score");
+    const { rows } = merged;
+    // With no rows nothing is scored, and LanceDB passes batches without the
+    // table's columns when neither sub-query matched.
+    if (rows.length > 0 && !fields.some((field) => field.name === this.column)) {
       throw new Error(`SIEReranker: the search results have no column "${this.column}" to score`);
     }
 
@@ -483,6 +512,7 @@ export class SIEReranker {
         }
       });
       const column = builder.finish().toVector();
+      checkDictionaryIndices(arrow, field.name, field.type, column);
       const values = column.data[0]?.values as BigInt64Array | undefined;
       for (const [position, value] of stored) {
         (values as BigInt64Array)[position] = value;
@@ -515,24 +545,24 @@ export class SIEReranker {
    * Rows from vecResults take priority for duplicate _rowid values.
    *
    * Returns the merged fields (vector fields first, then any only the FTS
-   * results have, nullable when one side lacks them) and the source of each
-   * merged row, in merge order.
+   * results have; nullable when either side allows null or lacks the field)
+   * and the source of each merged row, in merge order.
    */
   private mergeResults(
     vecResults: import("apache-arrow").RecordBatch,
     ftsResults: import("apache-arrow").RecordBatch,
   ): { fields: import("apache-arrow").Field[]; rows: RowSource[] } {
     // Collect all unique fields from both batches
-    const vecNames = new Set(vecResults.schema.fields.map((field) => field.name));
-    const ftsNames = new Set(ftsResults.schema.fields.map((field) => field.name));
+    const vecFields = new Map(vecResults.schema.fields.map((field) => [field.name, field]));
+    const ftsFields = new Map(ftsResults.schema.fields.map((field) => [field.name, field]));
     const fields = [
       ...vecResults.schema.fields,
-      ...ftsResults.schema.fields.filter((field) => !vecNames.has(field.name)),
-    ].map((field) =>
-      vecNames.has(field.name) && ftsNames.has(field.name)
-        ? field
-        : field.clone({ nullable: true }),
-    );
+      ...ftsResults.schema.fields.filter((field) => !vecFields.has(field.name)),
+    ].map((field) => {
+      const vec = vecFields.get(field.name);
+      const fts = ftsFields.get(field.name);
+      return vec && fts && !vec.nullable && !fts.nullable ? field : field.clone({ nullable: true });
+    });
 
     // Track seen _rowid values for deduplication, keyed by their exact
     // integer value (a row id can exceed 2^53)
