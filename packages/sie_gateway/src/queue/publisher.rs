@@ -1143,6 +1143,14 @@ pub struct WorkPublisher {
     fallback_burst: f64,
 }
 
+/// A stream republish whose send failed after its attempt began.
+struct RepublishFailed {
+    error: String,
+    /// The generation the rollback returned the stream to. `None` when the
+    /// stream had ended or moved past the failed attempt.
+    rewound_to: Option<u64>,
+}
+
 /// Owns a pending collector while `publish_work` may still yield during
 /// offload and JetStream publication. If that future is dropped before it can
 /// hand ownership to the HTTP guard, this guard wins the same atomic removal
@@ -4513,26 +4521,26 @@ impl WorkPublisher {
     /// The synthesised :class:`StreamOutcome` carries ``error =
     /// Some({code, message})``; the HTTP handler maps the code to
     /// the canonical OpenAI error envelope and HTTP status.
-    fn fail_pending_stream(&self, request_id: &str, code: &str, message: &str) {
-        self.fail_pending_stream_if(request_id, code, message, |_| true);
-    }
-
-    /// [`Self::fail_pending_stream`], if `live` holds for the stream when it
-    /// is removed. The check and the removal hold the same map guard, so a
-    /// republish cannot move the stream to another attempt in between.
+    ///
+    /// Only if `live` holds for the stream when it is removed. The check and
+    /// the removal hold the same map guard, so a republish cannot move the
+    /// stream to another attempt in between. `live` may update a stream it
+    /// spares.
     /// `None` when there is no such stream, `Some(false)` when `live` refused.
     fn fail_pending_stream_if(
         &self,
         request_id: &str,
         code: &str,
         message: &str,
-        live: impl FnOnce(&StreamCollector) -> bool,
+        live: impl FnOnce(&mut StreamCollector) -> bool,
     ) -> Option<bool> {
         let mut checked = false;
-        let removed = self.pending_streams.remove_if(request_id, |_, collector| {
-            checked = true;
-            live(collector)
-        });
+        let removed = self
+            .pending_streams
+            .remove_if_mut(request_id, |_, collector| {
+                checked = true;
+                live(collector)
+            });
         let Some((_, mut collector)) = removed else {
             return checked.then_some(false);
         };
@@ -4842,6 +4850,7 @@ impl WorkPublisher {
     ) -> Result<RepublishOutcome, String> {
         self.republish_to_pool_outcome_with_abandoned_attempt(request_id, reason, None)
             .await
+            .map_err(|failed| failed.error)
     }
 
     async fn republish_to_pool_outcome_with_abandoned_attempt(
@@ -4849,7 +4858,10 @@ impl WorkPublisher {
         request_id: &str,
         reason: &'static str,
         abandoned_attempt_id: Option<&str>,
-    ) -> Result<RepublishOutcome, String> {
+    ) -> Result<RepublishOutcome, RepublishFailed> {
+        if self.republish_refused_by_test_fault() {
+            return Ok(RepublishOutcome::RateLimited);
+        }
         // Take a short lock to: check + flip `republished`, copy out
         // the encoded bytes + the pool subject, bump the attempt
         // generation. We drop the entry lock before awaiting the
@@ -4901,6 +4913,10 @@ impl WorkPublisher {
             "republishing generate item to pool"
         );
 
+        if let Some(failed) = self.republish_failed_by_test_fault(request_id, generation) {
+            return Err(failed);
+        }
+
         // Defense-in-depth dedup: stamp a generation-suffixed
         // `Nats-Msg-Id`. It must differ from the initial publish's
         // `request_id` (and from any earlier republish) so JetStream's
@@ -4936,10 +4952,10 @@ impl WorkPublisher {
                         }
                         Ok(RepublishOutcome::Republished)
                     }
-                    Err(error) => {
-                        self.rollback_republish_attempt(request_id, generation);
-                        Err(error)
-                    }
+                    Err(error) => Err(RepublishFailed {
+                        error,
+                        rewound_to: self.rollback_republish_attempt(request_id, generation),
+                    }),
                 }
             }
             Err(e) => {
@@ -4950,22 +4966,58 @@ impl WorkPublisher {
                 // hit the `entry.republished` short-circuit at the top
                 // and return `AlreadyRepublished`, but the worker never
                 // received anything to begin with.
-                self.rollback_republish_attempt(request_id, generation);
-                Err(format!("republish to pool failed: {}", e))
+                Err(RepublishFailed {
+                    error: format!("republish to pool failed: {}", e),
+                    rewound_to: self.rollback_republish_attempt(request_id, generation),
+                })
             }
         }
     }
 
-    fn rollback_republish_attempt(&self, request_id: &str, generation: u64) {
-        if let Some(mut entry) = self.pending_streams.get_mut(request_id) {
-            // Only undo the attempt we initiated. This protects future code
-            // from rewinding a newer generation if another recovery action is
-            // ever allowed while an ACK is outstanding.
-            if entry.republished && entry.attempt_generation == generation {
-                entry.republished = false;
-                entry.rewind_attempt_generation();
-            }
+    /// Test seam: true when a test refuses this republish as the fallback
+    /// rate limiter would. Always false outside tests.
+    #[cfg(not(test))]
+    fn republish_refused_by_test_fault(&self) -> bool {
+        false
+    }
+
+    #[cfg(test)]
+    fn republish_refused_by_test_fault(&self) -> bool {
+        tests::republish_fault_at_start(self)
+    }
+
+    /// Test seam: a send failure a test injects once the attempt has begun.
+    /// Always `None` outside tests.
+    #[cfg(not(test))]
+    fn republish_failed_by_test_fault(
+        &self,
+        _request_id: &str,
+        _generation: u64,
+    ) -> Option<RepublishFailed> {
+        None
+    }
+
+    #[cfg(test)]
+    fn republish_failed_by_test_fault(
+        &self,
+        request_id: &str,
+        generation: u64,
+    ) -> Option<RepublishFailed> {
+        tests::republish_fault_after_attempt(self, request_id, generation)
+    }
+
+    /// The generation the stream was rewound to, if it was.
+    fn rollback_republish_attempt(&self, request_id: &str, generation: u64) -> Option<u64> {
+        let mut entry = self.pending_streams.get_mut(request_id)?;
+        // Only undo the attempt we initiated. This protects future code
+        // from rewinding a newer generation if another recovery action is
+        // ever allowed while an ACK is outstanding.
+        if entry.republished && entry.attempt_generation == generation {
+            entry.republished = false;
+            entry.rewind_attempt_generation();
+            return Some(entry.attempt_generation);
         }
+        None
     }
 
     /// Publish one work item of an encode / extract / other fan-out
@@ -5531,7 +5583,7 @@ impl WorkPublisher {
         // earlier NAK) republishes to the pool, a healthy successor worker
         // relatches a newer `current_attempt_id` and streams. A late NAK from
         // the abandoned attempt would otherwise reach the `AlreadyRepublished`
-        // arm and `fail_pending_stream` the live successor with a spurious 429,
+        // arm and fail the live successor with a spurious 429,
         // dropping its already-produced terminal. If the collector has either
         // latched a different current_attempt_id or recorded this NAK's attempt
         // id as abandoned during a prior republish, it is a stale leftover —
@@ -5549,8 +5601,13 @@ impl WorkPublisher {
                 collector.abandoned_attempt_id.clone(),
                 collector.display_model.clone(),
                 collector.pool.clone(),
+                collector.attempt_generation,
             )
         });
+        // Another republish (a first-chunk timeout's) may move the stream
+        // before a failure arm below runs. The arms end the stream only while
+        // it is still on the attempt the NAK's own republish left it on.
+        let arrival_generation = collector_state.as_ref().map(|state| state.4);
         let latched_attempt = collector_state
             .as_ref()
             .and_then(|(current, ..)| current.clone());
@@ -5610,7 +5667,8 @@ impl WorkPublisher {
                 "NAK observed, republished to pool"
             ),
             Ok(RepublishOutcome::AlreadyRepublished) => {
-                // Re-read under the collector lock before deciding. A
+                // Decide under the guard that removes the stream, so a
+                // republish cannot move it in between. A
                 // first-chunk-timeout fallback can set `republished` before
                 // any worker attempt id has latched; in that window, a late
                 // NAK from the abandoned direct attempt is indistinguishable
@@ -5619,30 +5677,31 @@ impl WorkPublisher {
                 // current attempt has latched, we can classify the NAK
                 // precisely and keep the immediate 429 for a live attempt
                 // that really NAKs after fallback.
-                let Some(decision) =
-                    self.pending_streams
-                        .get_mut(&nak.request_id)
-                        .map(|mut entry| {
-                            let decision = already_republished_nak_decision(
-                                entry.current_attempt_id.as_deref(),
-                                entry.abandoned_attempt_id.as_deref(),
-                                &nak.attempt_id,
-                            );
-                            if matches!(decision, AlreadyRepublishedNakDecision::WaitForSuccessor) {
-                                entry.record_abandoned_attempt_id(&nak.attempt_id);
-                            }
-                            decision
-                        })
-                else {
-                    debug!(
+                let mut decision = None;
+                self.fail_pending_stream_if(
+                    &nak.request_id,
+                    "rate_limit_exceeded",
+                    "KV cache saturated and request already retried on the pool",
+                    |entry| {
+                        let decided = already_republished_nak_decision(
+                            entry.current_attempt_id.as_deref(),
+                            entry.abandoned_attempt_id.as_deref(),
+                            &nak.attempt_id,
+                        );
+                        if decided == AlreadyRepublishedNakDecision::WaitForSuccessor {
+                            entry.record_abandoned_attempt_id(&nak.attempt_id);
+                        }
+                        decision = Some(decided);
+                        decided == AlreadyRepublishedNakDecision::Fail
+                    },
+                );
+                match decision {
+                    None => debug!(
                         request_id = %nak.request_id,
                         reason = %nak.reason,
                         "NAK on already-republished request after collector completed"
-                    );
-                    return;
-                };
-                match decision {
-                    AlreadyRepublishedNakDecision::DropStale => {
+                    ),
+                    Some(AlreadyRepublishedNakDecision::DropStale) => {
                         telemetry::record_generation_event(
                             telemetry::GenerationEvent::Nak,
                             telemetry::GenerationEventReason::StaleAttempt,
@@ -5653,29 +5712,19 @@ impl WorkPublisher {
                             nak_attempt_id = %nak.attempt_id,
                             "dropping stale NAK from an abandoned attempt"
                         );
-                        return;
                     }
-                    AlreadyRepublishedNakDecision::WaitForSuccessor => {
-                        debug!(
-                            request_id = %nak.request_id,
-                            nak_attempt_id = %nak.attempt_id,
-                            reason = %nak.reason,
-                            "ignoring ambiguous NAK on already-republished request before successor attempt latched"
-                        );
-                        return;
-                    }
-                    AlreadyRepublishedNakDecision::Fail => {}
+                    Some(AlreadyRepublishedNakDecision::WaitForSuccessor) => debug!(
+                        request_id = %nak.request_id,
+                        nak_attempt_id = %nak.attempt_id,
+                        reason = %nak.reason,
+                        "ignoring ambiguous NAK on already-republished request before successor attempt latched"
+                    ),
+                    Some(AlreadyRepublishedNakDecision::Fail) => warn!(
+                        request_id = %nak.request_id,
+                        reason = %nak.reason,
+                        "NAK on already-republished request — surfaced 429 to client"
+                    ),
                 }
-                warn!(
-                    request_id = %nak.request_id,
-                    reason = %nak.reason,
-                    "NAK on already-republished request — surfacing 429 to client"
-                );
-                self.fail_pending_stream(
-                    &nak.request_id,
-                    "rate_limit_exceeded",
-                    "KV cache saturated and request already retried on the pool",
-                );
             }
             Ok(RepublishOutcome::NotPossible) => debug!(
                 request_id = %nak.request_id,
@@ -5693,13 +5742,18 @@ impl WorkPublisher {
                     reason = %nak.reason,
                     "NAK republish unexpectedly rate-limited — surfacing 429 to client"
                 );
-                self.fail_pending_stream(
+                self.fail_pending_stream_if(
                     &nak.request_id,
                     "rate_limit_exceeded",
                     "fallback rate limit reached during NAK republish",
+                    // A refused republish bumped nothing.
+                    |entry| Some(entry.attempt_generation) == arrival_generation,
                 );
             }
-            Err(e) => {
+            Err(RepublishFailed {
+                error: e,
+                rewound_to,
+            }) => {
                 // Pool republish failed for an already-NAKed request:
                 // both the direct-dispatched worker and the pool target
                 // are unable to service the request. Surface a typed
@@ -5712,10 +5766,12 @@ impl WorkPublisher {
                     reason = %nak.reason,
                     "NAK republish to pool failed — surfacing 429 to client"
                 );
-                self.fail_pending_stream(
+                self.fail_pending_stream_if(
                     &nak.request_id,
                     "rate_limit_exceeded",
                     "KV cache saturated and pool republish failed",
+                    // The failed republish rolled its attempt back.
+                    |entry| Some(entry.attempt_generation) == rewound_to,
                 );
             }
         }
@@ -5723,22 +5779,30 @@ impl WorkPublisher {
 
     /// Apply a streaming chunk envelope to the per-request collector.
     /// On terminal chunks, fire the outcome sender and remove the entry.
+    ///
+    /// A terminal is applied and its collector removed under one map guard,
+    /// so a republish cannot move or clear a stream whose live attempt has
+    /// finished: the finished attempt wins, and its outcome (usage included)
+    /// is built from that attempt alone.
     async fn handle_chunk(&self, chunk: ChunkEnvelope) {
         let request_id = chunk.request_id.clone();
-        let (applied, generation) = {
-            let mut entry = match self.pending_streams.get_mut(&request_id) {
-                Some(e) => e,
-                None => {
-                    debug!(request_id = %request_id, "stream chunk for unknown request");
-                    return;
-                }
-            };
-            (entry.value_mut().apply(chunk), entry.attempt_generation)
+        let mut applied = None;
+        let finished = self
+            .pending_streams
+            .remove_if_mut(&request_id, |_, collector| {
+                let result = collector.apply(chunk);
+                let terminal = matches!(result, ChunkApplied::Terminal);
+                applied = Some((result, collector.attempt_generation));
+                terminal
+            });
+        let Some((applied, generation)) = applied else {
+            debug!(request_id = %request_id, "stream chunk for unknown request");
+            return;
         };
 
         match applied {
             ChunkApplied::Terminal => {
-                if let Some((_, mut collector)) = self.pending_streams.remove(&request_id) {
+                if let Some((_, mut collector)) = finished {
                     let outcome = collector.build_outcome();
                     // This remove-on-terminal branch is the single completion
                     // authority shared by native generate, chat, completions,
@@ -5891,7 +5955,7 @@ impl WorkPublisher {
         // Reconcile offloaded generate blobs: any tracked request whose stream
         // is no longer pending has terminated (success cleans up at the
         // terminal funnel; this is the backstop for failure/timeout paths,
-        // including the sync ``fail_pending_stream`` which can't await).
+        // including the sync ``fail_pending_stream_if`` which can't await).
         //
         // Check BOTH in-flight maps: ``publish_generate`` is shared with the
         // batch generate arm (``publish_work``), which tracks requests in
@@ -7015,6 +7079,217 @@ mod tests {
                 !(republished && failed),
                 "a gap in the abandoned attempt ended its successor's stream"
             );
+            publisher.pending_streams.remove("req-stream");
+        }
+    }
+
+    /// A NAK whose own republish fails, or is refused by the rate limiter,
+    /// ends the stream with a 429, unless another republish moved the stream
+    /// to a new attempt in the meantime, such as a first-chunk timeout's after
+    /// the NAK's failed attempt was rolled back: that attempt is live.
+    #[tokio::test]
+    async fn a_failed_nak_republish_spares_a_stream_another_republish_moved() {
+        let publisher = broker_less_publisher().await;
+        for rate_limited in [false, true] {
+            for moved in [false, true] {
+                let mut rx = republishable_stream(&publisher, Some("att-live"));
+                let moves_at = if rate_limited {
+                    RepublishStage::Start
+                } else {
+                    RepublishStage::RolledBack
+                };
+                set_republish_fault(rate_limited, move |p, stage| {
+                    if moved && stage == moves_at {
+                        move_to_new_attempt(p);
+                    }
+                });
+                publisher.handle_nak(nak("att-live")).await;
+                let case = format!("rate_limited={rate_limited} moved={moved}");
+                assert_eq!(rx.try_recv().is_ok(), !moved, "{case}");
+                assert_eq!(
+                    publisher.pending_streams.contains_key("req-stream"),
+                    moved,
+                    "{case}"
+                );
+                publisher.pending_streams.remove("req-stream");
+            }
+        }
+    }
+
+    /// Two NAKs whose republishes both fail. The first fails while the
+    /// second's attempt is in flight and spares the stream; the second, the
+    /// last to fail, must then end it rather than leave it to its deadline.
+    #[tokio::test]
+    async fn the_last_of_two_failed_nak_republishes_ends_the_stream() {
+        let publisher = broker_less_publisher().await;
+        let mut rx = republishable_stream(&publisher, Some("att-live"));
+        // The first NAK's attempt is in flight when the second NAK arrives.
+        let first = move_to_new_attempt(&publisher);
+        set_republish_fault(false, move |p, stage| {
+            if stage == RepublishStage::Start {
+                // The first NAK's republish fails and rolls back.
+                p.rollback_republish_attempt("req-stream", first);
+            }
+        });
+        publisher.handle_nak(nak("att-other")).await;
+        let outcome = rx
+            .try_recv()
+            .expect("the last failed republish ends the stream");
+        assert_eq!(outcome.error.expect("an error").code, "rate_limit_exceeded");
+        assert!(!publisher.pending_streams.contains_key("req-stream"));
+    }
+
+    /// A NAK on a stream that was already republished decides whether to end
+    /// it under the guard that removes it, so a republish moving the stream
+    /// in between makes the NAK one from an abandoned attempt.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_republish_racing_an_already_republished_nak_never_loses_its_successor() {
+        let publisher = Arc::new(broker_less_publisher().await);
+        for _ in 0..2000 {
+            let mut rx = republishable_stream(&publisher, Some("att-live"));
+            if let Some(mut entry) = publisher.pending_streams.get_mut("req-stream") {
+                entry.republished = true;
+            }
+            let naking = Arc::clone(&publisher);
+            let naked = tokio::spawn(async move { naking.handle_nak(nak("att-live")).await });
+            let republish = spawn_republish(&publisher);
+            naked.await.expect("nak");
+            let republished = republish.await.expect("republish");
+            let failed = rx.try_recv().is_ok();
+            assert!(
+                !(republished && failed),
+                "a NAK from the abandoned attempt ended its successor's stream"
+            );
+            publisher.pending_streams.remove("req-stream");
+        }
+    }
+
+    fn nak(attempt_id: &str) -> NakEnvelope {
+        serde_json::from_value(serde_json::json!({
+            "kind": "nak", "request_id": "req-stream", "attempt_id": attempt_id,
+            "reason": "kv_budget"
+        }))
+        .expect("nak")
+    }
+
+    /// A pending stream on `current` that a NAK can republish to the pool.
+    fn republishable_stream(
+        publisher: &WorkPublisher,
+        current: Option<&str>,
+    ) -> oneshot::Receiver<StreamOutcome> {
+        let rx = pending_stream(publisher, current, None);
+        if let Some(mut entry) = publisher.pending_streams.get_mut("req-stream") {
+            entry.pool_fallback_subject = Some("work.pool".to_string());
+            entry.encoded_payload = Some(b"work".to_vec());
+        }
+        rx
+    }
+
+    /// How the next stream republish on this thread falls short of the
+    /// broker: refused at the start as the fallback rate limiter does, or a
+    /// send that fails once the attempt has begun and is rolled back.
+    struct RepublishFault {
+        rate_limited: bool,
+        /// Runs at each [`RepublishStage`], and may move the stream itself.
+        hook: RepublishHook,
+    }
+
+    type RepublishHook = Box<dyn FnMut(&WorkPublisher, RepublishStage)>;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RepublishStage {
+        Start,
+        RolledBack,
+    }
+
+    thread_local! {
+        static REPUBLISH_FAULT: std::cell::RefCell<Option<RepublishFault>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Arm a fault for the next stream republish on this thread. The tests
+    /// that use it run on a current-thread runtime, so the republish does too.
+    fn set_republish_fault(
+        rate_limited: bool,
+        hook: impl FnMut(&WorkPublisher, RepublishStage) + 'static,
+    ) {
+        REPUBLISH_FAULT.set(Some(RepublishFault {
+            rate_limited,
+            hook: Box::new(hook),
+        }));
+    }
+
+    pub(super) fn republish_fault_at_start(publisher: &WorkPublisher) -> bool {
+        let Some(mut fault) = REPUBLISH_FAULT.take() else {
+            return false;
+        };
+        (fault.hook)(publisher, RepublishStage::Start);
+        if fault.rate_limited {
+            return true;
+        }
+        REPUBLISH_FAULT.set(Some(fault));
+        false
+    }
+
+    pub(super) fn republish_fault_after_attempt(
+        publisher: &WorkPublisher,
+        request_id: &str,
+        generation: u64,
+    ) -> Option<RepublishFailed> {
+        let mut fault = REPUBLISH_FAULT.take()?;
+        let rewound_to = publisher.rollback_republish_attempt(request_id, generation);
+        (fault.hook)(publisher, RepublishStage::RolledBack);
+        Some(RepublishFailed {
+            error: "republish to pool failed: test".to_string(),
+            rewound_to,
+        })
+    }
+
+    /// Start a republish attempt on the stream, as a republish in flight does,
+    /// and return its generation.
+    fn move_to_new_attempt(publisher: &WorkPublisher) -> u64 {
+        let mut entry = publisher
+            .pending_streams
+            .get_mut("req-stream")
+            .expect("stream");
+        entry.republished = true;
+        entry.bump_attempt_generation()
+    }
+
+    /// A republish that races a terminal chunk finds the stream either before
+    /// the terminal is applied, or gone: the finished attempt's outcome, with
+    /// its text and usage, is never built from a collector the republish
+    /// cleared.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_republish_racing_a_terminal_never_clears_the_finished_outcome() {
+        let terminal: ChunkEnvelope = serde_json::from_value(serde_json::json!({
+            "kind": "chunk", "request_id": "req-stream", "attempt_id": "att-live",
+            "seq": 1, "text_delta": "lo", "done": true, "finish_reason": "stop",
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2}
+        }))
+        .expect("terminal");
+        let publisher = Arc::new(broker_less_publisher().await);
+        for _ in 0..2000 {
+            let mut rx = pending_stream(&publisher, Some("att-live"), None);
+            if let Some(mut entry) = publisher.pending_streams.get_mut("req-stream") {
+                entry.apply(
+                    serde_json::from_value(serde_json::json!({
+                        "kind": "chunk", "request_id": "req-stream", "attempt_id": "att-live",
+                        "seq": 0, "text_delta": "hel"
+                    }))
+                    .expect("chunk"),
+                );
+            }
+            let finishing = Arc::clone(&publisher);
+            let terminal = terminal.clone();
+            let finish = tokio::spawn(async move { finishing.handle_chunk(terminal).await });
+            let republish = spawn_republish(&publisher);
+            finish.await.expect("terminal");
+            republish.await.expect("republish");
+            if let Ok(outcome) = rx.try_recv() {
+                assert_eq!(outcome.text, "hello");
+                assert_eq!(outcome.usage.map(|usage| usage.completion_tokens), Some(2));
+            }
             publisher.pending_streams.remove("req-stream");
         }
     }

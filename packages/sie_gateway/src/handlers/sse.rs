@@ -734,7 +734,7 @@ async fn run_sse_driver_with_lifecycle(
     // The terminal-outcome oneshot. The per-chunk broadcast tap drives
     // the normal forwarding path, but the oneshot is the *only* carrier
     // of the synthesised terminal error produced by
-    // `WorkPublisher::fail_pending_stream` (NAK + pool-republish failure
+    // `WorkPublisher::fail_pending_stream_if` (NAK + pool-republish failure
     // → typed `rate_limit_exceeded`, etc.). Without polling it, that
     // case surfaces to the client as a generic `transport_failure` /
     // "Result channel closed" once the collector is torn down and the
