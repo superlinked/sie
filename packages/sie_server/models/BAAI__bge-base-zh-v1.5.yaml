@@ -1,0 +1,27 @@
+sie_id: BAAI/bge-base-zh-v1.5
+hf_id: BAAI/bge-base-zh-v1.5
+inputs:
+  text: true
+  image: false
+  audio: false
+  video: false
+tasks:
+  encode:
+    dense:
+      dim: 768
+    sparse: null
+    multivector: null
+  score: null
+  extract: null
+max_sequence_length: 512
+profiles:
+  candle:
+    max_batch_tokens: 16384
+    compute_precision: null
+    adapter_path: sie_server_rust.adapters.candle:CandleEmbeddingAdapter
+    adapter_options:
+      runtime:
+        pooling: cls
+        normalize: true
+        query_template: '为这个句子生成表示以用于检索相关文章：{text}'
+        doc_template: '{text}'
