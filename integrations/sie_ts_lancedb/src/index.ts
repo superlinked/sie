@@ -240,29 +240,72 @@ interface RowSource {
 }
 
 /**
- * A cell value in the plain form an Arrow builder appends. Nested cells
- * (list, fixed-size list, struct and map values) are read as Arrow vectors
- * and rows, which a builder does not take; their `toJSON()` gives the plain
- * array or object, converted recursively. Binary values, dates and scalars
- * pass through.
+ * A cell value of type `type` in the plain form an Arrow builder appends.
+ * Nested cells are read as Arrow vectors and rows, which a builder does not
+ * take: a list or fixed-size list becomes an array, a struct an object and a
+ * map a `Map` built from its entries in order (so keys keep their order and
+ * type). Other values pass through.
  */
-function plainValue(value: unknown): unknown {
-  if (
-    value === null ||
-    typeof value !== "object" ||
-    ArrayBuffer.isView(value) ||
-    value instanceof Date ||
-    typeof (value as { toJSON?: unknown }).toJSON !== "function"
-  ) {
-    return value;
+function plainValue(
+  arrow: typeof import("apache-arrow"),
+  value: unknown,
+  type: import("apache-arrow").DataType,
+): unknown {
+  if (value === null || value === undefined) {
+    return null;
   }
-  const json = (value as { toJSON(): unknown }).toJSON();
-  if (Array.isArray(json)) {
-    return json.map(plainValue);
+  if (arrow.DataType.isList(type) || arrow.DataType.isFixedSizeList(type)) {
+    const item = (type.children[0] as import("apache-arrow").Field).type;
+    return Array.from(value as Iterable<unknown>, (entry) => plainValue(arrow, entry, item));
   }
-  return Object.fromEntries(
-    Object.entries(json as Record<string, unknown>).map(([key, item]) => [key, plainValue(item)]),
+  if (arrow.DataType.isStruct(type)) {
+    const row = value as Record<string, unknown>;
+    return Object.fromEntries(
+      type.children.map((field) => [field.name, plainValue(arrow, row[field.name], field.type)]),
+    );
+  }
+  if (arrow.DataType.isMap(type)) {
+    const [key, item] = (type.children[0] as import("apache-arrow").Field).type.children as [
+      import("apache-arrow").Field,
+      import("apache-arrow").Field,
+    ];
+    return new Map(
+      Array.from(value as Iterable<[unknown, unknown]>, ([entryKey, entryValue]) => [
+        plainValue(arrow, entryKey, key.type),
+        plainValue(arrow, entryValue, item.type),
+      ]),
+    );
+  }
+  return value;
+}
+
+/**
+ * Whether `type` stores a 64-bit integer that Arrow's `get()` returns as a
+ * JS number of milliseconds: timestamps and millisecond dates. Read and
+ * written back through that number, a microsecond or nanosecond timestamp
+ * loses precision (or fails to convert), so these values are copied from
+ * the stored integers instead.
+ */
+function storesInt64Time(
+  arrow: typeof import("apache-arrow"),
+  type: import("apache-arrow").DataType,
+) {
+  return (
+    arrow.DataType.isTimestamp(type) ||
+    (arrow.DataType.isDate(type) && type.unit === arrow.DateUnit.MILLISECOND)
   );
+}
+
+/** The 64-bit integer stored for row `index` of `vector`. */
+function storedInt64(vector: import("apache-arrow").Vector, index: number): bigint {
+  let at = index;
+  for (const data of vector.data) {
+    if (at < data.length) {
+      return (data.values as BigInt64Array)[at] as bigint;
+    }
+    at -= data.length;
+  }
+  throw new RangeError(`row ${index} is out of range`);
 }
 
 /**
@@ -378,11 +421,26 @@ export class SIEReranker {
     // inferred from values.
     const columns = fields.map((field) => {
       const builder = arrow.makeBuilder({ type: field.type, nullValues: [null, undefined] });
-      for (const idx of order) {
+      const exact = storesInt64Time(arrow, field.type);
+      const stored = new Map<number, bigint>();
+      order.forEach((idx, position) => {
         const { batch, index } = rows[idx] as RowSource;
-        builder.append(plainValue(batch.getChild(field.name)?.get(index) ?? null));
+        const child = batch.getChild(field.name);
+        const value = child?.get(index) ?? null;
+        if (exact && child && value !== null) {
+          // Appended as a placeholder; the stored integer is written below.
+          stored.set(position, storedInt64(child, index));
+          builder.append(0);
+        } else {
+          builder.append(plainValue(arrow, value, field.type));
+        }
+      });
+      const column = builder.finish().toVector();
+      const values = column.data[0]?.values as BigInt64Array | undefined;
+      for (const [position, value] of stored) {
+        (values as BigInt64Array)[position] = value;
       }
-      return builder.finish().toVector();
+      return column;
     });
     const scoreBuilder = arrow.makeBuilder({ type: new arrow.Float32(), nullValues: [null] });
     for (const idx of order) {
@@ -429,16 +487,19 @@ export class SIEReranker {
         : field.clone({ nullable: true }),
     );
 
-    // Track seen _rowid values for deduplication
-    const seenRowIds = new Set<number>();
+    // Track seen _rowid values for deduplication, keyed by their exact
+    // integer value (a row id can exceed 2^53)
+    const rowIdKey = (rid: unknown): bigint | null =>
+      rid == null ? null : typeof rid === "bigint" ? rid : BigInt(rid as number);
+    const seenRowIds = new Set<bigint>();
     const rows: RowSource[] = [];
 
     // Add vector results first (priority)
     const vecRowId = vecResults.getChild("_rowid");
     for (let i = 0; i < vecResults.numRows; i++) {
-      const rid = vecRowId?.get(i);
-      if (rid != null) {
-        seenRowIds.add(typeof rid === "bigint" ? Number(rid) : (rid as number));
+      const ridKey = rowIdKey(vecRowId?.get(i));
+      if (ridKey != null) {
+        seenRowIds.add(ridKey);
       }
       rows.push({ batch: vecResults, index: i });
     }
@@ -446,8 +507,7 @@ export class SIEReranker {
     // Add FTS results, skipping duplicates
     const ftsRowId = ftsResults.getChild("_rowid");
     for (let i = 0; i < ftsResults.numRows; i++) {
-      const rid = ftsRowId?.get(i);
-      const ridKey = rid != null ? (typeof rid === "bigint" ? Number(rid) : (rid as number)) : null;
+      const ridKey = rowIdKey(ftsRowId?.get(i));
       if (ridKey != null && seenRowIds.has(ridKey)) {
         continue;
       }

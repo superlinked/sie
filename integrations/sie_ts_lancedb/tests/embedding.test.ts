@@ -439,6 +439,137 @@ describe("SIEReranker", () => {
     ]);
   });
 
+  it("rerankHybrid copies 64-bit time values exactly", async () => {
+    mockScores([
+      { itemId: "1", score: 0.9 },
+      { itemId: "0", score: 0.1 },
+    ]);
+    // Present-day values with full sub-millisecond precision, some of them
+    // either side of 2^40 ms (a float64 binade boundary, late 2004).
+    const msBoundary = 2n ** 40n;
+    const columns: Record<string, [import("apache-arrow").DataType, bigint[]]> = {
+      ts_ns: [
+        new arrow.TimestampNanosecond(),
+        [1_765_432_109_876_543_211n, msBoundary * 1_000_000n - 1n],
+      ],
+      ts_ns_after: [
+        new arrow.TimestampNanosecond(),
+        [msBoundary * 1_000_000n + 1n, 1_765_432_109_876_543_299n],
+      ],
+      ts_us: [new arrow.TimestampMicrosecond(), [1_765_432_109_876_543n, msBoundary * 1_000n - 1n]],
+      ts_us_after: [
+        new arrow.TimestampMicrosecond(),
+        [msBoundary * 1_000n + 1n, 1_765_432_109_876_547n],
+      ],
+      // Read back as float milliseconds, these microsecond values do not
+      // convert to an integer again.
+      ts_us_early: [new arrow.TimestampMicrosecond(), [261_328n, 1_037_390n]],
+      ts_ms: [new arrow.TimestampMillisecond(), [1_765_432_109_876n, msBoundary]],
+      ts_s: [new arrow.TimestampSecond(), [1_765_432_109n, 1_100_000_000n]],
+      date_ms: [new arrow.DateMillisecond(), [1_765_411_200_000n, 1_100_000_000_000n]],
+      time_ns: [new arrow.TimeNanosecond(), [86_399_999_999_999n, 1n]],
+      duration_ns: [
+        new arrow.Duration(arrow.TimeUnit.NANOSECOND),
+        [1_765_432_109_876_543_211n, -1n],
+      ],
+    };
+    const vectors: Record<string, import("apache-arrow").Vector> = {
+      text: arrow.vectorFromArray(["Doc A", "Doc B"], new arrow.Utf8()),
+      _rowid: arrow.vectorFromArray([0n, 1n], new arrow.Uint64()),
+    };
+    for (const [name, [type, values]] of Object.entries(columns)) {
+      vectors[name] = arrow.makeVector(
+        arrow.makeData({
+          type,
+          length: values.length,
+          nullCount: 0,
+          data: BigInt64Array.from(values),
+        }),
+      );
+    }
+    const vecResults = new arrow.Table(vectors).batches[0];
+    const ftsResults = new arrow.Table({
+      text: arrow.vectorFromArray([], new arrow.Utf8()),
+      _rowid: arrow.vectorFromArray([], new arrow.Uint64()),
+    }).batches[0];
+    if (!vecResults || !ftsResults) {
+      throw new Error("Failed to build result batches");
+    }
+
+    const batch = await new SIEReranker().rerankHybrid("query", vecResults, ftsResults);
+
+    expect(batch.getChild("text")?.toArray()).toEqual(["Doc B", "Doc A"]);
+    for (const [name, [type, values]] of Object.entries(columns)) {
+      const column = batch.getChild(name);
+      expect([name, String(column?.type)]).toEqual([name, String(type)]);
+      const stored = (column?.data[0]?.values as BigInt64Array).subarray(0, batch.numRows);
+      expect([name, Array.from(stored)]).toEqual([name, [values[1], values[0]]]);
+    }
+  });
+
+  it("rerankHybrid keeps rows whose ids differ only beyond 2^53", async () => {
+    mockScores([
+      { itemId: "0", score: 0.2 },
+      { itemId: "1", score: 0.1 },
+    ]);
+    const big = 2n ** 53n;
+    const vecResults = new arrow.Table({
+      text: arrow.vectorFromArray(["Doc A"], new arrow.Utf8()),
+      _rowid: arrow.vectorFromArray([big], new arrow.Uint64()),
+    }).batches[0];
+    // Number() reads both 2^53 and 2^53 + 1 as 2^53.
+    const ftsResults = new arrow.Table({
+      text: arrow.vectorFromArray(["Doc A again", "Doc B"], new arrow.Utf8()),
+      _rowid: arrow.vectorFromArray([big, big + 1n], new arrow.Uint64()),
+    }).batches[0];
+    if (!vecResults || !ftsResults) {
+      throw new Error("Failed to build result batches");
+    }
+
+    const batch = await new SIEReranker().rerankHybrid("query", vecResults, ftsResults);
+
+    expect(batch.getChild("text")?.toArray()).toEqual(["Doc A", "Doc B"]);
+    expect(batch.getChild("_rowid")?.toArray()).toEqual(BigUint64Array.from([big, big + 1n]));
+  });
+
+  it("rerankHybrid keeps the key order and key type of map values", async () => {
+    mockScores([{ itemId: "0", score: 0.5 }]);
+    const entries = new arrow.Field(
+      "entries",
+      new arrow.Struct([
+        new arrow.Field("key", new arrow.Int64(), false),
+        new arrow.Field("value", new arrow.Utf8(), true),
+      ]),
+      false,
+    );
+    const attrs = new arrow.Map_(entries);
+    const vecResults = new arrow.Table({
+      text: arrow.vectorFromArray(["Doc A"], new arrow.Utf8()),
+      attrs: arrow.vectorFromArray(
+        [
+          new Map([
+            [10n, "ten"],
+            [2n, "two"],
+          ]),
+        ],
+        attrs,
+      ),
+      _rowid: arrow.vectorFromArray([0n], new arrow.Uint64()),
+    }).batches[0];
+    const ftsResults = vecResults?.slice(0, 0);
+    if (!vecResults || !ftsResults) {
+      throw new Error("Failed to build result batches");
+    }
+
+    const batch = await new SIEReranker().rerankHybrid("query", vecResults, ftsResults);
+
+    expect(String(batch.getChild("attrs")?.type)).toBe(String(attrs));
+    expect([...(batch.getChild("attrs")?.get(0) ?? [])]).toEqual([
+      [10n, "ten"],
+      [2n, "two"],
+    ]);
+  });
+
   it("rerankHybrid returns an empty batch with a score column without calling the server", async () => {
     const mockScore = mockScores([]);
     const empty = new arrow.Table({
