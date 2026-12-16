@@ -5,6 +5,7 @@ from __future__ import annotations
 from unittest.mock import NonCallableMagicMock
 
 import lancedb
+import numpy as np
 import pyarrow as pa
 import pytest
 from sie_lancedb import SIEExtractor
@@ -269,3 +270,37 @@ def test_extract_raises_on_item_error_with_position(
         extractor.extract(["a", "b", "c", "d"], labels=["person"], batch_size=2)
 
     assert excinfo.value.code == extract_item_error["code"]
+
+
+def _entity(**fields: object) -> dict[str, object]:
+    return {"text": "John", "label": "person", "score": 0.9, "start": 0, "end": 4, "bbox": None, **fields}
+
+
+@pytest.mark.parametrize(
+    "score", ["0.9", "nine", "9" * 5000, True, np.bool_(True), float("nan"), float("inf"), 10**400, None, 1e39]
+)
+def test_an_entity_score_that_is_not_a_finite_float32_is_a_malformed_response(score: object) -> None:
+    with pytest.raises(RequestError, match="entity score is not a finite number"):
+        _format_entities([_entity(score=score)])
+
+
+@pytest.mark.parametrize("score", [1, np.int64(1), np.float16(1), np.float32(1)])
+def test_a_real_entity_score_reads_as_a_float(score: object) -> None:
+    read = _format_entities([_entity(score=score)])[0]["score"]
+
+    assert (read, type(read)) == (1.0, float)
+
+
+@pytest.mark.parametrize("offset", ["5" * 5000, "four", "4", 4.0, True, np.bool_(True), 2**31, -(2**31) - 1])
+@pytest.mark.parametrize("field", ["start", "end"])
+def test_an_entity_offset_that_is_not_an_int32_is_a_malformed_response(field: str, offset: object) -> None:
+    with pytest.raises(RequestError, match=f"entity {field} is not a 32-bit integer"):
+        _format_entities([_entity(**{field: offset})])
+
+
+@pytest.mark.parametrize("offset", [4, np.int64(4), np.uint8(4), 2**31 - 1])
+def test_an_integer_offset_in_int32_range_reads_as_an_int(offset: object) -> None:
+    entity = _format_entities([_entity(start=offset, end=offset)])[0]
+
+    assert (entity["start"], entity["end"], type(entity["start"])) == (offset, offset, int)
+    assert _build_entities_array([[entity]]).to_pylist()[0][0]["start"] == offset

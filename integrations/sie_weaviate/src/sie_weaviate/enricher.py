@@ -8,7 +8,10 @@ classifications) that Weaviate's Query Agent can filter on.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
+import math
+import numbers
 from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import Any, Self
 
@@ -23,6 +26,24 @@ def _raise_for_item_error(result: Any) -> None:
     if isinstance(error, Mapping):
         msg = f"Extraction failed: {error.get('message')}"
         raise RequestError(msg, code=error.get("code"), request=result.get("request"))
+
+
+def _classification_score(classification: Any) -> float | None:
+    """A classification's score, ``None`` when it has none; any other non-finite value is a malformed reply."""
+    if isinstance(classification, dict):
+        value = classification.get("score")
+    else:
+        value = getattr(classification, "score", None)
+    if value is None:
+        return None
+    score = math.nan
+    if isinstance(value, numbers.Real) and not isinstance(value, bool):
+        with contextlib.suppress(OverflowError):
+            score = float(value)
+    if not math.isfinite(score):
+        msg = "Malformed extract response: classification score is not a finite number"
+        raise RequestError(msg)
+    return score
 
 
 @dataclasses.dataclass
@@ -446,13 +467,10 @@ class SIEDocumentEnricher:
         """
         if not classifications:
             return
-        best = max(
-            classifications,
-            key=lambda c: (c.get("score") if isinstance(c, dict) else getattr(c, "score", 0)) or 0,
-        )
+        scored = [(_classification_score(c), c) for c in classifications]
+        score, best = max(scored, key=lambda pair: pair[0] or 0)
         label = best.get("label") if isinstance(best, dict) else getattr(best, "label", None)
-        score = best.get("score") if isinstance(best, dict) else getattr(best, "score", None)
         if label:
             properties["classification"] = label
         if score is not None:
-            properties["classification_score"] = float(score)
+            properties["classification_score"] = score

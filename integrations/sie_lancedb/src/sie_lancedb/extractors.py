@@ -11,6 +11,9 @@ The extractor supports two usage patterns:
 
 from __future__ import annotations
 
+import contextlib
+import math
+import numbers
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -210,10 +213,40 @@ def _raise_for_item_error(result: Any, index: int) -> None:
         raise RequestError(msg, code=error.get("code"), request=result.get("request"))
 
 
+_INT32 = range(-(2**31), 2**31)
+_FLOAT32_MAX = 3.4028234663852886e38  # the largest finite float32
+
+
+def _offset(value: Any, name: str) -> int | None:
+    """An entity's character offset for the int32 column, ``None`` when it has none."""
+    if value is None:
+        return None
+    if isinstance(value, numbers.Integral) and not isinstance(value, bool) and int(value) in _INT32:
+        return int(value)
+    msg = f"Malformed extract response: entity {name} is not a 32-bit integer"
+    raise RequestError(msg)
+
+
+def _score(value: Any) -> float:
+    """An entity's score for the float32 column, which it must fit as a finite number."""
+    score = math.nan
+    if isinstance(value, numbers.Real) and not isinstance(value, bool):
+        with contextlib.suppress(OverflowError):
+            score = float(value)
+    if not math.isfinite(score) or abs(score) > _FLOAT32_MAX:
+        msg = "Malformed extract response: entity score is not a finite number"
+        raise RequestError(msg)
+    return score
+
+
 def _format_entities(entities: list) -> list[dict[str, Any]]:
     """Format raw entity results into normalized dicts.
 
     Handles both dict and object responses from the SDK.
+
+    Raises:
+        RequestError: If an offset does not fit the int32 column or a score is
+            not a finite number that fits the float32 column.
     """
     formatted = []
     for e in entities:
@@ -222,9 +255,9 @@ def _format_entities(entities: list) -> list[dict[str, Any]]:
                 {
                     "text": e.get("text", ""),
                     "label": e.get("label", ""),
-                    "score": float(e.get("score", 0.0)),
-                    "start": e.get("start"),
-                    "end": e.get("end"),
+                    "score": _score(e.get("score", 0.0)),
+                    "start": _offset(e.get("start"), "start"),
+                    "end": _offset(e.get("end"), "end"),
                     "bbox": e.get("bbox"),
                 }
             )
@@ -233,9 +266,9 @@ def _format_entities(entities: list) -> list[dict[str, Any]]:
                 {
                     "text": getattr(e, "text", ""),
                     "label": getattr(e, "label", ""),
-                    "score": float(getattr(e, "score", 0.0)),
-                    "start": getattr(e, "start", None),
-                    "end": getattr(e, "end", None),
+                    "score": _score(getattr(e, "score", 0.0)),
+                    "start": _offset(getattr(e, "start", None), "start"),
+                    "end": _offset(getattr(e, "end", None), "end"),
                     "bbox": getattr(e, "bbox", None),
                 }
             )

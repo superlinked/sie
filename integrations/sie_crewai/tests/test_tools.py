@@ -5,8 +5,10 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import NonCallableMagicMock, create_autospec
 
+import numpy as np
 import pytest
 from sie_crewai import SIEExtractorTool, SIERerankerTool, SIESparseEmbedder
+from sie_crewai.tools import _scores_by_index
 from sie_sdk import RequestError, SIEClient
 
 
@@ -342,3 +344,19 @@ def test_extractor_tool_raises_on_item_error(
         extractor._run(text="text")
 
     assert excinfo.value.code == extract_item_error["code"]
+
+
+@pytest.mark.parametrize(
+    "score", ["0.9", "nine", "9" * 5000, True, np.bool_(True), float("nan"), float("inf"), 10**400, None]
+)
+def test_an_entry_whose_score_is_not_a_finite_number_is_skipped(score: object) -> None:
+    results = {"scores": [{"item_id": "0", "score": score}, {"item_id": "1", "score": 0.8}]}
+
+    assert _scores_by_index(results, 2) == [0.0, 0.8]
+
+
+@pytest.mark.parametrize("score", [1, np.int64(1), np.float16(1), np.float32(1)])
+def test_a_real_score_reads_as_a_float(score: object) -> None:
+    scores = _scores_by_index({"scores": [{"item_id": "0", "score": score}]}, 1)
+
+    assert (scores, type(scores[0])) == ([1.0], float)

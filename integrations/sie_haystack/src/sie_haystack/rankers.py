@@ -5,10 +5,23 @@ Provides SIERanker for reranking documents by relevance to a query.
 
 from __future__ import annotations
 
+import contextlib
+import math
+import numbers
 from collections.abc import Mapping
 from typing import Any
 
 from haystack import Document, component
+
+
+def _finite_score(value: Any) -> float | None:
+    """``value`` as a float when it is a finite real number other than a bool, else ``None``."""
+    if isinstance(value, numbers.Real) and not isinstance(value, bool):
+        with contextlib.suppress(OverflowError):
+            score = float(value)
+            if math.isfinite(score):
+                return score
+    return None
 
 
 def _scores_by_index(results: Mapping[str, Any], count: int) -> list[float]:
@@ -16,9 +29,10 @@ def _scores_by_index(results: Mapping[str, Any], count: int) -> list[float]:
 
     Each input is sent with ``id=str(position)``, which the server echoes as
     the entry's ``item_id``. Only an exact echo of a sent id is used: an entry
-    whose ``item_id`` is missing, not a string, or not a sent id is skipped
-    (that document keeps its 0.0 default), so a malformed entry can neither
-    crash the rerank nor mis-assign a score to the wrong document.
+    whose ``item_id`` is missing, not a string, or not a sent id, or whose
+    ``score`` is not a finite number, is skipped (that document keeps its 0.0
+    default), so a malformed entry can neither crash the rerank nor mis-assign
+    a score to the wrong document.
 
     Args:
         results: ScoreResult envelope from ``SIEClient.score()``.
@@ -31,8 +45,9 @@ def _scores_by_index(results: Mapping[str, Any], count: int) -> list[float]:
     scores = [0.0] * count
     for entry in results.get("scores", []):
         item_id = entry.get("item_id")
-        if isinstance(item_id, str) and item_id in positions:
-            scores[positions[item_id]] = float(entry.get("score", 0.0))
+        score = _finite_score(entry.get("score", 0.0))
+        if isinstance(item_id, str) and item_id in positions and score is not None:
+            scores[positions[item_id]] = score
     return scores
 
 
