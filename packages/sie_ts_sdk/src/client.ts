@@ -2411,12 +2411,17 @@ export class SIEClient {
     // Wire format response: {"model": "...", "items": [...]}
     interface WireResponse {
       model?: unknown;
-      items: unknown[];
+      items?: unknown;
     }
 
     const data = unpackMessage<WireResponse>(new Uint8Array(await response.arrayBuffer()));
 
-    const results = parseExtractResults(data.items);
+    // Header metadata only, as for other malformed terminal bodies: nothing
+    // from a malformed body reaches the error.
+    const results = parseExtractResults(data?.items, {
+      statusCode: response.status,
+      request: parseRequestMetadata(response.headers),
+    });
     if (typeof data.model === "string" && data.model) {
       for (const result of results) result.model = data.model;
     }

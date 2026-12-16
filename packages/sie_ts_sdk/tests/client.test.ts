@@ -1837,6 +1837,34 @@ describe("SIEClient.extract() - NER", () => {
     expect(result.entities[1]?.label).toBe("person");
   });
 
+  it.each([
+    [{ model: "gliner" }, "items is not a list of objects"],
+    [
+      { model: "gliner", items: [{ entities: [{ text: "Apple", label: "org" }] }] },
+      "entity score is missing",
+    ],
+  ])("rejects a malformed response with header metadata only: %j", async (body, message) => {
+    // The body's usage block names a different charge and a rate book; only
+    // header metadata may reach the error, as for other malformed bodies.
+    mockFetch.mockResolvedValueOnce(
+      createMsgpackResponse(
+        { ...body, usage: { credits_charged: 9, rate_book_version: "book-from-body", pages: 4 } },
+        200,
+        { "x-sie-request-id": "req-bad-extract", "x-sie-credits-debited": "3" },
+      ),
+    );
+
+    const error = await client
+      .extract("gliner", { text: "Apple info" }, { labels: ["org"] })
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(RequestError);
+    expect((error as RequestError).message).toBe(`Malformed extract response: ${message}`);
+    expect((error as RequestError).statusCode).toBe(200);
+    expect((error as RequestError).request).toEqual({ id: "req-bad-extract", creditsDebited: 3 });
+    expect((error as Error).cause).toBeUndefined();
+  });
+
   it("should extract entities from batch items", async () => {
     // User scenario: "I want to process many documents"
     mockFetch.mockResolvedValueOnce(
