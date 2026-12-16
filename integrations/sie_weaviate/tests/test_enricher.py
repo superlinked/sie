@@ -390,3 +390,28 @@ def test_a_classification_without_a_score_ranks_below_any_scored_one() -> None:
     )
 
     assert properties == {"classification": "legal", "classification_score": 0.1}
+
+
+def test_a_classification_without_a_score_ranks_below_a_negative_one() -> None:
+    properties: dict[str, object] = {}
+    SIEDocumentEnricher._merge_classification_properties(
+        properties, [{"label": "technical"}, {"label": "legal", "score": -2.0}]
+    )
+
+    assert properties == {"classification": "legal", "classification_score": -2.0}
+
+
+def test_a_classification_without_a_score_loses_a_tie_with_a_zero_score() -> None:
+    properties: dict[str, object] = {}
+    SIEDocumentEnricher._merge_classification_properties(
+        properties, [{"label": "technical"}, {"label": "legal", "score": 0.0}]
+    )
+
+    assert properties == {"classification": "legal", "classification_score": 0.0}
+
+
+def test_no_classification_is_set_when_no_label_is_scored() -> None:
+    properties: dict[str, object] = {}
+    SIEDocumentEnricher._merge_classification_properties(properties, [{"label": "technical"}, {"label": "legal"}])
+
+    assert properties == {}
