@@ -15,12 +15,15 @@ from collections.abc import Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from typing import Any, NoReturn, Protocol, cast
 from urllib.parse import SplitResult, parse_qsl, quote, unquote, urljoin, urlsplit, urlunsplit
 
+import httpx
 import numpy as np
+import yarl
 from msgpack.exceptions import UnpackException
 
 from sie_sdk._msgpack import unpackb as unpack_msgpack
@@ -179,6 +182,24 @@ def _has_at_after_host(parts: SplitResult) -> bool:
     return "@" in parts.path or "@" in parts.query or "@" in parts.fragment
 
 
+@lru_cache(maxsize=256)
+def _transport_host(host: str) -> str | None:
+    """``host`` as both clients' transports send it, or ``None`` if they would not agree.
+
+    An internationalized host reaches the wire in its xn-- form. httpx encodes
+    it with IDNA 2008, and yarl, under aiohttp, with UTS 46 mapping and an
+    IDNA 2003 fallback, so some text names a different host to each, or one
+    a transport refuses. An origin matches only through a form both would
+    send, so credentials go to that host whichever client sends them.
+    """
+    try:
+        sync_host = httpx.URL(scheme="http", host=host).raw_host.decode("ascii")
+        async_host = yarl.URL.build(scheme="http", host=host).raw_host
+    except (httpx.InvalidURL, ValueError):
+        return None
+    return sync_host if sync_host == async_host else None
+
+
 def _http_origin(url: str) -> tuple[str, str, int] | None:
     """Return a normalized HTTP origin, rejecting userinfo and malformed URLs."""
     try:
@@ -190,9 +211,12 @@ def _http_origin(url: str) -> tuple[str, str, int] | None:
     host = parsed.hostname
     if scheme not in {"http", "https"} or host is None or parsed.username is not None or parsed.password is not None:
         return None
+    host = _transport_host(host)
+    if host is None:
+        return None
     if port is None:
         port = 443 if scheme == "https" else 80
-    return scheme, host.lower(), port
+    return scheme, host, port
 
 
 def base_url_accepts_origin_credentials(base_url: str) -> bool:
@@ -497,9 +521,10 @@ def _url_origin(url: str) -> tuple[str, str, int] | None:
     except ValueError:
         return None
     scheme = parts.scheme.lower()
-    if scheme not in {"http", "https"} or not parts.hostname:
+    host = _transport_host(parts.hostname) if parts.hostname else None
+    if scheme not in {"http", "https"} or host is None:
         return None
-    return scheme, parts.hostname.lower(), port or (443 if scheme == "https" else 80)
+    return scheme, host, port or (443 if scheme == "https" else 80)
 
 
 def resolve_api_key(api_key: str | None, base_url: str) -> str | None:

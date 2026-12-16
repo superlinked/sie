@@ -25,7 +25,10 @@ from sie_sdk.client._shared import (
     check_request_path,
     join_base_url,
     modal_continuation_path,
+    request_matches_base_url_origin,
     request_under_base_url,
+    resolve_api_key,
+    websocket_matches_base_url_origin,
 )
 from sie_sdk.client.errors import PoolError, RequestError, ServerError, SIEConnectionError, SIEError
 from sie_sdk.client.sync import _OriginBasicAuth
@@ -1689,3 +1692,85 @@ def test_check_request_path_refuses_a_path_a_proxy_could_move(path: str) -> None
 )
 def test_check_request_path_keeps_an_sdk_path(path: str) -> None:
     assert check_request_path(path) == path
+
+
+# An internationalized host reaches the wire in its xn-- form: httpx and
+# aiohttp both encode it. The origin checks compare a host as the transports
+# send it, so a base URL written in Unicode keeps its credentials, a lookalike
+# host gets none, and a host the two transports would not send the same way
+# matches nothing.
+_IDN_BASE = "https://b\u00fccher.test"
+_IDN_WIRE = "https://xn--bcher-kva.test"
+_IDN_LOOKALIKES = [
+    "https://bucher.test",  # no umlaut
+    "https://b\u0430cher.test",  # Cyrillic a
+    "https://b\u00fccher.test.evil",
+]
+
+
+@pytest.mark.parametrize(
+    ("base", "request_url"), [(_IDN_BASE, _IDN_WIRE), (_IDN_WIRE, _IDN_BASE), (_IDN_BASE, _IDN_BASE)]
+)
+def test_an_idn_host_matches_its_xn_form(base: str, request_url: str) -> None:
+    assert request_matches_base_url_origin(base, f"{request_url}/v1/models")
+    assert request_under_base_url(base, f"{request_url}/v1/models")
+    assert websocket_matches_base_url_origin(base, request_url.replace("https://", "wss://") + "/ws/cluster-status")
+
+
+@pytest.mark.parametrize("request_url", _IDN_LOOKALIKES)
+def test_an_idn_lookalike_host_does_not_match(request_url: str) -> None:
+    for base in (_IDN_BASE, _IDN_WIRE):
+        assert not request_matches_base_url_origin(base, f"{request_url}/v1/models")
+        assert not websocket_matches_base_url_origin(base, request_url.replace("https://", "wss://") + "/ws")
+
+
+def test_a_host_the_transports_would_send_differently_matches_nothing() -> None:
+    # httpx refuses a fullwidth letter, which aiohttp's encoder maps to ASCII.
+    fullwidth = "https://\uff42\u00fccher.test"
+    assert not request_matches_base_url_origin(fullwidth, f"{fullwidth}/v1/models")
+    assert not request_matches_base_url_origin(_IDN_BASE, f"{fullwidth}/v1/models")
+
+
+def test_sync_idn_base_url_userinfo_is_sent_only_to_its_host() -> None:
+    sent: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200)
+
+    auth = _OriginBasicAuth(f"{_IDN_BASE}/prefix", ("u", "s3cret"))
+    with httpx.Client(auth=auth, transport=httpx.MockTransport(answer)) as client:
+        for url in [f"{_IDN_BASE}/prefix/v1/models", f"{_IDN_WIRE}/prefix/v1/models", *_IDN_LOOKALIKES]:
+            client.get(url)
+    assert [request.headers.get("Authorization") for request in sent] == [_BASIC_AUTH] * 2 + [None] * 3
+
+
+def test_sync_idn_base_url_with_an_http_client_sends_its_edge_header() -> None:
+    sent: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        status, body, headers = _encoded()
+        return httpx.Response(status, content=body, headers=headers)
+
+    http = httpx.Client(base_url=_IDN_BASE, transport=httpx.MockTransport(answer))
+    with SIEClient(_IDN_BASE, api_key="", http_client=http, base_url_headers={"X-Edge": "edge"}) as client:
+        client.encode("m", {"text": "hi"}, wait_for_capacity=False)
+    assert [(str(request.url), request.headers.get("X-Edge")) for request in sent] == [
+        (f"{_IDN_WIRE}/v1/encode/m", "edge")
+    ]
+
+
+@pytest.mark.parametrize("ref_base", [_IDN_WIRE, _IDN_BASE])
+async def test_async_idn_base_url_sends_its_edge_header_to_either_form(ref_base: str) -> None:
+    async with SIEAsyncClient(_IDN_BASE, api_key="", base_url_headers={"X-Edge": "edge"}) as client:
+        assert client._headers_for_request(f"{ref_base}/v1/refs/a", None) == {"X-Edge": "edge"}
+        for lookalike in _IDN_LOOKALIKES:
+            assert client._headers_for_request(f"{lookalike}/v1/refs/a", None) == {}
+
+
+def test_the_environment_key_is_scoped_to_an_idn_origin_in_either_form(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SIE_API_KEY", "env-key")
+    monkeypatch.setenv("SIE_BASE_URL", _IDN_WIRE)
+    assert resolve_api_key(None, _IDN_BASE) == "env-key"
+    assert resolve_api_key(None, "https://bucher.test") is None
