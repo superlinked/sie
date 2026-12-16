@@ -9,8 +9,9 @@ Florence-2 is Microsoft's vision foundation model supporting multiple tasks:
 
 Architecture: DaViT vision encoder + BERT text encoder + Transformer decoder
 
-For KIE (Key Information Extraction), use OCR_WITH_REGION task which returns
-text with quad_boxes (4-corner bounding boxes).
+For KIE (Key Information Extraction), use OCR_WITH_REGION task, which returns
+text entities with pixel [x, y, w, h] boxes: the bounding rectangle of each
+region's quad box (4-corner points).
 
 See: https://huggingface.co/microsoft/Florence-2-base
 """
@@ -578,14 +579,12 @@ class Florence2Adapter(BaseAdapter):
             labels = task_output.get("labels", [])
 
             for quad_box, text in zip(quad_boxes, labels, strict=False):
-                # Convert quad box to normalized bbox [x1, y1, x2, y2]
-                bbox = self._quad_to_bbox(quad_box, image_size)
                 entities.append(
                     Entity(
                         text=text,
                         label="text",  # Generic label for OCR
                         score=1.0,  # Florence-2 doesn't return confidence
-                        bbox=[int(b) for b in bbox],  # Convert to int list
+                        bbox=self._quad_to_bbox(quad_box),
                     )
                 )
 
@@ -642,22 +641,17 @@ class Florence2Adapter(BaseAdapter):
 
         return entities, objects
 
-    def _quad_to_bbox(
-        self,
-        quad_box: list[float],
-        image_size: tuple[int, int],
-    ) -> list[float]:
-        """Convert quad box (4 corners) to normalized bbox.
+    def _quad_to_bbox(self, quad_box: list[float]) -> list[int]:
+        """Convert a quad box (4 corners) to the pixel [x, y, w, h] of its bounding rectangle.
 
         Args:
-            quad_box: [x1, y1, x2, y2, x3, y3, x4, y4] - 4 corner points.
-            image_size: (width, height) of original image.
+            quad_box: [x1, y1, x2, y2, x3, y3, x4, y4] - 4 corner points in
+                pixels (the processor rescales the model's quantized coords
+                back to the image size).
 
         Returns:
-            Normalized bbox [x1, y1, x2, y2] in range [0, 1].
+            Bounding box [x, y, w, h] in pixels, rounded as in the detection tasks.
         """
-        width, height = image_size
-
         # Extract x and y coordinates
         xs = [quad_box[i] for i in range(0, 8, 2)]
         ys = [quad_box[i] for i in range(1, 8, 2)]
@@ -666,10 +660,4 @@ class Florence2Adapter(BaseAdapter):
         x1, x2 = min(xs), max(xs)
         y1, y2 = min(ys), max(ys)
 
-        # Normalize to [0, 1]
-        return [
-            x1 / width,
-            y1 / height,
-            x2 / width,
-            y2 / height,
-        ]
+        return [int(x1), int(y1), int(x2 - x1), int(y2 - y1)]
