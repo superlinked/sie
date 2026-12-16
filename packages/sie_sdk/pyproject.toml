@@ -9,6 +9,8 @@ dependencies = [
     "aiohttp>=3.9,<4",
     # HTTP client (sync + shared helpers)
     "httpx>=0.28,<1",
+    # URL encoding of the async transport, used to compare origins as it sends them
+    "yarl>=1.0,<2",
 
     # WebSocket client
     "websockets>=14,<16",

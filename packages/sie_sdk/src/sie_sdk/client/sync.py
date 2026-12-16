@@ -144,12 +144,13 @@ from ._shared import (
     attach_gateway_timing,
     attach_request_metadata,
     attempt_timeout_cap,
-    base_url_accepts_origin_credentials,
     basic_auth_header,
     build_chat_body,
     build_estimate_envelope,
     build_recommend_body,
     build_responses_body,
+    check_base_url_headers_origin,
+    check_header_value,
     check_version_skew,
     compute_retry_delay,
     continuation_deadline,
@@ -477,11 +478,12 @@ class SIEClient:
         # A spec without a name is refused below, with its own message.
         if pool is not None and "name" in pool:
             path_segment(pool["name"], "pool name")
+            # The name is also sent as the X-SIE-Pool header.
+            check_header_value(pool["name"], "pool name")
         self._base_url = base_url.rstrip("/")
         self._base_url_headers = copy_base_url_headers(base_url_headers)
-        if self._base_url_headers and not base_url_accepts_origin_credentials(self._base_url):
-            msg = "base_url_headers require an absolute https base_url without embedded credentials"
-            raise ValueError(msg)
+        if self._base_url_headers:
+            check_base_url_headers_origin(self._base_url)
         self._connect_timeout, self._timeout = resolve_timeouts(timeout_s, connect_timeout_s, read_timeout_s)
         self._default_gpu = gpu
         self._default_options = options

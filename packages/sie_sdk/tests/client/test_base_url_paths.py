@@ -19,9 +19,11 @@ import httpx
 import msgpack
 import numpy as np
 import pytest
+import yarl
 from sie_sdk import SIEAsyncClient, SIEClient
 from sie_sdk.client._shared import (
     SERVER_TEXT_LIMIT,
+    _transport_host,
     check_request_path,
     join_base_url,
     modal_continuation_path,
@@ -1731,6 +1733,49 @@ def test_a_host_the_transports_would_send_differently_matches_nothing() -> None:
     assert not request_matches_base_url_origin(_IDN_BASE, f"{fullwidth}/v1/models")
 
 
+@pytest.mark.parametrize("client_class", [SIEClient, SIEAsyncClient])
+def test_base_url_headers_on_a_host_that_cannot_be_compared_say_so(client_class: Any) -> None:
+    with pytest.raises(
+        ValueError, match=r"^base_url_headers need a base_url host both transports send the same way"
+    ) as raised:
+        client_class("https://\uff42\u00fccher.test", base_url_headers={"X-Edge": "edge"})
+    assert "\uff42" not in str(raised.value)
+
+
+def test_a_trailing_dot_names_a_different_host() -> None:
+    assert _transport_host("b.test.") == "b.test."
+    assert not request_matches_base_url_origin("https://b.test", "https://b.test./v1/models")
+    assert not request_matches_base_url_origin("https://b.test.", "https://b.test/v1/models")
+
+
+# _transport_host encodes with yarl.URL.build, and aiohttp sends what
+# yarl.URL(str) parses. The two must give the same host.
+@pytest.mark.parametrize(
+    "host",
+    [
+        "b\u00fccher.test",
+        "B\u00dcCHER.test",
+        "xn--bcher-kva.test",
+        "b\u0430cher.test",
+        "\uff42\u00fccher.test",
+        "::1",
+        "b.test.",
+    ],
+)
+def test_yarl_builds_and_parses_a_host_alike(host: str) -> None:
+    url = f"http://[{host}]/" if ":" in host else f"http://{host}/"
+    assert yarl.URL.build(scheme="http", host=host).raw_host == yarl.URL(url).raw_host
+
+
+def test_the_transports_encode_a_fullwidth_host_differently() -> None:
+    # The premise of matching only through a form both would send.
+    host = "\uff42\u00fccher.test"
+    with pytest.raises(httpx.InvalidURL):
+        httpx.URL(scheme="http", host=host)
+    assert yarl.URL.build(scheme="http", host=host).raw_host == "xn--bcher-kva.test"
+    assert _transport_host(host) is None
+
+
 def test_sync_idn_base_url_userinfo_is_sent_only_to_its_host() -> None:
     sent: list[httpx.Request] = []
 
@@ -1774,3 +1819,67 @@ def test_the_environment_key_is_scoped_to_an_idn_origin_in_either_form(monkeypat
     monkeypatch.setenv("SIE_BASE_URL", _IDN_WIRE)
     assert resolve_api_key(None, _IDN_BASE) == "env-key"
     assert resolve_api_key(None, "https://bucher.test") is None
+
+
+# The gpu argument, and the pool name it may name, are sent as headers.
+# A value that is not ASCII, or holds a control character, made httpx raise
+# an encoder error quoting it, or could add a header. Both clients refuse
+# it before sending, without repeating it.
+_UNSENDABLE_GPUS = [
+    "fake-gpu\r\nX-Injected: 1",
+    "fake-pool\u00e9/l4",
+    "l4-fake\u201c",
+    "l4-fake ",
+    "l4-fake\t",
+    "fake-pool /l4",
+    "fake-pool/\tl4",
+]
+
+
+@pytest.mark.parametrize("gpu", _UNSENDABLE_GPUS)
+def test_sync_gpu_that_cannot_be_a_header_is_refused(recorder: _Recorder, gpu: str) -> None:
+    with SIEClient(recorder.origin, api_key="") as client, pytest.raises(ValueError, match="gpu") as raised:
+        client.encode("m", {"text": "hi"}, gpu=gpu, wait_for_capacity=False)
+    assert "fake" not in str(raised.value)
+    assert recorder.requests == []
+
+
+@pytest.mark.parametrize("gpu", _UNSENDABLE_GPUS)
+async def test_async_gpu_that_cannot_be_a_header_is_refused(recorder: _Recorder, gpu: str) -> None:
+    async with SIEAsyncClient(recorder.origin, api_key="") as client:
+        with pytest.raises(ValueError, match="gpu") as raised:
+            await client.encode("m", {"text": "hi"}, gpu=gpu, wait_for_capacity=False)
+    assert "fake" not in str(raised.value)
+    assert recorder.requests == []
+
+
+# h11 refuses a header value that begins or ends with a space or tab, and
+# its error quotes the value. aiohttp sends it as it is. Both clients refuse
+# such a key, edge header or pool name at construction, without repeating it.
+_EDGE_WHITESPACE = ["fake-value ", "fake-value\t"]
+_WHITESPACE_MESSAGE = "must not begin or end with a space or tab"
+
+
+@pytest.mark.parametrize("client_class", [SIEClient, SIEAsyncClient])
+@pytest.mark.parametrize("value", _EDGE_WHITESPACE)
+def test_api_key_with_edge_whitespace_fails_construction(client_class: Any, value: str) -> None:
+    with pytest.raises(ValueError, match=f"api_key {_WHITESPACE_MESSAGE}") as raised:
+        client_class("https://gateway.test", api_key=value)
+    assert "fake" not in str(raised.value)
+
+
+@pytest.mark.parametrize("client_class", [SIEClient, SIEAsyncClient])
+@pytest.mark.parametrize("value", _EDGE_WHITESPACE)
+def test_edge_header_with_edge_whitespace_fails_construction(client_class: Any, value: str) -> None:
+    with pytest.raises(ValueError, match=f"'X-Edge' {_WHITESPACE_MESSAGE}") as raised:
+        client_class("https://gateway.test", base_url_headers={"X-Edge": value})
+    assert "fake" not in str(raised.value)
+
+
+@pytest.mark.parametrize("client_class", [SIEClient, SIEAsyncClient])
+@pytest.mark.parametrize("value", _EDGE_WHITESPACE)
+def test_pool_name_with_edge_whitespace_fails_construction(client_class: Any, value: str) -> None:
+    # path_segment already refused a tab, as a control character, in its own words.
+    with pytest.raises(ValueError, match="pool name") as raised:
+        client_class("https://gateway.test", pool={"name": value, "gpus": {"l4": 1}})
+    assert "fake" not in str(raised.value)

@@ -107,13 +107,7 @@ def copy_base_url_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
         if normalized in _RESERVED_BASE_URL_HEADERS or normalized.startswith("sec-websocket-"):
             msg = f"base_url_headers cannot override SDK-owned header {name!r}"
             raise ValueError(msg)
-        if has_control_character(value):
-            msg = f"invalid control character in base_url_headers value for {name!r}"
-            raise ValueError(msg)
-        # httpx sends header values as ASCII. The value is not repeated.
-        if not value.isascii():
-            msg = f"base_url_headers value for {name!r} must be ASCII"
-            raise ValueError(msg)
+        check_header_value(value, f"base_url_headers value for {name!r}")
         normalized_names.add(normalized)
         copied[name] = value
     return copied
@@ -122,6 +116,25 @@ def copy_base_url_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
 def has_control_character(value: str) -> bool:
     """Whether ``value`` holds a character that is illegal in an HTTP header value."""
     return any(ord(char) < 0x20 and char != "\t" for char in value) or "\x7f" in value
+
+
+def check_header_value(value: str, label: str) -> None:
+    """Refuse ``value`` if a transport cannot send it as a header value.
+
+    httpx sends header values as ASCII, and h11 refuses a control character
+    or a leading or trailing space or tab. Each quotes the value in its own
+    error, and aiohttp sends some of them as they are. The ``ValueError``
+    names ``label`` and does not repeat the value.
+    """
+    if has_control_character(value):
+        msg = f"{label} contains a control character and cannot be sent as a header"
+    elif not value.isascii():
+        msg = f"{label} must be ASCII to be sent as a header"
+    elif value != value.strip(" \t"):
+        msg = f"{label} must not begin or end with a space or tab to be sent as a header"
+    else:
+        return
+    raise ValueError(msg)
 
 
 # C0 and C1 control characters, and the Unicode line and paragraph separators,
@@ -233,6 +246,23 @@ def base_url_accepts_origin_credentials(base_url: str) -> bool:
     """Whether gateway-origin credentials can be transported to ``base_url``."""
     origin = _http_origin(base_url)
     return origin is not None and origin[0] == "https"
+
+
+def check_base_url_headers_origin(base_url: str) -> None:
+    """Refuse ``base_url_headers`` for a base URL they cannot be confined to, saying why."""
+    if base_url_accepts_origin_credentials(base_url):
+        return
+    try:
+        host = urlsplit(base_url).hostname
+    except ValueError:
+        host = None
+    if host and _transport_host(host) is None:
+        msg = (
+            "base_url_headers need a base_url host both transports send the same way, and this host cannot be compared"
+        )
+    else:
+        msg = "base_url_headers require an absolute https base_url without embedded credentials"
+    raise ValueError(msg)
 
 
 def join_base_url(base_url: str, path: str) -> str:
@@ -565,12 +595,7 @@ def _validate_api_key(api_key: str) -> None:
     sends header values as ASCII, and its ``UnicodeEncodeError`` for any
     other character holds the whole ``Bearer`` value.
     """
-    if has_control_character(api_key):
-        msg = "api_key contains a control character and cannot be sent as a Bearer token"
-        raise ValueError(msg)
-    if not api_key.isascii():
-        msg = "api_key must be ASCII to be sent as a Bearer token"
-        raise ValueError(msg)
+    check_header_value(api_key, "api_key")
 
 
 def url_origin_for_logging(url: str) -> str:
@@ -1233,9 +1258,13 @@ def parse_gpu_param(gpu: str) -> tuple[str | None, str]:
         >>> parse_gpu_param("l4")
         (None, "l4")
     """
+    # Both parts are sent as headers. The value is not repeated.
+    check_header_value(gpu, "gpu")
     if "/" in gpu:
-        parts = gpu.split("/", 1)
-        return parts[0], parts[1]
+        pool_name, gpu_type = gpu.split("/", 1)
+        check_header_value(pool_name, "gpu pool name")
+        check_header_value(gpu_type, "gpu type")
+        return pool_name, gpu_type
     return None, gpu
 
 
