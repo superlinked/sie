@@ -9,12 +9,14 @@
  */
 
 import { describe, expect, it } from "vitest";
+import { RequestError } from "../src/errors.js";
 import { DEFAULT_PROVISION_TIMEOUT } from "../src/internal/constants.js";
 import {
   getErrorCode,
   handleError,
   parseCapacityInfo,
   parseExtractResult,
+  parseExtractResults,
   parseGenerateResult,
   parseGpuParam,
 } from "../src/internal/parsing.js";
@@ -647,6 +649,83 @@ describe("parseExtractResult", () => {
       });
     },
   );
+});
+
+describe("parseExtractResults malformed responses", () => {
+  const rows: Record<string, [string, Record<string, unknown>]> = {
+    entities: ["entity", { text: "Apple", label: "org", score: 0.9 }],
+    relations: ["relation", { head: "Apple", tail: "Jobs", relation: "founded_by", score: 0.8 }],
+    classifications: ["classification", { label: "tech", score: 0.7 }],
+    objects: ["object", { label: "cat", score: 0.6, bbox: [1, 2, 3, 4] }],
+  };
+
+  function malformed(items: unknown, context?: Parameters<typeof parseExtractResults>[1]) {
+    try {
+      parseExtractResults(items, context);
+    } catch (error) {
+      expect(error).toBeInstanceOf(RequestError);
+      expect((error as Error).cause).toBeUndefined();
+      return error as RequestError;
+    }
+    throw new Error("expected parseExtractResults to throw");
+  }
+
+  const missingKeyCases = Object.entries(rows).flatMap(([kind, [singular, row]]) =>
+    Object.keys(row).map((key) => [kind, singular, key] as const),
+  );
+  it.each(missingKeyCases)("rejects a %s row without %s %s", (kind, singular, key) => {
+    const row = Object.fromEntries(
+      Object.entries(rows[kind]?.[1] ?? {}).filter(([k]) => k !== key),
+    );
+    expect(malformed([{ id: "a", [kind]: [row] }]).message).toBe(
+      `Malformed extract response: ${singular} ${key} is missing`,
+    );
+  });
+
+  const containerCases = Object.keys(rows).flatMap((kind) =>
+    [null, {}, "rows", [1], [null], [["text"]], [new Float32Array([1])]].map(
+      (value) => [kind, value] as const,
+    ),
+  );
+  it.each(containerCases)("rejects %s that is not a list of objects: %j", (kind, value) => {
+    expect(malformed([{ id: "a", [kind]: value }]).message).toBe(
+      `Malformed extract response: ${kind} is not a list of objects`,
+    );
+  });
+
+  it.each([undefined, null, {}, "items", [1], [null], [["entities"]]])(
+    "rejects items that are not a list of objects: %j",
+    (items) => {
+      expect(malformed(items).message).toBe(
+        "Malformed extract response: items is not a list of objects",
+      );
+    },
+  );
+
+  it.each([undefined, [{ entities: null }], [{ entities: [{ text: "Apple", label: "org" }] }]])(
+    "attaches the given request metadata and status code: %j",
+    (items) => {
+      const error = malformed(items, { statusCode: 200, request: { id: "req-1" } });
+      expect(error.statusCode).toBe(200);
+      expect(error.request).toEqual({ id: "req-1" });
+      expect(error.requestId).toBe("req-1");
+    },
+  );
+
+  it("passes required values through unchecked", () => {
+    const [result] = parseExtractResults([
+      {
+        entities: [{ text: 1, label: null, score: "0.9" }],
+        relations: [{ head: 1, tail: 2, relation: 3, score: true }],
+        classifications: [{ label: 1, score: null }],
+        objects: [{ label: 1, score: "high", bbox: "box" }],
+      },
+    ]);
+    expect(result?.entities[0]?.score).toBe("0.9");
+    expect(result?.relations[0]?.score).toBe(true);
+    expect(result?.classifications[0]?.score).toBeNull();
+    expect(result?.objects[0]?.bbox).toBe("box");
+  });
 });
 
 describe("parseGenerateResult usage coercion (BUG 13c)", () => {

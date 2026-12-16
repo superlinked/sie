@@ -894,6 +894,66 @@ function parseExtractItemError(data: unknown): ExtractItemError | undefined {
 }
 
 /**
+ * Required keys of each extract result row, as in the Python SDK: the server
+ * and gateway OpenAPI schemas require the entity, relation and classification
+ * keys, and the server and SDK `DetectedObject` types the object keys.
+ */
+const EXTRACT_REQUIRED_KEYS = {
+  entities: ["entity", ["text", "label", "score"]],
+  relations: ["relation", ["head", "tail", "relation", "score"]],
+  classifications: ["classification", ["label", "score"]],
+  objects: ["object", ["label", "score", "bbox"]],
+} as const;
+
+/** Terminal response context attached to a malformed extract response error. */
+export interface ExtractErrorContext {
+  statusCode?: number;
+  request?: RequestMetadata;
+}
+
+function isWireObject(value: unknown): value is Record<string, unknown> {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    !ArrayBuffer.isView(value)
+  );
+}
+
+function malformedExtract(detail: string, context: ExtractErrorContext): RequestError {
+  return new RequestError(
+    `Malformed extract response: ${detail}`,
+    undefined,
+    context.statusCode,
+    undefined,
+    undefined,
+    context.request,
+  );
+}
+
+/**
+ * Throw a RequestError when an item's result rows are not a list of objects
+ * or lack a required key. Only containers and key presence are checked;
+ * values pass through.
+ */
+function checkExtractRows(item: Record<string, unknown>, context: ExtractErrorContext): void {
+  for (const [kind, [singular, required]] of Object.entries(EXTRACT_REQUIRED_KEYS)) {
+    // An absent container is an empty list; a present null is malformed.
+    const rows = Object.hasOwn(item, kind) ? item[kind] : [];
+    if (!Array.isArray(rows) || !rows.every(isWireObject)) {
+      throw malformedExtract(`${kind} is not a list of objects`, context);
+    }
+    for (const row of rows) {
+      for (const key of required) {
+        if (!Object.hasOwn(row, key)) {
+          throw malformedExtract(`${singular} ${key} is missing`, context);
+        }
+      }
+    }
+  }
+}
+
+/**
  * Parse wire format to ExtractResult
  */
 export function parseExtractResult(data: WireExtractResult): ExtractResult {
@@ -929,10 +989,21 @@ export function parseExtractResult(data: WireExtractResult): ExtractResult {
 /**
  * Parse wire format to ExtractResult[]
  *
- * Accepts unknown[] from msgpack deserialization and casts to WireExtractResult[].
+ * Accepts the decoded `items` value. Throws a RequestError carrying `context`
+ * when it is not a list of objects, or when a result row is not an object or
+ * lacks a required key. The message is fixed text and quotes no body content.
  */
-export function parseExtractResults(data: unknown[]): ExtractResult[] {
-  return (data as WireExtractResult[]).map(parseExtractResult);
+export function parseExtractResults(
+  data: unknown,
+  context: ExtractErrorContext = {},
+): ExtractResult[] {
+  if (!Array.isArray(data) || !data.every(isWireObject)) {
+    throw malformedExtract("items is not a list of objects", context);
+  }
+  return data.map((item) => {
+    checkExtractRows(item, context);
+    return parseExtractResult(item as WireExtractResult);
+  });
 }
 
 interface WireUsageBlock {
