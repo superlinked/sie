@@ -240,7 +240,8 @@ def in_band_failure(error: Any, *, instead_of: str) -> RemoteUpstreamError:
 
 def _status_code(value: object) -> int | None:
     if isinstance(value, str) and value.isascii() and value.isdecimal():
-        value = int(value)
+        significant = value.lstrip("0")
+        value = int(significant) if len(significant) == 3 else None
     return value if isinstance(value, int) and not isinstance(value, bool) and 400 <= value <= 599 else None
 
 
