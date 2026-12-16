@@ -904,6 +904,22 @@
         },
         "type": "object"
       },
+      "Classification": {
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "score": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "label",
+          "score"
+        ],
+        "type": "object"
+      },
       "ClusterSummary": {
         "properties": {
           "gpu_count": {
@@ -1969,6 +1985,33 @@
         ],
         "type": "object"
       },
+      "DetectedObject": {
+        "properties": {
+          "bbox": {
+            "description": "Bounding box `[x, y, w, h]` in pixels.",
+            "items": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "maxItems": 4,
+            "minItems": 4,
+            "type": "array"
+          },
+          "label": {
+            "type": "string"
+          },
+          "score": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "label",
+          "score",
+          "bbox"
+        ],
+        "type": "object"
+      },
       "DocumentInput": {
         "properties": {
           "data": {
@@ -2144,10 +2187,13 @@
       "Entity": {
         "properties": {
           "bbox": {
+            "description": "Bounding box `[x, y, w, h]` in pixels for image regions.",
             "items": {
-              "format": "double",
-              "type": "number"
+              "format": "int32",
+              "type": "integer"
             },
+            "maxItems": 4,
+            "minItems": 4,
             "type": [
               "array",
               "null"
@@ -2305,7 +2351,9 @@
       "ExtractResult": {
         "properties": {
           "classifications": {
-            "items": {},
+            "items": {
+              "$ref": "#/components/schemas/Classification"
+            },
             "type": "array"
           },
           "data": {},
@@ -2327,6 +2375,12 @@
           },
           "id": {
             "type": "string"
+          },
+          "objects": {
+            "items": {
+              "$ref": "#/components/schemas/DetectedObject"
+            },
+            "type": "array"
           },
           "relations": {
             "items": {

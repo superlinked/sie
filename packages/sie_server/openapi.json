@@ -2223,6 +2223,39 @@
         "title": "DenseVectorModel",
         "description": "Dense embedding vector."
       },
+      "DetectedObjectModel": {
+        "properties": {
+          "label": {
+            "type": "string",
+            "title": "Label",
+            "description": "Object class label"
+          },
+          "score": {
+            "type": "number",
+            "title": "Score",
+            "description": "Confidence score"
+          },
+          "bbox": {
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "type": "array",
+            "maxItems": 4,
+            "minItems": 4,
+            "title": "Bbox",
+            "description": "Bounding box [x, y, w, h] in pixels"
+          }
+        },
+        "type": "object",
+        "required": [
+          "label",
+          "score",
+          "bbox"
+        ],
+        "title": "DetectedObjectModel",
+        "description": "Detected object with a bounding box."
+      },
       "EncodeResponseModel": {
         "properties": {
           "model": {
@@ -2366,16 +2399,19 @@
             "anyOf": [
               {
                 "items": {
-                  "type": "number"
+                  "type": "integer",
+                  "format": "int32"
                 },
-                "type": "array"
+                "type": "array",
+                "maxItems": 4,
+                "minItems": 4
               },
               {
                 "type": "null"
               }
             ],
             "title": "Bbox",
-            "description": "Bounding box for document entities"
+            "description": "Bounding box [x, y, w, h] in pixels for image regions"
           }
         },
         "type": "object",
@@ -2473,6 +2509,14 @@
             "type": "array",
             "title": "Classifications",
             "description": "Classification results"
+          },
+          "objects": {
+            "items": {
+              "$ref": "#/components/schemas/DetectedObjectModel"
+            },
+            "type": "array",
+            "title": "Objects",
+            "description": "Detected objects"
           },
           "data": {
             "additionalProperties": true,

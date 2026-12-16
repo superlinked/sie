@@ -36,6 +36,15 @@ executable.
   `packages/sie_server/tests/test_score_extract_request_contract.py` checks
   the runtime, both `openapi.json` documents and the matching cases of
   `sdk_requests.json` against them.
+- `extract_response.json` — one extract result item as the server returns it
+  on the HTTP and queue paths: its fields, the required ones, and for each kind
+  of result row (entities, relations, classifications, objects) its fields,
+  required keys and integer-array fields (`bbox`, pixel `[x, y, w, h]`), and
+  `box`, the shape every integer-array field has in both documents (exactly
+  four `int32` items).
+  `packages/sie_server/tests/test_extract_response_contract.py` checks the
+  runtime `ExtractResult` TypedDicts, both `openapi.json` documents and the
+  Python SDK's required row keys against it.
 - `model_info.json` — the field set of one `/v1/models` entry, split into
   `typed` (an SDK `ModelInfo` MUST declare it) and `excluded` (an SDK MUST NOT
   declare it, with the reason recorded per key).
@@ -168,7 +177,10 @@ fixture set. Current consumers:
   upstream answered 402 publishes its worker terminal error), and
   `packages/sie_server/tests/test_work_result_fixture.py` (the engine's
   `UnitCounts` has the fields of `units` in `work_result.json`, in order, and
-  its IPC encoder writes them as a named map).
+  its IPC encoder writes them as a named map), and
+  `packages/sie_server/tests/test_extract_response_contract.py` (checks
+  `extract_response.json` against the runtime extract result TypedDicts, both
+  `openapi.json` documents and the Python SDK's required row keys).
 - Gateway — `packages/sie_gateway/src/queue/publisher/tests/work_item_fixture.rs`
   (the work item `WorkItemRef` encodes is `full` and `minimal` of
   `work_item.json`, key for key and in order), and
