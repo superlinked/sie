@@ -124,6 +124,33 @@ class WorkItem(_WorkItemRequired, total=False):
     accepts_result_chunks: bool
 
 
+class UnitCounts(TypedDict, total=False):
+    """Billable-unit counts the worker engine reports for one work item.
+
+    Every key is optional. A count the engine has no authoritative value for
+    is ``None`` on the wire.
+
+    Attributes:
+        input_tokens: Real tokenizer count taken post-tokenization, never an
+            estimate.
+        pages: Pages parsed or OCRed.
+        images: Images the item carried.
+        audio_ms: Accepted audio duration in integer milliseconds.
+        pairs: Query-document pairs scored.
+        content_input_tokens: The part of ``input_tokens`` that is the
+            caller's own text, excluding prompt-template tokens.
+        output_tokens: Tokens generated.
+    """
+
+    input_tokens: int | None
+    pages: int | None
+    images: int | None
+    audio_ms: int | None
+    pairs: int | None
+    content_input_tokens: int | None
+    output_tokens: int | None
+
+
 class _WorkResultRequired(TypedDict):
     work_item_id: str
     request_id: str
@@ -163,12 +190,17 @@ class WorkResult(_WorkResultRequired, total=False):
         postprocessing_ms: Time spent on output post-processing (ms).
         payload_fetch_ms: Time spent fetching from payload store, 0 if inline (ms).
 
-        units: Authoritative billable-unit counts emitted by the engine
-            (``{"input_tokens": int, "pages": int, "images": int}``, every
-            key optional). ``input_tokens`` is the real tokenizer count
+        Each timing is ``None`` when the item failed before it ran.
+
+        units: Authoritative billable-unit counts emitted by the engine (see
+            ``UnitCounts``). ``input_tokens`` is the real tokenizer count
             taken post-tokenization — never a bytes/4-style estimate.
             Optional: absent on results from workers that don't emit it,
             so the wire shape stays backward-compatible.
+        worker_direct: Whether the work item was addressed to this worker
+            directly rather than to its pool. The gateway ignores such a result
+            for an item it has since republished to the pool. Absent on results
+            from older workers, which readers take as false.
         execution_identity_sha256: Opaque worker-origin SHA-256 binding the
             successful result to one immutable managed deployment/resource
             identity. Optional for rolling and self-host compatibility.
@@ -184,19 +216,20 @@ class WorkResult(_WorkResultRequired, total=False):
     error: str | None
     error_code: str | None
 
-    inference_ms: float
-    queue_ms: float
-    processing_ms: float
+    inference_ms: float | None
+    queue_ms: float | None
+    processing_ms: float | None
     worker_id: str
 
     # Additional timing breakdown (all in milliseconds)
-    tokenization_ms: float
-    postprocessing_ms: float
-    payload_fetch_ms: float
+    tokenization_ms: float | None
+    postprocessing_ms: float | None
+    payload_fetch_ms: float | None
 
     # Authoritative unit counts for metering (see docstring). Optional —
     # older workers omit it and decoders ignore unknown keys.
-    units: dict[str, int] | None
+    units: UnitCounts | None
+    worker_direct: bool
 
     execution_identity_sha256: str | None
     executed_bundle_config_hash: str | None
