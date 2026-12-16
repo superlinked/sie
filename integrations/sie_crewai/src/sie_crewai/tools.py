@@ -34,6 +34,15 @@ def _finite_score(value: Any) -> float | None:
     return None
 
 
+def _score(value: Any, kind: str) -> float:
+    """An extract result's score; one that is not a finite number is a malformed reply."""
+    score = _finite_score(value)
+    if score is None:
+        msg = f"Malformed extract response: {kind} score is not a finite number"
+        raise RequestError(msg)
+    return score
+
+
 def _scores_by_index(results: Mapping[str, Any], count: int) -> list[float]:
     """Map ScoreResult entries back to input positions by item_id.
 
@@ -275,7 +284,7 @@ class SIEExtractorTool(BaseTool):
         if entities:
             lines.append("Extracted entities:")
             lines.extend(
-                f"- {e.get('text', '')} ({e.get('label', '')}) [confidence: {e.get('score', 0.0):.2f}]"
+                f"- {e.get('text', '')} ({e.get('label', '')}) [confidence: {_score(e.get('score', 0.0), 'entity'):.2f}]"
                 for e in entities
             )
 
@@ -283,18 +292,21 @@ class SIEExtractorTool(BaseTool):
             lines.append("Extracted relations:")
             lines.extend(
                 f"- {r.get('head', '')} --[{r.get('relation', '')}]--> {r.get('tail', '')} "
-                f"[confidence: {r.get('score', 0.0):.2f}]"
+                f"[confidence: {_score(r.get('score', 0.0), 'relation'):.2f}]"
                 for r in relations
             )
 
         if classifications:
             lines.append("Classifications:")
-            lines.extend(f"- {c.get('label', '')} [confidence: {c.get('score', 0.0):.2f}]" for c in classifications)
+            lines.extend(
+                f"- {c.get('label', '')} [confidence: {_score(c.get('score', 0.0), 'classification'):.2f}]"
+                for c in classifications
+            )
 
         if objects:
             lines.append("Detected objects:")
             lines.extend(
-                f"- {o.get('label', '')} at {o.get('bbox', [])} [confidence: {o.get('score', 0.0):.2f}]"
+                f"- {o.get('label', '')} at {o.get('bbox', [])} [confidence: {_score(o.get('score', 0.0), 'object'):.2f}]"
                 for o in objects
             )
 

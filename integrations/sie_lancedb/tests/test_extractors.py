@@ -304,3 +304,38 @@ def test_an_integer_offset_in_int32_range_reads_as_an_int(offset: object) -> Non
 
     assert (entity["start"], entity["end"], type(entity["start"])) == (offset, offset, int)
     assert _build_entities_array([[entity]]).to_pylist()[0][0]["start"] == offset
+
+
+@pytest.mark.parametrize(
+    "bbox",
+    [
+        "1234",
+        {"x": 1},
+        5,
+        [1.5, 2, 3, 4],
+        [4.0, 2, 3, 4],
+        ["1", 2, 3, 4],
+        [True, 0, 0, 0],
+        [np.bool_(True), 0, 0, 0],
+        [None, 1, 2, 3],
+        [2**31, 0, 0, 0],
+        np.array([[1, 2], [3, 4]]),
+        np.array([1.5, 2.0, 3.0, 4.0]),
+    ],
+)
+def test_a_bbox_that_is_not_a_list_of_int32_coordinates_is_a_malformed_response(bbox: object) -> None:
+    with pytest.raises(RequestError, match="entity bbox is not a list of 32-bit integers"):
+        _format_entities([_entity(bbox=bbox)])
+
+
+@pytest.mark.parametrize("bbox", [[1, 2, 3, 4], (1, 2, 3, 4), [np.int64(1), 2, 3, 4], np.array([1, 2, 3, 4])])
+def test_an_integer_bbox_is_stored_as_a_list_of_ints(bbox: object) -> None:
+    entity = _format_entities([_entity(bbox=bbox)])[0]
+
+    assert entity["bbox"] == [1, 2, 3, 4]
+    assert all(type(coordinate) is int for coordinate in entity["bbox"])
+    assert _build_entities_array([[entity]]).to_pylist()[0][0]["bbox"] == [1, 2, 3, 4]
+
+
+def test_an_entity_without_a_bbox_stores_null() -> None:
+    assert _build_entities_array([_format_entities([_entity(bbox=None)])]).to_pylist()[0][0]["bbox"] is None

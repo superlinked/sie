@@ -248,3 +248,10 @@ def test_a_real_score_reads_as_a_float(score: object) -> None:
     scores = _scores_by_index({"scores": [{"item_id": "0", "score": score}]}, 1)
 
     assert (scores, type(scores[0])) == ([1.0], float)
+
+
+@pytest.mark.parametrize("score", [1e39, -1e39])
+def test_an_entry_whose_score_does_not_fit_float32_is_skipped(score: float) -> None:
+    results = {"scores": [{"item_id": "0", "score": score}, {"item_id": "1", "score": 0.8}]}
+
+    assert _scores_by_index(results, 2) == [0.0, 0.8]

@@ -20,12 +20,18 @@ if TYPE_CHECKING:
     from sie_sdk import SIEClient
 
 
+_FLOAT32_MAX = 3.4028234663852886e38  # the largest finite float32
+
+
 def _finite_score(value: Any) -> float | None:
-    """``value`` as a float when it is a finite real number other than a bool, else ``None``."""
+    """``value`` as a float when it is a non-bool real number that fits a finite float32, else ``None``.
+
+    The bound is the float32 ``_relevance_score`` column's, which stores a larger score as infinity.
+    """
     if isinstance(value, numbers.Real) and not isinstance(value, bool):
         with contextlib.suppress(OverflowError):
             score = float(value)
-            if math.isfinite(score):
+            if math.isfinite(score) and abs(score) <= _FLOAT32_MAX:
                 return score
     return None
 
@@ -36,7 +42,7 @@ def _scores_by_index(results: Mapping[str, Any], count: int) -> list[float]:
     Each input is sent with ``id=str(position)``, which the server echoes as
     the entry's ``item_id``. Only an exact echo of a sent id is used: an entry
     whose ``item_id`` is missing, not a string, or not a sent id, or whose
-    ``score`` is not a finite number, is skipped (that row keeps its 0.0
+    ``score`` is not a finite float32, is skipped (that row keeps its 0.0
     default), so a malformed entry can neither crash the rerank nor mis-assign
     a score to the wrong row.
 
