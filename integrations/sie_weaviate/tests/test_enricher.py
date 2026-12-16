@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock
 
+import numpy as np
 import pytest
 from sie_sdk import RequestError
 from sie_weaviate import EnrichedDocument, SIEDocumentEnricher
@@ -359,3 +360,33 @@ async def test_aenrich_raises_on_item_error(
         await enricher.aenrich(["text"])
 
     assert excinfo.value.code == extract_item_error["code"]
+
+
+@pytest.mark.parametrize(
+    "score", ["0.9", "nine", "9" * 5000, True, np.bool_(True), float("nan"), float("inf"), 10**400]
+)
+def test_a_classification_score_that_is_not_a_finite_number_is_a_malformed_response(score: object) -> None:
+    classifications = [{"label": "technical", "score": 0.4}, {"label": "legal", "score": score}]
+
+    with pytest.raises(RequestError, match="classification score is not a finite number"):
+        SIEDocumentEnricher._merge_classification_properties({}, classifications)
+
+
+@pytest.mark.parametrize("score", [1, np.int64(1), np.float16(1), np.float32(1)])
+def test_a_real_classification_score_reads_as_a_float(score: object) -> None:
+    properties: dict[str, object] = {}
+    SIEDocumentEnricher._merge_classification_properties(
+        properties, [{"label": "technical", "score": 0.4}, {"label": "legal", "score": score}]
+    )
+
+    assert properties == {"classification": "legal", "classification_score": 1.0}
+    assert type(properties["classification_score"]) is float
+
+
+def test_a_classification_without_a_score_ranks_below_any_scored_one() -> None:
+    properties: dict[str, object] = {}
+    SIEDocumentEnricher._merge_classification_properties(
+        properties, [{"label": "technical"}, {"label": "legal", "score": 0.1}]
+    )
+
+    assert properties == {"classification": "legal", "classification_score": 0.1}

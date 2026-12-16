@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
+import numbers
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
@@ -74,14 +76,13 @@ def decide(
         raise ValueError("Decision must return probabilities for exactly the requested choices")
     validated = {}
     for label, probability in probabilities.items():
-        if (
-            isinstance(probability, bool)
-            or not isinstance(probability, int | float)
-            or not math.isfinite(probability)
-            or not 0 <= probability <= 1
-        ):
+        number = math.nan
+        if isinstance(probability, numbers.Real) and not isinstance(probability, bool):
+            with contextlib.suppress(OverflowError):
+                number = float(probability)
+        if not math.isfinite(number) or not 0 <= number <= 1:
             raise ValueError("Decision probabilities must be finite numbers in [0, 1]")
-        validated[label] = float(probability)
+        validated[label] = number
     if not math.isclose(sum(validated.values()), 1.0, abs_tol=1e-4):
         raise ValueError("Choice probabilities must sum to one")
     choice = answer.get("choice")

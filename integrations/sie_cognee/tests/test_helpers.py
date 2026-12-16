@@ -6,6 +6,7 @@ from enum import Enum
 from unittest.mock import MagicMock
 from uuid import UUID
 
+import numpy as np
 import pytest
 from sie_cognee.decision import EvidenceOverflowError, decide, evidence_packet
 from sie_cognee.documents import SourceDocument, ocr_page
@@ -123,18 +124,33 @@ def test_rerank_aligns_ids_and_keeps_stable_ties(chunks):
     "scores",
     [
         [],
-        [{"item_id": "a", "score": True}],
-        [{"item_id": "a", "score": float("nan")}],
-        [{"item_id": "a", "score": float("inf")}],
-        [{"item_id": "a"}],
         [{"item_id": "unknown", "score": 1}],
         [{"item_id": "a", "score": 1}, {"item_id": "a", "score": 1}],
     ],
 )
-def test_rerank_rejects_incomplete_or_invalid_scores(chunks, scores):
+def test_rerank_rejects_incomplete_scores(chunks, scores):
     client = MagicMock()
     client.score.return_value = {"scores": scores}
     with pytest.raises(ValueError, match="Reranker"):
+        rerank_chunks(client, "equipment", chunks, model="reranker")
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"item_id": "a", "score": True},
+        {"item_id": "a", "score": np.bool_(True)},
+        {"item_id": "a", "score": "0.8"},
+        {"item_id": "a", "score": 10**400},
+        {"item_id": "a", "score": float("nan")},
+        {"item_id": "a", "score": float("inf")},
+        {"item_id": "a"},
+    ],
+)
+def test_rerank_rejects_invalid_scores_in_complete_reply(chunks, entry):
+    client = MagicMock()
+    client.score.return_value = {"scores": [entry, {"item_id": "b", "score": 0.5}, {"item_id": "c", "score": 0.1}]}
+    with pytest.raises(ValueError, match="Reranker scores must be finite numbers"):
         rerank_chunks(client, "equipment", chunks, model="reranker")
 
 
@@ -175,6 +191,9 @@ def test_decision_preserves_model_choice_and_error_overflow_policy():
         {},
         {"review": 1},
         {"review": True, "proceed": 0},
+        {"review": np.bool_(True), "proceed": 0},
+        {"review": "1", "proceed": 0},
+        {"review": 10**400, "proceed": 0},
         {"review": float("nan"), "proceed": 0},
         {"review": float("inf"), "proceed": 0},
         {"review": -0.1, "proceed": 1.1},
@@ -196,3 +215,25 @@ def test_decision_requires_review_label_and_checks_budget_before_call():
     with pytest.raises(EvidenceOverflowError):
         decide(client, "x" * 100, model="d", choices={"review": "review"}, instructions="i", max_chars=10)
     client.extract.assert_not_called()
+
+
+@pytest.mark.parametrize("score", [np.float32(0.8), np.float16(0.5), np.int64(1)])
+def test_rerank_accepts_numpy_scores(chunks, score):
+    client = MagicMock()
+    client.score.return_value = {
+        "scores": [{"item_id": "a", "score": score}, {"item_id": "b", "score": 0.1}, {"item_id": "c", "score": 0.0}]
+    }
+    result = rerank_chunks(client, "equipment", chunks, model="reranker", top_k=1)
+    assert [entry.chunk.chunk_id for entry in result] == ["a"]
+    assert (result[0].score, type(result[0].score)) == (float(score), float)
+
+
+@pytest.mark.parametrize(("review", "proceed"), [(np.float32(0.75), np.float32(0.25)), (np.int64(1), np.int64(0))])
+def test_decision_accepts_numpy_probabilities(review, proceed):
+    client = MagicMock()
+    client.extract.return_value = {
+        "data": {"action": {"choice": "review", "probabilities": {"proceed": proceed, "review": review}}}
+    }
+    result = _decision(client)
+    assert result.probabilities == {"proceed": float(proceed), "review": float(review)}
+    assert all(type(value) is float for value in result.probabilities.values())
