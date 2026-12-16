@@ -288,10 +288,15 @@ function plainValue(
  * A key that tells plain dictionary values apart. Arrow's dictionary builder
  * keys a value by `${value}`, which gives every struct value the same key and
  * lists such as `["a,b"]` and `["a", "b"]` the same key, so a dictionary of a
- * nested type is keyed by this serialization instead.
+ * nested type is keyed by this serialization instead. Numbers JSON cannot
+ * write (NaN, the infinities, -0) are tagged so they stay distinct.
  */
 function dictionaryKey(value: unknown): string {
   return JSON.stringify(value, (_, item) => {
+    // JSON writes NaN and the infinities as null and -0 as 0.
+    if (typeof item === "number" && (!Number.isFinite(item) || Object.is(item, -0))) {
+      return { number: Object.is(item, -0) ? "-0" : String(item) };
+    }
     if (typeof item === "bigint") {
       return { bigint: String(item) };
     }

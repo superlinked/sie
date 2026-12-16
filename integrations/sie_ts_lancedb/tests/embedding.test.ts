@@ -729,6 +729,60 @@ describe("SIEReranker", () => {
     );
   });
 
+  it("rerankHybrid keeps non-finite and signed-zero floats distinct in a nested dictionary", async () => {
+    const values = [
+      [Number.NaN],
+      [Number.POSITIVE_INFINITY],
+      [Number.NEGATIVE_INFINITY],
+      [null],
+      [0],
+      [-0],
+    ];
+    mockScores(values.map((_, i) => ({ itemId: String(i), score: 1 - i / 10 })));
+    const list = new arrow.List(new arrow.Field("item", new arrow.Float64(), true));
+    const vecResults = new arrow.Table({
+      text: arrow.vectorFromArray(
+        values.map((_, i) => `Doc ${i}`),
+        new arrow.Utf8(),
+      ),
+      floats: arrow.makeVector(
+        arrow.makeData({
+          type: new arrow.Dictionary(list, new arrow.Int32()),
+          length: values.length,
+          nullCount: 0,
+          data: Int32Array.from(values.keys()),
+          dictionary: arrow.vectorFromArray(values, list),
+        }),
+      ),
+      _rowid: arrow.vectorFromArray(
+        values.map((_, i) => BigInt(i)),
+        new arrow.Uint64(),
+      ),
+    }).batches[0];
+    const ftsResults = vecResults?.slice(0, 0);
+    if (!vecResults || !ftsResults) {
+      throw new Error("Failed to build result batches");
+    }
+
+    const batch = await new SIEReranker().rerankHybrid("query", vecResults, ftsResults);
+
+    const floats = batch.getChild("floats");
+    const rows = Array.from({ length: batch.numRows }, (_, i) => Array.from(floats?.get(i) ?? []));
+    expect(rows).toEqual([
+      [Number.NaN],
+      [Number.POSITIVE_INFINITY],
+      [Number.NEGATIVE_INFINITY],
+      [0],
+      [0],
+      [-0],
+    ]);
+    expect(Object.is(rows[4]?.[0], 0)).toBe(true);
+    expect(Object.is(rows[5]?.[0], -0)).toBe(true);
+    // Six distinct dictionary values; the null item is not kept as null (a
+    // known limitation of the dictionary's value builder).
+    expect(floats?.data[0]?.dictionary?.length).toBe(6);
+  });
+
   it("rerankHybrid returns an empty batch with a score column without calling the server", async () => {
     const mockScore = mockScores([]);
     const empty = new arrow.Table({
