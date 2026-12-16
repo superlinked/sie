@@ -189,6 +189,68 @@ describe("SIENodePostprocessor", () => {
     expect(result.map((n) => [n.node.getContent(), n.score])).toEqual([["doc2", 0.5]]);
   });
 
+  it.each([
+    true,
+    "0.8",
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    null,
+    undefined,
+    {},
+  ])("skips a score entry whose score is not a finite number: %j", async (score) => {
+    const { SIEClient } = await import("@superlinked/sie-sdk");
+    const mockScore = vi.fn().mockResolvedValue({
+      scores: [
+        { itemId: "0", score, rank: 0 },
+        { itemId: "1", score: 0.5, rank: 1 },
+      ],
+    });
+    (SIEClient as unknown as ReturnType<typeof vi.fn>).mockImplementation(
+      asConstructor({
+        score: mockScore,
+        close: vi.fn(),
+      }),
+    );
+
+    const nodes = [mockNodeWithScore("doc1"), mockNodeWithScore("doc2")];
+
+    const postprocessor = new SIENodePostprocessor();
+    const result = await postprocessor.postprocessNodes(
+      nodes as unknown as NodeWithScore[],
+      "query",
+    );
+
+    expect(result.map((n) => [n.node.getContent(), n.score])).toEqual([["doc2", 0.5]]);
+  });
+
+  it("lets an invalid first entry use up its itemId", async () => {
+    const { SIEClient } = await import("@superlinked/sie-sdk");
+    const mockScore = vi.fn().mockResolvedValue({
+      scores: [
+        { itemId: "0", score: Number.NaN, rank: 0 },
+        { itemId: "0", score: 0.9, rank: 1 },
+        { itemId: "1", score: 0.5, rank: 2 },
+      ],
+    });
+    (SIEClient as unknown as ReturnType<typeof vi.fn>).mockImplementation(
+      asConstructor({
+        score: mockScore,
+        close: vi.fn(),
+      }),
+    );
+
+    const nodes = [mockNodeWithScore("doc1"), mockNodeWithScore("doc2")];
+
+    const postprocessor = new SIENodePostprocessor();
+    const result = await postprocessor.postprocessNodes(
+      nodes as unknown as NodeWithScore[],
+      "query",
+    );
+
+    expect(result.map((n) => [n.node.getContent(), n.score])).toEqual([["doc2", 0.5]]);
+  });
+
   it("applies topN client-side", async () => {
     const { SIEClient } = await import("@superlinked/sie-sdk");
     const mockScore = vi.fn().mockResolvedValue({

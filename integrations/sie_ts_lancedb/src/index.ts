@@ -206,6 +206,20 @@ export interface SIERerankerOptions {
   timeout?: number;
 }
 
+/** Largest finite float32, the bound of the `_relevance_score` column. */
+const FLOAT32_MAX = 3.4028234663852886e38;
+
+/**
+ * Return a reply score when it is a finite number within the float32 range.
+ * Nothing is coerced: a boolean, string or other value, NaN, an infinity or
+ * a value the column would store as an infinity is refused.
+ */
+function float32Score(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= FLOAT32_MAX
+    ? value
+    : undefined;
+}
+
 /**
  * Cross-encoder reranker using SIE for LanceDB hybrid search.
  *
@@ -294,9 +308,12 @@ export class SIEReranker {
     const positions = new Map(items.map((item, idx) => [item.id, idx]));
     const scores = new Float32Array(texts.length);
     for (const entry of scoreResult.scores) {
+      // An entry whose score is not a finite float32 is skipped, and its row
+      // keeps the array's 0 default.
+      const score = float32Score(entry.score);
       const idx = positions.get(entry.itemId);
-      if (idx !== undefined) {
-        scores[idx] = entry.score;
+      if (idx !== undefined && score !== undefined) {
+        scores[idx] = score;
       }
     }
 

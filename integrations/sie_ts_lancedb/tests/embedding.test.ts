@@ -300,4 +300,39 @@ describe("SIEReranker", () => {
     ]);
     expect(Object.fromEntries(rows)).toEqual(relevance);
   });
+
+  it.each([true, "0.8", Number.NaN, Number.POSITIVE_INFINITY, null, undefined, {}, 1e39, -1e39])(
+    "rerankHybrid skips a score that is not a finite float32: %j",
+    async (score) => {
+      const { SIEClient } = await import("@superlinked/sie-sdk");
+      const arrow = await import("apache-arrow");
+      const mockScore = vi.fn().mockResolvedValue({
+        scores: [
+          { itemId: "0", score, rank: 0 },
+          { itemId: "1", score: 3e38, rank: 1 },
+        ],
+      });
+      (SIEClient as unknown as ReturnType<typeof vi.fn>).mockImplementation(
+        asConstructor({
+          score: mockScore,
+          close: vi.fn(),
+        }),
+      );
+      const vecResults = arrow.tableFromArrays({ text: ["Doc A", "Doc B"], _rowid: [0, 1] })
+        .batches[0];
+      const ftsResults = arrow.tableFromArrays({ text: ["Doc B"], _rowid: [1] }).batches[0];
+      if (!vecResults || !ftsResults) {
+        throw new Error("Failed to build result batches");
+      }
+
+      const reranker = new SIEReranker();
+      const batch = await reranker.rerankHybrid("query", vecResults, ftsResults);
+
+      const rows = Array.from({ length: batch.numRows }, (_, i) => [
+        batch.getChild("text")?.get(i),
+        batch.getChild("_relevance_score")?.get(i),
+      ]);
+      expect(Object.fromEntries(rows)).toEqual({ "Doc A": 0, "Doc B": Math.fround(3e38) });
+    },
+  );
 });
