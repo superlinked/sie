@@ -121,28 +121,38 @@ def has_control_character(value: str) -> bool:
 _CONTROL_CHARACTERS = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 
-def safe_label(value: str) -> str:
-    """``value`` without control characters, for a caller- or server-supplied name in a message or log line."""
-    return _CONTROL_CHARACTERS.sub("", value)
-
-
-SERVER_TEXT_LIMIT = 2048
 # Lone surrogates, which no log or terminal can encode, and the bidi controls
 # that can reorder how the rest of a line reads.
 _SURROGATES_AND_BIDI_CONTROLS = re.compile("[\ud800-\udfff\u202a-\u202e\u2066-\u2069]")
+SAFE_LABEL_LIMIT = 256
+SERVER_TEXT_LIMIT = 2048
+
+
+def _cleaned_and_capped(text: str, limit: int) -> str:
+    """``text`` without control characters, lone surrogates or bidi controls, cut at ``limit`` characters and marked."""
+    text = _SURROGATES_AND_BIDI_CONTROLS.sub("", _CONTROL_CHARACTERS.sub("", text))
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}... [{len(text) - limit} more characters]"
+
+
+def safe_label(value: str) -> str:
+    """``value``, a caller- or server-supplied name, as text for a message or log line.
+
+    Control characters, lone surrogates and the bidi controls U+202A to U+202E
+    and U+2066 to U+2069 are removed. A label longer than
+    ``SAFE_LABEL_LIMIT`` characters is cut there and marked.
+    """
+    return _cleaned_and_capped(value, SAFE_LABEL_LIMIT)
 
 
 def server_text(value: object) -> str:
     """``value`` from a server as text for an exception message.
 
-    Control characters are removed, as by ``safe_label``, and so are lone
-    surrogates and the bidi controls U+202A to U+202E and U+2066 to U+2069.
-    Text longer than ``SERVER_TEXT_LIMIT`` characters is cut there and marked.
+    It is cleaned as by ``safe_label``. Text longer than ``SERVER_TEXT_LIMIT``
+    characters is cut there and marked.
     """
-    text = _SURROGATES_AND_BIDI_CONTROLS.sub("", safe_label(str(value)))
-    if len(text) <= SERVER_TEXT_LIMIT:
-        return text
-    return f"{text[:SERVER_TEXT_LIMIT]}... [{len(text) - SERVER_TEXT_LIMIT} more characters]"
+    return _cleaned_and_capped(str(value), SERVER_TEXT_LIMIT)
 
 
 def url_origin_for_message(url: str) -> str:
@@ -1787,14 +1797,14 @@ def get_error_code(response: _HttpResponse) -> str | None:
         Error code string, or None if not found.
     """
     header_code = _header_value(response.headers, SIE_ERROR_CODE_HEADER)
-    if isinstance(header_code, str) and header_code:
-        return header_code
+    if isinstance(header_code, str) and safe_label(header_code):
+        return safe_label(header_code)
 
     detail = get_error_detail(response)
     if detail is None:
         return None
     code = detail.get("code")
-    return normalize_error_code(code) if isinstance(code, str) else None
+    return normalize_error_code(safe_label(code)) if isinstance(code, str) else None
 
 
 def pool_error_message(response: _HttpResponse) -> str:
@@ -1871,7 +1881,7 @@ def get_error_param(response: _HttpResponse) -> str | None:
     if detail is None:
         return None
     param = detail.get("param")
-    return param if isinstance(param, str) else None
+    return safe_label(param) if isinstance(param, str) else None
 
 
 def raise_if_model_load_failed(response: _HttpResponse, model: str | None = None) -> None:
@@ -1918,7 +1928,7 @@ def raise_if_model_load_failed(response: _HttpResponse, model: str | None = None
     raise ModelLoadFailedError(
         message,
         model=model,
-        error_class=str(error_class) if error_class is not None else None,
+        error_class=safe_label(str(error_class)) if error_class is not None else None,
         permanent=permanent,
         attempts=attempts,
         param=get_error_param(response),
@@ -2016,11 +2026,14 @@ def handle_error(response: _HttpResponse) -> NoReturn:
         message = response.text or message
     message = server_text(message)
 
+    # The code and the param are server text too, kept as their types.
     header_code = _header_value(response.headers, SIE_ERROR_CODE_HEADER)
-    if isinstance(header_code, str) and header_code:
-        code = header_code
+    if isinstance(header_code, str) and safe_label(header_code):
+        code = safe_label(header_code)
     else:
-        code = normalize_error_code(code)
+        code = normalize_error_code(safe_label(code) if isinstance(code, str) else code)
+    if param is not None:
+        param = safe_label(param)
 
     request = parse_request_metadata(response.headers)
 
@@ -2055,8 +2068,8 @@ def handle_error(response: _HttpResponse) -> NoReturn:
         raise RelayUnavailableError(
             message,
             code=code,
-            key_region=key_region if isinstance(key_region, str) else None,
-            deployment_region=deployment_region if isinstance(deployment_region, str) else None,
+            key_region=safe_label(key_region) if isinstance(key_region, str) else None,
+            deployment_region=safe_label(deployment_region) if isinstance(deployment_region, str) else None,
             param=param,
             request=request,
         )
@@ -2583,7 +2596,8 @@ def sse_chunk_error(chunk: dict[str, Any]) -> tuple[str, str, str | None, int | 
     """
     err = _sse_error_object(chunk)
     if err is not None:
-        code = str(err.get("code") or "error")
+        # A code made only of control characters is no code.
+        code = safe_label(str(err.get("code") or "error")) or "error"
         param = err.get("param")
         retry_after_s = err.get("retry_after_s")
         validated_retry_after_s = (
@@ -2597,7 +2611,7 @@ def sse_chunk_error(chunk: dict[str, Any]) -> tuple[str, str, str | None, int | 
         return (
             code,
             server_text(sse_chunk_raw_message(chunk)),
-            param if isinstance(param, str) else None,
+            safe_label(param) if isinstance(param, str) else None,
             validated_retry_after_s,
         )
     return None
