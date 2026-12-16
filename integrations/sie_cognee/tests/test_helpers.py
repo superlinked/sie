@@ -124,21 +124,33 @@ def test_rerank_aligns_ids_and_keeps_stable_ties(chunks):
     "scores",
     [
         [],
-        [{"item_id": "a", "score": True}],
-        [{"item_id": "a", "score": np.bool_(True)}],
-        [{"item_id": "a", "score": "0.8"}],
-        [{"item_id": "a", "score": 10**400}],
-        [{"item_id": "a", "score": float("nan")}],
-        [{"item_id": "a", "score": float("inf")}],
-        [{"item_id": "a"}],
         [{"item_id": "unknown", "score": 1}],
         [{"item_id": "a", "score": 1}, {"item_id": "a", "score": 1}],
     ],
 )
-def test_rerank_rejects_incomplete_or_invalid_scores(chunks, scores):
+def test_rerank_rejects_incomplete_scores(chunks, scores):
     client = MagicMock()
     client.score.return_value = {"scores": scores}
     with pytest.raises(ValueError, match="Reranker"):
+        rerank_chunks(client, "equipment", chunks, model="reranker")
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"item_id": "a", "score": True},
+        {"item_id": "a", "score": np.bool_(True)},
+        {"item_id": "a", "score": "0.8"},
+        {"item_id": "a", "score": 10**400},
+        {"item_id": "a", "score": float("nan")},
+        {"item_id": "a", "score": float("inf")},
+        {"item_id": "a"},
+    ],
+)
+def test_rerank_rejects_invalid_scores_in_complete_reply(chunks, entry):
+    client = MagicMock()
+    client.score.return_value = {"scores": [entry, {"item_id": "b", "score": 0.5}, {"item_id": "c", "score": 0.1}]}
+    with pytest.raises(ValueError, match="Reranker scores must be finite numbers"):
         rerank_chunks(client, "equipment", chunks, model="reranker")
 
 
