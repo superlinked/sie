@@ -1,0 +1,40 @@
+{
+  "_comment": [
+    "One extract result item (`POST /v1/extract/{model}`, each member of `items`)",
+    "as the server returns it on both the HTTP and the queue path: its fields,",
+    "the required ones, and for each kind of result row its fields, the keys a",
+    "row must carry, and the fields that hold an array of integers.",
+    "Runtime source: packages/sie_server/src/sie_server/types/responses.py",
+    "(ExtractResult, Entity, Relation, Classification, DetectedObject).",
+    "packages/sie_server/tests/test_extract_response_contract.py checks the",
+    "runtime fields and integer arrays, both openapi.json documents and the",
+    "Python SDK's required row keys against this file. The runtime TypedDicts",
+    "ExtractResult and Entity are total=False, so required keys are not read",
+    "from the runtime."
+  ],
+  "path": "/v1/extract/{model}",
+  "fields": ["id", "entities", "relations", "classifications", "objects", "data", "error"],
+  "required": ["id"],
+  "rows": {
+    "entities": {
+      "fields": ["text", "label", "score", "start", "end", "bbox"],
+      "required": ["text", "label", "score"],
+      "integer_arrays": ["bbox"]
+    },
+    "relations": {
+      "fields": ["head", "tail", "relation", "score"],
+      "required": ["head", "tail", "relation", "score"],
+      "integer_arrays": []
+    },
+    "classifications": {
+      "fields": ["label", "score"],
+      "required": ["label", "score"],
+      "integer_arrays": []
+    },
+    "objects": {
+      "fields": ["label", "score", "bbox"],
+      "required": ["label", "score", "bbox"],
+      "integer_arrays": ["bbox"]
+    }
+  }
+}

@@ -98,6 +98,8 @@ static OPENAPI_JSON: LazyLock<String> = LazyLock::new(|| {
         EncodeRequest,
         EncodeResponse,
         EncodeResult,
+        Classification,
+        DetectedObject,
         Entity,
         ExtractItemError,
         ExtractParams,
@@ -3933,8 +3935,9 @@ pub struct Entity {
     pub start: Option<usize>,
     #[serde(default)]
     pub end: Option<usize>,
+    /// Bounding box `[x, y, w, h]` in pixels for image regions.
     #[serde(default)]
-    pub bbox: Option<Vec<f64>>,
+    pub bbox: Option<Vec<i64>>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -3943,6 +3946,20 @@ pub struct Relation {
     pub tail: String,
     pub relation: String,
     pub score: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct Classification {
+    pub label: String,
+    pub score: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct DetectedObject {
+    pub label: String,
+    pub score: f64,
+    /// Bounding box `[x, y, w, h]` in pixels.
+    pub bbox: Vec<i64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -3959,7 +3976,9 @@ pub struct ExtractResult {
     #[serde(default)]
     pub relations: Vec<Relation>,
     #[serde(default)]
-    pub classifications: Vec<Value>,
+    pub classifications: Vec<Classification>,
+    #[serde(default)]
+    pub objects: Vec<DetectedObject>,
     #[serde(default)]
     pub data: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -254,7 +254,7 @@ class EntityModel(BaseModel):
     score: float = Field(..., description="Confidence score")
     start: int | None = Field(default=None, description="Start character offset")
     end: int | None = Field(default=None, description="End character offset")
-    bbox: list[float] | None = Field(default=None, description="Bounding box for document entities")
+    bbox: list[int] | None = Field(default=None, description="Bounding box [x, y, w, h] in pixels for image regions")
 
 
 class RelationModel(BaseModel):
@@ -273,6 +273,14 @@ class ClassificationModel(BaseModel):
     score: float = Field(..., description="Confidence score")
 
 
+class DetectedObjectModel(BaseModel):
+    """Detected object with a bounding box."""
+
+    label: str = Field(..., description="Object class label")
+    score: float = Field(..., description="Confidence score")
+    bbox: list[int] = Field(..., description="Bounding box [x, y, w, h] in pixels")
+
+
 class ExtractItemErrorModel(BaseModel):
     """Stable per-item extraction failure."""
 
@@ -287,6 +295,7 @@ class ExtractResultModel(BaseModel):
     entities: list[EntityModel] = Field(default_factory=list, description="Extracted entities")
     relations: list[RelationModel] = Field(default_factory=list, description="Extracted relations")
     classifications: list[ClassificationModel] = Field(default_factory=list, description="Classification results")
+    objects: list[DetectedObjectModel] = Field(default_factory=list, description="Detected objects")
     data: dict[str, Any] = Field(default_factory=dict, description="Structured extraction data")
     error: ExtractItemErrorModel | None = Field(default=None, description="Per-item extraction failure")
 
