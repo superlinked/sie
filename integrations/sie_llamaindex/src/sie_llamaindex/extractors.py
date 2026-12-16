@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import numbers
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -29,8 +30,8 @@ def _offset(value: Any, name: str) -> int:
     """An entity's character offset, 0 when it has none; any other non-integer is a malformed reply."""
     if value is None:
         return 0
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value
+    if isinstance(value, numbers.Integral) and not isinstance(value, bool):
+        return int(value)
     msg = f"Malformed extract response: entity {name} is not an integer"
     raise RequestError(msg)
 
@@ -38,7 +39,7 @@ def _offset(value: Any, name: str) -> int:
 def _score(value: Any, kind: str) -> float:
     """A result's score; one that is not a finite number is a malformed reply."""
     score = math.nan
-    if isinstance(value, int | float) and not isinstance(value, bool):
+    if isinstance(value, numbers.Real) and not isinstance(value, bool):
         with contextlib.suppress(OverflowError):
             score = float(value)
     if not math.isfinite(score):
