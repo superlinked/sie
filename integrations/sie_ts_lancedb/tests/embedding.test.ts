@@ -570,6 +570,165 @@ describe("SIEReranker", () => {
     ]);
   });
 
+  it("rerankHybrid copies 64-bit times from sliced batches, with nulls and one-sided columns", async () => {
+    mockScores([
+      { itemId: "0", score: 0.1 },
+      { itemId: "1", score: 0.3 },
+      { itemId: "2", score: 0.2 },
+    ]);
+    const ns = (values: Array<bigint | null>) => {
+      const builder = arrow.makeBuilder({
+        type: new arrow.TimestampNanosecond(),
+        nullValues: [null],
+      });
+      for (const value of values) {
+        builder.append(value === null ? null : 0);
+      }
+      const vector = builder.finish().toVector();
+      const stored = vector.data[0]?.values as BigInt64Array;
+      values.forEach((value, i) => {
+        if (value !== null) {
+          stored[i] = value;
+        }
+      });
+      return vector;
+    };
+    const all = new arrow.Table({
+      text: arrow.vectorFromArray(["Doc Z", "Doc A", "Doc B"], new arrow.Utf8()),
+      at: ns([1n, 1_765_432_109_876_543_211n, null]),
+      vec_only: ns([2n, 1_765_432_109_876_543_299n, 1_765_432_109_876_543_201n]),
+      _rowid: arrow.vectorFromArray([9n, 0n, 1n], new arrow.Uint64()),
+    }).batches[0];
+    const ftsResults = new arrow.Table({
+      text: arrow.vectorFromArray(["Doc C"], new arrow.Utf8()),
+      at: ns([1_100_000_000_000_000_001n]),
+      _rowid: arrow.vectorFromArray([2n], new arrow.Uint64()),
+    }).batches[0];
+    // LanceDB can hand over a slice of a larger batch.
+    const vecResults = all?.slice(1);
+    if (!vecResults || !ftsResults) {
+      throw new Error("Failed to build result batches");
+    }
+
+    const batch = await new SIEReranker().rerankHybrid("query", vecResults, ftsResults);
+
+    const stored = (name: string) => {
+      const column = batch.getChild(name);
+      const values = column?.data[0]?.values as BigInt64Array;
+      return Array.from({ length: batch.numRows }, (_, i) =>
+        column?.isValid(i) ? values[i] : null,
+      );
+    };
+    expect(batch.getChild("text")?.toArray()).toEqual(["Doc B", "Doc C", "Doc A"]);
+    expect(stored("at")).toEqual([null, 1_100_000_000_000_000_001n, 1_765_432_109_876_543_211n]);
+    expect(stored("vec_only")).toEqual([
+      1_765_432_109_876_543_201n,
+      null,
+      1_765_432_109_876_543_299n,
+    ]);
+  });
+
+  it("rerankHybrid copies timestamps beyond 2^53 milliseconds", async () => {
+    mockScores([{ itemId: "0", score: 0.5 }]);
+    const columns: Record<string, [import("apache-arrow").DataType, bigint]> = {
+      ts_s: [new arrow.TimestampSecond(), 2n ** 60n],
+      ts_ms: [new arrow.TimestampMillisecond(), 2n ** 60n],
+      date_ms: [new arrow.DateMillisecond(), -(2n ** 60n)],
+    };
+    const vectors: Record<string, import("apache-arrow").Vector> = {
+      text: arrow.vectorFromArray(["Doc A"], new arrow.Utf8()),
+      _rowid: arrow.vectorFromArray([0n], new arrow.Uint64()),
+    };
+    for (const [name, [type, value]] of Object.entries(columns)) {
+      vectors[name] = arrow.makeVector(
+        arrow.makeData({ type, length: 1, nullCount: 0, data: BigInt64Array.from([value]) }),
+      );
+    }
+    const vecResults = new arrow.Table(vectors).batches[0];
+    const ftsResults = vecResults?.slice(0, 0);
+    if (!vecResults || !ftsResults) {
+      throw new Error("Failed to build result batches");
+    }
+
+    const batch = await new SIEReranker().rerankHybrid("query", vecResults, ftsResults);
+
+    for (const [name, [, value]] of Object.entries(columns)) {
+      expect([name, (batch.getChild(name)?.data[0]?.values as BigInt64Array)[0]]).toEqual([
+        name,
+        value,
+      ]);
+    }
+  });
+
+  it("rerankHybrid keeps struct fields whose names shadow object methods", async () => {
+    mockScores([{ itemId: "0", score: 0.5 }]);
+    const meta = new arrow.Struct([
+      new arrow.Field("toJSON", new arrow.Utf8(), true),
+      new arrow.Field("constructor", new arrow.Int32(), true),
+    ]);
+    const vecResults = new arrow.Table({
+      text: arrow.vectorFromArray(["Doc A"], new arrow.Utf8()),
+      meta: arrow.vectorFromArray([["json", 7]], meta),
+      _rowid: arrow.vectorFromArray([0n], new arrow.Uint64()),
+    }).batches[0];
+    const ftsResults = vecResults?.slice(0, 0);
+    if (!vecResults || !ftsResults) {
+      throw new Error("Failed to build result batches");
+    }
+
+    const batch = await new SIEReranker().rerankHybrid("query", vecResults, ftsResults);
+
+    expect([...(batch.getChild("meta")?.get(0) ?? [])]).toEqual([
+      ["toJSON", "json"],
+      ["constructor", 7],
+    ]);
+  });
+
+  it("rerankHybrid keeps distinct dictionary values of a nested type", async () => {
+    mockScores([
+      { itemId: "0", score: 0.3 },
+      { itemId: "1", score: 0.2 },
+      { itemId: "2", score: 0.1 },
+    ]);
+    const list = new arrow.List(new arrow.Field("item", new arrow.Utf8(), true));
+    const point = new arrow.Struct([new arrow.Field("x", new arrow.Int32(), true)]);
+    const dictionaryColumn = (valueType: import("apache-arrow").DataType, values: unknown[]) =>
+      arrow.makeVector(
+        arrow.makeData({
+          type: new arrow.Dictionary(valueType, new arrow.Int32()),
+          length: values.length,
+          nullCount: 0,
+          data: Int32Array.from(values.keys()),
+          dictionary: arrow.vectorFromArray(values, valueType),
+        }),
+      );
+    const vecResults = new arrow.Table({
+      text: arrow.vectorFromArray(["Doc A", "Doc B", "Doc C"], new arrow.Utf8()),
+      tags: dictionaryColumn(list, [["a,b"], ["a", "b"], ["a,b"]]),
+      point: dictionaryColumn(point, [[1], [2], [1]]),
+      _rowid: arrow.vectorFromArray([0n, 1n, 2n], new arrow.Uint64()),
+    }).batches[0];
+    const ftsResults = vecResults?.slice(0, 0);
+    if (!vecResults || !ftsResults) {
+      throw new Error("Failed to build result batches");
+    }
+
+    const batch = await new SIEReranker().rerankHybrid("query", vecResults, ftsResults);
+
+    const rows = Array.from({ length: batch.numRows }, (_, i) => [
+      Array.from(batch.getChild("tags")?.get(i) ?? []),
+      [...(batch.getChild("point")?.get(i) ?? [])],
+    ]);
+    expect(rows).toEqual([
+      [["a,b"], [["x", 1]]],
+      [["a", "b"], [["x", 2]]],
+      [["a,b"], [["x", 1]]],
+    ]);
+    expect(String(batch.getChild("tags")?.type)).toBe(
+      String(new arrow.Dictionary(list, new arrow.Int32())),
+    );
+  });
+
   it("rerankHybrid returns an empty batch with a score column without calling the server", async () => {
     const mockScore = mockScores([]);
     const empty = new arrow.Table({

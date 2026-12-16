@@ -242,9 +242,12 @@ interface RowSource {
 /**
  * A cell value of type `type` in the plain form an Arrow builder appends.
  * Nested cells are read as Arrow vectors and rows, which a builder does not
- * take: a list or fixed-size list becomes an array, a struct an object and a
- * map a `Map` built from its entries in order (so keys keep their order and
- * type). Other values pass through.
+ * take: a list or fixed-size list becomes an array, a struct an array of its
+ * field values in field order (a struct builder reads an array by position,
+ * so a field named like an object method, such as `toJSON`, is read as the
+ * field), a map a `Map` built from its entries in order (so keys keep their
+ * order and type), and a dictionary value is converted by its value type.
+ * Other values pass through.
  */
 function plainValue(
   arrow: typeof import("apache-arrow"),
@@ -259,10 +262,12 @@ function plainValue(
     return Array.from(value as Iterable<unknown>, (entry) => plainValue(arrow, entry, item));
   }
   if (arrow.DataType.isStruct(type)) {
-    const row = value as Record<string, unknown>;
-    return Object.fromEntries(
-      type.children.map((field) => [field.name, plainValue(arrow, row[field.name], field.type)]),
+    return Array.from(value as Iterable<[string, unknown]>, ([, entry], i) =>
+      plainValue(arrow, entry, (type.children[i] as import("apache-arrow").Field).type),
     );
+  }
+  if (arrow.DataType.isDictionary(type)) {
+    return plainValue(arrow, value, type.dictionary);
   }
   if (arrow.DataType.isMap(type)) {
     const [key, item] = (type.children[0] as import("apache-arrow").Field).type.children as [
@@ -277,6 +282,40 @@ function plainValue(
     );
   }
   return value;
+}
+
+/**
+ * A key that tells plain dictionary values apart. Arrow's dictionary builder
+ * keys a value by `${value}`, which gives every struct value the same key and
+ * lists such as `["a,b"]` and `["a", "b"]` the same key, so a dictionary of a
+ * nested type is keyed by this serialization instead.
+ */
+function dictionaryKey(value: unknown): string {
+  return JSON.stringify(value, (_, item) => {
+    if (typeof item === "bigint") {
+      return { bigint: String(item) };
+    }
+    if (item instanceof Map) {
+      return { map: [...item] };
+    }
+    if (ArrayBuffer.isView(item)) {
+      return { bytes: Array.from(item as Uint8Array) };
+    }
+    return item;
+  });
+}
+
+/** Builder options for a column of `type`. */
+function builderOptions(
+  arrow: typeof import("apache-arrow"),
+  type: import("apache-arrow").DataType,
+) {
+  const nested = arrow.DataType.isDictionary(type) && (type.dictionary.children ?? []).length > 0;
+  return {
+    type,
+    nullValues: [null, undefined],
+    ...(nested ? { dictionaryHashFunction: dictionaryKey } : {}),
+  };
 }
 
 /**
@@ -420,19 +459,22 @@ export class SIEReranker {
     // Rebuild each column with a builder of its own type, so no type is
     // inferred from values.
     const columns = fields.map((field) => {
-      const builder = arrow.makeBuilder({ type: field.type, nullValues: [null, undefined] });
+      const builder = arrow.makeBuilder(builderOptions(arrow, field.type));
       const exact = storesInt64Time(arrow, field.type);
       const stored = new Map<number, bigint>();
       order.forEach((idx, position) => {
         const { batch, index } = rows[idx] as RowSource;
         const child = batch.getChild(field.name);
-        const value = child?.get(index) ?? null;
-        if (exact && child && value !== null) {
-          // Appended as a placeholder; the stored integer is written below.
-          stored.set(position, storedInt64(child, index));
-          builder.append(0);
+        if (exact) {
+          // Never read through get(), which converts to a JS number; a valid
+          // cell gets a placeholder, and its stored integer is written below.
+          const valid = child?.isValid(index) ?? false;
+          if (valid && child) {
+            stored.set(position, storedInt64(child, index));
+          }
+          builder.append(valid ? 0 : null);
         } else {
-          builder.append(plainValue(arrow, value, field.type));
+          builder.append(plainValue(arrow, child?.get(index) ?? null, field.type));
         }
       });
       const column = builder.finish().toVector();
