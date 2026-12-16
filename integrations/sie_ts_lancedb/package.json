@@ -31,7 +31,8 @@
     "@superlinked/sie-sdk": "workspace:*"
   },
   "peerDependencies": {
-    "@lancedb/lancedb": ">=0.17.0"
+    "@lancedb/lancedb": ">=0.17.0",
+    "apache-arrow": ">=15.0.0"
   },
   "devDependencies": {
     "@biomejs/biome": "^1.9.4",

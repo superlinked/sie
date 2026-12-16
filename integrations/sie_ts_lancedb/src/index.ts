@@ -25,6 +25,7 @@
  * ```
  */
 
+import { createRequire } from "node:module";
 import {
   type EncodeOptions,
   type EncodeResult,
@@ -221,6 +222,50 @@ function float32Score(value: unknown): number | undefined {
 }
 
 /**
+ * The `apache-arrow` module LanceDB itself uses. LanceDB is a CommonJS
+ * package that `require`s `apache-arrow` and only serializes a batch built
+ * by that same module instance; a batch from the package's ES module build
+ * (what `import()` loads) or from any other copy cannot be serialized back.
+ * So the reranker builds its result with `require("apache-arrow")`, which
+ * resolves to the copy LanceDB shares as its peer dependency.
+ */
+function lanceArrow(): typeof import("apache-arrow") {
+  return createRequire(import.meta.url)("apache-arrow");
+}
+
+/** One merged result row: the batch it comes from and its index there. */
+interface RowSource {
+  batch: import("apache-arrow").RecordBatch;
+  index: number;
+}
+
+/**
+ * A cell value in the plain form an Arrow builder appends. Nested cells
+ * (list, fixed-size list, struct and map values) are read as Arrow vectors
+ * and rows, which a builder does not take; their `toJSON()` gives the plain
+ * array or object, converted recursively. Binary values, dates and scalars
+ * pass through.
+ */
+function plainValue(value: unknown): unknown {
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    ArrayBuffer.isView(value) ||
+    value instanceof Date ||
+    typeof (value as { toJSON?: unknown }).toJSON !== "function"
+  ) {
+    return value;
+  }
+  const json = (value as { toJSON(): unknown }).toJSON();
+  if (Array.isArray(json)) {
+    return json.map(plainValue);
+  }
+  return Object.fromEntries(
+    Object.entries(json as Record<string, unknown>).map(([key, item]) => [key, plainValue(item)]),
+  );
+}
+
+/**
  * Cross-encoder reranker using SIE for LanceDB hybrid search.
  *
  * Implements LanceDB's Reranker interface. Plugs into hybrid search
@@ -277,94 +322,116 @@ export class SIEReranker {
    *
    * This is the method LanceDB calls during `.rerank()`. It scores all
    * rows against the query using SIE's cross-encoder and returns a
-   * RecordBatch with `_relevance_score` added.
+   * RecordBatch with `_relevance_score` added, sorted by that score
+   * (highest first). LanceDB keeps the rows in the order returned here and
+   * cuts them to the query's limit. Every column keeps its type. A row the
+   * reply leaves unscored gets a null `_relevance_score` and ranks after
+   * every scored row; rows with equal scores keep their merge order.
    */
   async rerankHybrid(
     query: string,
     vecResults: import("apache-arrow").RecordBatch,
     ftsResults: import("apache-arrow").RecordBatch,
   ): Promise<import("apache-arrow").RecordBatch> {
-    const arrow = await import("apache-arrow");
+    const arrow = lanceArrow();
 
     // Merge vector and FTS results, deduplicating by _rowid
-    const merged = this.mergeResults(arrow, vecResults, ftsResults);
-
-    const col = merged.getChild(this.column);
-    if (!col || merged.numRows === 0) {
-      return merged;
+    const { fields, rows } = this.mergeResults(vecResults, ftsResults);
+    if (!fields.some((field) => field.name === this.column)) {
+      throw new Error(`SIEReranker: the search results have no column "${this.column}" to score`);
     }
 
-    const texts: string[] = [];
-    for (let i = 0; i < merged.numRows; i++) {
-      texts.push(String(col.get(i)));
-    }
+    const scores: Array<number | null> = rows.map(() => null);
+    if (rows.length > 0) {
+      const items = rows.map(({ batch, index }, idx) => ({
+        id: String(idx),
+        text: String(batch.getChild(this.column)?.get(index)),
+      }));
+      const scoreResult: ScoreResult = await this.client.score(this.model, { text: query }, items);
 
-    // Score with SIE
-    const items = texts.map((text, idx) => ({ id: String(idx), text }));
-    const scoreResult: ScoreResult = await this.client.score(this.model, { text: query }, items);
-
-    // Build score array indexed by input position; each entry's itemId echoes
-    // the id sent for its row.
-    const positions = new Map(items.map((item, idx) => [item.id, idx]));
-    const scores = new Float32Array(texts.length);
-    for (const entry of scoreResult.scores) {
-      // An entry whose score is not a finite float32 is skipped, and its row
-      // keeps the array's 0 default.
-      const score = float32Score(entry.score);
-      const idx = positions.get(entry.itemId);
-      if (idx !== undefined && score !== undefined) {
-        scores[idx] = score;
-      }
-    }
-
-    // Build a new table with existing columns + _relevance_score, extract batch
-    const columnArrays: Record<string, unknown[]> = {};
-    for (const field of merged.schema.fields) {
-      const child = merged.getChild(field.name);
-      if (child) {
-        const vals: unknown[] = [];
-        for (let i = 0; i < child.length; i++) {
-          vals.push(child.get(i));
+      // Map each entry back to its row by itemId, which echoes the id sent
+      // for that row. An entry whose score is not a finite float32 is
+      // skipped, and its row stays unscored.
+      const positions = new Map(items.map((item, idx) => [item.id, idx]));
+      for (const entry of scoreResult.scores) {
+        const score = float32Score(entry.score);
+        const idx = positions.get(entry.itemId);
+        if (idx !== undefined && score !== undefined) {
+          scores[idx] = Math.fround(score);
         }
-        columnArrays[field.name] = vals;
       }
     }
-    columnArrays._relevance_score = Array.from(scores);
 
-    const newTable = arrow.tableFromArrays(columnArrays);
-    const batch = newTable.batches[0];
-    if (!batch) {
-      throw new Error("Failed to create result batch");
+    // Highest score first, unscored rows last; the sort is stable, so equal
+    // scores keep their merge order.
+    const order = rows.map((_, idx) => idx);
+    order.sort((a, b) => {
+      const left = scores[a] ?? null;
+      const right = scores[b] ?? null;
+      if (left === null || right === null) {
+        return (left === null ? 1 : 0) - (right === null ? 1 : 0);
+      }
+      return right - left;
+    });
+
+    // Rebuild each column with a builder of its own type, so no type is
+    // inferred from values.
+    const columns = fields.map((field) => {
+      const builder = arrow.makeBuilder({ type: field.type, nullValues: [null, undefined] });
+      for (const idx of order) {
+        const { batch, index } = rows[idx] as RowSource;
+        builder.append(plainValue(batch.getChild(field.name)?.get(index) ?? null));
+      }
+      return builder.finish().toVector();
+    });
+    const scoreBuilder = arrow.makeBuilder({ type: new arrow.Float32(), nullValues: [null] });
+    for (const idx of order) {
+      scoreBuilder.append(scores[idx] ?? null);
     }
-    return batch;
+    columns.push(scoreBuilder.finish().toVector());
+
+    const schema = new arrow.Schema([
+      ...fields.map(
+        (field) => new arrow.Field(field.name, field.type, field.nullable, field.metadata),
+      ),
+      new arrow.Field("_relevance_score", new arrow.Float32(), true),
+    ]);
+    const data = arrow.makeData({
+      type: new arrow.Struct(schema.fields),
+      length: order.length,
+      nullCount: 0,
+      children: columns.map((column) => column.data[0] as import("apache-arrow").Data),
+    });
+    return new arrow.RecordBatch(schema, data);
   }
 
   /**
    * Merge vector and FTS result batches, deduplicating by _rowid.
    * Rows from vecResults take priority for duplicate _rowid values.
+   *
+   * Returns the merged fields (vector fields first, then any only the FTS
+   * results have, nullable when one side lacks them) and the source of each
+   * merged row, in merge order.
    */
   private mergeResults(
-    arrow: typeof import("apache-arrow"),
     vecResults: import("apache-arrow").RecordBatch,
     ftsResults: import("apache-arrow").RecordBatch,
-  ): import("apache-arrow").RecordBatch {
-    // Collect all unique column names from both batches
-    const allFieldNames: string[] = [];
-    const seen = new Set<string>();
-    for (const field of vecResults.schema.fields) {
-      allFieldNames.push(field.name);
-      seen.add(field.name);
-    }
-    for (const field of ftsResults.schema.fields) {
-      if (!seen.has(field.name)) {
-        allFieldNames.push(field.name);
-        seen.add(field.name);
-      }
-    }
+  ): { fields: import("apache-arrow").Field[]; rows: RowSource[] } {
+    // Collect all unique fields from both batches
+    const vecNames = new Set(vecResults.schema.fields.map((field) => field.name));
+    const ftsNames = new Set(ftsResults.schema.fields.map((field) => field.name));
+    const fields = [
+      ...vecResults.schema.fields,
+      ...ftsResults.schema.fields.filter((field) => !vecNames.has(field.name)),
+    ].map((field) =>
+      vecNames.has(field.name) && ftsNames.has(field.name)
+        ? field
+        : field.clone({ nullable: true }),
+    );
 
     // Track seen _rowid values for deduplication
     const seenRowIds = new Set<number>();
-    const rowSources: Array<{ batch: import("apache-arrow").RecordBatch; index: number }> = [];
+    const rows: RowSource[] = [];
 
     // Add vector results first (priority)
     const vecRowId = vecResults.getChild("_rowid");
@@ -373,7 +440,7 @@ export class SIEReranker {
       if (rid != null) {
         seenRowIds.add(typeof rid === "bigint" ? Number(rid) : (rid as number));
       }
-      rowSources.push({ batch: vecResults, index: i });
+      rows.push({ batch: vecResults, index: i });
     }
 
     // Add FTS results, skipping duplicates
@@ -387,26 +454,10 @@ export class SIEReranker {
       if (ridKey != null) {
         seenRowIds.add(ridKey);
       }
-      rowSources.push({ batch: ftsResults, index: i });
+      rows.push({ batch: ftsResults, index: i });
     }
 
-    // Build merged column arrays
-    const columnArrays: Record<string, unknown[]> = {};
-    for (const fieldName of allFieldNames) {
-      const vals: unknown[] = [];
-      for (const { batch, index } of rowSources) {
-        const child = batch.getChild(fieldName);
-        vals.push(child ? child.get(index) : null);
-      }
-      columnArrays[fieldName] = vals;
-    }
-
-    const table = arrow.tableFromArrays(columnArrays);
-    const batch = table.batches[0];
-    if (!batch) {
-      throw new Error("Failed to merge result batches");
-    }
-    return batch;
+    return { fields, rows };
   }
 
   async close(): Promise<void> {

@@ -2,6 +2,8 @@
  * Tests for SIE LanceDB embedding and reranker integration.
  */
 
+import { createRequire } from "node:module";
+import { SIEClient } from "@superlinked/sie-sdk";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   SIEEmbeddingFunction,
@@ -9,6 +11,10 @@ import {
   SIEReranker,
   type SIERerankerOptions,
 } from "../src/index.js";
+
+// LanceDB passes the reranker batches built by the `apache-arrow` it
+// `require`s, so the tests build theirs the same way.
+const arrow: typeof import("apache-arrow") = createRequire(import.meta.url)("apache-arrow");
 
 function asConstructor<T extends object>(instance: T): () => T {
   return function constructorMock() {
@@ -261,7 +267,6 @@ describe("SIEReranker", () => {
 
   it("rerankHybrid maps the server's item ids back to their rows", async () => {
     const { SIEClient } = await import("@superlinked/sie-sdk");
-    const arrow = await import("apache-arrow");
     const relevance: Record<string, number> = { "Doc A": 0.25, "Doc B": 0.75, "Doc C": 0.5 };
     // Mirrors the SIE server: entries sorted by relevance, each `itemId`
     // echoing the item's `id` or `item-<index>` without one.
@@ -294,18 +299,17 @@ describe("SIEReranker", () => {
     const reranker = new SIEReranker();
     const batch = await reranker.rerankHybrid("query", vecResults, ftsResults);
 
-    const rows = Array.from({ length: batch.numRows }, (_, i) => [
-      batch.getChild("text")?.get(i),
-      batch.getChild("_relevance_score")?.get(i),
+    expect(rowsOf(batch)).toEqual([
+      ["Doc B", 0.75],
+      ["Doc C", 0.5],
+      ["Doc A", 0.25],
     ]);
-    expect(Object.fromEntries(rows)).toEqual(relevance);
   });
 
   it.each([true, "0.8", Number.NaN, Number.POSITIVE_INFINITY, null, undefined, {}, 1e39, -1e39])(
     "rerankHybrid skips a score that is not a finite float32: %j",
     async (score) => {
       const { SIEClient } = await import("@superlinked/sie-sdk");
-      const arrow = await import("apache-arrow");
       const mockScore = vi.fn().mockResolvedValue({
         scores: [
           { itemId: "0", score, rank: 0 },
@@ -328,11 +332,171 @@ describe("SIEReranker", () => {
       const reranker = new SIEReranker();
       const batch = await reranker.rerankHybrid("query", vecResults, ftsResults);
 
-      const rows = Array.from({ length: batch.numRows }, (_, i) => [
-        batch.getChild("text")?.get(i),
-        batch.getChild("_relevance_score")?.get(i),
+      expect(rowsOf(batch)).toEqual([
+        ["Doc B", Math.fround(3e38)],
+        ["Doc A", null],
       ]);
-      expect(Object.fromEntries(rows)).toEqual({ "Doc A": 0, "Doc B": Math.fround(3e38) });
     },
   );
+
+  it("rerankHybrid ranks unscored rows last with a null score, and keeps ties in merge order", async () => {
+    mockScores([
+      { itemId: "1", score: -0.5 },
+      { itemId: "3", score: -0.5 },
+      { itemId: "2", score: -2 },
+    ]);
+    const vecResults = arrow.tableFromArrays({ text: ["Doc A", "Doc B"], _rowid: [0, 1] })
+      .batches[0];
+    const ftsResults = arrow.tableFromArrays({ text: ["Doc C", "Doc D"], _rowid: [2, 3] })
+      .batches[0];
+    if (!vecResults || !ftsResults) {
+      throw new Error("Failed to build result batches");
+    }
+
+    const batch = await new SIEReranker().rerankHybrid("query", vecResults, ftsResults);
+
+    expect(rowsOf(batch)).toEqual([
+      ["Doc B", -0.5],
+      ["Doc D", -0.5],
+      ["Doc C", -2],
+      ["Doc A", null],
+    ]);
+  });
+
+  it("rerankHybrid keeps every column's type and values, and adds a nullable float32 score", async () => {
+    mockScores([
+      { itemId: "2", score: 0.9 },
+      { itemId: "0", score: 0.1 },
+    ]);
+    const vector = new arrow.FixedSizeList(2, new arrow.Field("item", new arrow.Float32(), true));
+    const vecResults = new arrow.Table({
+      text: arrow.vectorFromArray(["Doc A", "Doc B"], new arrow.Utf8()),
+      vector: arrow.vectorFromArray(
+        [
+          [1, 2],
+          [3, 4],
+        ],
+        vector,
+      ),
+      _distance: arrow.vectorFromArray([0.1, 0.2], new arrow.Float32()),
+      _rowid: arrow.vectorFromArray([0n, 1n], new arrow.Uint64()),
+    }).batches[0];
+    const ftsResults = new arrow.Table({
+      text: arrow.vectorFromArray(["Doc B", "Doc C"], new arrow.Utf8()),
+      vector: arrow.vectorFromArray(
+        [
+          [3, 4],
+          [5, 6],
+        ],
+        vector,
+      ),
+      _score: arrow.vectorFromArray([0.7, 0.6], new arrow.Float32()),
+      _rowid: arrow.vectorFromArray([1n, 2n], new arrow.Uint64()),
+    }).batches[0];
+    if (!vecResults || !ftsResults) {
+      throw new Error("Failed to build result batches");
+    }
+
+    const batch = await new SIEReranker().rerankHybrid("query", vecResults, ftsResults);
+
+    expect(
+      batch.schema.fields.map((field) => [field.name, String(field.type), field.nullable]),
+    ).toEqual([
+      ["text", "Utf8", true],
+      ["vector", "FixedSizeList[2]<Float32>", true],
+      ["_distance", "Float32", true],
+      ["_rowid", "Uint64", true],
+      ["_score", "Float32", true],
+      ["_relevance_score", "Float32", true],
+    ]);
+    expect(
+      batch.toArray().map((row) => ({ ...row.toJSON(), vector: Array.from(row.vector) })),
+    ).toEqual([
+      {
+        text: "Doc C",
+        vector: [5, 6],
+        _distance: null,
+        _rowid: 2n,
+        _score: Math.fround(0.6),
+        _relevance_score: Math.fround(0.9),
+      },
+      {
+        text: "Doc A",
+        vector: [1, 2],
+        _distance: Math.fround(0.1),
+        _rowid: 0n,
+        _score: null,
+        _relevance_score: Math.fround(0.1),
+      },
+      {
+        text: "Doc B",
+        vector: [3, 4],
+        _distance: Math.fround(0.2),
+        _rowid: 1n,
+        _score: null,
+        _relevance_score: null,
+      },
+    ]);
+  });
+
+  it("rerankHybrid returns an empty batch with a score column without calling the server", async () => {
+    const mockScore = mockScores([]);
+    const empty = new arrow.Table({
+      text: arrow.vectorFromArray([], new arrow.Utf8()),
+      _rowid: arrow.vectorFromArray([], new arrow.Uint64()),
+    });
+    const vecResults = new arrow.RecordBatch(
+      empty.schema,
+      arrow.makeData({
+        type: new arrow.Struct(empty.schema.fields),
+        length: 0,
+        nullCount: 0,
+        children: empty.schema.fields.map((field) =>
+          arrow.makeData({ type: field.type, length: 0 }),
+        ),
+      }),
+    );
+
+    const batch = await new SIEReranker().rerankHybrid("query", vecResults, vecResults);
+
+    expect(batch.numRows).toBe(0);
+    expect(batch.schema.fields.map((field) => [field.name, String(field.type)])).toEqual([
+      ["text", "Utf8"],
+      ["_rowid", "Uint64"],
+      ["_relevance_score", "Float32"],
+    ]);
+    expect(mockScore).not.toHaveBeenCalled();
+  });
+
+  it("rerankHybrid names the text column when the results do not have it", async () => {
+    mockScores([]);
+    const vecResults = arrow.tableFromArrays({ body: ["Doc A"], _rowid: [0] }).batches[0];
+    if (!vecResults) {
+      throw new Error("Failed to build result batches");
+    }
+
+    await expect(new SIEReranker().rerankHybrid("query", vecResults, vecResults)).rejects.toThrow(
+      'column "text"',
+    );
+  });
 });
+
+/** `[text, _relevance_score]` for each row of a reranked batch, in order. */
+function rowsOf(batch: import("apache-arrow").RecordBatch): unknown[][] {
+  return Array.from({ length: batch.numRows }, (_, i) => [
+    batch.getChild("text")?.get(i),
+    batch.getChild("_relevance_score")?.get(i),
+  ]);
+}
+
+/** Make the mocked client's `score` reply with these entries. */
+function mockScores(entries: Array<{ itemId: string; score: unknown }>) {
+  const mockScore = vi.fn().mockResolvedValue({
+    model: "test-reranker",
+    scores: entries.map((entry, rank) => ({ ...entry, rank })),
+  });
+  (SIEClient as unknown as ReturnType<typeof vi.fn>).mockImplementation(
+    asConstructor({ score: mockScore, close: vi.fn() }),
+  );
+  return mockScore;
+}
