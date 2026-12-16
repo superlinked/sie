@@ -227,7 +227,10 @@ from collections import Counter
 from collections.abc import Callable
 from typing import Any
 
-_BLOCK_MARKER_RE = re.compile(r"!\[([a-zA-Z_+]+)\]\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)[ \t]*")
+# Coordinates are 0-1000 page coordinates. Six digits keep zero-padded ones and keep int() far from its digit limit.
+_BLOCK_MARKER_RE = re.compile(
+    r"!\[([a-zA-Z_+]+)\]\(\s*(\d{1,6})\s*,\s*(\d{1,6})\s*,\s*(\d{1,6})\s*,\s*(\d{1,6})\s*\)[ \t]*"
+)
 
 
 MARGIN_LABELS = frozenset(

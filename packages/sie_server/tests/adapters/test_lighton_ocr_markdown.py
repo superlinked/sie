@@ -74,10 +74,20 @@ def test_all_published_margin_labels_are_omitted(label: str) -> None:
 
 @pytest.mark.parametrize(
     "raw",
-    ["![text1](0,0,100,100)body", "![text](-1,0,100,100)body", "![text](0.5,0,100,100)body"],
+    [
+        "![text1](0,0,100,100)body",
+        "![text](-1,0,100,100)body",
+        "![text](0.5,0,100,100)body",
+        "![text](0,0,1000000,100)body",
+        "![text](0,0," + "9" * 5000 + ",100)body",
+    ],
 )
 def test_marker_grammar_keeps_unrecognized_markers(raw: str) -> None:
     assert lightonocr3_markdown(raw) == raw
+
+
+def test_a_coordinate_of_up_to_six_digits_is_a_marker() -> None:
+    assert lightonocr3_markdown("preamble\n![text](0,0,001000,100)body") == "body"
 
 
 def test_empty_retained_blocks_do_not_add_separators() -> None:
