@@ -3937,7 +3937,8 @@ pub struct Entity {
     pub end: Option<usize>,
     /// Bounding box `[x, y, w, h]` in pixels for image regions.
     #[serde(default)]
-    pub bbox: Option<Vec<i64>>,
+    #[schema(min_items = 4, max_items = 4)]
+    pub bbox: Option<Vec<i32>>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -3959,7 +3960,8 @@ pub struct DetectedObject {
     pub label: String,
     pub score: f64,
     /// Bounding box `[x, y, w, h]` in pixels.
-    pub bbox: Vec<i64>,
+    #[schema(min_items = 4, max_items = 4)]
+    pub bbox: Vec<i32>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]

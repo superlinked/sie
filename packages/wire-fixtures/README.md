@@ -39,7 +39,9 @@ executable.
 - `extract_response.json` — one extract result item as the server returns it
   on the HTTP and queue paths: its fields, the required ones, and for each kind
   of result row (entities, relations, classifications, objects) its fields,
-  required keys and integer-array fields (`bbox`, pixel `[x, y, w, h]`).
+  required keys and integer-array fields (`bbox`, pixel `[x, y, w, h]`), and
+  `box`, the shape every integer-array field has in both documents (exactly
+  four `int32` items).
   `packages/sie_server/tests/test_extract_response_contract.py` checks the
   runtime `ExtractResult` TypedDicts, both `openapi.json` documents and the
   Python SDK's required row keys against it.

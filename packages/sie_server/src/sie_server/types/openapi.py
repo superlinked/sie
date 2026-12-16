@@ -246,6 +246,13 @@ class ExtractRequestModel(BaseModel):
     }
 
 
+# A pixel box [x, y, w, h]: every producer emits exactly four 32-bit integers.
+_PixelBox = Annotated[
+    list[Annotated[int, Field(json_schema_extra={"format": "int32"})]],
+    Field(min_length=4, max_length=4),
+]
+
+
 class EntityModel(BaseModel):
     """Extracted entity."""
 
@@ -254,7 +261,7 @@ class EntityModel(BaseModel):
     score: float = Field(..., description="Confidence score")
     start: int | None = Field(default=None, description="Start character offset")
     end: int | None = Field(default=None, description="End character offset")
-    bbox: list[int] | None = Field(default=None, description="Bounding box [x, y, w, h] in pixels for image regions")
+    bbox: _PixelBox | None = Field(default=None, description="Bounding box [x, y, w, h] in pixels for image regions")
 
 
 class RelationModel(BaseModel):
@@ -278,7 +285,7 @@ class DetectedObjectModel(BaseModel):
 
     label: str = Field(..., description="Object class label")
     score: float = Field(..., description="Confidence score")
-    bbox: list[int] = Field(..., description="Bounding box [x, y, w, h] in pixels")
+    bbox: _PixelBox = Field(..., description="Bounding box [x, y, w, h] in pixels")
 
 
 class ExtractItemErrorModel(BaseModel):

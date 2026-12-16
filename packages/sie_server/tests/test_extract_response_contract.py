@@ -24,10 +24,14 @@ _PACKAGES = Path(__file__).resolve().parents[2]
 _DECLARATION: dict[str, Any] = json.loads((_PACKAGES / "wire-fixtures" / "extract_response.json").read_text())
 _KINDS = tuple(_DECLARATION["rows"])
 _ROW_ASPECTS = ("fields", "required", "integer_arrays")
+_DOCUMENT_ROW_ASPECTS = (*_ROW_ASPECTS, "boxes")
 
 
 def _declared(part: str, aspect: str) -> list[str]:
-    return _DECLARATION[aspect] if part == "result" else _DECLARATION["rows"][part][aspect]
+    if part == "result":
+        return _DECLARATION[aspect]
+    # Every integer-array field of a row must have the declared box shape.
+    return _DECLARATION["rows"][part]["integer_arrays" if aspect == "boxes" else aspect]
 
 
 def _resolve(schema: dict[str, Any], schemas: dict[str, Any]) -> dict[str, Any]:
@@ -47,17 +51,29 @@ def _types(schema: dict[str, Any]) -> set[str]:
     return {declared} if isinstance(declared, str) else set(declared)
 
 
+def _is_box(array: dict[str, Any], schemas: dict[str, Any]) -> bool:
+    """An array of exactly the declared number of items in the declared integer format."""
+    box = _DECLARATION["box"]
+    items = _resolve(array["items"], schemas)
+    return (
+        array.get("minItems") == box["items"]
+        and array.get("maxItems") == box["items"]
+        and items.get("format") == box["format"]
+    )
+
+
 def _object_surface(schema: dict[str, Any], schemas: dict[str, Any]) -> dict[str, list[str]]:
-    properties = schema.get("properties", {})
+    properties = {name: _resolve(prop, schemas) for name, prop in schema.get("properties", {}).items()}
+    integer_arrays = [
+        name
+        for name, prop in properties.items()
+        if "array" in _types(prop) and "integer" in _types(_resolve(prop["items"], schemas))
+    ]
     return {
         "fields": list(properties),
         "required": schema.get("required", []),
-        "integer_arrays": [
-            name
-            for name, prop in properties.items()
-            if "array" in _types(_resolve(prop, schemas))
-            and "integer" in _types(_resolve(_resolve(prop, schemas)["items"], schemas))
-        ],
+        "integer_arrays": integer_arrays,
+        "boxes": [name for name in integer_arrays if _is_box(properties[name], schemas)],
     }
 
 
@@ -73,7 +89,7 @@ def _document(package: str) -> dict[str, dict[str, list[str]]]:
             rows = _resolve(result["properties"][kind], schemas)
             surface[kind] = _object_surface(_resolve(rows["items"], schemas), schemas)
         else:
-            surface[kind] = {"fields": [], "required": [], "integer_arrays": []}
+            surface[kind] = {"fields": [], "required": [], "integer_arrays": [], "boxes": []}
     return surface
 
 
@@ -110,7 +126,7 @@ _READERS: dict[str, Callable[[], dict[str, dict[str, list[str]]]]] = {
 
 def _cases() -> list[Any]:
     aspects = [("result", "fields"), ("result", "required")] + [
-        (kind, aspect) for kind in _KINDS for aspect in _ROW_ASPECTS
+        (kind, aspect) for kind in _KINDS for aspect in _DOCUMENT_ROW_ASPECTS
     ]
     return [
         pytest.param(surface, part, aspect, id=f"{surface}-{part}-{aspect}")
@@ -133,6 +149,6 @@ def test_every_surface_is_checked() -> None:
     ids = {case.id for case in _cases()}
     for surface in ("server document", "gateway document"):
         assert {f"{surface}-result-fields", f"{surface}-result-required"} <= ids
-        assert {f"{surface}-{kind}-{aspect}" for kind in _KINDS for aspect in _ROW_ASPECTS} <= ids
+        assert {f"{surface}-{kind}-{aspect}" for kind in _KINDS for aspect in _DOCUMENT_ROW_ASPECTS} <= ids
     assert {f"runtime-{kind}-{aspect}" for kind in _KINDS for aspect in ("fields", "integer_arrays")} <= ids
     assert {f"Python SDK-{kind}-required" for kind in _KINDS} <= ids

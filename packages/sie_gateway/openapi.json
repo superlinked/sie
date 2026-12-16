@@ -1990,9 +1990,11 @@
           "bbox": {
             "description": "Bounding box `[x, y, w, h]` in pixels.",
             "items": {
-              "format": "int64",
+              "format": "int32",
               "type": "integer"
             },
+            "maxItems": 4,
+            "minItems": 4,
             "type": "array"
           },
           "label": {
@@ -2187,9 +2189,11 @@
           "bbox": {
             "description": "Bounding box `[x, y, w, h]` in pixels for image regions.",
             "items": {
-              "format": "int64",
+              "format": "int32",
               "type": "integer"
             },
+            "maxItems": 4,
+            "minItems": 4,
             "type": [
               "array",
               "null"

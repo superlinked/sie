@@ -10,11 +10,14 @@
     "runtime fields and integer arrays, both openapi.json documents and the",
     "Python SDK's required row keys against this file. The runtime TypedDicts",
     "ExtractResult and Entity are total=False, so required keys are not read",
-    "from the runtime."
+    "from the runtime.",
+    "`box` is the shape of every integer-array field, a pixel [x, y, w, h]:",
+    "exactly four int32 items. Both openapi.json documents declare it."
   ],
   "path": "/v1/extract/{model}",
   "fields": ["id", "entities", "relations", "classifications", "objects", "data", "error"],
   "required": ["id"],
+  "box": {"items": 4, "format": "int32"},
   "rows": {
     "entities": {
       "fields": ["text", "label", "score", "start", "end", "bbox"],

@@ -2237,9 +2237,12 @@
           },
           "bbox": {
             "items": {
-              "type": "integer"
+              "type": "integer",
+              "format": "int32"
             },
             "type": "array",
+            "maxItems": 4,
+            "minItems": 4,
             "title": "Bbox",
             "description": "Bounding box [x, y, w, h] in pixels"
           }
@@ -2396,9 +2399,12 @@
             "anyOf": [
               {
                 "items": {
-                  "type": "integer"
+                  "type": "integer",
+                  "format": "int32"
                 },
-                "type": "array"
+                "type": "array",
+                "maxItems": 4,
+                "minItems": 4
               },
               {
                 "type": "null"
