@@ -3876,7 +3876,11 @@ class SIEClient:
         response_data = parse_terminal_msgpack_object(response, owner="extract")
 
         # Parse results
-        results = parse_extract_results(response_data["items"])
+        results = parse_extract_results(
+            response_data.get("items"),
+            request=parse_request_metadata(response.headers),
+            status_code=response.status_code,
+        )
         response_model = response_data.get("model")
         if isinstance(response_model, str) and response_model:
             for result in results:

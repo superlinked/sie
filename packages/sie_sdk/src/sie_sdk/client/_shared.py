@@ -957,6 +957,14 @@ PROVISIONING_ERROR_CODE = "PROVISIONING"  # Gateway scale-from-zero / worker pro
 SIE_ERROR_CODE_HEADER = "X-SIE-Error-Code"
 _MALFORMED_EXTRACT_ERROR_CODE = "INTERNAL_ERROR"
 _MALFORMED_EXTRACT_ERROR_MESSAGE = "Malformed extraction item error"
+# Required keys of each extract result row, as the server and gateway
+# OpenAPI schemas and the DetectedObject response type declare them.
+_EXTRACT_REQUIRED_KEYS = {
+    "entities": ("entity", ("text", "label", "score")),
+    "relations": ("relation", ("head", "tail", "relation", "score")),
+    "classifications": ("classification", ("label", "score")),
+    "objects": ("object", ("label", "score", "bbox")),
+}
 
 # Terminal load failure (non-retryable). Server returns this with HTTP 502
 # and *no* Retry-After header so the SDK can short-circuit immediately
@@ -2952,11 +2960,42 @@ def parse_score_result(data: dict[str, Any]) -> ScoreResult:
     return result
 
 
-def parse_extract_results(items: list[dict[str, Any]]) -> list[ExtractResult]:
-    """Parse extract response items into ExtractResult TypedDicts."""
+def _check_extract_rows(item: Mapping[str, Any], request: RequestMetadata | None, status_code: int | None) -> None:
+    """Raise RequestError when an item's result rows lack a required key.
+
+    Only containers and key presence are checked; values pass through.
+    """
+    for kind, (singular, required) in _EXTRACT_REQUIRED_KEYS.items():
+        rows = item.get(kind, [])
+        if not isinstance(rows, list) or not all(isinstance(row, Mapping) for row in rows):
+            msg = f"Malformed extract response: {kind} is not a list of objects"
+            raise RequestError(msg, status_code=status_code, request=request)
+        for row in rows:
+            for key in required:
+                if key not in row:
+                    msg = f"Malformed extract response: {singular} {key} is missing"
+                    raise RequestError(msg, status_code=status_code, request=request)
+
+
+def parse_extract_results(
+    items: Any, *, request: RequestMetadata | None = None, status_code: int | None = None
+) -> list[ExtractResult]:
+    """Parse extract response items into ExtractResult TypedDicts.
+
+    Raises:
+        RequestError: ``items`` is not a list of objects, or a result row is
+            not an object or lacks a required key. The error carries the
+            given ``request`` metadata and ``status_code``.
+    """
+    malformed_items = "Malformed extract response: items is not a list of objects"
+    if not isinstance(items, list):
+        raise RequestError(malformed_items, status_code=status_code, request=request)
     results: list[ExtractResult] = []
 
     for item in items:
+        if not isinstance(item, Mapping):
+            raise RequestError(malformed_items, status_code=status_code, request=request)
+        _check_extract_rows(item, request, status_code)
         result: ExtractResult = {
             "entities": [
                 EntityResult(

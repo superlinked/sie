@@ -11,6 +11,8 @@ import json
 from pathlib import Path
 from typing import get_args, get_type_hints
 
+import pytest
+from sie_sdk import RequestError
 from sie_sdk.client._shared import (
     FALLBACK_ERROR_HEADER,
     FALLBACK_ERROR_PATTERN,
@@ -139,6 +141,73 @@ def test_extract_parser_preserves_malformed_item_failures() -> None:
         {"code": "INTERNAL_ERROR", "message": "Malformed extraction item error"},
         {"code": "INTERNAL_ERROR", "message": "Malformed extraction item error"},
     ]
+
+
+_EXTRACT_ROWS = {
+    "entities": ("entity", {"text": "Apple", "label": "org", "score": 0.9}),
+    "relations": ("relation", {"head": "Apple", "tail": "Jobs", "relation": "founded_by", "score": 0.8}),
+    "classifications": ("classification", {"label": "tech", "score": 0.7}),
+    "objects": ("object", {"label": "cat", "score": 0.6, "bbox": [1, 2, 3, 4]}),
+}
+
+
+def _assert_malformed_extract(items: object, message: str) -> None:
+    with pytest.raises(RequestError) as caught:
+        parse_extract_results(items)
+    assert str(caught.value) == f"Malformed extract response: {message}"
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    ("kind", "key"),
+    [(kind, key) for kind, (_, row) in _EXTRACT_ROWS.items() for key in row],
+)
+def test_extract_parser_rejects_rows_missing_a_required_field(kind: str, key: str) -> None:
+    singular, row = _EXTRACT_ROWS[kind]
+    _assert_malformed_extract(
+        [{"id": "a", kind: [{k: v for k, v in row.items() if k != key}]}], f"{singular} {key} is missing"
+    )
+
+
+@pytest.mark.parametrize("kind", list(_EXTRACT_ROWS))
+@pytest.mark.parametrize("rows", [None, {}, "rows", [1], [None], [["text"]]])
+def test_extract_parser_rejects_rows_that_are_not_a_list_of_objects(kind: str, rows: object) -> None:
+    _assert_malformed_extract([{"id": "a", kind: rows}], f"{kind} is not a list of objects")
+
+
+@pytest.mark.parametrize("items", [None, {}, "items", [1], [None], [["entities"]]])
+def test_extract_parser_rejects_items_that_are_not_a_list_of_objects(items: object) -> None:
+    _assert_malformed_extract(items, "items is not a list of objects")
+
+
+@pytest.mark.parametrize(
+    "items",
+    [None, [{"entities": None}], [{"entities": [{"text": "Apple", "label": "org"}]}]],
+)
+def test_extract_parser_errors_carry_request_metadata_and_status(items: object) -> None:
+    request: RequestMetadata = {"id": "req-1"}
+    with pytest.raises(RequestError) as caught:
+        parse_extract_results(items, request=request, status_code=200)
+    assert caught.value.request == request
+    assert caught.value.status_code == 200
+
+
+def test_extract_parser_passes_required_values_through_unchecked() -> None:
+    [result] = parse_extract_results(
+        [
+            {
+                "entities": [{"text": 1, "label": None, "score": "0.9"}],
+                "relations": [{"head": 1, "tail": 2, "relation": 3, "score": True}],
+                "classifications": [{"label": 1, "score": None}],
+                "objects": [{"label": 1, "score": "high", "bbox": "box"}],
+            }
+        ]
+    )
+    assert result["entities"][0]["score"] == "0.9"
+    assert result["relations"][0]["score"] is True
+    assert result["classifications"][0]["score"] is None
+    assert result["objects"][0]["bbox"] == "box"
 
 
 def test_serving_disclosure_matches_golden_fixture() -> None:

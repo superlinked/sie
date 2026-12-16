@@ -1099,6 +1099,19 @@ class TestFormatOutput:
         assert results[1]["entities"] == []
         assert results[1]["classifications"][0]["label"] == "finance"
 
+    def test_format_output_defaults_missing_scores_like_http_response(self) -> None:
+        """Unscored entities, relations and objects get the 1.0 the HTTP response uses."""
+        output = ExtractOutput(
+            entities=[[{"text": "Ada", "label": "person"}, Entity(text="Bob", label="person", score=0.25)]],
+            relations=[[{"head": "Ada", "tail": "Bob", "relation": "knows"}]],
+            objects=[[{"label": "cat", "bbox": [1, 2, 3, 4]}]],
+        )
+        [item] = ExtractHandler.format_output(output)
+        assert [entity["score"] for entity in item["entities"]] == [1.0, 0.25]
+        assert item["relations"][0]["score"] == 1.0
+        assert item["objects"][0]["score"] == 1.0
+        assert "score" not in output.entities[0][0]
+
     def test_format_output_data_none_produces_empty_dict(self) -> None:
         """When data is None, format_output emits an empty dict per item."""
         output = ExtractOutput(entities=[[]], data=None)

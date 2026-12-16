@@ -7,6 +7,10 @@ import pytest
 from sie_sdk import RequestError, ServerError, SIEClient, SIEConnectionError
 from sie_sdk.types import ModelCapabilities
 
+# A body usage block that malformed-extract errors must not read: like other
+# malformed terminal bodies, they carry header metadata only.
+_BODY_USAGE = {"credits_charged": 9, "rate_book_version": "book-from-body", "pages": 4}
+
 
 class TestSIEClientInit:
     """Tests for SIEClient initialization."""
@@ -1008,6 +1012,34 @@ class TestExtract:
             assert isinstance(results, list)
             assert len(results) == 2
             assert all("request" not in result for result in results)
+            client.close()
+
+    @pytest.mark.parametrize(
+        ("body", "message"),
+        [
+            ({"model": "gliner"}, "items is not a list of objects"),
+            (
+                {"model": "gliner", "items": [{"entities": [{"text": "Apple", "label": "org"}]}]},
+                "entity score is missing",
+            ),
+        ],
+    )
+    def test_extract_rejects_malformed_response(self, body: dict, message: str) -> None:
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.headers = {"X-SIE-Request-ID": "req-bad-extract", "X-SIE-Credits-Debited": "3"}
+        mock_response.content = msgpack.packb({**body, "usage": _BODY_USAGE}, use_bin_type=True)
+
+        with patch("sie_sdk.client.sync.httpx.Client") as mock_client:
+            mock_client.return_value.post.return_value = mock_response
+            client = SIEClient("http://localhost:8080")
+            with pytest.raises(RequestError) as caught:
+                client.extract("gliner", {"text": "Apple info"}, labels=["org"])
+            assert str(caught.value) == f"Malformed extract response: {message}"
+            assert caught.value.request == {"id": "req-bad-extract", "credits_debited": 3}
+            assert caught.value.status_code == 200
+            assert caught.value.__cause__ is None
+            assert caught.value.__context__ is None
             client.close()
 
     def test_extract_with_labels(self) -> None:
