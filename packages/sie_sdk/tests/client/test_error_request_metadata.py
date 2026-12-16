@@ -6,7 +6,13 @@ from unittest.mock import MagicMock
 
 import httpx
 import pytest
-from sie_sdk.client._shared import REQUEST_USAGE_HEADERS, get_retry_after, handle_error, parse_request_metadata
+from sie_sdk.client._shared import (
+    CREDITS_DEBITED_HEADER,
+    REQUEST_USAGE_HEADERS,
+    get_retry_after,
+    handle_error,
+    parse_request_metadata,
+)
 from sie_sdk.client.errors import (
     AccountStateUnavailableError,
     LoraLoadingError,
@@ -53,6 +59,22 @@ def test_native_content_meter_keeps_header_authority(header: str) -> None:
     assert parse_request_metadata({"x-sie-units-content-input-tokens": header}, body) == (
         {"usage": {"content_input_tokens": int(header)}} if header in {"7", "0"} else None
     )
+
+
+# int() refuses a decimal string of more than 4300 digits. The largest meter
+# value has 20, so a longer header is omitted like any other malformed one.
+@pytest.mark.parametrize("header", [*REQUEST_USAGE_HEADERS.values(), CREDITS_DEBITED_HEADER])
+@pytest.mark.parametrize("value", ["1" * 5000, "1" * 21])
+def test_meter_header_longer_than_the_largest_meter_is_omitted(header: str, value: str) -> None:
+    assert parse_request_metadata({"X-SIE-Request-ID": "req", header: value}) == {"id": "req"}
+
+
+def test_meter_header_with_the_largest_meter_value_is_kept() -> None:
+    largest = 2**64 - 1
+    assert parse_request_metadata({"X-SIE-Units-Input-Tokens": str(largest), CREDITS_DEBITED_HEADER: str(largest)}) == {
+        "usage": {"input_tokens": largest},
+        "credits_debited": largest,
+    }
 
 
 def _error_response(status_code: int, headers: dict[str, str]) -> MagicMock:

@@ -107,6 +107,28 @@ def _ok_envelope() -> dict:
     }
 
 
+# A meter header too long for int(), which refuses more than 4300 digits, is
+# left out of the request metadata. The reply or error keeps the other fields.
+_OVER_LONG_METER_HEADERS = {
+    "content-type": "application/json",
+    "X-SIE-Request-ID": "req-over-long-meter",
+    "X-SIE-Units-Input-Tokens": "1" * 5000,
+    "X-SIE-Units-Output-Tokens": "3",
+    "X-SIE-Credits-Debited": "1" * 5000,
+}
+_OVER_LONG_METER_REQUEST = {"id": "req-over-long-meter", "usage": {"output_tokens": 3}}
+_TIMEOUT_BODY = {"error": {"code": "GATEWAY_TIMEOUT", "message": "timeout"}}
+
+
+def _sync_reply(status: int, body: dict, headers: dict[str, str]) -> MagicMock:
+    response = MagicMock()
+    response.status_code = status
+    response.headers = headers
+    response.content = json.dumps(body).encode("utf-8")
+    response.json.return_value = body
+    return response
+
+
 def _aio_resp(status: int, body: object, headers: dict | None = None) -> object:
     return _AioResponse(status, json.dumps(body).encode("utf-8"), headers or {"content-type": "application/json"})
 
@@ -609,6 +631,20 @@ class TestSyncGenerate:
             }
             client.close()
 
+    def test_generate_reply_omits_an_over_long_meter_header(self) -> None:
+        with patch("sie_sdk.client.sync.httpx.Client") as mock_client:
+            mock_client.return_value.post.return_value = _sync_reply(200, _ok_envelope(), _OVER_LONG_METER_HEADERS)
+            with SIEClient("http://localhost:8080") as client:
+                result = client.generate("m", prompt="hi", max_new_tokens=4)
+        assert result["request"] == _OVER_LONG_METER_REQUEST
+
+    def test_generate_error_omits_an_over_long_meter_header(self) -> None:
+        with patch("sie_sdk.client.sync.httpx.Client") as mock_client:
+            mock_client.return_value.post.return_value = _sync_reply(504, _TIMEOUT_BODY, _OVER_LONG_METER_HEADERS)
+            with SIEClient("http://localhost:8080") as client, pytest.raises(ServerError) as excinfo:
+                client.generate("m", prompt="hi", max_new_tokens=4)
+        assert excinfo.value.request == _OVER_LONG_METER_REQUEST
+
     def test_generate_still_retries_503_provisioning(self) -> None:
         # 503 PROVISIONING is pre-execution (no capacity yet, nothing
         # generated), so it is safe to retry under wait_for_capacity even on
@@ -961,6 +997,31 @@ class TestAsyncGenerate:
             "usage": {"output_tokens": 5},
             "credits_debited": 13,
         }
+
+    @pytest.mark.asyncio
+    async def test_generate_reply_omits_an_over_long_meter_header(self) -> None:
+        client = SIEAsyncClient("http://localhost:8080")
+        reply = AsyncMock(return_value=_aio_resp(200, _ok_envelope(), _OVER_LONG_METER_HEADERS))
+        with patch.object(client, "_ensure_session") as ensure:
+            ensure.return_value.post = _make_session_post(reply)
+            try:
+                result = await client.generate("m", prompt="hi", max_new_tokens=4)
+            finally:
+                await client.close()
+        assert result["request"] == _OVER_LONG_METER_REQUEST
+
+    @pytest.mark.asyncio
+    async def test_generate_error_omits_an_over_long_meter_header(self) -> None:
+        client = SIEAsyncClient("http://localhost:8080")
+        reply = AsyncMock(return_value=_aio_resp(504, _TIMEOUT_BODY, _OVER_LONG_METER_HEADERS))
+        with patch.object(client, "_ensure_session") as ensure:
+            ensure.return_value.post = _make_session_post(reply)
+            try:
+                with pytest.raises(ServerError) as excinfo:
+                    await client.generate("m", prompt="hi", max_new_tokens=4)
+            finally:
+                await client.close()
+        assert excinfo.value.request == _OVER_LONG_METER_REQUEST
 
     @pytest.mark.asyncio
     async def test_generate_still_retries_503_model_loading(self) -> None:
