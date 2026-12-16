@@ -405,6 +405,22 @@ def test_an_error_in_place_of_the_answer_is_named_without_repeating_it(stream: b
     assert str(raised.value) == "upstream sent an error instead of a chat answer"
 
 
+@pytest.mark.parametrize(
+    ("code", "sent"),
+    [
+        ("503", "error 503"),
+        ("0503", "error 503"),
+        ("5" * 5000, "an error"),
+        ("0" * 5000, "an error"),
+    ],
+)
+def test_an_error_code_string_names_a_status_only_when_it_is_one(code: str, sent: str) -> None:
+    error = {"error": {"code": code, "message": "secret provider detail"}}
+    with pytest.raises(RemoteUpstreamError) as raised:
+        ChatStreamParser("model").completion(json.dumps(error).encode())
+    assert str(raised.value) == f"upstream sent {sent} instead of a chat answer"
+
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("reasoning_field", ["reasoning_content", "reasoning"])
 def test_discarded_reasoning_cannot_leak_through_logprobs(stream: bool, reasoning_field: str) -> None:
