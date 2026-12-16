@@ -25,8 +25,8 @@ _RANKED_ENVELOPE = {
 }
 
 # Envelope for three inputs where only item_id "1" is usable; the rest are
-# malformed and must be skipped without crashing so their inputs keep the 0.0
-# default. The float 1.5 and bool True come AFTER the valid "1": if int()
+# malformed and must be skipped without crashing, leaving their inputs
+# unscored. The float 1.5 and bool True come AFTER the valid "1": if int()
 # accepted them (int(1.5) == 1, int(True) == 1) they would overwrite position 1.
 _MALFORMED_ENVELOPE = {
     "model": "test-reranker",
@@ -94,10 +94,43 @@ class TestSIERanker:
 
         ranked = ranker.run(query="query", documents=documents)["documents"]
 
-        assert len(ranked) == 3
-        by_content = {d.content: d.meta["score"] for d in ranked}
-        assert by_content == {"doc-1": 0.8, "doc-0": 0.0, "doc-2": 0.0}
-        assert ranked[0].content == "doc-1"
+        assert [(d.content, d.meta["score"]) for d in ranked] == [("doc-1", 0.8), ("doc-0", None), ("doc-2", None)]
+
+    def test_run_ranks_an_unscored_document_last_without_a_score(self, mock_sie_client: object) -> None:
+        """An unscored document ranks below negative scores and carries no score, not a stale one."""
+        documents = [Document(content=f"doc-{i}", meta={"score": 0.99}) for i in range(3)]
+        mock_sie_client.score.side_effect = None
+        mock_sie_client.score.return_value = {
+            "model": "test-reranker",
+            "scores": [
+                {"item_id": "2", "score": -0.5, "rank": 0},
+                {"item_id": "0", "score": -2.0, "rank": 1},
+            ],
+        }
+        ranker = SIERanker(model="test-reranker")
+        ranker._client = mock_sie_client
+
+        ranked = ranker.run(query="query", documents=documents)["documents"]
+
+        assert [(d.content, d.meta["score"]) for d in ranked] == [("doc-2", -0.5), ("doc-0", -2.0), ("doc-1", None)]
+
+    def test_run_top_k_cuts_unscored_documents_first(self, mock_sie_client: object) -> None:
+        """``top_k`` keeps the scored documents ahead of an unscored one."""
+        documents = [Document(content=f"doc-{i}") for i in range(3)]
+        mock_sie_client.score.side_effect = None
+        mock_sie_client.score.return_value = {
+            "model": "test-reranker",
+            "scores": [
+                {"item_id": "2", "score": -0.5, "rank": 0},
+                {"item_id": "0", "score": -2.0, "rank": 1},
+            ],
+        }
+        ranker = SIERanker(model="test-reranker")
+        ranker._client = mock_sie_client
+
+        ranked = ranker.run(query="query", documents=documents, top_k=2)["documents"]
+
+        assert [d.content for d in ranked] == ["doc-2", "doc-0"]
 
     def test_run_ranks_through_sie_client(self, score_stub_server: Any) -> None:
         """Scores returned by a real ``SIEClient.score()`` call rank the matching document first."""
@@ -209,7 +242,13 @@ class TestSIERanker:
 def test_an_entry_whose_score_is_not_a_finite_number_is_skipped(score: object) -> None:
     results = {"scores": [{"item_id": "0", "score": score}, {"item_id": "1", "score": 0.8}]}
 
-    assert _scores_by_index(results, 2) == [0.0, 0.8]
+    assert _scores_by_index(results, 2) == [None, 0.8]
+
+
+def test_an_entry_without_a_score_leaves_its_input_unscored() -> None:
+    results = {"scores": [{"item_id": "0"}, {"item_id": "1", "score": 0.8}]}
+
+    assert _scores_by_index(results, 2) == [None, 0.8]
 
 
 @pytest.mark.parametrize("score", [1, np.int64(1), np.float16(1), np.float32(1)])

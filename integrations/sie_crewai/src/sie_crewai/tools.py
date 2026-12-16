@@ -43,14 +43,14 @@ def _score(value: Any, kind: str) -> float:
     return score
 
 
-def _scores_by_index(results: Mapping[str, Any], count: int) -> list[float]:
+def _scores_by_index(results: Mapping[str, Any], count: int) -> list[float | None]:
     """Map ScoreResult entries back to input positions by item_id.
 
     Each input is sent with ``id=str(position)``, which the server echoes as
     the entry's ``item_id``. Only an exact echo of a sent id is used: an entry
     whose ``item_id`` is missing, not a string, or not a sent id, or whose
-    ``score`` is not a finite number, is skipped (that document keeps its 0.0
-    default), so a malformed entry can neither crash the rerank nor mis-assign
+    ``score`` is not a finite number, is skipped (that document stays
+    unscored), so a malformed entry can neither crash the rerank nor mis-assign
     a score to the wrong document.
 
     Args:
@@ -58,13 +58,13 @@ def _scores_by_index(results: Mapping[str, Any], count: int) -> list[float]:
         count: Number of input documents.
 
     Returns:
-        Scores indexed by input position (0.0 for any unscored/invalid item).
+        Scores indexed by input position (``None`` for any unscored/invalid item).
     """
     positions = {str(index): index for index in range(count)}
-    scores = [0.0] * count
+    scores: list[float | None] = [None] * count
     for entry in results.get("scores", []):
         item_id = entry.get("item_id")
-        score = _finite_score(entry.get("score", 0.0))
+        score = _finite_score(entry.get("score"))
         if isinstance(item_id, str) and item_id in positions and score is not None:
             scores[positions[item_id]] = score
     return scores
@@ -168,8 +168,9 @@ class SIERerankerTool(BaseTool):
         # Build scored documents
         scored = [(score_by_index[idx], doc) for idx, doc in enumerate(documents)]
 
-        # Sort by score descending
-        scored.sort(key=lambda x: x[0], reverse=True)
+        # Sort by score descending. A document the reply left unscored ranks
+        # after every scored one, in input order, and shows no score.
+        scored.sort(key=lambda x: (x[0] is not None, x[0] or 0.0), reverse=True)
 
         # Apply top_k
         if top_k is not None:
@@ -181,7 +182,8 @@ class SIERerankerTool(BaseTool):
         for i, (score, doc) in enumerate(scored, 1):
             # Truncate long documents for readability
             doc_preview = doc[:max_preview_len] + "..." if len(doc) > max_preview_len else doc
-            lines.append(f"{i}. [Score: {score:.4f}] {doc_preview}")
+            shown = "n/a" if score is None else f"{score:.4f}"
+            lines.append(f"{i}. [Score: {shown}] {doc_preview}")
 
         return "\n".join(lines)
 

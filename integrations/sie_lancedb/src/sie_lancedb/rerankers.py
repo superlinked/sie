@@ -36,14 +36,14 @@ def _finite_score(value: Any) -> float | None:
     return None
 
 
-def _scores_by_index(results: Mapping[str, Any], count: int) -> list[float]:
+def _scores_by_index(results: Mapping[str, Any], count: int) -> list[float | None]:
     """Map ScoreResult entries back to input positions by item_id.
 
     Each input is sent with ``id=str(position)``, which the server echoes as
     the entry's ``item_id``. Only an exact echo of a sent id is used: an entry
     whose ``item_id`` is missing, not a string, or not a sent id, or whose
-    ``score`` is not a finite float32, is skipped (that row keeps its 0.0
-    default), so a malformed entry can neither crash the rerank nor mis-assign
+    ``score`` is not a finite float32, is skipped (that row stays
+    unscored), so a malformed entry can neither crash the rerank nor mis-assign
     a score to the wrong row.
 
     Args:
@@ -51,13 +51,13 @@ def _scores_by_index(results: Mapping[str, Any], count: int) -> list[float]:
         count: Number of input rows.
 
     Returns:
-        Scores indexed by input position (0.0 for any unscored/invalid row).
+        Scores indexed by input position (``None`` for any unscored/invalid row).
     """
     positions = {str(index): index for index in range(count)}
-    scores = [0.0] * count
+    scores: list[float | None] = [None] * count
     for entry in results.get("scores", []):
         item_id = entry.get("item_id")
-        score = _finite_score(entry.get("score", 0.0))
+        score = _finite_score(entry.get("score"))
         if isinstance(item_id, str) and item_id in positions and score is not None:
             scores[positions[item_id]] = score
     return scores
@@ -201,7 +201,8 @@ class SIEReranker(Reranker):
 
         scores = _scores_by_index(results, len(texts))
 
-        # Add _relevance_score column and sort
+        # Add _relevance_score column and sort. A row the reply left unscored
+        # gets a null score, which the descending sort places last.
         table = table.append_column(
             "_relevance_score",
             pa.array(scores, type=pa.float32()),

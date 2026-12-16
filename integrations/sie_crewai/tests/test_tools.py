@@ -91,7 +91,7 @@ class TestSIERerankerTool:
         assert all(doc in result for doc in documents)
 
     def test_rerank_skips_malformed_item_id(self, mock_sie_client: object) -> None:
-        """Malformed item_ids are skipped (no crash, no misassignment)."""
+        """Malformed item_ids are skipped (no crash, no misassignment, no invented score)."""
         documents = ["alpha", "bravo", "charlie"]
         # Only item_id "1" (bravo) is usable; the rest are malformed. The float
         # 1.5 and bool True come after the valid "1": if int() accepted them
@@ -114,12 +114,34 @@ class TestSIERerankerTool:
 
         result = reranker._run(query="query", documents=documents)
 
-        # All three documents represented, none dropped or duplicated.
-        assert result.count("[Score:") == 3
-        assert "[Score: 0.8000] bravo" in result
-        # bravo (the only scored doc) ranks first.
-        assert result.index("bravo") < result.index("alpha")
-        assert result.index("bravo") < result.index("charlie")
+        # All three documents represented, none dropped or duplicated; the
+        # unscored ones follow bravo in input order, with no score shown.
+        assert result.splitlines()[1:] == [
+            "1. [Score: 0.8000] bravo",
+            "2. [Score: n/a] alpha",
+            "3. [Score: n/a] charlie",
+        ]
+
+    def test_rerank_ranks_an_unscored_document_last_without_a_score(self, mock_sie_client: object) -> None:
+        """An unscored document ranks below negative scores and shows no score."""
+        mock_sie_client.score.side_effect = None
+        mock_sie_client.score.return_value = {
+            "model": "test-reranker",
+            "scores": [
+                {"item_id": "2", "score": -0.5, "rank": 0},
+                {"item_id": "0", "score": -2.0, "rank": 1},
+            ],
+        }
+        reranker = SIERerankerTool(model="test-reranker")
+        reranker._client = mock_sie_client
+
+        result = reranker._run(query="query", documents=["alpha", "bravo", "charlie"])
+
+        assert result.splitlines()[1:] == [
+            "1. [Score: -0.5000] charlie",
+            "2. [Score: -2.0000] alpha",
+            "3. [Score: n/a] bravo",
+        ]
 
     def test_rerank_ranks_through_sie_client(self, score_stub_server: Any) -> None:
         """Scores returned by a real ``SIEClient.score()`` call rank the matching document first."""
@@ -352,7 +374,13 @@ def test_extractor_tool_raises_on_item_error(
 def test_an_entry_whose_score_is_not_a_finite_number_is_skipped(score: object) -> None:
     results = {"scores": [{"item_id": "0", "score": score}, {"item_id": "1", "score": 0.8}]}
 
-    assert _scores_by_index(results, 2) == [0.0, 0.8]
+    assert _scores_by_index(results, 2) == [None, 0.8]
+
+
+def test_an_entry_without_a_score_leaves_its_input_unscored() -> None:
+    results = {"scores": [{"item_id": "0"}, {"item_id": "1", "score": 0.8}]}
+
+    assert _scores_by_index(results, 2) == [None, 0.8]
 
 
 @pytest.mark.parametrize("score", [1, np.int64(1), np.float16(1), np.float32(1)])

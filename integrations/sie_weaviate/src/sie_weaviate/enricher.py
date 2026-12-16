@@ -463,14 +463,14 @@ class SIEDocumentEnricher:
         """Add top classification as a property.
 
         Sets ``classification`` to the highest-scoring label and
-        ``classification_score`` to its confidence.
+        ``classification_score`` to its confidence. A label without a score
+        never wins; when no label is scored, neither property is set.
         """
-        if not classifications:
+        scored = [(score, c) for c in classifications if (score := _classification_score(c)) is not None]
+        if not scored:
             return
-        scored = [(_classification_score(c), c) for c in classifications]
-        score, best = max(scored, key=lambda pair: pair[0] or 0)
+        score, best = max(scored, key=lambda pair: pair[0])
         label = best.get("label") if isinstance(best, dict) else getattr(best, "label", None)
         if label:
             properties["classification"] = label
-        if score is not None:
-            properties["classification_score"] = score
+        properties["classification_score"] = score
