@@ -1182,6 +1182,9 @@ REQUEST_USAGE_HEADERS = {
 }
 _MAX_REQUEST_ID_LENGTH = 256
 _MAX_METER_VALUE = (1 << 64) - 1
+# int() refuses a decimal string of more than 4300 digits, so a meter header is
+# length-checked first. No longer value can be in range.
+_MAX_METER_DIGITS = len(str(_MAX_METER_VALUE))
 
 
 def get_sdk_version() -> str:
@@ -1520,6 +1523,7 @@ def _parse_nonnegative_meter_header(headers: Any, name: str) -> int | None:
     value = _header_value(headers, name)
     if (
         not isinstance(value, str)
+        or len(value) > _MAX_METER_DIGITS
         or not value.isascii()
         or not value.isdigit()
         or (len(value) > 1 and value.startswith("0"))
