@@ -1,6 +1,6 @@
 [project]
 name = "sie-mcp"
-version = "0.12.0"
+version = "0.13.0"
 description = "SIE MCP edge - hosted MCP server exposing SIE document jobs"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
