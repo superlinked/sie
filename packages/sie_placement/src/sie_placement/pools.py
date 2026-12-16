@@ -77,7 +77,17 @@ def _verification(base_url: str) -> ssl.SSLContext:
     return context
 
 
+def _sendable_token(token: str) -> bool:
+    """Whether ``token`` can be a header value: ASCII, no control character, and no edge space or tab."""
+    has_control = any((char < " " and char != "\t") or char == "\x7f" for char in token)
+    return token.isascii() and not has_control and token == token.strip(" \t")
+
+
 def _client(base_url: str, api_key: str | None) -> tuple[SIEClient, _Replies, str | None]:
+    # The token becomes a header value. One a transport cannot send would be
+    # quoted in its error, so it is refused first, with nothing of it shown.
+    if api_key is not None and not _sendable_token(api_key):
+        raise ValueError("a gateway token holds a character that an HTTP header cannot carry")
     replies = _Replies()
     verify = _verification(base_url)
     try:
@@ -93,9 +103,6 @@ def _client(base_url: str, api_key: str | None) -> tuple[SIEClient, _Replies, st
         raise ValueError("the gateway URL is not a valid URL") from None
     try:
         client = SIEClient(base_url, api_key=api_key, timeout_s=TIMEOUT_S, http_client=http_client)
-    except UnicodeError:
-        http_client.close()
-        raise ValueError("a gateway token holds a character that an HTTP header cannot carry") from None
     except BaseException:
         http_client.close()
         raise

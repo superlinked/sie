@@ -7,6 +7,7 @@ import ssl
 import sys
 import threading
 import time
+import traceback
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -497,7 +498,9 @@ def test_an_sdk_client_token_that_a_header_cannot_carry_is_refused(
 
 
 def test_a_client_token_a_header_cannot_carry_is_refused_before_any_request(gateway):
-    with pytest.raises(ValueError, match="api_key contains a control character") as raised:
+    with pytest.raises(
+        ValueError, match=r"^a gateway token holds a character that an HTTP header cannot carry$"
+    ) as raised:
         pools.connect(gateway.url, TWO_LINE_SECRET)
     for part in (TWO_LINE_SECRET, *TWO_LINE_SECRET.split("\n")):
         assert part not in str(raised.value)
@@ -560,9 +563,18 @@ def test_a_gateway_url_httpx_cannot_parse_is_refused_without_echoing_it():
         pools.connect(f"http://user:{PASSWORD}@sie-gateway:notaport", READ_TOKEN)
 
 
-def test_a_token_an_http_header_cannot_encode_is_refused_without_echoing_it(gateway):
-    with pytest.raises(ValueError, match=r"^a gateway token holds a character that an HTTP header cannot carry$"):
-        pools.connect(gateway.url, "caf\u00e9-secret")
+# The token becomes a header value. One a transport cannot send is refused
+# in the applier's own words, with nothing of it in the error or its chain.
+@pytest.mark.parametrize("token", ["caf\u00e9-secret", "tok-secret\r\nX-Injected: 1", "tok-secret ", "tok-secret\t"])
+def test_a_token_an_http_header_cannot_encode_is_refused_without_echoing_it(gateway, token):
+    with pytest.raises(
+        ValueError, match=r"^a gateway token holds a character that an HTTP header cannot carry$"
+    ) as raised:
+        pools.connect(gateway.url, token)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    shown = "".join(traceback.format_exception(raised.value)) + repr(raised.value)
+    assert "secret" not in shown
 
 
 CARRIER = "placement-floor-default-l4-default"

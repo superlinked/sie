@@ -182,6 +182,51 @@ def test_an_environment_api_key_with_a_control_character_fails_construction(
     assert "fake-key" not in str(raised.value)
 
 
+# httpx sends header values as ASCII and quoted a key with any other
+# character in its UnicodeEncodeError, whose object held the whole
+# "Bearer <key>". Such a key is refused like one with a control character,
+# from the argument, from SIE_API_KEY and with a configured http_client.
+_NON_ASCII_KEYS = ["\u201cfake-key\u201d", "fake-key\u00a0tail", "fake-key-\u00e9"]
+
+
+def _assert_key_refused_quietly(raised: pytest.ExceptionInfo[ValueError]) -> None:
+    assert "fake-key" not in str(raised.value)
+    assert "fake-key" not in repr(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+
+
+@pytest.mark.parametrize("key", _NON_ASCII_KEYS)
+@pytest.mark.parametrize("client_class", [SIEClient, SIEAsyncClient])
+def test_a_non_ascii_api_key_fails_construction(client_class: type[Any], key: str) -> None:
+    with pytest.raises(ValueError, match="api_key must be ASCII") as raised:
+        client_class(BASE, api_key=key)
+    _assert_key_refused_quietly(raised)
+
+
+@pytest.mark.parametrize("key", _NON_ASCII_KEYS)
+@pytest.mark.parametrize("client_class", [SIEClient, SIEAsyncClient])
+def test_a_non_ascii_environment_api_key_fails_construction(
+    client_class: type[Any], monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    monkeypatch.setenv("SIE_BASE_URL", BASE)
+    monkeypatch.setenv("SIE_API_KEY", key)
+    with pytest.raises(ValueError, match="api_key must be ASCII") as raised:
+        client_class()
+    _assert_key_refused_quietly(raised)
+
+
+def test_a_non_ascii_api_key_with_an_http_client_fails_construction() -> None:
+    http = httpx.Client(base_url=BASE)
+    try:
+        with pytest.raises(ValueError, match="api_key must be ASCII") as raised:
+            SIEClient(BASE, api_key=_NON_ASCII_KEYS[0], http_client=http)
+        _assert_key_refused_quietly(raised)
+        assert "Authorization" not in http.headers
+    finally:
+        http.close()
+
+
 @pytest.mark.parametrize(
     ("base_url", "shown"),
     [

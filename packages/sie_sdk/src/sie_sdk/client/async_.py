@@ -140,6 +140,7 @@ from ._shared import (
     attach_request_metadata,
     attempt_timeout_cap,
     base_url_accepts_origin_credentials,
+    basic_auth_header,
     build_chat_body,
     build_estimate_envelope,
     build_recommend_body,
@@ -187,6 +188,8 @@ from ._shared import (
     sse_chunk_raw_message,
     sse_headers,
     transport_failure_message,
+    url_cannot_be_sent,
+    url_is_not_valid,
     valid_stream_request_id,
     validate_base_url,
     validate_base_url_credentials,
@@ -1924,23 +1927,28 @@ class SIEAsyncClient:
         return "worker"
 
     def _ws_url(self, path: str) -> str:
-        """Build websocket URL from base_url."""
-        if self._base_url.startswith("https://"):
+        """Build websocket URL from base_url, without its userinfo, which is sent as a header."""
+        base_url = split_base_url_credentials(self._base_url)[0]
+        if base_url.startswith("https://"):
             scheme = "wss://"
-            rest = self._base_url[len("https://") :]
-        elif self._base_url.startswith("http://"):
+            rest = base_url[len("https://") :]
+        elif base_url.startswith("http://"):
             scheme = "ws://"
-            rest = self._base_url[len("http://") :]
+            rest = base_url[len("http://") :]
         else:
             scheme = "ws://"
-            rest = self._base_url
+            rest = base_url
         return f"{scheme}{rest}{path}"
 
     def _websocket_headers(self, websocket_url: str) -> dict[str, str]:
         """Build edge-confined headers for one WebSocket handshake."""
         headers: dict[str, str] = {}
+        request_base_url, credentials = split_base_url_credentials(self._base_url)
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
+        elif credentials is not None and websocket_matches_base_url_origin(request_base_url, websocket_url):
+            # Userinfo in the base URL, which is kept out of the WebSocket URL.
+            headers["Authorization"] = basic_auth_header(credentials)
         if self._base_url_headers and websocket_matches_base_url_origin(self._base_url, websocket_url):
             headers.update(self._base_url_headers)
         return headers
@@ -3650,18 +3658,32 @@ class _AsyncJobs(_AsyncNamespace):
         if not ref.startswith(("http://", "https://")):
             msg = "cannot retrieve a payload-store ref that is not an http(s) URL"
             raise RequestError(msg, code="bad_ref", status_code=400)
+        if url_cannot_be_sent(ref):
+            msg = "cannot retrieve a payload-store ref that holds a control character or a surrogate"
+            raise RequestError(msg, code="bad_ref", status_code=400)
+        if url_is_not_valid(ref):
+            msg = "cannot retrieve a payload-store ref that is not a valid URL"
+            raise RequestError(msg, code="bad_ref", status_code=400)
         timeout = aiohttp.ClientTimeout(total=self._c._timeout)
         headers = {"Accept": "application/octet-stream"}
         if self._c._base_url_headers and request_under_base_url(self._c._base_url, ref):
             headers.update(self._c._base_url_headers)
+        response = None
         try:
             async with (
                 aiohttp.ClientSession(timeout=timeout) as session,
                 session.get(ref, headers=headers, allow_redirects=False) as resp,
             ):
                 response = _AioResponse(resp.status, await resp.read(), resp.headers)
+        except (aiohttp.InvalidURL, UnicodeError):
+            # A URL the check above let through. Its error quotes the ref, so
+            # the refusal is raised below, without it as the context.
+            pass
         except (aiohttp.ClientError, OSError, *_TIMEOUT_ERRORS) as e:
             raise SIEConnectionError(transport_failure_message(e, "GET", self._c._base_url, None)) from e
+        if response is None:
+            msg = "cannot retrieve a payload-store ref that is not a valid URL"
+            raise RequestError(msg, code="bad_ref", status_code=400)
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
         return response.content

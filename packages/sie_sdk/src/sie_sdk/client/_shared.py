@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import errno
 import logging
 import math
@@ -14,12 +15,15 @@ from collections.abc import Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from typing import Any, NoReturn, Protocol, cast
 from urllib.parse import SplitResult, parse_qsl, quote, unquote, urljoin, urlsplit, urlunsplit
 
+import httpx
 import numpy as np
+import yarl
 from msgpack.exceptions import UnpackException
 
 from sie_sdk._msgpack import unpackb as unpack_msgpack
@@ -106,6 +110,10 @@ def copy_base_url_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
         if has_control_character(value):
             msg = f"invalid control character in base_url_headers value for {name!r}"
             raise ValueError(msg)
+        # httpx sends header values as ASCII. The value is not repeated.
+        if not value.isascii():
+            msg = f"base_url_headers value for {name!r} must be ASCII"
+            raise ValueError(msg)
         normalized_names.add(normalized)
         copied[name] = value
     return copied
@@ -184,6 +192,24 @@ def _has_at_after_host(parts: SplitResult) -> bool:
     return "@" in parts.path or "@" in parts.query or "@" in parts.fragment
 
 
+@lru_cache(maxsize=256)
+def _transport_host(host: str) -> str | None:
+    """``host`` as both clients' transports send it, or ``None`` if they would not agree.
+
+    An internationalized host reaches the wire in its xn-- form. httpx encodes
+    it with IDNA 2008, and yarl, under aiohttp, with UTS 46 mapping and an
+    IDNA 2003 fallback, so some text names a different host to each, or one
+    a transport refuses. An origin matches only through a form both would
+    send, so credentials go to that host whichever client sends them.
+    """
+    try:
+        sync_host = httpx.URL(scheme="http", host=host).raw_host.decode("ascii")
+        async_host = yarl.URL.build(scheme="http", host=host).raw_host
+    except (httpx.InvalidURL, ValueError):
+        return None
+    return sync_host if sync_host == async_host else None
+
+
 def _http_origin(url: str) -> tuple[str, str, int] | None:
     """Return a normalized HTTP origin, rejecting userinfo and malformed URLs."""
     try:
@@ -195,9 +221,12 @@ def _http_origin(url: str) -> tuple[str, str, int] | None:
     host = parsed.hostname
     if scheme not in {"http", "https"} or host is None or parsed.username is not None or parsed.password is not None:
         return None
+    host = _transport_host(host)
+    if host is None:
+        return None
     if port is None:
         port = 443 if scheme == "https" else 80
-    return scheme, host.lower(), port
+    return scheme, host, port
 
 
 def base_url_accepts_origin_credentials(base_url: str) -> bool:
@@ -330,17 +359,48 @@ def pool_renewal_path(pool_name: str) -> str | None:
         return None
 
 
+def url_cannot_be_sent(url: str) -> bool:
+    """Whether ``url`` holds an ASCII control character or a surrogate.
+
+    httpx refuses either with an error of its own. yarl drops a surrogate and
+    strips a tab, CR or LF, so the URL fetched would not be the one given.
+    """
+    return _has_control_character(url) or _has_surrogate(url)
+
+
+def url_is_not_valid(url: str) -> bool:
+    """Whether ``url`` does not parse, has an invalid port, or has a host that cannot be IDNA-encoded.
+
+    httpx and aiohttp raise errors of their own for these, some only when they
+    resolve the host, such as ``UnicodeError`` for an empty label or one
+    longer than 63 characters.
+    """
+    try:
+        parts = urlsplit(url)
+        _ = parts.port
+        host = parts.hostname
+        if not host:
+            return True
+        host.encode("idna")
+    except (ValueError, UnicodeError):
+        return True
+    return False
+
+
 def request_under_base_url(base_url: str, request_url: str) -> bool:
     """Whether ``request_url`` is on the origin of ``base_url`` and under its path.
 
     The path must meet the rules a continuation path meets (see
     :func:`_path_under_base_url`). A payload-store ref gets the edge headers
-    only then.
+    only then. The ref is fetched as written, so its prefix must match with
+    only the case of escapes set aside: a proxy that does not decode an
+    escape of an unreserved character, as in ``/team%2Dblue``, would route
+    it away from ``/team-blue``.
     """
     if not request_matches_base_url_origin(base_url, request_url):
         return False
     path = urlsplit(urljoin(f"{base_url.rstrip('/')}/", request_url)).path
-    return _path_under_base_url(base_url, path or "/") is not None
+    return _path_under_base_url(base_url, path or "/", decode_unreserved=False) is not None
 
 
 def split_base_url_credentials(base_url: str) -> tuple[str, tuple[str, str] | None]:
@@ -355,6 +415,12 @@ def split_base_url_credentials(base_url: str) -> tuple[str, tuple[str, str] | No
         return base_url, None
     netloc = parts.netloc.rpartition("@")[2]
     return urlunsplit(parts._replace(netloc=netloc)), (unquote(parts.username), unquote(parts.password or ""))
+
+
+def basic_auth_header(credentials: tuple[str, str]) -> str:
+    """The ``Authorization`` value for a login and password, encoded as UTF-8 as httpx encodes it."""
+    login, password = credentials
+    return "Basic " + base64.b64encode(f"{login}:{password}".encode()).decode("ascii")
 
 
 def validate_base_url(base_url: str) -> None:
@@ -465,9 +531,10 @@ def _url_origin(url: str) -> tuple[str, str, int] | None:
     except ValueError:
         return None
     scheme = parts.scheme.lower()
-    if scheme not in {"http", "https"} or not parts.hostname:
+    host = _transport_host(parts.hostname) if parts.hostname else None
+    if scheme not in {"http", "https"} or host is None:
         return None
-    return scheme, parts.hostname.lower(), port or (443 if scheme == "https" else 80)
+    return scheme, host, port or (443 if scheme == "https" else 80)
 
 
 def resolve_api_key(api_key: str | None, base_url: str) -> str | None:
@@ -494,10 +561,15 @@ def _validate_api_key(api_key: str) -> None:
     """Reject a key that cannot be sent as a header, without echoing it.
 
     httpx and aiohttp quote an illegal header value in their own error, so a
-    key with a newline would otherwise reach an exception message.
+    key with a newline would otherwise reach an exception message. httpx
+    sends header values as ASCII, and its ``UnicodeEncodeError`` for any
+    other character holds the whole ``Bearer`` value.
     """
     if has_control_character(api_key):
         msg = "api_key contains a control character and cannot be sent as a Bearer token"
+        raise ValueError(msg)
+    if not api_key.isascii():
+        msg = "api_key must be ASCII to be sent as a Bearer token"
         raise ValueError(msg)
 
 
@@ -596,7 +668,7 @@ _PERCENT_ESCAPE = re.compile("%[0-9A-Fa-f]{2}")
 _UNRESERVED = frozenset(string.ascii_letters + string.digits + "-._~")
 
 
-def _path_under_base_url(base_url: str, path: str) -> str | None:
+def _path_under_base_url(base_url: str, path: str, *, decode_unreserved: bool = True) -> str | None:
     """``path``, from the origin, as a path relative to ``base_url``, or ``None`` outside it.
 
     Both clients join the returned path to ``base_url`` (see
@@ -614,7 +686,8 @@ def _path_under_base_url(base_url: str, path: str) -> str | None:
     upper case, so ``/team%2Dblue`` matches ``/team-blue`` and ``/caf%c3%a9``
     matches too. Any other existing escape is kept as it is, so a different
     prefix, such as ``/a%2Fb`` for ``/a/b``, still never matches. The
-    returned path keeps ``path``'s own escapes.
+    returned path keeps ``path``'s own escapes. With ``decode_unreserved``
+    false, escapes of unreserved characters are compared like any other.
 
     Under a base URL without a path, the origin root ``/`` is accepted. A
     path with a surrogate, which a JSON string or an aiohttp header can
@@ -622,11 +695,11 @@ def _path_under_base_url(base_url: str, path: str) -> str | None:
     """
     if any(0xD800 <= ord(char) <= 0xDFFF for char in path):
         return None
-    prefix = _normal_escapes(quote(urlsplit(base_url).path.rstrip("/"), safe=_QUOTED_PATH_SAFE))
+    prefix = _normal_escapes(quote(urlsplit(base_url).path.rstrip("/"), safe=_QUOTED_PATH_SAFE), decode_unreserved)
     quoted = quote(path, safe=_QUOTED_PATH_SAFE)
     # As many segments of ``quoted`` as the prefix has, each with its "/".
     head = "/".join(quoted.split("/")[: prefix.count("/") + 1])
-    if prefix and _normal_escapes(head) != prefix:
+    if prefix and _normal_escapes(head, decode_unreserved) != prefix:
         return None
     relative = quoted[len(head) :]
     if not prefix and relative == "/":
@@ -641,12 +714,12 @@ def _path_under_base_url(base_url: str, path: str) -> str | None:
     return relative
 
 
-def _normal_escapes(path: str) -> str:
-    """``path`` with each escape of an unreserved character decoded and every other escape in upper case."""
+def _normal_escapes(path: str, decode_unreserved: bool) -> str:
+    """``path`` with each escape of an unreserved character decoded, if asked, and every other escape in upper case."""
 
     def normal(match: re.Match[str]) -> str:
         char = chr(int(match.group(0)[1:], 16))
-        return char if char in _UNRESERVED else match.group(0).upper()
+        return char if decode_unreserved and char in _UNRESERVED else match.group(0).upper()
 
     return _PERCENT_ESCAPE.sub(normal, path)
 

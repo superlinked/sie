@@ -25,9 +25,13 @@ from sie_sdk.client._shared import (
     check_request_path,
     join_base_url,
     modal_continuation_path,
+    request_matches_base_url_origin,
     request_under_base_url,
+    resolve_api_key,
+    websocket_matches_base_url_origin,
 )
 from sie_sdk.client.errors import PoolError, RequestError, ServerError, SIEConnectionError, SIEError
+from sie_sdk.client.sync import _OriginBasicAuth
 from websockets.asyncio.server import serve
 
 _MSGPACK = {"Content-Type": "application/msgpack"}
@@ -380,16 +384,52 @@ def test_continuation_prefix_matches_escaped_unreserved_characters(base: str, lo
     assert _continuation(base, location) == path
 
 
+# More Location shapes: an encoded dot in the prefix against a base URL
+# whose path holds a dot, a query-only Location, and a relative Location
+# that reads as a scheme. These pass already and guard the path checks.
+@pytest.mark.parametrize(
+    ("base", "location", "path"),
+    [
+        ("https://gateway.test/api.v1", f"/api%2Ev1/v1/result?{_TOKEN}=t", f"/v1/result?{_TOKEN}=t"),
+        ("https://gateway.test/api.v1", f"/api%2e%2ev1/v1/result?{_TOKEN}=t", None),
+        ("https://gateway.test/prefix", f"/prefix%2E/v1/result?{_TOKEN}=t", None),
+        ("https://gateway.test/prefix", f"/%2E%2E/prefix/v1/result?{_TOKEN}=t", None),
+        ("https://gateway.test/prefix", f"?{_TOKEN}=t", None),
+        ("https://gateway.test/prefix/", f"?{_TOKEN}=t", None),
+        ("https://gateway.test", f"?{_TOKEN}=t", f"/?{_TOKEN}=t"),
+        ("https://gateway.test/prefix", f"a:b/v1/result?{_TOKEN}=t", None),
+        ("https://gateway.test/prefix", f"v1:result?{_TOKEN}=t", None),
+        # urljoin, like a browser, reads the base URL's own scheme with no
+        # authority as a relative reference, which stays under the base URL.
+        ("https://gateway.test/prefix", f"https:v1/result?{_TOKEN}=t", f"/v1/result?{_TOKEN}=t"),
+        ("https://gateway.test/prefix", f"http:v1/result?{_TOKEN}=t", None),
+        ("https://gateway.test/prefix", f"https:../other/v1/result?{_TOKEN}=t", None),
+    ],
+)
+def test_more_continuation_location_shapes(base: str, location: str, path: str | None) -> None:
+    assert _continuation(base, location) == path
+
+
+# A payload ref is fetched as it is written, so its prefix must match the
+# base URL's with only the case of its escapes set aside. A proxy that does
+# not decode an escape of an unreserved character would route it elsewhere,
+# so such a ref gets no edge headers.
 @pytest.mark.parametrize(
     ("base", "ref", "under"),
     [
-        ("https://gateway.test/team%2Dblue", "https://gateway.test/team-blue/v1/files/f", True),
-        ("https://gateway.test/team-blue", "https://gateway.test/team%2Dblue/v1/files/f", True),
+        ("https://gateway.test/team-blue", "https://gateway.test/team-blue/v1/files/f", True),
+        ("https://gateway.test/caf%C3%A9", "https://gateway.test/caf%c3%a9/v1/files/f", True),
+        ("https://gateway.test/caf%c3%a9", "https://gateway.test/caf%C3%A9/v1/files/f", True),
+        ("https://gateway.test/team%2Dblue", "https://gateway.test/team%2dblue/v1/files/f", True),
+        ("https://gateway.test/team%2Dblue", "https://gateway.test/team-blue/v1/files/f", False),
+        ("https://gateway.test/team-blue", "https://gateway.test/team%2Dblue/v1/files/f", False),
+        ("https://gateway.test/api.v1", "https://gateway.test/api%2Ev1/v1/files/f", False),
+        ("https://gateway.test/api%2Ev1", "https://gateway.test/api.v1/v1/files/f", False),
         ("https://gateway.test/team-blue", "https://gateway.test/team%2Dbluex/v1/files/f", False),
         ("https://gateway.test/a/b", "https://gateway.test/a%2Fb/v1/files/f", False),
     ],
 )
-def test_payload_ref_prefix_matches_escaped_unreserved_characters(base: str, ref: str, under: bool) -> None:
+def test_payload_ref_prefix_matches_by_escape_case_alone(base: str, ref: str, under: bool) -> None:
     assert request_under_base_url(base, ref) is under
 
 
@@ -405,6 +445,141 @@ def test_payload_ref_prefix_matches_escaped_unreserved_characters(base: str, ref
 )
 def test_payload_ref_with_a_surrogate_is_not_under_the_base_url(ref: str) -> None:
     assert request_under_base_url("https://gateway.test/p", ref) is False
+
+
+# A payload ref holding a control character or a surrogate cannot be sent as
+# written: httpx raises its own error, and the async client's URL parser
+# drops a surrogate or strips a tab, so it would fetch another URL. Both
+# clients refuse it with their own error and send nothing. The error does not
+# repeat the ref.
+_UNSENDABLE_REFS = [
+    "https://gateway.test/p/v1/files/\udcff",
+    "https://gateway.test/p/v1/\ud800/f?sig=fake-signature",
+    "https://gateway.test/p/v1/files/a\tb",
+    "https://gateway.test/p/v1/files/a\nb",
+    "https://gateway.test/p/v1/files/a\x00b",
+    "https://gateway.test/p/v1/files/a\x7fb",
+    "https://gateway.test/p/v1/files/f?sig=fake\x1fsignature",
+]
+
+
+def _assert_bad_ref(raised: pytest.ExceptionInfo[RequestError]) -> None:
+    assert raised.value.code == "bad_ref"
+    assert "fake" not in str(raised.value)
+    assert "gateway.test" not in str(raised.value)
+
+
+@pytest.mark.parametrize("ref", _UNSENDABLE_REFS)
+def test_sync_payload_ref_that_cannot_be_sent_is_refused(monkeypatch: pytest.MonkeyPatch, ref: str) -> None:
+    sent: list[httpx.Request] = []
+
+    def answer(_transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, content=b"payload")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", answer)
+    with SIEClient("https://gateway.test/p", api_key="") as client, pytest.raises(RequestError) as raised:
+        client.jobs._read_ref(ref)
+    _assert_bad_ref(raised)
+    assert sent == []
+
+
+@pytest.mark.parametrize("ref", _UNSENDABLE_REFS)
+async def test_async_payload_ref_that_cannot_be_sent_is_refused(monkeypatch: pytest.MonkeyPatch, ref: str) -> None:
+    sent: list[object] = []
+
+    async def answer(*args: object, **_kwargs: object) -> None:
+        sent.append(args)
+        raise aiohttp.ClientConnectionError("connect failed")
+
+    monkeypatch.setattr(aiohttp.ClientSession, "_request", answer)
+    async with SIEAsyncClient("https://gateway.test/p", api_key="") as client:
+        with pytest.raises(RequestError) as raised:
+            await client.jobs._read_ref(ref)
+    _assert_bad_ref(raised)
+    assert sent == []
+
+
+# A ref that is not a valid URL, such as an unclosed IPv6 literal, an empty
+# host label or a label longer than 63 characters, raised httpx.InvalidURL or
+# UnicodeError out of the sync client, and InvalidUrlClientError or
+# UnicodeError out of the async one. Both refuse it as bad_ref, without the
+# ref in the error or its chain, and send nothing.
+_INVALID_REFS = [
+    "https://[::1/p/v1/files/f?sig=fake-signature",
+    "https://fake\u00e4..test/p/v1/files/f",
+    "https://" + "a" * 300 + ".test/p/v1/files/f?sig=fake-signature",
+]
+
+
+def _assert_bad_ref_without_chain(raised: pytest.ExceptionInfo[RequestError]) -> None:
+    _assert_bad_ref(raised)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    assert "fake" not in "".join(traceback.format_exception(raised.value))
+
+
+@pytest.mark.parametrize("ref", _INVALID_REFS)
+def test_sync_payload_ref_that_is_not_a_valid_url_is_refused(monkeypatch: pytest.MonkeyPatch, ref: str) -> None:
+    sent: list[httpx.Request] = []
+
+    def answer(_transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, content=b"payload")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", answer)
+    with SIEClient("https://gateway.test/p", api_key="") as client, pytest.raises(RequestError) as raised:
+        client.jobs._read_ref(ref)
+    _assert_bad_ref_without_chain(raised)
+    assert sent == []
+
+
+@pytest.mark.parametrize("ref", _INVALID_REFS)
+async def test_async_payload_ref_that_is_not_a_valid_url_is_refused(monkeypatch: pytest.MonkeyPatch, ref: str) -> None:
+    resolved: list[object] = []
+
+    async def refuse_resolution(*args: object, **_kwargs: object) -> None:
+        resolved.append(args[1:])
+        raise OSError("name resolution is not allowed in this test")
+
+    monkeypatch.setattr(aiohttp.TCPConnector, "_resolve_host", refuse_resolution)
+    async with SIEAsyncClient("https://gateway.test/p", api_key="") as client:
+        with pytest.raises(RequestError) as raised:
+            await client.jobs._read_ref(ref)
+    _assert_bad_ref_without_chain(raised)
+    assert resolved == []
+
+
+# The client's own invalid-URL error is refused the same way, should the
+# check before sending let a URL through. That error quotes the ref, so it is
+# neither the cause nor the context.
+@pytest.mark.parametrize("ref", _INVALID_REFS[:2])
+def test_sync_invalid_url_error_for_a_ref_is_bad_ref(monkeypatch: pytest.MonkeyPatch, ref: str) -> None:
+    monkeypatch.setattr("sie_sdk.client.sync.url_is_not_valid", lambda _url: False)
+    with SIEClient("https://gateway.test/p", api_key="") as client, pytest.raises(RequestError) as raised:
+        client.jobs._read_ref(ref)
+    _assert_bad_ref_without_chain(raised)
+
+
+@pytest.mark.parametrize("ref", _INVALID_REFS[:2])
+async def test_async_invalid_url_error_for_a_ref_is_bad_ref(monkeypatch: pytest.MonkeyPatch, ref: str) -> None:
+    monkeypatch.setattr("sie_sdk.client.async_.url_is_not_valid", lambda _url: False)
+    async with SIEAsyncClient("https://gateway.test/p", api_key="") as client:
+        with pytest.raises(RequestError) as raised:
+            await client.jobs._read_ref(ref)
+    _assert_bad_ref_without_chain(raised)
+
+
+# A character that a URL must escape, such as "|", "^", "[" or "]", matches
+# its escape in either hex case, raw in the base URL and escaped in the ref
+# or the other way round, since both paths are quoted before the match.
+@pytest.mark.parametrize(("char", "escape"), [("|", "%7C"), ("^", "%5E"), ("[", "%5B"), ("]", "%5D")])
+@pytest.mark.parametrize("base_raw", [True, False])
+def test_payload_ref_prefix_matches_a_character_and_its_escape(char: str, escape: str, base_raw: bool) -> None:
+    for spelling in (escape, escape.lower()):
+        base_segment, ref_segment = (char, spelling) if base_raw else (spelling, char)
+        ref = f"https://gateway.test/team{ref_segment}a/v1/files/f"
+        assert request_under_base_url(f"https://gateway.test/team{base_segment}a", ref)
 
 
 # A relative Location is joined to the base URL as it is written, so an empty
@@ -708,10 +883,107 @@ def test_continuation_under_a_userinfo_base_url_is_relative_to_it(location: str)
         f"/prefix/../other/v1/result?{_TOKEN}=t",
         f"/prefix/%2e%2e/other/v1/result?{_TOKEN}=t",
         "/prefix/v1/result",
+        f"https:\\\\other.test/prefix/v1/result?{_TOKEN}=t",
+        f"\\\\other.test/prefix/v1/result?{_TOKEN}=t",
+        f"/\\other.test/prefix/v1/result?{_TOKEN}=t",
+        f"https://gateway.test\\@other.test/prefix/v1/result?{_TOKEN}=t",
+        f"https://u:s3cret@/prefix/v1/result?{_TOKEN}=t",
+        f"https://@gateway.test/prefix/v1/result?{_TOKEN}=t",
+        f"//@gateway.test/prefix/v1/result?{_TOKEN}=t",
+        f"https://gateway.test%40other.test/prefix/v1/result?{_TOKEN}=t",
+        f"https://u%40gateway.test@other.test/prefix/v1/result?{_TOKEN}=t",
+        f"https://[::1]/prefix/v1/result?{_TOKEN}=t",
+        f"https://u:s3cret@[::1]/prefix/v1/result?{_TOKEN}=t",
+        f"https://[gateway.test]/prefix/v1/result?{_TOKEN}=t",
+        f"https://[::1/prefix/v1/result?{_TOKEN}=t",
     ],
 )
 def test_continuation_under_a_userinfo_base_url_is_refused_off_its_origin_or_path(location: str) -> None:
     assert _continuation(_USERINFO_BASE, location) is None
+
+
+# An IPv6 literal base URL with userinfo matches its own origin only.
+@pytest.mark.parametrize(
+    ("location", "path"),
+    [
+        (f"https://[::1]/prefix/v1/result?{_TOKEN}=t", f"/v1/result?{_TOKEN}=t"),
+        (f"https://[0:0:0:0:0:0:0:1]:443/prefix/v1/result?{_TOKEN}=t", None),
+        (f"https://[::2]/prefix/v1/result?{_TOKEN}=t", None),
+        (f"https://[::1]:8443/prefix/v1/result?{_TOKEN}=t", None),
+    ],
+)
+def test_continuation_under_an_ipv6_userinfo_base_url(location: str, path: str | None) -> None:
+    assert _continuation("https://u:s3cret@[::1]/prefix", location) == path
+
+
+# The sync client's transport logs each request on the httpx logger, and an
+# httpx error keeps its request. Neither may hold the base URL's userinfo, on
+# a request, on its continuation or on a request that fails.
+def _texts_of(error: BaseException) -> list[str]:
+    texts = traceback.format_exception(type(error), error, error.__traceback__)
+    seen: BaseException | None = error
+    while seen is not None:
+        texts += [str(seen), repr(seen)]
+        with contextlib.suppress(RuntimeError, AttributeError):
+            texts.append(str(seen.request.url))  # ty: ignore[unresolved-attribute]
+        seen = seen.__cause__ or seen.__context__
+    return texts
+
+
+def test_sync_userinfo_reaches_no_log_record_or_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.delenv("SIE_API_KEY", raising=False)
+    sent: list[httpx.Request] = []
+
+    def handle(_transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        if request.url.path == "/v1/generate/m":
+            return httpx.Response(303, headers={"Location": f"/v1/result?{_TOKEN}=t1"})
+        if request.url.path == "/v1/result":
+            return httpx.Response(200, json={"model": "m", "text": "ok"})
+        raise httpx.ConnectError("connect failed", request=request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle)
+    caplog.set_level(logging.DEBUG)
+    with SIEClient("https://u:s3cret@gateway.test") as client:
+        assert client.generate("m", "hi", max_new_tokens=4)["text"] == "ok"
+        with pytest.raises(SIEError) as raised:
+            client.list_models()
+    assert [(request.method, request.url.path) for request in sent] == [
+        ("POST", "/v1/generate/m"),
+        ("GET", "/v1/result"),
+        ("GET", "/v1/models"),
+    ]
+    assert [request.headers.get("Authorization") for request in sent] == [_BASIC_AUTH] * 3
+    assert any(record.name == "httpx" for record in caplog.records)
+    texts = [record.getMessage() for record in caplog.records]
+    texts += [record.exc_text or "" for record in caplog.records]
+    texts += [str(request.url) for request in sent]
+    texts += _texts_of(raised.value)
+    assert [text for text in texts if "s3cret" in text] == []
+
+
+# The sync client sends the userinfo as Basic auth only to the base URL's
+# origin, as httpx did when the userinfo was in each request URL.
+def test_sync_userinfo_basic_auth_stays_on_the_base_url_origin() -> None:
+    sent: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200)
+
+    auth = _OriginBasicAuth("https://gateway.test/prefix", ("u", "s3cret"))
+    with httpx.Client(auth=auth, transport=httpx.MockTransport(answer)) as client:
+        for url in [
+            "https://gateway.test/prefix/v1/models",
+            "https://gateway.test/other",
+            "https://other.test/prefix/v1/models",
+            "http://gateway.test/prefix/v1/models",
+            "https://gateway.test:8443/prefix/v1/models",
+        ]:
+            client.get(url)
+    assert [request.headers.get("Authorization") for request in sent] == [_BASIC_AUTH] * 2 + [None] * 3
 
 
 # The async client keeps the userinfo out of each request URL, so an error
@@ -1356,6 +1628,26 @@ async def test_watch_message_nested_too_deeply_raises_connection_error(synchrono
                         pass
 
 
+# A configured http_client cannot reach a base URL with userinfo: its own
+# base URL keeps the userinfo in every request URL, and the client could not
+# confine its requests to that origin. The pair is refused at construction,
+# without showing the userinfo, and the http_client is left as it was.
+@pytest.mark.parametrize("base", ["https://u:s3cret@gateway.test", "https://u:s3cret@gateway.test/prefix"])
+def test_sync_http_client_with_a_userinfo_base_url_is_refused(monkeypatch: pytest.MonkeyPatch, base: str) -> None:
+    monkeypatch.delenv("SIE_API_KEY", raising=False)
+    http = httpx.Client(base_url=base)
+    try:
+        with pytest.raises(ValueError, match="http_client") as error:
+            SIEClient(base, http_client=http)
+        assert "s3cret" not in str(error.value)
+        assert "s3cret" not in repr(error.value)
+        assert error.value.__cause__ is None
+        assert http.event_hooks["request"] == []
+        assert "Authorization" not in http.headers
+    finally:
+        http.close()
+
+
 # The async client checks every relative path it joins. A query is not part
 # of the path, and the paths the SDK builds pass.
 @pytest.mark.parametrize(
@@ -1400,3 +1692,85 @@ def test_check_request_path_refuses_a_path_a_proxy_could_move(path: str) -> None
 )
 def test_check_request_path_keeps_an_sdk_path(path: str) -> None:
     assert check_request_path(path) == path
+
+
+# An internationalized host reaches the wire in its xn-- form: httpx and
+# aiohttp both encode it. The origin checks compare a host as the transports
+# send it, so a base URL written in Unicode keeps its credentials, a lookalike
+# host gets none, and a host the two transports would not send the same way
+# matches nothing.
+_IDN_BASE = "https://b\u00fccher.test"
+_IDN_WIRE = "https://xn--bcher-kva.test"
+_IDN_LOOKALIKES = [
+    "https://bucher.test",  # no umlaut
+    "https://b\u0430cher.test",  # Cyrillic a
+    "https://b\u00fccher.test.evil",
+]
+
+
+@pytest.mark.parametrize(
+    ("base", "request_url"), [(_IDN_BASE, _IDN_WIRE), (_IDN_WIRE, _IDN_BASE), (_IDN_BASE, _IDN_BASE)]
+)
+def test_an_idn_host_matches_its_xn_form(base: str, request_url: str) -> None:
+    assert request_matches_base_url_origin(base, f"{request_url}/v1/models")
+    assert request_under_base_url(base, f"{request_url}/v1/models")
+    assert websocket_matches_base_url_origin(base, request_url.replace("https://", "wss://") + "/ws/cluster-status")
+
+
+@pytest.mark.parametrize("request_url", _IDN_LOOKALIKES)
+def test_an_idn_lookalike_host_does_not_match(request_url: str) -> None:
+    for base in (_IDN_BASE, _IDN_WIRE):
+        assert not request_matches_base_url_origin(base, f"{request_url}/v1/models")
+        assert not websocket_matches_base_url_origin(base, request_url.replace("https://", "wss://") + "/ws")
+
+
+def test_a_host_the_transports_would_send_differently_matches_nothing() -> None:
+    # httpx refuses a fullwidth letter, which aiohttp's encoder maps to ASCII.
+    fullwidth = "https://\uff42\u00fccher.test"
+    assert not request_matches_base_url_origin(fullwidth, f"{fullwidth}/v1/models")
+    assert not request_matches_base_url_origin(_IDN_BASE, f"{fullwidth}/v1/models")
+
+
+def test_sync_idn_base_url_userinfo_is_sent_only_to_its_host() -> None:
+    sent: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200)
+
+    auth = _OriginBasicAuth(f"{_IDN_BASE}/prefix", ("u", "s3cret"))
+    with httpx.Client(auth=auth, transport=httpx.MockTransport(answer)) as client:
+        for url in [f"{_IDN_BASE}/prefix/v1/models", f"{_IDN_WIRE}/prefix/v1/models", *_IDN_LOOKALIKES]:
+            client.get(url)
+    assert [request.headers.get("Authorization") for request in sent] == [_BASIC_AUTH] * 2 + [None] * 3
+
+
+def test_sync_idn_base_url_with_an_http_client_sends_its_edge_header() -> None:
+    sent: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        status, body, headers = _encoded()
+        return httpx.Response(status, content=body, headers=headers)
+
+    http = httpx.Client(base_url=_IDN_BASE, transport=httpx.MockTransport(answer))
+    with SIEClient(_IDN_BASE, api_key="", http_client=http, base_url_headers={"X-Edge": "edge"}) as client:
+        client.encode("m", {"text": "hi"}, wait_for_capacity=False)
+    assert [(str(request.url), request.headers.get("X-Edge")) for request in sent] == [
+        (f"{_IDN_WIRE}/v1/encode/m", "edge")
+    ]
+
+
+@pytest.mark.parametrize("ref_base", [_IDN_WIRE, _IDN_BASE])
+async def test_async_idn_base_url_sends_its_edge_header_to_either_form(ref_base: str) -> None:
+    async with SIEAsyncClient(_IDN_BASE, api_key="", base_url_headers={"X-Edge": "edge"}) as client:
+        assert client._headers_for_request(f"{ref_base}/v1/refs/a", None) == {"X-Edge": "edge"}
+        for lookalike in _IDN_LOOKALIKES:
+            assert client._headers_for_request(f"{lookalike}/v1/refs/a", None) == {}
+
+
+def test_the_environment_key_is_scoped_to_an_idn_origin_in_either_form(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SIE_API_KEY", "env-key")
+    monkeypatch.setenv("SIE_BASE_URL", _IDN_WIRE)
+    assert resolve_api_key(None, _IDN_BASE) == "env-key"
+    assert resolve_api_key(None, "https://bucher.test") is None

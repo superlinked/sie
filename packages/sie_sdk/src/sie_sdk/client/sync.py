@@ -43,7 +43,7 @@ import threading
 import time
 import warnings
 import weakref
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
@@ -145,6 +145,7 @@ from ._shared import (
     attach_request_metadata,
     attempt_timeout_cap,
     base_url_accepts_origin_credentials,
+    basic_auth_header,
     build_chat_body,
     build_estimate_envelope,
     build_recommend_body,
@@ -185,10 +186,13 @@ from ._shared import (
     resolve_base_url,
     resolve_timeouts,
     safe_label,
+    split_base_url_credentials,
     sse_chunk_error,
     sse_chunk_raw_message,
     sse_headers,
     transport_failure_message,
+    url_cannot_be_sent,
+    url_is_not_valid,
     valid_stream_request_id,
     validate_base_url,
     validate_base_url_credentials,
@@ -256,6 +260,25 @@ def _confine_injected_client_origin(request: httpx.Request, *, base_url: str) ->
     """Keep a configured transport's credentials on its intended origin."""
     if not request_matches_base_url_origin(base_url, str(request.url)):
         raise httpx.RequestError("configured HTTP client refused a different origin", request=request)
+
+
+class _OriginBasicAuth(httpx.Auth):
+    """Basic auth from the base URL's userinfo, sent only to the base URL's origin.
+
+    httpx sends a base URL's userinfo as Basic auth but keeps it in each
+    request URL, which its request log line and its errors then show. The
+    client sends requests to the base URL without it, and this sends it.
+    """
+
+    def __init__(self, base_url: str, credentials: tuple[str, str]) -> None:
+        self._base_url = base_url
+        self._basic = httpx.BasicAuth(*credentials)
+
+    def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
+        if request_matches_base_url_origin(self._base_url, str(request.url)):
+            yield from self._basic.auth_flow(request)
+        else:
+            yield request
 
 
 def _attach_origin_scoped_headers(
@@ -397,7 +420,7 @@ class SIEClient:
         http_client: Optional configured synchronous HTTP client for custom
             transports, proxy/TLS policy, or dynamic authentication. Its base
             URL must match ``base_url`` exactly and redirects must be disabled.
-            SDK headers are added and requests stay confined to the gateway
+            It cannot be combined with userinfo in ``base_url``. SDK headers are added and requests stay confined to the gateway
             origin. Existing hooks, authentication, and transport settings are
             preserved. Pass ``api_key=""`` to avoid SDK environment credentials
             when the HTTP client supplies its own authentication. The SDK owns
@@ -500,12 +523,18 @@ class SIEClient:
 
         self._headers = headers.copy()
 
+        # Requests go to the base URL without its userinfo, which is sent as
+        # Basic auth instead, so a request URL in a log line or an error
+        # cannot carry it.
+        request_base_url, base_url_auth = split_base_url_credentials(self._base_url)
         client_kwargs: dict[str, Any] = {
-            "base_url": self._base_url,
+            "base_url": request_base_url,
             "timeout": httpx.Timeout(self._timeout, connect=self._connect_timeout),
             "headers": headers,
             "follow_redirects": False,
         }
+        if base_url_auth is not None:
+            client_kwargs["auth"] = _OriginBasicAuth(request_base_url, base_url_auth)
         client_kwargs["event_hooks"] = {
             "request": [
                 partial(
@@ -524,6 +553,12 @@ class SIEClient:
         if http_client is None:
             self._client = httpx.Client(**client_kwargs)
         else:
+            # The http_client's own base URL would keep the userinfo in every
+            # request URL, and its requests could not be confined to the origin.
+            if base_url_auth is not None:
+                raise ValueError(
+                    "http_client cannot be combined with userinfo in base_url; configure auth on it instead"
+                )
             if str(http_client.base_url).rstrip("/") != str(httpx.URL(self._base_url)).rstrip("/"):
                 raise ValueError("http_client base URL must match base_url")
             if http_client.is_closed or http_client.follow_redirects:
@@ -1969,23 +2004,28 @@ class SIEClient:
         return "worker"
 
     def _ws_url(self, path: str) -> str:
-        """Build websocket URL from base_url."""
-        if self._base_url.startswith("https://"):
+        """Build websocket URL from base_url, without its userinfo, which is sent as a header."""
+        base_url = split_base_url_credentials(self._base_url)[0]
+        if base_url.startswith("https://"):
             scheme = "wss://"
-            rest = self._base_url[len("https://") :]
-        elif self._base_url.startswith("http://"):
+            rest = base_url[len("https://") :]
+        elif base_url.startswith("http://"):
             scheme = "ws://"
-            rest = self._base_url[len("http://") :]
+            rest = base_url[len("http://") :]
         else:
             scheme = "ws://"
-            rest = self._base_url
+            rest = base_url
         return f"{scheme}{rest}{path}"
 
     def _websocket_headers(self, websocket_url: str) -> dict[str, str]:
         """Build edge-confined headers for one WebSocket handshake."""
         headers: dict[str, str] = {}
+        request_base_url, credentials = split_base_url_credentials(self._base_url)
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
+        elif credentials is not None and websocket_matches_base_url_origin(request_base_url, websocket_url):
+            # Userinfo in the base URL, which is kept out of the WebSocket URL.
+            headers["Authorization"] = basic_auth_header(credentials)
         if self._base_url_headers and websocket_matches_base_url_origin(self._base_url, websocket_url):
             headers.update(self._base_url_headers)
         return headers
@@ -4107,9 +4147,16 @@ class _SyncJobs(_SyncNamespace):
         if not ref.startswith(("http://", "https://")):
             msg = "cannot retrieve a payload-store ref that is not an http(s) URL"
             raise RequestError(msg, code="bad_ref", status_code=400)
+        if url_cannot_be_sent(ref):
+            msg = "cannot retrieve a payload-store ref that holds a control character or a surrogate"
+            raise RequestError(msg, code="bad_ref", status_code=400)
+        if url_is_not_valid(ref):
+            msg = "cannot retrieve a payload-store ref that is not a valid URL"
+            raise RequestError(msg, code="bad_ref", status_code=400)
         headers = {"Accept": "application/octet-stream"}
         if self._c._base_url_headers and request_under_base_url(self._c._base_url, ref):
             headers.update(self._c._base_url_headers)
+        response = None
         try:
             response = httpx.get(
                 ref,
@@ -4117,8 +4164,15 @@ class _SyncJobs(_SyncNamespace):
                 timeout=self._c._client.timeout,
                 follow_redirects=False,
             )
+        except (httpx.InvalidURL, UnicodeError):
+            # A URL the check above let through. Its error quotes the ref, so
+            # the refusal is raised below, without it as the context.
+            pass
         except httpx.RequestError as e:
             raise SIEConnectionError(transport_failure_message(e, "GET", self._c._base_url, None)) from e
+        if response is None:
+            msg = "cannot retrieve a payload-store ref that is not a valid URL"
+            raise RequestError(msg, code="bad_ref", status_code=400)
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
         return response.content

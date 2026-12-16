@@ -124,6 +124,17 @@ def test_sync_rejects_unsafe_base_url_headers(headers: Any, error: type[Exceptio
         SIEClient(BASE_URL, base_url_headers=headers)
 
 
+# httpx sends header values as ASCII and raised UnicodeEncodeError at each
+# request for any other value. Both clients refuse one at construction, and
+# the error names the header without repeating its value.
+@pytest.mark.parametrize("client_class", [SIEClient, SIEAsyncClient])
+@pytest.mark.parametrize("value", ["s\u00e9cret-fake", "fake-\u4e2d", "fake-\U0001f600"])
+def test_non_ascii_base_url_header_value_is_refused(client_class: Any, value: str) -> None:
+    with pytest.raises(ValueError, match="X-Edge") as error:
+        client_class(BASE_URL, base_url_headers={"X-Edge": value})
+    assert "fake" not in str(error.value)
+
+
 def test_async_rejects_edge_header_for_an_sdk_owned_name() -> None:
     with pytest.raises(ValueError, match="SDK-owned header"):
         SIEAsyncClient(BASE_URL, base_url_headers={"idempotency-key": "edge-owned"})
