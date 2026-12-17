@@ -384,10 +384,11 @@ def test_retry_selector_only_reruns_failed_original_jobs():
         {"id": 1, "name": "python-publish", "conclusion": "failure"},
         {"id": 2, "name": "npm-publish", "conclusion": "success"},
         {"id": 3, "name": "docker / push-server", "conclusion": "failure"},
+        {"id": 4, "name": "docker / push-index", "conclusion": "failure"},
     ]
     assert recovery.selected_jobs(jobs, "python") == [1]
-    assert recovery.selected_jobs(jobs, "docker") == [3]
-    assert recovery.selected_jobs(jobs, "all") == [1, 3]
+    assert recovery.selected_jobs(jobs, "docker") == [3, 4]
+    assert recovery.selected_jobs(jobs, "all") == [1, 3, 4]
     message = "no failed original family jobs to rerun; skipped-only publication requires operator diagnosis"
     with pytest.raises(ValueError, match=rf"^{re.escape(message)}$"):
         recovery.selected_jobs(jobs, "npm")
@@ -408,8 +409,10 @@ def test_archive_recovery_uses_the_original_releases_matrix(monkeypatch, include
 
     monkeypatch.setattr(recovery, "command", command)
     images = recovery.artifact_names("docker", "0.7.4", source_sha=source_sha)
-    assert len(images) == (18 if include_embedding else 17)
+    assert len(images) == (22 if include_embedding else 21)
     assert ("docker-server-cuda12-sglang-embedding-0.7.4" in images) is include_embedding
+    assert {"docker-server-cpu-default-amd64-0.7.4", "docker-server-cpu-default-arm64-0.7.4"} <= images
+    assert "docker-server-cpu-default-0.7.4" not in images
     assert calls == [("git", "show", f"{source_sha}:.github/release-matrix.json")]
     archives = [
         {**artifact(), "name": name, "workflow_run": {"id": 123, "head_sha": source_sha, "head_branch": "v0.7.4"}}
@@ -423,6 +426,15 @@ def test_archive_recovery_uses_the_original_releases_matrix(monkeypatch, include
             ValueError, match="missing or ambiguous original archive: docker-server-cuda12-sglang-embedding"
         ):
             recovery.validate_artifacts(archives, images, **kwargs)
+
+
+def test_archive_recovery_keeps_single_architecture_names_of_an_older_release(monkeypatch):
+    matrix = json.loads((Path(__file__).resolve().parents[3] / ".github/release-matrix.json").read_text())
+    del matrix["architectures"]
+    monkeypatch.setattr(recovery, "command", lambda *_args: json.dumps(matrix))
+    images = recovery.artifact_names("docker", "0.7.4", source_sha=SHA)
+    assert len(images) == 18
+    assert "docker-server-cpu-default-0.7.4" in images
 
 
 @pytest.mark.parametrize("family", ["python", "npm", "helm", "audio", "native"])
@@ -450,6 +462,9 @@ def test_docker_recovery_rejects_unpinned_source_before_reading_git(monkeypatch,
         {"platforms": ["cuda12"], "bundles": ["../escape"]},
         {"platforms": [None], "bundles": ["default"]},
         {"platforms": ["cuda12"], "bundles": ["default"], "exclude": []},
+        {"platforms": ["cpu"], "bundles": ["default"], "architectures": ["arm64"]},
+        {"platforms": ["cpu"], "bundles": ["default"], "architectures": {"cpu": []}},
+        {"platforms": ["cpu"], "bundles": ["default"], "architectures": {"cpu": ["../arm64"]}},
         {"platforms": ["cuda12"], "bundles": ["default"], "include": [{}]},
         {
             "platforms": ["cuda12"],

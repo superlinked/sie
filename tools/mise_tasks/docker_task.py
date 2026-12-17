@@ -31,7 +31,9 @@ else:
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MATRIX = ROOT / ".github/release-matrix.json"
-DEFAULT_DOCKER_PLATFORM = "linux/amd64"
+DEFAULT_ARCHITECTURE = "amd64"
+# Dockerfile.cpu resolves a bundle lock per TARGETARCH; the CUDA images are amd64 only.
+MULTI_ARCH_PLATFORMS = {"cpu": ("amd64", "arm64")}
 PUBLIC_REGISTRY = "ghcr.io/superlinked"
 SOURCE_REVISION = re.compile(r"[0-9a-f]{40}")
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?")
@@ -64,11 +66,19 @@ class ServerTarget:
     platform: str
     bundle: str
     target: str | None = None
+    # Set for one image of a multi-architecture index; None keeps the single amd64 image.
+    arch: str | None = None
+
+    @property
+    def architecture(self) -> str:
+        return self.arch or DEFAULT_ARCHITECTURE
 
     def as_json(self) -> dict[str, str]:
         result = {"platform": self.platform, "bundle": self.bundle}
         if self.target:
             result["target"] = self.target
+        if self.arch:
+            result["arch"] = self.arch
         return result
 
 
@@ -125,6 +135,8 @@ def bundle_platform(bundle: str) -> str:
 
 
 def validate_target(target: ServerTarget) -> None:
+    if target.arch is not None and target.arch not in MULTI_ARCH_PLATFORMS.get(target.platform, ()):
+        raise ValueError(f"{target.platform} images do not build for {target.arch}")
     declared = bundle_platform(target.bundle)
     if target.platform == "cpu":
         if declared != "cuda12":
@@ -140,21 +152,34 @@ def load_release_matrix(path: Path = DEFAULT_MATRIX, *, check_bundles: bool = Tr
     platforms = data.get("platforms")
     bundles = data.get("bundles")
     includes = data.get("include", [])
+    architectures = data.get("architectures", {})
     if not isinstance(platforms, list) or not isinstance(bundles, list) or not isinstance(includes, list):
         raise ValueError("release matrix must define platforms, bundles, and include lists")
-    targets = [ServerTarget(str(platform), str(bundle)) for platform in platforms for bundle in bundles]
+    if not isinstance(architectures, dict) or any(
+        not isinstance(archs, list) or tuple(archs) != MULTI_ARCH_PLATFORMS.get(platform)
+        for platform, archs in architectures.items()
+    ):
+        raise ValueError(f"release matrix architectures must be one of {MULTI_ARCH_PLATFORMS}")
+    targets = [
+        ServerTarget(str(platform), str(bundle), arch=arch)
+        for platform in platforms
+        for bundle in bundles
+        for arch in architectures.get(platform, [None])
+    ]
     for item in includes:
         if not isinstance(item, dict) or "platform" not in item or "bundle" not in item:
             raise ValueError("release matrix include entries require platform and bundle")
         target_name = item.get("target")
-        targets.append(
+        targets.extend(
             ServerTarget(
                 str(item["platform"]),
                 str(item["bundle"]),
                 str(target_name) if target_name is not None else None,
+                arch,
             )
+            for arch in architectures.get(str(item["platform"]), [None])
         )
-    identities = [(target.platform, target.bundle) for target in targets]
+    identities = [(target.platform, target.bundle, target.arch) for target in targets]
     if len(identities) != len(set(identities)):
         raise ValueError("release matrix contains duplicate platform/bundle targets")
     if check_bundles:
@@ -164,7 +189,22 @@ def load_release_matrix(path: Path = DEFAULT_MATRIX, *, check_bundles: bool = Tr
 
 
 def server_image(registry: str, version: str, target: ServerTarget) -> str:
-    return f"{normalize_registry(registry)}sie-server:v{validate_version(version)}-{target.platform}-{target.bundle}"
+    image = f"{normalize_registry(registry)}sie-server:v{validate_version(version)}-{target.platform}-{target.bundle}"
+    return f"{image}-{target.arch}" if target.arch else image
+
+
+def server_indexes(
+    registry: str,
+    version: str,
+    targets: tuple[ServerTarget, ...],
+) -> dict[str, dict[str, str]]:
+    """Map each multi-architecture tag to its per-architecture images."""
+    indexes: dict[str, dict[str, str]] = {}
+    for target in targets:
+        if target.arch:
+            index = server_image(registry, version, ServerTarget(target.platform, target.bundle))
+            indexes.setdefault(index, {})[target.arch] = server_image(registry, version, target)
+    return indexes
 
 
 def singleton_image(registry: str, version: str, service: str) -> str:
@@ -177,16 +217,25 @@ def singleton_image(registry: str, version: str, service: str) -> str:
     return f"{normalize_registry(registry)}{image_name}:v{validate_version(version)}{suffix}"
 
 
+def expected_architectures(
+    registry: str,
+    version: str,
+    targets: tuple[ServerTarget, ...],
+) -> dict[str, str]:
+    """Map every single-architecture image that a build archives to its architecture."""
+    images = [(server_image(registry, version, target), target.architecture) for target in targets]
+    images.extend((singleton_image(registry, version, service), DEFAULT_ARCHITECTURE) for service in RELEASE_SINGLETONS)
+    if len(images) != len(dict(images)):
+        raise ValueError("release image set contains duplicate tags")
+    return dict(images)
+
+
 def expected_versioned_images(
     registry: str,
     version: str,
     targets: tuple[ServerTarget, ...],
 ) -> tuple[str, ...]:
-    images = [server_image(registry, version, target) for target in targets]
-    images.extend(singleton_image(registry, version, service) for service in RELEASE_SINGLETONS)
-    if len(images) != len(set(images)):
-        raise ValueError("release image set contains duplicate tags")
-    return tuple(images)
+    return tuple(expected_architectures(registry, version, targets))
 
 
 def alias_plan(
@@ -195,7 +244,8 @@ def alias_plan(
     targets: tuple[ServerTarget, ...],
 ) -> tuple[tuple[str, str], ...]:
     plan = []
-    for target in targets:
+    # A multi-architecture target moves its alias once, to the index.
+    for target in dict.fromkeys(ServerTarget(target.platform, target.bundle) for target in targets):
         source = server_image(registry, version, target)
         alias = f"{normalize_registry(registry)}sie-server:latest-{target.platform}-{target.bundle}"
         plan.append((source, alias))
@@ -224,7 +274,7 @@ def build_server_command(
         "buildx",
         "build",
         "--platform",
-        DEFAULT_DOCKER_PLATFORM,
+        f"linux/{target.architecture}",
         "--file",
         str(dockerfile.relative_to(ROOT)),
         "--build-arg",
@@ -259,7 +309,7 @@ def build_service_command(
         "buildx",
         "build",
         "--platform",
-        DEFAULT_DOCKER_PLATFORM,
+        f"linux/{DEFAULT_ARCHITECTURE}",
         "--file",
         str(dockerfile.relative_to(ROOT)),
     ]
@@ -292,7 +342,7 @@ def capture(command: list[str]) -> str:
     return subprocess.check_output(command, cwd=ROOT, text=True).strip()  # noqa: S603
 
 
-def inspect_loaded(image: str, source_revision: str) -> dict[str, str]:
+def inspect_loaded(image: str, source_revision: str, architecture: str = DEFAULT_ARCHITECTURE) -> dict[str, str]:
     records = json.loads(capture(["docker", "image", "inspect", image]))
     if len(records) != 1:
         raise ValueError("expected exactly one loaded image")
@@ -302,11 +352,11 @@ def inspect_loaded(image: str, source_revision: str) -> dict[str, str]:
         raise ValueError("loaded image source revision mismatch")
     if labels.get("org.opencontainers.image.source") != "https://github.com/superlinked/sie":
         raise ValueError("loaded image source repository mismatch")
-    if record.get("Os") != "linux" or record.get("Architecture") != "amd64":
-        raise ValueError("release image must be linux/amd64")
+    if record.get("Os") != "linux" or record.get("Architecture") != architecture:
+        raise ValueError(f"release image must be linux/{architecture}")
     if re.fullmatch(r"sha256:[0-9a-f]{64}", record.get("Id", "")) is None:
         raise ValueError("loaded image has no valid configuration digest")
-    return {"image": image, "image_id": record["Id"], "os": "linux", "architecture": "amd64"}
+    return {"image": image, "image_id": record["Id"], "os": "linux", "architecture": architecture}
 
 
 # FlashInfer refuses a jit-cache whose version differs from flashinfer-python at
@@ -340,8 +390,16 @@ def smoke_image(image: str, *, bundle: str | None = None, platform: str | None =
     run(command)
 
 
-def export_image(image: str, directory: Path, *, version: str, source_revision: str, run_id: str) -> dict[str, Any]:
-    metadata = inspect_loaded(image, source_revision)
+def export_image(
+    image: str,
+    directory: Path,
+    *,
+    version: str,
+    source_revision: str,
+    run_id: str,
+    architecture: str = DEFAULT_ARCHITECTURE,
+) -> dict[str, Any]:
+    metadata = inspect_loaded(image, source_revision, architecture)
     directory.mkdir(parents=True, exist_ok=True)
     if any(directory.iterdir()):
         raise ValueError("refusing to overwrite an existing image archive")
@@ -373,12 +431,13 @@ def load_image_archive(
     if manifest["metadata"].get("image") != image:
         raise ValueError("image archive reference mismatch")
     run(["docker", "image", "load", "--input", str(directory / "image.tar")])
-    if inspect_loaded(image, source_revision) != manifest["metadata"]:
+    architecture = manifest["metadata"].get("architecture", DEFAULT_ARCHITECTURE)
+    if inspect_loaded(image, source_revision, architecture) != manifest["metadata"]:
         raise ValueError("loaded image configuration digest mismatch")
     return manifest
 
 
-def remote_image_id(image: str, *, allow_missing: bool = False) -> str | None:
+def remote_manifest(image: str, *, allow_missing: bool = False) -> dict[str, Any] | None:
     result = subprocess.run(  # noqa: S603
         ["docker", "buildx", "imagetools", "inspect", "--raw", image],  # noqa: S607
         cwd=ROOT,
@@ -392,29 +451,63 @@ def remote_image_id(image: str, *, allow_missing: bool = False) -> str | None:
         ):
             return None
         raise RuntimeError(f"cannot inspect remote image {image}: {result.stderr.strip()}")
-    manifest = json.loads(result.stdout)
+    return json.loads(result.stdout)
+
+
+def index_descriptors(image: str, manifest: dict[str, Any]) -> dict[str, str]:
+    """Map each linux architecture of an index to its manifest reference, skipping attestations."""
+    repository = image.split("@", 1)[0].rsplit(":", 1)[0]
+    descriptors: dict[str, str] = {}
+    for item in manifest["manifests"]:
+        platform = item.get("platform", {})
+        if platform.get("os") == "unknown":
+            continue
+        architecture = platform.get("architecture")
+        if platform.get("os") != "linux" or not isinstance(architecture, str) or architecture in descriptors:
+            raise ValueError(f"remote index must contain exactly one linux image per architecture: {image}")
+        descriptors[architecture] = f"{repository}@{item['digest']}"
+    return descriptors
+
+
+def remote_image_id(image: str, *, allow_missing: bool = False, architecture: str = DEFAULT_ARCHITECTURE) -> str | None:
+    manifest = remote_manifest(image, allow_missing=allow_missing)
+    if manifest is None:
+        return None
     if "manifests" in manifest:
-        descriptors = [
-            item for item in manifest["manifests"] if item.get("platform") == {"architecture": "amd64", "os": "linux"}
-        ]
-        if len(descriptors) != 1:
-            raise ValueError("remote index must contain exactly one linux/amd64 image")
-        repository = image.split("@", 1)[0].rsplit(":", 1)[0]
-        return remote_image_id(f"{repository}@{descriptors[0]['digest']}")
+        descriptor = index_descriptors(image, manifest).get(architecture)
+        if descriptor is None:
+            raise ValueError(f"remote index must contain exactly one linux/{architecture} image")
+        return remote_image_id(descriptor, architecture=architecture)
     digest = manifest.get("config", {}).get("digest", "")
     if re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None:
         raise ValueError("remote image configuration digest is missing")
     return digest
 
 
+def remote_index_ids(image: str, *, allow_missing: bool = False) -> dict[str, str] | None:
+    """Map each architecture of a remote index to its image configuration digest."""
+    manifest = remote_manifest(image, allow_missing=allow_missing)
+    if manifest is None:
+        return None
+    if "manifests" not in manifest:
+        raise ValueError(f"remote image is not a multi-architecture index: {image}")
+    return {
+        architecture: remote_image_id(descriptor, architecture=architecture)
+        for architecture, descriptor in index_descriptors(image, manifest).items()
+    }
+
+
 def publish_archive(image: str, directory: Path, *, version: str, source_revision: str, run_id: str) -> None:
     stable_version(version)
-    if image not in expected_versioned_images(PUBLIC_REGISTRY, version, load_release_matrix(check_bundles=False)):
+    architecture = expected_architectures(PUBLIC_REGISTRY, version, load_release_matrix(check_bundles=False)).get(image)
+    if architecture is None:
         raise ValueError("publication requires a versioned image of the release matrix")
     manifest = load_image_archive(image, directory, version=version, source_revision=source_revision, run_id=run_id)
+    if manifest["metadata"].get("architecture") != architecture:
+        raise ValueError(f"image archive architecture mismatch: {image} must be linux/{architecture}")
     expected = manifest["metadata"]["image_id"]
     for attempt in range(1, PUSH_ATTEMPTS + 1):
-        existing = remote_image_id(image, allow_missing=True)
+        existing = remote_image_id(image, allow_missing=True, architecture=architecture)
         if existing is not None and existing != expected:
             raise ValueError("refusing to overwrite a different versioned image")
         if existing is not None:
@@ -427,7 +520,7 @@ def publish_archive(image: str, directory: Path, *, version: str, source_revisio
                 raise
             print(f"docker push attempt {attempt} of {PUSH_ATTEMPTS} failed; retrying", file=sys.stderr, flush=True)
             time.sleep(PUSH_RETRY_SECONDS)
-    if remote_image_id(image) != expected:
+    if remote_image_id(image, architecture=architecture) != expected:
         raise ValueError("remote image does not match the tested image configuration digest")
 
 
@@ -440,7 +533,7 @@ def image_evidence(
     source_revision: str,
     run_id: str,
 ) -> dict[str, str]:
-    images = set(expected_versioned_images(registry, version, targets))
+    images = expected_architectures(registry, version, targets)
     evidence = {}
     for path in evidence_dir.rglob("*.json"):
         manifest = json.loads(path.read_text())
@@ -457,18 +550,56 @@ def image_evidence(
             raise ValueError("image evidence source/run identity mismatch")
         metadata = manifest["metadata"]
         image = metadata["image"]
-        if metadata.get("architecture") != "amd64" or metadata.get("os") != "linux" or image in evidence:
+        if (
+            metadata.get("architecture") != images.get(image, DEFAULT_ARCHITECTURE)
+            or metadata.get("os") != "linux"
+            or image in evidence
+        ):
             raise ValueError("duplicate or wrong-platform image evidence")
         evidence[image] = metadata["image_id"]
-    if set(evidence) != images:
+    if set(evidence) != set(images):
         raise ValueError("image evidence does not cover the exact complete release set")
     return evidence
 
 
+def expected_indexes(
+    registry: str, version: str, targets: tuple[ServerTarget, ...], evidence: dict[str, str]
+) -> dict[str, dict[str, str]]:
+    """Map each multi-architecture tag to the tested configuration digest of each architecture."""
+    return {
+        index: {architecture: evidence[image] for architecture, image in images.items()}
+        for index, images in server_indexes(registry, version, targets).items()
+    }
+
+
 def verify_release(registry: str, version: str, targets: tuple[ServerTarget, ...], **kwargs: Any) -> None:
-    for image, image_id in image_evidence(registry, version, targets, **kwargs).items():
-        if remote_image_id(image) != image_id:
+    architectures = expected_architectures(registry, version, targets)
+    evidence = image_evidence(registry, version, targets, **kwargs)
+    for image, image_id in evidence.items():
+        if remote_image_id(image, architecture=architectures[image]) != image_id:
             raise ValueError(f"remote image differs from tested source-bound image: {image}")
+    for index, expected in expected_indexes(registry, version, targets, evidence).items():
+        if remote_index_ids(index) != expected:
+            raise ValueError(f"remote index differs from the tested source-bound images: {index}")
+
+
+def publish_indexes(registry: str, version: str, targets: tuple[ServerTarget, ...], **kwargs: Any) -> None:
+    """Join the pushed per-architecture images under their shared tag; never replace a different index."""
+    stable_version(version)
+    architectures = expected_architectures(registry, version, targets)
+    evidence = image_evidence(registry, version, targets, **kwargs)
+    indexes = server_indexes(registry, version, targets)
+    for index, expected in expected_indexes(registry, version, targets, evidence).items():
+        for image in indexes[index].values():
+            if remote_image_id(image, architecture=architectures[image]) != evidence[image]:
+                raise ValueError(f"remote image differs from tested source-bound image: {image}")
+        existing = remote_index_ids(index, allow_missing=True)
+        if existing is None:
+            run(["docker", "buildx", "imagetools", "create", "--tag", index, *indexes[index].values()])
+        elif existing != expected:
+            raise ValueError(f"refusing to overwrite a different versioned index: {index}")
+        if remote_index_ids(index) != expected:
+            raise ValueError(f"remote index differs from the tested source-bound images: {index}")
 
 
 def published_tag_revision(tag: str) -> str:
@@ -549,7 +680,7 @@ def parser() -> argparse.ArgumentParser:
     matrix.add_argument("--version")
     matrix.add_argument("--skip-bundle-check", action="store_true")
 
-    for name in ("expected", "evidence", "verify", "alias"):
+    for name in ("expected", "evidence", "index", "verify", "alias"):
         command = subparsers.add_parser(name)
         command.add_argument("--registry", required=True)
         command.add_argument("--version", required=True)
@@ -564,6 +695,7 @@ def parser() -> argparse.ArgumentParser:
     server.add_argument("--version", required=True)
     server.add_argument("--platform", required=True)
     server.add_argument("--bundle", required=True)
+    server.add_argument("--arch", choices=sorted({arch for archs in MULTI_ARCH_PLATFORMS.values() for arch in archs}))
     server.add_argument("--source-revision", required=True)
 
     service = subparsers.add_parser("build-service")
@@ -588,6 +720,7 @@ def parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = parser().parse_args()
+    target = ServerTarget(args.platform, args.bundle, arch=args.arch) if args.command == "build-server" else None
     try:
         if args.command in {"build-server", "build-service"} and args.archive_dir and not args.run_id:
             raise ValueError("archiving requires the original Actions run ID")
@@ -604,7 +737,7 @@ def main() -> int:
                 build_server_command(
                     registry=args.registry,
                     version=args.version,
-                    target=ServerTarget(args.platform, args.bundle),
+                    target=target,
                     source_revision=args.source_revision,
                 )
             )
@@ -626,8 +759,8 @@ def main() -> int:
                 source_revision=args.source_revision,
                 run_id=args.run_id,
             )
-        elif args.command in {"evidence", "verify"}:
-            operation = image_evidence if args.command == "evidence" else verify_release
+        elif args.command in {"evidence", "index", "verify"}:
+            operation = {"evidence": image_evidence, "index": publish_indexes, "verify": verify_release}[args.command]
             operation(
                 args.registry,
                 args.version,
@@ -647,8 +780,8 @@ def main() -> int:
             )
         if args.command in {"build-server", "build-service"} and args.archive_dir:
             image = (
-                server_image(args.registry, args.version, ServerTarget(args.platform, args.bundle))
-                if args.command == "build-server"
+                server_image(args.registry, args.version, target)
+                if target is not None
                 else singleton_image(args.registry, args.version, args.service)
             )
             if args.command == "build-service" and args.service == "sie-server-rust":
@@ -660,7 +793,12 @@ def main() -> int:
             if args.command == "build-server" and args.platform != "cpu":
                 engine_launch_contract.check(image, args.bundle)
             export_image(
-                image, args.archive_dir, version=args.version, source_revision=args.source_revision, run_id=args.run_id
+                image,
+                args.archive_dir,
+                version=args.version,
+                source_revision=args.source_revision,
+                run_id=args.run_id,
+                architecture=target.architecture if target is not None else DEFAULT_ARCHITECTURE,
             )
             if args.evidence_dir:
                 args.evidence_dir.mkdir(parents=True, exist_ok=True)

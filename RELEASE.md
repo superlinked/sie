@@ -64,6 +64,14 @@ combinations. Missing bundle source or build recipes are errors, not an
 instruction to skip a release target. The Rust worker retains its explicit
 CUDA/architecture image suffix.
 
+The matrix's `architectures` field builds the CPU targets once for `linux/amd64`
+and once for `linux/arm64`, from the per-architecture bundle locks. Each build
+is smoked and archived on its own, and publishes as
+`sie-server:vX.Y.Z-cpu-<bundle>-<arch>`. Once both are pushed and match their
+build evidence, `sie-server:vX.Y.Z-cpu-<bundle>` is published as a
+multi-architecture index of the two, and `latest-cpu-<bundle>` follows that
+index. CUDA images stay `linux/amd64` only.
+
 The CUDA 12 targets include `sglang-embedding`, the isolated worker bundle for
 Qwen3 text embeddings and the catalog's other SGLang embedding models. Its
 versioned image is `ghcr.io/superlinked/sie-server:vX.Y.Z-cuda12-sglang-embedding`.
