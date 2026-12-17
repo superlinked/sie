@@ -58,6 +58,23 @@ def _epoch(client: TestClient) -> dict:
     return client.get("/v1/configs/epoch").json()
 
 
+def test_appending_a_profile_cannot_displace_an_independent_alias_route(root: Path) -> None:
+    client = _client(root)
+    for model in ("acme/base", "acme/base:v1"):
+        assert client.put(f"/v1/configs/models/{model}", content=_model_yaml(model)).status_code == 200
+    assert client.put("/v1/configs/aliases/pinned", json={"target": "acme/base:v1"}).status_code == 200
+    before = _epoch(client)
+
+    addition = yaml.safe_dump({"sie_id": "acme/base", "profiles": {"other": {"adapter_path": ADAPTER}}})
+    response = client.post("/v1/configs/models", content=addition)
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["aliases"] == ["pinned"]
+    assert _epoch(client) == before
+    assert client.delete("/v1/configs/aliases/pinned").status_code == 200
+    assert client.post("/v1/configs/models", content=addition).status_code == 201
+
+
 def test_switch_and_roll_back_an_alias(root: Path) -> None:
     client = _client(root)
     before = _epoch(client)
@@ -261,15 +278,48 @@ def test_stored_aliases_guard_model_writes_and_reach_the_export(root: Path) -> N
     assert client.get("/v1/configs/export").json()["model_aliases"] == {"acme/classifier": "acme/classifier-v1"}
 
 
-def test_a_model_id_with_a_colon_is_not_a_profile_of_its_prefix(root: Path) -> None:
+@pytest.mark.parametrize("suffix", ["v1", "default", "fast"])
+def test_a_model_id_with_a_colon_is_not_a_profile_of_its_prefix(root: Path, suffix: str) -> None:
     client = _client(root)
-    for sie_id in ("acme/base", "acme/base:v1"):
-        assert client.put(f"/v1/configs/models/{sie_id}", content=_model_yaml(sie_id)).status_code == 200
-    assert client.put("/v1/configs/aliases/pinned", json={"target": "acme/base:v1"}).status_code == 200
+    target = f"acme/base:{suffix}"
+    config = yaml.safe_load(_model_yaml(target))
+    config["profiles"]["fast"] = {"extends": "default"}
+    base = yaml.safe_dump({**config, "sie_id": "acme/base"})
+    assert client.put("/v1/configs/models/acme/base", content=base).status_code == 200
+    assert client.put(f"/v1/configs/models/{target}", content=yaml.safe_dump(config)).status_code == 200
+    assert client.put("/v1/configs/aliases/pinned", json={"target": target}).status_code == 200
+    epoch = _epoch(client)
 
-    assert client.put("/v1/configs/models/acme/base", content=_model_yaml("acme/base")).status_code == 200
+    refused = client.delete(f"/v1/configs/models/{target}")
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["error"] == "model_aliased"
+    assert _epoch(client) == epoch
+    models = client.get("/v1/configs/models").json()["models"]
+    assert next(model["profiles"] for model in models if model["model_id"] == target) == ["default", "fast"]
+    assert client.put("/v1/configs/models/acme/base", content=base).status_code == 200
     assert client.delete("/v1/configs/models/acme/base").status_code == 200
-    assert client.delete("/v1/configs/models/acme/base:v1").status_code == 409
+    assert client.delete(f"/v1/configs/models/{target}").status_code == 409
+
+
+@pytest.mark.parametrize("suffix", ["fast", "v1"])
+def test_a_parent_delta_cannot_displace_an_independent_alias_route(root: Path, suffix: str) -> None:
+    client = _client(root)
+    parent = yaml.safe_load(_model_yaml("acme/base"))
+    parent["profiles"]["fast"] = {"extends": "default"}
+    target = f"acme/base:{suffix}"
+    assert client.put("/v1/configs/models/acme/base", content=yaml.safe_dump(parent)).status_code == 200
+    assert client.put(f"/v1/configs/models/{target}", content=_model_yaml(target)).status_code == 200
+    assert client.put("/v1/configs/aliases/pinned", json={"target": target}).status_code == 200
+    epoch = _epoch(client)
+
+    refused = client.put("/v1/configs/models/acme/base", content=_model_yaml("acme/base"))
+
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["error"] == "model_aliased"
+    assert refused.json()["detail"]["aliases"] == ["pinned"]
+    assert _epoch(client) == epoch
+    assert client.delete("/v1/configs/aliases/pinned").status_code == 200
+    assert client.put("/v1/configs/models/acme/base", content=_model_yaml("acme/base")).json()["replaced"] is True
 
 
 def test_a_replacement_cannot_drop_the_default_profile_of_a_bare_alias_target(root: Path) -> None:
@@ -478,3 +528,132 @@ def test_a_model_keeps_the_lora_an_alias_selects(lora_client: TestClient) -> Non
         assert dropped[lora].json()["detail"]["aliases"] == alias
     assert deleted.status_code == 409
     assert deleted.json()["detail"]["aliases"] == ["a", "b"]
+
+
+@pytest.mark.parametrize("target", ["acme/policy:fast?lora=v9", "acme/policy:fast"])
+def test_an_independent_model_cannot_take_over_an_aliased_profile_route(lora_client: TestClient, target: str) -> None:
+    assert lora_client.put("/v1/configs/aliases/public", json={"target": target}).status_code == 200
+    before = _epoch(lora_client)
+
+    refused = lora_client.put("/v1/configs/models/acme/policy:fast", content=_model_yaml("acme/policy:fast"))
+
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["error"] == "model_aliased"
+    assert refused.json()["detail"]["aliases"] == ["public"]
+    assert _epoch(lora_client) == before
+    unrelated = lora_client.put("/v1/configs/models/acme/policy:other", content=_model_yaml("acme/policy:other"))
+    assert unrelated.status_code == 200
+
+
+@pytest.mark.parametrize("target", ["acme/policy:fast?lora=v9", "acme/policy:fast"])
+def test_adding_an_independent_model_cannot_take_over_an_aliased_profile_route(
+    lora_client: TestClient, target: str
+) -> None:
+    assert lora_client.put("/v1/configs/aliases/public", json={"target": target}).status_code == 200
+    before = _epoch(lora_client)
+
+    refused = lora_client.post("/v1/configs/models", content=_model_yaml("acme/policy:fast"))
+
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["error"] == "model_aliased"
+    assert refused.json()["detail"]["aliases"] == ["public"]
+    assert _epoch(lora_client) == before
+    unrelated = lora_client.post("/v1/configs/models", content=_model_yaml("acme/policy:other"))
+    assert unrelated.status_code == 201
+
+
+@pytest.mark.parametrize(
+    ("target", "changed_profile", "original_profile"),
+    [
+        ("acme/policy?lora=v8", "default", "same"),
+        ("acme/policy:same?lora=v8", "default", "same"),
+        ("acme/policy?lora=v8", "grammar", "same"),
+        ("acme/policy:same?lora=v8", "scoped", "same"),
+        ("acme/policy:Same?lora=v8", "default", "Same"),
+        ("acme/policy:Same?lora=v8", "scoped", "Same"),
+    ],
+)
+def test_replacement_cannot_redirect_a_generation_alias(
+    lora_client: TestClient, target: str, changed_profile: str, original_profile: str
+) -> None:
+    path = "/v1/configs/models/acme/policy"
+    config = yaml.safe_load(
+        _lora_model(tasks={"generate": {"context_length": 1024, "max_output_tokens": 16, "grammar_profile": "grammar"}})
+    )
+    profiles = config["profiles"]
+    profiles["grammar"] = {"extends": "default"}
+    profiles["same"]["grammar_profile"] = "scoped"
+    profiles[original_profile] = profiles.pop("same")
+    profiles["scoped"] = {"extends": "default"}
+    assert lora_client.put(path, content=yaml.safe_dump(config)).status_code == 200
+    assert lora_client.put("/v1/configs/aliases/public", json={"target": target}).status_code == 200
+
+    paths = profiles["default"]["adapter_options"]["loadtime"]["lora_paths"]
+    paths["v7"] = "acme/new-v7"
+    assert lora_client.put(path, content=yaml.safe_dump(config)).status_code == 200
+    before = _epoch(lora_client)
+    profiles["same"] = profiles.pop(original_profile)
+    profiles[changed_profile]["adapter_options"] = {"loadtime": {"lora_paths": {**paths, "v8": "acme/other"}}}
+    response = lora_client.put(path, content=yaml.safe_dump(config))
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["error"] == "model_aliased"
+    assert response.json()["detail"]["aliases"] == ["public"]
+    assert _epoch(lora_client) == before
+
+    if original_profile != "same":
+        profiles[changed_profile]["adapter_options"]["loadtime"]["lora_paths"]["v8"] = paths["v8"]
+        assert lora_client.put(path, content=yaml.safe_dump(config)).status_code == 200
+
+
+@pytest.mark.parametrize("append", [False, True])
+def test_generation_alias_uses_registry_precedence_for_case_collisions(lora_client: TestClient, append: bool) -> None:
+    path = "/v1/configs/models/acme/policy"
+    config = yaml.safe_load(_lora_model(tasks={"generate": {"context_length": 1024, "max_output_tokens": 16}}))
+    profiles = config["profiles"]
+    profiles["Same"] = profiles.pop("same")
+    if not append:
+        profiles["same"] = {"extends": "default"}
+    assert lora_client.put(path, content=yaml.safe_dump(config)).status_code == 200
+    target = "acme/policy:same?lora=v8"
+    assert lora_client.put("/v1/configs/aliases/public", json={"target": target}).status_code == 200
+    before = _epoch(lora_client)
+
+    changed = {"extends": "default", "adapter_options": {"loadtime": {"lora_paths": {"v8": "acme/other"}}}}
+    if append:
+        addition = {"sie_id": "acme/policy", "profiles": {"same": changed}}
+        response = lora_client.post("/v1/configs/models", content=yaml.safe_dump(addition))
+    else:
+        profiles["same"] = changed
+        profiles["Same"] = profiles.pop("Same")
+        response = lora_client.put(path, content=yaml.safe_dump(config, sort_keys=False))
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["aliases"] == ["public"]
+    assert _epoch(lora_client) == before
+
+
+@pytest.mark.parametrize("append", [False, True])
+@pytest.mark.parametrize("target", ["acme/policy?lora=v8", "acme/policy:same?lora=v8"])
+def test_case_variant_model_id_preserves_aliased_lora_source(root: Path, append: bool, target: str) -> None:
+    client = _client(root, store=False)
+    models = "/v1/configs/models"
+    config = yaml.safe_load(_lora_model(tasks={"generate": {"context_length": 1024, "max_output_tokens": 16}}))
+    assert client.put(f"{models}/acme/policy", content=yaml.safe_dump(config)).status_code == 200
+    assert client.put("/v1/configs/aliases/public", json={"target": target}).status_code == 200
+    before = _epoch(client)
+
+    config["sie_id"] = "Acme/Policy"
+    paths = config["profiles"]["default"]["adapter_options"]["loadtime"]["lora_paths"]
+    original = paths["v8"]
+    paths["v8"] = "acme/other"
+    write = client.post if append else client.put
+    path = models if append else f"{models}/Acme/Policy"
+    refused = write(path, content=yaml.safe_dump(config))
+
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["error"] == "model_aliased"
+    assert refused.json()["detail"]["aliases"] == ["public"]
+    assert _epoch(client) == before
+    paths["v8"] = original
+    assert write(path, content=yaml.safe_dump(config)).status_code == (201 if append else 200)

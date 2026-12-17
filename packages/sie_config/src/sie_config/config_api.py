@@ -10,6 +10,7 @@ import re
 import time
 import unicodedata
 from collections import OrderedDict
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -26,6 +27,7 @@ from sie_config.model_registry import (
     ModelRegistry,
     ProfileConflictError,
     parse_model_spec,
+    redirects_generation_lora,
     selectable_loras,
     undeclared_upstreams,
     validate_routing_config,
@@ -979,7 +981,8 @@ async def add_model(request: Request) -> Response:
         # -------------------------------------------------------------
         write_lock = _get_write_lock(request.app.state)
         async with write_lock:
-            _reject_alias_shadowing(await _current_aliases(model_registry, config_store), model_id)
+            aliases = await _current_aliases(model_registry, config_store)
+            _reject_alias_shadowing(aliases, model_id)
             # 1. Validate without mutating the registry so a 422 (invalid
             #    YAML shape, unroutable adapter, append-only conflict)
             #    never leaves the registry inconsistent with disk.
@@ -1088,6 +1091,21 @@ async def add_model(request: Request) -> Response:
             # the NATS delta and export write the model it holds, so that model
             # is checked before anything is written, when the append grows it.
             appended = model_registry.appended_full_config(config, created_profiles)
+            if created_profiles and appended is not None:
+                broken_aliases = _aliases_broken_by_replacement(
+                    model_registry, aliases, model_id, existing_config or {}, appended
+                )
+                if broken_aliases:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "error": "model_aliased",
+                            "model_id": model_id,
+                            "aliases": broken_aliases,
+                            "message": "The new routes may take over an alias target. Move the aliases first.",
+                        },
+                    )
+
             if appended is not None:
                 _reject_past_stored_caps(appended)
 
@@ -1460,22 +1478,11 @@ async def replace_model(request: Request, model_id: str) -> Response:
                 ) from e
             written_profiles = config.get("profiles") or {}
             _reject_undeclared_upstreams(config["sie_id"], written_profiles, written_profiles)
-            broken_aliases = _aliases_broken_by_replacement(model_registry, aliases, model_id, config)
-            if broken_aliases:
-                raise HTTPException(
-                    status_code=409,
-                    detail={
-                        "error": "model_aliased",
-                        "model_id": model_id,
-                        "aliases": broken_aliases,
-                        "message": "The replacement drops profiles or LoRAs these aliases target; move them first.",
-                    },
-                )
+            existing_full = model_registry.get_full_config(model_id)
 
             # Unchanged-content no-op: compare the incoming config against the
             # registry's current merged config. Equal => no epoch bump, no
             # publish (a re-sync of an already-current catalog stays quiet).
-            existing_full = model_registry.get_full_config(model_id)
             changed = existing_full is None or _canonical_config_for_compare(
                 existing_full
             ) != _canonical_config_for_compare(config)
@@ -1484,6 +1491,19 @@ async def replace_model(request: Request, model_id: str) -> Response:
             epoch = 0
             config_yaml = ""
             if changed:
+                broken_aliases = _aliases_broken_by_replacement(
+                    model_registry, aliases, model_id, existing_full or {}, config
+                )
+                if broken_aliases:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "error": "model_aliased",
+                            "model_id": model_id,
+                            "aliases": broken_aliases,
+                            "message": "The replacement may remove or redirect an alias target. Move the aliases first.",
+                        },
+                    )
                 # The registry takes this config as it is, sie_id included.
                 config_yaml = _stored_yaml(config)
                 # Persist FIRST (disk is source of truth on restart), then mutate.
@@ -1681,7 +1701,8 @@ async def delete_model(request: Request, model_id: str) -> Response:
         write_lock = _get_write_lock(request.app.state)
         async with write_lock:
             aliases = await _current_aliases(model_registry, config_store)
-            aliased_by = sorted(_aliases_targeting(model_registry, aliases, model_id))
+            targets = _alias_catalog_models(model_registry, aliases)
+            aliased_by = sorted(alias for alias, owner in targets.items() if owner.lower() == model_id.lower())
             if aliased_by:
                 raise HTTPException(
                     status_code=409,
@@ -1871,52 +1892,81 @@ def _split_alias_target(target: str) -> tuple[str, str | None]:
     return spec, lora if separator else None
 
 
-def _alias_profile(model_registry: ModelRegistry, model_id: str, name: str) -> str | None:
-    """The profile of ``model_id`` that the target model name ``name`` selects, if it selects one.
-
-    A model id may itself contain ``:``, so ``model_id:suffix`` is a profile
-    variant only when ``suffix`` is one of ``model_id``'s registered profiles.
-    """
-    prefix = model_id.lower() + ":"
-    if not name.lower().startswith(prefix):
-        return None
-    suffix = name[len(prefix) :].lower()
-    profiles = {profile.lower() for profile in model_registry.get_model_profile_names(model_id)}
-    return suffix if suffix in profiles else None
-
-
-def _aliases_targeting(model_registry: ModelRegistry, aliases: dict[str, str], model_id: str) -> dict[str, str]:
-    """Aliases whose target names ``model_id`` or one of its profiles."""
+def _alias_catalog_models(model_registry: ModelRegistry, aliases: dict[str, str]) -> dict[str, str]:
+    """Map each alias to the catalog model that owns its serving route."""
     found = {}
     for alias, target in aliases.items():
         try:
             _bundle, model_name = parse_model_spec(_split_alias_target(target)[0])
         except ValueError:
             continue
-        if model_name.lower() == model_id.lower() or _alias_profile(model_registry, model_id, model_name):
-            found[alias] = target
+        found[alias] = model_registry.get_catalog_model_name(model_name)
     return found
 
 
-def _aliases_broken_by_replacement(
-    model_registry: ModelRegistry, aliases: dict[str, str], model_id: str, config: dict[str, Any]
+def _aliases_displaced_by_routes(
+    model_registry: ModelRegistry, aliases: dict[str, str], model_id: str, profile_names: Iterable[str]
 ) -> list[str]:
-    """Aliases that target a profile of ``model_id``, or a LoRA of it, that ``config`` no longer declares.
+    """Aliases displaced by a new route or by the gateway rebuilding the model variants."""
+    routes = {model_id.lower()} | {f"{model_id}:{name}".lower() for name in profile_names if name != "default"}
+    displaced = []
+    for alias, owner in _alias_catalog_models(model_registry, aliases).items():
+        if owner.lower() == model_id.lower():
+            continue
+        # Both append and replacement deltas rebuild every route under this prefix.
+        if owner.lower().startswith(f"{model_id.lower()}:"):
+            displaced.append(alias)
+            continue
+        target_name = parse_model_spec(_split_alias_target(aliases[alias])[0])[1]
+        if target_name.lower() in routes and owner.lower() != target_name.lower():
+            displaced.append(alias)
+    return sorted(displaced)
+
+
+def _aliases_broken_by_replacement(
+    model_registry: ModelRegistry,
+    aliases: dict[str, str],
+    model_id: str,
+    current: dict[str, Any],
+    config: dict[str, Any],
+) -> list[str]:
+    """Aliases that would lose their route or select a different generation LoRA.
 
     A bare ``model_id`` target routes through the ``default`` profile.
+    Gateway deltas rebuild every route under ``model_id:``, including
+    independent catalog entries sharing that prefix.
     """
     profile_names = [str(name) for name in (config.get("profiles") or {})]
-    declared = {name.lower(): name for name in profile_names}
+    # The registry inserts sorted variants into its lowercase lookup, skipping the bare route.
+    declared = {name.lower(): name for name in sorted(profile_names) if name != "default"}
+    displaced = set(_aliases_displaced_by_routes(model_registry, aliases, model_id, profile_names))
+    # Write IDs are exact keys, but serving routes resolve case-insensitively.
+    current_by_owner = {model_id: current}
     broken = []
-    for alias, target in _aliases_targeting(model_registry, aliases, model_id).items():
-        spec, lora = _split_alias_target(target)
+    for alias, owner in _alias_catalog_models(model_registry, aliases).items():
+        if alias in displaced:
+            broken.append(alias)
+            continue
+        if owner.lower() != model_id.lower():
+            continue
+        spec, lora = _split_alias_target(aliases[alias])
         name = parse_model_spec(spec)[1]
         if name.lower() == model_id.lower():
             # The bare id routes only through the profile named exactly `default`.
+            current_profile = "default"
             profile = "default" if "default" in profile_names else None
         else:
-            profile = declared.get(_alias_profile(model_registry, model_id, name) or "")
-        if profile is None or (lora is not None and lora not in selectable_loras(config, profile)):
+            (current_profile,) = model_registry.get_route_profile_names(name)
+            profile = declared.get(current_profile.lower())
+        if lora is not None and owner not in current_by_owner:
+            current_by_owner[owner] = model_registry.get_full_config(owner) or {}
+        if profile is None or (
+            lora is not None
+            and (
+                lora not in selectable_loras(config, profile)
+                or redirects_generation_lora(current_by_owner[owner], config, current_profile, profile, lora)
+            )
+        ):
             broken.append(alias)
     return sorted(broken)
 
