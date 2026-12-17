@@ -1940,6 +1940,8 @@ def _aliases_broken_by_replacement(
     # The registry inserts sorted variants into its lowercase lookup, skipping the bare route.
     declared = {name.lower(): name for name in sorted(profile_names) if name != "default"}
     displaced = set(_aliases_displaced_by_routes(model_registry, aliases, model_id, profile_names))
+    # Write IDs are exact keys, but serving routes resolve case-insensitively.
+    current_by_owner = {model_id: current}
     broken = []
     for alias, owner in _alias_catalog_models(model_registry, aliases).items():
         if alias in displaced:
@@ -1956,11 +1958,13 @@ def _aliases_broken_by_replacement(
         else:
             (current_profile,) = model_registry.get_route_profile_names(name)
             profile = declared.get(current_profile.lower())
+        if lora is not None and owner not in current_by_owner:
+            current_by_owner[owner] = model_registry.get_full_config(owner) or {}
         if profile is None or (
             lora is not None
             and (
                 lora not in selectable_loras(config, profile)
-                or redirects_generation_lora(current, config, current_profile, profile, lora)
+                or redirects_generation_lora(current_by_owner[owner], config, current_profile, profile, lora)
             )
         ):
             broken.append(alias)

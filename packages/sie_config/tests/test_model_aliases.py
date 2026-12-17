@@ -631,3 +631,29 @@ def test_generation_alias_uses_registry_precedence_for_case_collisions(lora_clie
     assert response.status_code == 409
     assert response.json()["detail"]["aliases"] == ["public"]
     assert _epoch(lora_client) == before
+
+
+@pytest.mark.parametrize("append", [False, True])
+@pytest.mark.parametrize("target", ["acme/policy?lora=v8", "acme/policy:same?lora=v8"])
+def test_case_variant_model_id_preserves_aliased_lora_source(root: Path, append: bool, target: str) -> None:
+    client = _client(root, store=False)
+    models = "/v1/configs/models"
+    config = yaml.safe_load(_lora_model(tasks={"generate": {"context_length": 1024, "max_output_tokens": 16}}))
+    assert client.put(f"{models}/acme/policy", content=yaml.safe_dump(config)).status_code == 200
+    assert client.put("/v1/configs/aliases/public", json={"target": target}).status_code == 200
+    before = _epoch(client)
+
+    config["sie_id"] = "Acme/Policy"
+    paths = config["profiles"]["default"]["adapter_options"]["loadtime"]["lora_paths"]
+    original = paths["v8"]
+    paths["v8"] = "acme/other"
+    write = client.post if append else client.put
+    path = models if append else f"{models}/Acme/Policy"
+    refused = write(path, content=yaml.safe_dump(config))
+
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["error"] == "model_aliased"
+    assert refused.json()["detail"]["aliases"] == ["public"]
+    assert _epoch(client) == before
+    paths["v8"] = original
+    assert write(path, content=yaml.safe_dump(config)).status_code == (201 if append else 200)
