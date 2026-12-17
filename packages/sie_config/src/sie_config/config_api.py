@@ -1004,19 +1004,6 @@ async def add_model(request: Request) -> Response:
                     detail={"error": "validation_error", "details": [{"message": str(e)}]},
                 ) from e
 
-            if created_profiles:
-                broken_aliases = _aliases_displaced_by_routes(model_registry, aliases, model_id, created_profiles)
-                if broken_aliases:
-                    raise HTTPException(
-                        status_code=409,
-                        detail={
-                            "error": "model_aliased",
-                            "model_id": model_id,
-                            "aliases": broken_aliases,
-                            "message": "The new routes may take over an alias target. Move the aliases first.",
-                        },
-                    )
-
             existing_config = model_registry.get_full_config(model_id)
             written_profiles = config.get("profiles") or {}
             _reject_undeclared_upstreams(
@@ -1104,6 +1091,21 @@ async def add_model(request: Request) -> Response:
             # the NATS delta and export write the model it holds, so that model
             # is checked before anything is written, when the append grows it.
             appended = model_registry.appended_full_config(config, created_profiles)
+            if created_profiles and appended is not None:
+                broken_aliases = _aliases_broken_by_replacement(
+                    model_registry, aliases, model_id, existing_config or {}, appended
+                )
+                if broken_aliases:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "error": "model_aliased",
+                            "model_id": model_id,
+                            "aliases": broken_aliases,
+                            "message": "The new routes may take over an alias target. Move the aliases first.",
+                        },
+                    )
+
             if appended is not None:
                 _reject_past_stored_caps(appended)
 
@@ -1905,11 +1907,15 @@ def _alias_catalog_models(model_registry: ModelRegistry, aliases: dict[str, str]
 def _aliases_displaced_by_routes(
     model_registry: ModelRegistry, aliases: dict[str, str], model_id: str, profile_names: Iterable[str]
 ) -> list[str]:
-    """Aliases whose current profile route would resolve to model_id after it gains these routes."""
+    """Aliases displaced by a new route or by the gateway rebuilding the model variants."""
     routes = {model_id.lower()} | {f"{model_id}:{name}".lower() for name in profile_names if name != "default"}
     displaced = []
     for alias, owner in _alias_catalog_models(model_registry, aliases).items():
         if owner.lower() == model_id.lower():
+            continue
+        # Both append and replacement deltas rebuild every route under this prefix.
+        if owner.lower().startswith(f"{model_id.lower()}:"):
+            displaced.append(alias)
             continue
         target_name = parse_model_spec(_split_alias_target(aliases[alias])[0])[1]
         if target_name.lower() in routes and owner.lower() != target_name.lower():
@@ -1931,11 +1937,12 @@ def _aliases_broken_by_replacement(
     independent catalog entries sharing that prefix.
     """
     profile_names = [str(name) for name in (config.get("profiles") or {})]
-    declared = {name.lower(): name for name in profile_names}
+    # The registry inserts sorted variants into its lowercase lookup, skipping the bare route.
+    declared = {name.lower(): name for name in sorted(profile_names) if name != "default"}
     displaced = set(_aliases_displaced_by_routes(model_registry, aliases, model_id, profile_names))
     broken = []
     for alias, owner in _alias_catalog_models(model_registry, aliases).items():
-        if alias in displaced or owner.lower().startswith(f"{model_id.lower()}:"):
+        if alias in displaced:
             broken.append(alias)
             continue
         if owner.lower() != model_id.lower():

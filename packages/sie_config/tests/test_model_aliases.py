@@ -58,6 +58,23 @@ def _epoch(client: TestClient) -> dict:
     return client.get("/v1/configs/epoch").json()
 
 
+def test_appending_a_profile_cannot_displace_an_independent_alias_route(root: Path) -> None:
+    client = _client(root)
+    for model in ("acme/base", "acme/base:v1"):
+        assert client.put(f"/v1/configs/models/{model}", content=_model_yaml(model)).status_code == 200
+    assert client.put("/v1/configs/aliases/pinned", json={"target": "acme/base:v1"}).status_code == 200
+    before = _epoch(client)
+
+    addition = yaml.safe_dump({"sie_id": "acme/base", "profiles": {"other": {"adapter_path": ADAPTER}}})
+    response = client.post("/v1/configs/models", content=addition)
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["aliases"] == ["pinned"]
+    assert _epoch(client) == before
+    assert client.delete("/v1/configs/aliases/pinned").status_code == 200
+    assert client.post("/v1/configs/models", content=addition).status_code == 201
+
+
 def test_switch_and_roll_back_an_alias(root: Path) -> None:
     client = _client(root)
     before = _epoch(client)
@@ -587,3 +604,30 @@ def test_replacement_cannot_redirect_a_generation_alias(
     if original_profile != "same":
         profiles[changed_profile]["adapter_options"]["loadtime"]["lora_paths"]["v8"] = paths["v8"]
         assert lora_client.put(path, content=yaml.safe_dump(config)).status_code == 200
+
+
+@pytest.mark.parametrize("append", [False, True])
+def test_generation_alias_uses_registry_precedence_for_case_collisions(lora_client: TestClient, append: bool) -> None:
+    path = "/v1/configs/models/acme/policy"
+    config = yaml.safe_load(_lora_model(tasks={"generate": {"context_length": 1024, "max_output_tokens": 16}}))
+    profiles = config["profiles"]
+    profiles["Same"] = profiles.pop("same")
+    if not append:
+        profiles["same"] = {"extends": "default"}
+    assert lora_client.put(path, content=yaml.safe_dump(config)).status_code == 200
+    target = "acme/policy:same?lora=v8"
+    assert lora_client.put("/v1/configs/aliases/public", json={"target": target}).status_code == 200
+    before = _epoch(lora_client)
+
+    changed = {"extends": "default", "adapter_options": {"loadtime": {"lora_paths": {"v8": "acme/other"}}}}
+    if append:
+        addition = {"sie_id": "acme/policy", "profiles": {"same": changed}}
+        response = lora_client.post("/v1/configs/models", content=yaml.safe_dump(addition))
+    else:
+        profiles["same"] = changed
+        profiles["Same"] = profiles.pop("Same")
+        response = lora_client.put(path, content=yaml.safe_dump(config, sort_keys=False))
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["aliases"] == ["public"]
+    assert _epoch(lora_client) == before
