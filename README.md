@@ -74,7 +74,8 @@ If you would rather not run a server, [SIE Serverless](https://superlinked.com/s
 **1. Start the server**
 
 ```bash
-# macOS (Apple Silicon) or Linux, native (requires Python 3.12)
+# macOS (Apple Silicon) or Linux, native (requires Python 3.12 or 3.13)
+# For the default Linux GPU bundle, use Python 3.12. On 3.13, use sie-server resolve-deps -b default --cpu.
 pip install "sie-server[local]" && sie-server serve
 
 # Linux, NVIDIA GPU

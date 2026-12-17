@@ -365,7 +365,12 @@ def resolve_deps(
     older release than an unconstrained build of the same commit. Stdout stays
     the bundle requirements.
     """
-    from sie_server.bundle_requirements import lock_constraint_lines, parse_uv_lock
+    from sie_server.bundle_requirements import (
+        incompatible_wheels,
+        interpreter_python,
+        lock_constraint_lines,
+        parse_uv_lock,
+    )
     from sie_server.core.deps import collect_bundle_deps
 
     if (lock is None) != (constraints_output is None):
@@ -409,6 +414,23 @@ def resolve_deps(
             typer.echo("Dependency conflicts detected:", err=True)
             for conflict in result.conflicts:
                 typer.echo(f"  - {conflict}", err=True)
+        raise typer.Exit(1)
+
+    incompatible = incompatible_wheels(result.requirements)
+    if incompatible:
+        running = f"Python {interpreter_python()}"
+        for wheel in incompatible:
+            needs = " or ".join(f"Python {version}" for version in wheel.pythons)
+            way_out = (
+                f"rerun with --cpu to leave out CUDA-only packages, or use {needs}"
+                if wheel.cuda_only
+                else f"use {needs}"
+            )
+            typer.echo(
+                f"Error: {wheel.name} wheel {wheel.filename} is built for {', '.join(wheel.wheel_tags)} ({needs}) "
+                f"and cannot be installed on {running}: {way_out}",
+                err=True,
+            )
         raise typer.Exit(1)
 
     if constraints_output is not None and lock is not None:

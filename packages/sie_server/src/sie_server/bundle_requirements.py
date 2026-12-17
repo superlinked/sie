@@ -13,8 +13,11 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from typing import cast
+from urllib.parse import unquote, urlsplit
 
+from packaging import markers, tags
 from packaging.requirements import Requirement
+from packaging.utils import parse_wheel_filename
 from packaging.version import InvalidVersion, Version
 
 _CUDA_ONLY_PACKAGES = frozenset({"fla-core", "flash-attn", "flashinfer-jit-cache", "xformers"})
@@ -57,6 +60,62 @@ def resolve_bundle_requirements(
 
         requirements.append(f"{package}{constraint}" if constraint else package)
     return requirements
+
+
+@dataclass(frozen=True)
+class IncompatibleWheel:
+    """A direct wheel URL whose python and ABI tags this interpreter cannot install."""
+
+    name: str
+    filename: str
+    wheel_tags: tuple[str, ...]
+
+    @property
+    def cuda_only(self) -> bool:
+        return _normalize_package_name(self.name) in _CUDA_ONLY_PACKAGES
+
+    @property
+    def pythons(self) -> tuple[str, ...]:
+        """Python versions named by the wheel's interpreter tags, such as ``3.12``."""
+        versions = {
+            f"{digits[0]}.{digits[1:]}" if len(digits) > 1 else digits
+            for tag in self.wheel_tags
+            if (digits := re.sub(r"^[a-z]+", "", tag.split("-", maxsplit=1)[0]))
+        }
+        return tuple(sorted(versions))
+
+
+def interpreter_python() -> str:
+    """The ``python_version`` markers and wheel tags are evaluated against, such as ``3.13``."""
+    return markers.default_environment()["python_version"]
+
+
+def incompatible_wheels(requirements: Sequence[str]) -> list[IncompatibleWheel]:
+    """Direct wheel URLs, active on this interpreter, that it cannot install.
+
+    Only the interpreter and ABI tags of the wheel filename are compared with
+    ``packaging.tags.sys_tags()``. A requirement whose marker is false here is
+    skipped, because an installer on this interpreter never reaches it.
+    """
+    supported = {(tag.interpreter, tag.abi) for tag in tags.sys_tags()}
+    found: list[IncompatibleWheel] = []
+    for text in requirements:
+        requirement = Requirement(text)
+        if not requirement.url or (requirement.marker is not None and not requirement.marker.evaluate()):
+            continue
+        filename = unquote(urlsplit(requirement.url).path.rsplit("/", maxsplit=1)[-1])
+        if not filename.endswith(".whl"):
+            continue
+        wheel_tags = parse_wheel_filename(filename)[3]
+        if not any((tag.interpreter, tag.abi) in supported for tag in wheel_tags):
+            found.append(
+                IncompatibleWheel(
+                    name=requirement.name,
+                    filename=filename,
+                    wheel_tags=tuple(sorted({f"{tag.interpreter}-{tag.abi}" for tag in wheel_tags})),
+                )
+            )
+    return found
 
 
 def normalized_bundle_requirements(bundle_deps: Mapping[str, object]) -> list[str]:
