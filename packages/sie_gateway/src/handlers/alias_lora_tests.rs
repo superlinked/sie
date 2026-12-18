@@ -502,7 +502,15 @@ async fn an_alias_with_a_lora_is_never_bridged_to_a_remote_profile() {
         .iter()
         .filter(|route| route.body.get("stream").is_some())
     {
-        for (target, bundle) in [("acme/chat", "remote"), ("acme/chat?lora=v8", "default")] {
+        let mut cases = vec![
+            ("acme/chat", route.body.clone(), "remote"),
+            ("acme/chat?lora=v8", route.body.clone(), "default"),
+        ];
+        if route.path == "/v1/chat/completions" {
+            let body = set(&route.body, &["lora_adapter"], json!("v8"));
+            cases.push(("acme/chat", body, "default"));
+        }
+        for (target, body, bundle) in cases {
             let mut gateway = TestGateway::new(&[&chat]).await;
             gateway.add_model_alias("public/chat", target);
             gateway
@@ -511,7 +519,7 @@ async fn an_alias_with_a_lora_is_never_bridged_to_a_remote_profile() {
             gateway
                 .add_verified_worker("remote-1", REMOTE_LANE, &["acme/chat:remote"])
                 .await;
-            let (_, answer) = send(&gateway, route, &route.body).await;
+            let (_, answer) = send(&gateway, route, &body).await;
             let dispatched = gateway.dispatcher.dispatched();
             assert_eq!(
                 dispatched.last().map(|work| work.bundle.as_str()),
