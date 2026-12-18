@@ -450,7 +450,7 @@ def _common(body: dict[str, Any]) -> str:
     try:
         split_lora_selection(body)
     except InvalidLoraSelectionError as exc:
-        raise invalid(str(exc), "lora_adapter") from exc
+        raise invalid(str(exc), exc.field) from exc
     model = _text(body.get("model"), "model")
     if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", model) is None or ".." in model:
         raise invalid("invalid model id", "model")
