@@ -227,7 +227,10 @@ def _remote_forbidden(request: Request) -> bool:
         return True
     raise HTTPException(
         status_code=status.HTTP_400_BAD_REQUEST,
-        detail={"code": ErrorCode.INVALID_INPUT.value, "message": f"{REMOTE_HEADER} accepts only '{_FORBID}'"},
+        detail={
+            "code": ErrorCode.INVALID_INPUT.value,
+            "message": f"{REMOTE_HEADER} accepts only one value: '{_FORBID}'",
+        },
     )
 
 
