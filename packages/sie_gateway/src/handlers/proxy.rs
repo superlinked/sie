@@ -10138,8 +10138,8 @@ async fn proxy_chat_inner(
         },
         &resolved.bundle,
         &parts.extensions,
-        // A remote profile does not serve the LoRA an alias pins.
-        resolved.lora.is_none() && !native_request_has_profile_selector(&body_bytes, false),
+        // The remote profile cannot serve a LoRA selected by the caller or an alias.
+        params.lora_adapter.is_none() && !native_request_has_profile_selector(&body_bytes, false),
         (params.max_new_tokens, "max_completion_tokens"),
         metric_labels_slot.as_ref(),
     )
