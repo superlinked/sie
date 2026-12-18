@@ -151,18 +151,21 @@ one engine round trip, so a small value caps it. Before the worker reports ready
 scores batches of a short sample of every size from 1 up to what one call takes,
 at most 128 rows, independent of `max_concurrent_dispatch`.
 
-The model YAML holds what does not change between retrains:
+Put the adapter settings that stay the same between retrains under
+`profiles.default` in the model YAML.
 
 ```yaml
-adapter_path: sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter
-adapter_options:
-  loadtime:
-    prompt_template: "Message: {text}\nLabel:"   # exactly one {text} slot
-    labels: {spam: " A", harassment: " B", violence: " C"}
-    none_label: " N"          # optional
-    scoring: softmax          # or sigmoid: each label against none_label
-    max_forward_tokens: 16384
-    extra_launch_args: [--quantization, fp8]
+profiles:
+  default:
+    adapter_path: sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter
+    adapter_options:
+      loadtime:
+        prompt_template: "Message: {text}\nLabel:"   # exactly one {text} slot
+        labels: {spam: " A", harassment: " B", violence: " C"}
+        none_label: " N"          # optional
+        scoring: softmax          # or sigmoid: each label against none_label
+        max_forward_tokens: 16384
+        extra_launch_args: [--quantization, fp8]
 ```
 
 A `decision_config.json` in the checkpoint directory holds what is refitted on
