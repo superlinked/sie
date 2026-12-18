@@ -310,6 +310,41 @@ def test_model_loading_unit_override_is_prometheus_only(tmp_path: Path, remote_e
             )
 
 
+def _named_metrics(statement: str) -> set[str]:
+    names = set(re.findall(r'name == "([^"]+)"', statement))
+    for alternation in re.findall(r'IsMatch\((?:metric[.])?name, "\^\(([^"]*)\)\$"\)', statement):
+        names.update(name.replace("[.]", ".") for name in alternation.split("|"))
+    return names
+
+
+@pytest.mark.parametrize("remote_enabled", [False, True])
+def test_collector_carries_every_config_service_metric(tmp_path: Path, remote_enabled: bool) -> None:
+    contract = yaml.safe_load((ROOT / "telemetry/contract.yaml").read_text())
+    declared = {metric["name"] for metric in contract["metrics"] if metric["owner"] == "config"}
+    assert "sie.config.export.nonfinite" in declared
+    config, _ = render_collector_config(tmp_path, remote_enabled=remote_enabled)
+    processors = config["processors"]
+    filters = ["filter/prometheus_application_contract"]
+    if remote_enabled:
+        filters.append("filter/remote_application_contract")
+    for key in filters:
+        statements = processors[key]["metrics"]["metric"]
+        (owner,) = [
+            statement
+            for statement in statements
+            if statement.startswith('resource.attributes["service.name"] == "sie-config" and not IsMatch')
+        ]
+        assert declared <= _named_metrics(statements[0]), key
+        assert _named_metrics(owner) == declared, key
+    canonical = processors["transform/contract_metrics"]["metric_statements"]
+    for context, prefix in (("metric", "set(unit, "), ("datapoint", "keep_keys(attributes, ")):
+        (group,) = [group for group in canonical if group["context"] == context]
+        covered = set().union(
+            *(_named_metrics(statement) for statement in group["statements"] if statement.startswith(prefix))
+        )
+        assert declared <= covered, context
+
+
 def test_scaledobject_apply_hook_also_runs_on_rollback(tmp_path: Path) -> None:
     hooks = hook_events(tmp_path, AUTOSCALING_VALUES, KEDA_APPLY_TEMPLATE)
 
