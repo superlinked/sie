@@ -371,6 +371,26 @@ def test_served_lora_alias_is_admitted_on_decision_routes(dispatch, endpoint, se
     assert dispatch.worker.call_args.kwargs["options"]["lora"] == "legal"
 
 
+@pytest.mark.parametrize(
+    ("selectors", "param"),
+    [
+        ({"lora_adapter": "v1", "lora": "v2"}, "lora"),
+        ({"lora_id": "v2", "lora_adapter": None}, "lora_id"),
+        ({"lora": "v1", "lora_id": None}, "lora_id"),
+        ({"lora_adapter": "v1", "lora": "v1", "lora_id": "v2"}, "lora_id"),
+        ({"lora": False}, "lora"),
+        ({"lora_id": " "}, "lora_id"),
+    ],
+)
+def test_decisions_names_the_invalid_lora_selector(dispatch, selectors, param):
+    body = FIXTURE["requests"][0]["request"]
+    response = dispatch.client.post("/v1/decisions", json={**body, **selectors})
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == param
+    dispatch.route.assert_not_awaited()
+    dispatch.worker.assert_not_awaited()
+
+
 @pytest.mark.parametrize("endpoint", ["decisions", "systemone"])
 @pytest.mark.parametrize(
     "selectors",
