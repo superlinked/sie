@@ -14,6 +14,10 @@ LORA_SELECTION_FIELDS = ("lora_adapter", "lora", "lora_id")
 class InvalidLoraSelectionError(ValueError):
     """A request contains an invalid or inconsistent LoRA selector."""
 
+    def __init__(self, message: str, *, field: str | None = None) -> None:
+        super().__init__(message)
+        self.field = field
+
 
 @dataclass(frozen=True)
 class LoraSelection:
@@ -39,9 +43,11 @@ def split_lora_selection(options: Mapping[str, Any]) -> tuple[LoraSelection, dic
     for index, field in enumerate(fields):
         candidate = options[field]
         if candidate is not None and (not isinstance(candidate, str) or not candidate.strip()):
-            raise InvalidLoraSelectionError(f"'{field}' must be a non-empty string or null")
+            raise InvalidLoraSelectionError(f"'{field}' must be a non-empty string or null", field=field)
         if index and candidate != value:
-            raise InvalidLoraSelectionError("LoRA selector fields must agree, including explicit null values")
+            raise InvalidLoraSelectionError(
+                "LoRA selector fields must agree, including explicit null values", field=field
+            )
         value = candidate
     return (
         LoraSelection(provided=bool(fields), value=value, fields=fields),
