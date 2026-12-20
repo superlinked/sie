@@ -142,12 +142,29 @@ export class SIEEmbeddingFunction implements IEmbeddingFunction {
   /**
    * Generate embeddings for documents.
    *
-   * This method is called by ChromaDB when adding documents or querying.
+   * This method is called by ChromaDB when adding documents.
+   * ChromaDB 1.x also calls it for queries.
    *
    * @param texts - Array of document texts to embed.
    * @returns Array of embedding vectors.
    */
   async generate(texts: string[]): Promise<number[][]> {
+    return this.encode(texts, false);
+  }
+
+  /**
+   * Generate embeddings for query texts.
+   *
+   * ChromaDB 3.x calls this for queries. Uses isQuery for asymmetric models.
+   *
+   * @param texts - Array of query texts to embed.
+   * @returns Array of embedding vectors.
+   */
+  async generateForQueries(texts: string[]): Promise<number[][]> {
+    return this.encode(texts, true);
+  }
+
+  private async encode(texts: string[], isQuery: boolean): Promise<number[][]> {
     if (texts.length === 0) {
       return [];
     }
@@ -155,6 +172,7 @@ export class SIEEmbeddingFunction implements IEmbeddingFunction {
     const items = texts.map((text) => ({ text }));
     const options: EncodeOptions = {
       outputTypes: ["dense"],
+      ...(isQuery && { isQuery: true }),
     };
 
     const results = await this.client.encode(this.model, items, options);
@@ -266,6 +284,22 @@ export class SIESparseEmbeddingFunction {
    * @returns Array of sparse embeddings with indices and values.
    */
   async generate(texts: string[]): Promise<SparseEmbedding[]> {
+    return this.encode(texts, false);
+  }
+
+  /**
+   * Generate sparse embeddings for query texts.
+   *
+   * ChromaDB 3.x calls this for queries. Uses isQuery for asymmetric models.
+   *
+   * @param texts - Array of query texts to embed.
+   * @returns Array of sparse embeddings with indices and values.
+   */
+  async generateForQueries(texts: string[]): Promise<SparseEmbedding[]> {
+    return this.encode(texts, true);
+  }
+
+  private async encode(texts: string[], isQuery: boolean): Promise<SparseEmbedding[]> {
     if (texts.length === 0) {
       return [];
     }
@@ -273,6 +307,7 @@ export class SIESparseEmbeddingFunction {
     const items = texts.map((text) => ({ text }));
     const options: EncodeOptions = {
       outputTypes: ["sparse"],
+      ...(isQuery && { isQuery: true }),
     };
 
     const results = await this.client.encode(this.model, items, options);
