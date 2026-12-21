@@ -140,6 +140,7 @@ from ._shared import (
     RESOURCE_EXHAUSTED_MAX_RETRIES,
     SDK_VERSION_HEADER,
     SERVER_VERSION_HEADER,
+    SUBMIT_TIMEOUT_FLOOR_S,
     AcceptedRequest,
     attach_gateway_timing,
     attach_request_metadata,
@@ -194,6 +195,7 @@ from ._shared import (
     sse_chunk_error,
     sse_chunk_raw_message,
     sse_headers,
+    submit_retry_delay,
     transport_failure_message,
     url_cannot_be_sent,
     url_is_not_valid,
@@ -3677,20 +3679,33 @@ class _AsyncNamespace:
     def __init__(self, client: SIEAsyncClient) -> None:
         self._c = client
 
-    async def _request_json(
-        self,
-        method: str,
-        url: str,
-        *,
-        json_body: Any = None,
-        timeout_s: float | None = None,
-    ) -> Any:
-        """One JSON request over the client's aiohttp session (bearer auth reused).
+    async def _request_json(self, method: str, url: str) -> Any:
+        """One JSON request over the client's aiohttp session (bearer auth reused)."""
+        # A POST without a body sends JSON ``null``.
+        return self._read_json(await self._send_json(method, url, data=b"null"))
 
-        ``timeout_s`` overrides the session default for a single call — long-running
-        POSTs (jobs.submit / batches.create) floor it to 120s so a large preflight
-        does not abort while the server keeps working.
+    async def _submit_json(self, url: str, json_body: Any) -> Any:
+        """``POST`` new work, sending it again while the gateway refuses it as busy.
+
+        :func:`submit_retry_delay` decides what is retried. Each attempt has the
+        whole submit timeout, because a shorter one could give up on a submit the
+        server accepts. No retry starts later than one submit timeout after the
+        first attempt.
         """
+        # Serialized once, so a caller that changes its items during a wait
+        # does not change the job.
+        data = json.dumps(json_body).encode("utf-8")
+        timeout_s = max(self._c._timeout, SUBMIT_TIMEOUT_FLOOR_S)
+        start_time = time.monotonic()
+        while True:
+            response = await self._send_json("POST", url, data=data, timeout_s=timeout_s)
+            delay = submit_retry_delay(response, start_time=start_time, timeout=timeout_s)
+            if delay is None:
+                return self._read_json(response)
+            self._c._record_retry()
+            await asyncio.sleep(delay)
+
+    async def _send_json(self, method: str, url: str, *, data: bytes, timeout_s: float | None = None) -> _AioResponse:
         headers = {"Accept": JSON_CONTENT_TYPE}
         try:
             if method == "GET":
@@ -3708,7 +3723,7 @@ class _AsyncNamespace:
                 headers["Content-Type"] = JSON_CONTENT_TYPE
                 response = await self._c._post(
                     url,
-                    data=json.dumps(json_body).encode("utf-8"),
+                    data=data,
                     headers=headers,
                     timeout_s=timeout_s,
                 )
@@ -3718,6 +3733,9 @@ class _AsyncNamespace:
         except (aiohttp.ClientError, OSError) as e:
             msg = transport_failure_message(e, method, self._c._base_url, url, summary="Failed to connect")
             raise SIEConnectionError(msg) from e
+        return response
+
+    def _read_json(self, response: _AioResponse) -> Any:
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
         self._c._check_server_version(response)
@@ -3751,12 +3769,7 @@ class _AsyncJobs(_AsyncNamespace):
             output_types=output_types,
             options=options,
         )
-        return await self._request_json(
-            "POST",
-            "/v1/jobs",
-            json_body=body,
-            timeout_s=max(self._c._timeout, 120.0),
-        )
+        return await self._submit_json("/v1/jobs", body)
 
     async def get(self, job_id: str) -> JobStatus:
         """Async ``jobs.get``."""
@@ -4082,7 +4095,7 @@ class _AsyncBatches(_AsyncNamespace):
         }
         if metadata is not None:
             body["metadata"] = metadata
-        return await self._request_json("POST", "/v1/batches", json_body=body, timeout_s=max(self._c._timeout, 120.0))
+        return await self._submit_json("/v1/batches", body)
 
     async def retrieve(self, batch_id: str) -> Batch:
         """Async ``batches.retrieve`` (``GET /v1/batches/{id}``)."""

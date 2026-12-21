@@ -553,6 +553,16 @@ ago. None of them means the credit balance ran out, and none is billed.
 lists how each response is classified; the Python and TypeScript SDKs
 both test against it.
 
+`jobs.submit` and `batches.create` start new work each time the server
+accepts them, so they retry only a `503 QUEUE_UNAVAILABLE` or
+`503 KEY_STATE_UNAVAILABLE` that carries `Retry-After`: the gateway sends
+that before it accepts anything. Retries start within one submit
+timeout (the read timeout, at least 120 s) of the first attempt; then the
+refusal is raised as a `ServerError`. Any other error, including a
+`429`, a timeout and a lost connection, is raised at once. After a timeout
+or a lost connection, look for the work with `jobs.list()` or
+`batches.list()` before submitting again.
+
 SIE Cloud answers `403` when it will not serve a request through SIE
 Relay, its partner capacity. The SDK raises `RelayUnavailableError`, a
 `RequestError` subclass that carries the server's message, and never

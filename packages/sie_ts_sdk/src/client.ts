@@ -101,6 +101,7 @@ import {
 import {
   admissionRetryDelay,
   nextOomRetryDelay,
+  submitRetryDelay,
   withProvisioningRetry,
 } from "./internal/provisioning.js";
 import { applyRetryJitter } from "./internal/retry.js";
@@ -234,7 +235,17 @@ function toModelInfo(wire: WireModelInfo): ModelInfo {
 
 /** The `client.jobs` batch namespace. */
 export interface JobsNamespace {
-  /** Submit a batch job (`POST /v1/jobs`). */
+  /**
+   * Submit a batch job (`POST /v1/jobs`).
+   *
+   * The job is sent again, after the `Retry-After` wait, only when the gateway
+   * refuses it before accepting it: `503 QUEUE_UNAVAILABLE` or
+   * `503 KEY_STATE_UNAVAILABLE` with a usable `Retry-After`. Retries start
+   * within one submit timeout (the client's `timeoutMs`, at least 120000 ms) of
+   * the first attempt, or within `provisionTimeout` when that is shorter; after
+   * that the refusal is thrown as a `ServerError`. A timeout, a lost connection
+   * and every other error are thrown at once, because the job may already exist.
+   */
   submit(options: SubmitJobOptions): Promise<JobSubmitResult>;
   /** Fetch a job's public status doc (`GET /v1/jobs/{id}`). */
   get(jobId: string): Promise<JobStatus>;
@@ -319,7 +330,10 @@ export interface FilesNamespace {
  * is mechanical.
  */
 export interface BatchesNamespace {
-  /** Create a batch (`POST /v1/batches`); returns the Batch object. */
+  /**
+   * Create a batch (`POST /v1/batches`); returns the Batch object. A refusal is
+   * retried as for `client.jobs.submit`.
+   */
   create(options: {
     input_file_id: string;
     endpoint?: string;
@@ -3383,6 +3397,8 @@ export class SIEClient {
    * `onError` runs BEFORE the generic {@link handleError} dispatch, so a route
    * with its own typed failure taxonomy (the #2435 cost estimate's unroutable
    * verdict) can short-circuit without a second copy of this request path.
+   *
+   * A string `body` is sent as it is: it is JSON already.
    */
   private async jsonRequest<T>(
     path: string,
@@ -3400,7 +3416,7 @@ export class SIEClient {
     const init: RequestInit = { method, headers };
     if (body !== undefined) {
       headers["Content-Type"] = JSON_CONTENT_TYPE;
-      init.body = JSON.stringify(body);
+      init.body = typeof body === "string" ? body : JSON.stringify(body);
     }
 
     const controller = new AbortController();
@@ -3429,13 +3445,36 @@ export class SIEClient {
     }
   }
 
+  /**
+   * `POST` new work, sending it again while the gateway refuses it as busy.
+   *
+   * {@link submitRetryDelay} decides what is retried. Each attempt has the whole
+   * submit timeout, because a shorter one could give up on a submit the server
+   * accepts. No retry starts later than one submit timeout after the first
+   * attempt, or `provisionTimeout` when that is shorter.
+   */
+  private async submitJson<T>(path: string, body: unknown): Promise<T> {
+    // Serialized once, so a caller that changes its items during a wait does
+    // not change the job.
+    const json = JSON.stringify(body);
+    const timeoutMs = Math.max(this.timeout, DEFAULT_LONG_RUNNING_TIMEOUT);
+    const provisionTimeoutMs = Math.min(timeoutMs, this.provisionTimeout);
+    const startTime = Date.now();
+    while (true) {
+      const retry: { delayMs?: number } = {};
+      try {
+        return await this.jsonRequest<T>(path, "POST", json, timeoutMs, async (response) => {
+          retry.delayMs = await submitRetryDelay(response, { startTime, provisionTimeoutMs });
+        });
+      } catch (error) {
+        if (retry.delayMs === undefined) throw error;
+      }
+      await sleep(retry.delayMs);
+    }
+  }
+
   private async jobSubmit(options: SubmitJobOptions): Promise<JobSubmitResult> {
-    return this.jsonRequest<JobSubmitResult>(
-      "/v1/jobs",
-      "POST",
-      buildJobBody(options),
-      Math.max(this.timeout, DEFAULT_LONG_RUNNING_TIMEOUT),
-    );
+    return this.submitJson<JobSubmitResult>("/v1/jobs", buildJobBody(options));
   }
 
   private async jobGet(jobId: string): Promise<JobStatus> {
@@ -3757,12 +3796,7 @@ export class SIEClient {
     if (options.metadata !== undefined) {
       body.metadata = options.metadata;
     }
-    return this.jsonRequest<Batch>(
-      "/v1/batches",
-      "POST",
-      body,
-      Math.max(this.timeout, DEFAULT_LONG_RUNNING_TIMEOUT),
-    );
+    return this.submitJson<Batch>("/v1/batches", body);
   }
 
   private async batchRetrieve(batchId: string): Promise<Batch> {
