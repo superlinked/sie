@@ -91,6 +91,7 @@ from sie_server.core.video_frames import (
     check_generation_video_bounds,
     sniff_video_container,
 )
+from sie_server.core.worker.types import LoraLoadFailedError
 from sie_server.observability import worker_telemetry as _metrics
 from sie_server.observability.lifecycle import current_lifecycle, observe_generation
 from sie_server.processors.generate_params import extract_generate_params
@@ -1987,14 +1988,18 @@ class StreamingProcessor:
         if params.lora_adapter is not None and adapter.lora_capability() is not None:
             try:
                 ready, _ = await self._registry.ensure_lora_loaded_async(model_id, params.lora_adapter)
-            except ValueError:
+            except ValueError as exc:
                 await self._terminal_error_then_settle(
                     reply_subject,
                     request_id=request_id,
                     attempt_id=attempt_id,
                     seq=0,
                     code="invalid_request",
-                    message="The selected profile does not support this LoRA adapter",
+                    message=(
+                        exc.describe({"lora_adapter": params.lora_adapter})
+                        if isinstance(exc, LoraLoadFailedError)
+                        else "The selected profile does not support this LoRA adapter"
+                    ),
                     param="lora_adapter",
                     msg=msg,
                 )

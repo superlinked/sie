@@ -23,6 +23,7 @@ from sie_server.config.model import (
 from sie_server.core.inference_output import SparseVector
 from sie_server.core.load_errors import LoadErrorClass, LoadFailure
 from sie_server.core.registry import ModelRegistry
+from sie_server.core.worker.types import LoraLoadFailedError
 
 # Patch msgpack for numpy support
 m.patch()
@@ -1005,6 +1006,22 @@ class TestEncodeLoraRouting:
         assert response.json()["detail"]["code"] == "INVALID_INPUT"
         registry.ensure_lora_loaded_async.assert_not_called()
         adapter.encode.assert_not_called()
+
+    def test_a_lora_that_breaks_after_admission_is_named_to_the_caller_who_sent_it(
+        self, lora_client: tuple[TestClient, MagicMock, MagicMock]
+    ) -> None:
+        client, _, _ = lora_client
+        options = {"profile": "us-regulatory", "lora_id": "org/test-lora"}
+        error = LoraLoadFailedError("org/test-lora", model="test-model", reason="bad field")
+        with patch("sie_server.api.encode.EncodePipeline.run_encode", side_effect=error):
+            response = client.post(
+                "/v1/encode/test-model",
+                json={"items": [{"text": "Hello"}], "params": {"options": options}},
+                headers=JSON_HEADERS,
+            )
+
+        assert response.status_code == 400, response.text
+        assert response.json()["detail"]["message"].startswith("LoRA 'org/test-lora' failed to load")
 
     def test_no_lora_id_does_not_set_lora_key(self, lora_client: tuple[TestClient, MagicMock, MagicMock]) -> None:
         """Without a LoRA, options['lora'] must remain unset (no spurious routing)."""

@@ -46,6 +46,7 @@ from sie_server.adapters.sglang.embedding import SGLangEmbeddingAdapter
 from sie_server.api.helpers import ModelStateChecker
 from sie_server.config.model import AdapterOptions, EmbeddingDim, EncodeTask, ModelConfig, ProfileConfig, Tasks
 from sie_server.core.inference_output import EncodeOutput
+from sie_server.core.load_errors import permanent_lora_failure
 from sie_server.core.model_loader import DEFAULT_MAX_LORAS, LoadedLora, LoadedModel, ModelLoader
 from sie_server.core.prepared import make_text_item
 from sie_server.core.registry import ModelRegistry
@@ -1414,6 +1415,15 @@ class TestPeftLoraLoadsOnlyTheFetchedDirectory:
             adapter.load_lora(lora, revision="c" * 40, source=source)
         assert adapter.load_lora(lora, source=source) > 0
         assert lora in adapter._loaded_loras
+
+    @pytest.mark.parametrize("content", ["[]", "null", '{"peft_type": "NEW"}', "{}"])
+    def test_a_config_that_declares_no_lora_is_refused_for_good(self, tmp_path: Path, content: str) -> None:
+        lora = _save_plain_lora(tmp_path / "wrong")
+        (Path(lora) / "adapter_config.json").write_text(content)
+
+        with pytest.raises(ValueError, match="LoRA configuration must") as failed:
+            _embedding_with_tiny_model().fetch_lora(lora)
+        assert permanent_lora_failure(failed.value) == str(failed.value)
 
     def test_a_repo_id_source_never_reaches_the_hub(self, monkeypatch: pytest.MonkeyPatch) -> None:
         adapter = _embedding_with_tiny_model()

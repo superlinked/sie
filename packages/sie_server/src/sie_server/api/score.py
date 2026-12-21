@@ -283,7 +283,7 @@ async def score(
         except InputTooLongError as e:
             raise error_handler.handle_input_too_long(e) from e
         except ValueError as e:
-            raise error_handler.handle_value_error(e) from e
+            raise error_handler.handle_value_error(e, request.options) from e
         except Exception as e:
             raise error_handler.handle_inference_error(e, "Scoring") from e
 

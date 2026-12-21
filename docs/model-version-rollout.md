@@ -384,8 +384,9 @@ target it finds there.
    `extract` waits while the adapter loads, usually for up to a minute, and then
    raises a `LoraLoadingError`, or a `ProvisioningError` when its provision timeout
    ends first. `generate` does not wait: it raises a `ServerError` with the code
-   `LORA_LOADING`. Repeat the request after a few seconds. If it keeps failing, look
-   for the load failure in the worker's log.
+   `LORA_LOADING`. Repeat the request after a few seconds. A 400 that says the LoRA
+   failed to load is final until you fix the adapter, and names the reason. If a
+   503 keeps coming back, look for the load failure in the worker's log.
 
    Send the request to each worker itself, as above. The gateway does not know
    which adapters a worker holds, so repeated requests through it can keep reaching

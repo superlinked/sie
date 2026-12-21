@@ -1139,7 +1139,7 @@ class TestProcessEncodeBatch:
 
     @pytest.mark.parametrize("key", ["lora_adapter", "lora", "lora_id"])
     @pytest.mark.asyncio
-    async def test_an_undeclared_lora_is_invalid_input(self, key: str) -> None:
+    async def test_an_undeclared_lora_is_an_invalid_request(self, key: str) -> None:
         reg = _make_registry()
         outcome = await QueueExecutor(reg).process_encode_batch(
             ProcessEncodeBatchRequest(
@@ -1149,7 +1149,7 @@ class TestProcessEncodeBatch:
         )
 
         assert outcome.outcomes[0].disposition == "publish_error_and_ack"
-        assert outcome.outcomes[0].error_code == "INVALID_INPUT"
+        assert outcome.outcomes[0].error_code == "invalid_request"
         reg.ensure_lora_loaded_async.assert_not_called()
 
     @pytest.mark.asyncio
@@ -1440,14 +1440,14 @@ class TestProcessScoreBatch:
                 assert by_id[wiid].disposition == "publish_and_ack"
                 assert by_id[wiid].raw_output.score.scores == [expected]
             else:
-                assert by_id[wiid].error_code == "INVALID_INPUT"
+                assert by_id[wiid].error_code == "invalid_request"
                 assert "does not support LoRA scoring" in by_id[wiid].error
         for wiid in ("base.0", "reset.0"):
             assert by_id[wiid].disposition == "publish_and_ack"
             assert by_id[wiid].raw_output.score.scores == [0.0]
-        assert by_id["undeclared.0"].error_code == "INVALID_INPUT"
+        assert by_id["undeclared.0"].error_code == "invalid_request"
         assert "declares" in by_id["undeclared.0"].error
-        assert by_id["conflicting.0"].error_code == "INVALID_INPUT"
+        assert by_id["conflicting.0"].error_code == "invalid_request"
         assert "agree" in by_id["conflicting.0"].error
         selections = [call.args[0] for call in adapter.set_active_lora.call_args_list]
         assert "untrusted" not in selections
@@ -2040,7 +2040,7 @@ class TestProcessExtractBatch:
         assert by_id["invalid.0"].disposition == "publish_error_and_ack"
         assert by_id["invalid.0"].error_code == "INVALID_INPUT"
         assert by_id["undeclared.0"].disposition == "publish_error_and_ack"
-        assert by_id["undeclared.0"].error_code == "INVALID_INPUT"
+        assert by_id["undeclared.0"].error_code == "invalid_request"
 
         assert len(calls) == 2
         by_lora = dict(calls)
@@ -2420,7 +2420,7 @@ async def test_invalid_lora_aliases_are_caller_errors_before_queue_forward(kind:
         )
     assert len(outcome.outcomes) == 1
     assert outcome.outcomes[0].disposition == "publish_error_and_ack"
-    assert outcome.outcomes[0].error_code == "INVALID_INPUT"
+    assert outcome.outcomes[0].error_code == "invalid_request"
     encode.assert_not_called()
     worker.submit_score_preformed_batch.assert_not_called()
     worker.submit_extract_preformed_batch.assert_not_called()
@@ -2449,7 +2449,7 @@ async def test_profile_selection_does_not_authorize_sibling_source_before_queue_
             request_type(model_id="test/model", items=[item(options=options)])
         )
     assert len(outcome.outcomes) == 1
-    assert outcome.outcomes[0].error_code == "INVALID_INPUT"
+    assert outcome.outcomes[0].error_code == "invalid_request"
     assert "declar" in outcome.outcomes[0].error
     encode.assert_not_called()
     worker.submit_score_preformed_batch.assert_not_called()

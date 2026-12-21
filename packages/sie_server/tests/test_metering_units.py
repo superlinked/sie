@@ -50,7 +50,7 @@ from sie_server.core.video_frames import VideoDecodeError
 from sie_server.core.worker.handlers.encode import EncodeHandler
 from sie_server.core.worker.handlers.extract import ExtractHandler
 from sie_server.core.worker.handlers.score import ScoreHandler
-from sie_server.core.worker.types import WorkerResult
+from sie_server.core.worker.types import LoraLoadFailedError, WorkerResult
 from sie_server.ipc_types import (
     EncodeBatchItem,
     ExtractBatchItem,
@@ -1455,6 +1455,18 @@ class TestMalformedVideoIsolation:
         assert all(by_id[f"req-{i}.0"].disposition == "publish_and_ack" for i in range(15))
         # 16 requests -> at most ~2*log2(16) + 1 passes, well under the budget.
         assert run_encode.await_count <= 12, run_encode.await_count
+
+    @pytest.mark.asyncio
+    async def test_a_broken_lora_is_not_searched_for_in_narrower_groups(self) -> None:
+        ex = QueueExecutor(_encode_registry(_FakeVideoEncodeAdapter()))
+        specs: list[tuple[str, dict[str, Any]]] = [(f"req-{i}", {"text": f"doc {i}"}) for i in range(8)]
+        run_encode = AsyncMock(side_effect=LoraLoadFailedError("tone", model="test/model", reason="bad field"))
+        with patch.object(EncodePipeline, "run_encode", new=run_encode):
+            outcome = await ex.process_encode_batch(self._request(specs))
+
+        assert {o.error_code for o in outcome.outcomes} == {"invalid_request"}
+        assert len(outcome.outcomes) == 8
+        run_encode.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_an_environmental_failure_cannot_fan_out_unbounded(self) -> None:

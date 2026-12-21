@@ -19,6 +19,7 @@ from sie_server.api import generate, openai_local
 from sie_server.api.lora import LeasedStreamingResponse
 from sie_server.config.model import ModelConfig
 from sie_server.core.registry import ModelRegistry
+from sie_server.core.worker.types import LoraLoadFailedError
 from starlette.requests import ClientDisconnect
 
 
@@ -148,6 +149,20 @@ def test_cold_request_retries_then_forwards_selected_alias(local_lora, kind, str
     assert "support" in ready.text
     assert calls[-1]["lora_path"] == "support"
     assert not adapter._lora._leases.get("org/a", 0)
+
+
+@pytest.mark.parametrize("kind", ["native", "chat"])
+def test_a_permanently_broken_adapter_is_a_terminal_refusal(local_lora, kind):
+    client, registry, _, calls = local_lora
+    registry.ensure_lora_loaded_async.side_effect = LoraLoadFailedError(
+        "support", model="test/model", reason="bad field"
+    )
+    url, body = request_for(kind)
+    response = client.post(url, json={**body, "lora_adapter": "support"})
+    assert response.status_code == 400, response.text
+    assert "retry-after" not in response.headers
+    assert "LoRA 'support' failed to load on model 'test/model': bad field" in response.text
+    assert not calls
 
 
 @pytest.mark.parametrize("kind", ["native", "chat"])

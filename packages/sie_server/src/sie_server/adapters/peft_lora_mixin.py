@@ -21,7 +21,8 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from safetensors import safe_open
 
-from sie_server.adapters._lora_source import resolve_lora_source
+from sie_server.adapters._lora_source import read_lora_config, resolve_lora_source
+from sie_server.adapters.lora import LoraUnavailableError
 from sie_server.core import gc_heap
 
 if TYPE_CHECKING:
@@ -369,6 +370,7 @@ class PEFTLoRAMixin:
         except ImportError as e:
             msg = "PEFT is required for LoRA support. Install with: pip install peft"
             raise RuntimeError(msg) from e
+        read_lora_config(directory)
         self._check_lora_config(lora_path, PeftConfig.from_pretrained(str(directory), local_files_only=True))
         weights = directory / _ADAPTER_WEIGHTS_FILE
         if not weights.is_file():
@@ -438,7 +440,7 @@ class PEFTLoRAMixin:
             source = self.fetch_lora(lora_path, revision)
         elif self._lora_fetched.get(lora_path) != (revision, source):
             msg = f"LoRA '{lora_path}' source must be the directory fetch_lora returned for this LoRA and revision."
-            raise ValueError(msg)
+            raise LoraUnavailableError(msg)
         self._check_lora_config(lora_path, PeftConfig.from_pretrained(source, local_files_only=True))
 
         peft_adapter_name = self._peft_adapter_name(lora_path)

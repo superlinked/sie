@@ -200,6 +200,14 @@ class InvalidInputError(ValueError):
     """
 
 
+class LoraSelectionError(InvalidInputError):
+    """The LoRA adapter a request selects cannot serve it.
+
+    The selection belongs to the whole request, so the queue path reports it as
+    ``invalid_request`` rather than as one item's ``INVALID_INPUT``.
+    """
+
+
 class InvalidMediaError(InvalidInputError):
     """A media input's ``data`` field is missing or not bytes.
 

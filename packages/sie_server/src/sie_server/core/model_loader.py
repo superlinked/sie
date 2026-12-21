@@ -92,10 +92,14 @@ class LoadedLora:
 
 @dataclass
 class LoraLoadFailure:
-    """A declared LoRA whose last load failed, held back until ``retry_at`` (``time.monotonic``)."""
+    """A declared LoRA whose last load failed, held back until ``retry_at`` (``time.monotonic``).
+
+    ``permanent_reason`` is caller-safe text, set when a retry does not fix the failure.
+    """
 
     attempts: int
     retry_at: float
+    permanent_reason: str | None = None
 
 
 @dataclass

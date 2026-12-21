@@ -21,6 +21,7 @@ use super::model_suggestions::shown_model;
 use super::proxy::{is_valid_compat_model_id, request_body_error, worker_error_http_status};
 use super::reentry::{is_openai_compat_forwarded_header, InnerRequest, InnerRoute};
 use super::systemone::{self, MAX_SCORE_LEVELS};
+use super::worker_outcome::LORA_LOADING_ERROR_CODE;
 
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 1024 * 1024;
@@ -624,7 +625,11 @@ fn response_from_fixed_extract(
     }
     // A worker failure decides the response whatever order the items came back
     // in, before any answers are compared; a terminal failure outranks a
-    // retryable one.
+    // retryable one, except LORA_LOADING: one worker can refuse a LoRA that
+    // another is still loading.
+    let lora_loading = results
+        .iter()
+        .any(|result| result["error"]["code"] == LORA_LOADING_ERROR_CODE);
     let mut retryable: Option<(String, String)> = None;
     for result in results {
         let item_error = result.get("error").filter(|error| !error.is_null());
@@ -673,6 +678,9 @@ fn response_from_fixed_extract(
             if fixed_failure_status(code) != StatusCode::SERVICE_UNAVAILABLE
                 && code != "rate_limit_exceeded"
             {
+                if lora_loading {
+                    continue;
+                }
                 return Ok(FixedRendering::Failed(code.into(), message.into()));
             }
             retryable.get_or_insert((code.into(), message.into()));
@@ -1171,11 +1179,17 @@ async fn fixed_decisions(
         }
         Ok(FixedRendering::Failed(code, message)) => {
             let status = fixed_failure_status(&code);
-            // A worker failure is the server's, whatever its status.
+            // A worker failure is the server's, whatever its status, except a
+            // request the worker refused as a whole.
+            let kind = if code == "invalid_request" {
+                "invalid_request_error"
+            } else {
+                "server_error"
+            };
             let mut response = (
                 status,
                 Json(json!({"error": {
-                    "message": message, "type": "server_error", "param": null, "code": code,
+                    "message": message, "type": kind, "param": null, "code": code,
                 }})),
             )
                 .into_response();
@@ -2457,6 +2471,38 @@ profiles:
             assert_eq!(
                 body_json(response).await["error"],
                 json!({"message": "first", "type": "server_error", "param": null, "code": code})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_the_worker_refused_as_a_whole_names_no_input() {
+        for inputs in [
+            json!({"inputs": [{"input": "a"}, {"input": "b"}]}),
+            json!({"input": "a"}),
+        ] {
+            let gateway = TestGateway::new(&[FIXED_QUESTION_MODEL]).await;
+            gateway
+                .add_verified_worker("local-1", LOCAL_LANE, &["acme/policy"])
+                .await;
+            gateway
+                .dispatcher
+                .fail_extract_items("invalid_request", "LoRA 'tone' failed to load");
+            let mut body = json!({
+                "model": "acme/policy",
+                "questions": [{"type": "predicate", "name": "spam"}],
+            });
+            let fields = body.as_object_mut().unwrap();
+            fields.extend(inputs.as_object().unwrap().clone());
+            let response = proxy_decisions(State(Arc::clone(&gateway.state)), request(body)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(!response.headers().contains_key("retry-after"));
+            assert_eq!(
+                body_json(response).await["error"],
+                json!({
+                    "message": "LoRA 'tone' failed to load", "type": "invalid_request_error",
+                    "param": null, "code": "invalid_request",
+                })
             );
         }
     }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import json
 import socket
 from pathlib import Path
 from unittest.mock import patch
@@ -19,13 +20,16 @@ from huggingface_hub.errors import (
     EntryNotFoundError,
     GatedRepoError,
     HfHubHTTPError,
+    HFValidationError,
     LocalEntryNotFoundError,
     OfflineModeIsEnabled,
     RepositoryNotFoundError,
     RevisionNotFoundError,
 )
+from safetensors import SafetensorError
 from sie_sdk.cache import CacheConfig, _download_from_huggingface
 from sie_sdk.exceptions import GatedModelError
+from sie_server.adapters.lora import LoraRefusedError, LoraStateUncertainError, LoraUnavailableError
 from sie_server.adapters.sglang import _server as sglang_server
 from sie_server.core.load_errors import (
     MAX_COOLDOWN_S,
@@ -38,6 +42,7 @@ from sie_server.core.load_errors import (
     ModelLoadTimeoutError,
     classify_load_error,
     cooldown_for,
+    permanent_lora_failure,
 )
 from sie_server.core.loader import reject_unknown_loadtime_options
 
@@ -363,3 +368,69 @@ class TestBackoff:
     )
     def test_permanent_classes_have_no_cooldown(self, error_class: LoadErrorClass) -> None:
         assert cooldown_for(error_class, 1) is None
+
+
+class TestPermanentLoraFailure:
+    @pytest.mark.parametrize(
+        ("error", "reason"),
+        [
+            pytest.param(LoraRefusedError("Unsupported field 'x'"), "Unsupported field 'x'", id="refused"),
+            pytest.param(ValueError("/private/lora ships no weights"), "missing, invalid or not supported", id="files"),
+            pytest.param(json.JSONDecodeError("/private/lora", "{", 1), "invalid or not supported", id="json"),
+            pytest.param(SafetensorError("/private/lora: header too small"), "invalid or not supported", id="weights"),
+            pytest.param(
+                RuntimeError("/private/lora: size mismatch for layer.0.lora_A"), "do not fit this model", id="shape"
+            ),
+            pytest.param(
+                RevisionNotFoundError("/private", response=_response(404)), "token cannot see it", id="revision"
+            ),
+            pytest.param(
+                _caused_by(RuntimeError("/private"), RepositoryNotFoundError("404", response=_response(404))),
+                "was not found",
+                id="repository",
+            ),
+            pytest.param(
+                _caused_by(RuntimeError("/private/lora"), ImportError("peft")), "lacks a dependency", id="dependency"
+            ),
+        ],
+    )
+    def test_a_proven_failure_has_a_reason_without_the_error_text(self, error: BaseException, reason: str) -> None:
+        found = permanent_lora_failure(error)
+
+        assert found is not None
+        assert reason in found
+        assert "/private" not in found
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            pytest.param(_hub_error(429), id="hub-throttled"),
+            pytest.param(_hub_error(503), id="hub-down"),
+            pytest.param(_hub_error(401), id="hub-401"),
+            pytest.param(_hub_error(403), id="hub-403"),
+            pytest.param(GatedRepoError("gated", response=_response(403)), id="gated"),
+            pytest.param(GatedModelError("org/lora", _hub_error(401)), id="gated-model"),
+            pytest.param(RepositoryNotFoundError("private?", response=_response(401)), id="repository-401"),
+            pytest.param(_caused_by(LocalEntryNotFoundError("no local copy"), ConnectionError()), id="hub-unreachable"),
+            pytest.param(LocalEntryNotFoundError("no local copy"), id="not-cached"),
+            pytest.param(requests.exceptions.InvalidURL("bad redirect"), id="request-value-error"),
+            pytest.param(_aws_error("SlowDown", 503), id="throttled"),
+            pytest.param(_aws_error("AccessDenied", 403), id="object-store-credentials"),
+            pytest.param(OSError(errno.ENOSPC, "No space left on device"), id="disk"),
+            pytest.param(OSError(errno.EIO, "Input/output error"), id="io"),
+            pytest.param(_caused_by(ValueError("bad config"), OSError(errno.EIO, "I/O")), id="io-behind-value-error"),
+            pytest.param(
+                _caused_by(ValueError("no adapter_config.json"), HFValidationError("/fetched/lora")),
+                id="vanished-directory",
+            ),
+            pytest.param(SafetensorError("I/O error: Input/output error"), id="weights-io"),
+            pytest.param(PermissionError(errno.EACCES, "Permission denied"), id="permission"),
+            pytest.param(MemoryError(), id="host-memory"),
+            pytest.param(RuntimeError("CUDA out of memory"), id="device-memory"),
+            pytest.param(RuntimeError("SGLang refused LoRA load"), id="engine"),
+            pytest.param(LoraUnavailableError("no free slot"), id="unavailable"),
+            pytest.param(LoraStateUncertainError("reload the model"), id="uncertain"),
+        ],
+    )
+    def test_a_failure_without_proof_stays_retryable(self, error: BaseException) -> None:
+        assert permanent_lora_failure(error) is None

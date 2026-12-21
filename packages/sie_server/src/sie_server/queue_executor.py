@@ -43,7 +43,7 @@ from sie_server.core.score_cost import build_score_prepared_items_timed
 from sie_server.core.timing import RequestTiming
 from sie_server.core.worker.handlers.extract import ExtractHandler
 from sie_server.core.worker.model_worker import PreformedExtractRequest, PreformedScoreRequest
-from sie_server.core.worker.types import LoraNotReadyError, WorkerDrainedError
+from sie_server.core.worker.types import LoraLoadFailedError, LoraNotReadyError, WorkerDrainedError
 from sie_server.ipc_types import (
     AdaptiveBatchingOverrides,
     ApplyModelConfigRequest,
@@ -74,7 +74,7 @@ from sie_server.observability.worker_telemetry import (
     worker_telemetry,
     worker_telemetry_enabled,
 )
-from sie_server.types.inputs import InvalidInputError, InvalidMediaError, Item, decode_item
+from sie_server.types.inputs import InvalidInputError, InvalidMediaError, Item, LoraSelectionError, decode_item
 from sie_server.types.responses import ErrorCode
 
 logger = logging.getLogger(__name__)
@@ -1460,6 +1460,10 @@ class QueueExecutor:
                             image_counts[idx] if image_counts is not None else None,
                         ),
                     )
+        except LoraSelectionError as e:
+            # The whole group selects this LoRA, so a narrower group fails the same way.
+            for bi in good_group:
+                outcomes[bi.work_item_id] = _inference_exception_outcome(bi, e)
         except InvalidInputError as e:
             # One caller's malformed input must not fail its co-batched
             # siblings. A dynamic sub-group fuses items from DIFFERENT API
@@ -2455,6 +2459,10 @@ def _inference_exception_outcome(
             error_code=ErrorCode.LORA_LOADING.value,
             retry_after_s=exc.retry_after_s,
         )
+    if isinstance(exc, LoraSelectionError):
+        # Every item of the request selects this LoRA, so no one input is at fault.
+        message = exc.describe(bi.options) if isinstance(exc, LoraLoadFailedError) else str(exc)
+        return _error_outcome(bi, "invalid_request", message)
     if isinstance(exc, InputTooLongError):
         # The input exceeds the model's window: INPUT_TOO_LONG (HTTP 400), as
         # the HTTP path reports it, not a server-side inference failure.

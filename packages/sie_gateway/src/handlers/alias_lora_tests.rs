@@ -7,6 +7,7 @@ use axum::http::{Request, StatusCode};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+use crate::handlers::proxy::hide_alias_lora_source;
 use crate::handlers::test_support::{TestGateway, LOCAL_LANE, REMOTE_LANE};
 use crate::server::{create_router, ModelAccessPolicy};
 
@@ -978,5 +979,25 @@ async fn a_worker_error_does_not_reveal_the_source_of_the_lora() {
         let (_, answer) = send(&gateway, route, &route.body).await;
         assert_eq!(gateway.dispatcher.dispatched().len(), 1, "{}", route.name);
         assert!(!answer.contains("lora-v8"), "{}: {answer}", route.name);
+    }
+}
+
+#[test]
+fn a_worker_error_about_the_alias_lora_reads_naturally() {
+    for (error, expected) in [
+        (
+            "LoRA 'acme/lora-v8' failed to load on model 'acme/m': its weights do not fit this model",
+            "The alias's LoRA adapter failed to load on model 'acme/m': its weights do not fit this model",
+        ),
+        (
+            "'options.lora' must name a declared LoRA; 'acme/lora-v8' is not one of them.",
+            "'options.lora' must name a declared LoRA; the alias's LoRA adapter is not one of them.",
+        ),
+        (
+            "cannot read acme/lora-v8",
+            "cannot read the alias's LoRA adapter",
+        ),
+    ] {
+        assert_eq!(hide_alias_lora_source(error, "acme/lora-v8"), expected);
     }
 }

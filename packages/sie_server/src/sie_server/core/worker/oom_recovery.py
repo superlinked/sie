@@ -73,6 +73,8 @@ class RegistryCallbacks(Protocol):
 
         Returns the seconds the caller should wait before retrying, or
         ``None`` when no load can make ``lora`` available on ``model``.
+        Raises ``LoraLoadFailedError`` while a load that failed for good waits
+        for its backoff.
         """
         ...
 

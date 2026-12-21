@@ -14,13 +14,16 @@ from huggingface_hub.errors import (
     EntryNotFoundError,
     GatedRepoError,
     HfHubHTTPError,
+    HFValidationError,
     LocalEntryNotFoundError,
     OfflineModeIsEnabled,
     RepositoryNotFoundError,
     RevisionNotFoundError,
 )
+from safetensors import SafetensorError
 from sie_sdk.exceptions import GatedModelError
 
+from sie_server.adapters.lora import LoraRefusedError, LoraStateUncertainError, LoraUnavailableError
 from sie_server.core.oom import is_oom_error
 
 
@@ -221,6 +224,44 @@ def classify_load_error(exc: BaseException, *, attempts: int = 1) -> LoadFailure
     if error_class is None:
         error_class = LoadErrorClass.CONFIG if isinstance(exc, ValueError) else LoadErrorClass.UNKNOWN
     return LoadFailureClassification(error_class=error_class, cooldown_s=cooldown_for(error_class, attempts))
+
+
+def permanent_lora_failure(exc: BaseException) -> str | None:
+    """Return why a LoRA can never load as it is, or ``None`` without proof of that.
+
+    Proof is an adapter file or declaration that this server read and refused,
+    a missing local source, a repository or file the Hub answered it does not
+    have, or a missing dependency. Any other failure may be this server's or
+    the Hub's, so it stays retryable however often it recurs; that is stricter
+    than :func:`classify_load_error`. Callers are shown the text, so it is fixed
+    unless the adapter raised :class:`LoraRefusedError`.
+    """
+    if isinstance(exc, LoraStateUncertainError | LoraUnavailableError):
+        return None
+    if isinstance(exc, LoraRefusedError):
+        return str(exc)
+    raised = [error for error in (exc, exc.__cause__) if error is not None]
+    if any(isinstance(error, ImportError) for error in raised):
+        return "this server lacks a dependency it needs"
+    # The Hub answers 401 or 403 when this server's token is at fault.
+    if any(
+        isinstance(error, RepositoryNotFoundError | RevisionNotFoundError) and _http_status(error) == 404
+        for error in raised
+    ):
+        return "its repository or revision was not found, or this server's token cannot see it"
+    if isinstance(exc, RuntimeError) and "size mismatch for " in str(exc):
+        return "its weights do not fit this model"
+    # An I/O, memory or engine error anywhere in the chain leaves the content unproven, and so does a
+    # nested HFValidationError: a library took a directory that has vanished for a repository name.
+    if isinstance(exc, ValueError | SafetensorError) and all(
+        isinstance(error, ValueError | LookupError | TypeError | SafetensorError)
+        and not isinstance(error, OSError)
+        and "I/O error" not in str(error)
+        and (error is exc or not isinstance(error, HFValidationError))
+        for error in _exception_chain(exc)
+    ):
+        return "its source, configuration or weights are missing, invalid or not supported"
+    return None
 
 
 def _exception_chain(exc: BaseException) -> Iterator[BaseException]:

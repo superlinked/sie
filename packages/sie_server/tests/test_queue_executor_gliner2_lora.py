@@ -106,7 +106,7 @@ async def test_denied_queue_task_is_invalid_input_without_selection_or_fetch(lor
         assert len(outcome.outcomes) == 1
         item = outcome.outcomes[0]
         assert item.disposition == "publish_error_and_ack"
-        assert item.error_code == "INVALID_INPUT"
+        assert item.error_code == ("invalid_request" if denial in {"legacy", "undeclared"} else "INVALID_INPUT")
         adapter.set_active_lora.assert_not_called()
         adapter.fetch_lora.assert_not_called()
         adapter.extract.assert_not_called()
@@ -143,7 +143,8 @@ async def test_mixed_queue_keeps_original_order_and_only_valid_cold_load_request
             "publish_error_and_ack",
             "publish_error_and_ack",
         ]
-        assert outcome.outcomes[0].error_code == outcome.outcomes[2].error_code == "INVALID_INPUT"
+        assert outcome.outcomes[0].error_code == "INVALID_INPUT"
+        assert outcome.outcomes[2].error_code == "invalid_request"
         assert outcome.outcomes[3].error_code == "LORA_LOADING"
         assert outcome.outcomes[3].retry_after_s == 7
         assert msgpack.unpackb(outcome.outcomes[1].result_msgpack, raw=False)["id"] == "valid-base"
