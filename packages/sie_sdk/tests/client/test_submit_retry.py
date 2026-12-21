@@ -375,6 +375,27 @@ async def test_async_retry_checks_the_limit_once_it_holds_a_slot(
     assert len(server.requests) == sent
 
 
+@pytest.mark.parametrize("submit", _SUBMITS)
+async def test_async_retry_stops_waiting_for_a_slot_at_the_limit(server: _Server, clock: _Clock, submit: str) -> None:
+    server.replies = [_busy("5"), _ACCEPTED]
+    async with SIEAsyncClient(server.url, max_concurrency=1) as client:
+        slot = client._semaphore
+        assert slot is not None
+
+        def take_slot() -> None:
+            # Another call holds the only slot for good; 10 ms of the 180 s are left.
+            clock.now += 174.99
+            slot._value -= 1
+
+        clock.on_wait = take_slot
+        with pytest.raises(ServerError, match="the queue is busy"):
+            await asyncio.wait_for(_submit_async(client, submit), timeout=10)
+        # The slot is still the other call's.
+        assert slot.locked()
+        assert client.last_retry_count == 0
+    assert len(server.requests) == 1
+
+
 _OTHER_CALLS: dict[str, Callable[[Any], Any]] = {
     "jobs.get": lambda client: client.jobs.get("job-1"),
     "jobs.list": lambda client: client.jobs.list(),
