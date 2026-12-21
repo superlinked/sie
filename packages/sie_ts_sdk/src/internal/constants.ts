@@ -85,6 +85,17 @@ export const RETRY_AFTER_GATED_503_ERROR_CODES: ReadonlySet<string> = new Set([
   OPENAI_TRANSPORT_FAILURE_ERROR_CODE,
   KEY_STATE_UNAVAILABLE_ERROR_CODE,
 ]);
+// `jobs.submit` and `batches.create` start new work on every accepted POST, so
+// they retry fewer codes than the inference calls: only those that, with a
+// `Retry-After`, refuse the request before it is accepted. `QUEUE_FULL` can
+// also report a worker's answer to work already queued, `transport_failure`
+// also stands in for codes without an OpenAI equivalent, and
+// `BILLING_CAPACITY_UNAVAILABLE` does not by itself say that no job was created,
+// so a submit throws all three.
+export const SUBMIT_RETRY_503_ERROR_CODES: ReadonlySet<string> = new Set([
+  QUEUE_UNAVAILABLE_ERROR_CODE,
+  KEY_STATE_UNAVAILABLE_ERROR_CODE,
+]);
 
 // Terminal credit / account errors (pass-2 audit B3) — NEVER retried. 402/403
 // credit/account failures are mapped to typed exceptions in `handleError` and,

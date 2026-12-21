@@ -140,6 +140,7 @@ from ._shared import (
     RESOURCE_EXHAUSTED_MAX_RETRIES,
     SDK_VERSION_HEADER,
     SERVER_VERSION_HEADER,
+    SUBMIT_TIMEOUT_FLOOR_S,
     AcceptedRequest,
     attach_gateway_timing,
     attach_request_metadata,
@@ -194,6 +195,7 @@ from ._shared import (
     sse_chunk_error,
     sse_chunk_raw_message,
     sse_headers,
+    submit_retry_delay,
     transport_failure_message,
     url_cannot_be_sent,
     url_is_not_valid,
@@ -262,6 +264,10 @@ def _fail_pool_creation(future: asyncio.Future[None], exc: BaseException) -> Non
 # aiohttp raises `asyncio.TimeoutError`, which Python 3.10 keeps apart from the
 # builtin `TimeoutError`; from 3.11 the two are the same class.
 _TIMEOUT_ERRORS: tuple[type[BaseException], ...] = (TimeoutError, asyncio.TimeoutError)
+
+
+class _RetryTooLateError(Exception):
+    """A retry was not sent because its time limit passed first."""
 
 
 @dataclass(frozen=True)
@@ -668,6 +674,46 @@ class SIEAsyncClient:
         else:
             yield
 
+    async def _acquire_slot(self, timeout_s: float) -> bool:
+        """Take a concurrency slot, if configured; ``False`` when none frees in time.
+
+        ``asyncio.wait_for`` is not used: before Python 3.12 it drops a
+        cancellation that arrives just as the slot is taken, and the request
+        would still be sent.
+        """
+        semaphore = self._semaphore
+        if semaphore is None:
+            return True
+        acquired = asyncio.ensure_future(semaphore.acquire())
+        try:
+            await asyncio.wait({acquired}, timeout=timeout_s)
+        except asyncio.CancelledError:
+            if not acquired.cancel():
+                semaphore.release()
+            raise
+        return not acquired.cancel()
+
+    def _release_slot(self) -> None:
+        if self._semaphore is not None:
+            self._semaphore.release()
+
+    @contextlib.asynccontextmanager
+    async def _retry_slot(self, retry_by: float) -> AsyncIterator[None]:
+        """Hold a concurrency slot for a retry, and count the retry.
+
+        Raises :class:`_RetryTooLateError`, so that nothing is sent, when no slot
+        frees by ``retry_by`` or that time has passed.
+        """
+        if not await self._acquire_slot(retry_by - time.monotonic()):
+            raise _RetryTooLateError
+        try:
+            if time.monotonic() > retry_by:
+                raise _RetryTooLateError
+            self._record_retry()
+            yield
+        finally:
+            self._release_slot()
+
     @contextlib.asynccontextmanager
     async def _attempt_slot(
         self, timeout: aiohttp.ClientTimeout, final: _FinalAttempt | None
@@ -684,22 +730,17 @@ class SIEAsyncClient:
             async with self._throttle():
                 yield timeout
             return
-        semaphore = self._semaphore
         started = time.monotonic()
-        if semaphore is not None:
-            try:
-                await asyncio.wait_for(semaphore.acquire(), timeout=final.connect_s)
-            except _TIMEOUT_ERRORS as exc:
-                msg = (
-                    f"No concurrency slot became free within the connect timeout ({final.connect_s:.1f}s), "
-                    "so the final attempt was not sent"
-                )
-                raise ProvisioningError(msg, gpu=final.gpu) from exc
+        if not await self._acquire_slot(final.connect_s):
+            msg = (
+                f"No concurrency slot became free within the connect timeout ({final.connect_s:.1f}s), "
+                "so the final attempt was not sent"
+            )
+            raise ProvisioningError(msg, gpu=final.gpu)
         try:
             yield final.timeout(timeout, waited_s=time.monotonic() - started)
         finally:
-            if semaphore is not None:
-                semaphore.release()
+            self._release_slot()
 
     def _final_attempt(
         self,
@@ -731,7 +772,12 @@ class SIEAsyncClient:
         client_timeout: aiohttp.ClientTimeout | None = None,
         traceparent: str | None = None,
         final: _FinalAttempt | None = None,
+        retry_by: float | None = None,
     ) -> _AioResponse:
+        """``POST`` once. ``retry_by`` marks a retry that must be sent by that
+        ``time.monotonic()`` value (see :meth:`_retry_slot`); it cannot be
+        combined with ``final``.
+        """
         kw: dict[str, Any] = {}
         if data is not None:
             kw["data"] = data
@@ -746,7 +792,8 @@ class SIEAsyncClient:
             kw["timeout"] = aiohttp.ClientTimeout(total=timeout_s)
         kw["allow_redirects"] = False
         if final is None or "timeout" not in kw:
-            async with self._throttle(), self._ensure_session().post(self._url(url), **kw) as resp:
+            slot = self._throttle() if retry_by is None else self._retry_slot(retry_by)
+            async with slot, self._ensure_session().post(self._url(url), **kw) as resp:
                 body = await resp.read()
                 return _AioResponse(resp.status, body, resp.headers)
         async with (
@@ -3677,20 +3724,46 @@ class _AsyncNamespace:
     def __init__(self, client: SIEAsyncClient) -> None:
         self._c = client
 
-    async def _request_json(
+    async def _request_json(self, method: str, url: str) -> Any:
+        """One JSON request over the client's aiohttp session (bearer auth reused)."""
+        # A POST without a body sends JSON ``null``.
+        return self._read_json(await self._send_json(method, url, data=b"null"))
+
+    async def _submit_json(self, url: str, json_body: Any) -> Any:
+        """``POST`` new work, sending it again while the gateway refuses it as busy.
+
+        :func:`submit_retry_delay` decides what is retried. Each attempt has the
+        whole submit timeout, because a shorter one could give up on a submit the
+        server accepts. No retry starts later than one submit timeout after the
+        first attempt.
+        """
+        # Serialized once, so a caller that changes its items during a wait
+        # does not change the job.
+        data = json.dumps(json_body).encode("utf-8")
+        timeout_s = max(self._c._timeout, SUBMIT_TIMEOUT_FLOOR_S)
+        start_time = time.monotonic()
+        response = await self._send_json("POST", url, data=data, timeout_s=timeout_s)
+        while True:
+            delay = submit_retry_delay(response, start_time=start_time, timeout=timeout_s)
+            if delay is None:
+                return self._read_json(response)
+            await asyncio.sleep(delay)
+            try:
+                response = await self._send_json(
+                    "POST", url, data=data, timeout_s=timeout_s, retry_by=start_time + timeout_s
+                )
+            except _RetryTooLateError:
+                return self._read_json(response)
+
+    async def _send_json(
         self,
         method: str,
         url: str,
         *,
-        json_body: Any = None,
+        data: bytes,
         timeout_s: float | None = None,
-    ) -> Any:
-        """One JSON request over the client's aiohttp session (bearer auth reused).
-
-        ``timeout_s`` overrides the session default for a single call — long-running
-        POSTs (jobs.submit / batches.create) floor it to 120s so a large preflight
-        does not abort while the server keeps working.
-        """
+        retry_by: float | None = None,
+    ) -> _AioResponse:
         headers = {"Accept": JSON_CONTENT_TYPE}
         try:
             if method == "GET":
@@ -3708,9 +3781,10 @@ class _AsyncNamespace:
                 headers["Content-Type"] = JSON_CONTENT_TYPE
                 response = await self._c._post(
                     url,
-                    data=json.dumps(json_body).encode("utf-8"),
+                    data=data,
                     headers=headers,
                     timeout_s=timeout_s,
+                    retry_by=retry_by,
                 )
         except _TIMEOUT_ERRORS as e:
             msg = transport_failure_message(e, method, self._c._base_url, url, summary="Request timed out")
@@ -3718,6 +3792,9 @@ class _AsyncNamespace:
         except (aiohttp.ClientError, OSError) as e:
             msg = transport_failure_message(e, method, self._c._base_url, url, summary="Failed to connect")
             raise SIEConnectionError(msg) from e
+        return response
+
+    def _read_json(self, response: _AioResponse) -> Any:
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
         self._c._check_server_version(response)
@@ -3751,12 +3828,7 @@ class _AsyncJobs(_AsyncNamespace):
             output_types=output_types,
             options=options,
         )
-        return await self._request_json(
-            "POST",
-            "/v1/jobs",
-            json_body=body,
-            timeout_s=max(self._c._timeout, 120.0),
-        )
+        return await self._submit_json("/v1/jobs", body)
 
     async def get(self, job_id: str) -> JobStatus:
         """Async ``jobs.get``."""
@@ -4082,7 +4154,7 @@ class _AsyncBatches(_AsyncNamespace):
         }
         if metadata is not None:
             body["metadata"] = metadata
-        return await self._request_json("POST", "/v1/batches", json_body=body, timeout_s=max(self._c._timeout, 120.0))
+        return await self._submit_json("/v1/batches", body)
 
     async def retrieve(self, batch_id: str) -> Batch:
         """Async ``batches.retrieve`` (``GET /v1/batches/{id}``)."""

@@ -1113,6 +1113,16 @@ KEY_STATE_UNAVAILABLE_ERROR_CODE = "KEY_STATE_UNAVAILABLE"
 RETRY_AFTER_GATED_503_ERROR_CODES = frozenset(
     {QUEUE_UNAVAILABLE_ERROR_CODE, OPENAI_TRANSPORT_FAILURE_ERROR_CODE, KEY_STATE_UNAVAILABLE_ERROR_CODE}
 )
+# ``jobs.submit`` and ``batches.create`` start new work on every accepted POST,
+# so they retry fewer codes than the inference calls: only those that, with a
+# ``Retry-After``, refuse the request before it is accepted. ``QUEUE_FULL`` can
+# also report a worker's answer to work already queued, ``transport_failure``
+# also stands in for codes without an OpenAI equivalent, and
+# ``BILLING_CAPACITY_UNAVAILABLE`` does not by itself say that no job was created,
+# so a submit raises all three.
+SUBMIT_RETRY_503_ERROR_CODES = frozenset({QUEUE_UNAVAILABLE_ERROR_CODE, KEY_STATE_UNAVAILABLE_ERROR_CODE})
+# Shortest timeout of one submit, and of the window in which it may be retried.
+SUBMIT_TIMEOUT_FLOOR_S = 120.0
 
 # ── Terminal credit / account errors (pass-2 audit B3) — NEVER retried ──
 # 402/403 credit/account failures are mapped to typed exceptions in
@@ -2448,6 +2458,24 @@ def admission_retry_delay(
             handle_error(response)
         return delay
     return None
+
+
+def submit_retry_delay(response: _HttpResponse, *, start_time: float, timeout: float) -> float | None:
+    """Delay before sending a refused job or batch submit again, or ``None``.
+
+    A submit is not idempotent. Only a 503 with a code in
+    :data:`SUBMIT_RETRY_503_ERROR_CODES` and a usable ``Retry-After`` is
+    retried, because the gateway sends that before it accepts anything. The wait
+    and the give-up are those of :func:`admission_retry_delay`: once the next
+    wait does not fit in ``timeout``, the response is raised as it is.
+    """
+    if (
+        response.status_code != HTTP_SERVICE_UNAVAILABLE
+        or get_error_code(response) not in SUBMIT_RETRY_503_ERROR_CODES
+        or get_retry_after(response) is None
+    ):
+        return None
+    return admission_retry_delay(response, start_time=start_time, timeout=timeout)
 
 
 def next_stream_retry_delay(

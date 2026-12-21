@@ -138,7 +138,7 @@ def test_submit_inline_maps_items_and_posts_v1_jobs() -> None:
         result = client.jobs.submit(source=["a", "b"], model="BAAI/bge-m3")
         assert result["id"] == "job-1"
         method, url = mock_client.return_value.request.call_args.args
-        body = mock_client.return_value.request.call_args.kwargs["json"]
+        body = json.loads(mock_client.return_value.request.call_args.kwargs["content"])
         assert (method, url) == ("POST", "/v1/jobs")
         assert body == {"operation": "encode", "model": "BAAI/bge-m3", "items": [{"text": "a"}, {"text": "b"}]}
         assert "Idempotency-Key" not in mock_client.return_value.request.call_args.kwargs["headers"]
@@ -165,7 +165,7 @@ def test_submit_score_options_query_rides_the_wire() -> None:
             operation="score",
             options={"query": "rank these documents"},
         )
-        body = mock_client.return_value.request.call_args.kwargs["json"]
+        body = json.loads(mock_client.return_value.request.call_args.kwargs["content"])
         assert body["operation"] == "score"
         assert body["options"] == {"query": "rank these documents"}
         client.close()

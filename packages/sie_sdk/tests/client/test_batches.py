@@ -64,7 +64,7 @@ def test_create_posts_v1_batches_with_openai_body() -> None:
         assert out["id"] == "batch-1"
         assert out["request_counts"]["total"] == 2
         method, url = mock_client.return_value.request.call_args.args
-        body = mock_client.return_value.request.call_args.kwargs["json"]
+        body = json.loads(mock_client.return_value.request.call_args.kwargs["content"])
         assert (method, url) == ("POST", "/v1/batches")
         assert body == {
             "input_file_id": "file-in",
@@ -84,7 +84,7 @@ def test_create_includes_metadata_when_set() -> None:
             completion_window="24h",
             metadata={"run": "eval-7"},
         )
-        body = mock_client.return_value.request.call_args.kwargs["json"]
+        body = json.loads(mock_client.return_value.request.call_args.kwargs["content"])
         assert body["metadata"] == {"run": "eval-7"}
         client.close()
 

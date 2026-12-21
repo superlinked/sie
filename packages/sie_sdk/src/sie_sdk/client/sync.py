@@ -145,6 +145,7 @@ from ._shared import (
     RESOURCE_EXHAUSTED_MAX_RETRIES,
     SDK_VERSION_HEADER,
     SERVER_VERSION_HEADER,
+    SUBMIT_TIMEOUT_FLOOR_S,
     AcceptedRequest,
     attach_gateway_timing,
     attach_request_metadata,
@@ -197,6 +198,7 @@ from ._shared import (
     sse_chunk_error,
     sse_chunk_raw_message,
     sse_headers,
+    submit_retry_delay,
     transport_failure_message,
     url_cannot_be_sent,
     url_is_not_valid,
@@ -4151,23 +4153,43 @@ class _SyncNamespace:
     def __init__(self, client: SIEClient) -> None:
         self._c = client
 
-    def _request_json(
-        self,
-        method: str,
-        url: str,
-        *,
-        json_body: Any = None,
-        timeout_s: float | None = None,
-    ) -> Any:
+    def _request_json(self, method: str, url: str) -> Any:
         """One JSON request over the client's httpx transport (bearer auth reused)."""
+        return self._read_json(self._send_json(method, url, content=None, timeout_s=self._c._timeout))
+
+    def _submit_json(self, url: str, json_body: Any) -> Any:
+        """``POST`` new work, sending it again while the gateway refuses it as busy.
+
+        :func:`submit_retry_delay` decides what is retried. Each attempt has the
+        whole submit timeout, because a shorter one could give up on a submit the
+        server accepts. No retry starts later than one submit timeout after the
+        first attempt.
+        """
+        # Serialized once, so a caller that changes its items or metadata during
+        # a wait does not change the job. The options are those of httpx's ``json=``.
+        content = json.dumps(json_body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        timeout_s = max(self._c._timeout, SUBMIT_TIMEOUT_FLOOR_S)
+        start_time = time.monotonic()
+        while True:
+            response = self._send_json("POST", url, content=content, timeout_s=timeout_s)
+            delay = submit_retry_delay(response, start_time=start_time, timeout=timeout_s)
+            if delay is None:
+                return self._read_json(response)
+            time.sleep(delay)
+            # A wait can end late, for example when the computer slept.
+            if time.monotonic() - start_time > timeout_s:
+                return self._read_json(response)
+            self._c._record_retry()
+
+    def _send_json(self, method: str, url: str, *, content: bytes | None, timeout_s: float) -> httpx.Response:
         headers = {"Accept": JSON_CONTENT_TYPE, "Content-Type": JSON_CONTENT_TYPE}
         try:
             response = self._c._client.request(
                 method,
                 url,
-                json=json_body,
+                content=content,
                 headers=headers,
-                timeout=timeout_s if timeout_s is not None else self._c._timeout,
+                timeout=timeout_s,
             )
         except httpx.ConnectError as e:
             msg = transport_failure_message(e, method, self._c._base_url, url, summary="Failed to connect")
@@ -4177,6 +4199,9 @@ class _SyncNamespace:
             raise SIEConnectionError(msg) from e
         except httpx.RequestError as e:
             raise SIEConnectionError(transport_failure_message(e, method, self._c._base_url, url)) from e
+        return response
+
+    def _read_json(self, response: httpx.Response) -> Any:
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
         self._c._check_server_version(response)
@@ -4217,6 +4242,14 @@ class _SyncJobs(_SyncNamespace):
         item (operation matrix: score → ``options["query"]``, extract →
         ``options["labels"]`` / ``options["output_schema"]``, generate →
         sampling such as ``max_new_tokens``), forwarded as-is.
+
+        The job is sent again, after the ``Retry-After`` wait, only when the
+        gateway refuses it before accepting it: ``503 QUEUE_UNAVAILABLE`` or
+        ``503 KEY_STATE_UNAVAILABLE`` with a usable ``Retry-After``. Retries
+        start within one submit timeout (the client's read timeout, at least
+        120 s) of the first attempt; after that the refusal is raised as a
+        :class:`ServerError`. A timeout, a lost connection and every other error
+        are raised at once, because the job may already exist.
         """
         self._c._reset_retry_count()
         body = build_job_body(
@@ -4228,12 +4261,7 @@ class _SyncJobs(_SyncNamespace):
             output_types=output_types,
             options=options,
         )
-        return self._request_json(
-            "POST",
-            "/v1/jobs",
-            json_body=body,
-            timeout_s=max(self._c._timeout, 120.0),
-        )
+        return self._submit_json("/v1/jobs", body)
 
     def get(self, job_id: str) -> JobStatus:
         """Fetch a job's public status doc (``GET /v1/jobs/{id}``)."""
@@ -4600,6 +4628,8 @@ class _SyncBatches(_SyncNamespace):
         ``input_file_id`` is a ``file-…`` id from :meth:`SIEClient.files.upload`
         with ``purpose="batch"``; ``endpoint`` is ``/v1/embeddings`` (the only
         endpoint the encode-only jobs POC serves).
+
+        A refusal is retried as for :meth:`SIEClient.jobs.submit`.
         """
         self._c._reset_retry_count()
         body: dict[str, Any] = {
@@ -4609,7 +4639,7 @@ class _SyncBatches(_SyncNamespace):
         }
         if metadata is not None:
             body["metadata"] = metadata
-        return self._request_json("POST", "/v1/batches", json_body=body, timeout_s=max(self._c._timeout, 120.0))
+        return self._submit_json("/v1/batches", body)
 
     def retrieve(self, batch_id: str) -> Batch:
         """Fetch a batch's status (``GET /v1/batches/{id}``)."""
