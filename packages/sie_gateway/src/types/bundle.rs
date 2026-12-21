@@ -17,7 +17,6 @@ pub const KNOWN_ENGINES: &[&str] = &["pytorch", "candle"];
 /// land.
 pub const DEFAULT_ENGINE: &str = "pytorch";
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct BundleConfig {
     pub name: String,
@@ -41,17 +40,14 @@ pub struct BundleConfig {
     pub config_hash: String,
 }
 
-#[allow(dead_code)]
 fn default_priority() -> i32 {
     100
 }
 
-#[allow(dead_code)]
 fn default_engine() -> String {
     DEFAULT_ENGINE.to_string()
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BundleMachineProfile {
     pub name: String,
@@ -73,7 +69,6 @@ pub struct BundleInfo {
     /// See [`BundleConfig::engine`] — surfaced in routing logs,
     /// metrics, and the published ``WorkItem.engine`` so workers
     /// can verify they speak the right engine.
-    #[allow(dead_code)]
     pub engine: String,
 }
 
@@ -88,7 +83,6 @@ pub struct BundleInfo {
 /// Returns an empty slice for unknown engines (caller decides what
 /// to do — typically the load already rejected the bundle, so this
 /// path is unreachable).
-#[allow(dead_code)]
 pub fn engine_adapter_prefixes(engine: &str) -> &'static [&'static str] {
     match engine {
         "pytorch" => &["sie_server.adapters."],

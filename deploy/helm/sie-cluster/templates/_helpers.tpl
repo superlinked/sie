@@ -781,7 +781,7 @@ Terminating, i.e. before preStop runs):
      eventually consistent, so it keeps serving newly-arriving requests. No
      SIGTERM is delivered during this window.
   2. gateway.drain.inFlightSeconds — axum graceful shutdown after SIGTERM. It is
-     unbounded in the binary (packages/sie_gateway/src/main.rs), so this value
+     unbounded in the binary (packages/sie_gateway/src/run.rs), so this value
      is the real bound: the longest response the gateway may still be carrying,
      including SSE generation streams and queued-result waits.
   3. QUEUE_DRAIN_S — the fixed post-serve `drain_pending(5s)` in the same file,

@@ -196,11 +196,7 @@ async fn buffered_message(answer: Response, model: &str, request_id: &str) -> Re
 /// A translation refusal is answered in the Anthropic envelope; a chat
 /// refusal keeps the chat envelope, which [`anthropic_error_envelope`]
 /// re-renders on the way out.
-///
-/// `dead_code`-allowed because the `sie-gateway` binary compiles this module
-/// tree independently of the library, and only a downstream composition
-/// calls this seam.
-#[allow(clippy::result_large_err, dead_code)]
+#[allow(clippy::result_large_err)]
 pub fn messages_dispatch_inputs(body: &Value) -> Result<(String, publisher::WorkParams), Response> {
     let translation =
         request::messages_to_chat(body, None).map_err(MessagesError::into_response)?;

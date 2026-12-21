@@ -99,7 +99,6 @@ pub struct Pool {
     pub status: PoolStatus,
 }
 
-#[allow(dead_code)]
 impl Pool {
     pub fn is_active(&self) -> bool {
         self.status.state == PoolState::Active

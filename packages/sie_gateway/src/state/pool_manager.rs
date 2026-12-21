@@ -275,7 +275,6 @@ impl PoolManager {
     }
 
     /// Attach a K8s pool backend for persistent pool storage.
-    #[allow(dead_code)]
     pub fn with_k8s_backend(mut self, backend: Arc<K8sPoolBackend>) -> Self {
         self.k8s_backend = Some(backend);
         self
@@ -1183,7 +1182,6 @@ impl PoolManager {
         all_met
     }
 
-    #[allow(dead_code)]
     pub async fn get_all_assigned_urls(&self) -> HashSet<String> {
         let pools = self.pools.read().await;
         let mut urls = HashSet::new();

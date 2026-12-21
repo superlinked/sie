@@ -700,7 +700,6 @@ impl RoutingConfig {
         self.fallback_profile.as_deref()
     }
 
-    #[allow(dead_code)] // Consumed by subsequent cluster fallback dispatch.
     pub fn permits(&self, trigger: FallbackTrigger) -> bool {
         matches!(
             self.policy,

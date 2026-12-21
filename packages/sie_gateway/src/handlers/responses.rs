@@ -174,11 +174,7 @@ async fn buffered_response(answer: Response, shell: &ResponseShell) -> Response 
 ///
 /// A translation refusal is the Responses error answer; a chat refusal is
 /// the chat route's own.
-///
-/// `dead_code`-allowed because the `sie-gateway` binary compiles this module
-/// tree independently of the library, and only a downstream composition
-/// calls this seam.
-#[allow(clippy::result_large_err, dead_code)]
+#[allow(clippy::result_large_err)]
 pub fn responses_dispatch_inputs(
     body: &Value,
 ) -> Result<(String, publisher::WorkParams), Response> {

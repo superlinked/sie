@@ -253,12 +253,8 @@ pub struct UsageBlock {
     pub completion_tokens_details: Option<CompletionTokensDetails>,
     /// The upstream's own counts for a generation it served, when the counts
     /// above are the worker's count with the model's tokenizer. Never
-    /// serialized, so no response surface shows it.
-    ///
-    /// `dead_code`-allowed because the `sie-gateway` binary compiles this
-    /// module tree independently of the library (see the note in `lib.rs`),
-    /// and only metering consumers of the stream outcome read it.
-    #[allow(dead_code)]
+    /// serialized, so no response surface shows it. Only metering consumers
+    /// of the stream outcome read it.
     #[serde(default, skip_serializing)]
     pub upstream_usage: Option<UpstreamTokenUsage>,
 }
@@ -695,7 +691,6 @@ impl StreamOutcome {
     /// An outcome with the given origin and finish reason and every other
     /// field empty. The origin decides who owns the terminal, so it has no
     /// default. A composition sets the rest with struct update syntax.
-    #[allow(dead_code)] // Composition API; unused by the standalone gateway binary.
     pub fn new(origin: StreamOutcomeOrigin, finish_reason: impl Into<String>) -> Self {
         let finish_reason = finish_reason.into();
         debug_assert!(
@@ -731,7 +726,6 @@ impl StreamOutcome {
 /// which tool slot each entry belongs to without re-deriving it.
 #[derive(Debug, Clone)]
 pub struct AggregatedToolCall {
-    #[allow(dead_code)] // retained for future per-index metrics
     pub index: u32,
     pub id: String,
     pub kind: String, // "function"
@@ -869,7 +863,6 @@ pub struct StreamCollector {
     /// apart from a genuine lost terminal. The distinction is a billing one:
     /// only the latter is a fault worth alerting on. Unread on transports with
     /// no per-request billing.
-    #[allow(dead_code)] // Managed Modal dispatcher boundary.
     pub client_disconnected: Arc<AtomicBool>,
     /// Snapshot of the per-attempt state cleared by
     /// [`Self::bump_attempt_generation`], consumed only by an
@@ -964,7 +957,6 @@ impl StreamCollector {
     /// Clone the client-disconnect latch so a task that outlives this
     /// collector's registration can still read it. See
     /// [`Self::client_disconnected`].
-    #[allow(dead_code)] // Managed Modal dispatcher boundary.
     pub fn client_disconnected_handle(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.client_disconnected)
     }
@@ -973,7 +965,6 @@ impl StreamCollector {
     /// inside the grace window". Call immediately before removing the
     /// collector, so every holder of a
     /// [`Self::client_disconnected_handle`] observes it.
-    #[allow(dead_code)] // Managed Modal dispatcher boundary.
     pub fn latch_client_disconnected(&self) {
         self.client_disconnected.store(true, Ordering::Release);
     }
