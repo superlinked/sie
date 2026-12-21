@@ -37,12 +37,12 @@ use crate::state::model_registry::{SURFACE_DECISIONS, SURFACE_FIXED_QUESTIONS};
 
 use super::model_suggestions::{unknown_model_message, NotFoundHint};
 use super::proxy::{
-    check_sdk_version, compatibility_model_uri, is_openai_compat_forwarded_header,
-    is_openai_compat_inner_request_header, is_valid_compat_model_id, proxy_request,
+    check_sdk_version, compatibility_model_uri, is_valid_compat_model_id, proxy_request,
     request_body_error, resolve_model_and_bundle, resolve_model_and_bundle_with_aliases,
     resolve_model_spec_with_aliases, select_alias_lora_option, AliasLoraRefusal,
     CompatibilityRoute, ResolvedModelSpec,
 };
+use super::reentry::{is_openai_compat_forwarded_header, is_openai_compat_inner_request_header};
 
 /// Request body cap. A System One request is one text state and its
 /// questions; 16 MiB is the text-route cap the chat and embeddings routes use.

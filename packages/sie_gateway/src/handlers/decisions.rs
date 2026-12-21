@@ -18,10 +18,8 @@ use crate::http_error::GatewayOwnedFault;
 use crate::server::AppState;
 
 use super::model_suggestions::shown_model;
-use super::proxy::{
-    is_openai_compat_forwarded_header, is_openai_compat_inner_request_header,
-    is_valid_compat_model_id, request_body_error, worker_error_http_status,
-};
+use super::proxy::{is_valid_compat_model_id, request_body_error, worker_error_http_status};
+use super::reentry::{is_openai_compat_forwarded_header, is_openai_compat_inner_request_header};
 use super::systemone::{self, MAX_SCORE_LEVELS};
 
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;

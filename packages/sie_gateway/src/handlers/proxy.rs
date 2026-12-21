@@ -48,6 +48,9 @@ use crate::middleware::auth::request_token_id;
 use super::model_suggestions::{
     not_found_hint, shown_model, unknown_model_extra, unknown_model_message, NotFoundHint,
 };
+pub(crate) use super::reentry::{
+    is_openai_compat_forwarded_header, is_openai_compat_inner_request_header,
+};
 use super::retry_after::RetryAfter;
 use super::serving_disclosure::{
     remote_forbidden, DeferredFallbackFinish, FallbackAttempt, ServingDisclosure,
@@ -12275,53 +12278,6 @@ pub(crate) fn is_valid_compat_model_id(model: &str) -> bool {
         && !model.contains('\\')
         && chars
             .all(|value| value.is_ascii_alphanumeric() || matches!(value, '.' | '_' | '/' | '-'))
-}
-
-pub(crate) fn is_openai_compat_forwarded_header(name: &str) -> bool {
-    [
-        "x-sie-request-id",
-        "x-sie-served-by",
-        "x-sie-upstream",
-        "x-sie-fallback-reason",
-        "x-sie-fallback-error",
-        "x-sie-version",
-        "x-sie-server-version",
-        "x-sie-worker",
-        "x-queue-publish-time",
-        "x-queue-wait-time",
-        "x-queue-time",
-        "x-sie-model-revision",
-        "x-sie-execution-identity-sha256",
-        "x-sie-execution-binding-sha256",
-        "x-inference-time",
-        "x-tokenization-time",
-        "x-postprocessing-time",
-        "x-payload-fetch-time",
-    ]
-    .iter()
-    .any(|allowed| name.eq_ignore_ascii_case(allowed))
-}
-
-/// Headers copied from an inbound OpenAI-compatible request onto the
-/// internal SIE-native request it is rewritten into. Auth/routing
-/// hints plus the W3C trace headers (`traceparent`/`tracestate`) so the
-/// worker span continues the client's trace instead of rooting a fresh
-/// one — every other endpoint already injects queue trace context, and
-/// without this embeddings would be the lone disconnected path.
-pub(crate) fn is_openai_compat_inner_request_header(name: &str) -> bool {
-    [
-        "authorization",
-        "x-api-key",
-        "x-sie-machine-profile",
-        "x-sie-pool",
-        "x-sie-engine",
-        "x-sie-sdk-version",
-        "x-sie-remote",
-        "traceparent",
-        "tracestate",
-    ]
-    .iter()
-    .any(|allowed| name.eq_ignore_ascii_case(allowed))
 }
 
 /// Re-surface a SIE-native error response from an inner primitive call
