@@ -66,6 +66,21 @@ class _Prepared:
     weights: dict[str, torch.Tensor]
 
 
+def read_peft_config(directory: Path) -> PeftConfig:
+    """Parse an adapter's configuration, refusing an active field this PEFT does not know."""
+    # PEFT can warn and discard fields from a newer exporter. An unknown
+    # active feature must fail instead of silently serving a different LoRA.
+    raw = json.loads((directory / _FILES[0]).read_text())
+    if not isinstance(raw, dict):
+        raise ValueError("LoRA configuration must be a JSON object")
+    known = {field.name for field in fields(LoraConfig)} | {"peft_version"}
+    for name, value in raw.items():
+        inactive = value is None or value is False or (type(value) in (dict, list) and not value)
+        if name not in known and not inactive:
+            raise ValueError(f"Unsupported LoRA configuration field {name!r}")
+    return PeftConfig.from_pretrained(str(directory), local_files_only=True)
+
+
 class DetachedLoraRuntime(ABC):
     """Declared adapters; worker mutation exclusion plus direct-call protection."""
 
@@ -209,17 +224,7 @@ class DetachedLoraRuntime(ABC):
 
     @classmethod
     def _read_config(cls, source: str, directory: Path) -> LoraConfig:
-        # PEFT can warn and discard fields from a newer exporter. An unknown
-        # active feature must fail instead of silently serving a different LoRA.
-        raw = json.loads((directory / _FILES[0]).read_text())
-        if not isinstance(raw, dict):
-            raise ValueError("LoRA configuration must be a JSON object")
-        known = {field.name for field in fields(LoraConfig)} | {"peft_version"}
-        for name, value in raw.items():
-            inactive = value is None or value is False or (type(value) in (dict, list) and not value)
-            if name not in known and not inactive:
-                raise ValueError(f"Unsupported LoRA configuration field {name!r}")
-        return cls._config(source, PeftConfig.from_pretrained(str(directory), local_files_only=True))
+        return cls._config(source, read_peft_config(directory))
 
     def _weights(
         self, config: LoraConfig, weights: dict[str, torch.Tensor], shapes: dict[str, tuple[int, int, torch.dtype]]
