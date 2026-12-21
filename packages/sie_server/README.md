@@ -175,10 +175,14 @@ every retrain, so one directory is one version:
 {
   "format_id": "label-token-scoring-v1",
   "version": "policy-2026-12-01",
+  "scoring": "softmax",
   "calibration": {"harassment": {"scale": 0.8, "bias": -0.2}},
   "segments": {"chat": ["spam", "harassment"], "comment": ["spam", "harassment", "violence"]}
 }
 ```
+
+`scoring` is optional and replaces the YAML's for these weights. A server
+that does not know the field refuses the file.
 
 `calibration` maps a label's log-odds `z` to `sigmoid(scale * z + bias)` (the
 in-process Qwen3.5 adapter accepts `scale` in [0.001, 1000] and `bias` in
@@ -773,7 +777,7 @@ has no exclusive choice and refuses it.
 
 The adapter reads the same optional `decision_config.json` as the SGLang
 adapter (see [Label-token decisions](#label-token-decisions-fixed-question-models)):
-`version`, `calibration` and `segments`, with the same answers, refusals and
+`version`, `scoring`, `calibration` and `segments`, with the same answers, refusals and
 messages on `/v1/decisions`, `/v1/systemone` and `extract`. The file describes
 only the weights in its own directory:
 
@@ -786,6 +790,10 @@ only the weights in its own directory:
 - an adapter without the file inherits nothing from the base checkpoint's: its
   answers carry no `version`, it has no segments (an input that names one is
   refused), and every label it scores applies.
+
+With `scoring` in an adapter's file, adapters trained with `softmax` and with
+`sigmoid` share one model and one forward. An adapter whose file does not set it
+uses the profile's `scoring`, not the base checkpoint file's.
 
 `calibration` may be in the profile instead: it then applies to the base model
 and to every adapter, and a file that also has `calibration` is refused. A file

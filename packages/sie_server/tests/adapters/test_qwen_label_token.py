@@ -1291,6 +1291,64 @@ def test_one_forward_scores_each_slot_with_its_own_version_calibration_and_segme
         assert answers["harassment"] == {"type": "not_applicable", "version": "base-v1"}
 
 
+def test_one_forward_scores_each_slot_in_its_own_scoring_mode(versioned, tmp_path):
+    scoring_config(versioned, "base-v1", scoring="sigmoid")
+    adapter, engine, sources = loaded(versioned, tmp_path, labels=THREE_LABELS)
+    scoring_config(sources["a"], "a-v1", scoring="sigmoid", calibration={"spam": {"scale": 2.0, "bias": -0.5}})
+    scoring_config(sources["b"], "b-v1", scoring="softmax")
+    attach(adapter, sources, "a", "b", "c")
+    asked = [("a", TEXTS), ("b", TEXTS), ("c", TEXTS[:2]), (None, TEXTS)]
+
+    def groups():
+        schema = {name: {"type": "noul"} for name in THREE_LABELS}
+        return [
+            {
+                "items": [Item(text=text) for text in texts],
+                "output_schema": schema,
+                "options": None if lora is None else {"lora": lora},
+            }
+            for lora, texts in asked
+        ]
+
+    solo = [adapter.extract(**group) for group in groups()]
+    engine.calls.clear()
+    batch = groups()
+    adapter.prime_extract_groups(batch)
+    primed = [adapter.extract(**group) for group in batch]
+
+    assert len(engine.calls) == 1
+    assert primed == solo
+    for (lora, texts), output in zip(asked, primed, strict=True):
+        raw = raw_logits(adapter, engine, texts, -1 if lora is None else adapter._lora_slots[str(sources[lora])])
+        margins = raw[:, :3].double() - raw[:, 3:].double()
+        if lora == "a":
+            margins[:, 0] = 2.0 * margins[:, 0] - 0.5
+        # c has no file: the profile's softmax applies, not the base checkpoint file's sigmoid.
+        want = torch.sigmoid(margins) if lora in ("a", None) else expected(raw, [0, 1, 2, 3])[:, :3]
+        got = [[answers[name]["noul"] for name in THREE_LABELS] for answers in output.data]
+        torch.testing.assert_close(torch.tensor(got, dtype=torch.float64), want, atol=1e-6, rtol=0)
+
+
+def test_an_exclusive_choice_follows_the_scoring_mode_of_the_selected_adapter(cuda_free, checkpoint, tmp_path):
+    adapter, _, sources = loaded(checkpoint, tmp_path, labels=THREE_LABELS)
+    scoring_config(sources["a"], "a-v1", scoring="sigmoid")
+    attach(adapter, sources, "a", "b")
+    choice = {"labels": ["spam", "violence"]}
+
+    with pytest.raises(InvalidInputError, match="no exclusive choice"):
+        adapter.extract([Item(text="hello")], **choice, options={"multi_label": False, "lora": "a"})
+    for lora in ("b", None):
+        output = adapter.extract([Item(text="hello")], **choice, options={"multi_label": False, "lora": lora})
+        assert len(output.classifications[0]) == 2
+
+
+def test_sigmoid_scoring_in_a_file_needs_the_models_none_label(cuda_free, checkpoint, tmp_path):
+    adapter, _, sources = loaded(checkpoint, tmp_path, labels=THREE_LABELS, none_label=None)
+    scoring_config(sources["a"], "a-v1", scoring="sigmoid")
+    with pytest.raises(ValueError, match="none_label, which is required"):
+        attach(adapter, sources, "a")
+
+
 def test_a_config_without_calibration_keeps_the_profiles_or_raw_probabilities(cuda_free, checkpoint, tmp_path):
     raw, _, sources = loaded(checkpoint, tmp_path)
     scoring_config(sources["a"], "a-v1")
@@ -1376,6 +1434,8 @@ def test_text_the_tokenizer_cannot_encode_fails_alone_without_a_scoring_config(c
         ({"format_id": "d3-code-readout-v1"}, "format_id"),
         ({"version": ""}, "version id"),
         ({"threshold": 0.5}, "accepts only"),
+        ({"scoring": "argmax"}, "softmax or sigmoid"),
+        ({"scoring": None}, "softmax or sigmoid"),
         ({"segments": {"chat": ["fraud"]}}, "segment 'chat'"),
         ({"segments": {"chat": [["spam"]]}}, "segment 'chat'"),
         ({"calibration": {"fraud": {"scale": 1.0}}}, "calibration"),

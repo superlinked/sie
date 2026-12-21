@@ -50,6 +50,7 @@ from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters.decision.base import Row
 from sie_server.adapters.decision.label_scoring import (
     SCORING_CONFIG,
+    check_scoring,
     input_error_answer,
     item_segment,
     parse_calibration,
@@ -68,7 +69,6 @@ MAX_WARMUP_ROWS = 128
 WARMUP_OVERLAP_ROUNDS = 3
 WARMUP_OVERLAP_ROWS = 4
 WARMUP_OVERLAP_LENGTHS = 16
-_SCORING = ("softmax", "sigmoid")
 _TEXT = "{text}"
 
 
@@ -120,12 +120,7 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         tokens = [*labels.values(), *([] if none_label is None else [none_label])]
         if len(set(tokens)) != len(tokens):
             raise ValueError("Every label, none_label included, needs its own label token")
-        if scoring not in _SCORING:
-            raise ValueError("scoring must be softmax or sigmoid")
-        if scoring == "sigmoid" and none_label is None:
-            raise ValueError("sigmoid scoring compares each label with none_label, which is required")
-        if scoring == "softmax" and len(tokens) < 2:
-            raise ValueError("softmax scoring needs at least two label tokens, none_label included")
+        check_scoring(scoring, label_tokens=len(tokens), has_none=none_label is not None)
         configured = parse_calibration({} if calibration is None else calibration, tuple(labels))
         if "temperatures" in kwargs or "structured_noul" in kwargs:
             raise ValueError("Label-token decisions do not take KnowLine temperatures or structured_noul")
@@ -133,7 +128,7 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
         self._prompt_template = prompt_template
         self._label_names = tuple(labels)
         self._label_tokens_text = tuple(tokens)
-        self._scoring = scoring
+        self._yaml_scoring = self._scoring = scoring
         self._has_none = none_label is not None
         self._yaml_calibration = calibration is not None
         self._yaml_calibration_values = configured
@@ -149,12 +144,15 @@ class SGLangLabelTokenAdapter(SGLangDecisionAdapter):
     def _configure(self, directory: Path) -> None:
         # A reload starts from the model YAML, not from the previous checkpoint's scoring config.
         self._version, self._calibration, self._segments = None, self._yaml_calibration_values, None
+        self._scoring = self._yaml_scoring
         config = read_scoring_config(
             directory, self._label_names, has_none=self._has_none, yaml_calibration=self._yaml_calibration
         )
         if config is None:
             return
         self._version, self._segments = config.version, config.segments
+        if config.scoring is not None:
+            self._scoring = config.scoring
         if config.calibration is not None:
             self._calibration = config.calibration
 
