@@ -183,9 +183,17 @@ function problemOf(
 export function checkDecisionsResponse(
   data: Record<string, unknown>,
   inputs: DecisionInput[] | undefined,
+  request?: RequestMetadata,
 ): void {
   const problem = problemOf(data, inputs);
   if (problem !== undefined) {
-    throw new RequestError(`unreadable decisions response: ${problem}`, "INVALID_RESPONSE", 200);
+    throw new RequestError(
+      `unreadable decisions response: ${problem}`,
+      "INVALID_RESPONSE",
+      200,
+      undefined,
+      undefined,
+      request,
+    );
   }
 }

@@ -127,6 +127,17 @@ describe("SIEClient.decisions", () => {
     await expect(client.decisions(TWO_INPUTS)).rejects.toThrow(problem);
   });
 
+  it("keeps the request id on a reply it refuses", async () => {
+    const refused = reply(200, { model: MODEL });
+    refused.headers.set("x-sie-request-id", "req-7");
+    mockFetch.mockResolvedValueOnce(refused);
+    await expect(client.decisions(TWO_INPUTS)).rejects.toMatchObject({
+      code: "INVALID_RESPONSE",
+      requestId: "req-7",
+      request: { id: "req-7" },
+    });
+  });
+
   it("refuses a single reply without answers", async () => {
     mockFetch.mockResolvedValueOnce(reply(200, { model: MODEL, results: [] }));
     await expect(client.decisions({ model: MODEL, input: "hi" })).rejects.toThrow(

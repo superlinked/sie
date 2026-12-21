@@ -2367,7 +2367,11 @@ export class SIEClient {
       JSON_CONTENT_TYPE,
     );
     const data = await parseTerminalJsonObject(response, "decisions");
-    checkDecisionsResponse(data, req.inputs ?? undefined);
+    checkDecisionsResponse(
+      data,
+      req.inputs ?? undefined,
+      parseRequestMetadata(response.headers, data),
+    );
     const result = data as unknown as DecisionResult | DecisionBatchResult;
     attachRequestMetadata([result], response.headers, data);
     return result;

@@ -1938,7 +1938,7 @@ class SIEAsyncClient:
                 the model could not read. Otherwise as :meth:`extract`.
 
         Example:
-            >>> batch = client.decisions(
+            >>> batch = await client.decisions(
             ...     "acme/policy-classifier",
             ...     inputs=[{"input": "Buy cheap watches now!"}, {"input": "See you at noon."}],
             ...     questions=[{"type": "predicate", "name": "spam"}],
