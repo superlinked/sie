@@ -29,6 +29,15 @@
  */
 
 import {
+  type DecisionBatchRequest,
+  type DecisionBatchResult,
+  type DecisionOptions,
+  type DecisionRequest,
+  type DecisionResult,
+  checkDecisionsRequest,
+  checkDecisionsResponse,
+} from "./decisions.js";
+import {
   JobFailedError,
   LoraLoadingError,
   MalformedChunkError,
@@ -2314,6 +2323,61 @@ export class SIEClient {
   }
 
   /**
+   * Answer typed questions about one text or many (`POST /v1/decisions`).
+   *
+   * A free-question model reads each question's `instructions`. A
+   * fixed-question model answers its own labels: a question then needs only
+   * `type` and `name`, and omitted `questions` mean every label that applies.
+   * Only a fixed-question model takes `inputs`; an input it could not read has
+   * an `error` in its entry and does not fail the others.
+   *
+   * Scoring is idempotent, so retries follow `extract`.
+   *
+   * @example
+   * ```typescript
+   * const batch = await client.decisions({
+   *   model: "acme/policy-classifier",
+   *   inputs: [{ input: "Buy cheap watches now!" }, { input: "See you at noon." }],
+   *   questions: [{ type: "predicate", name: "spam" }],
+   * });
+   * for (const entry of batch.results) {
+   *   console.log(entry.error?.code ?? entry.answers?.[0]);
+   * }
+   * ```
+   */
+  async decisions(req: DecisionRequest, options?: DecisionOptions): Promise<DecisionResult>;
+  async decisions(
+    req: DecisionBatchRequest,
+    options?: DecisionOptions,
+  ): Promise<DecisionBatchResult>;
+  async decisions(
+    req: DecisionRequest | DecisionBatchRequest,
+    options: DecisionOptions = {},
+  ): Promise<DecisionResult | DecisionBatchResult> {
+    checkDecisionsRequest(req);
+    validateLoraSelectors({ lora_adapter: req.lora_adapter });
+    const { pool, gpu } = this.parseGpuParam(options.gpu);
+    const response = await this.requestWithRetry(
+      "/v1/decisions",
+      req,
+      pool,
+      gpu,
+      options.waitForCapacity ?? this.defaultWaitForCapacity,
+      req.model,
+      JSON_CONTENT_TYPE,
+    );
+    const data = await parseTerminalJsonObject(response, "decisions");
+    checkDecisionsResponse(
+      data,
+      req.inputs ?? undefined,
+      parseRequestMetadata(response.headers, data),
+    );
+    const result = data as unknown as DecisionResult | DecisionBatchResult;
+    attachRequestMetadata([result], response.headers, data);
+    return result;
+  }
+
+  /**
    * Extract entities or structured data from a single item.
    *
    * @param model - Model name (e.g., "urchade/gliner_multi-v2.1")
@@ -2926,7 +2990,7 @@ export class SIEClient {
   }
 
   /**
-   * Make a msgpack HTTP request with retry logic.
+   * Make an idempotent POST with retry logic, in msgpack unless `contentType` is JSON.
    *
    * Retried (capped by `provisionTimeout`):
    *  - 503 `PROVISIONING` when `waitForCapacity: true`
@@ -2948,6 +3012,7 @@ export class SIEClient {
     gpu: string | undefined,
     waitForCapacity: boolean,
     model: string,
+    contentType = MSGPACK_CONTENT_TYPE,
   ): Promise<Response> {
     const startTime = Date.now();
 
@@ -2965,7 +3030,7 @@ export class SIEClient {
     while (true) {
       let response: Response;
       try {
-        response = await this.request(path, body, pool, gpu, startTime);
+        response = await this.request(path, body, pool, gpu, startTime, contentType);
       } catch (err) {
         // Only retry connect-time failures; see docstring for rationale.
         if (waitForCapacity && err instanceof SIEConnectionError && err.kind === "connect") {
@@ -3147,7 +3212,7 @@ export class SIEClient {
   }
 
   /**
-   * Make a single msgpack HTTP request to the SIE server (no retry logic).
+   * Make a single POST to the SIE server (no retry logic).
    */
   private async request(
     path: string,
@@ -3155,16 +3220,17 @@ export class SIEClient {
     pool?: string,
     gpu?: string,
     startTime = Date.now(),
+    contentType = MSGPACK_CONTENT_TYPE,
   ): Promise<Response> {
     const url = `${this.baseUrl}${path}`;
 
     const headers: Record<string, string> = {
-      Accept: MSGPACK_CONTENT_TYPE,
+      Accept: contentType,
       [SDK_VERSION_HEADER]: SDK_VERSION,
     };
 
     if (body !== undefined) {
-      headers["Content-Type"] = MSGPACK_CONTENT_TYPE;
+      headers["Content-Type"] = contentType;
     }
 
     // Pool header takes precedence for routing
@@ -3222,12 +3288,16 @@ export class SIEClient {
       }
     };
 
+    let payload: RequestInit["body"];
+    if (body !== undefined) {
+      payload = contentType === JSON_CONTENT_TYPE ? JSON.stringify(body) : packMessage(body);
+    }
     let response = await fetchWithinBudget(
       url,
       {
         method: "POST",
         headers,
-        body: body !== undefined ? packMessage(body) : undefined,
+        body: payload,
         redirect: "manual",
       },
       false,
