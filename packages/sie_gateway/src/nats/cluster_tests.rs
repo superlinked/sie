@@ -12,19 +12,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use async_nats::jetstream;
-use async_nats::jetstream::stream::StorageType;
-use futures_util::StreamExt;
-use sie_gateway::nats::manager::NatsManager;
-use sie_gateway::queue::dispatch::{WorkDispatcher, WorkDispatcherExt};
-use sie_gateway::queue::payload_store::{DisabledPayloadStore, PayloadStore};
-use sie_gateway::queue::publisher::{
+use crate::nats::manager::NatsManager;
+use crate::queue::dispatch::{WorkDispatcher, WorkDispatcherExt};
+use crate::queue::payload_store::{DisabledPayloadStore, PayloadStore};
+use crate::queue::publisher::{
     GenerateInput, GenerateParams, PublishTarget, WorkParams, WorkPublisher, WorkResult,
     WorkStreamConfig,
 };
-use sie_gateway::queue::streaming::StreamOutcome;
-use sie_gateway::state::config_epoch::ConfigEpoch;
-use sie_gateway::state::model_registry::ModelRegistry;
+use crate::queue::streaming::StreamOutcome;
+use crate::state::config_epoch::ConfigEpoch;
+use crate::state::model_registry::ModelRegistry;
+use async_nats::jetstream;
+use async_nats::jetstream::stream::StorageType;
+use futures_util::StreamExt;
 use tokio::io::AsyncWriteExt;
 
 const POOL: &str = "default";

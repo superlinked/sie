@@ -12,15 +12,15 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::config::NatsCredentials;
+use crate::nats::manager::NatsManager;
+use crate::queue::dlq::DlqListener;
+use crate::queue::payload_store::DisabledPayloadStore;
+use crate::queue::publisher::{WorkPublisher, WorkStreamConfig};
+use crate::state::config_epoch::ConfigEpoch;
+use crate::state::model_registry::ModelRegistry;
 use async_nats::jetstream;
 use futures_util::StreamExt;
-use sie_gateway::config::NatsCredentials;
-use sie_gateway::nats::manager::NatsManager;
-use sie_gateway::queue::dlq::DlqListener;
-use sie_gateway::queue::payload_store::DisabledPayloadStore;
-use sie_gateway::queue::publisher::{WorkPublisher, WorkStreamConfig};
-use sie_gateway::state::config_epoch::ConfigEpoch;
-use sie_gateway::state::model_registry::ModelRegistry;
 
 struct Passwords {
     config: String,
@@ -566,10 +566,10 @@ async fn dlq_forwards_only_advisories_the_server_emits() {
 
 #[tokio::test]
 async fn threshold_decisions_share_demand_and_require_current_sampler_authority() {
-    use sha2::{Digest, Sha256};
-    use sie_gateway::state::threshold_coordinator::{
+    use crate::state::threshold_coordinator::{
         ThresholdCoordinator, ThresholdDecision, ThresholdError, ThresholdSampler, ThresholdTarget,
     };
+    use sha2::{Digest, Sha256};
 
     let Some(mut nats) = start_nats_fixture("sie-threshold-nats.conf").await else {
         return;
@@ -1041,10 +1041,10 @@ async fn threshold_decisions_share_demand_and_require_current_sampler_authority(
 
 #[tokio::test]
 async fn threshold_counter_recreation_discards_evidence_even_when_totals_increase() {
-    use sha2::{Digest, Sha256};
-    use sie_gateway::state::threshold_coordinator::{
+    use crate::state::threshold_coordinator::{
         ThresholdCoordinator, ThresholdDecision, ThresholdError, ThresholdSampler, ThresholdTarget,
     };
+    use sha2::{Digest, Sha256};
     let Some(nats) = start_nats_fixture("sie-threshold-nats.conf").await else {
         return;
     };
