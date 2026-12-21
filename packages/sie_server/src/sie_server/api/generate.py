@@ -118,8 +118,8 @@ router = APIRouter(prefix="/v1", tags=["generate"], dependencies=[Depends(remote
 
 
 # Field whitelist. Its source is the request model: ``_SUPPORTED_FIELDS``
-# below is ``GenerateRequestModel``'s fields plus the named
-# ``_UNDOCUMENTED_FIELDS``, so a field added to the model is accepted here.
+# below is ``GenerateRequestModel``'s fields, so a field added to the model
+# is accepted here.
 # The set must match the gateway's accept-list
 # (``packages/sie_gateway/src/handlers/proxy.rs::GENERATE_ACCEPTED_FIELDS``)
 # and the gateway's published ``GenerateRequest`` schema.
@@ -136,12 +136,7 @@ router = APIRouter(prefix="/v1", tags=["generate"], dependencies=[Depends(remote
 #   ``GenerationResult`` has no logprob field.
 # * Inert / accept-and-drop transport hints: ``routing_key`` /
 #   ``prompt_cache_key`` / ``safety_identifier``.
-# Accepted fields that ``GenerateRequestModel``, and so the server's
-# openapi.json, leaves out. ``lora_adapter`` is validated by the route
-# (``api/lora.py``) and is documented in the gateway's openapi.json only.
-_UNDOCUMENTED_FIELDS = frozenset({"lora_adapter"})
-# One declaration: the request model plus the named undocumented fields.
-_SUPPORTED_FIELDS = frozenset(GenerateRequestModel.model_fields) | _UNDOCUMENTED_FIELDS
+_SUPPORTED_FIELDS = frozenset(GenerateRequestModel.model_fields)
 
 
 # Maximum prompt size accepted by this direct route, in UTF-8 bytes. The
