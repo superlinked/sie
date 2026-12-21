@@ -11,10 +11,15 @@
 //! - each struct a composition builds field by field is taken apart and
 //!   rebuilt with every field and no `..`, so a new field fails to compile.
 //!
+//! `composition` names the same items through `sie_gateway::composition`, the
+//! supported surface. The other submodules name them by the internal paths
+//! that define them.
+//!
 //! A change that fails here breaks such a composition too. Either keep the
 //! old shape or change this test in the same pull request, where the break
 //! is visible to the reviewer.
 
+mod composition;
 mod config;
 mod handlers;
 mod http_error;

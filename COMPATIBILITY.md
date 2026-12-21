@@ -276,6 +276,10 @@ Same criteria as the Python SDK, applied to `SIEClient` and its types in `@super
 
 - Removing or renaming a CLI command or flag (e.g., `sie-server serve` or the `sie-gateway` binary)
 
+### Gateway Rust crate
+
+For a binary that embeds the `sie-gateway` crate, the `sie_gateway::composition` module is the supported surface: it may change between minor releases with a changelog entry, and every other path of the crate is internal.
+
 ### Terraform Modules (breaking)
 
 - Removing or renaming a variable (e.g., renaming `cluster_name` to `name`)
