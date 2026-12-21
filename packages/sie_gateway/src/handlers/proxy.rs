@@ -9732,6 +9732,8 @@ impl GrammarProfileUnavailable {
 pub async fn proxy_chat(State(state): State<Arc<AppState>>, mut req: Request) -> Response {
     #[cfg(test)]
     super::test_support::record_inner_request(req.headers());
+    #[cfg(test)]
+    super::test_support::record_entered_request(&req);
     if let Some(response) = invalid_remote_header_response("generate", req.headers()) {
         return response;
     }

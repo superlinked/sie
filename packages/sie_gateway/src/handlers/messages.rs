@@ -18,9 +18,9 @@ mod tests;
 
 use std::sync::Arc;
 
-use axum::body::{to_bytes, Body};
+use axum::body::to_bytes;
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderName, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderName, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use serde_json::Value;
 
@@ -28,8 +28,9 @@ pub use error::anthropic_error_envelope;
 
 use crate::handlers::proxy::{
     buffer_compat_response_body, chat_completions_dispatch_inputs, is_length_limit_error,
-    is_openai_compat_inner_request_header, proxy_chat, CompatResponseBody, MAX_JSON_BODY_BYTES,
+    proxy_chat, CompatResponseBody, MAX_JSON_BODY_BYTES,
 };
+use crate::handlers::reentry::{InnerRequest, InnerRoute};
 use crate::http_error::GatewayOwnedFault;
 use crate::queue::publisher;
 use crate::server::AppState;
@@ -127,27 +128,15 @@ pub async fn proxy_messages(State(state): State<Arc<AppState>>, request: Request
             .into_response()
         }
     };
-    let mut builder = Request::builder()
-        .method(Method::POST)
-        .uri("/v1/chat/completions")
-        .version(parts.version);
-    for (name, value) in headers.iter() {
-        if is_openai_compat_inner_request_header(name.as_str()) {
-            builder = builder.header(name, value);
-        }
+    let inner = InnerRequest {
+        route: InnerRoute::Chat,
+        uri: Uri::from_static("/v1/chat/completions"),
+        content_type: "application/json",
+        caller_headers: &headers,
+        version: parts.version,
+        extensions: parts.extensions,
     }
-    builder = builder.header(header::CONTENT_TYPE, "application/json");
-    let mut inner = match builder.body(Body::from(chat_bytes)) {
-        Ok(inner) => inner,
-        Err(_) => {
-            return MessagesError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "failed to build the chat request",
-            )
-            .into_response()
-        }
-    };
-    *inner.extensions_mut() = parts.extensions;
+    .build(chat_bytes);
 
     let answer = proxy_chat(State(state), inner).await;
     if !answer.status().is_success() {
