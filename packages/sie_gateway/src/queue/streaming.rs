@@ -877,7 +877,7 @@ pub struct StreamCollector {
     /// Installed by the publish path after the lane admission check; `None`
     /// on a collector built outside it. See
     /// [`crate::queue::lane_admission`].
-    pub lane_reservation: Option<LaneReservation>,
+    pub(crate) lane_reservation: Option<LaneReservation>,
     pub(super) delivery: DeliveryOwner,
 }
 

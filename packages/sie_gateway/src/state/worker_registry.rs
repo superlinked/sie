@@ -1073,8 +1073,6 @@ impl WorkerRegistry {
         let key = crate::routing::key::RoutingKeyResolved {
             hash: Some(crate::routing::key::hash_bytes(&seed)),
             source: crate::routing::key::KeySource::RoutingKey,
-            #[cfg(feature = "raw-routing-logs")]
-            raw_for_debug: None,
         };
         crate::routing::pick_worker(&ring, &key).map(str::to_owned)
     }

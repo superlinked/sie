@@ -1400,8 +1400,6 @@ async fn batch_publish_target(
     let key = crate::routing::key::RoutingKeyResolved {
         hash: Some(crate::routing::key::hash_bytes(&seed)),
         source: crate::routing::key::KeySource::RoutingKey,
-        #[cfg(feature = "raw-routing-logs")]
-        raw_for_debug: None,
     };
     let Some(worker_id) = crate::routing::pick_worker(&ring, &key) else {
         return Err(());
@@ -5928,8 +5926,6 @@ pub(crate) async fn run_streaming_generate(
         None => crate::routing::key::RoutingKeyResolved {
             hash: None,
             source: crate::routing::key::KeySource::None,
-            #[cfg(feature = "raw-routing-logs")]
-            raw_for_debug: None,
         },
     };
     // Short-circuit when the key resolution yielded nothing to hash

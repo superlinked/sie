@@ -7,12 +7,13 @@
 //! imports what it needs from here.
 //!
 //! This module is the supported surface. It may change between minor
-//! releases, with a changelog entry. Every other path of the crate is
-//! internal and may change in any release, without notice.
+//! releases, with a changelog entry. The modules that define the items are
+//! private, so no other path compiles outside the crate.
 //!
 //! It only re-exports: each item is defined and documented in the module it
 //! comes from. The submodules follow the areas of the crate. To support
-//! another item, add it here and to `tests/composition_contract/composition.rs`.
+//! another item, add it here and to `tests/composition_contract/composition.rs`,
+//! with the types its signature and public fields name.
 //!
 //! Build a type that has a constructor or a `Default` from that, with struct
 //! update syntax for the other fields, so that a new field does not break the
@@ -22,7 +23,8 @@
 /// The gateway configuration and its parsing helpers.
 pub mod config {
     pub use crate::config::{
-        host_is_loopback, parse_https_origin, timeout_from_secs, Config, MAX_TIMEOUT,
+        host_is_loopback, parse_https_origin, timeout_from_secs, AuditLevel, Config,
+        ModalProxyToken, NatsCredentials, RetiredModel, StreamStorage, MAX_TIMEOUT,
     };
 }
 
@@ -41,7 +43,8 @@ pub mod handlers {
         native_request_body_limit, openai_embeddings_encode_body, parse_queue_request, proxy_chat,
         proxy_completions, proxy_encode, proxy_extract, proxy_generate, proxy_openai_embeddings,
         proxy_rerank, resolve_model_spec_with_aliases, responses_dispatch_inputs,
-        route_grammar_to_profile, QueueParseError, MAX_JSON_BODY_BYTES, MAX_NATIVE_REQUEST_BODY,
+        route_grammar_to_profile, GenerationTimeoutConfig, GrammarProfileUnavailable,
+        QueueParseError, ResolvedModelSpec, MAX_JSON_BODY_BYTES, MAX_NATIVE_REQUEST_BODY,
     };
     pub use crate::handlers::responses::proxy_responses;
     pub use crate::handlers::systemone::proxy_systemone;
@@ -92,13 +95,15 @@ pub mod queue {
     pub use crate::queue::lane_admission::LaneKey;
     pub use crate::queue::payload_store::{create_payload_store, LocalPayloadStore, PayloadStore};
     pub use crate::queue::publisher::{
-        encode_work_items, ChatImage, ChatMessage, GenerateInput, GenerateParams, GrammarSpec,
-        PendingGenerationGroup, PendingGenerationSnapshot, PublishTarget, UnitCounts, WorkItemRef,
-        WorkParams, WorkResult,
+        encode_work_items, ChatImage, ChatMessage, ChatVideo, ContentPart, GenerateInput,
+        GenerateParams, GrammarSpec, PendingGenerationGroup, PendingGenerationSnapshot,
+        PublishTarget, UnitCounts, WorkItemRef, WorkParams, WorkResult,
     };
     pub use crate::queue::streaming::{
-        CandidateData, ChunkApplied, ChunkEnvelope, ChunkError, StreamCollector, StreamOutcome,
-        StreamOutcomeOrigin, UpstreamTokenUsage, UsageBlock,
+        AggregatedToolCall, CandidateData, ChunkApplied, ChunkEnvelope, ChunkError,
+        CompletionTokensDetails, PromptTokensDetails, StreamCollector, StreamOutcome,
+        StreamOutcomeOrigin, TerminalMeta, ToolCallDeltaWire, ToolCallFunctionWire,
+        UpstreamTokenUsage, UsageBlock,
     };
 }
 
@@ -121,12 +126,13 @@ pub mod state {
     pub use crate::state::bundles_hash::BundlesHash;
     pub use crate::state::config_bootstrap::spawn_bootstrap_retry;
     pub use crate::state::config_epoch::ConfigEpoch;
-    pub use crate::state::demand_tracker::{DemandTracker, PhysicalLaneCatalog};
+    pub use crate::state::demand_tracker::{DemandTracker, PhysicalLane, PhysicalLaneCatalog};
     pub use crate::state::model_registry::{
-        ModelRegistry, ModelRegistryGeneration, MAX_MODEL_SEQUENCE_LENGTH,
+        BundleConflictError, ModelNotFoundError, ModelRegistry, ModelRegistryGeneration,
+        ResolveError, MAX_MODEL_SEQUENCE_LENGTH,
     };
     pub use crate::state::pool_manager::{PoolManager, DEFAULT_POOL_NAME};
-    pub use crate::state::worker_registry::WorkerRegistry;
+    pub use crate::state::worker_registry::{QueueRoute, QueueRouteLookup, WorkerRegistry};
 
     /// The task that polls the control plane's config epoch.
     pub mod config_poller {
@@ -139,10 +145,13 @@ pub mod types {
     pub use crate::types::bundle::BundleInfo;
     pub use crate::types::model::{
         CanonicalProfile, FallbackTrigger, ModelConfig, ModelEntry, ModelInfoExtras, ProfileConfig,
+        ReasoningEffortDecl, RoutingConfig, RoutingPolicy, ServedBy,
     };
     pub use crate::types::pool::PoolSpec;
     pub use crate::types::worker::{
-        NumericalProcessInventory, NumericalProcessObservation, NumericalProfileSnapshot,
-        NumericalSnapshotStatus, WorkerStatusMessage, MAX_UNSUPPORTED_MODELS,
+        GpuStatus, ModelStatus, NumericalAdmissionObservation, NumericalProcessInventory,
+        NumericalProcessObservation, NumericalProfileObservation, NumericalProfileSnapshot,
+        NumericalSnapshotStatus, WorkerHealth, WorkerState, WorkerStatusMessage,
+        MAX_UNSUPPORTED_MODELS,
     };
 }

@@ -1,6 +1,6 @@
-//! `sie_gateway::config`.
+//! `composition::config`.
 
-use sie_gateway::config::{self, Config};
+use sie_gateway::composition::config::{self, Config};
 
 #[test]
 fn paths_resolve() {

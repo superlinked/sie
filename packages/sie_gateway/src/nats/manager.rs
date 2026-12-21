@@ -72,6 +72,7 @@ pub(crate) fn server_originated(msg: &async_nats::Message) -> Option<&'static st
 ///
 /// Used only by `NatsManager::new` (a test convenience); the release
 /// binary constructs the manager with a config-driven list.
+#[cfg(test)]
 pub const DEFAULT_TRUSTED_PRODUCERS: &[&str] = &["sie-config"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,8 +119,9 @@ pub struct NatsManager {
 
 impl NatsManager {
     /// Construct a manager with the default trusted-producer allowlist.
-    /// Test convenience; the release binary uses
-    /// `new_with_trusted_producers` with the operator-driven list.
+    /// Test-only; the release binary uses `new_with_trusted_producers` with
+    /// the operator-driven list.
+    #[cfg(test)]
     pub fn new(
         gateway_id: String,
         nats_url: String,

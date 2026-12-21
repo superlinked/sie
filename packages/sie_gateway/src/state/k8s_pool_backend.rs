@@ -128,29 +128,6 @@ impl K8sPoolBackend {
         Ok(())
     }
 
-    /// Load a pool from Kubernetes.
-    pub async fn load_pool(&self, name: &str) -> Result<Option<Pool>, String> {
-        let api = self.api();
-        let cm_name = Self::configmap_name(name);
-
-        match api.get(&cm_name).await {
-            Ok(cm) => {
-                let data = cm
-                    .data
-                    .as_ref()
-                    .and_then(|d| d.get(DATA_KEY))
-                    .ok_or_else(|| format!("ConfigMap {} has no pool data", cm_name))?;
-
-                let pool: Pool = serde_json::from_str(data)
-                    .map_err(|e| format!("parse pool from ConfigMap {}: {}", cm_name, e))?;
-
-                Ok(Some(pool))
-            }
-            Err(kube::Error::Api(err)) if err.code == 404 => Ok(None),
-            Err(e) => Err(format!("get ConfigMap {}: {}", cm_name, e)),
-        }
-    }
-
     /// List all pools from Kubernetes.
     pub async fn list_pools(&self) -> Result<Vec<Pool>, String> {
         let api = self.api();

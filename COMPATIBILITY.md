@@ -278,7 +278,7 @@ Same criteria as the Python SDK, applied to `SIEClient` and its types in `@super
 
 ### Gateway Rust crate
 
-For a binary that embeds the `sie-gateway` crate, the `sie_gateway::composition` module is the supported surface: it may change between minor releases with a changelog entry, and every other path of the crate is internal.
+For a binary that embeds the `sie-gateway` crate, the `sie_gateway::composition` module is the supported surface: it may change between minor releases with a changelog entry. The crate's other modules are private.
 
 ### Terraform Modules (breaking)
 

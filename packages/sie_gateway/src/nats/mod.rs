@@ -1,3 +1,7 @@
+#[cfg(test)]
+mod auth_tests;
+#[cfg(test)]
+mod cluster_tests;
 pub mod manager;
 
 use std::time::Duration;

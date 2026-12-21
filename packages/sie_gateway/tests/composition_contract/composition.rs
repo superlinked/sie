@@ -1,8 +1,7 @@
 //! `sie_gateway::composition`: the supported surface for compositions.
 //!
-//! The other submodules name each item by the path that defines it. This one
-//! names the same items through the re-export module, so an item that leaves
-//! it fails to compile here.
+//! Names every item of the module, so an item that leaves it fails to compile
+//! here.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -16,17 +15,55 @@ use sie_gateway::composition::{
 };
 use tower::ServiceExt;
 
-/// Compiles only when each pair names one type, so a composition can move an
-/// import from the defining path to the module without a conversion.
-macro_rules! same_types {
-    ($($supported:ty = $defined:ty,)+) => {
-        $(let _: fn(Box<$supported>) -> Box<$defined> = |value| value;)+
+/// Compiles only when each type can be named.
+macro_rules! named_types {
+    ($($supported:ty,)+) => {
+        $(let _: Option<Box<$supported>> = None;)+
     };
+}
+
+/// The module's own doc test shows that one internal path does not compile.
+/// This covers every item of the crate root, new ones included.
+#[test]
+fn the_crate_root_exports_nothing_else() {
+    let exported: Vec<&str> = include_str!("../../src/lib.rs")
+        .lines()
+        .filter(|line| line.starts_with("pub"))
+        .collect();
+    assert_eq!(exported, ["pub mod composition;", "pub use run::run;"]);
+}
+
+/// A macro with this attribute is exported at the crate root from any module,
+/// without `pub`.
+#[test]
+fn no_module_exports_a_macro() {
+    let mut directories = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    let mut files = 0;
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).expect("source directory") {
+            let path = entry.expect("directory entry").path();
+            if path.is_dir() {
+                directories.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                files += 1;
+                let source = std::fs::read_to_string(&path).expect("source file");
+                assert!(!source.contains("macro_export"), "{}", path.display());
+            }
+        }
+    }
+    assert!(files > 1);
 }
 
 #[test]
 fn config_resolves() {
-    same_types!(config::Config = sie_gateway::config::Config,);
+    named_types!(
+        config::AuditLevel,
+        config::Config,
+        config::ModalProxyToken,
+        config::NatsCredentials,
+        config::RetiredModel,
+        config::StreamStorage,
+    );
     let _ = config::Config::load;
     let _ = config::MAX_TIMEOUT;
     let _ = config::host_is_loopback;
@@ -36,7 +73,12 @@ fn config_resolves() {
 
 #[test]
 fn handlers_resolve() {
-    same_types!(handlers::QueueParseError = sie_gateway::handlers::proxy::QueueParseError,);
+    named_types!(
+        handlers::GenerationTimeoutConfig,
+        handlers::GrammarProfileUnavailable,
+        handlers::QueueParseError,
+        handlers::ResolvedModelSpec,
+    );
     let _ = handlers::MAX_FORM_FIELDS;
     let _ = handlers::MAX_JSON_BODY_BYTES;
     let _ = handlers::MAX_MULTIPART_BYTES;
@@ -76,7 +118,7 @@ fn handlers_resolve() {
 
 #[test]
 fn http_error_resolves() {
-    same_types!(http_error::GatewayOwnedFault = sie_gateway::http_error::GatewayOwnedFault,);
+    named_types!(http_error::GatewayOwnedFault,);
     let _ = http_error::code::INVALID_REQUEST;
     let _ = |code: &str| http_error::json_detail(code, "");
     let _ = |code: &str| http_error::json_detail_merge(code, "", Default::default());
@@ -90,7 +132,7 @@ fn http_error_resolves() {
 
 #[test]
 fn middleware_resolves() {
-    same_types!(middleware::AuditLayer = sie_gateway::middleware::audit::AuditLayer,);
+    named_types!(middleware::AuditLayer,);
     let _ = middleware::PROBE_PATHS;
     let _ = middleware::apply_request_telemetry;
     let _ = middleware::extract_bearer_token;
@@ -99,17 +141,16 @@ fn middleware_resolves() {
 
 #[test]
 fn observability_resolves() {
-    use sie_gateway::observability::metrics;
-    same_types!(
-        observability::AdmissionOutcome = metrics::AdmissionOutcome,
-        observability::AdmissionOutcomeSlot = metrics::AdmissionOutcomeSlot,
-        observability::DispatchObservation<'static> = metrics::DispatchObservation<'static>,
-        observability::DispatchOutcome = metrics::DispatchOutcome,
-        observability::DispatchPath = metrics::DispatchPath,
-        observability::FallbackReason = metrics::FallbackReason,
-        observability::KeySnapshotPollOutcome = metrics::KeySnapshotPollOutcome,
-        observability::RequestTraceContext = metrics::RequestTraceContext,
-        observability::SettlementConfirmOutcome = metrics::SettlementConfirmOutcome,
+    named_types!(
+        observability::AdmissionOutcome,
+        observability::AdmissionOutcomeSlot,
+        observability::DispatchObservation<'static>,
+        observability::DispatchOutcome,
+        observability::DispatchPath,
+        observability::FallbackReason,
+        observability::KeySnapshotPollOutcome,
+        observability::RequestTraceContext,
+        observability::SettlementConfirmOutcome,
     );
     let _ = observability::init_tracing;
     let _ = observability::inject_current_context;
@@ -124,39 +165,46 @@ fn observability_resolves() {
 
 #[test]
 fn queue_resolves() {
-    use sie_gateway::queue::{dispatch, lane_admission, payload_store, publisher, streaming};
-    same_types!(
-        queue::CandidateData = streaming::CandidateData,
-        queue::ChatImage = publisher::ChatImage,
-        queue::ChatMessage = publisher::ChatMessage,
-        queue::ChunkApplied = streaming::ChunkApplied,
-        queue::ChunkEnvelope = streaming::ChunkEnvelope,
-        queue::ChunkError = streaming::ChunkError,
-        queue::DispatchBackpressure = dispatch::DispatchBackpressure,
-        queue::DispatchDurability = dispatch::DispatchDurability,
-        queue::DispatchError = dispatch::DispatchError,
-        queue::DispatchInvalidInput = dispatch::DispatchInvalidInput,
-        queue::DispatchPayloadTooLarge = dispatch::DispatchPayloadTooLarge,
-        queue::GenerateInput = publisher::GenerateInput,
-        queue::GenerateParams = publisher::GenerateParams,
-        queue::GrammarSpec = publisher::GrammarSpec,
-        queue::LaneKey = lane_admission::LaneKey,
-        queue::LocalPayloadStore = payload_store::LocalPayloadStore,
-        dyn queue::PayloadStore = dyn payload_store::PayloadStore,
-        queue::PendingDispatchKind = dispatch::PendingDispatchKind,
-        queue::PendingGenerationGroup = publisher::PendingGenerationGroup,
-        queue::PendingGenerationSnapshot = publisher::PendingGenerationSnapshot,
-        queue::PublishTarget = publisher::PublishTarget,
-        queue::StreamCollector = streaming::StreamCollector,
-        queue::StreamOutcome = streaming::StreamOutcome,
-        queue::StreamOutcomeOrigin = streaming::StreamOutcomeOrigin,
-        queue::UnitCounts = publisher::UnitCounts,
-        queue::UpstreamTokenUsage = streaming::UpstreamTokenUsage,
-        queue::UsageBlock = streaming::UsageBlock,
-        dyn queue::WorkDispatcher = dyn dispatch::WorkDispatcher,
-        queue::WorkItemRef<'static> = publisher::WorkItemRef<'static>,
-        queue::WorkParams = publisher::WorkParams,
-        queue::WorkResult = publisher::WorkResult,
+    named_types!(
+        queue::AggregatedToolCall,
+        queue::CandidateData,
+        queue::ChatImage,
+        queue::ChatMessage,
+        queue::ChatVideo,
+        queue::ChunkApplied,
+        queue::ChunkEnvelope,
+        queue::ChunkError,
+        queue::CompletionTokensDetails,
+        queue::ContentPart,
+        queue::DispatchBackpressure,
+        queue::DispatchDurability,
+        queue::DispatchError,
+        queue::DispatchInvalidInput,
+        queue::DispatchPayloadTooLarge,
+        queue::GenerateInput,
+        queue::GenerateParams,
+        queue::GrammarSpec,
+        queue::LaneKey,
+        queue::LocalPayloadStore,
+        dyn queue::PayloadStore,
+        queue::PendingDispatchKind,
+        queue::PendingGenerationGroup,
+        queue::PendingGenerationSnapshot,
+        queue::PromptTokensDetails,
+        queue::PublishTarget,
+        queue::StreamCollector,
+        queue::StreamOutcome,
+        queue::StreamOutcomeOrigin,
+        queue::TerminalMeta,
+        queue::ToolCallDeltaWire,
+        queue::ToolCallFunctionWire,
+        queue::UnitCounts,
+        queue::UpstreamTokenUsage,
+        queue::UsageBlock,
+        dyn queue::WorkDispatcher,
+        queue::WorkItemRef<'static>,
+        queue::WorkParams,
+        queue::WorkResult,
     );
     let _ = queue::canonical_work_item_id;
     let _ = queue::create_payload_store;
@@ -165,17 +213,16 @@ fn queue_resolves() {
 
 #[test]
 fn server_resolves() {
-    use sie_gateway::server as defined;
-    same_types!(
-        server::AppState = defined::AppState,
-        server::AuditPlacement = defined::AuditPlacement,
-        server::GenerationRequestIntent = defined::GenerationRequestIntent,
-        dyn server::GenerationRoutePolicy = dyn defined::GenerationRoutePolicy,
-        server::GovernedGenerationRoute = defined::GovernedGenerationRoute,
-        server::LaneBacklogMode = defined::LaneBacklogMode,
-        dyn server::ModelAccessPolicy = dyn defined::ModelAccessPolicy,
-        server::RemoteRouteReason = defined::RemoteRouteReason,
-        server::SealedRoute = defined::SealedRoute,
+    named_types!(
+        server::AppState,
+        server::AuditPlacement,
+        server::GenerationRequestIntent,
+        dyn server::GenerationRoutePolicy,
+        server::GovernedGenerationRoute,
+        server::LaneBacklogMode,
+        dyn server::ModelAccessPolicy,
+        server::RemoteRouteReason,
+        server::SealedRoute,
     );
     let _ = server::create_router_core;
     let _ = server::spawn_keda_capacity_reconciler;
@@ -183,17 +230,22 @@ fn server_resolves() {
 
 #[test]
 fn state_resolves() {
-    use sie_gateway::state as defined;
-    same_types!(
-        state::BundleConfigHashesHash = defined::bundle_config_hashes_hash::BundleConfigHashesHash,
-        state::BundlesHash = defined::bundles_hash::BundlesHash,
-        state::ConfigEpoch = defined::config_epoch::ConfigEpoch,
-        state::DemandTracker = defined::demand_tracker::DemandTracker,
-        state::ModelRegistry = defined::model_registry::ModelRegistry,
-        state::ModelRegistryGeneration = defined::model_registry::ModelRegistryGeneration,
-        state::PhysicalLaneCatalog = defined::demand_tracker::PhysicalLaneCatalog,
-        state::PoolManager = defined::pool_manager::PoolManager,
-        state::WorkerRegistry = defined::worker_registry::WorkerRegistry,
+    named_types!(
+        state::BundleConfigHashesHash,
+        state::BundleConflictError,
+        state::BundlesHash,
+        state::ConfigEpoch,
+        state::DemandTracker,
+        state::ModelNotFoundError,
+        state::ModelRegistry,
+        state::ModelRegistryGeneration,
+        state::PhysicalLane,
+        state::PhysicalLaneCatalog,
+        state::PoolManager,
+        state::QueueRoute,
+        state::QueueRouteLookup,
+        state::ResolveError,
+        state::WorkerRegistry,
     );
     let _ = state::DEFAULT_POOL_NAME;
     let _ = state::MAX_MODEL_SEQUENCE_LENGTH;
@@ -204,21 +256,30 @@ fn state_resolves() {
 
 #[test]
 fn types_resolve() {
-    use sie_gateway::types as defined;
-    same_types!(
-        types::BundleInfo = defined::bundle::BundleInfo,
-        types::CanonicalProfile = defined::model::CanonicalProfile,
-        types::FallbackTrigger = defined::model::FallbackTrigger,
-        types::ModelConfig = defined::model::ModelConfig,
-        types::ModelEntry = defined::model::ModelEntry,
-        types::ModelInfoExtras = defined::model::ModelInfoExtras,
-        types::NumericalProcessInventory = defined::worker::NumericalProcessInventory,
-        types::NumericalProcessObservation = defined::worker::NumericalProcessObservation,
-        types::NumericalProfileSnapshot = defined::worker::NumericalProfileSnapshot,
-        types::NumericalSnapshotStatus = defined::worker::NumericalSnapshotStatus,
-        types::PoolSpec = defined::pool::PoolSpec,
-        types::ProfileConfig = defined::model::ProfileConfig,
-        types::WorkerStatusMessage = defined::worker::WorkerStatusMessage,
+    named_types!(
+        types::BundleInfo,
+        types::CanonicalProfile,
+        types::FallbackTrigger,
+        types::GpuStatus,
+        types::ModelConfig,
+        types::ModelEntry,
+        types::ModelInfoExtras,
+        types::ModelStatus,
+        types::NumericalAdmissionObservation,
+        types::NumericalProcessInventory,
+        types::NumericalProcessObservation,
+        types::NumericalProfileObservation,
+        types::NumericalProfileSnapshot,
+        types::NumericalSnapshotStatus,
+        types::PoolSpec,
+        types::ProfileConfig,
+        types::ReasoningEffortDecl,
+        types::RoutingConfig,
+        types::RoutingPolicy,
+        types::ServedBy,
+        types::WorkerHealth,
+        types::WorkerState,
+        types::WorkerStatusMessage,
     );
     let _ = types::MAX_UNSUPPORTED_MODELS;
 }

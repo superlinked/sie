@@ -252,7 +252,6 @@ src/
   run.rs                 CLI parsing, startup and shutdown
   server.rs              Axum routes and AppState
   config.rs              Config loading from env/CLI
-  error.rs               AppError -> HTTP status mapping
   metrics.rs             Compatibility aliases for canonical telemetry types
   observability/metrics.rs  Canonical OpenTelemetry metric facade
   handlers/

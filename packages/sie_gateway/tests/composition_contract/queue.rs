@@ -1,25 +1,18 @@
-//! `sie_gateway::queue`: the dispatch seam a composition implements and the
+//! `composition::queue`: the dispatch seam a composition implements and the
 //! work and result types it builds.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use sie_gateway::queue::dispatch::{
-    ChunkEnvelope, DispatchBackpressure, DispatchDurability, DispatchError, DispatchInvalidInput,
-    DispatchPayloadTooLarge, PendingDispatchKind, PendingGenerationSnapshot, PublishTarget,
-    StreamOutcome, WorkDispatcher, WorkParams, WorkResult,
-};
-use sie_gateway::queue::identity::canonical_work_item_id;
-use sie_gateway::queue::lane_admission::LaneKey;
-use sie_gateway::queue::payload_store::{create_payload_store, LocalPayloadStore, PayloadStore};
-use sie_gateway::queue::publisher::{
-    ChatImage, ChatMessage, GenerateInput, GenerateParams, GrammarSpec, PendingGenerationGroup,
-    UnitCounts,
-};
-use sie_gateway::queue::streaming::{
-    CandidateData, ChunkApplied, ChunkError, StreamCollector, StreamOutcomeOrigin,
-    UpstreamTokenUsage, UsageBlock,
+use sie_gateway::composition::queue::{
+    canonical_work_item_id, create_payload_store, CandidateData, ChatImage, ChatMessage,
+    ChunkApplied, ChunkEnvelope, ChunkError, DispatchBackpressure, DispatchDurability,
+    DispatchError, DispatchInvalidInput, DispatchPayloadTooLarge, GenerateInput, GenerateParams,
+    GrammarSpec, LaneKey, LocalPayloadStore, PayloadStore, PendingDispatchKind,
+    PendingGenerationGroup, PendingGenerationSnapshot, PublishTarget, StreamCollector,
+    StreamOutcome, StreamOutcomeOrigin, UnitCounts, UpstreamTokenUsage, UsageBlock, WorkDispatcher,
+    WorkParams, WorkResult,
 };
 use tokio::sync::{broadcast, oneshot, Notify};
 
