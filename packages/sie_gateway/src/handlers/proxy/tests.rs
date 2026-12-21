@@ -1,6 +1,7 @@
 use super::*;
 use crate::handlers::responses::proxy_responses;
 use crate::handlers::test_support::{TestGateway, HYBRID_GENERATE_MODEL, LOCAL_LANE, REMOTE_LANE};
+use axum::http::Method;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 

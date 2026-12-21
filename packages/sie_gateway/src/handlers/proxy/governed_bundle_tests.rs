@@ -9,6 +9,7 @@
 use super::*;
 use crate::handlers::test_support::{TestGateway, HYBRID_GENERATE_MODEL, LOCAL_LANE, REMOTE_LANE};
 use axum::body::to_bytes;
+use axum::http::Method;
 
 /// The exact body of a bundle override that conflicts with the governed
 /// route, on both paths.
