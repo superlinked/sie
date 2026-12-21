@@ -33,6 +33,27 @@ fn the_crate_root_exports_nothing_else() {
     assert_eq!(exported, ["pub mod composition;", "pub use run::run;"]);
 }
 
+/// A macro with this attribute is exported at the crate root from any module,
+/// without `pub`.
+#[test]
+fn no_module_exports_a_macro() {
+    let mut directories = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    let mut files = 0;
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).expect("source directory") {
+            let path = entry.expect("directory entry").path();
+            if path.is_dir() {
+                directories.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                files += 1;
+                let source = std::fs::read_to_string(&path).expect("source file");
+                assert!(!source.contains("macro_export"), "{}", path.display());
+            }
+        }
+    }
+    assert!(files > 1);
+}
+
 #[test]
 fn config_resolves() {
     named_types!(
