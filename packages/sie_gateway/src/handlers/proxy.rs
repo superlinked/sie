@@ -48,9 +48,7 @@ use crate::middleware::auth::request_token_id;
 use super::model_suggestions::{
     not_found_hint, shown_model, unknown_model_extra, unknown_model_message, NotFoundHint,
 };
-pub(crate) use super::reentry::{
-    is_openai_compat_forwarded_header, is_openai_compat_inner_request_header,
-};
+pub(crate) use super::reentry::is_openai_compat_forwarded_header;
 use super::reentry::{InnerRequest, InnerRoute};
 use super::retry_after::RetryAfter;
 use super::serving_disclosure::{
