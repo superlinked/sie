@@ -343,30 +343,75 @@ async fn enter(gateway: &TestGateway, case: &Case, request: Request) -> (Respons
     (response, entered)
 }
 
-/// Every header with its values, in name order and then arrival order.
-fn listed(headers: &HeaderMap) -> Vec<(String, String)> {
+/// Every header with the bytes of its values, in name order and then arrival
+/// order.
+fn listed(headers: &HeaderMap) -> Vec<(String, Vec<u8>)> {
     let mut listed: Vec<_> = headers
         .iter()
-        .map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_string()))
+        .map(|(name, value)| (name.to_string(), value.as_bytes().to_vec()))
         .collect();
     listed.sort_by(|a, b| a.0.cmp(&b.0));
     listed
 }
 
-fn expected_headers(content_type: &str, forwarded: &[(&str, &[&str])]) -> Vec<(String, String)> {
+fn expected_headers(content_type: &str, forwarded: &[(&str, &[&str])]) -> Vec<(String, Vec<u8>)> {
     let mut expected = vec![
-        ("accept".to_string(), "application/json".to_string()),
-        ("content-type".to_string(), content_type.to_string()),
+        ("accept".to_string(), b"application/json".to_vec()),
+        ("content-type".to_string(), content_type.into()),
     ];
     for (name, values) in forwarded {
         expected.extend(
             values
                 .iter()
-                .map(|value| (name.to_string(), value.to_string())),
+                .map(|value| (name.to_string(), value.as_bytes().to_vec())),
         );
     }
     expected.sort_by(|a, b| a.0.cmp(&b.0));
     expected
+}
+
+/// The allowlist is exactly [`FORWARDED`]. A list of dropped names cannot show
+/// that no other name was added, so this compares the predicate's source.
+#[test]
+fn the_inner_request_allowlist_is_exactly_the_forwarded_headers() {
+    let source = include_str!("reentry.rs");
+    let signature = "fn is_openai_compat_inner_request_header(name: &str) -> bool {";
+    let (_, body) = source.split_once(signature).expect("the predicate");
+    let (body, _) = body.split_once("\n}\n").expect("the predicate's end");
+    let names: String = FORWARDED
+        .iter()
+        .map(|(name, _)| format!("\"{name}\","))
+        .collect();
+    let expected = format!("[{names}].iter().any(|allowed| name.eq_ignore_ascii_case(allowed))");
+    let compact = |text: &str| text.split_whitespace().collect::<String>();
+    assert_eq!(compact(body), compact(&expected));
+}
+
+/// A value is forwarded byte for byte, whether or not it is readable text.
+#[tokio::test]
+async fn each_dialect_forwards_opaque_empty_and_long_values_unchanged() {
+    let gateway = gateway().await;
+    let long = vec![b'a'; 4096];
+    let values: [&[u8]; 3] = [b"\xff\xfekey", b"", &long];
+    for case in cases() {
+        let mut request = call(&case);
+        for value in values {
+            request
+                .headers_mut()
+                .append("x-api-key", HeaderValue::from_bytes(value).unwrap());
+        }
+        let (_, inner) = enter(&gateway, &case, request).await;
+        assert_eq!(inner.len(), case.inner.len(), "{}", case.name);
+        for parts in &inner {
+            let forwarded: Vec<_> = parts
+                .headers
+                .get_all("x-api-key")
+                .iter()
+                .map(HeaderValue::as_bytes)
+                .collect();
+            assert_eq!(forwarded, values, "{}: {}", case.name, parts.uri);
+        }
+    }
 }
 
 #[tokio::test]
