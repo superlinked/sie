@@ -674,6 +674,29 @@ class SIEAsyncClient:
         else:
             yield
 
+    async def _acquire_slot(self, timeout_s: float) -> bool:
+        """Take a concurrency slot, if configured; ``False`` when none frees in time.
+
+        ``asyncio.wait_for`` is not used: before Python 3.12 it drops a
+        cancellation that arrives just as the slot is taken, and the request
+        would still be sent.
+        """
+        semaphore = self._semaphore
+        if semaphore is None:
+            return True
+        acquired = asyncio.ensure_future(semaphore.acquire())
+        try:
+            await asyncio.wait({acquired}, timeout=timeout_s)
+        except asyncio.CancelledError:
+            if not acquired.cancel():
+                semaphore.release()
+            raise
+        return not acquired.cancel()
+
+    def _release_slot(self) -> None:
+        if self._semaphore is not None:
+            self._semaphore.release()
+
     @contextlib.asynccontextmanager
     async def _retry_slot(self, retry_by: float) -> AsyncIterator[None]:
         """Hold a concurrency slot for a retry, and count the retry.
@@ -681,20 +704,15 @@ class SIEAsyncClient:
         Raises :class:`_RetryTooLateError`, so that nothing is sent, when no slot
         frees by ``retry_by`` or that time has passed.
         """
-        semaphore = self._semaphore
-        if semaphore is not None:
-            try:
-                await asyncio.wait_for(semaphore.acquire(), timeout=retry_by - time.monotonic())
-            except _TIMEOUT_ERRORS as exc:
-                raise _RetryTooLateError from exc
+        if not await self._acquire_slot(retry_by - time.monotonic()):
+            raise _RetryTooLateError
         try:
             if time.monotonic() > retry_by:
                 raise _RetryTooLateError
             self._record_retry()
             yield
         finally:
-            if semaphore is not None:
-                semaphore.release()
+            self._release_slot()
 
     @contextlib.asynccontextmanager
     async def _attempt_slot(
@@ -712,22 +730,17 @@ class SIEAsyncClient:
             async with self._throttle():
                 yield timeout
             return
-        semaphore = self._semaphore
         started = time.monotonic()
-        if semaphore is not None:
-            try:
-                await asyncio.wait_for(semaphore.acquire(), timeout=final.connect_s)
-            except _TIMEOUT_ERRORS as exc:
-                msg = (
-                    f"No concurrency slot became free within the connect timeout ({final.connect_s:.1f}s), "
-                    "so the final attempt was not sent"
-                )
-                raise ProvisioningError(msg, gpu=final.gpu) from exc
+        if not await self._acquire_slot(final.connect_s):
+            msg = (
+                f"No concurrency slot became free within the connect timeout ({final.connect_s:.1f}s), "
+                "so the final attempt was not sent"
+            )
+            raise ProvisioningError(msg, gpu=final.gpu)
         try:
             yield final.timeout(timeout, waited_s=time.monotonic() - started)
         finally:
-            if semaphore is not None:
-                semaphore.release()
+            self._release_slot()
 
     def _final_attempt(
         self,

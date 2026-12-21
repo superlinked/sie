@@ -387,13 +387,46 @@ async def test_async_retry_stops_waiting_for_a_slot_at_the_limit(server: _Server
             clock.now += 174.99
             slot._value -= 1
 
+        async def submit_and_count() -> int:
+            with pytest.raises(ServerError, match="the queue is busy"):
+                await _submit_async(client, submit)
+            # Read here: each task has its own count.
+            return client.last_retry_count
+
         clock.on_wait = take_slot
-        with pytest.raises(ServerError, match="the queue is busy"):
-            await asyncio.wait_for(_submit_async(client, submit), timeout=10)
+        assert await asyncio.wait_for(submit_and_count(), timeout=10) == 0
         # The slot is still the other call's.
         assert slot.locked()
-        assert client.last_retry_count == 0
     assert len(server.requests) == 1
+
+
+@pytest.mark.parametrize("ticks", range(6))
+async def test_async_cancel_wins_while_the_retry_takes_its_slot(server: _Server, clock: _Clock, ticks: int) -> None:
+    server.replies = [_busy("5"), _ACCEPTED]
+    async with SIEAsyncClient(server.url, max_concurrency=1) as client:
+        slot = client._semaphore
+        assert slot is not None
+        waiting = asyncio.Event()
+
+        def take_slot() -> None:
+            slot._value -= 1
+            waiting.set()
+
+        clock.on_wait = take_slot
+        task = asyncio.create_task(_submit_async(client, "jobs"))
+        await waiting.wait()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        # The slot frees, and the cancel arrives some steps later.
+        slot.release()
+        for _ in range(ticks):
+            await asyncio.sleep(0)
+        assert task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0)
+        # The slot is free again, once.
+        assert slot._value == 1
 
 
 _OTHER_CALLS: dict[str, Callable[[Any], Any]] = {
