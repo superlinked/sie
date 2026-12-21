@@ -497,6 +497,15 @@ class GenerateRequestModel(BaseModel):
     )
     routing_key: str | None = Field(default=None, description="Optional routing hint")
     prompt_cache_key: str | None = Field(default=None, description="Optional prompt-cache routing hint")
+    lora_adapter: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "Served name of a LoRA adapter declared by the selected profile. Omission and null both select "
+            "the base model. An empty string, a non-string or a name the profile does not declare rejects "
+            "with 400 invalid_request and param lora_adapter."
+        ),
+    )
     safety_identifier: str | None = Field(
         default=None,
         description="Sensitive client identifier; validated and dropped without logging or forwarding",

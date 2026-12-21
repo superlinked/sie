@@ -32,7 +32,7 @@
     "options",
     "stream"
   ],
-  "server_undocumented": ["lora_adapter"],
+  "server_undocumented": [],
   "reject": [
     {"field": "n", "value": 2},
     {"field": "best_of", "value": 2},

@@ -5412,6 +5412,20 @@
             "description": "Optional prompt-cache routing hint",
             "title": "Prompt Cache Key"
           },
+          "lora_adapter": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Served name of a LoRA adapter declared by the selected profile. Omission and null both select the base model. An empty string, a non-string or a name the profile does not declare rejects with 400 invalid_request and param lora_adapter.",
+            "title": "Lora Adapter"
+          },
           "safety_identifier": {
             "anyOf": [
               {
