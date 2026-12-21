@@ -357,7 +357,8 @@ class EngineConfig(BaseSettings):
         Field(
             ge=1,
             description="Maximum number of LoRA adapters to keep loaded per model. "
-            "LRU eviction when limit is reached. Can be overridden per-model via adapter_options_loadtime.",
+            "LRU eviction when limit is reached. A model may keep fewer with max_loaded_loras in its loadtime "
+            "options; one that declares more does not load.",
         ),
     ] = 10
 

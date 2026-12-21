@@ -1569,7 +1569,7 @@ fn request_id_from_cancel_subject(subject: &str) -> Option<String> {
     }
 }
 
-/// Gateway `WorkerRegistry` heartbeat timeout (`packages/sie_gateway/src/main.rs`).
+/// Gateway `WorkerRegistry` heartbeat timeout (`packages/sie_gateway/src/run.rs`).
 /// Health publication continues while IPC pings fail, so a child's loading list
 /// older than this is cleared instead of holding the lane until liveness restarts it.
 const GATEWAY_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);

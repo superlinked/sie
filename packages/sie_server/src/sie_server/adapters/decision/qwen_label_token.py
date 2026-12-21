@@ -15,8 +15,10 @@ Model YAML (``adapter_options.loadtime``): ``prompt_template``, ``labels``, ``no
 - ``reuse_prefix``: run the prompt's leading tokens shared by every message once at load and start every row from
   their state (exact);
 - ``graph_tokens``: token buckets of at most ``max_forward_tokens`` with one CUDA graph each, rows packed exactly; a
-  forward is capped at the largest bucket and replays the smallest that fits (for example 128 to 2,048 by 128), and
-  one that no bucket fits runs eagerly; empty runs eager forwards, whose kernel launches hold the GIL;
+  forward is capped at the largest bucket and replays the smallest that fits (for example 128 to 2,048 by 128); empty
+  runs eager forwards, whose kernel launches hold the GIL;
+- ``allow_eager_rows``: let a row longer than the largest bucket run eagerly. By default the load fails when the
+  longest row the model accepts, less the shared prefix, does not fit that bucket;
 - ``max_forward_tokens``: tokens per forward;
 - ``lora_paths`` (with ``lora_revisions``, ``max_loaded_loras`` up to 256 and ``lora_rank``): declared PEFT adapters
   of that rank that a request selects with its LoRA option (``fp8_triton`` only). Each resident adapter has a slot
@@ -32,10 +34,10 @@ Model YAML (``adapter_options.loadtime``): ``prompt_template``, ``labels``, ``no
   loaded. The load fails if one of them cannot be loaded. Unset, every adapter loads on its first request.
 
 Values refitted on every retrain live with the weights, in a ``decision_config.json`` as on the SGLang lane (``version``,
-``calibration``, ``segments``; see ``label_scoring``). It describes only the weights of its own directory: the base
+``scoring``, ``calibration``, ``segments``; see ``label_scoring``). It describes only the weights of its own directory: the base
 checkpoint's applies to rows without a LoRA, and an adapter's, fetched with its weights and published with its slot, to
 that adapter's rows. An adapter without one inherits nothing from the base checkpoint: its answers have no ``version``,
-it has no segments, and the model YAML's calibration applies, if any.
+it has no segments, and the model YAML's scoring and calibration apply.
 """
 
 from __future__ import annotations
@@ -43,6 +45,7 @@ from __future__ import annotations
 import contextlib
 import itertools
 import json
+import logging
 import math
 import re
 import sys
@@ -63,6 +66,7 @@ from sie_server.adapters.decision.classification import classifications
 from sie_server.adapters.decision.label_scoring import (
     SCORING_CONFIG,
     ScoringConfig,
+    check_scoring,
     input_error_answer,
     item_segment,
     minimum_segment_labels,
@@ -78,6 +82,8 @@ from sie_server.core.inference_output import ExtractItemError, ExtractOutput
 from sie_server.types.inputs import InvalidInputError, Item
 from sie_server.types.lora import InvalidLoraSelectionError, split_lora_selection
 from sie_server.types.responses import ErrorCode
+
+logger = logging.getLogger(__name__)
 
 MAX_LABELS = 255
 CALIBRATION_MIN_SCALE = 1e-3
@@ -107,6 +113,8 @@ _ADAPTER_FILES = (*_HEAD_FILES, SCORING_CONFIG)
 # Primed outputs kept for the worker's per-configuration calls; a missed one is dropped.
 _MAX_PRIMED = 256
 _NONE_SCORED = "This adapter scores none of the requested labels"
+# The first GPU generation with FP8 kernels in Triton (Ada).
+_FP8_CAPABILITY = (8, 9)
 # Seconds an eviction waits for the calls that hold the adapter.
 _DRAIN_S = 30.0
 
@@ -178,18 +186,14 @@ class LabelConfig:
             raise ValueError("prompt_template must contain exactly one {text} slot")
         if not isinstance(labels, Mapping) or not 1 <= len(labels) <= MAX_LABELS:
             raise ValueError(f"labels must map 1 to {MAX_LABELS} question names to label tokens")
-        if scoring not in ("softmax", "sigmoid"):
-            raise ValueError("scoring must be softmax or sigmoid")
-        if scoring == "sigmoid" and none_label is None:
-            raise ValueError("sigmoid scoring compares each label with none_label, which is required")
-        if scoring == "softmax" and len(labels) + (none_label is not None) < 2:
-            raise ValueError("softmax scoring needs at least two label tokens, none_label included")
+        has_none = none_label is not None
+        check_scoring(scoring, label_tokens=len(labels) + has_none, has_none=has_none)
         self.calibration = Calibration(tuple(labels), dict(calibration or {}))
         self.has_calibration = calibration is not None
         self.prompt_template, self.scoring = prompt_template, scoring
         self.names = tuple(labels)
         self.tokens = (*labels.values(), *(() if none_label is None else (none_label,)))
-        self.has_none = none_label is not None
+        self.has_none = has_none
 
     def token_ids(self, tokenizer: Any) -> tuple[int, ...]:
         """Each label is one token right after the rendered prompt (or given as its token id)."""
@@ -213,7 +217,11 @@ class LabelConfig:
         return tuple(ids)
 
     def probabilities(
-        self, logits: torch.Tensor, inactive: torch.Tensor | None = None, calibration: Calibration | None = None
+        self,
+        logits: torch.Tensor,
+        inactive: torch.Tensor | None = None,
+        calibration: Calibration | None = None,
+        scoring: str | None = None,
     ) -> torch.Tensor:
         """``[rows, len(names)]`` label probabilities from ``[rows, len(tokens)]`` label logits.
 
@@ -221,14 +229,14 @@ class LabelConfig:
         and its label has probability 0. Unless ``inactive`` is given, each row needs a finite logit: ``none_label``'s
         with sigmoid scoring. With ``inactive``, each row is an exclusive choice among the other tokens: once each
         label is calibrated, the scores and ``none_label``'s probability are rescaled to sum to one. ``calibration``
-        is the rows' own, the model YAML's by default.
+        and ``scoring`` are the rows' own, the model YAML's by default.
         """
         calibration = self.calibration if calibration is None else calibration
         logits = logits.float()
         if inactive is not None:
             logits = logits.masked_fill(inactive.to(logits.device), float("-inf"))
         count = len(self.names)
-        if self.scoring == "sigmoid":
+        if (scoring or self.scoring) == "sigmoid":
             margin = logits[:, :count] - logits[:, -1:]
         else:
             margin = logits[:, :count] - _logsumexp_of_others(logits)[:, :count]
@@ -269,13 +277,15 @@ class _Scoring:
     """
 
     def __init__(self, labels: LabelConfig, config: ScoringConfig | None = None) -> None:
-        self.calibration = labels.calibration
+        self.calibration, self.mode = labels.calibration, labels.scoring
         self.version: str | None = None
         self.segments: dict[str, int] | None = None
         self.outside: torch.Tensor | None = None
         if config is None:
             return
         self.version = config.version
+        if config.scoring is not None:
+            self.mode = config.scoring
         if config.calibration is not None:
             self.calibration = Calibration(
                 labels.names,
@@ -317,6 +327,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         max_forward_tokens: int = 2048,
         reuse_prefix: bool = True,
         graph_tokens: Sequence[int] = (),
+        allow_eager_rows: bool = False,
         revision: str | None = None,
         lora_paths: dict[str, str] | None = None,
         lora_revisions: dict[str, str | None] | None = None,
@@ -361,6 +372,8 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             raise ValueError("max_prompt_tokens must be between 1 and max_seq_length")
         if any(type(tokens) is not int or not 1 <= tokens <= max_forward_tokens for tokens in graph_tokens or ()):
             raise ValueError("graph_tokens must be token counts between 1 and max_forward_tokens")
+        if type(allow_eager_rows) is not bool:
+            raise ValueError("allow_eager_rows must be true or false")
         self._config = LabelConfig(prompt_template, labels, none_label, scoring, calibration)
         self._model_name_or_path, self._revision = str(model_name_or_path), revision
         self._linear = linear
@@ -368,6 +381,9 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         self._max_prompt_tokens = max_prompt_tokens
         self._reuse_prefix = bool(reuse_prefix)
         self._graph_tokens = tuple(sorted(graph_tokens or ()))
+        self._allow_eager_rows = allow_eager_rows
+        # Forwards no recorded graph fits; the worker reports its growth as sie.worker.cuda_graph.eager_forwards.
+        self.eager_forwards = 0
         self._lora_aliases: dict[str, str] = dict(lora_paths or {})
         if any(
             pin is not None and (not isinstance(pin, str) or not is_immutable_revision(pin))
@@ -415,6 +431,13 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
 
         if not device.startswith("cuda"):
             raise ValueError("The in-process label-token engine runs on CUDA devices only")
+        if self._linear == "fp8_triton":
+            capability = torch.cuda.get_device_capability(device)
+            if capability < _FP8_CAPABILITY:
+                raise ValueError(
+                    f"linear fp8_triton needs a GPU of CUDA compute capability 8.9 (Ada) or newer; {device} has "
+                    f"{capability[0]}.{capability[1]}. Use linear bf16 there"
+                )
         directory = resolve_checkpoint(self._model_name_or_path, revision=self._revision, allow_patterns=_FILES)
         reserved = torch.cuda.memory_reserved(device)
         install_transformers_security_fixes()
@@ -427,6 +450,8 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         self._suffix_ids = tokenizer(suffix, add_special_tokens=False)["input_ids"] if suffix else []
         if self._max_prompt_tokens is not None and self._max_prompt_tokens <= len(prefix_ids) + len(self._suffix_ids):
             raise ValueError("max_prompt_tokens must hold the whole prompt template and at least one token of text")
+        shared_prefix = self._shared_prefix(tokenizer) if self._reuse_prefix else []
+        self._check_graphs_cover_rows(len(shared_prefix))
         # Before the base weights, so an adapter that cannot be fetched fails the load in seconds, not minutes.
         preloads = {source: self.fetch_lora(source) for source in sorted(self._preloaded)}
         engine = fast.Engine(fast.Model(directory, label_ids, device, self._linear))
@@ -447,11 +472,23 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
                 max(row_limit, min(self._max_forward_tokens, max(self._graph_tokens, default=self._max_forward_tokens)))
             )
             if self._reuse_prefix:
-                engine.set_prefix(self._shared_prefix(tokenizer))
+                engine.set_prefix(shared_prefix)
         self._warm_up(tokenizer)
         for source, fetched in preloads.items():
             self.load_lora(source, source=fetched)
         self._footprint = torch.cuda.memory_reserved(device) - reserved
+
+    def _check_graphs_cover_rows(self, prefix: int) -> None:
+        """Refuse graphs that the longest accepted row, less the ``prefix`` tokens it shares, does not fit."""
+        if not self._graph_tokens or self._allow_eager_rows:
+            return
+        longest = min(self._max_prompt_tokens or self._max_seq_length, self._max_seq_length) - prefix
+        if longest > self._graph_tokens[-1]:
+            raise ValueError(
+                f"graph_tokens reach {self._graph_tokens[-1]} tokens, but a row can have {longest} after the shared "
+                f"prefix and would run eagerly. Add a bucket of at least {longest}, lower max_prompt_tokens or "
+                "max_seq_length, or set allow_eager_rows"
+            )
 
     def warmup(self) -> None:
         """Record the CUDA graphs; the model loader holds every recording off while ``load`` runs."""
@@ -789,7 +826,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
     ) -> tuple[Question, ...]:
         """Classification labels name the model's own labels: one predicate each, at its position.
 
-        With ``multi_label`` false and softmax scoring, the labels are an exclusive choice: see ``_unrequested``.
+        With ``multi_label`` false, the labels are an exclusive choice: see ``_unrequested``.
         """
         if labels is None:
             return super()._extract_questions(labels, output_schema, instruction, options)
@@ -802,8 +839,6 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             multi_label = rest.pop("multi_label", True)
             if not isinstance(multi_label, bool):
                 raise InvalidInputError("multi_label must be a boolean")
-            if multi_label is False and len(labels) > 1 and self._config.scoring == "sigmoid":
-                raise InvalidInputError("Sigmoid scoring scores each label on its own; it has no exclusive choice")
             if "hypothesis_template" in rest:
                 raise InvalidInputError("This model scores its own labels and reads no hypothesis_template")
         named = {str(index): {"type": "noul", "name": label} for index, label in enumerate(labels)}
@@ -820,10 +855,12 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         Classification with ``multi_label`` false and more than one label scores the requested labels that ``slot``'s
         adapter scores against each other and ``none_label`` only, so their probabilities and ``none_label``'s sum to
         one. Without ``none_label``, at least one requested label must be one the adapter scores; with segments, that
-        depends on the item: see ``_unscored_segments``.
+        depends on the item: see ``_unscored_segments``. Sigmoid scoring has no exclusive choice.
         """
         if labels is None or len(labels) < 2 or not isinstance(options, dict) or options.get("multi_label", True):
             return None
+        if scoring.mode == "sigmoid":
+            raise InvalidInputError("Sigmoid scoring scores each label on its own; it has no exclusive choice")
         requested = set(labels)
         inactive = torch.tensor(
             [name not in requested for name in self._config.names] + [False] * self._config.has_none, dtype=torch.bool
@@ -910,6 +947,17 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         encoded = iter(self._encode([p for p in prompts if p is not None]))
         return [MAX_ITEM_TOKENS * 4 if prompt is None else len(next(encoded)) for prompt in prompts]
 
+    def _count_eager_forward(self, rows: Sequence[Sequence[int]]) -> None:
+        self.eager_forwards += 1
+        if self.eager_forwards == 1:
+            logger.warning(
+                "Label-token model '%s' ran %d rows eagerly: no CUDA graph fits them (longest %d tokens)."
+                " Later eager forwards are counted, not logged",
+                self._model_name_or_path,
+                len(rows),
+                max(map(len, rows)),
+            )
+
     def label_logits(self, rows: Sequence[Sequence[int]], slots: Sequence[int] | None = None) -> torch.Tensor:
         """Label logits ``[len(rows), labels]`` for token rows, in forwards of at most ``max_forward_tokens``.
 
@@ -947,6 +995,8 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
                         logits = logits.clone() if logits is not None else None
                 if logits is None:
                     with self._launch_lock:
+                        if self._graphs is not None:
+                            self._count_eager_forward(chunk)
                         logits = self._engine.run_exact(chunk, adapters)
                 out.append(logits)
                 chunk, owners, used = ([row], [i], len(row)) if row is not None and i is not None else ([], [], 0)
@@ -1022,7 +1072,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
                 outside = scoring.outside[torch.tensor(call.segments)]
                 if not self._config.has_none:
                     logits = logits.float().cpu().masked_fill(outside, float("-inf"))
-            probabilities = self._config.probabilities(logits, call.inactive, scoring.calibration)
+            probabilities = self._config.probabilities(logits, call.inactive, scoring.calibration, scoring.mode)
             if not bool(torch.isfinite(probabilities).all()):
                 raise ValueError("Decision model returned an invalid probability distribution")
             columns = [self._config.names.index(question.source["name"]) for question in call.questions]

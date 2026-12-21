@@ -87,6 +87,7 @@ MODEL_LOAD_DURATION_METRIC_NAME: Final = "sie.worker.model.load.duration"
 MODEL_MEMORY_METRIC_NAME: Final = "sie.worker.model.memory"
 OOM_RECOVERIES_METRIC_NAME: Final = "sie.worker.oom.recoveries"
 MODEL_EVICTIONS_METRIC_NAME: Final = "sie.worker.model.evictions"
+EAGER_FORWARDS_METRIC_NAME: Final = "sie.worker.cuda_graph.eager_forwards"
 ADAPTIVE_WAIT_METRIC_NAME: Final = "sie.worker.scheduler.adaptive.wait"
 ADAPTIVE_COST_METRIC_NAME: Final = "sie.worker.scheduler.adaptive.cost"
 ADAPTIVE_P50_METRIC_NAME: Final = "sie.worker.scheduler.adaptive.p50"
@@ -343,6 +344,8 @@ class WorkerTelemetryFacade(Protocol):
         profile: object = "default",
     ) -> None: ...
 
+    def eager_forwards_run(self, *, model: object, forwards: object, profile: object = "default") -> None: ...
+
     def adaptive_snapshot(
         self,
         *,
@@ -442,6 +445,9 @@ class _NoopWorkerTelemetry:
 
     def model_evicted(self, **_: Any) -> None:
         return
+
+    def eager_forwards_run(self, **_: Any) -> None:
+        return None
 
     def adaptive_snapshot(self, **_: Any) -> None:
         return
@@ -585,6 +591,11 @@ class WorkerTelemetry:
             ADAPTIVE_COST_METRIC_NAME,
             unit="{cost}",
             description="Current engine-owned adaptive scheduler batch cost ceiling",
+        )
+        self._eager_forwards = meter.create_counter(
+            EAGER_FORWARDS_METRIC_NAME,
+            unit="{forward}",
+            description="Forwards of a model with recorded CUDA graphs that no graph fits",
         )
         self._adaptive_p50 = meter.create_gauge(
             ADAPTIVE_P50_METRIC_NAME,
@@ -909,6 +920,10 @@ class WorkerTelemetry:
             1,
             {"reason": _enum(reason, _EVICTION_REASONS), **_model_attributes(model, profile)},
         )
+
+    def eager_forwards_run(self, *, model: object, forwards: object, profile: object = "default") -> None:
+        if (count := _positive_int(forwards)) is not None:
+            self._eager_forwards.add(count, _model_attributes(model, profile))
 
     def adaptive_snapshot(
         self,
@@ -1246,6 +1261,7 @@ def metric_names() -> frozenset[str]:
             MODEL_MEMORY_METRIC_NAME,
             OOM_RECOVERIES_METRIC_NAME,
             MODEL_EVICTIONS_METRIC_NAME,
+            EAGER_FORWARDS_METRIC_NAME,
             ADAPTIVE_WAIT_METRIC_NAME,
             ADAPTIVE_COST_METRIC_NAME,
             ADAPTIVE_P50_METRIC_NAME,

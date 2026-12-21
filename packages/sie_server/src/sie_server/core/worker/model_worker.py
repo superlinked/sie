@@ -327,6 +327,8 @@ class ModelWorker:
         self._dispatch_slots = asyncio.Semaphore(self._dispatch_width)
         self._dispatch_tasks: set[asyncio.Task[None]] = set()
 
+        self._eager_forwards_reported = 0
+
         # Initialize operation handlers (dependency injection point)
         if handlers is not None:
             self._handlers: dict[str, OperationHandler[Any]] = handlers
@@ -2033,9 +2035,21 @@ class ModelWorker:
         if not defer_completion:
             self._complete_requests(batch)
 
+        self._report_eager_forwards()
+
         # Update batch stats
         self._stats.batches_processed += 1
         self._stats.total_tokens_processed += batch.total_tokens
+
+    def _report_eager_forwards(self) -> None:
+        """Report the forwards an adapter with CUDA graphs ran without one since the last report."""
+        total = getattr(self._adapter, "eager_forwards", 0)
+        if type(total) is not int or total <= self._eager_forwards_reported:
+            return
+        worker_telemetry().eager_forwards_run(
+            model=self._model_name or "other", forwards=total - self._eager_forwards_reported
+        )
+        self._eager_forwards_reported = total
 
     async def _prime_extract_groups(
         self,

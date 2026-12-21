@@ -3,7 +3,6 @@ use axum::response::{IntoResponse, Response};
 
 use crate::http_error::{code as err_code, json_detail};
 
-#[allow(dead_code)]
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
     #[error("no healthy workers available")]

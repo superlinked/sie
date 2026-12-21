@@ -12,7 +12,7 @@
 //!    source of truth.
 //! 2. `GET /v1/configs/export` (admin-auth) — fetches every persisted model
 //!    config. Both halves are then installed as ONE snapshot via
-//!    `ModelRegistry::replace_authoritative_surface`, which validates each
+//!    `ModelRegistry::replace_authoritative_surface_if_current`, which validates each
 //!    model's adapters against the bundles it was exported with and replaces
 //!    the served view, including removals.
 //!
@@ -441,7 +441,7 @@ impl BootstrapClient {
     /// Fetch the bundle/adapter surface from `sie-config` via
     /// `GET /v1/configs/bundles` followed by per-bundle
     /// `GET /v1/configs/bundles/{id}`. Returns the parsed `BundleInfo` list
-    /// ready for `ModelRegistry::install_bundles`.
+    /// ready for `ModelRegistry::replace_authoritative_surface_if_current`.
     ///
     /// We do two HTTP calls per bundle (one list + one YAML each) instead of
     /// extending `/v1/configs/export` because the existing list/get endpoints

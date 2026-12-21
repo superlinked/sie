@@ -405,11 +405,6 @@ pub(crate) fn request_body_error(
 
 /// The largest [`native_request_body_limit`] across every native endpoint —
 /// the bound an envelope that can carry ANY of them must buffer to.
-///
-/// `dead_code`-allowed because the `sie-gateway` BINARY compiles this module
-/// tree independently of the library (see the note in `lib.rs`), and only the
-/// downstream composition crate reads this constant.
-#[allow(dead_code)]
 pub const MAX_NATIVE_REQUEST_BODY: usize = {
     let generate_or_proxy = if MAX_GENERATE_BODY > MAX_PROXY_BODY {
         MAX_GENERATE_BODY
@@ -533,7 +528,6 @@ static SDK_VERSION_CACHE: std::sync::LazyLock<DashMap<Arc<str>, Option<u32>>> =
     std::sync::LazyLock::new(DashMap::new);
 const SDK_VERSION_CACHE_CAP: usize = 1024;
 
-#[allow(dead_code)]
 static HOP_BY_HOP_HEADERS: &[&str] = &[
     "connection",
     "keep-alive",
@@ -6960,11 +6954,7 @@ enum ChatParamsResult {
 /// validated and normalized by exactly the code that would admit it. Errors are
 /// the handler's own pre-built OpenAI envelopes, so a malformed body estimates
 /// with the same status/`param`/`code` it would be rejected with.
-///
-/// `dead_code`-allowed because the `sie-gateway` BINARY compiles this module
-/// tree independently of the library (see the note in `lib.rs`), and only the
-/// downstream composition crate calls this seam.
-#[allow(clippy::result_large_err, dead_code)]
+#[allow(clippy::result_large_err)]
 pub fn chat_completions_dispatch_inputs(
     body: &serde_json::Value,
 ) -> Result<(String, publisher::WorkParams), Response> {
@@ -10379,8 +10369,8 @@ enum CompletionsParamsResult {
 }
 
 /// The `(model, WorkParams)` a `/v1/completions` body dispatches with. See
-/// [`chat_completions_dispatch_inputs`], including the `dead_code` note.
-#[allow(clippy::result_large_err, dead_code)]
+/// [`chat_completions_dispatch_inputs`].
+#[allow(clippy::result_large_err)]
 pub fn completions_dispatch_inputs(
     body: &serde_json::Value,
 ) -> Result<(String, publisher::WorkParams), Response> {
@@ -12668,7 +12658,6 @@ pub(crate) fn build_generate_success_body_v2(
 /// in :class:`WorkResult.result_msgpack`. The gateway response shape adds
 /// ``model`` and keeps everything else flat — no ``items`` list, no
 /// per-item wrapper, since generate always produces exactly one result.
-#[allow(dead_code)]
 fn build_generate_success_body(
     model: &str,
     successful: &[&publisher::WorkResult],

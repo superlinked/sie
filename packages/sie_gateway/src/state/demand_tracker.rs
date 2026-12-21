@@ -115,7 +115,6 @@ impl PhysicalLaneCatalog {
     /// Union two already-validated deployment catalogs. Equivalent lanes
     /// appearing in multiple managed manifests are one physical target, while
     /// the global hard cap remains enforced.
-    #[allow(dead_code)] // Public managed-composition API; unused by the standalone binary target.
     pub fn try_union(&self, other: &Self) -> Result<Self, String> {
         let mut lanes = self.lanes.clone();
         lanes.extend(other.lanes.iter().cloned());

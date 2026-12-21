@@ -1744,7 +1744,6 @@ pub fn write_openapi_json(path: Option<&Path>) -> Result<(), Box<dyn std::error:
         (status = 404, description = "Model not found", body = StandardApiError)
     )
 )]
-#[allow(dead_code)]
 pub fn get_model_config_status_doc() {}
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -3393,7 +3392,6 @@ fn ref_array_schema(name: &str) -> RefOr<Schema> {
 // PartialSchema so every variant stays closed with a uniform
 // required-but-nullable `name`.
 #[derive(Debug)]
-#[allow(dead_code)]
 pub enum DecisionAnswer {
     Predicate(DecisionPredicateAnswer),
     Choice(DecisionChoiceAnswer),

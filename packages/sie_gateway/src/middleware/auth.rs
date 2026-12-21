@@ -281,7 +281,6 @@ fn is_admin_endpoint(method: &Method, path: &str) -> bool {
 /// Exported through the crate's library target (`src/lib.rs`) for
 /// composition crates that read `Authorization` only. This gateway reads
 /// request credentials with [`extract_request_credential`].
-#[allow(dead_code)]
 pub fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
     authorization_token(headers.get("authorization")?.to_str().ok()?)
 }

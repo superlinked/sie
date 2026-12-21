@@ -29,14 +29,12 @@ const CAS_JITTER_FRACTION: f64 = 0.2;
 /// Optimistic concurrency is enforced via `resourceVersion` on updates.
 ///
 /// Also manages coordination.k8s.io/v1 Lease objects per pool for crash-safe TTL.
-#[allow(dead_code)]
 pub struct K8sPoolBackend {
     client: Client,
     namespace: String,
     holder_identity: String,
 }
 
-#[allow(dead_code)]
 impl K8sPoolBackend {
     /// Returns a reference to the K8s client.
     pub fn client(&self) -> &Client {

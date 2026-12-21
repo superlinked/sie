@@ -47,7 +47,6 @@ pub(crate) fn suppress_first_chunk_republish_for_lane(
 /// Only consulted when the `raw-routing-logs` Cargo feature is enabled;
 /// the const is always exported so tests and ops tooling can reference
 /// the name regardless of the feature state.
-#[allow(dead_code)]
 pub const RAW_LOGGING_ENV: &str = "SIE_ROUTING_LOG_RAW";
 
 /// Returns `true` iff the operator has opted in to raw routing-key logging.
@@ -63,7 +62,6 @@ pub fn log_raw_keys_enabled() -> bool {
 /// Stub: see feature-on variant above. Kept callable so consumers don't
 /// need their own cfg gates.
 #[cfg(not(feature = "raw-routing-logs"))]
-#[allow(dead_code)]
 pub fn log_raw_keys_enabled() -> bool {
     false
 }

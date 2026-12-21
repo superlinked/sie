@@ -11,7 +11,6 @@ enum Kind {
 
 #[derive(Debug, Deserialize)]
 struct Probe {
-    #[allow(dead_code)]
     kind: Kind,
 }
 

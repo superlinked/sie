@@ -84,7 +84,6 @@ impl RingSnapshot {
 
     /// Clippy lints ``len`` without ``is_empty``; expose both even
     /// though :func:`pick` already early-returns on an empty ring.
-    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
