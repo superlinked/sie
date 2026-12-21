@@ -223,10 +223,9 @@ failed inputs all carry `invalid_request`, or all `unsupported_field`, such as a
 refused LoRA. It gets one request-wide `400` with the worker's message, without
 `param` and without `X-SIE-Error-Code`. The worker ran the other inputs
 and produced no result for this one, so the failure is not marked
-`GatewayOwnedFault`. A failed input is also named by `param` when every failure
-is `INVALID_INPUT`. A
-native route refuses that case with one request-wide `400` instead, with no
-`param`. `/v1/embeddings` and
+`GatewayOwnedFault`. When every input fails with `INVALID_INPUT`, the request
+gets one request-wide `400` without `param`. A native route answers any
+`INVALID_INPUT` failure that way. `/v1/embeddings` and
 `/v1/audio/transcriptions` (where the input is `file`) answer a failed input
 the same way.
 

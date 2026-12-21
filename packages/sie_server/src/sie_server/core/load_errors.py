@@ -241,7 +241,7 @@ def permanent_lora_failure(exc: BaseException) -> str | None:
     if isinstance(exc, LoraRefusedError):
         return str(exc)
     raised = [error for error in (exc, exc.__cause__) if error is not None]
-    if any(isinstance(error, ImportError) for error in raised):
+    if any(isinstance(error, ModuleNotFoundError) for error in raised):
         return "this server lacks a dependency it needs"
     # The Hub answers 401 or 403 when this server's token is at fault.
     if any(

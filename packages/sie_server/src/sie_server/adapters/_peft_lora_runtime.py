@@ -79,7 +79,9 @@ def read_peft_config(directory: Path) -> PeftConfig:
     for name, value in raw.items():
         inactive = value is None or value is False or (type(value) in (dict, list) and not value)
         if name not in known and not inactive:
-            raise LoraRefusedError(f"Unsupported LoRA configuration field {name[:100]!r}")
+            # Callers see this text, and a JSON key can hold anything, such as a path.
+            shown = f" {name!r}" if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", name) else ""
+            raise LoraRefusedError(f"Unsupported LoRA configuration field{shown}")
     return PeftConfig.from_pretrained(str(directory), local_files_only=True)
 
 

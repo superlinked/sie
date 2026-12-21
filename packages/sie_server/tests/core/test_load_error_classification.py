@@ -390,7 +390,9 @@ class TestPermanentLoraFailure:
                 id="repository",
             ),
             pytest.param(
-                _caused_by(RuntimeError("/private/lora"), ImportError("peft")), "lacks a dependency", id="dependency"
+                _caused_by(RuntimeError("/private/lora"), ModuleNotFoundError("peft")),
+                "lacks a dependency",
+                id="dependency",
             ),
         ],
     )
@@ -428,6 +430,9 @@ class TestPermanentLoraFailure:
             pytest.param(MemoryError(), id="host-memory"),
             pytest.param(RuntimeError("CUDA out of memory"), id="device-memory"),
             pytest.param(RuntimeError("SGLang refused LoRA load"), id="engine"),
+            pytest.param(
+                _caused_by(RuntimeError("PEFT failed"), ImportError("libfoo.so: cannot open")), id="broken-library"
+            ),
             pytest.param(LoraUnavailableError("no free slot"), id="unavailable"),
             pytest.param(LoraStateUncertainError("reload the model"), id="uncertain"),
         ],
