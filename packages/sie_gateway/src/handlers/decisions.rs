@@ -817,11 +817,16 @@ fn probability(value: &Value) -> Result<f64, &'static str> {
 
 fn response_from_systemone(body: &Value, questions: &[Value]) -> Result<Value, &'static str> {
     let mut answers = Vec::with_capacity(questions.len());
+    let mut version: Option<Option<&Value>> = None;
     for (index, question) in questions.iter().enumerate() {
         let answer = body["answers"]
             .get(format!("question_{index}"))
             .and_then(Value::as_object)
             .ok_or("missing decision answer")?;
+        let answered = answer.get("version").filter(|value| !value.is_null());
+        if *version.get_or_insert(answered) != answered {
+            return Err("decision answers disagree on the model version");
+        }
         let kind = question["type"].as_str().ok_or("missing question type")?;
         let mut output = json!({"type": kind, "name": question.get("name")});
         if answer.get("type").and_then(Value::as_str) == Some("refusal") {
@@ -898,13 +903,19 @@ fn response_from_systemone(body: &Value, questions: &[Value]) -> Result<Value, &
         .as_u64()
         .ok_or("invalid input token count")?;
     let model = body["model"].as_str().ok_or("invalid decision model")?;
-    Ok(json!({
+    let mut response = json!({
         "model": model, "answers": answers,
         "usage": {
             "input_tokens": tokens, "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
             "output_tokens": 0, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": tokens,
         }
-    }))
+    });
+    if let Some(version) = version.flatten() {
+        response["version"] = json!(version
+            .as_str()
+            .ok_or("decision version must be a string")?);
+    }
+    Ok(response)
 }
 
 fn api_error(status: StatusCode, message: &str, param: Option<&str>, code: &str) -> Response {
@@ -1655,6 +1666,29 @@ mod tests {
         assert!(response_from_systemone(&body, &questions).is_err());
     }
 
+    #[test]
+    fn answers_without_one_version_are_not_delivered() {
+        let cases = fixture();
+        let case = cases["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["name"] == "versioned_answers")
+            .unwrap();
+        let (_, questions) = normalize_request(&case["request"]).unwrap();
+        for (first, second) in [
+            (json!("v7"), json!("v8")),
+            (json!("v7"), Value::Null),
+            (json!(7), json!(7)),
+        ] {
+            let body = json!({"model": "m", "usage": {"input_tokens": 42}, "answers": {
+                "question_0": {"type": "noul", "noul": 0.5, "version": first},
+                "question_1": {"type": "noul", "noul": 0.5, "version": second},
+            }});
+            assert!(response_from_systemone(&body, &questions).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn registered_route_dispatches_native_extract_and_preserves_answer_order() {
         for case in fixture()["requests"].as_array().unwrap() {
@@ -1675,6 +1709,7 @@ mod tests {
             assert_eq!(response.status(), StatusCode::OK);
             let body = body_json(response).await;
             assert_close(&body["answers"], &case["response"]["answers"]);
+            assert_eq!(body.get("version"), case["response"].get("version"));
             assert_eq!(body["model"], "acme/decide");
             assert_eq!(body["usage"]["input_tokens"], 0);
             assert_eq!(body["usage"]["total_tokens"], 0);

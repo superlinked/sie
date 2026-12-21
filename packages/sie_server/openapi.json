@@ -1923,7 +1923,7 @@
           "version": {
             "type": "string",
             "title": "Version",
-            "description": "Fixed-question models with a versioned scoring config: the weights' version id."
+            "description": "Models with a versioned scoring config: the weights' version id."
           },
           "results": {
             "items": {
@@ -2098,7 +2098,7 @@
           "version": {
             "type": "string",
             "title": "Version",
-            "description": "Fixed-question models with a versioned scoring config: the weights' version id."
+            "description": "Models with a versioned scoring config: the weights' version id."
           },
           "answers": {
             "items": {

@@ -280,7 +280,7 @@ class DecisionUsage(BaseModel):
     total_tokens: int
 
 
-_VERSION_DESCRIPTION = "Fixed-question models with a versioned scoring config: the weights' version id."
+_VERSION_DESCRIPTION = "Models with a versioned scoring config: the weights' version id."
 
 
 def _optional_version(schema: dict[str, Any]) -> None:
@@ -594,8 +594,10 @@ def response_from_systemone(body: dict[str, Any], questions: list[dict[str, Any]
         TypeError: The model returned an invalid answer shape.
     """
     answers = []
+    versions = set()
     for index, question in enumerate(questions):
         answer = body["answers"][f"question_{index}"]
+        versions.add(answer.get("version"))
         kind = question["type"]
         output: dict[str, Any] = {"type": kind, "name": question.get("name")}
         if answer.get("type") == "refusal":
@@ -635,8 +637,14 @@ def response_from_systemone(body: dict[str, Any], questions: list[dict[str, Any]
     tokens = body["usage"]["input_tokens"]
     if type(tokens) is not int or tokens < 0:
         raise ValueError("invalid input token count")
+    if len(versions) > 1:
+        raise ValueError("decision answers disagree on the model version")
+    version = versions.pop()
+    if version is not None and not isinstance(version, str):
+        raise TypeError("decision version must be a string")
     return {
         "model": body["model"],
+        **({} if version is None else {"version": version}),
         "answers": answers,
         "usage": {
             "input_tokens": tokens,

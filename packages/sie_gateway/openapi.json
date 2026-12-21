@@ -1825,7 +1825,7 @@
             "$ref": "#/components/schemas/DecisionUsage"
           },
           "version": {
-            "description": "Fixed-question models with a versioned scoring config: the version id\nof the weights that answered.",
+            "description": "Models with a versioned scoring config: the version id of the weights\nthat answered.",
             "type": "string"
           }
         },

@@ -50,6 +50,16 @@ def test_shared_contract(case):
     assert_contract(response, case["response"])
 
 
+@pytest.mark.parametrize("versions", [("v7", "v8"), ("v7", None), (7, 7)])
+def test_answers_without_one_version_are_not_delivered(versions):
+    case = next(case for case in FIXTURE["requests"] if case["name"] == "versioned_answers")
+    _, questions = decisions.normalize_request(case["request"])
+    answers = {f"question_{i}": {"type": "noul", "noul": 0.5, "version": v} for i, v in enumerate(versions)}
+    body = {"model": "m", "answers": answers, "usage": {"input_tokens": 42}}
+    with pytest.raises((TypeError, ValueError)):
+        decisions.response_from_systemone(body, questions)
+
+
 @pytest.mark.parametrize("case", FIXTURE["invalid_requests"], ids=lambda case: case["name"])
 def test_shared_invalid_contract(case):
     with pytest.raises(HTTPException) as caught:
