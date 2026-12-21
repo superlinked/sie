@@ -80,7 +80,7 @@ const FORWARDED: [(&str, &[&str]); 9] = [
 
 /// Caller headers no dialect forwards: credentials outside the allowlist,
 /// client-address and framing headers, and names the gateway itself writes or
-/// that resemble an allowlisted one. The caller's `Accept` is replaced.
+/// that resemble an allowlisted one. The caller's `Accept` is replaced or dropped.
 const DROPPED: [&str; 43] = [
     "accept",
     "accept-encoding",
