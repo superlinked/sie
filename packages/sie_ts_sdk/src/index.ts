@@ -248,6 +248,15 @@ export type {
   ScoreAnswer,
   ScoreQuestion,
 } from "./decisions.js";
+export { cascadeDecisions } from "./cascade.js";
+export type {
+  CascadeAnswer,
+  CascadeOptions,
+  CascadeQuestion,
+  CascadeRequest,
+  CascadeResult,
+  CascadeStage,
+} from "./cascade.js";
 export { choiceConfidence, scoreConfidence, MAX_SCORE_LEVELS } from "./systemone.js";
 export type {
   SystemOneOptions,

@@ -162,6 +162,40 @@ scoring config. Retries follow `extract`. A reply that mixes two versions during
 a rollout throws `ServerError` with code `MODEL_VERSION_CONFLICT`; send the
 request again.
 
+### Two-stage decisions
+
+`cascadeDecisions` scores every input with a cheap fixed-question model and asks
+a second model, which reads `instructions`, only about the inputs the first is
+unsure of. Both stages are `/v1/decisions` calls; nothing is configured on the
+server.
+
+```typescript
+import { cascadeDecisions } from "@superlinked/sie-sdk";
+
+const { results, second } = await cascadeDecisions(client, {
+  inputs: [{ input: "Buy cheap watches now!" }, { input: "See you at noon." }],
+  questions: {
+    spam: { band: [0.2, 0.8], instructions: "Is the message unsolicited advertising?" },
+  },
+  firstModel: "acme/policy-classifier",
+  secondModel: "acme/rule-reader",
+});
+for (const result of results) {
+  const spam = result.get("spam");
+  console.log(spam?.stage, spam?.answer);
+}
+console.log(second.calls, second.inputTokens);
+```
+
+A first-stage probability inside `band`, both ends included, goes to the second
+model, and so does an input the first model finds too long or declines. Choose
+the band from first-stage scores of your own labelled data: it holds only for
+the weights it was measured on, which `first.versions` names. A question without
+`instructions` is never sent on. `stage` is `"none"`, with an `error`, when
+neither model could answer. The second model gets one request per uncertain
+input, up to `maxConcurrency` at once. Any other failure rejects and no partial
+result is returned.
+
 ## Generation
 
 Text-only `generate` and `streamGenerate` prompts are raw continuation input:
