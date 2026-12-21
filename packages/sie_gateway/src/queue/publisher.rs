@@ -564,10 +564,19 @@ pub struct GenerateParams {
 /// Deserialization is intentionally not supported; results arrive as
 /// `WorkResult`.
 ///
-/// `Default` lets code outside this crate name only the fields it sets, so a
-/// field added later does not break it. The default is not a valid item: a
-/// worker needs at least the ids, the counts, the operation, the model, the
-/// pool and the machine profile.
+/// `Default` lets code outside this crate name only the fields it sets. A
+/// literal that ends in `..Default::default()` still compiles when a field is
+/// added later, and does not set that field: check the changelog.
+///
+/// The default is not a valid item, and a worker does not report every field
+/// left at its default. Set:
+///
+/// - the ids, the counts, the operation, the model, the pool, the machine
+///   profile and the input;
+/// - `reply_subject`, when results return over NATS: with an empty one the
+///   work runs and its result is dropped;
+/// - `bundle_config_hash`: an empty one skips the worker's config check;
+/// - `timestamp`: without it a `deadline` is ignored.
 #[derive(Debug, Default, Serialize)]
 pub struct WorkItemRef<'a> {
     pub work_item_id: &'a str,

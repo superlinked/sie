@@ -76,8 +76,8 @@ pub mod observability {
     };
 }
 
-/// The dispatch seam, the work and result types that cross it, and the
-/// payload store.
+/// The dispatch seam, the work and result types that cross it, the work item
+/// sent to workers with its encoder, and the payload store.
 pub mod queue {
     pub use crate::queue::dispatch::{
         DispatchBackpressure, DispatchDurability, DispatchError, DispatchInvalidInput,
