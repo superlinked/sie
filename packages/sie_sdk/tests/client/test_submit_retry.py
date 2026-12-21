@@ -345,6 +345,36 @@ async def test_wait_that_ends_too_late_sends_nothing_more(
     assert (len(server.requests), server.accepted) == (1, 0)
 
 
+@pytest.mark.parametrize("submit", _SUBMITS)
+@pytest.mark.parametrize(("held_s", "sent"), [(174.0, 2), (176.0, 1)], ids=["in_time", "too_late"])
+async def test_async_retry_checks_the_limit_once_it_holds_a_slot(
+    server: _Server, clock: _Clock, submit: str, held_s: float, sent: int
+) -> None:
+    server.replies = [_busy("5"), _ACCEPTED]
+    async with SIEAsyncClient(server.url, max_concurrency=1) as client:
+        slot = client._semaphore
+        assert slot is not None
+
+        def release() -> None:
+            clock.now += held_s
+            slot.release()
+
+        def take_slot() -> None:
+            # Another call holds the only slot when the wait ends.
+            assert not slot.locked()
+            slot._value -= 1
+            asyncio.get_running_loop().call_soon(release)
+
+        clock.on_wait = take_slot
+        if sent == 2:
+            assert await _submit_async(client, submit) == {"id": "work-1"}
+        else:
+            with pytest.raises(ServerError, match="the queue is busy"):
+                await _submit_async(client, submit)
+        assert client.last_retry_count == sent - 1
+    assert len(server.requests) == sent
+
+
 _OTHER_CALLS: dict[str, Callable[[Any], Any]] = {
     "jobs.get": lambda client: client.jobs.get("job-1"),
     "jobs.list": lambda client: client.jobs.list(),

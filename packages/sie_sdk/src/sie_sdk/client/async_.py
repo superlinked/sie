@@ -38,7 +38,7 @@ import sys
 import time
 import warnings
 import weakref
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from inspect import signature
@@ -733,7 +733,11 @@ class SIEAsyncClient:
         client_timeout: aiohttp.ClientTimeout | None = None,
         traceparent: str | None = None,
         final: _FinalAttempt | None = None,
+        before_send: Callable[[], None] | None = None,
     ) -> _AioResponse:
+        """``POST`` once. ``before_send`` runs once the concurrency slot is held;
+        if it raises, nothing is sent. It cannot be combined with ``final``.
+        """
         kw: dict[str, Any] = {}
         if data is not None:
             kw["data"] = data
@@ -748,9 +752,12 @@ class SIEAsyncClient:
             kw["timeout"] = aiohttp.ClientTimeout(total=timeout_s)
         kw["allow_redirects"] = False
         if final is None or "timeout" not in kw:
-            async with self._throttle(), self._ensure_session().post(self._url(url), **kw) as resp:
-                body = await resp.read()
-                return _AioResponse(resp.status, body, resp.headers)
+            async with self._throttle():
+                if before_send is not None:
+                    before_send()
+                async with self._ensure_session().post(self._url(url), **kw) as resp:
+                    body = await resp.read()
+                    return _AioResponse(resp.status, body, resp.headers)
         async with (
             self._attempt_slot(kw.pop("timeout"), final) as attempt_timeout,
             self._ensure_session().post(self._url(url), timeout=attempt_timeout, **kw) as resp,
@@ -3673,6 +3680,10 @@ class SIEAsyncClient:
 # ---------------------------------------------------------------------------
 
 
+class _SubmitWindowClosedError(Exception):
+    """A submit's retry was about to be sent after its time limit."""
+
+
 class _AsyncNamespace:
     """Shared JSON transport for the async namespaces."""
 
@@ -3697,18 +3708,33 @@ class _AsyncNamespace:
         data = json.dumps(json_body).encode("utf-8")
         timeout_s = max(self._c._timeout, SUBMIT_TIMEOUT_FLOOR_S)
         start_time = time.monotonic()
+
+        def before_retry() -> None:
+            # The wait can end late, and so can the one for a concurrency slot.
+            if time.monotonic() - start_time > timeout_s:
+                raise _SubmitWindowClosedError
+            self._c._record_retry()
+
+        response = await self._send_json("POST", url, data=data, timeout_s=timeout_s)
         while True:
-            response = await self._send_json("POST", url, data=data, timeout_s=timeout_s)
             delay = submit_retry_delay(response, start_time=start_time, timeout=timeout_s)
             if delay is None:
                 return self._read_json(response)
             await asyncio.sleep(delay)
-            # A wait can end late, for example when the event loop was blocked.
-            if time.monotonic() - start_time > timeout_s:
+            try:
+                response = await self._send_json("POST", url, data=data, timeout_s=timeout_s, before_send=before_retry)
+            except _SubmitWindowClosedError:
                 return self._read_json(response)
-            self._c._record_retry()
 
-    async def _send_json(self, method: str, url: str, *, data: bytes, timeout_s: float | None = None) -> _AioResponse:
+    async def _send_json(
+        self,
+        method: str,
+        url: str,
+        *,
+        data: bytes,
+        timeout_s: float | None = None,
+        before_send: Callable[[], None] | None = None,
+    ) -> _AioResponse:
         headers = {"Accept": JSON_CONTENT_TYPE}
         try:
             if method == "GET":
@@ -3729,6 +3755,7 @@ class _AsyncNamespace:
                     data=data,
                     headers=headers,
                     timeout_s=timeout_s,
+                    before_send=before_send,
                 )
         except _TIMEOUT_ERRORS as e:
             msg = transport_failure_message(e, method, self._c._base_url, url, summary="Request timed out")
