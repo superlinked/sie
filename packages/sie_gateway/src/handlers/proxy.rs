@@ -1,6 +1,6 @@
 use axum::body::{to_bytes, Body};
 use axum::extract::{Request, State};
-use axum::http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::http::{Extensions, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::Engine;
@@ -48,9 +48,8 @@ use crate::middleware::auth::request_token_id;
 use super::model_suggestions::{
     not_found_hint, shown_model, unknown_model_extra, unknown_model_message, NotFoundHint,
 };
-pub(crate) use super::reentry::{
-    is_openai_compat_forwarded_header, is_openai_compat_inner_request_header,
-};
+pub(crate) use super::reentry::is_openai_compat_forwarded_header;
+use super::reentry::{InnerRequest, InnerRoute};
 use super::retry_after::RetryAfter;
 use super::serving_disclosure::{
     remote_forbidden, DeferredFallbackFinish, FallbackAttempt, ServingDisclosure,
@@ -3333,6 +3332,10 @@ pub(crate) async fn proxy_request(
     super::test_support::record_inner_request(req.headers());
     #[cfg(test)]
     super::test_support::record_entered_request(&req);
+    #[cfg(test)]
+    {
+        req = super::test_support::record_inner_body(req).await;
+    }
     // SDK version skew detection
     check_sdk_version(req.headers());
     if let Some(response) = invalid_remote_header_response(endpoint, req.headers()) {
@@ -13405,7 +13408,6 @@ pub async fn proxy_openai_embeddings(State(state): State<Arc<AppState>>, req: Re
     // the chat path (16 MiB) rather than the legacy 256 MiB, which left a
     // trivial OOM-under-concurrency vector open.
     let max_body = compat_request_body_limit("/v1/embeddings");
-    let hdr = req.headers().clone();
     let (parts, body) = req.into_parts();
     let body_bytes = match to_bytes(body, max_body).await {
         Ok(b) => b,
@@ -13508,26 +13510,6 @@ pub async fn proxy_openai_embeddings(State(state): State<Arc<AppState>>, req: Re
                 .into_response();
         }
     };
-    let version = parts.version;
-    let extensions = parts.extensions;
-    let mut inner_headers = HeaderMap::new();
-    for (name, val) in hdr.iter() {
-        if is_openai_compat_inner_request_header(name.as_str()) {
-            // `append`, not `insert`: W3C `tracestate` may arrive as
-            // multiple header fields and `HeaderMap::iter()` yields each
-            // separately — `insert` would drop all but the last, so a
-            // multi-line `tracestate` would be truncated before forwarding.
-            inner_headers.append(name.clone(), val.clone());
-        }
-    }
-    inner_headers.insert(
-        axum::http::header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    inner_headers.insert(
-        axum::http::header::ACCEPT,
-        HeaderValue::from_static("application/json"),
-    );
     let uri = match compatibility_model_uri("encode", &model_str) {
         Ok(u) => u,
         Err(_) => {
@@ -13542,29 +13524,15 @@ pub async fn proxy_openai_embeddings(State(state): State<Arc<AppState>>, req: Re
                 .into_response();
         }
     };
-    let mut builder = Request::builder()
-        .method(Method::POST)
-        .uri(uri)
-        .version(version);
-    for (k, v) in inner_headers.iter() {
-        builder = builder.header(k, v);
+    let inner_req = InnerRequest {
+        route: InnerRoute::Native,
+        uri,
+        content_type: "application/json",
+        caller_headers: &parts.headers,
+        version: parts.version,
+        extensions: parts.extensions,
     }
-    let mut inner_req = match builder.body(Body::from(encode_bytes)) {
-        Ok(r) => r,
-        Err(_) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(embeddings_error(
-                    err_code::INTERNAL_ERROR,
-                    None,
-                    "failed to build internal encode request",
-                )),
-            )
-                .into_response();
-        }
-    };
-    *inner_req.extensions_mut() = extensions;
-    inner_req.extensions_mut().insert(CompatibilityRoute);
+    .build(encode_bytes);
     let resp = proxy_request(State(state.clone()), inner_req, "encode").await;
     let inner_status = resp.status();
     if inner_status != StatusCode::OK {
@@ -14101,7 +14069,6 @@ async fn proxy_rerank_inner(
     // [`MAX_RERANK_DOCUMENTS`] (1000) — tens of KiB, with no per-item vector to
     // amplify. The response is smaller than the request that produced it.
     const MAX: usize = 16 * 1024 * 1024;
-    let headers = req.headers().clone();
     let (parts, body) = req.into_parts();
     let body = match to_bytes(body, MAX).await {
         Ok(body) => body,
@@ -14142,29 +14109,15 @@ async fn proxy_rerank_inner(
         }
     };
 
-    let mut builder = Request::builder()
-        .method(Method::POST)
-        .uri(uri)
-        .version(parts.version);
-    for (name, value) in headers.iter() {
-        if is_openai_compat_inner_request_header(name.as_str()) {
-            builder = builder.header(name, value);
-        }
+    let inner = InnerRequest {
+        route: InnerRoute::Native,
+        uri,
+        content_type: "application/json",
+        caller_headers: &parts.headers,
+        version: parts.version,
+        extensions: parts.extensions,
     }
-    builder = builder
-        .header(axum::http::header::CONTENT_TYPE, "application/json")
-        .header(axum::http::header::ACCEPT, "application/json");
-    let mut inner = match builder.body(Body::from(score_bytes)) {
-        Ok(request) => request,
-        Err(_) => {
-            return rerank_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "failed to build internal score request",
-            );
-        }
-    };
-    *inner.extensions_mut() = parts.extensions;
-    inner.extensions_mut().insert(CompatibilityRoute);
+    .build(score_bytes);
     let response = proxy_request(State(state), inner, "score").await;
     if response.status() != StatusCode::OK {
         return translate_inner_rerank_error(response).await;

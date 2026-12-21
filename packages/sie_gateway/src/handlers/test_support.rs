@@ -17,6 +17,7 @@ use crate::queue::dispatch::{
     WorkResult,
 };
 use crate::queue::lane_admission::LaneKey;
+use crate::queue::publisher::UnitCounts;
 use crate::queue::streaming::{ChunkApplied, StreamCollector};
 use crate::server::AppState;
 use crate::state::config_epoch::ConfigEpoch;
@@ -183,6 +184,7 @@ pub(crate) struct RecordingDispatcher {
     extract_undecodable: Mutex<Option<u32>>,
     extract_results: Mutex<Option<Vec<serde_json::Value>>>,
     encode_item_failures: Mutex<Vec<(u32, &'static str, &'static str)>>,
+    units: Mutex<Option<UnitCounts>>,
     stream_error: AtomicBool,
     stream_mid_error: AtomicBool,
     stream_terminal_failure: Mutex<Option<&'static str>>,
@@ -426,6 +428,11 @@ impl RecordingDispatcher {
             .lock()
             .unwrap()
             .push((index, code, message));
+    }
+
+    /// Report `units` on every successful work result.
+    pub(crate) fn report_units(&self, units: UnitCounts) {
+        *self.units.lock().unwrap() = Some(units);
     }
 
     pub(crate) fn fail_stream(&self, after_output: bool) {
@@ -695,7 +702,7 @@ impl WorkDispatcher for RecordingDispatcher {
             self.keep_unanswered(tx);
             return Ok((request_id, rx, DispatchDurability::accepted()));
         }
-        let results = if let RemoteAnswer::Refused(refusal) = answer {
+        let mut results: Vec<WorkResult> = if let RemoteAnswer::Refused(refusal) = answer {
             (0..items.len().max(1) as u32)
                 .map(|index| refused_result(&request_id, index, refusal))
                 .collect()
@@ -770,6 +777,10 @@ impl WorkDispatcher for RecordingDispatcher {
                 )
                 .collect()
         };
+        let units = self.units.lock().unwrap().clone();
+        for result in results.iter_mut().filter(|result| result.success) {
+            result.units.clone_from(&units);
+        }
         let (tx, rx) = oneshot::channel();
         tx.send(results).unwrap();
         Ok((request_id, rx, DispatchDurability::accepted()))
@@ -1546,6 +1557,35 @@ pub(crate) async fn with_entered_requests<F: std::future::Future>(
         .scope(std::cell::RefCell::new(Vec::new()), async {
             let output = call.await;
             (output, ENTERED_REQUESTS.with(std::cell::RefCell::take))
+        })
+        .await
+}
+
+tokio::task_local! {
+    static INNER_BODIES: std::cell::RefCell<Vec<axum::body::Bytes>>;
+}
+
+/// Record the body of a request entering the gateway's own native routes, when
+/// the current task runs under [`with_inner_bodies`], and return the request.
+pub(crate) async fn record_inner_body(request: axum::extract::Request) -> axum::extract::Request {
+    if INNER_BODIES.try_with(|_| ()).is_err() {
+        return request;
+    }
+    let (parts, body) = request.into_parts();
+    let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    INNER_BODIES.with(|seen| seen.borrow_mut().push(body.clone()));
+    axum::extract::Request::from_parts(parts, axum::body::Body::from(body))
+}
+
+/// Run `call` and return its output with the body of every request it
+/// re-entered a native route with.
+pub(crate) async fn with_inner_bodies<F: std::future::Future>(
+    call: F,
+) -> (F::Output, Vec<axum::body::Bytes>) {
+    INNER_BODIES
+        .scope(std::cell::RefCell::new(Vec::new()), async {
+            let output = call.await;
+            (output, INNER_BODIES.with(std::cell::RefCell::take))
         })
         .await
 }

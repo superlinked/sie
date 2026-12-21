@@ -4,9 +4,9 @@
 
 use std::sync::Arc;
 
-use axum::body::{to_bytes, Body};
+use axum::body::to_bytes;
 use axum::extract::{Request, State};
-use axum::http::{header, Extensions, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{Extensions, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Map, Value};
@@ -24,10 +24,10 @@ use crate::types::model::ModelEntry;
 use super::proxy::{
     buffer_compat_response_body, check_sdk_version, compat_request_body_limit,
     compatibility_model_uri, failed_input, failed_input_response,
-    is_openai_compat_forwarded_header, is_openai_compat_inner_request_header,
-    is_valid_compat_model_id, proxy_request, request_body_error, resolve_model_and_bundle,
-    translate_inner_compat_error, CompatResponseBody, CompatibilityRoute,
+    is_openai_compat_forwarded_header, is_valid_compat_model_id, proxy_request, request_body_error,
+    resolve_model_and_bundle, translate_inner_compat_error, CompatResponseBody,
 };
+use super::reentry::{InnerRequest, InnerRoute};
 
 /// The labels a guard model chooses between.
 struct GuardLabels {
@@ -299,24 +299,19 @@ pub async fn proxy_moderations(State(state): State<Arc<AppState>>, req: Request)
 
     let items = inputs.iter().map(|text| json!({"text": text}));
     let extract = json!({"items": items.collect::<Vec<_>>()});
-    let mut inner = Request::new(Body::from(extract.to_string()));
-    *inner.method_mut() = Method::POST;
-    *inner.version_mut() = parts.version;
-    *inner.uri_mut() = match compatibility_model_uri("extract", &model) {
+    let uri = match compatibility_model_uri("extract", &model) {
         Ok(uri) => uri,
         Err(message) => return refuse(Some("model"), oai_code::INVALID_REQUEST, message),
     };
-    for (name, value) in &parts.headers {
-        if is_openai_compat_inner_request_header(name.as_str()) {
-            inner.headers_mut().append(name.clone(), value.clone());
-        }
+    let inner = InnerRequest {
+        route: InnerRoute::Native,
+        uri,
+        content_type: "application/json",
+        caller_headers: &parts.headers,
+        version: parts.version,
+        extensions: parts.extensions,
     }
-    for name in [header::CONTENT_TYPE, header::ACCEPT] {
-        let json = HeaderValue::from_static("application/json");
-        inner.headers_mut().insert(name, json);
-    }
-    *inner.extensions_mut() = parts.extensions;
-    inner.extensions_mut().insert(CompatibilityRoute);
+    .build(extract.to_string().into_bytes());
     let response = proxy_request(State(state), inner, "extract").await;
     if response.status() != StatusCode::OK {
         return translate_inner_compat_error(response).await;
@@ -375,6 +370,8 @@ mod tests {
         add_reentry_headers, assert_inner_request_headers, with_inner_requests, Caller, CallerOnly,
         TestGateway, HYBRID_GENERATE_MODEL, LOCAL_ENCODE_MODEL, LOCAL_LANE,
     };
+    use axum::body::Body;
+    use axum::http::header;
 
     /// The catalog's own config, so these tests fail if it stops carrying the
     /// fields the route reads.

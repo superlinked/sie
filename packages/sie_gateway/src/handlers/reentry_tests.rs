@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use axum::body::Body;
+use axum::body::{to_bytes, Body};
 use axum::extract::{Request, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
@@ -13,18 +13,25 @@ use serde_json::{json, Value};
 use super::audio::proxy_openai_transcription;
 use super::decisions::proxy_decisions;
 use super::messages::proxy_messages;
-use super::proxy::{AliasLoraSource, CompatibilityRoute, WholeBatch};
+use super::moderations::proxy_moderations;
+use super::proxy::{
+    proxy_openai_embeddings, proxy_rerank, proxy_rerank_v2, AliasLoraSource, CompatibilityRoute,
+    WholeBatch,
+};
 use super::responses::proxy_responses;
 use super::serving_disclosure::{DeferredFallbackFinish, FallbackAttempt, ServingDisclosure};
 use super::speech::proxy_openai_speech;
 use super::systemone::proxy_systemone;
 use super::test_support::{
-    with_entered_requests, Caller, CallerOnly, TestGateway, HYBRID_EXTRACT_MODEL,
-    HYBRID_GENERATE_MODEL, LOCAL_DECISION_MODEL, LOCAL_LANE,
+    with_entered_requests, with_inner_bodies, Caller, CallerOnly, TestGateway,
+    HYBRID_EXTRACT_MODEL, HYBRID_GENERATE_MODEL, LOCAL_DECISION_MODEL, LOCAL_ENCODE_MODEL,
+    LOCAL_LANE,
 };
+use crate::http_error::GatewayOwnedFault;
 use crate::observability::metrics::{
     AdmissionOutcome, AdmissionOutcomeSlot, MetricLabels, MetricLabelsSlot, RequestTraceContext,
 };
+use crate::queue::publisher::UnitCounts;
 use crate::types::model::FallbackTrigger;
 
 const SPEECH_MODEL: &str = "\
@@ -56,6 +63,21 @@ profiles:
         prompt_template: \"{text}\"
         labels: {spam: \" A\"}
 ";
+
+const SCORE_MODEL: &str = "\
+sie_id: acme/rerank
+hf_id: acme/rerank
+tasks:
+  score: {}
+profiles:
+  default:
+    adapter_path: sie_server.adapters.bert_flash:BertFlashAdapter
+    max_batch_tokens: 4096
+";
+
+const GUARD_MODEL: &str =
+    include_str!("../../../sie_server/models/fastino__gliguard-LLMGuardrails-300M.yaml");
+const GUARD_ID: &str = "fastino/gliguard-LLMGuardrails-300M";
 
 /// The caller headers every dialect forwards, with the values it forwards. A
 /// repeated header keeps each value in order. `x-sie-remote` has a test of its
@@ -187,6 +209,10 @@ enum Dialect {
     Decisions,
     Messages,
     Responses,
+    Embeddings,
+    Rerank,
+    RerankV2,
+    Moderations,
 }
 
 struct Case {
@@ -204,7 +230,8 @@ const AUDIO_MARKERS: Markers = Markers {
     alias_lora_source: None,
 };
 
-/// System One marks the route and leaves the fallback to the native path.
+/// System One, embeddings, rerank and moderations mark the route and leave the
+/// fallback to the native path.
 const SYSTEMONE_MARKERS: Markers = Markers {
     compatibility_route: true,
     fallback_attempt: false,
@@ -339,6 +366,42 @@ fn cases() -> Vec<Case> {
             }),
             inner: vec![chat],
         },
+        Case {
+            name: "embeddings",
+            dialect: Dialect::Embeddings,
+            body: json!({"model": "acme/local", "input": "hi"}),
+            inner: vec![Inner {
+                uri: "/v1/encode/acme%2Flocal",
+                ..decide
+            }],
+        },
+        Case {
+            name: "rerank",
+            dialect: Dialect::Rerank,
+            body: json!({"model": "acme/rerank", "query": "q", "documents": ["d"]}),
+            inner: vec![Inner {
+                uri: "/v1/score/acme%2Frerank",
+                ..decide
+            }],
+        },
+        Case {
+            name: "rerank v2 with a leading slash",
+            dialect: Dialect::RerankV2,
+            body: json!({"model": "/acme/rerank", "query": "q", "documents": ["d"]}),
+            inner: vec![Inner {
+                uri: "/v1/score/acme%2Frerank",
+                ..decide
+            }],
+        },
+        Case {
+            name: "moderations",
+            dialect: Dialect::Moderations,
+            body: json!({"model": GUARD_ID, "input": "hi"}),
+            inner: vec![Inner {
+                uri: "/v1/extract/fastino%2Fgliguard%2DLLMGuardrails%2D300M",
+                ..decide
+            }],
+        },
     ]
 }
 
@@ -349,6 +412,9 @@ async fn gateway() -> TestGateway {
         LOCAL_DECISION_MODEL,
         FIXED_QUESTION_MODEL,
         HYBRID_GENERATE_MODEL,
+        LOCAL_ENCODE_MODEL,
+        SCORE_MODEL,
+        GUARD_MODEL,
     ])
     .await;
     gateway.add_model_alias("public/policy", "acme/policy?lora=v7");
@@ -362,6 +428,9 @@ async fn gateway() -> TestGateway {
                 "acme/decide",
                 "acme/policy",
                 "acme/chat",
+                "acme/local",
+                "acme/rerank",
+                GUARD_ID,
             ],
         )
         .await;
@@ -396,20 +465,26 @@ fn call(case: &Case) -> Request {
     request
 }
 
+async fn handle(gateway: &TestGateway, dialect: Dialect, request: Request) -> Response {
+    let state = State(Arc::clone(&gateway.state));
+    match dialect {
+        Dialect::Transcription => proxy_openai_transcription(state, request).await,
+        Dialect::Speech => proxy_openai_speech(state, request).await,
+        Dialect::SystemOne => proxy_systemone(state, request).await,
+        Dialect::Decisions => proxy_decisions(state, request).await,
+        Dialect::Messages => proxy_messages(state, request).await,
+        Dialect::Responses => proxy_responses(state, request).await,
+        Dialect::Embeddings => proxy_openai_embeddings(state, request).await,
+        Dialect::Rerank => proxy_rerank(state, request).await,
+        Dialect::RerankV2 => proxy_rerank_v2(state, request).await,
+        Dialect::Moderations => proxy_moderations(state, request).await,
+    }
+}
+
 /// Call the handler and return its response with its inner requests.
 async fn enter(gateway: &TestGateway, case: &Case, request: Request) -> (Response, Vec<Parts>) {
-    let state = State(Arc::clone(&gateway.state));
-    let (response, mut entered) = with_entered_requests(async {
-        match case.dialect {
-            Dialect::Transcription => proxy_openai_transcription(state, request).await,
-            Dialect::Speech => proxy_openai_speech(state, request).await,
-            Dialect::SystemOne => proxy_systemone(state, request).await,
-            Dialect::Decisions => proxy_decisions(state, request).await,
-            Dialect::Messages => proxy_messages(state, request).await,
-            Dialect::Responses => proxy_responses(state, request).await,
-        }
-    })
-    .await;
+    let (response, mut entered) =
+        with_entered_requests(handle(gateway, case.dialect, request)).await;
     if matches!(case.dialect, Dialect::SystemOne) {
         entered.remove(0);
     }
@@ -563,9 +638,7 @@ async fn a_repeated_remote_header_is_refused_and_never_reduced_to_one_value() {
         assert!(response.status().is_client_error(), "{}", case.name);
         let hops = match case.dialect {
             Dialect::Transcription | Dialect::Speech => 0,
-            Dialect::SystemOne | Dialect::Decisions | Dialect::Messages | Dialect::Responses => {
-                case.inner.len()
-            }
+            _ => case.inner.len(),
         };
         assert_eq!(inner.len(), hops, "{}", case.name);
         for parts in &inner {
@@ -680,5 +753,198 @@ async fn each_dialect_moves_every_extension_of_the_caller() {
             FallbackTrigger::Provisioning,
         );
         assert!(attempt.active(), "{}", case.name);
+    }
+}
+
+/// Call the handler with a JSON `body` and return its response with the body of
+/// every request it entered a native route with.
+async fn enter_with(
+    gateway: &TestGateway,
+    dialect: Dialect,
+    body: &Value,
+) -> (Response, Vec<String>) {
+    let request = Request::post("/caller")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let (response, bodies) = with_inner_bodies(handle(gateway, dialect, request)).await;
+    let bodies = bodies
+        .iter()
+        .map(|body| String::from_utf8(body.to_vec()).unwrap())
+        .collect();
+    (response, bodies)
+}
+
+/// The native body decides which items the worker runs and counts, so each one
+/// is compared byte for byte.
+#[tokio::test]
+async fn embeddings_rerank_and_moderations_enter_with_one_item_per_text() {
+    let gateway = gateway().await;
+    for (dialect, body, expected) in [
+        (
+            Dialect::Embeddings,
+            json!({"model": "acme/local", "input": "café \"x\"\n"}),
+            r#"{"items":[{"text":"café \"x\"\n"}],"params":{"output_types":["dense"]}}"#,
+        ),
+        (
+            Dialect::Embeddings,
+            json!({
+                "model": "acme/local", "input": ["b", "", "b"], "encoding_format": "base64",
+                "dimensions": 2, "user": "u",
+            }),
+            r#"{"items":[{"text":"b"},{"text":""},{"text":"b"}],"params":{"output_types":["dense"]}}"#,
+        ),
+        (
+            Dialect::Rerank,
+            json!({
+                "model": "acme/rerank", "query": " q ", "documents": ["b", "a", "b"], "top_n": 1,
+                "return_documents": true, "options": {"max_seq_length": 128},
+            }),
+            r#"{"query":{"text":" q "},"items":[{"id":"0","text":"b"},{"id":"1","text":"a"},{"id":"2","text":"b"}],"options":{"max_seq_length":128}}"#,
+        ),
+        (
+            Dialect::RerankV2,
+            json!({
+                "model": "acme/rerank", "query": "q", "documents": ["a"], "top_n": 1,
+                "priority": null,
+            }),
+            r#"{"query":{"text":"q"},"items":[{"id":"0","text":"a"}],"options":{}}"#,
+        ),
+        (
+            Dialect::Moderations,
+            json!({"model": GUARD_ID, "input": " café "}),
+            r#"{"items":[{"text":" café "}]}"#,
+        ),
+        (
+            Dialect::Moderations,
+            json!({"model": GUARD_ID, "input": ["b", "a", "b"]}),
+            r#"{"items":[{"text":"b"},{"text":"a"},{"text":"b"}]}"#,
+        ),
+    ] {
+        let (_, bodies) = enter_with(&gateway, dialect, &body).await;
+        assert_eq!(bodies, [expected], "{dialect:?}: {body}");
+    }
+}
+
+/// A model id that makes no native URI is refused before the gateway is
+/// re-entered.
+#[tokio::test]
+async fn a_model_id_without_a_native_uri_never_re_enters() {
+    let gateway = gateway().await;
+    for (dialect, body, expected) in [
+        (
+            Dialect::Embeddings,
+            json!({"model": "/", "input": "hi"}),
+            json!({"error": {
+                "message": "invalid model id for path",
+                "type": "invalid_request_error",
+                "param": "model",
+                "code": "invalid_request",
+            }}),
+        ),
+        (
+            Dialect::Rerank,
+            json!({"model": "/", "query": "q", "documents": ["d"]}),
+            json!({"message": "'model' must contain a model id"}),
+        ),
+        (
+            Dialect::Moderations,
+            json!({"model": "/", "input": "hi"}),
+            json!({"error": {
+                "message": "'model' must be a model id",
+                "type": "invalid_request_error",
+                "param": "model",
+                "code": "invalid_request",
+            }}),
+        ),
+    ] {
+        let (response, bodies) = enter_with(&gateway, dialect, &body).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{dialect:?}");
+        assert_eq!(answer(response).await, expected, "{dialect:?}");
+        assert!(bodies.is_empty(), "{dialect:?}");
+    }
+    assert!(gateway.dispatcher.dispatched().is_empty());
+}
+
+async fn answer(response: Response) -> Value {
+    serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap()
+}
+
+/// Usage is what the worker counted. Only embeddings answer an estimate, and
+/// say so, when the worker counted nothing.
+#[tokio::test]
+async fn embeddings_rerank_and_moderations_answer_the_usage_the_worker_counted() {
+    let guard = json!({"classifications": [{"label": "safe", "score": 0.75}]});
+    let estimate =
+        json!({"prompt_tokens": 2, "total_tokens": 2, "sie_token_source": "character_estimate"});
+    let counted = json!({"prompt_tokens": 14, "total_tokens": 14, "sie_token_source": "worker"});
+    let embeddings = json!({"model": "acme/local", "input": ["12345678", "x"]});
+    let rerank = json!({"model": "acme/rerank", "query": "q", "documents": ["d"]});
+    let moderations = json!({"model": GUARD_ID, "input": ["a", "b"]});
+    for (dialect, body, items, uncounted, counted) in [
+        (Dialect::Embeddings, embeddings, 2, estimate, counted),
+        (
+            Dialect::Rerank,
+            rerank.clone(),
+            1,
+            Value::Null,
+            json!({"input_tokens": 7}),
+        ),
+        (
+            Dialect::RerankV2,
+            rerank,
+            1,
+            Value::Null,
+            json!({"input_tokens": 7}),
+        ),
+        (
+            Dialect::Moderations,
+            moderations,
+            2,
+            Value::Null,
+            json!({"input_tokens": 14}),
+        ),
+    ] {
+        let gateway = gateway().await;
+        gateway
+            .dispatcher
+            .return_extract_results(vec![guard.clone(); 2]);
+        let (response, _) = enter_with(&gateway, dialect, &body).await;
+        assert_eq!(response.status(), StatusCode::OK, "{dialect:?}");
+        assert_eq!(answer(response).await["usage"], uncounted, "{dialect:?}");
+
+        gateway.dispatcher.report_units(UnitCounts {
+            input_tokens: Some(7),
+            ..Default::default()
+        });
+        let (response, _) = enter_with(&gateway, dialect, &body).await;
+        assert_eq!(response.status(), StatusCode::OK, "{dialect:?}");
+        assert!(response.extensions().get::<GatewayOwnedFault>().is_none());
+        assert_eq!(answer(response).await["usage"], counted, "{dialect:?}");
+        let work = gateway.dispatcher.work();
+        assert_eq!(work.len(), 2, "{dialect:?}");
+        assert!(work.iter().all(|(sent, _)| sent.len() == items));
+    }
+}
+
+/// The worker ran, and the gateway cannot render its answer. The marker keeps
+/// the caller from being charged for it.
+#[tokio::test]
+async fn an_unreadable_rerank_or_moderations_answer_is_the_gateways_fault() {
+    let gateway = gateway().await;
+    let rerank = json!({"model": "acme/rerank", "query": "q", "documents": ["a", "b"]});
+    let moderations = json!({"model": GUARD_ID, "input": "hi"});
+    for (dialect, body, stage) in [
+        (Dialect::Rerank, &rerank, "format_rerank"),
+        (Dialect::RerankV2, &rerank, "format_rerank"),
+        (Dialect::Moderations, &moderations, "format_moderations"),
+    ] {
+        let (response, bodies) = enter_with(&gateway, dialect, body).await;
+        assert_eq!(bodies.len(), 1, "{dialect:?}");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            response.extensions().get::<GatewayOwnedFault>(),
+            Some(&GatewayOwnedFault::new(stage)),
+            "{dialect:?}"
+        );
     }
 }

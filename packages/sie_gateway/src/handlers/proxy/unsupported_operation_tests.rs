@@ -1,6 +1,7 @@
 use super::*;
 use crate::handlers::responses::proxy_responses;
 use crate::handlers::test_support::{TestGateway, HYBRID_GENERATE_MODEL, LOCAL_ENCODE_MODEL};
+use axum::http::Method;
 
 /// A score-only model.
 const SCORE_MODEL: &str = "\

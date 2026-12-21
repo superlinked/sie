@@ -16,6 +16,7 @@ use crate::handlers::test_support::{
     TestGateway, HYBRID_GENERATE_MODEL, LOCAL_ENCODE_MODEL, REMOTE_LANE,
 };
 use axum::body::to_bytes;
+use axum::http::Method;
 
 /// An encode model under the organization the caller cannot see.
 const HIDDEN_ENCODE_MODEL: &str = "\

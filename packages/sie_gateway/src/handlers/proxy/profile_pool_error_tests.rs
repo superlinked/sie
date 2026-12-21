@@ -14,6 +14,7 @@ use crate::handlers::test_support::{
     TestGateway, HYBRID_GENERATE_MODEL, LOCAL_ENCODE_MODEL, LOCAL_LANE,
 };
 use axum::body::to_bytes;
+use axum::http::Method;
 
 const INVALID_POOL: &str = "Invalid pool name: only [A-Za-z0-9_-] are allowed (max 128 chars)";
 const MISMATCH: &str = "X-SIE-Pool 'eval' conflicts with pool 'other' in X-SIE-MACHINE-PROFILE";
