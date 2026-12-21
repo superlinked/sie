@@ -298,7 +298,7 @@
       "gridPos": { "h": 10, "w": 12, "x": 0, "y": 48 },
       "id": 72,
       "title": "Python Batch Shape and Rust Forward Runtime",
-      "description": "Python pending/batch/subgroup distributions and Rust forward concurrency, limit, total/stage duration, and permit wait.",
+      "description": "Python pending/batch/subgroup distributions and Rust forward concurrency, limit, total/stage duration, and permit wait, and forwards that no recorded CUDA graph fits.",
       "type": "timeseries",
       "fieldConfig": { "defaults": { "unit": "short" } },
       "options": {
@@ -346,6 +346,11 @@
           "expr": "max by (model, profile) (sie_worker_runtime_forward_limit{namespace=\"$namespace\", service=\"$collector\", endpoint=\"prometheus\", producer_service=\"sie-worker\"})",
           "legendFormat": "forward limit {{model}} / {{profile}}",
           "refId": "H"
+        },
+        {
+          "expr": "sum by (model, profile) (rate(sie_worker_cuda_graph_eager_forwards_total{namespace=\"$namespace\", service=\"$collector\", endpoint=\"prometheus\", producer_service=\"sie-worker\"}[5m]))",
+          "legendFormat": "eager forwards/sec {{model}} / {{profile}}",
+          "refId": "I"
         }
       ]
     },
