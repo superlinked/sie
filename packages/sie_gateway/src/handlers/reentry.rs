@@ -56,8 +56,8 @@ pub(crate) fn is_openai_compat_inner_request_header(name: &str) -> bool {
 }
 
 /// The allowlisted headers of `inbound`, with the inner request's own
-/// `Content-Type` and a JSON `Accept`.
-pub(crate) fn copy_inner_headers(inbound: &HeaderMap, content_type: &'static str) -> HeaderMap {
+/// `Content-Type`.
+fn copy_allowlisted_headers(inbound: &HeaderMap, content_type: &'static str) -> HeaderMap {
     let mut headers = HeaderMap::new();
     for (name, value) in inbound {
         if is_openai_compat_inner_request_header(name.as_str()) {
@@ -65,6 +65,12 @@ pub(crate) fn copy_inner_headers(inbound: &HeaderMap, content_type: &'static str
         }
     }
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers
+}
+
+/// [`copy_allowlisted_headers`] with a JSON `Accept`.
+pub(crate) fn copy_inner_headers(inbound: &HeaderMap, content_type: &'static str) -> HeaderMap {
+    let mut headers = copy_allowlisted_headers(inbound, content_type);
     headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
     headers
 }
@@ -78,12 +84,18 @@ pub(crate) fn copy_native_response_headers(from: &HeaderMap, to: &mut HeaderMap)
     }
 }
 
-/// Which route an inner request enters.
+/// Which route an inner request enters. It decides the [`CompatibilityRoute`]
+/// marker and the `Accept` header.
 pub(crate) enum InnerRoute {
-    /// A native route. The request is marked with [`CompatibilityRoute`].
+    /// A native route. The request is marked with [`CompatibilityRoute`] and
+    /// asks for JSON.
     Native,
-    /// Another dialect's route, which marks its own inner request.
+    /// Another dialect's route, which marks its own inner request. The request
+    /// asks for JSON.
     Dialect,
+    /// The chat completions route. The request is not marked and carries no
+    /// `Accept`.
+    Chat,
 }
 
 /// The request a dialect handler re-enters the gateway with. Every field is
@@ -107,7 +119,12 @@ impl InnerRequest<'_> {
         *request.method_mut() = Method::POST;
         *request.uri_mut() = self.uri;
         *request.version_mut() = self.version;
-        *request.headers_mut() = copy_inner_headers(self.caller_headers, self.content_type);
+        *request.headers_mut() = match self.route {
+            InnerRoute::Native | InnerRoute::Dialect => {
+                copy_inner_headers(self.caller_headers, self.content_type)
+            }
+            InnerRoute::Chat => copy_allowlisted_headers(self.caller_headers, self.content_type),
+        };
         *request.extensions_mut() = self.extensions;
         if matches!(self.route, InnerRoute::Native) {
             request.extensions_mut().insert(CompatibilityRoute);
