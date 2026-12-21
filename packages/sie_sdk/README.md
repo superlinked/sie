@@ -251,6 +251,38 @@ and LoRA-loading replies are retried as for `extract`. A reply that mixes two
 versions during a rollout raises `ServerError` with code
 `MODEL_VERSION_CONFLICT`; send the request again.
 
+### Two-stage decisions
+
+`cascade_decisions` scores every input with a cheap fixed-question model and
+asks a second model, which reads `instructions`, only about the inputs the first
+is unsure of. Both stages are `/v1/decisions` calls; nothing is configured on
+the server.
+
+```python
+from sie_sdk.cascade import cascade_decisions
+
+outcome = cascade_decisions(
+    client,
+    [{"input": "Buy cheap watches now!"}, {"input": "See you at noon."}],
+    questions={"spam": {"band": (0.2, 0.8), "instructions": "Is the message unsolicited advertising?"}},
+    first_model="acme/policy-classifier",
+    second_model="acme/rule-reader",
+)
+for result in outcome["results"]:
+    print(result["spam"]["stage"], result["spam"].get("answer"))
+print(outcome["second"]["calls"], outcome["second"]["input_tokens"])
+```
+
+A first-stage probability inside `band`, both ends included, goes to the second
+model, and so does an input the first model finds too long or declines. Choose
+the band from first-stage scores of your own labelled data: it holds only for
+the weights it was measured on, which `outcome["first"]["versions"]` names. A
+question without `instructions` is never sent on. `stage` is `"none"`, with an
+`error`, when neither model could answer. The second model gets one request per
+uncertain input, up to `max_concurrency` at once. Any other failure is raised
+and no partial result is returned. `cascade_decisions_async` takes an
+`SIEAsyncClient`.
+
 ## Generation prompts and guard verdicts
 
 `generate` and `stream_generate` treat text-only prompts as raw continuation
