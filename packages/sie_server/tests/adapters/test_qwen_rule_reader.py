@@ -101,6 +101,7 @@ def cuda_free(monkeypatch, checkpoint):
     monkeypatch.setattr(qwen_label_token, "resolve_checkpoint", lambda *args, **kwargs: checkpoint)
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: 0)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 9))
 
 
 def loaded(checkpoint, **options):

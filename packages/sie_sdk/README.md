@@ -212,6 +212,45 @@ plain `labels`, which return every label in `classifications`. They read all
 of a call's questions in one row per item, so each question's probabilities
 depend on the other questions sent with it.
 
+### Decisions endpoint
+
+`client.decisions` calls `POST /v1/decisions`, the OpenAI-compatible form of
+the same questions. A free-question model reads each question's
+`instructions`:
+
+```python
+result = client.decisions(
+    "fastino/GLiNER2.5-Decide",
+    "I was charged twice and need a refund.",
+    questions=[{"type": "predicate", "name": "refund", "instructions": "Is the customer asking for a refund?"}],
+)
+print(result["answers"][0]["probability"])
+```
+
+A model whose questions are fixed by its weights answers its own labels. It
+takes many texts in one request, and `questions` may be omitted to ask every
+label:
+
+```python
+batch = client.decisions(
+    "acme/policy-classifier",
+    inputs=[{"input": "Buy cheap watches now!"}, {"input": "See you at noon."}],
+    questions=[{"type": "predicate", "name": "spam"}],
+    lora_adapter="policy-v2",  # optional: a LoRA the model declares
+)
+for entry in batch["results"]:
+    if "error" in entry:
+        print(entry["error"]["code"])  # e.g. INPUT_TOO_LONG; the other inputs are still answered
+    else:
+        print(entry["answers"][0])
+```
+
+`batch["version"]` names the weights that answered, when the model has a
+versioned scoring config. Scoring is idempotent, so capacity, model-loading
+and LoRA-loading replies are retried as for `extract`. A reply that mixes two
+versions during a rollout raises `ServerError` with code
+`MODEL_VERSION_CONFLICT`; send the request again.
+
 ## Generation prompts and guard verdicts
 
 `generate` and `stream_generate` treat text-only prompts as raw continuation

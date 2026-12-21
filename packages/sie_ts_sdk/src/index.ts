@@ -229,6 +229,25 @@ export {
 
 // Client-side scoring (MaxSim for ColBERT-style models)
 export { maxsim, maxsimDocuments, maxsimBatch } from "./scoring.js";
+export type {
+  ChoiceAnswer,
+  ChoiceQuestion,
+  DecisionAnswer,
+  DecisionBatchRequest,
+  DecisionBatchResult,
+  DecisionInput,
+  DecisionInputResult,
+  DecisionOptions,
+  DecisionQuestion,
+  DecisionRequest,
+  DecisionResult,
+  NotApplicableAnswer,
+  PredicateAnswer,
+  PredicateQuestion,
+  RefusalAnswer,
+  ScoreAnswer,
+  ScoreQuestion,
+} from "./decisions.js";
 export { choiceConfidence, scoreConfidence, MAX_SCORE_LEVELS } from "./systemone.js";
 export type {
   SystemOneOptions,

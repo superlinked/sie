@@ -689,6 +689,152 @@ class SystemOneResult(TypedDict):
     usage: SystemOneUsage
 
 
+class DecisionChoice(TypedDict):
+    """One option of a ``choice`` question; ``description`` is read by the model."""
+
+    value: bool | str
+    description: NotRequired[str]
+
+
+class DecisionLevel(TypedDict):
+    """One level of a ``score`` question, lowest first."""
+
+    label: str
+    description: NotRequired[str]
+
+
+class PredicateQuestion(TypedDict):
+    """A yes or no question.
+
+    A fixed-question model answers its own labels: ``name`` is one of them and
+    ``instructions`` may be omitted. Any other model needs ``instructions``.
+    """
+
+    type: Literal["predicate"]
+    name: NotRequired[str]
+    instructions: NotRequired[str]
+
+
+class ChoiceQuestion(TypedDict):
+    """A question answered by exactly one of ``choices``."""
+
+    type: Literal["choice"]
+    name: NotRequired[str]
+    instructions: str
+    choices: Sequence[DecisionChoice]
+
+
+class ScoreQuestion(TypedDict):
+    """A question answered on an ordinal scale of ``levels``."""
+
+    type: Literal["score"]
+    name: NotRequired[str]
+    instructions: str
+    levels: Sequence[DecisionLevel]
+
+
+DecisionQuestion = PredicateQuestion | ChoiceQuestion | ScoreQuestion
+
+
+class DecisionInput(TypedDict):
+    """One entry of ``inputs``: a text and, for a model that defines segments, its kind."""
+
+    input: str
+    segment: NotRequired[str]
+
+
+class PredicateAnswer(TypedDict):
+    """``probability`` is the probability of yes. ``name`` echoes the question's name."""
+
+    type: Literal["predicate"]
+    name: str | None
+    probability: float
+
+
+class DecisionChoiceProbability(TypedDict):
+    value: bool | str
+    probability: float
+
+
+class ChoiceAnswer(TypedDict):
+    type: Literal["choice"]
+    name: str | None
+    choice: bool | str
+    probabilities: list[DecisionChoiceProbability]
+    confidence: float
+
+
+class DecisionLevelProbability(TypedDict):
+    value: int
+    label: str
+    probability: float
+
+
+class ScoreAnswer(TypedDict):
+    """``score`` is the expected level index."""
+
+    type: Literal["score"]
+    name: str | None
+    score: float
+    probabilities: list[DecisionLevelProbability]
+    confidence: float
+
+
+class RefusalAnswer(TypedDict):
+    """The model declined to answer this question."""
+
+    type: Literal["refusal"]
+    name: str | None
+
+
+class NotApplicableAnswer(TypedDict):
+    """The label does not apply to the input's segment."""
+
+    type: Literal["not_applicable"]
+    name: str | None
+
+
+DecisionAnswer = PredicateAnswer | ChoiceAnswer | ScoreAnswer | RefusalAnswer | NotApplicableAnswer
+
+
+class DecisionResult(TypedDict):
+    """Answers to one ``input``, in question order.
+
+    ``version`` identifies the weights and is present only for a model with a
+    versioned scoring config.
+    """
+
+    model: str
+    version: NotRequired[str]
+    answers: list[DecisionAnswer]
+    usage: ResponseUsage
+    request: NotRequired[RequestMetadata]
+
+
+class DecisionInputError(TypedDict):
+    """Why the model could not read one of ``inputs``, for example ``INPUT_TOO_LONG``."""
+
+    message: str
+    code: str
+
+
+class DecisionInputResult(TypedDict, total=False):
+    """The outcome of one of ``inputs``: either ``answers`` or ``error``."""
+
+    answers: list[DecisionAnswer]
+    error: DecisionInputError
+
+
+class DecisionBatchResult(TypedDict):
+    """One entry per input, in input order, all answered by one ``version``."""
+
+    model: str
+    version: NotRequired[str]
+    results: list[DecisionInputResult]
+    usage: ResponseUsage
+    request: NotRequired[RequestMetadata]
+
+
 # Streaming generation result. Streaming happens inside the gateway/worker;
 # the SDK surfaces the aggregated outcome plus SIE-native timing metadata
 # (TTFT, TPOT, attempt_id). Future SDK additions may surface chunks as an
