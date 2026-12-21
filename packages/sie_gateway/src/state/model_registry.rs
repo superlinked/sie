@@ -1835,17 +1835,16 @@ impl ModelRegistry {
     /// Models are left exactly as they were — only their derived bundle
     /// associations are rebuilt against the new bundle set.
     ///
-    /// Used by `state::config_bootstrap` to apply bundles fetched from
-    /// `sie-config`'s `GET /v1/configs/bundles` endpoint at startup, so the
-    /// gateway no longer needs a filesystem seed of its own. Calling this with
-    /// an empty `bundles` list is valid and clears the registry's bundle map
-    /// (every subsequent `add_model_config` will then reject every adapter as
-    /// unknown — that's the correct behavior when `sie-config` is unreachable
-    /// and we have no seed).
+    /// Calling this with an empty `bundles` list is valid and clears the
+    /// registry's bundle map (every subsequent `add_model_config` will then
+    /// reject every adapter as unknown — that's the correct behavior when
+    /// `sie-config` is unreachable and we have no seed).
     ///
-    /// The bootstrap now installs bundles and models together through
-    /// [`Self::replace_authoritative_surface`], and this standalone path is
-    /// kept for the library's downstream consumers.
+    /// The bootstrap does not use this. It installs the bundles, models,
+    /// aliases and adapter surfaces of one export together through
+    /// [`Self::replace_authoritative_surface_if_current`], which also checks
+    /// that the registry has not changed since the export was requested. This
+    /// standalone path is kept for the library's downstream consumers.
     pub fn install_bundles(&self, bundles: Vec<BundleInfo>) {
         let _write = self
             .write_lock
