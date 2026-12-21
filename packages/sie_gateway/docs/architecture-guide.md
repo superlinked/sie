@@ -224,8 +224,9 @@ refused LoRA. It gets one request-wide `400` with the worker's message, without
 `param` and without `X-SIE-Error-Code`. The worker ran the other inputs
 and produced no result for this one, so the failure is not marked
 `GatewayOwnedFault`. When every input fails with `INVALID_INPUT`, the request
-gets one request-wide `400` without `param`. A native route answers any
-`INVALID_INPUT` failure that way. `/v1/embeddings` and
+gets one request-wide `400` without `param`. A native route answers that way
+whenever all of its failed items carry `INVALID_INPUT`, even if others
+succeeded. `/v1/embeddings` and
 `/v1/audio/transcriptions` (where the input is `file`) answer a failed input
 the same way.
 
