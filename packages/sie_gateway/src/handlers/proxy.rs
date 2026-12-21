@@ -3328,6 +3328,8 @@ pub(crate) async fn proxy_request(
 ) -> Response {
     #[cfg(test)]
     super::test_support::record_inner_request(req.headers());
+    #[cfg(test)]
+    super::test_support::record_entered_request(&req);
     // SDK version skew detection
     check_sdk_version(req.headers());
     if let Some(response) = invalid_remote_header_response(endpoint, req.headers()) {

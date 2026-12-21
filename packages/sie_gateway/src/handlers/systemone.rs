@@ -782,6 +782,8 @@ pub(crate) async fn dispatch_extract(
     )
 )]
 pub async fn proxy_systemone(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    #[cfg(test)]
+    super::test_support::record_entered_request(&req);
     check_sdk_version(req.headers());
     let headers = req.headers().clone();
     let (parts, body) = req.into_parts();

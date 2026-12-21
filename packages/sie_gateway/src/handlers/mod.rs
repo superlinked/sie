@@ -13,6 +13,8 @@ pub mod moderations;
 mod parse_error_echo_tests;
 pub mod pools;
 pub mod proxy;
+#[cfg(test)]
+mod reentry_tests;
 pub mod responses;
 pub mod serving_disclosure;
 pub mod speech;
