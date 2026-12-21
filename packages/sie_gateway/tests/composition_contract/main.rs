@@ -11,6 +11,9 @@
 //! - each struct a composition builds field by field is taken apart and
 //!   rebuilt with every field and no `..`, so a new field fails to compile.
 //!
+//! `constructors` builds the types that have a constructor or a `Default` the
+//! way a composition should, so that a new field does not break it.
+//!
 //! `composition` names the same items through `sie_gateway::composition`, the
 //! supported surface. The other submodules name them by the internal paths
 //! that define them.
@@ -21,6 +24,7 @@
 
 mod composition;
 mod config;
+mod constructors;
 mod handlers;
 mod http_error;
 mod middleware;

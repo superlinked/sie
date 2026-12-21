@@ -705,6 +705,11 @@ own routes and layers around the core.
   surface for compositions. It re-exports each item from the module that
   defines it, in one submodule per area: `config`, `handlers`, `http_error`,
   `middleware`, `observability`, `queue`, `server`, `state` and `types`.
+- **Build types from their constructor.** Use `new` or `Default`, and struct
+  update syntax for the other fields, so a new field does not break the
+  composition. `new` takes the fields that have no safe default. A struct with
+  neither, such as `GovernedGenerationRoute` or `UpstreamTokenUsage`, is built
+  with every field named, so a new field fails to compile until it is set.
 - **It may change between minor releases,** with a changelog entry.
 - **Every other path of the crate is internal** and may change in any release.
 - **The contract is compiled.** `tests/composition_contract/` uses the module

@@ -13,6 +13,11 @@
 //! It only re-exports: each item is defined and documented in the module it
 //! comes from. The submodules follow the areas of the crate. To support
 //! another item, add it here and to `tests/composition_contract/composition.rs`.
+//!
+//! Build a type that has a constructor or a `Default` from that, with struct
+//! update syntax for the other fields, so that a new field does not break the
+//! composition. A struct with neither is built with every field named, so
+//! that a new field fails to compile until the composition sets it.
 
 /// The gateway configuration and its parsing helpers.
 pub mod config {

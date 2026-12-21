@@ -54,6 +54,31 @@ pub struct PoolSpec {
     pub pinned_models: Vec<String>,
 }
 
+impl PoolSpec {
+    /// A pool that names no machine profile and no cap, keeps no worker warm,
+    /// pins no model and takes the gateway's default lease. A caller sets
+    /// these with struct update syntax.
+    ///
+    /// `queue_pool` has no default here because work goes to that queue, and
+    /// `bundle` has none because `None` admits workers of every bundle.
+    pub fn new(
+        name: impl Into<String>,
+        queue_pool: impl Into<String>,
+        bundle: Option<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            queue_pool: queue_pool.into(),
+            bundle,
+            gpus: HashMap::new(),
+            gpu_caps: HashMap::new(),
+            ttl_seconds: None,
+            minimum_worker_count: 0,
+            pinned_models: Vec::new(),
+        }
+    }
+}
+
 pub fn default_queue_pool() -> String {
     "default".to_string()
 }
