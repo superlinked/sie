@@ -164,6 +164,42 @@ def test_undeclared_or_malformed_selection_never_starts_loading(local_lora, kind
     assert not calls
 
 
+_UNDECLARED = {
+    "code": "invalid_request",
+    "message": "The selected profile does not declare this LoRA adapter",
+    "param": "lora_adapter",
+}
+
+
+@pytest.mark.parametrize(
+    ("fields", "answer"),
+    [
+        pytest.param({}, "base", id="absent"),
+        pytest.param({"lora_adapter": None}, "base", id="null"),
+        pytest.param({"lora_adapter": "support"}, "support", id="valid"),
+        pytest.param({"lora_adapter": ""}, _UNDECLARED, id="empty"),
+        pytest.param({"lora_adapter": 7}, _UNDECLARED, id="number"),
+        pytest.param({"lora_adapter": False}, _UNDECLARED, id="boolean"),
+        pytest.param({"lora_adapter": ["support"]}, _UNDECLARED, id="array"),
+        pytest.param({"lora_adapter": {"name": "support"}}, _UNDECLARED, id="object"),
+    ],
+)
+def test_native_generation_answers_each_lora_adapter_value(local_lora, fields, answer):
+    client, registry, adapter, _ = local_lora
+    registry.ensure_lora_loaded_async.return_value = (True, False)
+    adapter._lora._loaded.add("org/a")
+    url, body = request_for("native")
+
+    response = client.post(url, json={**body, **fields})
+
+    if isinstance(answer, str):
+        assert response.status_code == 200, response.text
+        assert response.json()["text"] == answer
+    else:
+        assert response.status_code == 400, response.text
+        assert response.json()["detail"] == answer
+
+
 @pytest.mark.parametrize("kind", ["native", "chat"])
 def test_explicit_null_keeps_base_without_lora_loading(local_lora, kind):
     client, registry, _, calls = local_lora
