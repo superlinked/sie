@@ -80,25 +80,27 @@ pub mod observability {
 /// payload store.
 pub mod queue {
     pub use crate::queue::dispatch::{
-        ChunkEnvelope, DispatchBackpressure, DispatchDurability, DispatchError,
-        DispatchInvalidInput, DispatchPayloadTooLarge, PendingDispatchKind,
-        PendingGenerationSnapshot, PublishTarget, StreamOutcome, WorkDispatcher, WorkParams,
-        WorkResult,
+        DispatchBackpressure, DispatchDurability, DispatchError, DispatchInvalidInput,
+        DispatchPayloadTooLarge, PendingDispatchKind, WorkDispatcher,
     };
     pub use crate::queue::identity::canonical_work_item_id;
     pub use crate::queue::lane_admission::LaneKey;
     pub use crate::queue::payload_store::{create_payload_store, LocalPayloadStore, PayloadStore};
     pub use crate::queue::publisher::{
         ChatImage, ChatMessage, GenerateInput, GenerateParams, GrammarSpec, PendingGenerationGroup,
-        UnitCounts,
+        PendingGenerationSnapshot, PublishTarget, UnitCounts, WorkParams, WorkResult,
     };
     pub use crate::queue::streaming::{
-        CandidateData, ChunkApplied, ChunkError, StreamCollector, StreamOutcomeOrigin,
-        UpstreamTokenUsage, UsageBlock,
+        CandidateData, ChunkApplied, ChunkEnvelope, ChunkError, StreamCollector, StreamOutcome,
+        StreamOutcomeOrigin, UpstreamTokenUsage, UsageBlock,
     };
 }
 
 /// The router, its state and the policies a composition implements.
+///
+/// [`AppState`]'s `lane_backlog_source` field is not an extension point: a
+/// composition leaves it as the constructor sets it, so the backlog types are
+/// not exported.
 pub mod server {
     pub use crate::server::{
         create_router_core, spawn_keda_capacity_reconciler, AppState, AuditPlacement,
