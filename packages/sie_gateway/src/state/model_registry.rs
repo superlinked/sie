@@ -73,7 +73,6 @@ pub enum ResolveError {
 /// come from the same `ArcSwap` generation.  In particular, a config reload
 /// must never pair revision A with bundle hash B or dense dimension C.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // consumed by the managed gateway wrapper, not the standalone binary
 pub struct ModelExecutionEvidence {
     /// Canonical base model used by rate-book identity.
     pub model: String,
@@ -93,7 +92,6 @@ pub struct ModelExecutionEvidence {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // consumed by the managed gateway wrapper, not the standalone binary
 pub enum ModelExecutionEvidenceError {
     ModelUnavailable,
     BundleUnavailable,
@@ -233,13 +231,6 @@ pub struct AuthoritativeHashes {
     pub adapter_surfaces: String,
 }
 
-/// Opaque handle to one immutable [`ModelRegistry`] snapshot generation.
-///
-/// Derived-state publishers can compute every value from this handle, perform
-/// asynchronous work, then publish through
-/// [`ModelRegistry::with_current_generation`]. Holding the `Arc` also prevents
-/// pointer reuse, so the identity check is ABA-safe.
-#[allow(dead_code)] // consumed by the managed gateway wrapper, not the standalone binary
 /// Floor on how much of the served surface an authoritative snapshot may
 /// remove in one apply, as a fraction of what is currently served. `0`
 /// disables the guard, which is the escape hatch for a deliberate bulk
@@ -264,13 +255,18 @@ fn min_retained_ratio() -> f64 {
 /// authoritative export produces them.
 type AuthoritativeModels = (HashMap<String, ModelEntry>, HashMap<String, String>);
 
+/// Opaque handle to one immutable [`ModelRegistry`] snapshot generation.
+///
+/// Derived-state publishers can compute every value from this handle, perform
+/// asynchronous work, then publish through
+/// [`ModelRegistry::with_current_generation`]. Holding the `Arc` also prevents
+/// pointer reuse, so the identity check is ABA-safe.
 pub struct ModelRegistryGeneration {
     snapshot: Arc<RegistrySnapshot>,
 }
 
 impl ModelRegistryGeneration {
     /// Compute a pool-scoped bundle hash from this captured generation.
-    #[allow(dead_code)] // consumed by the managed gateway wrapper
     pub fn compute_bundle_config_hash_for_pool(&self, bundle_id: &str, pool_name: &str) -> String {
         ModelRegistry::bundle_config_hash_for_pool(&self.snapshot, bundle_id, pool_name)
     }
@@ -369,7 +365,6 @@ impl ModelRegistry {
     }
 
     /// Capture one immutable snapshot generation for coherent derived reads.
-    #[allow(dead_code)] // consumed by the managed gateway wrapper
     pub fn capture_generation(&self) -> ModelRegistryGeneration {
         ModelRegistryGeneration {
             snapshot: self.snapshot.load_full(),
@@ -381,7 +376,6 @@ impl ModelRegistry {
     /// The registry write lock remains held through the closure, making the
     /// identity check and publication one linearized operation. The closure
     /// must stay synchronous and must not call a registry mutator.
-    #[allow(dead_code)] // consumed by the managed gateway wrapper
     pub fn with_current_generation<T>(
         &self,
         generation: &ModelRegistryGeneration,
@@ -1848,12 +1842,10 @@ impl ModelRegistry {
     /// (every subsequent `add_model_config` will then reject every adapter as
     /// unknown — that's the correct behavior when `sie-config` is unreachable
     /// and we have no seed).
-    /// `dead_code`-allowed because the `sie-gateway` BINARY compiles this
-    /// module tree independently of the library (see the note in `lib.rs`):
-    /// the bootstrap now installs bundles and models together through
+    ///
+    /// The bootstrap now installs bundles and models together through
     /// [`Self::replace_authoritative_surface`], and this standalone path is
     /// kept for the library's downstream consumers.
-    #[allow(dead_code)]
     pub fn install_bundles(&self, bundles: Vec<BundleInfo>) {
         let _write = self
             .write_lock
@@ -2211,7 +2203,6 @@ impl ModelRegistry {
 
     /// Look up pre-computed bundle config hash (O(1) HashMap get).
     /// Hash is computed during reload() and add_model_config(), not per-request.
-    #[allow(dead_code)]
     pub fn compute_bundle_config_hash(&self, bundle_id: &str) -> String {
         let snap = self.snapshot.load();
         snap.bundle_config_hashes
@@ -2298,7 +2289,6 @@ impl ModelRegistry {
     /// output-affecting value is absent.  A durable connector checkpoint may
     /// only name a model whose weights, route config, and dense shape are all
     /// immutable and known before source admission.
-    #[allow(dead_code)] // consumed by the managed gateway wrapper, not the standalone binary
     pub fn resolve_execution_evidence(
         &self,
         model: &str,
@@ -2689,9 +2679,8 @@ impl ModelRegistry {
             })
     }
 
-    /// `dead_code`-allowed for the same reason as [`Self::install_bundles`]:
-    /// the binary applies deltas through [`Self::add_model_config_with_surfaces`].
-    #[allow(dead_code)]
+    /// Kept for the library's downstream consumers. The binary applies deltas
+    /// through [`Self::add_model_config_with_surfaces`].
     pub fn add_model_config(&self, config: ModelConfig) -> Result<AddModelConfigOutcome, String> {
         self.add_model_config_inner(config, None, false)
     }
@@ -2760,9 +2749,8 @@ impl ModelRegistry {
         ))
     }
 
-    /// `dead_code`-allowed for the same reason as [`Self::install_bundles`]:
-    /// the binary no longer calls it, the downstream composition crate does.
-    #[allow(dead_code)]
+    /// Kept for the library's downstream consumers. The binary no longer calls
+    /// it.
     pub fn replace_model_configs_authoritative(
         &self,
         configs: Vec<ModelConfig>,
@@ -2784,7 +2772,6 @@ impl ModelRegistry {
     /// retention on the combined result, means a bundle change that only
     /// makes sense together with its model change can never be half-applied
     /// or refused on the strength of the half already installed.
-    #[allow(dead_code)]
     pub fn replace_authoritative_surface(
         &self,
         bundles: Vec<BundleInfo>,

@@ -71,9 +71,7 @@ pub(crate) fn server_originated(msg: &async_nats::Message) -> Option<&'static st
 /// behind `SIE_NATS_CONFIG_TRUST_ANY_PRODUCER=true`).
 ///
 /// Used only by `NatsManager::new` (a test convenience); the release
-/// binary constructs the manager with a config-driven list. Annotated
-/// `allow(dead_code)` outside `cfg(test)` so strict clippy passes.
-#[cfg_attr(not(test), allow(dead_code))]
+/// binary constructs the manager with a config-driven list.
 pub const DEFAULT_TRUSTED_PRODUCERS: &[&str] = &["sie-config"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,7 +120,6 @@ impl NatsManager {
     /// Construct a manager with the default trusted-producer allowlist.
     /// Test convenience; the release binary uses
     /// `new_with_trusted_producers` with the operator-driven list.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(
         gateway_id: String,
         nats_url: String,

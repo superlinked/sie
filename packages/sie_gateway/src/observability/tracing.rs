@@ -133,10 +133,6 @@ pub fn metrics_exporter_enabled() -> bool {
 /// builds retain the normal OTLP-only initialization path.
 #[cfg(feature = "telemetry-benchmarks")]
 #[doc(hidden)]
-// Consumed only through the lib target (cloud-gateway benchmarks). The bin
-// target compiles the same module tree, where workspace feature unification
-// can switch the feature on with no in-crate caller — dead code there only.
-#[allow(dead_code)]
 pub fn install_metrics_benchmark_provider() {
     assert!(
         METER_PROVIDER.get().is_none(),
