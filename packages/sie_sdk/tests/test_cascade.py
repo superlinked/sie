@@ -178,3 +178,10 @@ def test_no_inputs_make_no_calls(run: Any) -> None:
 def test_a_malformed_question_is_refused_before_any_call(run: Any, questions: Any, match: str) -> None:
     with pytest.raises(ValueError, match=match):
         run({"text": [0.5]}, questions=questions)
+
+
+@pytest.mark.parametrize("max_concurrency", [0, -1])
+def test_no_concurrency_is_refused_before_any_call(run: Any, max_concurrency: int) -> None:
+    # The client has no scores, so a call would fail with KeyError.
+    with pytest.raises(ValueError, match="max_concurrency"):
+        run({}, inputs=[{"input": "text"}], max_concurrency=max_concurrency)

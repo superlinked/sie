@@ -89,7 +89,11 @@ class CascadeResult(TypedDict):
 class _Cascade:
     """Which calls to make and what their answers mean; makes no request itself."""
 
-    def __init__(self, inputs: Sequence[DecisionInput], questions: Mapping[str, CascadeQuestion]) -> None:
+    def __init__(
+        self, inputs: Sequence[DecisionInput], questions: Mapping[str, CascadeQuestion], max_concurrency: int
+    ) -> None:
+        if max_concurrency < 1:
+            raise ValueError("max_concurrency must be at least 1")
         if not questions:
             raise ValueError("questions must name at least one question of the first model")
         for name, question in questions.items():
@@ -197,11 +201,11 @@ def cascade_decisions(
         **options: Passed to every call, for example ``gpu`` or ``provision_timeout_s``.
 
     Raises:
-        ValueError: A band or question is malformed. Nothing was sent.
+        ValueError: A band or question is malformed, or ``max_concurrency`` is below 1. Nothing was sent.
         SIEError: A call failed for a reason other than its input being too long, as for
             :meth:`SIEClient.decisions`. No partial result is returned.
     """
-    cascade = _Cascade(inputs, questions)
+    cascade = _Cascade(inputs, questions, max_concurrency)
     for positions in cascade.chunks:
         reply = client.decisions(
             first_model,
@@ -251,7 +255,7 @@ async def cascade_decisions_async(
     **options: Any,
 ) -> CascadeResult:
     """:func:`cascade_decisions` with an async client."""
-    cascade = _Cascade(inputs, questions)
+    cascade = _Cascade(inputs, questions, max_concurrency)
     for positions in cascade.chunks:
         reply = await client.decisions(
             first_model,
