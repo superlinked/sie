@@ -10,9 +10,9 @@
 
 use std::sync::Arc;
 
-use axum::body::{to_bytes, Body};
+use axum::body::to_bytes;
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::Engine as _;
@@ -27,10 +27,11 @@ use crate::server::AppState;
 use super::model_suggestions::shown_model;
 use super::proxy::{
     invalid_remote_header_response, is_valid_compat_model_id, proxy_request,
-    translate_inner_compat_error_with_param, CompatibilityRoute,
+    translate_inner_compat_error_with_param,
 };
-use super::reentry::{copy_inner_headers, copy_native_response_headers};
-use super::serving_disclosure::{DeferredFallbackFinish, FallbackAttempt};
+use super::reentry::{
+    copy_native_response_headers, defer_fallback_finish, InnerRequest, InnerRoute,
+};
 
 /// Ingress bound for the JSON speech request.
 pub const MAX_SPEECH_REQUEST_BYTES: usize = 64 * 1024;
@@ -516,34 +517,16 @@ pub async fn proxy_openai_speech(State(state): State<Arc<AppState>>, req: Reques
             return SpeechError::invalid(Some("model"), "invalid model id for path").into_response()
         }
     };
-    let mut builder = Request::builder()
-        .method(Method::POST)
-        .uri(uri)
-        .version(parts.version);
-    for (name, value) in copy_inner_headers(&parts.headers, INNER_CONTENT_TYPE).iter() {
-        builder = builder.header(name, value);
+    let mut inner_request = InnerRequest {
+        route: InnerRoute::Native,
+        uri,
+        content_type: INNER_CONTENT_TYPE,
+        caller_headers: &parts.headers,
+        version: parts.version,
+        extensions: parts.extensions,
     }
-    let mut inner_request = match builder.body(Body::from(body)) {
-        Ok(request) => request,
-        Err(_) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(embeddings_error(
-                    err_code::INTERNAL_ERROR,
-                    None,
-                    "failed to build native extract request",
-                )),
-            )
-                .into_response();
-        }
-    };
-    *inner_request.extensions_mut() = parts.extensions;
-
-    let fallback = FallbackAttempt::install(&mut inner_request);
-    inner_request
-        .extensions_mut()
-        .insert(DeferredFallbackFinish);
-    inner_request.extensions_mut().insert(CompatibilityRoute);
+    .build(body);
+    let fallback = defer_fallback_finish(&mut inner_request);
     let native_response = proxy_request(State(state), inner_request, "extract").await;
     let native_headers = native_response.headers().clone();
     let mut response = async {
@@ -623,11 +606,13 @@ fn speech_fault(stage: &'static str, message: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handlers::reentry::copy_inner_headers;
     use crate::handlers::test_support::{
         add_reentry_headers, assert_inner_request_headers, with_inner_requests, Caller, CallerOnly,
         TestGateway, LOCAL_LANE,
     };
-    use axum::http::{HeaderMap, HeaderValue};
+    use axum::body::Body;
+    use axum::http::{HeaderMap, HeaderValue, Method};
 
     /// A local text-to-speech model on the native extract primitive.
     const SPEECH_MODEL: &str = "\
