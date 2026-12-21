@@ -32,10 +32,10 @@ Model YAML (``adapter_options.loadtime``): ``prompt_template``, ``labels``, ``no
   loaded. The load fails if one of them cannot be loaded. Unset, every adapter loads on its first request.
 
 Values refitted on every retrain live with the weights, in a ``decision_config.json`` as on the SGLang lane (``version``,
-``calibration``, ``segments``; see ``label_scoring``). It describes only the weights of its own directory: the base
+``scoring``, ``calibration``, ``segments``; see ``label_scoring``). It describes only the weights of its own directory: the base
 checkpoint's applies to rows without a LoRA, and an adapter's, fetched with its weights and published with its slot, to
 that adapter's rows. An adapter without one inherits nothing from the base checkpoint: its answers have no ``version``,
-it has no segments, and the model YAML's calibration applies, if any.
+it has no segments, and the model YAML's scoring and calibration apply.
 """
 
 from __future__ import annotations
@@ -63,6 +63,7 @@ from sie_server.adapters.decision.classification import classifications
 from sie_server.adapters.decision.label_scoring import (
     SCORING_CONFIG,
     ScoringConfig,
+    check_scoring,
     input_error_answer,
     item_segment,
     minimum_segment_labels,
@@ -178,18 +179,14 @@ class LabelConfig:
             raise ValueError("prompt_template must contain exactly one {text} slot")
         if not isinstance(labels, Mapping) or not 1 <= len(labels) <= MAX_LABELS:
             raise ValueError(f"labels must map 1 to {MAX_LABELS} question names to label tokens")
-        if scoring not in ("softmax", "sigmoid"):
-            raise ValueError("scoring must be softmax or sigmoid")
-        if scoring == "sigmoid" and none_label is None:
-            raise ValueError("sigmoid scoring compares each label with none_label, which is required")
-        if scoring == "softmax" and len(labels) + (none_label is not None) < 2:
-            raise ValueError("softmax scoring needs at least two label tokens, none_label included")
+        has_none = none_label is not None
+        check_scoring(scoring, label_tokens=len(labels) + has_none, has_none=has_none)
         self.calibration = Calibration(tuple(labels), dict(calibration or {}))
         self.has_calibration = calibration is not None
         self.prompt_template, self.scoring = prompt_template, scoring
         self.names = tuple(labels)
         self.tokens = (*labels.values(), *(() if none_label is None else (none_label,)))
-        self.has_none = none_label is not None
+        self.has_none = has_none
 
     def token_ids(self, tokenizer: Any) -> tuple[int, ...]:
         """Each label is one token right after the rendered prompt (or given as its token id)."""
@@ -213,7 +210,11 @@ class LabelConfig:
         return tuple(ids)
 
     def probabilities(
-        self, logits: torch.Tensor, inactive: torch.Tensor | None = None, calibration: Calibration | None = None
+        self,
+        logits: torch.Tensor,
+        inactive: torch.Tensor | None = None,
+        calibration: Calibration | None = None,
+        scoring: str | None = None,
     ) -> torch.Tensor:
         """``[rows, len(names)]`` label probabilities from ``[rows, len(tokens)]`` label logits.
 
@@ -221,14 +222,14 @@ class LabelConfig:
         and its label has probability 0. Unless ``inactive`` is given, each row needs a finite logit: ``none_label``'s
         with sigmoid scoring. With ``inactive``, each row is an exclusive choice among the other tokens: once each
         label is calibrated, the scores and ``none_label``'s probability are rescaled to sum to one. ``calibration``
-        is the rows' own, the model YAML's by default.
+        and ``scoring`` are the rows' own, the model YAML's by default.
         """
         calibration = self.calibration if calibration is None else calibration
         logits = logits.float()
         if inactive is not None:
             logits = logits.masked_fill(inactive.to(logits.device), float("-inf"))
         count = len(self.names)
-        if self.scoring == "sigmoid":
+        if (scoring or self.scoring) == "sigmoid":
             margin = logits[:, :count] - logits[:, -1:]
         else:
             margin = logits[:, :count] - _logsumexp_of_others(logits)[:, :count]
@@ -269,13 +270,15 @@ class _Scoring:
     """
 
     def __init__(self, labels: LabelConfig, config: ScoringConfig | None = None) -> None:
-        self.calibration = labels.calibration
+        self.calibration, self.mode = labels.calibration, labels.scoring
         self.version: str | None = None
         self.segments: dict[str, int] | None = None
         self.outside: torch.Tensor | None = None
         if config is None:
             return
         self.version = config.version
+        if config.scoring is not None:
+            self.mode = config.scoring
         if config.calibration is not None:
             self.calibration = Calibration(
                 labels.names,
@@ -789,7 +792,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
     ) -> tuple[Question, ...]:
         """Classification labels name the model's own labels: one predicate each, at its position.
 
-        With ``multi_label`` false and softmax scoring, the labels are an exclusive choice: see ``_unrequested``.
+        With ``multi_label`` false, the labels are an exclusive choice: see ``_unrequested``.
         """
         if labels is None:
             return super()._extract_questions(labels, output_schema, instruction, options)
@@ -802,8 +805,6 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             multi_label = rest.pop("multi_label", True)
             if not isinstance(multi_label, bool):
                 raise InvalidInputError("multi_label must be a boolean")
-            if multi_label is False and len(labels) > 1 and self._config.scoring == "sigmoid":
-                raise InvalidInputError("Sigmoid scoring scores each label on its own; it has no exclusive choice")
             if "hypothesis_template" in rest:
                 raise InvalidInputError("This model scores its own labels and reads no hypothesis_template")
         named = {str(index): {"type": "noul", "name": label} for index, label in enumerate(labels)}
@@ -820,10 +821,12 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         Classification with ``multi_label`` false and more than one label scores the requested labels that ``slot``'s
         adapter scores against each other and ``none_label`` only, so their probabilities and ``none_label``'s sum to
         one. Without ``none_label``, at least one requested label must be one the adapter scores; with segments, that
-        depends on the item: see ``_unscored_segments``.
+        depends on the item: see ``_unscored_segments``. Sigmoid scoring has no exclusive choice.
         """
         if labels is None or len(labels) < 2 or not isinstance(options, dict) or options.get("multi_label", True):
             return None
+        if scoring.mode == "sigmoid":
+            raise InvalidInputError("Sigmoid scoring scores each label on its own; it has no exclusive choice")
         requested = set(labels)
         inactive = torch.tensor(
             [name not in requested for name in self._config.names] + [False] * self._config.has_none, dtype=torch.bool
@@ -1022,7 +1025,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
                 outside = scoring.outside[torch.tensor(call.segments)]
                 if not self._config.has_none:
                     logits = logits.float().cpu().masked_fill(outside, float("-inf"))
-            probabilities = self._config.probabilities(logits, call.inactive, scoring.calibration)
+            probabilities = self._config.probabilities(logits, call.inactive, scoring.calibration, scoring.mode)
             if not bool(torch.isfinite(probabilities).all()):
                 raise ValueError("Decision model returned an invalid probability distribution")
             columns = [self._config.names.index(question.source["name"]) for question in call.questions]

@@ -434,6 +434,7 @@ def test_warmup_sends_only_rows_the_profile_accepts(checkpoint, monkeypatch):
         ({"version": 'say "hi"'}, "version id"),
         ({"version": "v\u00e9"}, "version id"),
         ({"threshold": 0.5}, "accepts only"),
+        ({"scoring": "argmax"}, "softmax or sigmoid"),
         ({"segments": {"chat": ["fraud"]}}, "segment 'chat'"),
         ({"segments": {"chat": []}}, "segment 'chat'"),
         ({"segments": {"c" * 129: ["spam", "harassment"]}}, "1 to 128 characters"),
@@ -625,6 +626,20 @@ def test_classification_labels_score_the_named_labels_at_their_positions(checkpo
     assert adapter.extract(item, labels=["spam"], options={"multi_label": False}).classifications
     with pytest.raises(InvalidInputError, match="Unknown question name"):
         adapter.extract(item, labels=["weather"])
+
+
+def test_the_checkpoints_scoring_mode_replaces_the_profiles_until_a_reload_without_one(scored, checkpoint, monkeypatch):
+    config = {"format_id": "label-token-scoring-v1", "version": "v1", "scoring": "sigmoid"}
+    (scored.path / "decision_config.json").write_text(json.dumps(config))
+    adapter, _ = loaded(scored, monkeypatch, none_label=" NONE")
+    schema = {"q": {"type": "noul", "name": "spam"}}
+    _, logits = label_logits(checkpoint, "hello", [*LABELS.values(), " NONE"])
+
+    from_file = adapter.extract([Item(text="hello")], output_schema=schema).data[0]["q"]["noul"]
+    assert from_file == pytest.approx(torch.sigmoid(logits[0] - logits[-1]).item(), abs=1e-12)
+    adapter._configure(checkpoint.path)
+    from_profile = adapter.extract([Item(text="hello")], output_schema=schema).data[0]["q"]["noul"]
+    assert from_profile == pytest.approx(torch.softmax(logits, -1)[0].item(), abs=1e-12)
 
 
 def test_a_reload_without_a_scoring_config_drops_the_previous_one(scored, checkpoint, monkeypatch):

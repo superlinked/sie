@@ -1,7 +1,8 @@
 """The scoring config of label-token weights, shared by the SGLang and the in-process label-token adapters.
 
 Values refitted on every retrain live with the weights, in their directory's ``decision_config.json``
-(``format_id: label-token-scoring-v1``): the ``version`` id, the per-label ``calibration`` and the ``segments``.
+(``format_id: label-token-scoring-v1``): the ``version`` id, the ``scoring`` mode, the per-label ``calibration`` and the
+``segments``.
 """
 
 from __future__ import annotations
@@ -25,17 +26,21 @@ MAX_SEGMENT_CHARS = 128
 MAX_REFUSAL_BYTES = 160
 SCORING_CONFIG = "decision_config.json"
 SCORING_FORMAT = "label-token-scoring-v1"
+SCORING_MODES = ("softmax", "sigmoid")
 _VERSION = re.compile(r"[ -!#-\[\]-~]{1,128}")
 _LISTED_SEGMENTS = 8
 
 
 @dataclass(frozen=True)
 class ScoringConfig:
-    """A ``decision_config.json``; ``calibration`` is None when the file has none and the model YAML's applies."""
+    """A ``decision_config.json``; ``calibration`` or ``scoring`` is None when the file has none and the model YAML's
+    applies.
+    """
 
     version: str
     calibration: dict[str, tuple[float, float]] | None
     segments: dict[str, frozenset[str]] | None
+    scoring: str | None = None
 
 
 def parse_calibration(value: Any, labels: tuple[str, ...]) -> dict[str, tuple[float, float]]:
@@ -50,6 +55,16 @@ def parse_calibration(value: Any, labels: tuple[str, ...]) -> dict[str, tuple[fl
         ):
             raise ValueError(f"calibration for {name!r} needs a positive finite scale and a finite bias")
     return {name: (float(entry.get("scale", 1.0)), float(entry.get("bias", 0.0))) for name, entry in value.items()}
+
+
+def check_scoring(scoring: Any, *, label_tokens: int, has_none: bool) -> None:
+    """Refuse a scoring mode that the model's ``label_tokens`` label tokens, ``none_label`` included, cannot use."""
+    if scoring not in SCORING_MODES:
+        raise ValueError("scoring must be softmax or sigmoid")
+    if scoring == "sigmoid" and not has_none:
+        raise ValueError("sigmoid scoring compares each label with none_label, which is required")
+    if scoring == "softmax" and label_tokens < 2:
+        raise ValueError("softmax scoring needs at least two label tokens, none_label included")
 
 
 def minimum_segment_labels(*, has_none: bool) -> int:
@@ -74,13 +89,17 @@ def read_scoring_config(
     config = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(config, dict) or config.get("format_id") != SCORING_FORMAT:
         raise ValueError(f"{SCORING_CONFIG} must declare format_id {SCORING_FORMAT}")
-    if set(config) - {"format_id", "version", "calibration", "segments"}:
-        raise ValueError(f"{SCORING_CONFIG} accepts only format_id, version, calibration and segments")
+    if set(config) - {"format_id", "version", "scoring", "calibration", "segments"}:
+        raise ValueError(f"{SCORING_CONFIG} accepts only format_id, version, scoring, calibration and segments")
     version = config.get("version")
     if not isinstance(version, str) or not _VERSION.fullmatch(version):
         raise ValueError(
             f"{SCORING_CONFIG} needs a version id of 1 to 128 printable ASCII characters, without quotes or backslashes"
         )
+    scoring = None
+    if "scoring" in config:
+        scoring = config["scoring"]
+        check_scoring(scoring, label_tokens=len(labels) + has_none, has_none=has_none)
     calibration = None
     if "calibration" in config:
         if yaml_calibration:
@@ -108,7 +127,7 @@ def read_scoring_config(
                     f" and list at least {minimum} distinct configured labels"
                 )
         segments = {name: frozenset(applicable) for name, applicable in segments.items()}
-    return ScoringConfig(version, calibration, segments)
+    return ScoringConfig(version, calibration, segments, scoring)
 
 
 def item_segment(item: Item, segments: Collection[str] | None) -> str | None:
