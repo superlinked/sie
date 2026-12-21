@@ -689,6 +689,25 @@ The gateway has no persistent config store. `SIE_CONFIG_STORE_DIR` and `SIE_CONF
 - The gateway's `ConfigEpoch` is not a source of truth; it is a local caching counter advanced by bootstrap, deltas, and the poller. `sie-config`'s `/epoch` endpoint is authoritative.
 - `GET /v1/configs/export` is not an optimization. It is the only way a gateway can realign with `sie-config` after missed deltas.
 
+### Embedding the gateway in another binary
+
+The crate also builds a library, so another binary can embed the gateway. Such
+a binary is called a composition. It builds the router with
+`create_router_core`, implements the extension traits it needs
+(`WorkDispatcher`, `ModelAccessPolicy`, `GenerationRoutePolicy`), and adds its
+own routes and layers around the core.
+
+- **Import from `sie_gateway::composition`.** This module is the supported
+  surface for compositions. It re-exports each item from the module that
+  defines it, in one submodule per area: `config`, `handlers`, `http_error`,
+  `middleware`, `observability`, `queue`, `server`, `state` and `types`.
+- **It may change between minor releases,** with a changelog entry.
+- **Every other path of the crate is internal** and may change in any release.
+- **The contract is compiled.** `tests/composition_contract/` uses the module
+  from outside the crate. An item that leaves the module, a changed trait
+  signature or a new field in a struct built field by field fails to compile
+  there.
+
 ## 13. Environment Variables
 
 Gateway (`sie-gateway`):

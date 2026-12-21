@@ -8,10 +8,12 @@
 //! independently — an accepted POC tradeoff (a single-tree split where
 //! `main.rs` consumes the lib is deferred).
 //!
-//! Everything here is a plain re-declaration of the binary's modules;
-//! no lib-only code lives in this file.
+//! A composition imports from [`composition`], the supported surface. The
+//! other modules are plain re-declarations of the binary's modules and are
+//! internal; no lib-only code lives in this file.
 
 pub mod canonical_json;
+pub mod composition;
 pub mod config;
 pub mod discovery;
 pub mod endpoint;

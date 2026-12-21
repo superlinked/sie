@@ -1,0 +1,140 @@
+//! The supported interface for compositions.
+//!
+//! A composition is any binary that embeds this crate: it builds the router
+//! from [`server::create_router_core`], implements the extension traits
+//! ([`queue::WorkDispatcher`], [`server::ModelAccessPolicy`] and
+//! [`server::GenerationRoutePolicy`]) and adds its own routes and layers. It
+//! imports what it needs from here.
+//!
+//! This module is the supported surface. It may change between minor
+//! releases, with a changelog entry. Every other path of the crate is
+//! internal and may change in any release, without notice.
+//!
+//! It only re-exports: each item is defined and documented in the module it
+//! comes from. The submodules follow the areas of the crate. To support
+//! another item, add it here and to `tests/composition_contract/composition.rs`.
+
+/// The gateway configuration and its parsing helpers.
+pub mod config {
+    pub use crate::config::{
+        host_is_loopback, parse_https_origin, timeout_from_secs, Config, MAX_TIMEOUT,
+    };
+}
+
+/// The HTTP handlers, and the request parsing and body limits they apply.
+pub mod handlers {
+    pub use crate::handlers::audio::{
+        proxy_openai_transcription, MAX_FORM_FIELDS, MAX_MULTIPART_BYTES,
+    };
+    pub use crate::handlers::decisions::proxy_decisions;
+    pub use crate::handlers::messages::{anthropic_error_envelope, messages_dispatch_inputs};
+    pub use crate::handlers::models::{get_model, get_models};
+    pub use crate::handlers::moderations::proxy_moderations;
+    pub use crate::handlers::proxy::{
+        chat_completions_dispatch_inputs, compat_request_body_limit, completions_dispatch_inputs,
+        decode_model_path, generation_timeout_config, is_length_limit_error,
+        native_request_body_limit, openai_embeddings_encode_body, parse_queue_request, proxy_chat,
+        proxy_completions, proxy_encode, proxy_extract, proxy_generate, proxy_openai_embeddings,
+        proxy_rerank, resolve_model_spec_with_aliases, responses_dispatch_inputs,
+        route_grammar_to_profile, QueueParseError, MAX_JSON_BODY_BYTES, MAX_NATIVE_REQUEST_BODY,
+    };
+    pub use crate::handlers::responses::proxy_responses;
+    pub use crate::handlers::systemone::proxy_systemone;
+    pub use crate::openapi::openapi_json;
+}
+
+/// The error bodies the gateway answers with, and their codes.
+pub mod http_error {
+    pub use crate::http_error::{
+        code, json_detail, json_detail_merge, json_openai_error, openai_code,
+        openai_error_envelope, openai_error_from_detail_code, openai_error_response, openai_type,
+        GatewayOwnedFault,
+    };
+}
+
+/// The layers a composition installs around the router, and the
+/// authentication helpers.
+pub mod middleware {
+    pub use crate::middleware::audit::AuditLayer;
+    pub use crate::middleware::auth::{extract_bearer_token, is_auth_enabled, PROBE_PATHS};
+    pub use crate::middleware::metrics::apply_request_telemetry;
+}
+
+/// Tracing setup, trace context propagation and the metrics a composition
+/// records.
+pub mod observability {
+    pub use crate::observability::metrics::{
+        record_dispatch, record_key_snapshot_poll, record_settlement_confirm, AdmissionOutcome,
+        AdmissionOutcomeSlot, DispatchObservation, DispatchOutcome, DispatchPath, FallbackReason,
+        KeySnapshotPollOutcome, RequestTraceContext, SettlementConfirmOutcome,
+    };
+    pub use crate::observability::propagation::inject_current_context;
+    #[cfg(feature = "telemetry-benchmarks")]
+    pub use crate::observability::tracing::install_metrics_benchmark_provider;
+    pub use crate::observability::tracing::{
+        init_tracing, metrics_exporter_enabled, shutdown_tracing,
+    };
+}
+
+/// The dispatch seam, the work and result types that cross it, and the
+/// payload store.
+pub mod queue {
+    pub use crate::queue::dispatch::{
+        ChunkEnvelope, DispatchBackpressure, DispatchDurability, DispatchError,
+        DispatchInvalidInput, DispatchPayloadTooLarge, PendingDispatchKind,
+        PendingGenerationSnapshot, PublishTarget, StreamOutcome, WorkDispatcher, WorkParams,
+        WorkResult,
+    };
+    pub use crate::queue::identity::canonical_work_item_id;
+    pub use crate::queue::lane_admission::LaneKey;
+    pub use crate::queue::payload_store::{create_payload_store, LocalPayloadStore, PayloadStore};
+    pub use crate::queue::publisher::{
+        ChatImage, ChatMessage, GenerateInput, GenerateParams, GrammarSpec, PendingGenerationGroup,
+        UnitCounts,
+    };
+    pub use crate::queue::streaming::{
+        CandidateData, ChunkApplied, ChunkError, StreamCollector, StreamOutcomeOrigin,
+        UpstreamTokenUsage, UsageBlock,
+    };
+}
+
+/// The router, its state and the policies a composition implements.
+pub mod server {
+    pub use crate::server::{
+        create_router_core, spawn_keda_capacity_reconciler, AppState, AuditPlacement,
+        GenerationRequestIntent, GenerationRoutePolicy, GovernedGenerationRoute, LaneBacklogMode,
+        ModelAccessPolicy, RemoteRouteReason, SealedRoute,
+    };
+}
+
+/// The registries the router reads, and the tasks that keep them current.
+pub mod state {
+    pub use crate::state::bundle_config_hashes_hash::BundleConfigHashesHash;
+    pub use crate::state::bundles_hash::BundlesHash;
+    pub use crate::state::config_bootstrap::spawn_bootstrap_retry;
+    pub use crate::state::config_epoch::ConfigEpoch;
+    pub use crate::state::demand_tracker::{DemandTracker, PhysicalLaneCatalog};
+    pub use crate::state::model_registry::{
+        ModelRegistry, ModelRegistryGeneration, MAX_MODEL_SEQUENCE_LENGTH,
+    };
+    pub use crate::state::pool_manager::{PoolManager, DEFAULT_POOL_NAME};
+    pub use crate::state::worker_registry::WorkerRegistry;
+
+    /// The task that polls the control plane's config epoch.
+    pub mod config_poller {
+        pub use crate::state::config_poller::{spawn, DEFAULT_POLL_INTERVAL};
+    }
+}
+
+/// The model, bundle, pool and worker types the registries hold.
+pub mod types {
+    pub use crate::types::bundle::BundleInfo;
+    pub use crate::types::model::{
+        CanonicalProfile, FallbackTrigger, ModelConfig, ModelEntry, ModelInfoExtras, ProfileConfig,
+    };
+    pub use crate::types::pool::PoolSpec;
+    pub use crate::types::worker::{
+        NumericalProcessInventory, NumericalProcessObservation, NumericalProfileSnapshot,
+        NumericalSnapshotStatus, WorkerStatusMessage, MAX_UNSUPPORTED_MODELS,
+    };
+}
