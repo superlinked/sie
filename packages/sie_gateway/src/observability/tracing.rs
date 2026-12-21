@@ -763,7 +763,7 @@ fn build_request_completion_log_record(
 
 /// Graceful shutdown — flush any pending spans/metrics.
 ///
-/// Called from `main.rs` on the way out so the OTLP exporters have a
+/// Called from `run.rs` on the way out so the OTLP exporters have a
 /// chance to drain their batch before the process exits.
 pub fn shutdown_tracing() {
     if let Some(provider) = TRACER_PROVIDER.get() {

@@ -67,7 +67,7 @@ pub(crate) fn server_originated(msg: &async_nats::Message) -> Option<&'static st
 /// equality **or** K8s pod-name prefix (`sie-config` also matches
 /// `sie-config-5f7b6d8c-kxwvr` / `sie-config-0`) — see
 /// `is_trusted_producer`. Override via `new_with_trusted_producers`;
-/// pass an empty `Vec` to disable validation (`main.rs` does this
+/// pass an empty `Vec` to disable validation (`run.rs` does this
 /// behind `SIE_NATS_CONFIG_TRUST_ANY_PRODUCER=true`).
 ///
 /// Used only by `NatsManager::new` (a test convenience); the release

@@ -7,7 +7,7 @@
 //! than the concrete NATS-backed publisher. NATS stays the default OSS
 //! implementation; lifecycle methods (inbox subscription, backpressure
 //! monitor, cleanup, drain) deliberately stay on the concrete type
-//! owned by `main.rs`.
+//! owned by `run.rs`.
 
 use std::future::Future;
 use std::pin::Pin;

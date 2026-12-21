@@ -1,5 +1,5 @@
 //! Pure classification for `SIE_GATEWAY_HEALTH_MODE` vs NATS connectivity.
-//! Side effects and manager startup live in `main.rs`.
+//! Side effects and manager startup live in `run.rs`.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HealthModeDisposition {

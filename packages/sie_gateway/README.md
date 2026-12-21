@@ -248,7 +248,8 @@ the current dependency graph.
 
 ```text
 src/
-  main.rs                CLI parsing and async runtime startup
+  main.rs                Async runtime; calls run.rs in the library
+  run.rs                 CLI parsing, startup and shutdown
   server.rs              Axum routes and AppState
   config.rs              Config loading from env/CLI
   error.rs               AppError -> HTTP status mapping
