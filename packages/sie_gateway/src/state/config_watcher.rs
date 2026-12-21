@@ -21,7 +21,6 @@ fn is_k8s_configmap_mount(dir: &Path) -> bool {
 
 pub struct ConfigWatcher {
     _watcher: Box<dyn Watcher + Send>,
-    #[allow(dead_code)]
     cancel: tokio::sync::watch::Sender<()>,
 }
 
@@ -142,7 +141,6 @@ impl ConfigWatcher {
         }
     }
 
-    #[allow(dead_code)]
     pub fn stop(self) {
         // Dropping cancel_tx signals the debounce loop to stop
         drop(self.cancel);

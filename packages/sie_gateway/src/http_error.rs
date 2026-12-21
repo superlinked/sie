@@ -200,7 +200,6 @@ pub mod openai_code {
     /// Surfaced by ``proxy_chat`` when the worker's terminal chunk is
     /// missing the ``usage`` block — the OpenAI envelope requires it,
     /// so we cannot synthesize a valid response.
-    #[allow(dead_code)]
     pub const MALFORMED_WORKER_RESPONSE: &str = "malformed_worker_response";
     pub const FIRST_CHUNK_TIMEOUT: &str = "first_chunk_timeout";
     pub const INTER_CHUNK_TIMEOUT: &str = "inter_chunk_timeout";

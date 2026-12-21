@@ -244,7 +244,6 @@ impl AppState {
     /// composition sets the fields it needs over this with struct update
     /// syntax, so a new optional field does not break it. A composition that
     /// runs a config poller passes the poller's epoch the same way.
-    #[allow(dead_code)] // Composition API; unused by the standalone gateway binary.
     pub fn new(
         registry: Arc<WorkerRegistry>,
         config: Arc<Config>,
@@ -301,7 +300,6 @@ const KEDA_CAPACITY_RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
 pub enum LaneBacklogMode {
     JetStreamRequired,
     // Constructed by the managed gateway composition in the sibling crate.
-    #[allow(dead_code)]
     NotApplicable,
 }
 
@@ -623,7 +621,6 @@ pub enum AuditPlacement {
     /// Omit the layer here. The caller installs [`AuditLayer`] itself, outside
     /// every response-rewriting layer it adds, so the record carries the final
     /// status when managed billing rewrites an inner 503 to 402.
-    #[allow(dead_code)] // Managed composition API; unused by the standalone gateway binary.
     Composition,
 }
 

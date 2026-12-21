@@ -227,7 +227,7 @@ gateway:
   #     = 10 + 120 + 5 = 135s with the defaults below
   #
   # The trailing 5s is the gateway's own post-serve `drain_pending(5s)`
-  # (packages/sie_gateway/src/main.rs) and is not chart-configurable.
+  # (packages/sie_gateway/src/run.rs) and is not chart-configurable.
   drain:
     # -- Seconds the pod stays up, still serving, after it goes Terminating
     # and before its container is signalled. Endpoint removal is eventually

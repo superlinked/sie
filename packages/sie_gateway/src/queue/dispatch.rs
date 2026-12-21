@@ -7,7 +7,7 @@
 //! than the concrete NATS-backed publisher. NATS stays the default OSS
 //! implementation; lifecycle methods (inbox subscription, backpressure
 //! monitor, cleanup, drain) deliberately stay on the concrete type
-//! owned by `main.rs`.
+//! owned by `run.rs`.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -60,7 +60,6 @@ impl DispatchDurability {
         }
     }
 
-    #[allow(dead_code)] // Managed Modal dispatcher boundary.
     pub fn accepted() -> Self {
         Self::from_result(Ok(()))
     }
@@ -215,7 +214,6 @@ pub trait WorkDispatcher: Send + Sync {
 
     /// Request readiness without inference. Only transports whose worker
     /// settlement supports no-result load items may implement this operation.
-    #[allow(dead_code)] // Called by the subsequent cluster fallback routing delivery.
     async fn publish_model_load(
         &self,
         _target: PublishTarget,

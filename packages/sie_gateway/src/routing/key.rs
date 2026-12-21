@@ -181,21 +181,19 @@ pub struct RoutingKeyResolved {
     /// Set only when raw logging is opted in (`SIE_ROUTING_LOG_RAW=1`).
     /// Always `None` in production by construction. Read by the
     /// `SIE_ROUTING_LOG_RAW` startup-warning code path and by ops
-    /// tooling; not read on the hot path so dead-code lint allowed.
+    /// tooling; not read on the hot path.
     ///
     /// Only compiled in when the `raw-routing-logs` Cargo feature is
     /// enabled. In default release builds this field does not exist on
     /// the struct, so raw key strings cannot leak into any consumer
     /// (logs, metrics labels, debug dumps) regardless of env var.
     #[cfg(feature = "raw-routing-logs")]
-    #[allow(dead_code)]
     pub raw_for_debug: Option<String>,
 }
 
 /// Stub trait the chat-completions surface implements.
 /// The routing entry point only ships the trait so the priority cascade in
 /// [`resolve_from_generate`] has a well-defined extension point.
-#[allow(dead_code)]
 pub trait MaybeChatRequest {
     /// Returns the system-message text used as a fallback routing key.
     fn extract_system_message(&self) -> Option<&str>;
@@ -340,7 +338,6 @@ fn build_resolved(source: KeySource, hash: Option<u64>, raw: Option<&str>) -> Ro
 /// Kept primarily so existing tests and external callers retain the
 /// unsalted-normalized signature; production code paths go through
 /// [`derive_prefix_key_with`] via [`resolve_with_prefix`].
-#[allow(dead_code)]
 pub fn derive_prefix_key(source: &str, prefix_bytes: usize, min_bytes: usize) -> Option<u64> {
     derive_prefix_key_with(source, prefix_bytes, min_bytes, false, None)
 }

@@ -649,7 +649,6 @@ pub struct WorkItemRef<'a> {
 /// them in one message: a msgpack array of the maps the gateway publishes one
 /// by one. The maps carry field names, because the readers find a field by
 /// its name and a field may be added between releases.
-#[allow(dead_code)] // Composition API; the gateway publishes each item on its own.
 pub fn encode_work_items(items: &[WorkItemRef<'_>]) -> Result<Vec<u8>, String> {
     rmp_serde::to_vec_named(items).map_err(|error| format!("msgpack encode: {error}"))
 }
@@ -2380,7 +2379,6 @@ impl PublishTarget {
     /// Stable metric label describing the target kind. Wired up to
     /// publish-side metrics in a follow-up; carried in the API
     /// surface now so future callers don't have to extend `PublishTarget`.
-    #[allow(dead_code)]
     pub fn label(&self) -> &'static str {
         match self {
             PublishTarget::Worker { .. } => "worker",
@@ -2392,7 +2390,6 @@ impl PublishTarget {
     /// Build the `Pool` fallback that corresponds to a `Worker` target.
     /// Carried in the API for admission-control use cases that may need to
     /// materialise the fallback target outside `republish_to_pool`.
-    #[allow(dead_code)]
     pub fn as_pool_fallback(&self) -> PublishTarget {
         match self {
             PublishTarget::VerifiedWorker { .. } => self.clone(),
@@ -3240,7 +3237,6 @@ impl WorkPublisher {
         guard.try_take(Instant::now())
     }
 
-    #[allow(dead_code)]
     pub fn router_id(&self) -> &str {
         &self.router_id
     }
@@ -3512,7 +3508,6 @@ impl WorkPublisher {
     /// The sidecar ACKs `load` after readiness and emits no result. Durability
     /// here confirms only broker acceptance; worker health remains the source
     /// of readiness. No local-ingest transport is involved.
-    #[allow(dead_code)] // Called by the subsequent cluster fallback routing delivery.
     pub async fn publish_model_load(
         &self,
         target: PublishTarget,
@@ -4842,7 +4837,6 @@ impl WorkPublisher {
     /// no-op, and ``Err(...)`` for the rate-limit refusal so the call
     /// site doesn't have to introduce a new sentinel type. The error
     /// string is wire-stable: ``"fallback_rate_limited"``.
-    #[allow(dead_code)] // reserved for future proxy.rs/sse.rs adoption (H9)
     pub async fn republish_to_pool_or_rate_limited(
         &self,
         request_id: &str,
@@ -6221,7 +6215,6 @@ pub fn wants_msgpack(headers: &axum::http::HeaderMap) -> bool {
 }
 
 /// Serialize response based on content negotiation.
-#[allow(dead_code)]
 pub fn encode_response(
     data: &impl Serialize,
     use_msgpack: bool,
