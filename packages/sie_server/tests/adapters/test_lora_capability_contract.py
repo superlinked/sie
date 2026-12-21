@@ -2,8 +2,8 @@
 
 Each scenario drives a runtime directly: declare, bind, fetch, load, select, unload, discard and
 close. The cross-encoder runtime is a separate implementation of the lifecycle that the shared
-runtime (``DetachedLoraRuntime``, here its GLiClass family) implements once. A scenario where
-the two are known to differ is a strict expected failure, so closing a difference flips it.
+runtime (``DetachedLoraRuntime``, here its GLiClass family) implements once. Every scenario
+holds for both.
 """
 
 from __future__ import annotations
@@ -46,7 +46,6 @@ ENCODER = {
 class Runtime:
     """One runtime under the contract: how to build it, what it binds and where its encoder layers are."""
 
-    name: str
     build: Callable[[dict[str, str], dict[str, str | None] | None, int], Any]
     target: Any
     model: torch.nn.Module
@@ -64,7 +63,7 @@ def _cross_encoder(directory: Path) -> Runtime:
         torch.manual_seed(29)
         BertForSequenceClassification(BertConfig(**ENCODER, num_labels=1)).save_pretrained(directory)
     outer = CrossEncoder(str(directory), device="cpu")
-    return Runtime("cross_encoder", CrossEncoderLora, outer, outer.model, "bert.encoder.layer.")
+    return Runtime(CrossEncoderLora, outer, outer.model, "bert.encoder.layer.")
 
 
 def _shared(directory: Path) -> Runtime:
@@ -84,15 +83,7 @@ def _shared(directory: Path) -> Runtime:
                 dropout=0,
             )
         ).eval()
-    return Runtime("shared", GLiClassLora, model, model, "model.encoder_model.encoder.layer.")
-
-
-# Each known difference: the scenario, and the runtime that does not meet the contract yet.
-KNOWN = {
-    ("an_unknown_active_config_field_is_refused", "cross_encoder"): (
-        "PEFT drops unknown adapter_config.json fields and the runtime accepts the adapter"
-    ),
-}
+    return Runtime(GLiClassLora, model, model, "model.encoder_model.encoder.layer.")
 
 
 @pytest.fixture(params=["cross_encoder", "shared"])
@@ -101,12 +92,7 @@ def runtime(request, tmp_path, monkeypatch) -> Runtime:
     monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
     directory = tmp_path / "model"
     directory.mkdir()
-    built = {"cross_encoder": _cross_encoder, "shared": _shared}[request.param](directory)
-    scenario = request.node.originalname.removeprefix("test_")
-    reason = KNOWN.get((scenario, built.name))
-    if reason is not None:
-        request.applymarker(pytest.mark.xfail(strict=True, reason=reason))
-    return built
+    return {"cross_encoder": _cross_encoder, "shared": _shared}[request.param](directory)
 
 
 def _adapter(runtime: Runtime, path: Path, modules: list[str], seed: int = 1, **overrides: Any) -> str:
@@ -346,12 +332,21 @@ def test_construction_refuses_an_invalid_declaration(runtime, paths, max_loaded)
         runtime.build(paths, None, max_loaded)
 
 
-def test_an_unknown_active_config_field_is_refused(runtime, tmp_path):
-    path = _adapter(runtime, tmp_path / "future", [runtime.module(0, "query")], future_feature=True)
+@pytest.mark.parametrize("value", [True, 0, "on", [1], {"rank": 2}], ids=["true", "number", "string", "list", "object"])
+def test_an_unknown_active_config_field_is_refused(runtime, tmp_path, value):
+    path = _adapter(runtime, tmp_path / "future", [runtime.module(0, "query")], future_feature=value)
     lora = _bound(runtime, {"future": path}, 1)
 
-    with pytest.raises(ValueError, match="future_feature"):
+    with pytest.raises(ValueError, match="Unsupported LoRA configuration field 'future_feature'"):
         lora.fetch("future")
+
+
+@pytest.mark.parametrize("value", [None, False, [], {}], ids=["null", "false", "empty-list", "empty-object"])
+def test_an_unknown_inactive_config_field_is_tolerated(runtime, tmp_path, value):
+    path = _adapter(runtime, tmp_path / "future", [runtime.module(0, "query")], future_feature=value)
+    lora = _bound(runtime, {"future": path}, 1)
+
+    assert lora.load("future") == _adapter_bytes(path)
 
 
 @pytest.mark.parametrize("feature", ["use_dora", "use_rslora", "fan_in_fan_out"])
