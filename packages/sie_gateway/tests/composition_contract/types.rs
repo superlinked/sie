@@ -1,13 +1,9 @@
-//! `sie_gateway::types`.
+//! `composition::types`.
 
-use sie_gateway::types::bundle::BundleInfo;
-use sie_gateway::types::model::{
-    CanonicalProfile, FallbackTrigger, ModelConfig, ModelEntry, ModelInfoExtras, ProfileConfig,
-};
-use sie_gateway::types::pool::PoolSpec;
-use sie_gateway::types::worker::{
+use sie_gateway::composition::types::{
+    BundleInfo, CanonicalProfile, FallbackTrigger, ModelConfig, ModelEntry, ModelInfoExtras,
     NumericalProcessInventory, NumericalProcessObservation, NumericalProfileSnapshot,
-    NumericalSnapshotStatus, WorkerStatusMessage, MAX_UNSUPPORTED_MODELS,
+    NumericalSnapshotStatus, PoolSpec, ProfileConfig, WorkerStatusMessage, MAX_UNSUPPORTED_MODELS,
 };
 
 #[test]

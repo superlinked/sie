@@ -1,7 +1,7 @@
-//! `sie_gateway::server`: the router, its state and the policies a
+//! `composition::server`: the router, its state and the policies a
 //! composition implements.
 
-use sie_gateway::server::{
+use sie_gateway::composition::server::{
     self, AppState, AuditPlacement, GenerationRequestIntent, GenerationRoutePolicy,
     GovernedGenerationRoute, LaneBacklogMode, ModelAccessPolicy, RemoteRouteReason, SealedRoute,
 };

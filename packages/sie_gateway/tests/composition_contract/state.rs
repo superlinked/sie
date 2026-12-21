@@ -1,18 +1,12 @@
-//! `sie_gateway::state`.
+//! `composition::state`.
 
 use std::path::Path;
 
-use sie_gateway::state::bundle_config_hashes_hash::BundleConfigHashesHash;
-use sie_gateway::state::bundles_hash::BundlesHash;
-use sie_gateway::state::config_bootstrap::spawn_bootstrap_retry;
-use sie_gateway::state::config_epoch::ConfigEpoch;
-use sie_gateway::state::config_poller;
-use sie_gateway::state::demand_tracker::{DemandTracker, PhysicalLaneCatalog};
-use sie_gateway::state::model_registry::{
-    self, ModelRegistry, ModelRegistryGeneration, MAX_MODEL_SEQUENCE_LENGTH,
+use sie_gateway::composition::state::{
+    self, config_poller, spawn_bootstrap_retry, BundleConfigHashesHash, BundlesHash, ConfigEpoch,
+    DemandTracker, ModelRegistry, ModelRegistryGeneration, PhysicalLaneCatalog, PoolManager,
+    WorkerRegistry, DEFAULT_POOL_NAME, MAX_MODEL_SEQUENCE_LENGTH,
 };
-use sie_gateway::state::pool_manager::{PoolManager, DEFAULT_POOL_NAME};
-use sie_gateway::state::worker_registry::WorkerRegistry;
 
 #[test]
 fn paths_resolve() {
@@ -24,7 +18,7 @@ fn paths_resolve() {
     let _ = config_poller::spawn;
     let _ = DemandTracker::new;
     let _ = |lanes: Vec<(String, String, String)>| PhysicalLaneCatalog::try_from_raw(lanes);
-    let _ = model_registry::MAX_MODEL_SEQUENCE_LENGTH;
+    let _ = state::MAX_MODEL_SEQUENCE_LENGTH;
     let _ = MAX_MODEL_SEQUENCE_LENGTH;
     let _ = |dir: &Path| ModelRegistry::new(dir, dir, false);
     let _ = |dir: &Path| ModelRegistry::with_threshold_routing(dir, dir, false, false);

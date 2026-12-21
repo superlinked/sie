@@ -155,16 +155,6 @@ pub struct ModelInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MachineProfile {
-    pub name: String,
-    pub gpu_type: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub machine_type: String,
-    #[serde(default)]
-    pub spot: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEntry {
     pub event: String,
     pub method: String,

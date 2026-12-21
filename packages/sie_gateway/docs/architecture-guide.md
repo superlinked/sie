@@ -711,11 +711,14 @@ own routes and layers around the core.
   neither, such as `GovernedGenerationRoute` or `UpstreamTokenUsage`, is built
   with every field named, so a new field fails to compile until it is set.
 - **It may change between minor releases,** with a changelog entry.
-- **Every other path of the crate is internal** and may change in any release.
+- **No other path compiles outside the crate.** Besides `composition`, the crate
+  exports only `run()`, which the `sie-gateway` binary calls. To support
+  another item, export it from the module, with the types its signature and
+  public fields name.
 - **The contract is compiled.** `tests/composition_contract/` uses the module
   from outside the crate. An item that leaves the module, a changed trait
   signature or a new field in a struct built field by field fails to compile
-  there.
+  there. A test there also fails if the crate root exports anything else.
 
 ## 13. Environment Variables
 

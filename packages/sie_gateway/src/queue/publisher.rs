@@ -3265,10 +3265,6 @@ impl WorkPublisher {
         guard.try_take(Instant::now())
     }
 
-    pub fn router_id(&self) -> &str {
-        &self.router_id
-    }
-
     /// Ensure the stream exists for the given pool (cached — admin call happens once per pool).
     ///
     /// Returns the cached JetStream stream name as an `Arc<str>` so
@@ -4854,26 +4850,6 @@ impl WorkPublisher {
         ))
     }
 
-    /// Three-state variant of [`Self::republish_to_pool`] for the
-    /// first-chunk-timeout call sites that need to distinguish "rate
-    /// limited" (surface a 504) from "nothing was republished" (surface
-    /// the underlying first_chunk timeout). Returns ``Ok(true)`` on a
-    /// successful republish, ``Ok(false)`` on any non-rate-limit
-    /// no-op, and ``Err(...)`` for the rate-limit refusal so the call
-    /// site doesn't have to introduce a new sentinel type. The error
-    /// string is wire-stable: ``"fallback_rate_limited"``.
-    pub async fn republish_to_pool_or_rate_limited(
-        &self,
-        request_id: &str,
-        reason: &'static str,
-    ) -> Result<bool, String> {
-        match self.republish_to_pool_outcome(request_id, reason).await? {
-            RepublishOutcome::Republished => Ok(true),
-            RepublishOutcome::RateLimited => Err("fallback_rate_limited".to_string()),
-            RepublishOutcome::AlreadyRepublished | RepublishOutcome::NotPossible => Ok(false),
-        }
-    }
-
     /// False when the stream may already hold a resent copy of the generation.
     pub(super) fn claim_first_chunk_pool_republish(&self, request_id: &str) -> bool {
         self.pending_streams
@@ -6237,20 +6213,6 @@ pub fn wants_msgpack(headers: &axum::http::HeaderMap) -> bool {
                 || accept.contains("application/vnd.msgpack")
         })
         .unwrap_or(false)
-}
-
-/// Serialize response based on content negotiation.
-pub fn encode_response(
-    data: &impl Serialize,
-    use_msgpack: bool,
-) -> Result<(String, Vec<u8>), String> {
-    if use_msgpack {
-        let bytes = rmp_serde::to_vec(data).map_err(|e| format!("msgpack encode: {}", e))?;
-        Ok(("application/msgpack".to_string(), bytes))
-    } else {
-        let bytes = serde_json::to_vec(data).map_err(|e| format!("json encode: {}", e))?;
-        Ok(("application/json".to_string(), bytes))
-    }
 }
 
 #[cfg(test)]
@@ -9813,24 +9775,6 @@ mod tests {
 
         headers.insert("accept", "application/x-msgpack".parse().unwrap());
         assert!(wants_msgpack(&headers));
-    }
-
-    #[test]
-    fn test_encode_response_json() {
-        let data = serde_json::json!({"key": "value"});
-        let (content_type, bytes) = encode_response(&data, false).unwrap();
-        assert_eq!(content_type, "application/json");
-        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(parsed["key"], "value");
-    }
-
-    #[test]
-    fn test_encode_response_msgpack() {
-        let data = serde_json::json!({"key": "value"});
-        let (content_type, bytes) = encode_response(&data, true).unwrap();
-        assert_eq!(content_type, "application/msgpack");
-        let parsed: serde_json::Value = rmp_serde::from_slice(&bytes).unwrap();
-        assert_eq!(parsed["key"], "value");
     }
 
     #[tokio::test]

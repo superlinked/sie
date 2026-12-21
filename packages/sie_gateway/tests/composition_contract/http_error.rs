@@ -1,6 +1,8 @@
-//! `sie_gateway::http_error`.
+//! `composition::http_error`.
 
-use sie_gateway::http_error::{self, code, openai_code, openai_type, GatewayOwnedFault};
+use sie_gateway::composition::http_error::{
+    self, code, openai_code, openai_type, GatewayOwnedFault,
+};
 
 #[test]
 fn paths_resolve() {

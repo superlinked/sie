@@ -45,7 +45,7 @@ static OPENAPI_JSON: LazyLock<String> = LazyLock::new(|| {
         crate::handlers::pools::renew_pool,
         crate::handlers::config_api::get_model_configs,
         crate::handlers::config_api::get_model_config_or_status,
-        get_model_config_status_doc,
+        crate::handlers::config_api::model_status_response,
         crate::handlers::config_api::get_bundle_configs,
         crate::handlers::config_api::get_bundle_config,
         crate::handlers::config_api::resolve_config,
@@ -1733,19 +1733,6 @@ pub fn write_openapi_json(path: Option<&Path>) -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
-#[utoipa::path(
-    get,
-    path = "/v1/configs/models/{id}/status",
-    operation_id = "get_model_config_status",
-    tag = "config",
-    params(("id" = String, Path, description = "Model id; percent-encode slashes when using OpenAPI-generated clients")),
-    responses(
-        (status = 200, description = "Per-replica worker acknowledgement status", body = ModelConfigStatusResponse),
-        (status = 404, description = "Model not found", body = StandardApiError)
-    )
-)]
-pub fn get_model_config_status_doc() {}
-
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct ErrorDetailCore {
     pub code: String,
@@ -3388,17 +3375,10 @@ fn ref_array_schema(name: &str) -> RefOr<Schema> {
 /// `Value` and are published under this shape via `value_type`. Each variant
 /// is a closed object (`additionalProperties: false`) and always carries
 /// `name` (null for unnamed questions).
-// Maintainer note: the variants below hand-build their schemas via
-// PartialSchema so every variant stays closed with a uniform
-// required-but-nullable `name`.
-#[derive(Debug)]
-pub enum DecisionAnswer {
-    Predicate(DecisionPredicateAnswer),
-    Choice(DecisionChoiceAnswer),
-    Score(DecisionScoreAnswer),
-    Refusal(DecisionRefusalAnswer),
-    NotApplicable(DecisionNotApplicableAnswer),
-}
+// Maintainer note: never constructed, so it has no variants. The answer types
+// below hand-build their schemas via PartialSchema so every one stays closed
+// with a uniform required-but-nullable `name`.
+pub enum DecisionAnswer {}
 
 impl PartialSchema for DecisionAnswer {
     fn schema() -> RefOr<Schema> {

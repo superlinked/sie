@@ -1,11 +1,10 @@
-//! `sie_gateway::observability`.
+//! `composition::observability`.
 
-use sie_gateway::observability::metrics::{
+use sie_gateway::composition::observability::{
     self, AdmissionOutcome, AdmissionOutcomeSlot, DispatchObservation, DispatchOutcome,
     DispatchPath, FallbackReason, KeySnapshotPollOutcome, RequestTraceContext,
     SettlementConfirmOutcome,
 };
-use sie_gateway::observability::{propagation, tracing};
 
 #[test]
 fn paths_resolve() {
@@ -17,15 +16,15 @@ fn paths_resolve() {
     let _: Option<KeySnapshotPollOutcome> = None;
     let _: Option<RequestTraceContext> = None;
     let _: Option<SettlementConfirmOutcome> = None;
-    let _ = metrics::record_dispatch;
-    let _ = metrics::record_key_snapshot_poll;
-    let _ = metrics::record_settlement_confirm;
-    let _ = propagation::inject_current_context;
-    let _ = tracing::init_tracing;
+    let _ = observability::record_dispatch;
+    let _ = observability::record_key_snapshot_poll;
+    let _ = observability::record_settlement_confirm;
+    let _ = observability::inject_current_context;
+    let _ = observability::init_tracing;
     #[cfg(feature = "telemetry-benchmarks")]
-    let _ = tracing::install_metrics_benchmark_provider;
-    let _ = tracing::metrics_exporter_enabled;
-    let _ = tracing::shutdown_tracing;
+    let _ = observability::install_metrics_benchmark_provider;
+    let _ = observability::metrics_exporter_enabled;
+    let _ = observability::shutdown_tracing;
 }
 
 #[test]

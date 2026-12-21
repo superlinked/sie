@@ -184,6 +184,22 @@ fn model_config_response(state: &AppState, id: &str, ext: &Extensions) -> Respon
     yaml_response(StatusCode::OK, &doc)
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/configs/models/{id}/status",
+    operation_id = "get_model_config_status",
+    tag = "config",
+    params(("id" = String, Path, description = "Model id; percent-encode slashes when using OpenAPI-generated clients")),
+    responses(
+        (status = 200, description = "Per-replica worker acknowledgement status", body = crate::openapi::ModelConfigStatusResponse),
+        (status = 404, description = "Model not found", body = crate::openapi::StandardApiError)
+    )
+)]
+pub async fn model_status_response(state: &AppState, model_info: &ModelEntry) -> Response {
+    let status = compute_model_status(state, model_info).await;
+    (StatusCode::OK, Json(status)).into_response()
+}
+
 /// Worker-ack readiness snapshot for a single model on this gateway replica.
 ///
 /// Admin tooling uses this after a `sie-config` write to confirm that
@@ -197,11 +213,6 @@ fn model_config_response(state: &AppState, id: &str, ext: &Extensions) -> Respon
 /// owns persistence and fan-out, not the worker registry. Keeping this here
 /// preserves the split — `sie-config` is "is it persisted?", the gateway is
 /// "is it live on this replica?".
-async fn model_status_response(state: &AppState, model_info: &ModelEntry) -> Response {
-    let status = compute_model_status(state, model_info).await;
-    (StatusCode::OK, Json(status)).into_response()
-}
-
 async fn compute_model_status(
     state: &AppState,
     model_info: &crate::types::model::ModelEntry,

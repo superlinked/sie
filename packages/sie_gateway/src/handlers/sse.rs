@@ -173,8 +173,6 @@ pub async fn build_sse_response(params: SseParams<'_>) -> Response {
         None => crate::routing::key::RoutingKeyResolved {
             hash: None,
             source: crate::routing::key::KeySource::None,
-            #[cfg(feature = "raw-routing-logs")]
-            raw_for_debug: None,
         },
     };
     let (target, pool_fallback_lane_worker_count) = if work_params.require_execution_authority_v1 {
