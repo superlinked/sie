@@ -3,6 +3,7 @@
 //! is cut to its first 64.
 
 use super::*;
+use axum::body::Body;
 
 /// The form parse error for a body whose one extra field is `name`.
 async fn unsupported(name: &str) -> FormError {

@@ -22,9 +22,9 @@
 
 use std::sync::Arc;
 
-use axum::body::{to_bytes, Body};
+use axum::body::to_bytes;
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Map, Value};
@@ -37,12 +37,11 @@ use crate::state::model_registry::{SURFACE_DECISIONS, SURFACE_FIXED_QUESTIONS};
 
 use super::model_suggestions::{unknown_model_message, NotFoundHint};
 use super::proxy::{
-    check_sdk_version, compatibility_model_uri, is_openai_compat_forwarded_header,
-    is_openai_compat_inner_request_header, is_valid_compat_model_id, proxy_request,
+    check_sdk_version, compatibility_model_uri, is_valid_compat_model_id, proxy_request,
     request_body_error, resolve_model_and_bundle, resolve_model_and_bundle_with_aliases,
-    resolve_model_spec_with_aliases, select_alias_lora_option, AliasLoraRefusal,
-    CompatibilityRoute, ResolvedModelSpec,
+    resolve_model_spec_with_aliases, select_alias_lora_option, AliasLoraRefusal, ResolvedModelSpec,
 };
+use super::reentry::{is_openai_compat_forwarded_header, InnerRequest, InnerRoute};
 
 /// Request body cap. A System One request is one text state and its
 /// questions; 16 MiB is the text-route cap the chat and embeddings routes use.
@@ -709,30 +708,15 @@ pub(crate) async fn dispatch_extract(
             ))
         }
     };
-    let mut builder = Request::builder()
-        .method(Method::POST)
-        .uri(uri)
-        .version(version);
-    for (name, value) in headers.iter() {
-        if is_openai_compat_inner_request_header(name.as_str()) {
-            builder = builder.header(name, value);
-        }
+    let inner = InnerRequest {
+        route: InnerRoute::Native,
+        uri,
+        content_type: "application/json",
+        caller_headers: headers,
+        version,
+        extensions,
     }
-    builder = builder
-        .header(axum::http::header::CONTENT_TYPE, "application/json")
-        .header(axum::http::header::ACCEPT, "application/json");
-    let mut inner = match builder.body(Body::from(extract_bytes)) {
-        Ok(request) => request,
-        Err(_) => {
-            return Err(api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Some("INTERNAL_ERROR"),
-                "failed to build internal extract request",
-            ))
-        }
-    };
-    *inner.extensions_mut() = extensions;
-    inner.extensions_mut().insert(CompatibilityRoute);
+    .build(extract_bytes);
     let response = proxy_request(State(state), inner, "extract").await;
     if response.status() != StatusCode::OK {
         return Err(translate_error(response).await);
@@ -782,6 +766,8 @@ pub(crate) async fn dispatch_extract(
     )
 )]
 pub async fn proxy_systemone(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    #[cfg(test)]
+    super::test_support::record_entered_request(&req);
     check_sdk_version(req.headers());
     let headers = req.headers().clone();
     let (parts, body) = req.into_parts();
@@ -835,6 +821,8 @@ pub async fn proxy_systemone(State(state): State<Arc<AppState>>, req: Request) -
 mod tests {
     use super::*;
     use crate::handlers::test_support::ADAPTER_SURFACES;
+    use axum::body::Body;
+    use axum::http::Method;
 
     fn fixture() -> Value {
         serde_json::from_str(include_str!("../../../wire-fixtures/systemone.json"))

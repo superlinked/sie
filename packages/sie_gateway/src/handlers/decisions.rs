@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use axum::body::{to_bytes, Body};
 use axum::extract::{Request, State};
-use axum::http::{header, response::Parts, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::http::{header, response::Parts, HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Map, Value};
@@ -18,10 +18,8 @@ use crate::http_error::GatewayOwnedFault;
 use crate::server::AppState;
 
 use super::model_suggestions::shown_model;
-use super::proxy::{
-    is_openai_compat_forwarded_header, is_openai_compat_inner_request_header,
-    is_valid_compat_model_id, request_body_error, worker_error_http_status,
-};
+use super::proxy::{is_valid_compat_model_id, request_body_error, worker_error_http_status};
+use super::reentry::{is_openai_compat_forwarded_header, InnerRequest, InnerRoute};
 use super::systemone::{self, MAX_SCORE_LEVELS};
 
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -1253,7 +1251,7 @@ async fn fixed_decisions(
     )
 )]
 pub async fn proxy_decisions(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    let (mut parts, body) = req.into_parts();
+    let (parts, body) = req.into_parts();
     let bytes = match to_bytes(body, MAX_BODY_BYTES).await {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -1308,24 +1306,19 @@ pub async fn proxy_decisions(State(state): State<Arc<AppState>>, req: Request) -
             )
         }
     };
-    let mut headers = HeaderMap::new();
-    for (name, value) in &parts.headers {
-        if is_openai_compat_inner_request_header(name.as_str()) {
-            headers.append(name.clone(), value.clone());
-        }
+    // The authenticated identity, the model access policy context and all other
+    // extensions of the caller move to the inner request. System One applies
+    // the native path's routing/header allowlists and sets CompatibilityRoute
+    // itself.
+    let inner = InnerRequest {
+        route: InnerRoute::Dialect,
+        uri: Uri::from_static("/v1/systemone"),
+        content_type: "application/json",
+        caller_headers: &parts.headers,
+        version: parts.version,
+        extensions: parts.extensions,
     }
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
-    parts.headers = headers;
-    parts.method = Method::POST;
-    parts.uri = axum::http::Uri::from_static("/v1/systemone");
-    // Keep authenticated identity, model access policy context, and all other
-    // extensions on the original request. System One applies the native path's
-    // routing/header allowlists and sets CompatibilityRoute itself.
-    let inner = Request::from_parts(parts, Body::from(bytes));
+    .build(bytes);
     let response = systemone::proxy_systemone(State(state), inner).await;
     translate_response(response, &questions).await
 }
@@ -1337,6 +1330,7 @@ mod tests {
         TestGateway, LOCAL_DECISION_MODEL, LOCAL_ENCODE_MODEL, LOCAL_LANE,
     };
     use crate::server::{create_router, ModelAccessPolicy};
+    use axum::http::Method;
     use tower::ServiceExt;
 
     fn fixture() -> Value {

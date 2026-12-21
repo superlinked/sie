@@ -1519,6 +1519,37 @@ pub(crate) async fn with_inner_requests<F: std::future::Future>(
         .await
 }
 
+tokio::task_local! {
+    static ENTERED_REQUESTS: std::cell::RefCell<Vec<axum::http::request::Parts>>;
+}
+
+/// Record everything but the body of a request entering a route that a dialect
+/// handler re-enters, when the current task runs under [`with_entered_requests`].
+pub(crate) fn record_entered_request(request: &axum::extract::Request) {
+    let _ = ENTERED_REQUESTS.try_with(|seen| {
+        let (mut parts, ()) = axum::http::Request::new(()).into_parts();
+        parts.method = request.method().clone();
+        parts.uri = request.uri().clone();
+        parts.version = request.version();
+        parts.headers = request.headers().clone();
+        parts.extensions = request.extensions().clone();
+        seen.borrow_mut().push(parts);
+    });
+}
+
+/// Run `call` and return its output with every request that entered such a
+/// route, in order. A call to `/v1/systemone` itself comes first.
+pub(crate) async fn with_entered_requests<F: std::future::Future>(
+    call: F,
+) -> (F::Output, Vec<axum::http::request::Parts>) {
+    ENTERED_REQUESTS
+        .scope(std::cell::RefCell::new(Vec::new()), async {
+            let output = call.await;
+            (output, ENTERED_REQUESTS.with(std::cell::RefCell::take))
+        })
+        .await
+}
+
 /// Every inner request carried the caller's credential and none of the
 /// [`PLANTED_HEADERS`].
 pub(crate) fn assert_inner_request_headers(inner: &[axum::http::HeaderMap]) {
