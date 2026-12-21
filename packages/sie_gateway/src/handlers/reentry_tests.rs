@@ -12,13 +12,15 @@ use serde_json::{json, Value};
 
 use super::audio::proxy_openai_transcription;
 use super::decisions::proxy_decisions;
+use super::messages::proxy_messages;
 use super::proxy::{AliasLoraSource, CompatibilityRoute, WholeBatch};
+use super::responses::proxy_responses;
 use super::serving_disclosure::{DeferredFallbackFinish, FallbackAttempt, ServingDisclosure};
 use super::speech::proxy_openai_speech;
 use super::systemone::proxy_systemone;
 use super::test_support::{
     with_entered_requests, Caller, CallerOnly, TestGateway, HYBRID_EXTRACT_MODEL,
-    LOCAL_DECISION_MODEL, LOCAL_LANE,
+    HYBRID_GENERATE_MODEL, LOCAL_DECISION_MODEL, LOCAL_LANE,
 };
 use crate::observability::metrics::{
     AdmissionOutcome, AdmissionOutcomeSlot, MetricLabels, MetricLabelsSlot, RequestTraceContext,
@@ -79,9 +81,10 @@ const FORWARDED: [(&str, &[&str]); 9] = [
 /// Caller headers no dialect forwards: credentials outside the allowlist,
 /// client-address and framing headers, and names the gateway itself writes or
 /// that resemble an allowlisted one. The caller's `Accept` is replaced.
-const DROPPED: [&str; 41] = [
+const DROPPED: [&str; 43] = [
     "accept",
     "accept-encoding",
+    "anthropic-beta",
     "anthropic-version",
     "baggage",
     "connection",
@@ -92,6 +95,7 @@ const DROPPED: [&str; 41] = [
     "forwarded",
     "host",
     "idempotency-key",
+    "openai-beta",
     "openai-organization",
     "openai-project",
     "origin",
@@ -170,6 +174,8 @@ impl Markers {
 struct Inner {
     uri: &'static str,
     content_type: &'static str,
+    /// The `Accept` the handler sets, if it sets one.
+    accept: Option<&'static str>,
     markers: Markers,
 }
 
@@ -179,6 +185,8 @@ enum Dialect {
     Speech,
     SystemOne,
     Decisions,
+    Messages,
+    Responses,
 }
 
 struct Case {
@@ -209,15 +217,23 @@ fn cases() -> Vec<Case> {
     let decide = Inner {
         uri: "/v1/extract/acme%2Fdecide",
         content_type: "application/json",
+        accept: Some("application/json"),
         markers: SYSTEMONE_MARKERS,
     };
     let policy = Inner {
         uri: "/v1/extract/default%3A%2Facme%2Fpolicy",
         content_type: "application/json",
+        accept: Some("application/json"),
         markers: Markers {
             whole_batch: true,
             ..SYSTEMONE_MARKERS
         },
+    };
+    let chat = Inner {
+        uri: "/v1/chat/completions",
+        content_type: "application/json",
+        accept: None,
+        markers: Markers::default(),
     };
     vec![
         Case {
@@ -227,6 +243,7 @@ fn cases() -> Vec<Case> {
             inner: vec![Inner {
                 uri: "/v1/extract/acme/extract",
                 content_type: "application/x-msgpack",
+                accept: Some("application/json"),
                 markers: AUDIO_MARKERS,
             }],
         },
@@ -237,6 +254,7 @@ fn cases() -> Vec<Case> {
             inner: vec![Inner {
                 uri: "/v1/extract/acme/speech",
                 content_type: "application/json",
+                accept: Some("application/json"),
                 markers: AUDIO_MARKERS,
             }],
         },
@@ -259,6 +277,7 @@ fn cases() -> Vec<Case> {
                 Inner {
                     uri: "/v1/systemone",
                     content_type: "application/json",
+                    accept: Some("application/json"),
                     markers: Markers::default(),
                 },
                 decide,
@@ -282,6 +301,44 @@ fn cases() -> Vec<Case> {
                 ..policy
             }],
         },
+        Case {
+            name: "messages",
+            dialect: Dialect::Messages,
+            body: json!({
+                "model": "acme/chat",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+            }),
+            inner: vec![chat],
+        },
+        Case {
+            name: "streamed messages",
+            dialect: Dialect::Messages,
+            body: json!({
+                "model": "acme/chat",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": true,
+            }),
+            inner: vec![chat],
+        },
+        Case {
+            name: "responses",
+            dialect: Dialect::Responses,
+            body: json!({"model": "acme/chat", "input": "hi", "max_output_tokens": 16}),
+            inner: vec![chat],
+        },
+        Case {
+            name: "streamed responses",
+            dialect: Dialect::Responses,
+            body: json!({
+                "model": "acme/chat",
+                "input": "hi",
+                "max_output_tokens": 16,
+                "stream": true,
+            }),
+            inner: vec![chat],
+        },
     ]
 }
 
@@ -291,6 +348,7 @@ async fn gateway() -> TestGateway {
         SPEECH_MODEL,
         LOCAL_DECISION_MODEL,
         FIXED_QUESTION_MODEL,
+        HYBRID_GENERATE_MODEL,
     ])
     .await;
     gateway.add_model_alias("public/policy", "acme/policy?lora=v7");
@@ -298,7 +356,13 @@ async fn gateway() -> TestGateway {
         .add_verified_worker(
             "local-1",
             LOCAL_LANE,
-            &["acme/extract", "acme/speech", "acme/decide", "acme/policy"],
+            &[
+                "acme/extract",
+                "acme/speech",
+                "acme/decide",
+                "acme/policy",
+                "acme/chat",
+            ],
         )
         .await;
     gateway
@@ -316,13 +380,20 @@ fn call(case: &Case) -> Request {
         ),
         _ => ("application/json", case.body.to_string()),
     };
-    Request::builder()
+    let mut request = Request::builder()
         .method(Method::PUT)
         .uri("/caller/path?caller=query")
         .version(Version::HTTP_2)
         .header(header::CONTENT_TYPE, content_type)
         .body(Body::from(body))
-        .unwrap()
+        .unwrap();
+    if matches!(case.dialect, Dialect::Messages) {
+        // The handler reads the first value and refuses a version it does not know.
+        request
+            .headers_mut()
+            .insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+    }
+    request
 }
 
 /// Call the handler and return its response with its inner requests.
@@ -334,6 +405,8 @@ async fn enter(gateway: &TestGateway, case: &Case, request: Request) -> (Respons
             Dialect::Speech => proxy_openai_speech(state, request).await,
             Dialect::SystemOne => proxy_systemone(state, request).await,
             Dialect::Decisions => proxy_decisions(state, request).await,
+            Dialect::Messages => proxy_messages(state, request).await,
+            Dialect::Responses => proxy_responses(state, request).await,
         }
     })
     .await;
@@ -354,11 +427,11 @@ fn listed(headers: &HeaderMap) -> Vec<(String, Vec<u8>)> {
     listed
 }
 
-fn expected_headers(content_type: &str, forwarded: &[(&str, &[&str])]) -> Vec<(String, Vec<u8>)> {
-    let mut expected = vec![
-        ("accept".to_string(), b"application/json".to_vec()),
-        ("content-type".to_string(), content_type.into()),
-    ];
+fn expected_headers(inner: &Inner, forwarded: &[(&str, &[&str])]) -> Vec<(String, Vec<u8>)> {
+    let mut expected = vec![("content-type".to_string(), inner.content_type.into())];
+    if let Some(accept) = inner.accept {
+        expected.push(("accept".to_string(), accept.into()));
+    }
     for (name, values) in forwarded {
         expected.extend(
             values
@@ -443,7 +516,7 @@ async fn each_dialect_forwards_the_allowlisted_headers_and_nothing_else() {
             assert_eq!(parts.version, Version::HTTP_2, "{hop}");
             assert_eq!(
                 listed(&parts.headers),
-                expected_headers(expected.content_type, &FORWARDED),
+                expected_headers(expected, &FORWARDED),
                 "{hop}"
             );
             assert!(parts
@@ -465,7 +538,7 @@ async fn each_dialect_adds_only_its_content_type_and_accept() {
         for (parts, expected) in inner.iter().zip(&case.inner) {
             assert_eq!(
                 listed(&parts.headers),
-                expected_headers(expected.content_type, &[]),
+                expected_headers(expected, &[]),
                 "{}: {}",
                 case.name,
                 expected.uri
@@ -475,7 +548,7 @@ async fn each_dialect_adds_only_its_content_type_and_accept() {
 }
 
 /// Audio and speech refuse a repeated `X-SIE-Remote` before they re-enter. The
-/// decision routes forward both values, so the native path refuses it.
+/// other dialects forward both values, so the route they enter refuses it.
 #[tokio::test]
 async fn a_repeated_remote_header_is_refused_and_never_reduced_to_one_value() {
     let gateway = gateway().await;
@@ -490,7 +563,9 @@ async fn a_repeated_remote_header_is_refused_and_never_reduced_to_one_value() {
         assert!(response.status().is_client_error(), "{}", case.name);
         let hops = match case.dialect {
             Dialect::Transcription | Dialect::Speech => 0,
-            Dialect::SystemOne | Dialect::Decisions => case.inner.len(),
+            Dialect::SystemOne | Dialect::Decisions | Dialect::Messages | Dialect::Responses => {
+                case.inner.len()
+            }
         };
         assert_eq!(inner.len(), hops, "{}", case.name);
         for parts in &inner {
