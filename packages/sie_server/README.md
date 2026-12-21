@@ -831,20 +831,27 @@ profiles:
 `linear: fp8_triton` runs the projections in FP8 with per-channel weight and
 per-token activation scales (`bf16` is the default). `graph_tokens` records one
 CUDA graph per token bucket, each at most `max_forward_tokens`; a forward
-replays the smallest bucket that fits its rows. A forward that no bucket fits
-runs eagerly, its kernel launches holding the GIL: a row longer than the
-largest bucket (with `reuse_prefix`, counting the tokens after the shared
-prefix), more rows than a bucket has slots, or, with `reuse_prefix`, rows that
-do not all start with the shared prefix. With `reuse_prefix: false`
-and `graph_tokens: [128]`, for example, a 200-token row runs eagerly.
+replays the smallest bucket that fits its rows. The largest bucket must hold
+the longest row the model accepts (`max_prompt_tokens`, or `max_seq_length`
+without it; with `reuse_prefix`, less the shared prefix), or the model does not
+load. With `reuse_prefix: false`, `max_prompt_tokens: 200` and
+`graph_tokens: [128]`, for example, it does not. `allow_eager_rows: true` loads
+it, and longer rows then run eagerly, their kernel launches holding the GIL.
+Two other forwards run eagerly in any case: more rows than a bucket has slots
+and, with `reuse_prefix`, rows that do not all start with the shared prefix. The
+first eager forward of a model with graphs is logged as a warning.
+
+`linear: fp8_triton` needs a GPU of CUDA compute capability 8.9 (Ada) or newer;
+the model does not load on an older one.
+
 `reuse_prefix` (on by default) computes the prompt's leading tokens once at
 load and starts every row from their state.
 
 LoRA adapters of rank `lora_rank` load into one of `max_loaded_loras` fixed
-slots (at most 256) while the model serves. The server sets
-`max_loaded_loras` from its `max_loras_per_model` engine setting
-(`SIE_MAX_LORAS_PER_MODEL`, default 10), which replaces a value in the
-profile, so set that for the number of slots. Every slot is allocated on the
+slots (at most 256) while the model serves. The `max_loras_per_model` engine
+setting (`SIE_MAX_LORAS_PER_MODEL`, default 10) is the number of slots unless
+the profile sets a lower `max_loaded_loras`. A profile that sets a higher one
+does not load. Every slot is allocated on the
 device when the model loads. Recorded graphs read a slot in
 place, so loading or evicting an adapter records nothing again. A batch mixes
 every resident adapter and the base model, each row with its own, selected

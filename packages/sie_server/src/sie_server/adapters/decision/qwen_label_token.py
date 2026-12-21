@@ -15,8 +15,10 @@ Model YAML (``adapter_options.loadtime``): ``prompt_template``, ``labels``, ``no
 - ``reuse_prefix``: run the prompt's leading tokens shared by every message once at load and start every row from
   their state (exact);
 - ``graph_tokens``: token buckets of at most ``max_forward_tokens`` with one CUDA graph each, rows packed exactly; a
-  forward is capped at the largest bucket and replays the smallest that fits (for example 128 to 2,048 by 128), and
-  one that no bucket fits runs eagerly; empty runs eager forwards, whose kernel launches hold the GIL;
+  forward is capped at the largest bucket and replays the smallest that fits (for example 128 to 2,048 by 128); empty
+  runs eager forwards, whose kernel launches hold the GIL;
+- ``allow_eager_rows``: let a row longer than the largest bucket run eagerly. By default the load fails when the
+  longest row the model accepts, less the shared prefix, does not fit that bucket;
 - ``max_forward_tokens``: tokens per forward;
 - ``lora_paths`` (with ``lora_revisions``, ``max_loaded_loras`` up to 256 and ``lora_rank``): declared PEFT adapters
   of that rank that a request selects with its LoRA option (``fp8_triton`` only). Each resident adapter has a slot
@@ -43,6 +45,7 @@ from __future__ import annotations
 import contextlib
 import itertools
 import json
+import logging
 import math
 import re
 import sys
@@ -79,6 +82,8 @@ from sie_server.types.inputs import InvalidInputError, Item
 from sie_server.types.lora import InvalidLoraSelectionError, split_lora_selection
 from sie_server.types.responses import ErrorCode
 
+logger = logging.getLogger(__name__)
+
 MAX_LABELS = 255
 CALIBRATION_MIN_SCALE = 1e-3
 CALIBRATION_LIMIT = 1e3
@@ -107,6 +112,8 @@ _ADAPTER_FILES = (*_HEAD_FILES, SCORING_CONFIG)
 # Primed outputs kept for the worker's per-configuration calls; a missed one is dropped.
 _MAX_PRIMED = 256
 _NONE_SCORED = "This adapter scores none of the requested labels"
+# The first GPU generation with FP8 kernels in Triton (Ada).
+_FP8_CAPABILITY = (8, 9)
 # Seconds an eviction waits for the calls that hold the adapter.
 _DRAIN_S = 30.0
 
@@ -317,6 +324,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         max_forward_tokens: int = 2048,
         reuse_prefix: bool = True,
         graph_tokens: Sequence[int] = (),
+        allow_eager_rows: bool = False,
         revision: str | None = None,
         lora_paths: dict[str, str] | None = None,
         lora_revisions: dict[str, str | None] | None = None,
@@ -361,6 +369,8 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             raise ValueError("max_prompt_tokens must be between 1 and max_seq_length")
         if any(type(tokens) is not int or not 1 <= tokens <= max_forward_tokens for tokens in graph_tokens or ()):
             raise ValueError("graph_tokens must be token counts between 1 and max_forward_tokens")
+        if type(allow_eager_rows) is not bool:
+            raise ValueError("allow_eager_rows must be true or false")
         self._config = LabelConfig(prompt_template, labels, none_label, scoring, calibration)
         self._model_name_or_path, self._revision = str(model_name_or_path), revision
         self._linear = linear
@@ -368,6 +378,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         self._max_prompt_tokens = max_prompt_tokens
         self._reuse_prefix = bool(reuse_prefix)
         self._graph_tokens = tuple(sorted(graph_tokens or ()))
+        self._allow_eager_rows, self._warned_eager = allow_eager_rows, False
         self._lora_aliases: dict[str, str] = dict(lora_paths or {})
         if any(
             pin is not None and (not isinstance(pin, str) or not is_immutable_revision(pin))
@@ -415,6 +426,13 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
 
         if not device.startswith("cuda"):
             raise ValueError("The in-process label-token engine runs on CUDA devices only")
+        if self._linear == "fp8_triton":
+            capability = torch.cuda.get_device_capability(device)
+            if capability < _FP8_CAPABILITY:
+                raise ValueError(
+                    f"linear fp8_triton needs a GPU of CUDA compute capability 8.9 (Ada) or newer; {device} has "
+                    f"{capability[0]}.{capability[1]}. Use linear bf16 there"
+                )
         directory = resolve_checkpoint(self._model_name_or_path, revision=self._revision, allow_patterns=_FILES)
         reserved = torch.cuda.memory_reserved(device)
         install_transformers_security_fixes()
@@ -427,6 +445,8 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         self._suffix_ids = tokenizer(suffix, add_special_tokens=False)["input_ids"] if suffix else []
         if self._max_prompt_tokens is not None and self._max_prompt_tokens <= len(prefix_ids) + len(self._suffix_ids):
             raise ValueError("max_prompt_tokens must hold the whole prompt template and at least one token of text")
+        shared_prefix = self._shared_prefix(tokenizer) if self._reuse_prefix else []
+        self._check_graphs_cover_rows(len(shared_prefix))
         # Before the base weights, so an adapter that cannot be fetched fails the load in seconds, not minutes.
         preloads = {source: self.fetch_lora(source) for source in sorted(self._preloaded)}
         engine = fast.Engine(fast.Model(directory, label_ids, device, self._linear))
@@ -447,11 +467,23 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
                 max(row_limit, min(self._max_forward_tokens, max(self._graph_tokens, default=self._max_forward_tokens)))
             )
             if self._reuse_prefix:
-                engine.set_prefix(self._shared_prefix(tokenizer))
+                engine.set_prefix(shared_prefix)
         self._warm_up(tokenizer)
         for source, fetched in preloads.items():
             self.load_lora(source, source=fetched)
         self._footprint = torch.cuda.memory_reserved(device) - reserved
+
+    def _check_graphs_cover_rows(self, prefix: int) -> None:
+        """Refuse graphs that the longest accepted row, less the ``prefix`` tokens it shares, does not fit."""
+        if not self._graph_tokens or self._allow_eager_rows:
+            return
+        longest = min(self._max_prompt_tokens or self._max_seq_length, self._max_seq_length) - prefix
+        if longest > self._graph_tokens[-1]:
+            raise ValueError(
+                f"graph_tokens reach {self._graph_tokens[-1]} tokens, but a row can have {longest} after the shared "
+                f"prefix and would run eagerly. Add a bucket of at least {longest}, lower max_prompt_tokens or "
+                "max_seq_length, or set allow_eager_rows"
+            )
 
     def warmup(self) -> None:
         """Record the CUDA graphs; the model loader holds every recording off while ``load`` runs."""
@@ -946,6 +978,15 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
                         logits = self._graphs.run(chunk, adapters)
                         logits = logits.clone() if logits is not None else None
                 if logits is None:
+                    if self._graphs is not None and not self._warned_eager:
+                        self._warned_eager = True
+                        logger.warning(
+                            "Label-token model '%s' ran %d rows eagerly: no CUDA graph fits them (longest %d tokens)."
+                            " Later eager forwards are not logged",
+                            self._model_name_or_path,
+                            len(chunk),
+                            max(map(len, chunk)),
+                        )
                     with self._launch_lock:
                         logits = self._engine.run_exact(chunk, adapters)
                 out.append(logits)

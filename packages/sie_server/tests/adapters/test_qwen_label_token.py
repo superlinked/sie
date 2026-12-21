@@ -132,6 +132,7 @@ def cuda_free(monkeypatch, checkpoint):
     monkeypatch.setattr(fast, "Model", Model)
     monkeypatch.setattr(fast, "Engine", Engine)
     monkeypatch.setattr(qwen_label_token, "resolve_checkpoint", lambda *args, **kwargs: checkpoint)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 9))
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: 0)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
     monkeypatch.setattr(torch.cuda, "Stream", Stream)
@@ -216,6 +217,7 @@ def _groups(texts_by_lora):
         ({"max_forward_tokens": 2048, "graph_tokens": [128, 4096]}, "graph_tokens"),
         ({"graph_tokens": [0, 128]}, "graph_tokens"),
         ({"graph_tokens": [128.0]}, "graph_tokens"),
+        ({"graph_tokens": [512], "allow_eager_rows": "yes"}, "allow_eager_rows"),
     ],
 )
 def test_invalid_configuration_fails_before_the_engine_starts(options, match):
@@ -243,6 +245,7 @@ def test_a_profile_may_declare_every_option():
             "max_forward_tokens": 2048,
             "reuse_prefix": True,
             "graph_tokens": [128, 256],
+            "allow_eager_rows": False,
             "lora_paths": {"a": "acme/policy-a"},
             "lora_revisions": {"acme/policy-a": "a" * 40},
             "preload_loras": ["a"],
@@ -647,10 +650,69 @@ class Graphs:
         return None
 
 
+EAGER = {"allow_eager_rows": True}
+
+
+@pytest.mark.parametrize(
+    ("options", "longest"),
+    [
+        ({"max_seq_length": 512, "reuse_prefix": False}, 512),
+        ({"max_seq_length": 512, "max_prompt_tokens": 257, "reuse_prefix": False}, 257),
+        ({"max_seq_length": 512, "max_prompt_tokens": 300}, None),
+    ],
+)
+def test_graphs_must_hold_the_longest_row_the_model_accepts(cuda_free, checkpoint, tmp_path, options, longest):
+    with pytest.raises(ValueError, match="allow_eager_rows") as error:
+        loaded(checkpoint, tmp_path, max_forward_tokens=2048, graph_tokens=[128, 256], **options)
+    if longest is not None:
+        assert f"can have {longest} " in str(error.value)
+
+
+def test_the_shared_prefix_does_not_count_against_the_largest_graph(cuda_free, checkpoint, tmp_path):
+    _, engine, _ = loaded(checkpoint, tmp_path)
+    prefix = len(engine.prefix)
+    assert prefix > 0
+
+    adapter, _, _ = loaded(checkpoint, tmp_path, max_prompt_tokens=128 + prefix, graph_tokens=[128])
+    assert adapter._graph_tokens == (128,)
+    with pytest.raises(ValueError, match="can have 129 "):
+        loaded(checkpoint, tmp_path, max_prompt_tokens=129 + prefix, graph_tokens=[128])
+
+
+def test_the_first_eager_forward_of_a_model_with_graphs_is_logged_once(
+    cuda_free, checkpoint, tmp_path, monkeypatch, caplog
+):
+    monkeypatch.setattr(fast, "PackedGraphs", Graphs)
+    adapter, _, _ = loaded(checkpoint, tmp_path, graph_tokens=[512])
+    score(adapter, ["before any graph is recorded"])
+    assert "eagerly" not in caplog.text
+
+    adapter.warmup()
+    score(adapter, ["one"])
+    score(adapter, ["two"])
+    assert caplog.text.count("eagerly") == 1
+
+
+def test_fp8_needs_a_gpu_that_has_it(cuda_free, checkpoint, tmp_path, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 6))
+    with pytest.raises(ValueError, match=r"compute capability 8\.9 .* has 8\.6"):
+        loaded(checkpoint, tmp_path)
+
+    adapter = QwenLabelTokenAdapter(str(checkpoint), prompt_template=TEMPLATE, labels=LABELS, none_label=" NONE")
+    adapter.load("cuda:0")
+    assert score(adapter, ["hello"])[0]["q0"]["type"] == "noul"
+
+
 def test_warm_up_primes_a_row_longer_than_the_largest_graph(cuda_free, checkpoint, tmp_path, monkeypatch):
     monkeypatch.setattr(fast, "PackedGraphs", Graphs)
     _, engine, _ = loaded(
-        checkpoint, tmp_path, max_seq_length=512, max_forward_tokens=2048, graph_tokens=[128, 256], reuse_prefix=False
+        checkpoint,
+        tmp_path,
+        max_seq_length=512,
+        max_forward_tokens=2048,
+        graph_tokens=[128, 256],
+        reuse_prefix=False,
+        **EAGER,
     )
 
     assert engine.primed == 512
@@ -661,7 +723,13 @@ def test_graphs_are_recorded_by_the_warm_up_and_count_in_the_footprint(cuda_free
     reserved = itertools.count(0, 100)
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: next(reserved))
     adapter, _, _ = loaded(
-        checkpoint, tmp_path, max_seq_length=512, max_forward_tokens=2048, graph_tokens=[128, 256], reuse_prefix=False
+        checkpoint,
+        tmp_path,
+        max_seq_length=512,
+        max_forward_tokens=2048,
+        graph_tokens=[128, 256],
+        reuse_prefix=False,
+        **EAGER,
     )
     assert adapter._graphs is None, "the loader keeps every recording off while load() runs"
     assert adapter.memory_footprint() == 100
@@ -1674,6 +1742,20 @@ def test_a_preload_that_cannot_be_attached_fails_the_load(cuda_free, lora_source
 def test_the_engines_lora_limit_bounds_the_preloads(cuda_free, lora_sources):
     with pytest.raises(ValueError, match="SIE_MAX_LORAS_PER_MODEL"):
         load_through_the_loader(lora_sources, preload_loras=["a", "b", "c"], max_loras=2)
+
+
+@pytest.mark.parametrize(("declared", "slots"), [(None, 4), (2, 2), (4, 4)])
+def test_a_profile_may_keep_fewer_adapters_than_the_engines_limit(cuda_free, lora_sources, declared, slots):
+    options = {} if declared is None else {"max_loaded_loras": declared}
+    registry, adapter = load_through_the_loader(lora_sources, max_loras=4, **options)
+
+    assert adapter._max_loaded_loras == slots
+    assert registry._loaded["acme/policy"].max_loras == slots
+
+
+def test_a_profile_that_declares_more_adapters_than_the_engines_limit_does_not_load(cuda_free, lora_sources):
+    with pytest.raises(ValueError, match=r"max_loaded_loras 64.*at most 10.*SIE_MAX_LORAS_PER_MODEL"):
+        load_through_the_loader(lora_sources, max_loras=10, max_loaded_loras=64)
 
 
 @contextlib.asynccontextmanager
