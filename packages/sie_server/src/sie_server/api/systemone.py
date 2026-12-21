@@ -73,6 +73,7 @@ DECISION_ADAPTERS = frozenset(
         "sie_server.adapters.sglang.decision:SGLangDecisionAdapter",
         "sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter",
         "sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter",
+        "sie_server.adapters.decision.qwen_rule_reader:QwenRuleReaderAdapter",
         "sie_server.adapters.sequence_classification.adapter:SequenceClassificationAdapter",
     }
 )

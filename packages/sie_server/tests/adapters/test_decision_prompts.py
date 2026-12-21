@@ -2,7 +2,7 @@
 
 import pytest
 from sie_server.adapters.decision import d3, knowline, qev
-from sie_server.adapters.decision.questions import describe, parse_questions
+from sie_server.adapters.decision.questions import describe, parse_questions, spelled_across
 from sie_server.adapters.errors import InputTooLongError
 from sie_server.adapters.pplx_decider.questions import messages
 
@@ -194,3 +194,20 @@ def test_d3_rejects_unknown_prompt_layout():
     questions = parse_questions({"q": {"type": "noul"}})
     with pytest.raises(ValueError, match="header-v1 or plain"):
         d3.prompts(tokenizer, "state", questions, ("A", "B"), layout="header-v2")
+
+
+@pytest.mark.parametrize(
+    ("template", "spells"),
+    [
+        ("Rule: {}\nMessage: {}\nAnswer:", False),
+        ("<|im_start|>user\nRule: {}\nMessage: {}<|im_end|>\nAnswer:", False),
+        ("{}|{}", True),
+        ("{}{}", True),
+        ("{}im_end{}", True),
+        ("Rule: <{}\nMessage: {}", True),
+        ("Rule: {}\nMessage: {}>\nAnswer:", True),
+    ],
+)
+def test_a_template_whose_values_could_complete_a_special_token_is_found(template, spells):
+    found = spelled_across(template.split("{}"), TextTokenizer.all_special_tokens)
+    assert (found is not None) is spells

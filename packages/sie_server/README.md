@@ -889,6 +889,44 @@ weights do not exist yet. If a named adapter cannot be loaded, the model does
 not load. The preloads may not exceed `max_loaded_loras`, and must leave a slot
 free when `lora_paths` declares other adapters.
 
+An adapter whose `adapter_config.json` records another commit of this model's
+repository as its base (`base_model_name_or_path` and `revision`) is refused
+when it loads.
+
+#### Rules in the prompt
+
+`sie_server.adapters.decision.qwen_rule_reader:QwenRuleReaderAdapter` runs the
+same engine for a checkpoint or LoRA trained to follow a rule written in the
+prompt. Its questions are open: a `predicate` question's `instructions` fill the
+template's `{instructions}` slot, on `/v1/decisions` and on `/v1/systemone`.
+
+```yaml
+adapter_path: sie_server.adapters.decision.qwen_rule_reader:QwenRuleReaderAdapter
+adapter_options:
+  loadtime:
+    prompt_template: "Rule: {instructions}\nMessage: {text}\nAnswer:"
+    labels: {applies: " YES"}
+    none_label: " NO"
+    linear: fp8_triton
+    max_seq_length: 2048
+    max_forward_tokens: 4096
+    graph_tokens: [256, 512, 1024, 2048]
+```
+
+`labels` names one label, whose token means that the rule applies, and
+`none_label` is the token that means it does not. Each question about an item is
+a row of its own, so an item with three rules costs three prompts; the rows of
+every item, rule and LoRA in a batch share forwards. A prompt longer than
+`max_seq_length` is refused with `INPUT_TOO_LONG` for its item and is never cut,
+so `max_prompt_tokens` is not accepted. `choice` and `score` questions,
+classification `labels` and segments are refused. The template needs some text
+between its two slots. A `version` in `decision_config.json` is returned by
+`/v1/systemone` and `extract`; answers to open questions on `/v1/decisions` have
+no version. Everything else, including LoRA slots and graphs, is as above.
+
+`QwenLabelTokenAdapter` has fixed questions: it answers its own labels and does
+not read `instructions`.
+
 ### GLiNER2.5 entity extraction
 
 `fastino/gliner2.5-base-v1`, `fastino/gliner2.5-small-v1`,

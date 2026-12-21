@@ -73,7 +73,7 @@ from sie_server.adapters.decision.label_scoring import (
     read_scoring_config,
     valid_unicode,
 )
-from sie_server.adapters.decision.questions import Question, neutralize
+from sie_server.adapters.decision.questions import Question, neutralize, spelled_across
 from sie_server.adapters.errors import InputTooLongError
 from sie_server.adapters.lora import LoraRuntimeConfig, LoraUnavailableError
 from sie_server.adapters.sglang._lora import validate_preload_loras
@@ -92,6 +92,7 @@ CALIBRATION_LIMIT = 1e3
 # in range up to lora_rank 64.
 MAX_LORA_SLOTS = 256
 _TEXT = "{text}"
+_INSTRUCTIONS = "{instructions}"
 _FILES = (
     "config.json",
     "model*.safetensors",
@@ -174,6 +175,9 @@ class Calibration:
 class LabelConfig:
     """Prompt, label tokens, scoring and calibration of a label-token checkpoint."""
 
+    # The parts of ``prompt_template`` a request fills in, each exactly once.
+    slots: ClassVar[tuple[str, ...]] = (_TEXT,)
+
     def __init__(
         self,
         prompt_template: str,
@@ -182,8 +186,9 @@ class LabelConfig:
         scoring: str,
         calibration: Mapping[str, Mapping[str, float]] | None,
     ) -> None:
-        if not isinstance(prompt_template, str) or prompt_template.count(_TEXT) != 1:
-            raise ValueError("prompt_template must contain exactly one {text} slot")
+        for slot in self.slots:
+            if not isinstance(prompt_template, str) or prompt_template.count(slot) != 1:
+                raise ValueError(f"prompt_template must contain exactly one {slot} slot")
         if not isinstance(labels, Mapping) or not 1 <= len(labels) <= MAX_LABELS:
             raise ValueError(f"labels must map 1 to {MAX_LABELS} question names to label tokens")
         has_none = none_label is not None
@@ -195,9 +200,19 @@ class LabelConfig:
         self.tokens = (*labels.values(), *(() if none_label is None else (none_label,)))
         self.has_none = has_none
 
+    def literals(self) -> list[str]:
+        """The template's own text around its slots."""
+        return re.split("|".join(map(re.escape, self.slots)), self.prompt_template)
+
+    def render(self, text: str, instructions: str = "") -> str:
+        """The prompt for ``text``. Filled in one pass, so a slot's name inside a value stays literal text."""
+        values = {_TEXT: text, _INSTRUCTIONS: instructions}
+        parts = re.split("|".join(f"({re.escape(slot)})" for slot in self.slots), self.prompt_template)
+        return "".join(values[part] if part in self.slots else part for part in parts if part)
+
     def token_ids(self, tokenizer: Any) -> tuple[int, ...]:
         """Each label is one token right after the rendered prompt (or given as its token id)."""
-        context = self.prompt_template.replace(_TEXT, "x")
+        context = self.render("x", "x")
         base = tokenizer.encode(context, add_special_tokens=False)
         ids = []
         for token in self.tokens:
@@ -311,6 +326,9 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         unload_fields=("_engine", "_graphs", "_tokenizer", "_inactive"),
         surfaces=("decisions", "fixed_questions"),
     )
+    label_config: ClassVar[type[LabelConfig]] = LabelConfig
+    # Whether ``max_prompt_tokens`` may cut a long prompt.
+    cuts_prompts: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -366,6 +384,8 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             raise ValueError("max_seq_length must be between 1 and 16384")
         if type(max_forward_tokens) is not int or not max_seq_length <= max_forward_tokens <= MAX_ITEM_TOKENS:
             raise ValueError("max_forward_tokens must cover one full row and be at most 32768")
+        if max_prompt_tokens is not None and not self.cuts_prompts:
+            raise ValueError("max_prompt_tokens would cut a rule or its text; max_seq_length refuses a longer prompt")
         if max_prompt_tokens is not None and (
             type(max_prompt_tokens) is not int or not 1 <= max_prompt_tokens <= max_seq_length
         ):
@@ -374,7 +394,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             raise ValueError("graph_tokens must be token counts between 1 and max_forward_tokens")
         if type(allow_eager_rows) is not bool:
             raise ValueError("allow_eager_rows must be true or false")
-        self._config = LabelConfig(prompt_template, labels, none_label, scoring, calibration)
+        self._config = self.label_config(prompt_template, labels, none_label, scoring, calibration)
         self._model_name_or_path, self._revision = str(model_name_or_path), revision
         self._linear = linear
         self._max_seq_length, self._max_forward_tokens = max_seq_length, max_forward_tokens
@@ -442,6 +462,11 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         reserved = torch.cuda.memory_reserved(device)
         install_transformers_security_fixes()
         tokenizer = AutoTokenizer.from_pretrained(str(directory), local_files_only=True, trust_remote_code=False)
+        escapes: list[str] = [str(token) for token in tokenizer.all_special_tokens]
+        escapes.sort(key=len, reverse=True)
+        spelled = spelled_across(self._config.literals(), escapes)
+        if spelled is not None:
+            raise ValueError(f"prompt_template: a value could spell {spelled} together with the text around its slot")
         base_scoring = self._read_scoring(directory)
         label_ids = self._config.token_ids(tokenizer)
         self._label_ids = tuple(label_ids)
@@ -460,8 +485,6 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             self._inactive = torch.zeros(
                 self._max_loaded_loras + 1, len(label_ids), dtype=torch.bool, device=engine.m.head.device
             )
-        escapes = [str(token) for token in tokenizer.all_special_tokens]
-        escapes.sort(key=len, reverse=True)
         self._escapes, self._escape_starts = escapes, frozenset(token[0] for token in escapes if token)
         self._base_scoring = base_scoring
         self._engine, self._tokenizer, self._device = engine, tokenizer, device
@@ -499,9 +522,9 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         reserved = torch.cuda.memory_reserved(self._device)
         row_limit = min(self._max_prompt_tokens or self._max_seq_length, self._max_seq_length)
         sample = [
-            self._tokenizer.encode(
-                self._config.prompt_template.replace(_TEXT, "warm up " * (i % 24)), add_special_tokens=False
-            )[:row_limit]
+            self._tokenizer.encode(self._config.render("warm up " * (i % 24), "warm up"), add_special_tokens=False)[
+                :row_limit
+            ]
             for i in range(512)
         ]
         graphs = fast.PackedGraphs(self._engine, self._graph_tokens, row_limit, self._engine.m.head.device)
@@ -535,7 +558,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         The engine reuses them only for rows that start with them, so a wrong guess costs speed, not results.
         """
         probes = ("a", "1", "!", " ", "\n", "Hello world", "你好", "\U0001f600", "x" * 64, "")
-        encoded = tokenizer([self._render(probe) for probe in probes], add_special_tokens=False)["input_ids"]
+        encoded = tokenizer([self._render(probe, probe) for probe in probes], add_special_tokens=False)["input_ids"]
         common = list(encoded[0])
         for ids in encoded[1:]:
             size = 0
@@ -549,7 +572,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         """Run one forward per power-of-two token count, so kernel autotuning happens at load, not on a request."""
         limit = min(self._max_prompt_tokens or self._max_seq_length, self._max_seq_length)
         rows = [
-            tokenizer.encode(self._config.prompt_template.replace(_TEXT, "warm up " * words), add_special_tokens=False)
+            tokenizer.encode(self._config.render("warm up " * words, "warm up"), add_special_tokens=False)
             for words in (2, 10, 20, 40, 80)
         ]
         rows = [row[:limit] for row in rows]
@@ -671,6 +694,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
 
     def _read_adapter_config(self, directory: Path) -> tuple[list[int] | None, torch.Tensor, _Scoring]:
         """An adapter's label row order (None without its own rows), left-out label tokens and scoring."""
+        self._check_base_revision(directory)
         order, inactive = None, torch.zeros(len(self._label_ids), dtype=torch.bool)
         present = [(directory / name).is_file() for name in _HEAD_FILES]
         if any(present) and not all(present):
@@ -693,6 +717,20 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
                         " active_label_token_ids"
                     )
         return order, inactive, scoring
+
+    def _check_base_revision(self, directory: Path) -> None:
+        """Refuse an adapter whose PEFT config records another commit of this model's repository as its base."""
+        path = directory / "adapter_config.json"
+        if self._revision is None or not is_immutable_revision(self._revision) or not path.is_file():
+            return
+        config = json.loads(path.read_text())
+        if not isinstance(config, dict) or config.get("base_model_name_or_path") != self._model_name_or_path:
+            return
+        recorded = config.get("revision")
+        if isinstance(recorded, str) and is_immutable_revision(recorded) and recorded != self._revision:
+            raise ValueError(
+                f"The adapter was trained on revision {recorded} of its base model; this model serves {self._revision}"
+            )
 
     def _inactive_labels(self, active: Any) -> torch.Tensor:
         """The model's label tokens, in its order, that an adapter's ``active_label_token_ids`` leaves out."""
@@ -793,7 +831,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
                         slot,
                         scoring,
                     )
-                except (InvalidInputError, LoraUnavailableError):
+                except (InvalidInputError, InputTooLongError, LoraUnavailableError):
                     continue
                 plans.append((group["items"], call, -1 if slot is None else slot))
             if len(plans) < 2:
@@ -886,7 +924,8 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         unscored = (~requested.all(-1) & (requested | left_out).all(-1)).tolist()
         return frozenset(name for name, row in scoring.segments.items() if unscored[row])
 
-    def _render(self, state: Any) -> str:
+    def _render(self, state: Any, instructions: str = "") -> str:
+        """The prompt for one input; ``instructions`` fill a prompted model's slot and are otherwise unused."""
         if not isinstance(state, str):
             raise InvalidInputError("This model reads one text, not messages or a JSON state")
         # The tokenizer fails the whole batch on text it cannot convert; only this input is at fault.
@@ -894,9 +933,10 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             raise InvalidInputError("The input is not valid Unicode text")
         if self._max_prompt_tokens is not None:
             state = state[: _CHARS_PER_TOKEN_BOUND * self._max_prompt_tokens]
-        if any(char in state for char in self._escape_starts):
-            state = neutralize(state, self._escapes)
-        return self._config.prompt_template.replace(_TEXT, state)
+        return self._config.render(self._neutralized(state), self._neutralized(instructions))
+
+    def _neutralized(self, text: str) -> str:
+        return neutralize(text, self._escapes) if any(char in text for char in self._escape_starts) else text
 
     def _encode(self, prompts: Sequence[str]) -> list[list[int]]:
         """Token ids of rendered prompts, cut to ``max_prompt_tokens``; cached so the cost hook's work is reused.

@@ -8,6 +8,9 @@
       "decisions",
       "fixed_questions"
     ],
+    "sie_server.adapters.decision.qwen_rule_reader:QwenRuleReaderAdapter": [
+      "decisions"
+    ],
     "sie_server.adapters.gliner2.decide:GLiNER2DecideAdapter": [
       "decisions"
     ],

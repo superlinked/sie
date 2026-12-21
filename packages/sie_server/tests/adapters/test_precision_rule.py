@@ -106,6 +106,7 @@ _PINNED = {
     "decision.base:DecisionBatchAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
     "decision.qwen:QwenDecisionAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
     "decision.qwen_label_token:QwenLabelTokenAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "decision.qwen_rule_reader:QwenRuleReaderAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
     "decision_lora.adapter:DecisionLoraAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
     "docling.adapter:DoclingAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
     "donut:DonutAdapter": ((F32, F32, F32), (F32, F32, F32), (F16, BF16, F32)),
