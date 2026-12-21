@@ -378,7 +378,9 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         self._max_prompt_tokens = max_prompt_tokens
         self._reuse_prefix = bool(reuse_prefix)
         self._graph_tokens = tuple(sorted(graph_tokens or ()))
-        self._allow_eager_rows, self._warned_eager = allow_eager_rows, False
+        self._allow_eager_rows = allow_eager_rows
+        # Forwards no recorded graph fits; the worker reports its growth as sie.worker.cuda_graph.eager_forwards.
+        self.eager_forwards = 0
         self._lora_aliases: dict[str, str] = dict(lora_paths or {})
         if any(
             pin is not None and (not isinstance(pin, str) or not is_immutable_revision(pin))
@@ -942,6 +944,17 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         encoded = iter(self._encode([p for p in prompts if p is not None]))
         return [MAX_ITEM_TOKENS * 4 if prompt is None else len(next(encoded)) for prompt in prompts]
 
+    def _count_eager_forward(self, rows: Sequence[Sequence[int]]) -> None:
+        self.eager_forwards += 1
+        if self.eager_forwards == 1:
+            logger.warning(
+                "Label-token model '%s' ran %d rows eagerly: no CUDA graph fits them (longest %d tokens)."
+                " Later eager forwards are counted, not logged",
+                self._model_name_or_path,
+                len(rows),
+                max(map(len, rows)),
+            )
+
     def label_logits(self, rows: Sequence[Sequence[int]], slots: Sequence[int] | None = None) -> torch.Tensor:
         """Label logits ``[len(rows), labels]`` for token rows, in forwards of at most ``max_forward_tokens``.
 
@@ -978,16 +991,9 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
                         logits = self._graphs.run(chunk, adapters)
                         logits = logits.clone() if logits is not None else None
                 if logits is None:
-                    if self._graphs is not None and not self._warned_eager:
-                        self._warned_eager = True
-                        logger.warning(
-                            "Label-token model '%s' ran %d rows eagerly: no CUDA graph fits them (longest %d tokens)."
-                            " Later eager forwards are not logged",
-                            self._model_name_or_path,
-                            len(chunk),
-                            max(map(len, chunk)),
-                        )
                     with self._launch_lock:
+                        if self._graphs is not None:
+                            self._count_eager_forward(chunk)
                         logits = self._engine.run_exact(chunk, adapters)
                 out.append(logits)
                 chunk, owners, used = ([row], [i], len(row)) if row is not None and i is not None else ([], [], 0)

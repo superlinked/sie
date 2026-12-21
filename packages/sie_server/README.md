@@ -839,7 +839,8 @@ load. With `reuse_prefix: false`, `max_prompt_tokens: 200` and
 it, and longer rows then run eagerly, their kernel launches holding the GIL.
 Two other forwards run eagerly in any case: more rows than a bucket has slots
 and, with `reuse_prefix`, rows that do not all start with the shared prefix. The
-first eager forward of a model with graphs is logged as a warning.
+first eager forward of a model with graphs is logged as a warning, and every one
+is counted in `sie.worker.cuda_graph.eager_forwards`.
 
 `linear: fp8_triton` needs a GPU of CUDA compute capability 8.9 (Ada) or newer;
 the model does not load on an older one.

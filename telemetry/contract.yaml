@@ -82,6 +82,10 @@ cardinality_budgets:
         metrics: [sie.worker.upstream.breaker.open]
         formula: lane_per_process * upstream_per_process
         limit: 17
+      eager_forwards:
+        metrics: [sie.worker.cuda_graph.eager_forwards]
+        formula: catalog_series_pairs
+        limit: 257
     applies_to:
       service: sie-worker
       runtime: python
@@ -2499,6 +2503,14 @@ metrics:
     unit: "{model}"
     attributes: worker_eviction
     prometheus_name: sie_worker_model_evictions_total
+    export: [prometheus, otlp]
+  - name: sie.worker.cuda_graph.eager_forwards
+    owner: worker_python_engine
+    facade_event: worker.eager_forwards_run
+    type: counter
+    unit: "{forward}"
+    attributes: worker_model
+    prometheus_name: sie_worker_cuda_graph_eager_forwards_total
     export: [prometheus, otlp]
 
   # Generation is currently implemented by the Python engine. It remains in

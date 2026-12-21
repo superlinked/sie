@@ -686,11 +686,13 @@ def test_the_first_eager_forward_of_a_model_with_graphs_is_logged_once(
     adapter, _, _ = loaded(checkpoint, tmp_path, graph_tokens=[512])
     score(adapter, ["before any graph is recorded"])
     assert "eagerly" not in caplog.text
+    assert adapter.eager_forwards == 0
 
     adapter.warmup()
     score(adapter, ["one"])
     score(adapter, ["two"])
     assert caplog.text.count("eagerly") == 1
+    assert adapter.eager_forwards == 2
 
 
 def test_fp8_needs_a_gpu_that_has_it(cuda_free, checkpoint, tmp_path, monkeypatch):
