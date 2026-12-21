@@ -29,3 +29,4 @@ mod queue;
 mod server;
 mod state;
 mod types;
+mod work_item;

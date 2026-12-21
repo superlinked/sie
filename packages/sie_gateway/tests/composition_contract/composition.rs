@@ -154,11 +154,13 @@ fn queue_resolves() {
         queue::UpstreamTokenUsage = streaming::UpstreamTokenUsage,
         queue::UsageBlock = streaming::UsageBlock,
         dyn queue::WorkDispatcher = dyn dispatch::WorkDispatcher,
+        queue::WorkItemRef<'static> = publisher::WorkItemRef<'static>,
         queue::WorkParams = publisher::WorkParams,
         queue::WorkResult = publisher::WorkResult,
     );
     let _ = queue::canonical_work_item_id;
     let _ = queue::create_payload_store;
+    let _ = queue::encode_work_items;
 }
 
 #[test]

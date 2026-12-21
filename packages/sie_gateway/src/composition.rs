@@ -76,8 +76,8 @@ pub mod observability {
     };
 }
 
-/// The dispatch seam, the work and result types that cross it, and the
-/// payload store.
+/// The dispatch seam, the work and result types that cross it, the work item
+/// sent to workers with its encoder, and the payload store.
 pub mod queue {
     pub use crate::queue::dispatch::{
         DispatchBackpressure, DispatchDurability, DispatchError, DispatchInvalidInput,
@@ -87,8 +87,9 @@ pub mod queue {
     pub use crate::queue::lane_admission::LaneKey;
     pub use crate::queue::payload_store::{create_payload_store, LocalPayloadStore, PayloadStore};
     pub use crate::queue::publisher::{
-        ChatImage, ChatMessage, GenerateInput, GenerateParams, GrammarSpec, PendingGenerationGroup,
-        PendingGenerationSnapshot, PublishTarget, UnitCounts, WorkParams, WorkResult,
+        encode_work_items, ChatImage, ChatMessage, GenerateInput, GenerateParams, GrammarSpec,
+        PendingGenerationGroup, PendingGenerationSnapshot, PublishTarget, UnitCounts, WorkItemRef,
+        WorkParams, WorkResult,
     };
     pub use crate::queue::streaming::{
         CandidateData, ChunkApplied, ChunkEnvelope, ChunkError, StreamCollector, StreamOutcome,

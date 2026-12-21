@@ -563,8 +563,22 @@ pub struct GenerateParams {
 /// message the worker readers check too.
 /// Deserialization is intentionally not supported; results arrive as
 /// `WorkResult`.
-#[derive(Debug, Serialize)]
-struct WorkItemRef<'a> {
+///
+/// `Default` lets code outside this crate name only the fields it sets. A
+/// literal that ends in `..Default::default()` still compiles when a field is
+/// added later, and does not set that field: check the changelog.
+///
+/// The default is not a valid item, and a worker does not report every field
+/// left at its default. Set:
+///
+/// - the ids, the counts, the operation, the model, the pool, the machine
+///   profile and the input;
+/// - `reply_subject`, when results return over NATS: with an empty one the
+///   work runs and its result is dropped;
+/// - `bundle_config_hash`: an empty one skips the worker's config check;
+/// - `timestamp`: without it a `deadline` is ignored.
+#[derive(Debug, Default, Serialize)]
+pub struct WorkItemRef<'a> {
     pub work_item_id: &'a str,
     pub request_id: &'a str,
     pub item_index: u32,
@@ -629,6 +643,15 @@ struct WorkItemRef<'a> {
     pub traceparent: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tracestate: Option<&'a str>,
+}
+
+/// Encode a batch of work items for a transport that hands a worker all of
+/// them in one message: a msgpack array of the maps the gateway publishes one
+/// by one. The maps carry field names, because the readers find a field by
+/// its name and a field may be added between releases.
+#[allow(dead_code)] // Composition API; the gateway publishes each item on its own.
+pub fn encode_work_items(items: &[WorkItemRef<'_>]) -> Result<Vec<u8>, String> {
+    rmp_serde::to_vec_named(items).map_err(|error| format!("msgpack encode: {error}"))
 }
 
 /// The requested model id a work item carries: present only when it differs
