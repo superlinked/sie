@@ -473,7 +473,7 @@ async def _system_one(
         except InputTooLongError as e:
             raise error_handler.handle_input_too_long(e) from e
         except ValueError as e:
-            raise error_handler.handle_value_error(e) from e
+            raise error_handler.handle_value_error(e, request_options) from e
         except Exception as e:
             raise error_handler.handle_inference_error(e, "Decision") from e
 
@@ -599,7 +599,7 @@ async def decision_extract(
         except InputTooLongError as e:
             raise error_handler.handle_input_too_long(e) from e
         except ValueError as e:
-            raise error_handler.handle_value_error(e) from e
+            raise error_handler.handle_value_error(e, request_options) from e
         except Exception as e:
             raise error_handler.handle_inference_error(e, "Decision") from e
 

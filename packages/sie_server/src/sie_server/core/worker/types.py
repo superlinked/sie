@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from sie_server.core.inference_output import EncodeOutput, ExtractOutput, ScoreOutput
 from sie_server.core.oom import OomRecoveryConfig, OomRecoveryStats
 from sie_server.core.timing import RequestTiming
+from sie_server.types.inputs import LoraSelectionError
 
 if TYPE_CHECKING:
     from sie_server.config.model import ProfileAdaptiveBatching
@@ -155,6 +156,34 @@ class LoraNotReadyError(RuntimeError):
     def __init__(self, message: str, *, retry_after_s: int) -> None:
         super().__init__(message)
         self.retry_after_s = retry_after_s
+
+
+class LoraLoadFailedError(LoraSelectionError):
+    """Raised on a request whose declared LoRA failed to load for a reason a retry does not fix.
+
+    A :class:`LoraSelectionError`, so every surface answers a terminal 400 for
+    this selection and nothing records the base model as failed. The text does
+    not name the LoRA, which can be a profile's declared source that the
+    caller never sent; :meth:`describe` names it for a caller who did.
+    """
+
+    def __init__(self, lora: str, *, model: str, reason: str) -> None:
+        super().__init__(f"The LoRA adapter this request selects failed to load on model '{model}': {reason}")
+        self.lora = lora
+        self.model = model
+        self.reason = reason
+
+    def describe(self, request_options: dict[str, Any] | None) -> str:
+        """The error text for a caller who sent ``request_options``."""
+        return f"{lora_subject(self.lora, request_options)} failed to load on model '{self.model}': {self.reason}"
+
+
+def lora_subject(lora: str, request_options: dict[str, Any] | None) -> str:
+    """Name ``lora`` only when the caller's own options carry it, otherwise the profile that selects it."""
+    options = request_options or {}
+    if lora in (options.get("lora_id"), options.get("lora"), options.get("lora_adapter")):
+        return f"LoRA '{lora}'"
+    return f"The LoRA adapter of profile '{options.get('profile') or 'default'}'"
 
 
 @dataclass

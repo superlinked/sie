@@ -58,8 +58,9 @@ use super::serving_disclosure::{
 use super::worker_outcome::{
     map_chat_finish_reason, unary_client_error_code, unary_retryable_error_code,
     unary_terminal_client_error, COLD_START_RATE_LIMITED_ERROR_CODE, INPUT_TOO_LONG_ERROR_CODE,
-    INVALID_INPUT_ERROR_CODE, MODEL_LOADING_ERROR_CODE, MODEL_LOADING_RETRY_AFTER,
-    PAYLOAD_TOO_LARGE_ERROR_CODE, QUEUE_FULL_RETRY_AFTER, RESOURCE_EXHAUSTED_RETRY_AFTER,
+    INVALID_INPUT_ERROR_CODE, LORA_LOADING_ERROR_CODE, MODEL_LOADING_ERROR_CODE,
+    MODEL_LOADING_RETRY_AFTER, PAYLOAD_TOO_LARGE_ERROR_CODE, QUEUE_FULL_RETRY_AFTER,
+    RESOURCE_EXHAUSTED_RETRY_AFTER,
 };
 // Only the child test modules read these through `use super::*`.
 pub(crate) use super::worker_outcome::{
@@ -68,8 +69,8 @@ pub(crate) use super::worker_outcome::{
 };
 #[cfg(test)]
 use super::worker_outcome::{
-    LORA_LOADING_ERROR_CODE, LORA_LOADING_RETRY_AFTER, QUEUE_FULL_ERROR_CODE,
-    RATE_LIMIT_EXCEEDED_RETRY_AFTER, RESOURCE_EXHAUSTED_ERROR_CODE,
+    LORA_LOADING_RETRY_AFTER, QUEUE_FULL_ERROR_CODE, RATE_LIMIT_EXCEEDED_RETRY_AFTER,
+    RESOURCE_EXHAUSTED_ERROR_CODE,
 };
 
 #[allow(unused_imports)]
@@ -5138,7 +5139,7 @@ async fn queue_mode_proxy(
             .iter_mut()
             .filter_map(|result| result.error.as_mut())
         {
-            *error = error.replace(source.as_str(), "the alias's LoRA adapter");
+            *error = hide_alias_lora_source(error, source);
         }
     }
     let errors: Vec<&publisher::WorkResult> = results.iter().filter(|r| !r.success).collect();
@@ -5195,28 +5196,44 @@ async fn queue_mode_proxy(
         }
     }
 
-    if successful.is_empty() && !errors.is_empty() && !whole_batch {
-        if let Some(code) = unanimous_client_error_code(&errors) {
-            let first_msg = errors
-                .first()
-                .and_then(|result| result.error.as_deref())
-                .unwrap_or("Worker rejected invalid input");
-            let openai_code = if code == "unsupported_field" {
-                oai_code::UNSUPPORTED_FIELD
-            } else {
-                oai_code::INVALID_REQUEST
-            };
-            return endpoint_error_response(
-                endpoint,
-                worker_error_http_status(code),
-                err_code::INVALID_REQUEST,
-                oai_type::INVALID_REQUEST,
-                openai_code,
-                None,
-                first_msg,
-            );
-        }
+    // The same holds for `invalid_request` and `unsupported_field`, on every
+    // route. Such a refusal may be about the whole request, such as its LoRA, or
+    // about one item, such as audio that does not decode. Either way, an answer
+    // without the refused items would be incomplete.
+    if let Some(code) = (!whole_batch)
+        .then(|| unanimous_client_error_code(&errors))
+        .flatten()
+    {
+        let first_msg = errors
+            .first()
+            .and_then(|result| result.error.as_deref())
+            .unwrap_or("Worker rejected invalid input");
+        let message = match errors.first() {
+            Some(refused) if !successful.is_empty() => {
+                format!(
+                    "Item at index {} was refused: {first_msg}",
+                    refused.item_index
+                )
+            }
+            _ => first_msg.to_string(),
+        };
+        let openai_code = if code == "unsupported_field" {
+            oai_code::UNSUPPORTED_FIELD
+        } else {
+            oai_code::INVALID_REQUEST
+        };
+        return endpoint_error_response(
+            endpoint,
+            worker_error_http_status(code),
+            err_code::INVALID_REQUEST,
+            oai_type::INVALID_REQUEST,
+            openai_code,
+            None,
+            &message,
+        );
+    }
 
+    if successful.is_empty() && !errors.is_empty() && !whole_batch {
         if errors
             .iter()
             .all(|r| r.error_code.as_deref() == Some(MODEL_LOAD_FAILED_ERROR_CODE))
@@ -5259,6 +5276,21 @@ async fn queue_mode_proxy(
             return build_retryable_error_response(
                 code,
                 first_msg,
+                longest_worker_retry_after(&errors),
+            );
+        }
+        // One worker can refuse a LoRA that another is still loading, and the
+        // retry then finds one answer for every item.
+        if let Some(loading) = errors
+            .iter()
+            .find(|r| r.error_code.as_deref() == Some(LORA_LOADING_ERROR_CODE))
+        {
+            return build_retryable_error_response(
+                LORA_LOADING_ERROR_CODE,
+                loading
+                    .error
+                    .as_deref()
+                    .unwrap_or("Worker reported a retryable error"),
                 longest_worker_retry_after(&errors),
             );
         }
@@ -11268,6 +11300,19 @@ fn unanimous_terminal_client_error(
         .iter()
         .all(|result| result.error_code.as_deref() == Some(canonical))
         .then_some((status, canonical))
+}
+
+/// Rewrite a worker's error so that it does not name the alias's LoRA source.
+pub(crate) fn hide_alias_lora_source(error: &str, source: &str) -> String {
+    const NAME: &str = "the alias's LoRA adapter";
+    let hidden = error
+        .replace(&format!("LoRA '{source}'"), NAME)
+        .replace(&format!("'{source}'"), NAME)
+        .replace(source, NAME);
+    match hidden.strip_prefix(NAME) {
+        Some(rest) => format!("The alias's LoRA adapter{rest}"),
+        None => hidden,
+    }
 }
 
 fn unanimous_worker_error_message(errors: &[&publisher::WorkResult], code: &str) -> Option<String> {

@@ -2739,6 +2739,274 @@
         "code": "inference_error",
         "message": "unreadable"
       }
+    },
+    {
+      "name": "a_request_the_worker_refused_as_a_whole_is_not_one_inputs_error",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "a"
+          },
+          {
+            "input": "b"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "a"
+          },
+          {
+            "text": "b"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {},
+          "error": {
+            "code": "invalid_request",
+            "message": "LoRA 'tone' failed to load"
+          }
+        },
+        {
+          "data": {},
+          "error": {
+            "code": "invalid_request",
+            "message": "LoRA 'tone' failed to load"
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "failed": {
+        "status": 400,
+        "code": "invalid_request",
+        "message": "LoRA 'tone' failed to load"
+      }
+    },
+    {
+      "name": "a_whole_request_refusal_wins_over_an_answered_input",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "a"
+          },
+          {
+            "input": "b"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "a"
+          },
+          {
+            "text": "b"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {
+            "question_0": {
+              "type": "noul",
+              "noul": 0.5
+            }
+          }
+        },
+        {
+          "data": {},
+          "error": {
+            "code": "invalid_request",
+            "message": "LoRA 'tone' failed to load"
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "failed": {
+        "status": 400,
+        "code": "invalid_request",
+        "message": "LoRA 'tone' failed to load"
+      }
+    },
+    {
+      "name": "a_lora_one_worker_refused_and_another_is_loading_stays_retryable",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "a"
+          },
+          {
+            "input": "b"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "a"
+          },
+          {
+            "text": "b"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {},
+          "error": {
+            "code": "invalid_request",
+            "message": "LoRA 'tone' failed to load"
+          }
+        },
+        {
+          "data": {},
+          "error": {
+            "code": "LORA_LOADING",
+            "message": "LoRA 'tone' is loading"
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "failed": {
+        "status": 503,
+        "code": "LORA_LOADING",
+        "retry_after": "5",
+        "message": "LoRA 'tone' is loading"
+      }
+    },
+    {
+      "name": "a_lora_one_worker_is_loading_and_another_refused_stays_retryable",
+      "labels": [
+        "spam",
+        "harassment",
+        "violence"
+      ],
+      "request": {
+        "model": "acme/policy-classifier",
+        "inputs": [
+          {
+            "input": "a"
+          },
+          {
+            "input": "b"
+          },
+          {
+            "input": "c"
+          }
+        ],
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam"
+          }
+        ]
+      },
+      "extract": {
+        "items": [
+          {
+            "text": "a"
+          },
+          {
+            "text": "b"
+          },
+          {
+            "text": "c"
+          }
+        ],
+        "output_schema": {
+          "question_0": {
+            "type": "noul",
+            "name": "spam"
+          }
+        }
+      },
+      "native_results": [
+        {
+          "data": {},
+          "error": {
+            "code": "LORA_LOADING",
+            "message": "LoRA 'tone' is loading"
+          }
+        },
+        {
+          "data": {},
+          "error": {
+            "code": "invalid_request",
+            "message": "LoRA 'tone' failed to load"
+          }
+        },
+        {
+          "data": {},
+          "error": {
+            "code": "INVALID_INPUT",
+            "message": "unreadable"
+          }
+        }
+      ],
+      "input_tokens": 0,
+      "failed": {
+        "status": 503,
+        "code": "LORA_LOADING",
+        "retry_after": "5",
+        "message": "LoRA 'tone' is loading"
+      }
     }
   ],
   "fixed_invalid_requests": [

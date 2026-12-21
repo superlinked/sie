@@ -24,7 +24,7 @@ import yaml
 from peft import LoraConfig
 from peft.tuners.tuners_utils import BaseTunerLayer
 from safetensors.torch import load_file, save_file
-from sie_sdk import SIEClient
+from sie_sdk import RequestError, SIEClient
 from sie_server.adapters._base_adapter import BaseAdapter
 from sie_server.adapters.cross_encoder import CrossEncoderAdapter
 from sie_server.adapters.cross_encoder.runtime_lora import CrossEncoderLoraAdapter
@@ -38,6 +38,8 @@ from sie_server.core.prepared import ScorePreparedItem
 from sie_server.core.registry import ModelRegistry
 from sie_server.core.worker import ModelWorker, WorkerConfig
 from sie_server.core.worker.model_worker import PreformedScoreRequest
+from sie_server.ipc_types import ProcessScoreBatchRequest, ScoreBatchItem
+from sie_server.queue_executor import QueueExecutor
 from sie_server.types.inputs import Item
 from tokenizers import Tokenizer, models, normalizers, pre_tokenizers, processors
 from transformers import (
@@ -1148,3 +1150,128 @@ def test_real_score_routes_authorize_aliases_isolate_batches_and_evict(
         assert not app.state.registry.is_lora_loaded(model, "b")
         np.testing.assert_allclose(ready()[0], baseline, atol=1e-6, rtol=0)
         assert fetched == [paths["a"], paths["b"], paths["c"]]
+
+
+@pytest.fixture
+def broken_lora_models(checkpoint, tmp_path, monkeypatch):
+    """A models directory serving ``good`` and ``broken``, whose configuration has a field PEFT does not know."""
+    paths = {
+        "good": save_adapter(checkpoint, tmp_path / "good"),
+        "broken": save_adapter(checkpoint, tmp_path / "broken", use_future_transform=True),
+    }
+    profile = {
+        "adapter_path": "sie_server.adapters.cross_encoder.runtime_lora:CrossEncoderLoraAdapter",
+        "max_batch_tokens": 8192,
+        "adapter_options": {"loadtime": {"lora_paths": paths}},
+    }
+    config = {
+        "sie_id": "test/broken-lora",
+        "weights_path": str(checkpoint),
+        "inputs": {"text": True},
+        "tasks": {"score": {}},
+        "max_sequence_length": 64,
+        "profiles": {
+            "default": profile,
+            "preset": {"extends": "default", "adapter_options": {"runtime": {"lora": "broken"}}},
+        },
+    }
+    models = tmp_path / "models"
+    models.mkdir()
+    (models / "model.yaml").write_text(yaml.safe_dump(config))
+    monkeypatch.setenv("SIE_DISK_CACHE_ENABLED", "false")
+    return models
+
+
+BROKEN_LORA_TEXT = (
+    "failed to load on model 'test/broken-lora': Unsupported LoRA configuration field 'use_future_transform'"
+)
+
+
+@pytest.mark.usefixtures("_offline_apps")
+def test_a_permanently_broken_lora_is_a_terminal_error_over_http(
+    broken_lora_models, tmp_path, monkeypatch, serve_on_loopback
+):
+    async def no_watcher(self):
+        pass
+
+    monkeypatch.setattr(ModelRegistry, "start_hot_reload", no_watcher)
+    app = AppFactory.create_app(AppStateConfig(models_dir=str(broken_lora_models), device="cpu", remote_serving=False))
+    model = "test/broken-lora"
+    with (
+        serve_on_loopback(app) as url,
+        SIEClient(base_url=url, timeout_s=15, remote="forbid") as sdk,
+    ):
+
+        def score(options):
+            return sdk.score(model, QUERY, DOCS, options=options, provision_timeout_s=10, wait_for_capacity=True)
+
+        score({})
+        with pytest.raises(RequestError) as named:
+            score({"lora": "broken"})
+        with pytest.raises(RequestError) as preset:
+            score({"profile": "preset"})
+        assert app.state.registry.is_loaded(model)
+        assert not app.state.registry.is_failed(model)
+        score({})
+        score({"lora": "good"})
+
+    for error, subject in ((named, "LoRA 'broken'"), (preset, "The LoRA adapter of profile 'preset'")):
+        assert (error.value.status_code, error.value.code) == (400, "INVALID_INPUT")
+        assert f"{subject} {BROKEN_LORA_TEXT}" in str(error.value)
+        assert str(tmp_path) not in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_a_permanently_broken_lora_is_a_terminal_error_for_a_queue_worker(
+    checkpoint, broken_lora_models, tmp_path
+):
+    model = "test/broken-lora"
+    registry = ModelRegistry(models_dir=str(broken_lora_models), device="cpu")
+    executor = QueueExecutor(registry)
+
+    async def outcome(options, *, wait_for=()):
+        deadline = time.monotonic() + 20
+        while True:
+            item = ScoreBatchItem(
+                work_item_id="req.0",
+                request_id="req",
+                item_index=0,
+                total_items=1,
+                timestamp=time.time(),
+                query_item=QUERY,
+                score_items=DOCS,
+                options=options,
+            )
+            batch = await executor.process_score_batch(ProcessScoreBatchRequest(model_id=model, items=[item]))
+            (result,) = batch.outcomes
+            if result.error_code not in wait_for or time.monotonic() > deadline:
+                return result
+            await asyncio.sleep(0.05)
+
+    try:
+        while (state := await executor.ensure_model_ready(model)) != "ready":
+            assert state in {"loading_started", "loading_in_progress"}, state
+            await asyncio.sleep(0.05)
+        assert (await outcome({"lora": "broken"})).error_code == "LORA_LOADING"
+        named = await outcome({"lora": "broken"}, wait_for={"LORA_LOADING"})
+        preset = await outcome({"profile": "preset"}, wait_for={"LORA_LOADING"})
+        assert (await outcome({})).error is None
+        assert (await outcome({"lora": "good"}, wait_for={"LORA_LOADING"})).error is None
+        assert not registry.is_failed(model)
+
+        # Once the adapter is fixed and the backoff has passed, it loads without a model reload.
+        save_adapter(checkpoint, tmp_path / "fixed")
+        fixed = (tmp_path / "fixed" / "adapter_config.json").read_text()
+        (tmp_path / "broken" / "adapter_config.json").write_text(fixed)
+        assert (await outcome({"lora": "broken"})).error_code == "invalid_request"
+        registry._loaded[model].lora_failures[str(tmp_path / "broken")].retry_at = time.monotonic() - 1
+        assert (await outcome({"lora": "broken"})).error_code == "LORA_LOADING"
+        assert (await outcome({"lora": "broken"}, wait_for={"LORA_LOADING"})).error is None
+    finally:
+        await registry.unload_all_async()
+
+    for result, subject in ((named, "LoRA 'broken'"), (preset, "The LoRA adapter of profile 'preset'")):
+        assert result.disposition == "publish_error_and_ack"
+        assert result.error_code == "invalid_request", result.error
+        assert result.retry_after_s is None
+        assert result.error == f"{subject} {BROKEN_LORA_TEXT}"

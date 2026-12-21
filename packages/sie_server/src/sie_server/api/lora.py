@@ -10,6 +10,7 @@ from fastapi.responses import StreamingResponse
 from starlette.types import Receive, Scope, Send
 
 from sie_server.adapters._generation_base import aclose_with_error_precedence
+from sie_server.core.worker.types import LoraLoadFailedError
 
 if TYPE_CHECKING:
     from sie_server.config.model import ModelConfig
@@ -51,6 +52,15 @@ async def ensure_generation_lora(
         )
     try:
         ready, _ = await registry.ensure_lora_loaded_async(model, name)
+    except LoraLoadFailedError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "invalid_request",
+                "message": exc.describe({"lora_adapter": name}),
+                "param": "lora_adapter",
+            },
+        ) from exc
     except ValueError as exc:
         raise HTTPException(
             status_code=400,

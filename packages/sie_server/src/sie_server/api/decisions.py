@@ -798,8 +798,11 @@ def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, 
     if len(results) != len(request.items):
         raise ValueError("decision result count does not match the inputs")
     # A worker failure decides the response whatever order the items came back in, before
-    # any answers are compared; a terminal failure outranks a retryable one.
+    # any answers are compared; a terminal failure outranks a retryable one, except LORA_LOADING:
+    # one worker can refuse a LoRA that another is still loading.
     worker_failures: list[ItemFailedError] = []
+    retryable = RETRYABLE_ITEM_CODES | {"rate_limit_exceeded"}
+    lora_loading = any((result.get("error") or {}).get("code") == ErrorCode.LORA_LOADING.value for result in results)
     for result in results:
         item_error = result.get("error")
         answer = systemone.input_error(result)
@@ -812,13 +815,14 @@ def response_from_extract(results: list[dict[str, Any]], request: FixedRequest, 
         else:
             failure = None
         if failure is not None:
+            if lora_loading and failure is item_error and code not in retryable:
+                continue
             message = str(failure.get("message") or ITEM_FAILED_MESSAGE)
             if code == "MODEL_LOAD_FAILED":
                 message = MODEL_LOAD_FAILED_MESSAGE
             worker_failures.append(ItemFailedError(code, message))
     if worker_failures:
         # A rate-limited input is retried later too, so it does not outrank a terminal failure.
-        retryable = RETRYABLE_ITEM_CODES | {"rate_limit_exceeded"}
         raise next((f for f in worker_failures if f.code not in retryable), worker_failures[0])
     # During a checkpoint rollout the items of one request can be answered by different workers;
     # one response version must cover every answer. Checked over all answers before any renders.
@@ -928,7 +932,12 @@ async def _fixed_decisions(request: FixedRequest, http_request: Request, x_machi
     except ItemFailedError as exc:
         raise HTTPException(
             failure_status(exc.code),
-            {"message": exc.message, "type": "server_error", "param": None, "code": exc.code},
+            {
+                "message": exc.message,
+                "type": "invalid_request_error" if exc.code == "invalid_request" else "server_error",
+                "param": None,
+                "code": exc.code,
+            },
             headers=failure_headers(exc.code),
         ) from exc
     except (ArithmeticError, AttributeError, LookupError, TypeError, ValueError) as exc:

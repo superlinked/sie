@@ -1,14 +1,22 @@
-"""LoRA cache resolution with every network connection denied."""
+"""LoRA cache resolution, with every network connection denied except to a Hub on loopback."""
 
+import re
 import socket
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock
 
 import huggingface_hub
 import pytest
 from huggingface_hub.errors import EntryNotFoundError, LocalEntryNotFoundError
-from huggingface_hub.utils import HFValidationError
+from huggingface_hub.utils import HFValidationError, reset_sessions
+from sie_sdk import cache as sdk_cache
+from sie_sdk.storage import LocalBackend
 from sie_server.adapters._lora_source import resolve_lora_source
+from sie_server.adapters.lora import LoraRefusedError
+from sie_server.core.load_errors import permanent_lora_failure
 
 SHA = "a" * 40
 OTHER_SHA = "b" * 40
@@ -492,3 +500,144 @@ def test_explicit_incomplete_directory_still_fails_locally(
     (directory / filename).unlink()
     with pytest.raises(ValueError, match=f"ships no {filename}"):
         resolve_lora_source(str(directory))
+
+
+class Hub(ThreadingHTTPServer):
+    """The two Hub routes a snapshot needs; ``status`` overrides the answer for "api" or a file name."""
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), HubHandler)
+        self.files = {name: f"weights of {name}".encode() for name in FILES}
+        self.status: dict[str, int] = {}
+        self.cut: set[str] = set()
+
+
+class HubHandler(BaseHTTPRequestHandler):
+    server: Hub
+
+    def log_message(self, *_args: object) -> None:
+        pass
+
+    def _answer(self, status: int, body: bytes = b"", *, send: int | None = None, **headers: str) -> None:
+        self.send_response(status)
+        for name, value in {"X-Repo-Commit": SHA, "Content-Length": str(len(body)), **headers}.items():
+            self.send_header(name.replace("_", "-"), value)
+        self.end_headers()
+        if self.command == "GET":
+            self.wfile.write(body[:send])
+
+    def do_GET(self) -> None:
+        if self.path.startswith("/api/"):
+            siblings = ",".join(f'{{"rfilename":"{name}"}}' for name in self.server.files)
+            body = f'{{"id":"tenant-a/adapter","sha":"{SHA}","siblings":[{siblings}]}}'.encode()
+            status = self.server.status.get("api", 200)
+            self._answer(status, body if status == 200 else b"", Content_Type="application/json")
+            return
+        name = re.sub(r"\?.*", "", self.path).rpartition("/")[2]
+        if (status := self.server.status.get(name, 200)) != 200:
+            self._answer(status)
+        elif name not in self.server.files:
+            self._answer(404, X_Error_Code="EntryNotFound")
+        else:
+            body = self.server.files[name]
+            self._answer(200, body, send=4 if name in self.server.cut else None, ETag=f'"{name}"')
+
+    def do_HEAD(self) -> None:
+        self.do_GET()
+
+
+@pytest.fixture
+def hub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Hub]:
+    monkeypatch.setenv("SIE_LOCAL_CACHE", str(tmp_path / "local"))
+    monkeypatch.delenv("SIE_CLUSTER_CACHE", raising=False)
+    monkeypatch.setenv("SIE_HF_FALLBACK", "true")
+    monkeypatch.setattr("huggingface_hub.constants.HF_HUB_OFFLINE", False)
+    monkeypatch.setattr("time.sleep", lambda _seconds: None)
+    with Hub() as server:
+        endpoint = f"http://127.0.0.1:{server.server_port}"
+        monkeypatch.setattr("huggingface_hub.constants.ENDPOINT", endpoint)
+        # The module-level client and its cached sessions keep the settings they were created with.
+        monkeypatch.setattr("huggingface_hub.hf_api.api.endpoint", endpoint)
+        reset_sessions()
+        monkeypatch.setattr(
+            "huggingface_hub.file_download.HUGGINGFACE_CO_URL_TEMPLATE",
+            endpoint + "/{repo_id}/resolve/{revision}/{filename}",
+        )
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield server
+        reset_sessions()
+        server.shutdown()
+
+
+def refusal(revision: str | None = SHA) -> tuple[Exception, str | None]:
+    with pytest.raises(Exception) as failed:  # noqa: PT011 - the test asserts how the error is classified
+        resolve_lora_source("tenant-a/adapter", revision)
+    return failed.value, permanent_lora_failure(failed.value)
+
+
+@pytest.mark.parametrize("revision", [SHA, None], ids=["pinned", "default-branch"])
+@pytest.mark.parametrize("status", [429, 503, 401, 403])
+def test_a_download_that_stopped_after_the_config_stays_retryable(hub: Hub, status: int, revision: str | None) -> None:
+    hub.status["adapter_model.safetensors"] = 503
+    assert refusal(revision)[1] is None
+    # The Hub library now answers a failed listing with the partial snapshot.
+    hub.status = dict.fromkeys(("api", *FILES), status)
+    assert refusal(revision)[1] is None
+    hub.status = {"api": status}
+    directory = resolve_lora_source("tenant-a/adapter", revision)
+    assert [(directory / name).read_bytes() for name in FILES] == list(hub.files.values())
+
+
+def test_a_required_file_the_hub_says_is_absent_is_refused_for_good(hub: Hub) -> None:
+    del hub.files["adapter_model.safetensors"]
+    error, reason = refusal()
+    assert isinstance(error, LoraRefusedError)
+    assert reason == "its repository has no adapter_model.safetensors"
+
+
+def test_a_truncated_download_is_never_read_as_weights(hub: Hub, tmp_path: Path) -> None:
+    hub.cut.add("adapter_model.safetensors")
+    assert refusal()[1] is None
+    assert not list((tmp_path / "local").rglob("snapshots/*/adapter_model.safetensors"))
+    hub.cut.clear()
+    assert resolve_lora_source("tenant-a/adapter", SHA).is_dir()
+
+
+def test_an_interrupted_cluster_copy_is_never_read_as_weights(
+    cache_policy: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local, cluster = cache_policy
+    snapshot(cluster)
+
+    class Interrupted(LocalBackend):
+        def download_file(self, src: str, dst: Path) -> None:
+            if src.endswith("adapter_model.safetensors"):
+                dst.write_bytes(b"part")
+                raise ConnectionError("reset")
+            super().download_file(src, dst)
+
+    monkeypatch.setattr(sdk_cache, "get_storage_backend", lambda _path: Interrupted())
+    assert refusal()[1] is None
+    assert not list(local.rglob("snapshots/*/adapter_model.safetensors"))
+
+
+def test_an_unusable_cached_copy_of_a_remote_source_stays_retryable(cache_policy: tuple[Path, Path]) -> None:
+    local, _ = cache_policy
+    directory = snapshot(local)
+    foreign = local / "elsewhere"
+    foreign.write_bytes(b"x")
+    (directory / FILES[1]).unlink()
+    (directory / FILES[1]).symlink_to(foreign)
+    assert refusal()[1] is None
+
+
+@pytest.mark.parametrize("filename", [None, *FILES])
+def test_a_missing_or_incomplete_local_directory_is_refused_for_good(tmp_path: Path, filename: str | None) -> None:
+    directory = tmp_path / "adapter"
+    if filename is not None:
+        directory.mkdir()
+        for name in {*FILES} - {filename}:
+            (directory / name).write_bytes(b"x")
+    with pytest.raises(ValueError) as failed:  # noqa: PT011 - the test asserts how the error is classified
+        resolve_lora_source(str(directory))
+    assert permanent_lora_failure(failed.value) is not None

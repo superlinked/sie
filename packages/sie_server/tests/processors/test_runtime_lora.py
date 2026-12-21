@@ -7,6 +7,7 @@ import msgpack
 import pytest
 from sie_server.adapters.sglang.generation import SGLangGenerationAdapter
 from sie_server.config.model import ModelConfig
+from sie_server.core.worker.types import LoraLoadFailedError
 from sie_server.processors.streaming import StreamingProcessor, _ValidationError
 
 
@@ -68,14 +69,29 @@ def test_declared_selected_profile_alias_is_accepted(options):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("load", "error"),
+    [
+        ({"return_value": (False, True)}, {"code": "LORA_LOADING"}),
+        (
+            {"side_effect": LoraLoadFailedError("allowed", model="test/model", reason="bad field")},
+            {
+                "code": "invalid_request",
+                "message": "LoRA 'allowed' failed to load on model 'test/model': bad field",
+                "param": "lora_adapter",
+            },
+        ),
+    ],
+    ids=["loading", "broken"],
+)
 @pytest.mark.parametrize("chat", [False, True])
-async def test_cold_generate_and_chat_return_loading_without_inference(chat):
+async def test_cold_generate_and_chat_are_refused_without_inference(chat, load, error):
     adapter = SGLangGenerationAdapter("base", mem_fraction_static=0.5, lora_paths={"allowed": "org/allowed"})
     registry = Mock()
     registry.is_loaded.return_value = True
     registry.get.return_value = adapter
     registry.get_config.return_value = config()
-    registry.ensure_lora_loaded_async = AsyncMock(return_value=(False, True))
+    registry.ensure_lora_loaded_async = AsyncMock(**load)
     registry.lora_retry_after_s.return_value = 3
     registry.device = "cpu"
     nc = AsyncMock()
@@ -89,6 +105,6 @@ async def test_cold_generate_and_chat_return_loading_without_inference(chat):
     await proc.process(msg, "test/model")
     registry.ensure_lora_loaded_async.assert_awaited_once_with("test/model", "allowed")
     chunks = [msgpack.unpackb(call.args[1], raw=False) for call in nc.publish.await_args_list]
-    assert chunks[-1]["error"]["code"] == "LORA_LOADING"
+    assert error.items() <= chunks[-1]["error"].items()
     assert chunks[-1]["done"]
     msg.ack.assert_awaited_once()

@@ -1649,7 +1649,24 @@ embedding and decision requests use `options.lora` (or a declared source
 label tokens with its own label rows, so the adapters of one base model need
 not share a classification head.
 The first request for a cold adapter returns HTTP 503 `LORA_LOADING` with
-`Retry-After`; retry after loading finishes. Source files are downloaded outside
+`Retry-After`; retry after loading finishes. An adapter that is proven broken is
+refused with HTTP 400 and the reason instead, on every surface that selects a
+LoRA: do not retry that answer. The code is `INVALID_INPUT` from this server and
+`INVALID_REQUEST` from the gateway (`invalid_request` in the OpenAI error
+envelope). The proof is a file with wrong content, a missing
+or incomplete local directory, a repository, revision or required file that the
+Hub answers 404 for, or a missing Python dependency. The Hub also answers 404 for
+a private repository that this server's token cannot see. Any other failure keeps the
+503 however often it recurs, including network, disk, permission and memory
+errors, a Hub 401, 403 or 429, a gated repository, and an adapter the engine refuses to load.
+The worker tries either load again on a request that comes after a backoff of
+5 seconds, doubling up to 5 minutes. A fixed local directory, or a repository,
+revision or file that was missing on the Hub and now exists, therefore needs no
+model reload. A fix for a Hub adapter with wrong content is not picked up like
+this: its complete snapshot stays in the cache, and an unpinned revision is not
+downloaded again. Declare the fixed revision, or delete the cached copy (also from
+the cluster cache, if you use one).
+Source files are downloaded outside
 the inference mutation lock, while attachment may briefly pause SGLang's
 scheduler. Requests cannot supply a new repository or override its configured
 revision. Runtime adapters must contain ordinary LoRA A/B safetensors, without

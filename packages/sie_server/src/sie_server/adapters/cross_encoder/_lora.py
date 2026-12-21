@@ -322,13 +322,13 @@ class CrossEncoderLora:
         if canonical in self._loaded:
             return self._loaded[canonical]
         if len(self._loaded) >= self._max_loaded:
-            raise ValueError("CrossEncoder resident LoRA capacity is exhausted; evict an adapter first")
+            raise LoraUnavailableError("CrossEncoder resident LoRA capacity is exhausted; evict an adapter first")
         if source is None:
             source = self.fetch(canonical, revision)
         with self._source_lock:
             prepared = self._prepared.get(canonical)
             if prepared is None or prepared.directory.name != source:
-                raise ValueError("LoRA source must be the validated snapshot fetched for this declaration")
+                raise LoraUnavailableError("LoRA source must be the validated snapshot fetched for this declaration")
         adapter_name = PEFTLoRAMixin._peft_adapter_name(canonical)
         try:
             assert self._outer is not None
@@ -349,7 +349,7 @@ class CrossEncoderLora:
                 if not torch.isfinite(parameter).all() or not torch.equal(
                     parameter.detach(), weight.to(device=parameter.device, dtype=parameter.dtype)
                 ):
-                    raise ValueError(f"LoRA weight {key!r} was not installed exactly")
+                    raise LoraUnavailableError(f"LoRA weight {key!r} was not installed exactly")
                 parameter.requires_grad_(False)
                 parameters.append(parameter)
                 memory += parameter.numel() * parameter.element_size()

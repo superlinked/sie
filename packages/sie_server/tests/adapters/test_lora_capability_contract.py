@@ -25,7 +25,8 @@ from sie_server.adapters import _peft_lora_runtime
 from sie_server.adapters.cross_encoder import _lora as cross_encoder_lora
 from sie_server.adapters.cross_encoder._lora import CrossEncoderLora
 from sie_server.adapters.gliclass.runtime_lora import GLiClassLora
-from sie_server.adapters.lora import LoraUnavailableError
+from sie_server.adapters.lora import LoraRefusedError, LoraUnavailableError
+from sie_server.core.load_errors import permanent_lora_failure
 from transformers import BertConfig, BertForSequenceClassification, BertTokenizerFast
 
 PIN = "a" * 40
@@ -339,6 +340,28 @@ def test_an_unknown_active_config_field_is_refused(runtime, tmp_path, value):
 
     with pytest.raises(ValueError, match="Unsupported LoRA configuration field 'future_feature'"):
         lora.fetch("future")
+
+
+@pytest.mark.parametrize("name", ["/srv/private/lora", "token=secret", "a" * 65, "line\nbreak", ""])
+def test_a_field_name_that_is_no_identifier_is_not_shown(runtime, tmp_path, name):
+    path = _adapter(runtime, tmp_path / "future", [runtime.module(0, "query")], **{name: True})
+    lora = _bound(runtime, {"future": path}, 1)
+
+    with pytest.raises(LoraRefusedError) as refused:
+        lora.fetch("future")
+
+    assert str(refused.value) == "Unsupported LoRA configuration field"
+
+
+@pytest.mark.parametrize("content", ["[]", "null", '{"peft_type": "NEW"}', "{}"])
+def test_a_config_that_declares_no_lora_is_refused_for_good(runtime, tmp_path, content):
+    path = _adapter(runtime, tmp_path / "wrong", [runtime.module(0, "query")])
+    (Path(path) / "adapter_config.json").write_text(content)
+    lora = _bound(runtime, {"wrong": path}, 1)
+
+    with pytest.raises(ValueError) as failed:  # noqa: PT011 - the test asserts how the error is classified
+        lora.fetch("wrong")
+    assert permanent_lora_failure(failed.value) is not None
 
 
 @pytest.mark.parametrize("value", [None, False, [], {}], ids=["null", "false", "empty-list", "empty-object"])

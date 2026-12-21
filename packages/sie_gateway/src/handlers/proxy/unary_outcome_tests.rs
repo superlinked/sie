@@ -3,10 +3,13 @@
 //! retryable `503` with its `Retry-After`, and the terminal client errors with
 //! their status. Each row is today's answer, so a refactor of the classifiers
 //! that changes one fails here. A batch whose items carry different codes is
-//! classified by none of them.
+//! classified by none of them, except that `LORA_LOADING` on any item keeps the
+//! batch retryable.
 
 use super::*;
-use crate::handlers::test_support::{TestGateway, LOCAL_ENCODE_MODEL, LOCAL_LANE};
+use crate::handlers::test_support::{
+    TestGateway, LOCAL_DECISION_MODEL, LOCAL_ENCODE_MODEL, LOCAL_LANE,
+};
 use axum::body::to_bytes;
 
 /// Every worker error code the queue admits on the streamed path,
@@ -329,4 +332,83 @@ async fn native_encode_answers_each_code_with_its_row() {
         assert_eq!(sie_code.as_deref(), expected.sie_code, "{code}");
         assert_eq!(String::from_utf8_lossy(&bytes), expected.body, "{code}");
     }
+}
+
+async fn encode_two(failures: &[(u32, &'static str, &'static str)]) -> Response {
+    let gateway = TestGateway::new(&[LOCAL_ENCODE_MODEL]).await;
+    gateway
+        .add_verified_worker("local-1", LOCAL_LANE, &["acme/local"])
+        .await;
+    for (index, code, message) in failures {
+        gateway.dispatcher.fail_encode_item(*index, code, message);
+    }
+    let body = json!({"items": [{"text": "a"}, {"text": "b"}]}).to_string();
+    let request = Request::post("/v1/encode/acme/local")
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .expect("request");
+    proxy_request(State(Arc::clone(&gateway.state)), request, "encode")
+        .await
+        .into_response()
+}
+
+#[tokio::test]
+async fn a_lora_still_loading_for_one_item_keeps_the_batch_retryable() {
+    for refusal in ["invalid_request", "INVALID_INPUT"] {
+        for (loading, refused) in [(0, 1), (1, 0)] {
+            let response = encode_two(&[
+                (loading, "LORA_LOADING", "the LoRA is loading"),
+                (refused, refusal, "the LoRA failed to load"),
+            ])
+            .await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()["x-sie-error-code"], "LORA_LOADING");
+            assert_eq!(response.headers()["retry-after"], "5");
+            let bytes = to_bytes(response.into_body(), 1 << 20).await.expect("body");
+            assert!(String::from_utf8_lossy(&bytes).contains("the LoRA is loading"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_request_refused_as_a_whole_is_not_answered_without_the_refused_item() {
+    let response = encode_two(&[(1, "invalid_request", "the LoRA failed to load")]).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.expect("body");
+    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(
+        body["detail"]["message"],
+        "Item at index 1 was refused: the LoRA failed to load"
+    );
+}
+
+/// The worker refuses audio that does not decode with `invalid_request`.
+#[tokio::test]
+async fn one_undecodable_audio_item_refuses_the_extract_and_is_named() {
+    let gateway = TestGateway::new(&[LOCAL_DECISION_MODEL]).await;
+    gateway
+        .add_verified_worker("local-1", LOCAL_LANE, &["acme/decide"])
+        .await;
+    gateway
+        .dispatcher
+        .fail_extract_item(1, "invalid_request", "unsupported audio container");
+    let body = json!({"items": [{"text": "a"}, {"text": "b"}, {"text": "c"}]}).to_string();
+    let request = Request::post("/v1/extract/acme/decide")
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .expect("request");
+    let response = proxy_request(State(Arc::clone(&gateway.state)), request, "extract")
+        .await
+        .into_response();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(!response.headers().contains_key("x-sie-error-code"));
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.expect("body");
+    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(
+        body,
+        json!({"detail": {
+            "code": "INVALID_REQUEST",
+            "message": "Item at index 1 was refused: unsupported audio container",
+        }})
+    );
 }

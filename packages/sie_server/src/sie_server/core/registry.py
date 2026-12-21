@@ -47,6 +47,7 @@ from sie_server.core.load_errors import (
     ModelConfigurationError,
     ModelLoadTimeoutError,
     classify_load_error,
+    permanent_lora_failure,
 )
 from sie_server.core.loader import (
     expand_profile_variants,
@@ -66,7 +67,7 @@ from sie_server.core.postprocessor_registry import PostprocessorRegistry
 from sie_server.core.preprocessor_registry import PreprocessorRegistry
 from sie_server.core.residency import EvictionResult, select_eviction_candidate
 from sie_server.core.worker import ModelWorker
-from sie_server.core.worker.types import AdaptiveBatchingParams
+from sie_server.core.worker.types import AdaptiveBatchingParams, LoraLoadFailedError
 from sie_server.observability.worker_telemetry import refresh_worker_metric_context, worker_telemetry
 
 logger = logging.getLogger(__name__)
@@ -3583,6 +3584,8 @@ class ModelRegistry:
 
         Raises:
             KeyError: If model not found or not loaded.
+            LoraLoadFailedError: If its last load failed for a reason a retry
+                does not fix, until the backoff allows another load.
             ValueError: If model doesn't support LoRA.
         """
         from sie_server.core.model_loader import LoadedLora
@@ -3607,7 +3610,7 @@ class ModelRegistry:
             msg = f"Model '{model}' cannot load a LoRA adapter at runtime"
             raise ValueError(msg)
 
-        lora = self._lora_source(loaded_model, lora)
+        requested, lora = lora, self._lora_source(loaded_model, lora)
         declared = (
             set(loaded_model.lora_runtime.aliases.values())
             if loaded_model.lora_runtime is not None
@@ -3637,6 +3640,7 @@ class ModelRegistry:
                 loaded_model.loras.move_to_end(lora)
                 return (True, False)
 
+            self._raise_if_lora_broken(loaded_model, model, requested)
             if self._lora_backoff_s(loaded_model, lora) is not None:
                 return (False, True)
 
@@ -3680,6 +3684,7 @@ class ModelRegistry:
 
         # Blocking load - load synchronously
         await self._load_lora(model, lora, loaded_model=loaded_model, victim=victim)
+        self._raise_if_lora_broken(loaded_model, model, requested)
         return (self.is_lora_loaded(model, lora), self.lora_load_failed(model, lora))
 
     async def _load_lora(
@@ -3770,7 +3775,9 @@ class ModelRegistry:
                 attempts = previous.attempts + 1 if previous is not None else 1
                 delay_s = min(_LORA_RETRY_BASE_S * 2 ** (attempts - 1), _LORA_RETRY_MAX_S)
                 loaded_model.lora_failures[lora] = LoraLoadFailure(
-                    attempts=attempts, retry_at=time.monotonic() + delay_s
+                    attempts=attempts,
+                    retry_at=time.monotonic() + delay_s,
+                    permanent_reason=permanent_lora_failure(error),
                 )
 
     @staticmethod
@@ -3780,6 +3787,19 @@ class ModelRegistry:
             return None
         remaining = failure.retry_at - time.monotonic()
         return math.ceil(remaining) if remaining > 0 else None
+
+    @classmethod
+    def _raise_if_lora_broken(cls, loaded_model: LoadedModel, model: str, lora: str) -> None:
+        """Raise while ``lora``'s last load failed for good and its backoff has not passed.
+
+        The next load after the backoff picks up an adapter that was fixed or
+        published since, without reloading the model.
+        """
+        source = cls._lora_source(loaded_model, lora)
+        failure = loaded_model.lora_failures.get(source)
+        if failure is None or failure.permanent_reason is None or cls._lora_backoff_s(loaded_model, source) is None:
+            return
+        raise LoraLoadFailedError(lora, model=model, reason=failure.permanent_reason)
 
     def lora_retry_after_s(self, model: str, lora: str) -> int:
         """Seconds a caller should wait before asking for ``lora`` again: the rest of a failed load's backoff, else 1."""
@@ -3804,7 +3824,11 @@ class ModelRegistry:
         before retrying, or ``None`` when no load can make ``lora`` available:
         the model is not loaded, does not support LoRA, or does not declare
         ``lora`` as a LoRA to load.
+
+        Raises:
+            LoraLoadFailedError: As :meth:`ensure_lora_loaded_async`.
         """
+        requested = lora
         loaded_model = self._loaded.get(model)
         if loaded_model is not None:
             lora = self._lora_source(loaded_model, lora)
@@ -3819,6 +3843,7 @@ class ModelRegistry:
             )
         ):
             return None
+        self._raise_if_lora_broken(loaded_model, model, requested)
         lora_state = loaded_model.loras.get(lora)
         if lora_state is not None and not lora_state.loading and not lora_state.unloading:
             loaded_model.loras.pop(lora)

@@ -583,7 +583,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         if revision is not None and revision != self._lora_revisions[canonical]:
             raise ValueError("LoRA revision differs from the declared source")
         if source is not None and source != self._lora_fetched.get(canonical):
-            raise ValueError("LoRA source must be the directory fetched for this declaration")
+            raise LoraUnavailableError("LoRA source must be the directory fetched for this declaration")
         directory = Path(source if source is not None else self.fetch_lora(canonical, revision))
         engine = self._engine
         order, inactive, scoring = self._read_adapter_config(directory)
@@ -602,7 +602,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
                 free = sorted(set(range(self._max_loaded_loras)) - set(self._lora_slots.values()))
             if not resident:
                 if not free:
-                    raise ValueError("LoRA slots are full; evict before attaching")
+                    raise LoraUnavailableError("LoRA slots are full; evict before attaching")
                 device = engine.m.head.device
                 if self._load_stream is None:
                     self._load_stream = torch.cuda.Stream(device=device)

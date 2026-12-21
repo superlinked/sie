@@ -39,6 +39,7 @@ from sie_server.core.timing import RequestTiming
 from sie_server.core.worker.handlers import EncodeHandler, ExtractHandler, OperationHandler, ScoreHandler
 from sie_server.core.worker.oom_recovery import BatchExecutor, RegistryCallbacks
 from sie_server.core.worker.types import (
+    LoraLoadFailedError,
     LoraNotReadyError,
     QueueFullError,
     RequestMetadata,
@@ -48,7 +49,7 @@ from sie_server.core.worker.types import (
     WorkerStats,
 )
 from sie_server.observability.worker_telemetry import worker_telemetry, worker_telemetry_enabled
-from sie_server.types.inputs import InvalidInputError
+from sie_server.types.inputs import InvalidInputError, LoraSelectionError
 
 if TYPE_CHECKING:
     from sie_server.adapters.base import ModelAdapter
@@ -813,7 +814,7 @@ class ModelWorker:
 
         When the registry can load that LoRA, it starts the load and the
         requests fail with the retryable :class:`LoraNotReadyError`; otherwise
-        they fail with :class:`InvalidInputError`. Neither message names an
+        they fail with :class:`LoraSelectionError`. Neither message names an
         adapter: a batch's LoRA can be a profile's declared source that its
         callers never sent.
         """
@@ -829,13 +830,18 @@ class ModelWorker:
         """Start reloading ``lora`` if the registry can, and return a factory for the requests' error.
 
         The error is the retryable :class:`LoraNotReadyError` while the load
-        runs, otherwise :class:`InvalidInputError`, caused by ``error``.
+        runs, otherwise :class:`LoraSelectionError`, caused by ``error``. A LoRA
+        that cannot load fails with its :class:`LoraLoadFailedError` subclass.
         """
         model = self._model_name or "unknown"
         logger.warning("LoRA '%s' cannot be made active on model '%s': %s", lora, model, error)
         retry_after_s = None
+        broken: LoraLoadFailedError | None = None
         if lora is not None and self._registry_callbacks is not None and self._model_name is not None:
-            retry_after_s = self._registry_callbacks.request_lora_load(self._model_name, lora)
+            try:
+                retry_after_s = self._registry_callbacks.request_lora_load(self._model_name, lora)
+            except LoraLoadFailedError as load_error:
+                broken = load_error
 
         def make() -> Exception:
             failure: Exception
@@ -844,8 +850,10 @@ class ModelWorker:
                     f"The LoRA adapter this request selects is loading on model '{model}', please retry",
                     retry_after_s=retry_after_s,
                 )
+            elif broken is not None:
+                failure = LoraLoadFailedError(broken.lora, model=broken.model, reason=broken.reason)
             else:
-                failure = InvalidInputError(
+                failure = LoraSelectionError(
                     f"The LoRA adapter this request selects is not available on model '{model}'"
                 )
             failure.__cause__ = error
@@ -1253,14 +1261,14 @@ class ModelWorker:
             raise InvalidInputError("Score LoRA selection must be a non-empty string or null")
         supports_lora = getattr(self._adapter, "supports_lora", None)
         if not callable(supports_lora) or not supports_lora():
-            raise InvalidInputError("This adapter does not support LoRA scoring")
+            raise LoraSelectionError("This adapter does not support LoRA scoring")
         return lora
 
     def _check_lora_support(self, lora: str | None) -> None:
         """Refuse a LoRA for an adapter that has none: it would answer with the base weights."""
         supports_lora = getattr(self._adapter, "supports_lora", None)
         if lora is not None and callable(supports_lora) and not supports_lora():
-            raise InvalidInputError("This model does not support LoRA adapters")
+            raise LoraSelectionError("This model does not support LoRA adapters")
 
     def _get_batcher(self, lora: str | None) -> BatchFormer[HasCost, RequestMetadata]:
         """Get or create batcher for a LoRA.

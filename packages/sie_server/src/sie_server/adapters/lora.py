@@ -29,7 +29,17 @@ class LoraStateUncertainError(RuntimeError):
 
 
 class LoraUnavailableError(ValueError):
-    """The declared adapter is absent or is draining for eviction."""
+    """The declared adapter cannot serve now, and nothing shows that its files are at fault.
+
+    It is absent, is draining for eviction, has no free slot yet, or could not be brought here whole.
+    """
+
+
+class LoraRefusedError(ValueError):
+    """The adapter's files are wrong or absent at their source, so loading them again fails again.
+
+    Callers are shown the text, so it names no path, source or credential.
+    """
 
 
 class LoraCapability(Protocol):

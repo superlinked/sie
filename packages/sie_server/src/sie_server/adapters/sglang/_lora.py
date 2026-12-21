@@ -437,7 +437,7 @@ class SGLangLoraManager:
                 return 0
             snapshot = self._snapshots.get(declared)
             if snapshot is None or snapshot.name != directory:
-                raise ValueError("LoRA source must be this declaration's validated snapshot")
+                raise LoraUnavailableError("LoRA source must be this declaration's validated snapshot")
         try:
             self._mutate("load_lora_adapter", {"lora_name": self._names[declared], "lora_path": directory})
         except Exception:

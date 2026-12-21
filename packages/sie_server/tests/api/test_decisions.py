@@ -18,6 +18,7 @@ from sie_server.core.inference_output import ExtractItemError, ExtractOutput
 from sie_server.core.registry import ModelRegistry
 from sie_server.core.timing import RequestTiming
 from sie_server.core.worker import WorkerResult
+from sie_server.core.worker.types import LoraLoadFailedError
 from sie_server.types.responses import ErrorCode
 
 FIXTURE = json.loads((Path(__file__).resolve().parents[3] / "wire-fixtures" / "decisions.json").read_text())
@@ -162,6 +163,20 @@ def fixed_model(dispatch, labels=("spam", "harassment", "violence")):
     profile.adapter_options = AdapterOptions(loadtime={"labels": {name: f" {name.upper()}" for name in labels}})
 
 
+@pytest.mark.parametrize("selection", ["broken", "undeclared"])
+def test_a_lora_that_cannot_serve_refuses_every_input_without_naming_one(dispatch, selection):
+    fixed_model(dispatch)
+    fields = {"lora": "org/undeclared"} if selection == "undeclared" else {}
+    dispatch.worker.side_effect = LoraLoadFailedError("tone", model="acme/decide", reason="bad field")
+    response = dispatch.client.post(
+        "/v1/decisions", json={"model": "acme/decide", "inputs": [{"input": "a"}, {"input": "b"}], **fields}
+    )
+    assert response.status_code == 400, response.text
+    error = response.json()["error"]
+    assert (error["type"], error["param"], error["code"]) == ("invalid_request_error", None, "INVALID_INPUT")
+    assert ("failed to load" if selection == "broken" else "declares") in error["message"]
+
+
 @pytest.mark.parametrize("case", FIXTURE["fixed_requests"], ids=lambda case: case["name"])
 def test_fixed_question_route_runs_one_extract_of_every_input(dispatch, case):
     if any("error" in result and "code" not in result["error"] for result in case["native_results"]):
@@ -187,7 +202,7 @@ def test_fixed_question_route_runs_one_extract_of_every_input(dispatch, case):
             assert response.headers["x-sie-error-code"] == case["failed"]["code"]
         assert response.json()["error"] == {
             "message": case["failed"]["message"],
-            "type": "server_error",
+            "type": "invalid_request_error" if case["failed"]["code"] == "invalid_request" else "server_error",
             "param": None,
             "code": case["failed"]["code"],
         }
