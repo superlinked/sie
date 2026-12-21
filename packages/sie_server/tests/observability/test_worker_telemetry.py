@@ -220,6 +220,8 @@ def test_lifecycle_native_topology_and_oom_attributes_match_contract(
         outcome="success",
     )
     telemetry.model_evicted(model="catalog/model", reason="idle")
+    telemetry.eager_forwards_run(model="catalog/model", forwards=3)
+    telemetry.eager_forwards_run(model="catalog/model", forwards=0)
     telemetry.adaptive_snapshot(
         model="catalog/model",
         profile="default",
@@ -246,6 +248,7 @@ def test_lifecycle_native_topology_and_oom_attributes_match_contract(
         wt.MODEL_LOAD_DURATION_METRIC_NAME,
         wt.OOM_RECOVERIES_METRIC_NAME,
         wt.MODEL_EVICTIONS_METRIC_NAME,
+        wt.EAGER_FORWARDS_METRIC_NAME,
         wt.ADAPTIVE_WAIT_METRIC_NAME,
         wt.ADAPTIVE_COST_METRIC_NAME,
         wt.ADAPTIVE_P50_METRIC_NAME,
@@ -253,6 +256,7 @@ def test_lifecycle_native_topology_and_oom_attributes_match_contract(
     }
     assert tuple(_points(by_name[wt.QUEUE_DURATION_METRIC_NAME])[0].explicit_bounds) == wt.QUEUE_DURATION_BUCKETS_S
     assert _points(by_name[wt.QUEUE_DEPTH_METRIC_NAME])[0].value == 0
+    assert [point.value for point in _points(by_name[wt.EAGER_FORWARDS_METRIC_NAME])] == [3]
     queue_attributes = {
         "operation": "encode",
         "lane": "realtime|l4|default",
@@ -551,6 +555,7 @@ def test_metric_inventory_is_exact() -> None:
         "sie.worker.model.load.duration",
         "sie.worker.model.memory",
         "sie.worker.model.evictions",
+        "sie.worker.cuda_graph.eager_forwards",
         "sie.worker.oom.recoveries",
         "sie.worker.scheduler.adaptive.wait",
         "sie.worker.scheduler.adaptive.cost",

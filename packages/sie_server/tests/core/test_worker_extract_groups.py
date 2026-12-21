@@ -139,3 +139,32 @@ def test_the_handler_primes_nothing_for_a_single_group() -> None:
     ExtractHandler().prime(adapter, [([Item(text="a")], (("x",), None, None, None), [])])
 
     assert adapter.calls == []
+
+
+@pytest.mark.asyncio
+async def test_forwards_an_adapter_ran_without_a_graph_are_reported_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    telemetry = MagicMock()
+    monkeypatch.setattr("sie_server.core.worker.model_worker.worker_telemetry", lambda: telemetry)
+    adapter = _adapter()
+    adapter.eager_forwards = 0
+    extract = adapter.extract.side_effect
+    grown = iter([2, 0, 3])
+
+    def extract_eagerly(items: list[Item], **kwargs: Any) -> ExtractOutput:
+        adapter.eager_forwards += next(grown)
+        return extract(items, **kwargs)
+
+    adapter.extract.side_effect = extract_eagerly
+    worker = ModelWorker(adapter, WorkerConfig(max_batch_requests=1, max_batch_wait_ms=1), model_name="acme/policy")
+    await worker.start()
+    try:
+        for _ in range(3):
+            future = await worker.submit_extract(
+                [ExtractPreparedItem(cost=1, original_index=0)], [Item(text="a")], labels=["x"]
+            )
+            await asyncio.wait_for(future, timeout=5.0)
+    finally:
+        await worker.stop()
+
+    reported = [call.kwargs for call in telemetry.eager_forwards_run.call_args_list]
+    assert reported == [{"model": "acme/policy", "forwards": 2}, {"model": "acme/policy", "forwards": 3}]
