@@ -4155,7 +4155,7 @@ class _SyncNamespace:
 
     def _request_json(self, method: str, url: str) -> Any:
         """One JSON request over the client's httpx transport (bearer auth reused)."""
-        return self._read_json(self._send_json(method, url, json_body=None, timeout_s=self._c._timeout))
+        return self._read_json(self._send_json(method, url, content=None, timeout_s=self._c._timeout))
 
     def _submit_json(self, url: str, json_body: Any) -> Any:
         """``POST`` new work, sending it again while the gateway refuses it as busy.
@@ -4165,23 +4165,29 @@ class _SyncNamespace:
         server accepts. No retry starts later than one submit timeout after the
         first attempt.
         """
+        # Serialized once, so a caller that changes its items or metadata during
+        # a wait does not change the job. The options are those of httpx's ``json=``.
+        content = json.dumps(json_body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
         timeout_s = max(self._c._timeout, SUBMIT_TIMEOUT_FLOOR_S)
         start_time = time.monotonic()
         while True:
-            response = self._send_json("POST", url, json_body=json_body, timeout_s=timeout_s)
+            response = self._send_json("POST", url, content=content, timeout_s=timeout_s)
             delay = submit_retry_delay(response, start_time=start_time, timeout=timeout_s)
             if delay is None:
                 return self._read_json(response)
-            self._c._record_retry()
             time.sleep(delay)
+            # A wait can end late, for example when the computer slept.
+            if time.monotonic() - start_time > timeout_s:
+                return self._read_json(response)
+            self._c._record_retry()
 
-    def _send_json(self, method: str, url: str, *, json_body: Any, timeout_s: float) -> httpx.Response:
+    def _send_json(self, method: str, url: str, *, content: bytes | None, timeout_s: float) -> httpx.Response:
         headers = {"Accept": JSON_CONTENT_TYPE, "Content-Type": JSON_CONTENT_TYPE}
         try:
             response = self._c._client.request(
                 method,
                 url,
-                json=json_body,
+                content=content,
                 headers=headers,
                 timeout=timeout_s,
             )

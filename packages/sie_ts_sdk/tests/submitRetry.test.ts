@@ -132,6 +132,18 @@ describe.each(Object.entries(submits))("%s", (_name, submit) => {
     expect(mockFetch).toHaveBeenCalledTimes(requests);
   });
 
+  it("sends nothing more when a wait ends too late", async () => {
+    mockFetch.mockResolvedValueOnce(busy("5")).mockImplementation(async () => accepted());
+    const outcome = outcomeOf(submit(new SIEClient("http://gw")));
+    await vi.advanceTimersByTimeAsync(1);
+    // The clock moves on without the timer, as when the computer sleeps.
+    vi.setSystemTime(Date.now() + 200_000);
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(await outcome).toMatchObject({ error: { code: "QUEUE_UNAVAILABLE", statusCode: 503 } });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
   const busyBody = { detail: { code: "QUEUE_UNAVAILABLE", message: "busy" } };
   it.each([
     ["503 without a code", () => reply(503, { detail: { message: "x" } }, { "Retry-After": "1" })],

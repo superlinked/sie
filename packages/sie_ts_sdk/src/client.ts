@@ -3468,8 +3468,10 @@ export class SIEClient {
         });
       } catch (error) {
         if (retry.delayMs === undefined) throw error;
+        await sleep(retry.delayMs);
+        // A wait can end late, for example when the computer slept.
+        if (Date.now() - startTime > provisionTimeoutMs) throw error;
       }
-      await sleep(retry.delayMs);
     }
   }
 

@@ -299,13 +299,50 @@ async def test_cancelling_the_wait_sends_nothing_more(
     assert (len(server.requests), server.accepted) == (1, 0)
 
 
-async def test_async_job_keeps_the_items_it_was_submitted_with(server: _Server, clock: _Clock) -> None:
-    server.replies = [_busy(), _ACCEPTED]
-    item = {"text": "before"}
-    clock.on_wait = lambda: item.update(text="after")
-    async with SIEAsyncClient(server.url) as client:
-        await client.jobs.submit(source=[item], model="m")
-    assert [json.loads(body)["items"] for _, _, body in server.requests] == [[{"text": "before"}]] * 2
+@pytest.mark.parametrize("mode", _MODES)
+async def test_retry_sends_what_was_submitted(server: _Server, clock: _Clock, mode: str) -> None:
+    item = {"text": "before é"}
+    metadata = {"run": "before"}
+
+    def change() -> None:
+        item["text"] = "after"
+        metadata["run"] = "after"
+
+    clock.on_wait = change
+    if mode == "sync":
+        with SIEClient(server.url) as client:
+            server.replies = [_busy(), _ACCEPTED]
+            client.jobs.submit(source=[item], model="m")
+            server.replies = [_busy(), _ACCEPTED]
+            metadata["run"] = "before"
+            client.batches.create(input_file_id="file-1", metadata=metadata)
+    else:
+        async with SIEAsyncClient(server.url) as client:
+            server.replies = [_busy(), _ACCEPTED]
+            await client.jobs.submit(source=[item], model="m")
+            server.replies = [_busy(), _ACCEPTED]
+            metadata["run"] = "before"
+            await client.batches.create(input_file_id="file-1", metadata=metadata)
+    bodies = [json.loads(body) for _, _, body in server.requests]
+    assert [body["items"] for body in bodies[:2]] == [[{"text": "before é"}]] * 2
+    assert [body["metadata"] for body in bodies[2:]] == [{"run": "before"}] * 2
+
+
+@pytest.mark.parametrize("mode", _MODES)
+@pytest.mark.parametrize("submit", _SUBMITS)
+async def test_wait_that_ends_too_late_sends_nothing_more(
+    server: _Server, clock: _Clock, mode: str, submit: str
+) -> None:
+    server.replies = [_busy("5"), _ACCEPTED]
+
+    def end_late() -> None:
+        clock.now += 176.0
+
+    clock.on_wait = end_late
+    with pytest.raises(ServerError, match="the queue is busy") as caught:
+        await _submit(mode, server, submit)
+    assert caught.value.code == "QUEUE_UNAVAILABLE"
+    assert (len(server.requests), server.accepted) == (1, 0)
 
 
 _OTHER_CALLS: dict[str, Callable[[Any], Any]] = {

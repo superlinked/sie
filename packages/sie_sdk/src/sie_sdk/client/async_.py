@@ -3702,8 +3702,11 @@ class _AsyncNamespace:
             delay = submit_retry_delay(response, start_time=start_time, timeout=timeout_s)
             if delay is None:
                 return self._read_json(response)
-            self._c._record_retry()
             await asyncio.sleep(delay)
+            # A wait can end late, for example when the event loop was blocked.
+            if time.monotonic() - start_time > timeout_s:
+                return self._read_json(response)
+            self._c._record_retry()
 
     async def _send_json(self, method: str, url: str, *, data: bytes, timeout_s: float | None = None) -> _AioResponse:
         headers = {"Accept": JSON_CONTENT_TYPE}
