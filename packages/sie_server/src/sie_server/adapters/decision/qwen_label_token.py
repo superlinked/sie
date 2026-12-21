@@ -70,7 +70,7 @@ from sie_server.adapters.decision.label_scoring import (
     read_scoring_config,
     valid_unicode,
 )
-from sie_server.adapters.decision.questions import Question, neutralize
+from sie_server.adapters.decision.questions import Question, neutralize, spelled_across
 from sie_server.adapters.errors import InputTooLongError
 from sie_server.adapters.lora import LoraRuntimeConfig, LoraUnavailableError
 from sie_server.adapters.sglang._lora import validate_preload_loras
@@ -192,6 +192,10 @@ class LabelConfig:
         self.names = tuple(labels)
         self.tokens = (*labels.values(), *(() if none_label is None else (none_label,)))
         self.has_none = has_none
+
+    def literals(self) -> list[str]:
+        """The template's own text around its slots."""
+        return re.split("|".join(map(re.escape, self.slots)), self.prompt_template)
 
     def render(self, text: str, instructions: str = "") -> str:
         """The prompt for ``text``. Filled in one pass, so a slot's name inside a value stays literal text."""
@@ -438,6 +442,11 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         reserved = torch.cuda.memory_reserved(device)
         install_transformers_security_fixes()
         tokenizer = AutoTokenizer.from_pretrained(str(directory), local_files_only=True, trust_remote_code=False)
+        escapes: list[str] = [str(token) for token in tokenizer.all_special_tokens]
+        escapes.sort(key=len, reverse=True)
+        spelled = spelled_across(self._config.literals(), escapes)
+        if spelled is not None:
+            raise ValueError(f"prompt_template: a value could spell {spelled} together with the text around its slot")
         base_scoring = self._read_scoring(directory)
         label_ids = self._config.token_ids(tokenizer)
         self._label_ids = tuple(label_ids)
@@ -454,8 +463,6 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             self._inactive = torch.zeros(
                 self._max_loaded_loras + 1, len(label_ids), dtype=torch.bool, device=engine.m.head.device
             )
-        escapes = [str(token) for token in tokenizer.all_special_tokens]
-        escapes.sort(key=len, reverse=True)
         self._escapes, self._escape_starts = escapes, frozenset(token[0] for token in escapes if token)
         self._base_scoring = base_scoring
         self._engine, self._tokenizer, self._device = engine, tokenizer, device

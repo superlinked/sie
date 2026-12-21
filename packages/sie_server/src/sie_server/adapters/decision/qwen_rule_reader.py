@@ -18,7 +18,6 @@ Model YAML (``adapter_options.loadtime``): as for ``QwenLabelTokenAdapter``, wit
 
 from __future__ import annotations
 
-import itertools
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -53,9 +52,6 @@ class RuleConfig(LabelConfig):
         super().__init__(*args, **kwargs)
         if len(self.names) != 1 or not self.has_none:
             raise ValueError("A model that reads rules needs exactly one label and a none_label")
-        # Values are neutralized one by one; joined directly, two of them could spell a special token.
-        if any(first + second in self.prompt_template for first, second in itertools.permutations(self.slots, 2)):
-            raise ValueError("prompt_template needs text between {instructions} and {text}")
 
     def parse_questions(self, schema: Mapping[str, Any] | None) -> tuple[Question, ...]:
         questions = parse_questions(schema)

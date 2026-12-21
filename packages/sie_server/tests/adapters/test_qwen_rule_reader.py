@@ -226,7 +226,6 @@ def test_classification_labels_are_refused(cuda_free, checkpoint):
     ("options", "match"),
     [
         ({"prompt_template": "Message: {text}\nAnswer:"}, r"exactly one \{instructions\} slot"),
-        ({"prompt_template": "{instructions}{text}\nAnswer:"}, "needs text between"),
         ({"labels": {"a": " YES", "b": " hello"}}, "exactly one label and a none_label"),
         ({"none_label": None, "scoring": "softmax"}, "none_label|label token"),
         ({"max_prompt_tokens": 64}, "would cut a rule"),
@@ -235,6 +234,15 @@ def test_classification_labels_are_refused(cuda_free, checkpoint):
 def test_a_configuration_that_cannot_read_rules_is_refused(checkpoint, options, match):
     with pytest.raises(ValueError, match=match):
         QwenRuleReaderAdapter(str(checkpoint), **{"prompt_template": TEMPLATE, **OPTIONS, **options})
+
+
+@pytest.mark.parametrize(
+    "template",
+    ["{instructions}{text} Answer :", "{instructions}UN{text} Answer :", "Rule : [{instructions} Message : {text}"],
+)
+def test_a_template_in_which_values_could_complete_a_special_token_is_refused(cuda_free, checkpoint, template):
+    with pytest.raises(ValueError, match="a value could spell"):
+        loaded(checkpoint, prompt_template=template)
 
 
 def test_segments_in_the_scoring_file_fail_the_load(cuda_free, checkpoint, tmp_path):
