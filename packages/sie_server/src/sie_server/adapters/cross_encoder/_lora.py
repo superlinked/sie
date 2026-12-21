@@ -27,6 +27,7 @@ from sentence_transformers import CrossEncoder
 from transformers import BertForSequenceClassification, XLMRobertaForSequenceClassification
 
 from sie_server.adapters._lora_source import resolve_lora_source
+from sie_server.adapters._peft_lora_runtime import read_peft_config
 from sie_server.adapters.lora import LoraRuntimeConfig, LoraStateUncertainError, LoraUnavailableError
 from sie_server.adapters.peft_lora_mixin import PEFTLoRAMixin, tolerate_incompatible_torchao
 from sie_server.config.model import is_immutable_revision
@@ -226,7 +227,7 @@ class CrossEncoderLora:
             # from changing the checkpoint after validation.
             for filename in _FILES:
                 shutil.copyfile(directory / filename, Path(temporary.name) / filename)
-            config = self._check_config(source, PeftConfig.from_pretrained(temporary.name, local_files_only=True))
+            config = self._check_config(source, read_peft_config(Path(temporary.name)))
             weights = self._validate_weights(config, load_file(str(Path(temporary.name) / _FILES[1])))
             with self._source_lock:
                 self._ready()
