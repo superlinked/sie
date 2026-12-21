@@ -911,8 +911,10 @@ a row of its own, so an item with three rules costs three prompts; the rows of
 every item, rule and LoRA in a batch share forwards. A prompt longer than
 `max_seq_length` is refused with `INPUT_TOO_LONG` for its item and is never cut,
 so `max_prompt_tokens` is not accepted. `choice` and `score` questions,
-classification `labels` and segments are refused. Everything else, including
-LoRA slots, graphs and `decision_config.json`, is as above.
+classification `labels` and segments are refused. The template needs some text
+between its two slots. A `version` in `decision_config.json` is returned by
+`/v1/systemone` and `extract`; answers to open questions on `/v1/decisions` have
+no version. Everything else, including LoRA slots and graphs, is as above.
 
 `QwenLabelTokenAdapter` has fixed questions: it answers its own labels and does
 not read `instructions`.

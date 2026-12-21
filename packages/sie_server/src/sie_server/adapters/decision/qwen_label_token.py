@@ -680,7 +680,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
     def _check_base_revision(self, directory: Path) -> None:
         """Refuse an adapter whose PEFT config records another commit of this model's repository as its base."""
         path = directory / "adapter_config.json"
-        if self._revision is None or not path.is_file():
+        if self._revision is None or not is_immutable_revision(self._revision) or not path.is_file():
             return
         config = json.loads(path.read_text())
         if not isinstance(config, dict) or config.get("base_model_name_or_path") != self._model_name_or_path:
@@ -790,7 +790,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
                         slot,
                         scoring,
                     )
-                except (InvalidInputError, LoraUnavailableError):
+                except (InvalidInputError, InputTooLongError, LoraUnavailableError):
                     continue
                 plans.append((group["items"], call, -1 if slot is None else slot))
             if len(plans) < 2:

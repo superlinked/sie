@@ -18,6 +18,7 @@ Model YAML (``adapter_options.loadtime``): as for ``QwenLabelTokenAdapter``, wit
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -52,6 +53,9 @@ class RuleConfig(LabelConfig):
         super().__init__(*args, **kwargs)
         if len(self.names) != 1 or not self.has_none:
             raise ValueError("A model that reads rules needs exactly one label and a none_label")
+        # Values are neutralized one by one; joined directly, two of them could spell a special token.
+        if any(first + second in self.prompt_template for first, second in itertools.permutations(self.slots, 2)):
+            raise ValueError("prompt_template needs text between {instructions} and {text}")
 
     def parse_questions(self, schema: Mapping[str, Any] | None) -> tuple[Question, ...]:
         questions = parse_questions(schema)
@@ -100,16 +104,26 @@ class QwenRuleReaderAdapter(QwenLabelTokenAdapter):
             questions = self._config.parse_questions(output_schema)
         except (InvalidInputError, InputTooLongError):
             return None
-        costs = []
+        costs, order = [], self._longest_rule_first(questions)
         for item in items:
             try:
-                costs.append(sum(map(len, self._question_rows(item, questions))))
+                costs.append(sum(map(len, self._question_rows(item, questions, order))))
             except (InvalidInputError, InputTooLongError):
                 costs.append(MAX_ITEM_TOKENS * 4)
         return costs
 
-    def _question_rows(self, item: Item, questions: tuple[Question, ...]) -> list[list[int]]:
+    def _longest_rule_first(self, questions: tuple[Question, ...]) -> list[int] | None:
+        """Question positions by the length of their prompts without a text, or None if one does not fit even then."""
+        sizes = [len(ids) for ids in self._encode([self._render("", question.instructions) for question in questions])]
+        if max(sizes) > self._max_seq_length:
+            return None
+        return sorted(range(len(sizes)), key=lambda i: -sizes[i])
+
+    def _question_rows(self, item: Item, questions: tuple[Question, ...], order: list[int] | None) -> list[list[int]]:
         """One row of token ids per question.
+
+        Prompts are tokenized in ``order`` (``_longest_rule_first``) up to the first that does not fit, so a refused
+        text is read about once and not once per question, and a rule that never fits is not read again per item.
 
         Raises:
             InputTooLongError: A prompt exceeds ``max_seq_length``, or the item's prompts together the item budget.
@@ -117,15 +131,24 @@ class QwenRuleReaderAdapter(QwenLabelTokenAdapter):
         """
         item_segment(item, None)
         state = self._raw_state(item)
-        rows = self._encode([self._render(state, question.instructions) for question in questions])
-        longest = max(map(len, rows))
-        if longest > self._max_seq_length:
+        if order is None:
             raise InputTooLongError(
-                f"The rule and the text need {longest} tokens; the model reads at most {self._max_seq_length}."
+                f"A question's instructions do not fit the {self._max_seq_length} tokens the model reads."
                 " No input was truncated"
             )
-        if sum(map(len, rows)) > MAX_ITEM_TOKENS:
-            raise InputTooLongError("Decision rows exceed the token budget; no input was truncated")
+        rows: list[list[int]] = [[] for _ in questions]
+        used = 0
+        for position in order:
+            [ids] = self._encode([self._render(state, questions[position].instructions)])
+            if len(ids) > self._max_seq_length:
+                raise InputTooLongError(
+                    f"The rule and the text need {len(ids)} tokens; the model reads at most {self._max_seq_length}."
+                    " No input was truncated"
+                )
+            used += len(ids)
+            if used > MAX_ITEM_TOKENS:
+                raise InputTooLongError("Decision rows exceed the token budget; no input was truncated")
+            rows[position] = ids
         return rows
 
     def _plan(
@@ -142,9 +165,10 @@ class QwenRuleReaderAdapter(QwenLabelTokenAdapter):
         call = _Call(
             self._extract_questions(labels, output_schema, instruction, options), len(items), None, None, scoring
         )
+        order = self._longest_rule_first(call.questions)
         for index, item in enumerate(items):
             try:
-                rows = self._question_rows(item, call.questions)
+                rows = self._question_rows(item, call.questions, order)
             except InputTooLongError as exc:
                 call.errors[index] = ExtractItemError(code=ErrorCode.INPUT_TOO_LONG.value, message=str(exc))
             except InvalidInputError as exc:

@@ -7,17 +7,38 @@ import pytest
 import torch
 from sie_server.adapters import _qwen3_5_fast as fast
 from sie_server.adapters.decision import qwen_label_token
+from sie_server.adapters.decision.questions import MAX_QUESTION_CHARS
 from sie_server.adapters.decision.qwen_label_token import QwenLabelTokenAdapter
 from sie_server.adapters.decision.qwen_rule_reader import QwenRuleReaderAdapter
+from sie_server.adapters.errors import InputTooLongError
 from sie_server.core.loader import _accepted_adapter_parameters
 from sie_server.types.inputs import InvalidInputError, Item
 from sie_server.types.responses import ErrorCode
 from tokenizers import Tokenizer, models, pre_tokenizers
 
 TEMPLATE = "Rule: {instructions}\nMessage: {text}\nAnswer:"
-WORDS = (
-    ["Rule", ":", "Message", "Answer", "no", "weapons", "allowed", "insults", "warm", "up", "buy", "a", "knife", "you", "fool", "hello", "{", "}", "text", "instructions"]
-)
+WORDS = [
+    "Rule",
+    ":",
+    "Message",
+    "Answer",
+    "no",
+    "weapons",
+    "allowed",
+    "insults",
+    "warm",
+    "up",
+    "buy",
+    "a",
+    "knife",
+    "you",
+    "fool",
+    "hello",
+    "{",
+    "}",
+    "text",
+    "instructions",
+]
 OPTIONS = {"labels": {"applies": " YES"}, "none_label": " NO"}
 REVISION, OTHER_REVISION = "a" * 40, "b" * 40
 
@@ -127,6 +148,43 @@ def test_a_rule_that_does_not_fit_is_refused_for_its_item_and_never_cut(cuda_fre
     assert rows_of(adapter) == ["Rule : no weapons allowed Message : hello Answer :"]
 
 
+def _counting_encode(adapter, monkeypatch):
+    prompts = []
+    encode = adapter._encode
+    monkeypatch.setattr(adapter, "_encode", lambda batch: prompts.extend(batch) or encode(batch))
+    return prompts
+
+
+def test_a_text_that_does_not_fit_is_read_once_and_not_once_per_rule(cuda_free, checkpoint, monkeypatch):
+    adapter = loaded(checkpoint, max_seq_length=12)
+    prompts = _counting_encode(adapter, monkeypatch)
+    schema = rules(*["no insults"] * 5, "no weapons allowed")
+    output = adapter.extract([Item(text="hello " * 40)], output_schema=schema)
+    assert output.errors[0].code == ErrorCode.INPUT_TOO_LONG.value
+    [read] = [prompt for prompt in prompts if "hello" in prompt]
+    assert "no weapons allowed" in read
+
+
+def test_a_rule_that_never_fits_is_not_read_again_for_every_item(cuda_free, checkpoint, monkeypatch):
+    adapter = loaded(checkpoint, max_seq_length=12)
+    prompts = _counting_encode(adapter, monkeypatch)
+    items, schema = [Item(text="hello")] * 20, rules("no insults " * 10)
+    output = adapter.extract(items, output_schema=schema)
+    assert {error.code for error in output.errors} == {ErrorCode.INPUT_TOO_LONG.value}
+    assert len(prompts) == 1
+    assert output.input_token_counts == [0] * 20
+
+
+def test_answers_keep_the_questions_order_whatever_their_length(cuda_free, checkpoint):
+    adapter = loaded(checkpoint)
+    schema = rules("no", "no weapons allowed", "no insults")
+    [answers] = adapter.extract([Item(text="hello")], output_schema=schema).data
+    assert list(answers) == list(schema)
+    assert [answers[key]["noul"] for key in schema] == [
+        pytest.approx(1 / (1 + math.exp(-length * 0.1))) for length in (8, 10, 9)
+    ]
+
+
 def test_a_slot_name_in_a_rule_or_a_text_stays_literal(cuda_free, checkpoint):
     adapter = loaded(checkpoint)
     assert adapter._render("knife", "{text}") == "Rule: {text}\nMessage: knife\nAnswer:"
@@ -168,6 +226,7 @@ def test_classification_labels_are_refused(cuda_free, checkpoint):
     ("options", "match"),
     [
         ({"prompt_template": "Message: {text}\nAnswer:"}, r"exactly one \{instructions\} slot"),
+        ({"prompt_template": "{instructions}{text}\nAnswer:"}, "needs text between"),
         ({"labels": {"a": " YES", "b": " hello"}}, "exactly one label and a none_label"),
         ({"none_label": None, "scoring": "softmax"}, "none_label|label token"),
         ({"max_prompt_tokens": 64}, "would cut a rule"),
@@ -209,6 +268,21 @@ def test_a_batch_shares_one_forward_across_rules_and_loras(cuda_free, checkpoint
     assert [list(output.data[0]) for output in outputs] == [["question_0", "question_1"], ["question_0"]]
 
 
+def test_an_oversized_rule_does_not_stop_the_other_groups_from_sharing_a_forward(cuda_free, checkpoint):
+    adapter = loaded(checkpoint)
+    groups = [
+        {"items": [Item(text="hello")], "output_schema": rules("x" * (MAX_QUESTION_CHARS + 1))},
+        {"items": [Item(text="hello")], "output_schema": rules("no insults")},
+        {"items": [Item(text="you fool")], "output_schema": rules("no weapons allowed")},
+    ]
+    adapter.prime_extract_groups(groups)
+    for group in groups[1:]:
+        adapter.extract(group["items"], output_schema=group["output_schema"])
+    assert [len(rows) for rows, _slots in adapter._engine.calls] == [2]
+    with pytest.raises(InputTooLongError):
+        adapter.extract(groups[0]["items"], output_schema=groups[0]["output_schema"])
+
+
 def test_costs_are_the_tokens_of_every_question(cuda_free, checkpoint):
     adapter = loaded(checkpoint)
     items, schema = [Item(text="buy a knife"), Item(text="hello")], rules("no weapons allowed", "no insults")
@@ -242,3 +316,11 @@ def test_an_adapter_trained_on_another_commit_of_the_base_is_refused(cuda_free, 
             adapter._read_adapter_config(tmp_path)
     else:
         adapter._read_adapter_config(tmp_path)
+
+
+def test_a_model_served_from_a_branch_accepts_an_adapter_that_records_a_commit(cuda_free, tmp_path):
+    adapter = QwenRuleReaderAdapter("acme/base", revision="main", prompt_template=TEMPLATE, **OPTIONS)
+    adapter.load("cuda:0")
+    recorded = {"base_model_name_or_path": "acme/base", "revision": OTHER_REVISION}
+    (tmp_path / "adapter_config.json").write_text(json.dumps(recorded))
+    adapter._read_adapter_config(tmp_path)
