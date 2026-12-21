@@ -188,6 +188,9 @@ fixture set. Current consumers:
   inbox decodes both cases of `work_result.json`, reads every field of them,
   reads the fields its `NOT_WRITTEN` list names as absent, and binds `units`
   by key in any order).
+- Gateway compositions — `packages/sie_gateway/tests/composition_contract/work_item.rs`
+  (the encoder that `sie_gateway::composition` exports writes a batch of `full`
+  and `minimal` of `work_item.json`, key for key and in order).
 - Worker sidecar — `packages/sie_server_sidecar/src/publisher/tests/work_result_fixture.rs`
   (the work-queue encoder and the local-ingest answer encoder write `full` and
   `minimal` of `work_result.json` as named maps, key for key and in order, and
