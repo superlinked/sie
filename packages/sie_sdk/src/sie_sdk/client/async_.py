@@ -57,6 +57,7 @@ from sie_sdk.client._lora import (
     UnsetLora,
     merge_runtime_lora_options,
 )
+from sie_sdk.decisions import build_decisions_body, check_decisions_response
 from sie_sdk.documents import convert_item_document
 from sie_sdk.files import resolve_upload
 from sie_sdk.images import ImageLike, convert_item_images
@@ -76,6 +77,10 @@ from sie_sdk.types import (
     ChatCompletionChunk,
     ChatMessage,
     CostEstimate,
+    DecisionBatchResult,
+    DecisionInput,
+    DecisionQuestion,
+    DecisionResult,
     EncodeResult,
     ExtractResult,
     File,
@@ -1850,6 +1855,233 @@ class SIEAsyncClient:
             provision_timeout_s=provision_timeout_s,
         )
         return system_one_result(model, result, output_schema)
+
+    @overload
+    async def decisions(
+        self,
+        model: str,
+        input: str | Sequence[Mapping[str, Any]],
+        *,
+        inputs: None = None,
+        questions: Sequence[DecisionQuestion] | None = None,
+        segment: str | None = None,
+        lora_adapter: str | None | UnsetLora = LORA_UNSET,
+        safety_identifier: str | None = None,
+        gpu: str | None = None,
+        wait_for_capacity: bool = True,
+        provision_timeout_s: float | None = None,
+        max_oom_retries: int = RESOURCE_EXHAUSTED_MAX_RETRIES,
+    ) -> DecisionResult: ...
+
+    @overload
+    async def decisions(
+        self,
+        model: str,
+        input: None = None,
+        *,
+        inputs: Sequence[DecisionInput],
+        questions: Sequence[DecisionQuestion] | None = None,
+        lora_adapter: str | None | UnsetLora = LORA_UNSET,
+        safety_identifier: str | None = None,
+        gpu: str | None = None,
+        wait_for_capacity: bool = True,
+        provision_timeout_s: float | None = None,
+        max_oom_retries: int = RESOURCE_EXHAUSTED_MAX_RETRIES,
+    ) -> DecisionBatchResult: ...
+
+    async def decisions(
+        self,
+        model: str,
+        input: str | Sequence[Mapping[str, Any]] | None = None,
+        *,
+        inputs: Sequence[DecisionInput] | None = None,
+        questions: Sequence[DecisionQuestion] | None = None,
+        segment: str | None = None,
+        lora_adapter: str | None | UnsetLora = LORA_UNSET,
+        safety_identifier: str | None = None,
+        gpu: str | None = None,
+        wait_for_capacity: bool = True,
+        provision_timeout_s: float | None = None,
+        max_oom_retries: int = RESOURCE_EXHAUSTED_MAX_RETRIES,
+    ) -> DecisionResult | DecisionBatchResult:
+        """Answer typed questions about one text or many (``POST /v1/decisions``).
+
+        A free-question model reads each question's ``instructions``. A
+        fixed-question model answers its own labels: a question then needs only
+        ``type`` and ``name``, and omitted ``questions`` mean every label that
+        applies. Scoring is idempotent, so retries follow :meth:`extract`.
+
+        Args:
+            model: A decision model id.
+            input: The text to judge, or text-only messages in conversation
+                order for a free-question model.
+            inputs: Fixed-question models only, instead of ``input``: texts
+                scored in one request, each ``{"input", "segment"?}``.
+            questions: ``predicate``, ``choice`` or ``score`` questions.
+            segment: The kind of content of ``input``, for a model that defines
+                segments. With ``inputs``, set it on each entry.
+            lora_adapter: Declared LoRA name or source. ``None`` selects the
+                base weights; omitted keeps the profile's default.
+            safety_identifier: Optional opaque privacy-preserving safety id.
+            gpu: Target GPU type or pool spec, as for :meth:`extract`.
+            wait_for_capacity: As for :meth:`extract`.
+            provision_timeout_s: As for :meth:`extract`.
+            max_oom_retries: As for :meth:`extract`.
+
+        Returns:
+            For ``input``, ``answers`` in question order. For ``inputs``,
+            ``results`` in input order; an input the model could not read has an
+            ``error`` in its entry and does not fail the others.
+
+        Raises:
+            RequestError: The request was refused, including a single ``input``
+                the model could not read. Otherwise as :meth:`extract`.
+
+        Example:
+            >>> batch = client.decisions(
+            ...     "acme/policy-classifier",
+            ...     inputs=[{"input": "Buy cheap watches now!"}, {"input": "See you at noon."}],
+            ...     questions=[{"type": "predicate", "name": "spam"}],
+            ... )
+            >>> [entry["answers"][0]["probability"] for entry in batch["results"] if "answers" in entry]
+            [0.95, 0.02]
+        """
+        self._reset_retry_count()
+        request_body = build_decisions_body(
+            model,
+            input,
+            inputs=inputs,
+            questions=questions,
+            segment=segment,
+            lora_adapter=lora_adapter,
+            safety_identifier=safety_identifier,
+        )
+        pool_name, resolved_gpu = await self._resolve_pool_and_gpu(gpu)
+        body = json.dumps(request_body).encode("utf-8")
+
+        # Build headers with optional GPU and pool routing
+        headers: dict[str, str] = {"content-type": JSON_CONTENT_TYPE, "accept": JSON_CONTENT_TYPE}
+        if resolved_gpu:
+            headers["X-SIE-MACHINE-PROFILE"] = resolved_gpu
+        if pool_name:
+            headers["X-SIE-Pool"] = pool_name
+
+        # Set up provisioning timeout
+        timeout = provision_timeout_s if provision_timeout_s is not None else DEFAULT_PROVISION_TIMEOUT_S
+        start_time = time.monotonic()
+
+        ladder = IdempotentRetryState(start_time=start_time, timeout=timeout)
+        connect_retries = 0
+
+        # Retry loop for retryable provisioning/capacity responses.
+        while True:
+            # Compute per-request timeout: cap to remaining provision time
+            # This ensures a single hanging request can't exceed the overall timeout
+            elapsed = time.monotonic() - start_time
+            remaining = timeout - elapsed
+            if remaining <= 0 and not ladder.after_capacity_wait:
+                msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
+                raise ProvisioningError(msg, gpu=resolved_gpu)
+            final_attempt = ladder.after_capacity_wait
+            ladder.after_capacity_wait = False
+            request_timeout = self._attempt_timeout(remaining, final_attempt=final_attempt)
+
+            try:
+                response = await self._post(
+                    "/v1/decisions",
+                    data=body,
+                    headers=headers,
+                    client_timeout=request_timeout,
+                    final=self._final_attempt(start_time, timeout, gpu=resolved_gpu, final_attempt=final_attempt),
+                )
+            except _RETRYABLE_TRANSPORT_ERRORS as e:
+                if wait_for_capacity:
+                    delay_s = compute_retry_delay(
+                        start_time=start_time,
+                        timeout=timeout,
+                        error_label="Transient transport error",
+                        error=e,
+                    )
+                    if delay_s is not None:
+                        self._record_retry()
+                        await asyncio.sleep(delay_s)
+                        continue
+                msg = transport_failure_message(
+                    e,
+                    "POST",
+                    self._base_url,
+                    "/v1/decisions",
+                    summary="Connection lost mid-request",
+                    hint="The peer closed the connection before sending a complete response.",
+                )
+                raise SIEConnectionError(msg) from e
+            except _CONNECT_PHASE_ERRORS as e:
+                if wait_for_capacity and is_transient_connect_error(e):
+                    delay_s = compute_retry_delay(
+                        start_time=start_time,
+                        timeout=timeout,
+                        error_label="Connect error",
+                        error=e,
+                        attempt=connect_retries,
+                        target=self._base_url,
+                    )
+                    if delay_s is not None:
+                        connect_retries += 1
+                        self._record_retry()
+                        await asyncio.sleep(delay_s)
+                        continue
+                msg = transport_failure_message(e, "POST", self._base_url, "/v1/decisions", summary="Failed to connect")
+                raise SIEConnectionError(msg) from e
+            except _SENT_REQUEST_TIMEOUT_ERRORS as e:
+                raise SIEConnectionError(read_timeout_message(e, "POST", self._base_url, "/v1/decisions")) from e
+            except (aiohttp.ClientError, OSError) as e:
+                msg = transport_failure_message(e, "POST", self._base_url, "/v1/decisions", summary="Failed to connect")
+                raise SIEConnectionError(msg) from e
+
+            response = await self._follow_modal_continuations(
+                response,
+                start_time=start_time,
+                budget_s=timeout,
+                final_attempt=final_attempt,
+                accepted=None,
+                accept=JSON_CONTENT_TYPE,
+            )
+
+            # Short-circuit terminal load failures.
+            raise_if_model_load_failed(response, model=model)
+
+            # Short-circuit token-budget overruns (#849).
+            raise_if_input_too_long(response, model=model)
+
+            delay = next_idempotent_retry_delay(
+                response,
+                ladder,
+                monotonic=time.monotonic,
+                model=model,
+                gpu=resolved_gpu,
+                options=request_body,
+                wait_for_capacity=wait_for_capacity,
+                max_oom_retries=max_oom_retries,
+                now=datetime.now(timezone.utc),
+            )
+            if delay is not None:
+                if not ladder.count_after_wait:
+                    self._record_retry()
+                await asyncio.sleep(delay)
+                if ladder.count_after_wait:
+                    self._record_retry()
+                continue
+
+            if response.status_code >= HTTP_CLIENT_ERROR:
+                handle_error(response)
+
+            break
+
+        self._check_server_version(response)
+        data = parse_terminal_json_object(response, owner="decisions")
+        check_decisions_response(data, request_body, request=parse_request_metadata(response.headers))
+        attach_request_metadata([data], response.headers, data)
+        return cast("DecisionResult | DecisionBatchResult", data)
 
     async def estimate(
         self,

@@ -130,6 +130,38 @@ Images are bytes (`Uint8Array`, `ArrayBuffer`, `Blob`) or a base64 or `data:`
 URL string. A string is never read as a file path, unlike in the Python SDK;
 read the file and pass its bytes.
 
+## Decisions
+
+`client.decisions` calls `POST /v1/decisions`. A free-question model reads each
+question's `instructions`; a model whose questions are fixed by its weights
+answers its own labels and takes many texts in one request.
+
+```typescript
+const result = await client.decisions({
+  model: "fastino/GLiNER2.5-Decide",
+  input: "I was charged twice and need a refund.",
+  questions: [
+    { type: "predicate", name: "refund", instructions: "Is the customer asking for a refund?" },
+  ],
+});
+console.log(result.answers[0]);
+
+const batch = await client.decisions({
+  model: "acme/policy-classifier",
+  inputs: [{ input: "Buy cheap watches now!" }, { input: "See you at noon." }],
+  questions: [{ type: "predicate", name: "spam" }],
+});
+for (const entry of batch.results) {
+  // An input the model could not read has an error; the others are still answered.
+  console.log(entry.error?.code ?? entry.answers?.[0]);
+}
+```
+
+`batch.version` names the weights that answered, when the model has a versioned
+scoring config. Retries follow `extract`. A reply that mixes two versions during
+a rollout throws `ServerError` with code `MODEL_VERSION_CONFLICT`; send the
+request again.
+
 ## Generation
 
 Text-only `generate` and `streamGenerate` prompts are raw continuation input:
