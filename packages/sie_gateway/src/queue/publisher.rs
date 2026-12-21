@@ -266,6 +266,17 @@ pub struct ChatImage {
     pub format: Option<String>,
 }
 
+impl ChatImage {
+    /// An image with no format hint, so the worker infers the format from the
+    /// bytes. A caller that knows it sets `format` with struct update syntax.
+    pub fn new(data: impl Into<String>) -> Self {
+        Self {
+            data: data.into(),
+            format: None,
+        }
+    }
+}
+
 /// One video attached to a chat message, extracted from an OpenAI
 /// ``video_url`` data URI at the gateway. Same transport shape as
 /// :struct:`ChatImage`: a base64 payload string the sidecar normalizes to
@@ -1011,6 +1022,27 @@ pub struct PendingGenerationGroup {
     pub oldest_request_age_ms: u64,
 }
 
+impl PendingGenerationGroup {
+    /// An empty group: no requests counted yet. The caller adds each request
+    /// to `count` and to the other counters it belongs to.
+    pub fn new(
+        model: impl Into<String>,
+        display_model: impl Into<String>,
+        pool: impl Into<String>,
+    ) -> Self {
+        Self {
+            model: model.into(),
+            display_model: display_model.into(),
+            pool: pool.into(),
+            count: 0,
+            waiting_first_chunk: 0,
+            active_streams: 0,
+            republished: 0,
+            oldest_request_age_ms: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
 pub struct PendingGenerationSnapshot {
     pub total: u64,
@@ -1018,6 +1050,14 @@ pub struct PendingGenerationSnapshot {
 }
 
 impl PendingGenerationSnapshot {
+    /// A snapshot of `groups`, with `total` as the sum of their counts.
+    pub fn new(groups: Vec<PendingGenerationGroup>) -> Self {
+        Self {
+            total: groups.iter().map(|group| group.count).sum(),
+            groups,
+        }
+    }
+
     pub fn for_model(&self, model_id: &str) -> Self {
         let groups: Vec<PendingGenerationGroup> = self
             .groups
@@ -1025,10 +1065,7 @@ impl PendingGenerationSnapshot {
             .filter(|group| group.display_model == model_id || group.model == model_id)
             .cloned()
             .collect();
-        Self {
-            total: groups.iter().map(|group| group.count).sum(),
-            groups,
-        }
+        Self::new(groups)
     }
 }
 
@@ -1049,16 +1086,7 @@ fn accumulate_pending_generation_group(
 
     let group = grouped
         .entry(key.clone())
-        .or_insert_with(|| PendingGenerationGroup {
-            model: key.0,
-            display_model: key.1,
-            pool: key.2,
-            count: 0,
-            waiting_first_chunk: 0,
-            active_streams: 0,
-            republished: 0,
-            oldest_request_age_ms: 0,
-        });
+        .or_insert_with(|| PendingGenerationGroup::new(key.0, key.1, key.2));
     group.count += 1;
     if collector.first_chunk_at.is_some() {
         group.active_streams += 1;
@@ -4518,10 +4546,7 @@ impl WorkPublisher {
         }
 
         let groups: Vec<PendingGenerationGroup> = grouped.into_values().collect();
-        PendingGenerationSnapshot {
-            total: groups.iter().map(|group| group.count).sum(),
-            groups,
-        }
+        PendingGenerationSnapshot::new(groups)
     }
 
     pub fn pending_generation_for_model(&self, model_id: &str) -> PendingGenerationSnapshot {
@@ -9216,10 +9241,7 @@ mod tests {
         accumulate_pending_generation_group(&mut grouped, &other, now);
 
         let groups: Vec<PendingGenerationGroup> = grouped.into_values().collect();
-        let snapshot = PendingGenerationSnapshot {
-            total: groups.iter().map(|group| group.count).sum(),
-            groups,
-        };
+        let snapshot = PendingGenerationSnapshot::new(groups);
 
         assert_eq!(snapshot.total, 3);
         let model_a = snapshot.for_model("model-a");

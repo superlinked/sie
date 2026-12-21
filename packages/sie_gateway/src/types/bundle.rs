@@ -72,6 +72,25 @@ pub struct BundleInfo {
     pub engine: String,
 }
 
+impl BundleInfo {
+    /// A bundle with the given fields, which have no defaults: `adapters`
+    /// decides which models it serves, `priority` which bundle wins when
+    /// several do (the lowest), and `engine` which workers accept its work.
+    pub fn new(
+        name: impl Into<String>,
+        priority: i32,
+        adapters: Vec<String>,
+        engine: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            priority,
+            adapters,
+            engine: engine.into(),
+        }
+    }
+}
+
 /// Adapter-module prefixes considered legal for each engine.
 ///
 /// The gateway's matcher intersects ``bundle.adapters`` with each
