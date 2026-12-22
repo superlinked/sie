@@ -1577,17 +1577,21 @@ A server that listens beyond loopback, as the images do, requires a token.
 start. Before 0.14.0 such a server answered without a token.
 
 A server bound to loopback (`127.0.0.0/8`, `::1` or `localhost`) with
-authentication off answers only requests that come from this machine's own
-clients and pages. The `Host` header must name `localhost`, `127.0.0.1`,
-`[::1]` or the bind address, with any port, because a web page that rebinds its
-own domain to `127.0.0.1` sends another `Host`. An `Origin` header, which a
-browser adds when a page calls the server, must name one of the same hosts, with
+authentication off checks the `Host` and `Origin` headers of every request. The
+`Host` header must name `localhost`, `127.0.0.1`, `[::1]` or the bind address,
+with any port, because a web page that rebinds its own domain to `127.0.0.1`
+sends another `Host`. An `Origin` header must name one of the same hosts, with
 any scheme and port; `Origin: null` is refused. A refused request gets `400`.
+Browsers send no `Origin` with a plain `GET`, such as an image or a link, so a
+page can still cause one, but it cannot read the answer.
 That also affects a reverse proxy on the same machine that passes the client's
 `Host` on, a container that reaches the server as `host.docker.internal`, and a
 browser app served from another host: add the name to `SIE_ALLOWED_HOSTS`, or
-turn on token authentication, which replaces this check. Before 0.14.0 the
-server logged a warning for another `Host` and did not check `Origin`.
+turn on token authentication, which replaces this check. A container started with
+`SIE_AUTH_MODE=none` listens beyond loopback, so it has no such check, even when
+its port is published on `127.0.0.1` only: a web page open on the same machine can
+then use it. Before 0.14.0 the server logged a warning for another `Host` and did
+not check `Origin`.
 
 ### Memory & OOM resilience
 
