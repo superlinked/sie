@@ -1959,9 +1959,21 @@ setting the file leaves out. `--reuse-values` keeps the old ones, because it
 starts from the values of the installed release.
 
 Once the new gateway pods run, a client without a token gets `401`. To give
-clients the token first, upgrade in two steps. In the first, the token Secrets
-are created, the workers accept requests with and without the worker token, and
-the gateway requires nothing yet:
+clients the token first, upgrade in two steps. With `gateway.healthMode=ws`, use
+the two steps in any case: in a single step, the restarted workers refuse the
+gateway pods that are not replaced yet, and those pods answer `503` until the
+gateway rollout ends.
+
+**1. Prepare `values.yaml`.** It must hold every setting that you want to keep.
+The commands below drop what you passed earlier only with `--set`. Without your
+`gateway.auth.tokenSecretName`, for example, the chart generates a new token and
+your clients get `401`. Go through the [checks](#checks-before-the-upgrade), and
+remove what would keep the gateway and the workers open after the last step:
+`workers.auth.allowUnauthenticated=true`, and `gateway.auth.mode=none` unless you
+use the oauth2-proxy edge, which needs it.
+
+**2. Create the tokens.** The workers accept requests with and without the
+worker token, and the gateway requires nothing yet:
 
 ```bash
 helm upgrade sie-cluster oci://ghcr.io/superlinked/charts/sie-cluster \
@@ -1970,31 +1982,40 @@ helm upgrade sie-cluster oci://ghcr.io/superlinked/charts/sie-cluster \
   --set workers.auth.allowUnauthenticated=true
 ```
 
-If your gateway already requires tokens, leave out `gateway.auth.mode=none`. It
+Leave out `gateway.auth.mode=none` if your gateway already requires tokens. It
 would turn authentication off, and the render refuses it together with
-`gateway.auth.tokenSecretName`. If you keep worker auth off with
-`workers.auth.enabled=false`, leave out `workers.auth.allowUnauthenticated=true`,
-which the render refuses without worker auth.
+`gateway.auth.tokenSecretName`. Leave out
+`workers.auth.allowUnauthenticated=true` if you keep worker auth off with
+`workers.auth.enabled=false`; the render refuses the two together.
 
-These commands drop settings that you passed earlier only with `--set`. Put them
-in `values.yaml` first, above all `gateway.auth.tokenSecretName`: without it, the
-chart generates a new token and your clients get `401`.
-
-With `gateway.healthMode=ws`, use the two steps in any case. In a single step,
-the restarted workers refuse the gateway pods that are not replaced yet, and
-those pods answer `503` until the gateway rollout ends.
-
-Wait for the gateway and worker rollouts to finish and give the
-[gateway token](#gateway-token) to your clients. Then upgrade again without the
-two settings. Remove them from `values.yaml` too if they are there, or the
-gateway and the workers keep serving requests without a token:
+**3. Require the tokens.** Wait for the gateway and worker rollouts to finish and
+give the [gateway token](#gateway-token) to your clients. If `gateway.extraEnv`
+sets `SIE_AUTH_MODE` to `none`, which overrides `gateway.auth.mode`, change the
+value to `token` now. Do not remove the entry: Helm can then delete the variable
+from the Deployment, and the gateway does not start (see
+[Moving gateway auth out of `extraEnv`](#moving-gateway-auth-out-of-extraenv)).
+Then upgrade again without the two settings:
 
 ```bash
 helm upgrade sie-cluster oci://ghcr.io/superlinked/charts/sie-cluster \
   --namespace sie -f values.yaml
 ```
 
-Check these before the upgrade:
+**4. Check that the gateway requires the token.** When the rollouts have
+finished, forward a port in one terminal:
+
+```bash
+kubectl port-forward -n sie svc/sie-cluster-gateway 8080:8080
+```
+
+A request without a token must print `401`. With the oauth2-proxy edge the
+gateway requires none, so it prints `200`:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' http://localhost:8080/v1/models
+```
+
+#### Checks before the upgrade
 
 - **Pool requests.** With token auth, creating, renewing and deleting a pool
   needs the [gateway admin token](#gateway-admin-token). Without
