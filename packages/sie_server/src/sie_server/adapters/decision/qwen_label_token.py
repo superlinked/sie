@@ -317,6 +317,32 @@ class _Scoring:
             )
 
 
+class _FetchedLora:
+    """One adapter as ``fetch_lora`` read it, staged for ``load_lora`` to attach exactly those files.
+
+    The registry fetches, may evict a resident adapter to make room, and only then attaches. Reading the
+    directory again at attach would let files overwritten in between (a configuration fetch already
+    refused) fail the attach after the eviction. ``head`` and ``blocks`` are the adapter's label rows and
+    weight blocks as read; they stay unstaged (``*_ready`` false) only when there is no engine yet — the
+    preload fetch at load — where no eviction can intervene and ``load_lora`` reads them as before.
+    """
+
+    def __init__(
+        self,
+        directory: str,
+        config: tuple[list[int] | None, torch.Tensor, _Scoring],
+        head: torch.Tensor | None = None,
+        blocks: Any = None,
+        ready: bool = False,
+    ) -> None:
+        self.directory = directory
+        self.config = config
+        self.head = head
+        self.blocks = blocks
+        self.head_ready = ready
+        self.blocks_ready = ready
+
+
 class QwenLabelTokenAdapter(DecisionBatchAdapter):
     """Score every named label of a fine-tuned Qwen3.5 classification head in one in-process forward."""
 
@@ -413,6 +439,8 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         self._lora_revisions = {source: (lora_revisions or {}).get(source) for source in self._lora_aliases.values()}
         # The directory each declared source was last fetched to; a load attaches only that one.
         self._lora_fetched: dict[str, str] = {}
+        # What that fetch read of each adapter, consumed by the next attach of the same directory.
+        self._lora_staged: dict[str, _FetchedLora] = {}
         self._preloaded = preloaded
         self._max_loaded_loras, self._lora_rank = max_loaded_loras, lora_rank
         self._lora_slots: dict[str, int] = {}
@@ -627,9 +655,35 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             raise ValueError("LoRA revision differs from the declared source")
         directory = resolve_lora_source(canonical, pinned, optional=_ADAPTER_FILES)
         # The registry may evict an adapter to make room once the files are fetched; a refusal comes before that.
-        self._read_adapter_config(directory)
+        read = self._read_adapter_config(directory)
+        # Stage what was read so the attach after an eviction cannot meet different files: a directory
+        # overwritten in between fails here, before anything is evicted, never half-way through the attach.
+        # The preload fetch runs before the engine exists, so its head and weights are read at attach as
+        # before; no eviction can intervene there.
+        head: torch.Tensor | None = None
+        blocks: Any = None
+        ready = self._engine is not None
+        if ready:
+            head = self._read_head(directory, read[0])
+            blocks = self._engine.m.read_lora(directory)
         self._lora_fetched[canonical] = str(directory)
+        self._lora_staged[canonical] = _FetchedLora(str(directory), read, head, blocks, ready)
         return str(directory)
+
+    def _read_head(self, directory: Path, order: list[int] | None) -> torch.Tensor | None:
+        """An adapter's own label rows, reordered to this model's labels; ``None`` without its own rows."""
+        if order is None:
+            return None
+        engine = self._engine
+        weight = torch.load(directory / "head.pt", map_location="cpu", weights_only=True)["weight"]
+        if engine is None or tuple(weight.shape) != (len(order), engine.m.head.shape[1]):
+            raise ValueError("The adapter's head.pt and label_tokens.json do not match this model's labels")
+        return weight[[order.index(token) for token in self._label_ids]]
+
+    def discard_lora_source(self, lora_path: str) -> None:
+        canonical = self._lora_aliases.get(lora_path, lora_path)
+        self._lora_staged.pop(canonical, None)
+        self._lora_fetched.pop(canonical, None)
 
     def load_lora(self, lora_path: str, revision: str | None = None, *, source: str | None = None) -> int:
         """Write a declared adapter into a free slot while the model serves; returns the bytes one slot holds.
@@ -646,15 +700,19 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             raise LoraUnavailableError("LoRA source must be the directory fetched for this declaration")
         directory = Path(source if source is not None else self.fetch_lora(canonical, revision))
         engine = self._engine
-        order, inactive, scoring = self._read_adapter_config(directory)
-        head = None
-        if order is not None:
-            weight = torch.load(directory / "head.pt", map_location="cpu", weights_only=True)["weight"]
-            if tuple(weight.shape) != (len(order), engine.m.head.shape[1]):
-                raise ValueError("The adapter's head.pt and label_tokens.json do not match this model's labels")
-            head = weight[[order.index(token) for token in self._label_ids]]
+        # Attach what fetch_lora staged, not whatever the directory holds now (see _FetchedLora). A load
+        # with no staged fetch — a second load of a resident adapter — reads the directory as before.
+        staged = self._lora_staged.get(canonical)
+        if staged is not None and staged.directory == str(directory):
+            del self._lora_staged[canonical]
+            order, inactive, scoring = staged.config
+            head = staged.head if staged.head_ready else self._read_head(directory, order)
+            blocks = staged.blocks if staged.blocks_ready else engine.m.read_lora(directory)
+        else:
+            order, inactive, scoring = self._read_adapter_config(directory)
+            head = self._read_head(directory, order)
+            blocks = engine.m.read_lora(directory)
         restricted = bool(inactive.any())
-        blocks = engine.m.read_lora(directory)
         with self._load_lock:
             with self._lora_lock:
                 self._lora_lock.wait_for(lambda: canonical not in self._draining)

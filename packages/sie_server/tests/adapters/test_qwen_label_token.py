@@ -556,6 +556,36 @@ def test_a_second_fetch_replaces_the_directory_a_load_accepts(cuda_free, checkpo
     assert str(sources["a"]) in adapter._lora_slots
 
 
+def test_an_attach_uses_the_files_fetch_read_not_what_the_directory_holds_now(
+    cuda_free, checkpoint, tmp_path, monkeypatch
+):
+    # The registry fetches, evicts to make room, then attaches; an operator overwriting the directory in
+    # between must not fail this attach (the eviction already happened) or change what attaches.
+    adapter, engine, sources = loaded(checkpoint, tmp_path)
+    source = adapter.fetch_lora("a")
+    (sources["a"] / "head.pt").write_bytes(b"overwritten after the fetch")
+
+    def refuse(directory):
+        raise AssertionError("the attach re-read the adapter weights")
+
+    monkeypatch.setattr(engine.m, "read_lora", refuse)
+    adapter.load_lora("a", source=source)
+
+    slot = adapter._lora_slots[str(sources["a"])]
+    assert engine.m.placed[slot] == "a"
+    assert engine.m.heads[slot] is None
+
+
+def test_discarding_a_fetched_source_forgets_it(cuda_free, checkpoint, tmp_path):
+    adapter, _, sources = loaded(checkpoint, tmp_path)
+    source = adapter.fetch_lora("a")
+    adapter.discard_lora_source("a")
+
+    with pytest.raises(ValueError, match="fetched"):
+        adapter.load_lora("a", source=source)
+    assert adapter._lora_slots == {}
+
+
 @pytest.mark.parametrize("pin", ["main", "a" * 39, "g" * 40, "A" * 40, 7])
 def test_construction_refuses_a_pin_that_is_not_an_immutable_commit(checkpoint, tmp_path, pin):
     with pytest.raises(ValueError, match="40-hex"):
