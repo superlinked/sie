@@ -155,7 +155,7 @@ def loopback_host_allowlist(bind_host: str) -> frozenset[str]:
     candidate = bind_host.strip().lower().strip("[]")
     if not candidate:
         return LOOPBACK_HOST_NAMES
-    return LOOPBACK_HOST_NAMES | {f"[{candidate}]" if ":" in candidate else candidate}
+    return LOOPBACK_HOST_NAMES | {_ipv6_host(candidate) or candidate}
 
 
 def allowed_hosts(env: Mapping[str, str]) -> frozenset[str]:
@@ -165,16 +165,23 @@ def allowed_hosts(env: Mapping[str, str]) -> frozenset[str]:
 
 def _allowed_host(value: str) -> str:
     name = value.strip().lower()
-    try:
-        address = ipaddress.IPv6Address(name.removeprefix("[").removesuffix("]"))
-    except ValueError:
-        if _HOST_NAME.fullmatch(name):
-            return name
+    host = _ipv6_host(name.removeprefix("[").removesuffix("]"))
+    if host is None and _HOST_NAME.fullmatch(name):
+        host = name
+    if host is None:
         raise AuthConfigError(
             f"{ALLOWED_HOSTS_ENV} must be comma-separated host names or addresses without a scheme, port, path "
             f"or wildcard, for example sie.internal,host.docker.internal; got {value.strip()!r}."
-        ) from None
-    return f"[{address}]"
+        )
+    return host
+
+
+def _ipv6_host(address: str) -> str | None:
+    """An IPv6 address in brackets and in its one canonical spelling; ``None`` for anything else."""
+    try:
+        return f"[{ipaddress.IPv6Address(address)}]"
+    except ValueError:
+        return None
 
 
 def request_host(headers: Iterable[tuple[bytes, bytes]]) -> str | None:
@@ -198,19 +205,16 @@ def _origin_host(origin: str) -> str | None:
 
 
 def _host_without_port(raw: str) -> str | None:
+    host: str | None
     if raw.startswith("["):
-        host, bracket, rest = raw.partition("]")
-        host += bracket
+        address, bracket, rest = raw[1:].partition("]")
+        host = _ipv6_host(address) if bracket else None
     else:
         host, _, port = raw.partition(":")
         rest = f":{port}" if port else ""
-    if not _bracket_ok(host) or (rest and not (rest.startswith(":") and rest[1:].isdigit())):
+    if not host or (rest and not (rest.startswith(":") and rest[1:].isdigit())):
         return None
     return host
-
-
-def _bracket_ok(host: str) -> bool:
-    return bool(host) and (not host.startswith("[") or host.endswith("]"))
 
 
 def token_path(directory: Path) -> Path:

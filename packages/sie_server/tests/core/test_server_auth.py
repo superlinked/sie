@@ -861,7 +861,11 @@ class TestHostAllowlist:
             ("[::1]:8080", "[::1]"),
             ("[::1]", "[::1]"),
             ("evil.example", "evil.example"),
+            ("[0:0:0:0:0:0:0:1]:8080", "[::1]"),
+            ("[FD00::0:1]:8080", "[fd00::1]"),
             ("[::1", None),
+            ("[localhost]", None),
+            ("[]", None),
             ("localhost:80x", None),
         ],
     )
@@ -878,6 +882,7 @@ class TestHostAllowlist:
             ("http://localhost:3000", "localhost"),
             ("HTTPS://LocalHost", "localhost"),
             ("http://[::1]:5173", "[::1]"),
+            ("http://[fd00::0:1]:5173", "[fd00::1]"),
             ("https://evil.example", "evil.example"),
             ("http://localhost.evil.example", "localhost.evil.example"),
             ("chrome-extension://abcdef", "abcdef"),
@@ -925,6 +930,11 @@ class TestHostAllowlist:
         assert {"localhost", "127.0.0.1", "[::1]"} <= allowed
         if extra:
             assert extra in allowed
+
+    @pytest.mark.parametrize("bind", ["0:0:0:0:0:0:0:1", "[0::1]", "::ffff:127.0.0.1"])
+    def test_a_bind_address_matches_its_own_host_header_in_any_spelling(self, bind: str) -> None:
+        host = request_host([(b"host", f"[{bind.strip('[]')}]:8080".encode())])
+        assert host in loopback_host_allowlist(bind)
 
 
 def _loopback_client(bind_host: str, base_url: str = "http://localhost:8080", **config: object) -> TestClient:
