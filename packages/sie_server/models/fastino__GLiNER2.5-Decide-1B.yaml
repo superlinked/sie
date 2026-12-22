@@ -13,6 +13,7 @@
 # writes them where that version reads them (it would otherwise run the
 # sliding-window layers at 10000).
 sie_id: fastino/GLiNER2.5-Decide-1B
+license: apache-2.0
 description: "English typed-decision classifier (GLiNER2.5, Ettin 1B encoder): answers noul, choice and score questions about a text in one pass. 2,048-token window."
 release_date: "2026-09-24"
 hf_id: fastino/GLiNER2.5-Decide-1B

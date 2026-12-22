@@ -1,4 +1,5 @@
 sie_id: mixedbread-ai/mxbai-colbert-large-v1
+license: apache-2.0
 hf_id: mixedbread-ai/mxbai-colbert-large-v1
 hf_revision: 591f3d193b80b75aac38e4ff9e341d6d136f045b
 inputs:

@@ -138,8 +138,12 @@ def _normalize_pinned(pinned: Iterable[str] | None) -> frozenset[str]:
 
 
 def _model_config_semantic_hash(config: ModelConfig) -> str:
-    """Stable hash for config equality that ignores Pydantic private attrs."""
-    payload = json.dumps(config.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+    """Stable hash for config equality that ignores Pydantic private attrs.
+
+    ``license`` is left out: a changed config unloads the model, and the licence
+    does not affect serving.
+    """
+    payload = json.dumps(config.model_dump(mode="json", exclude={"license"}), sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode()).hexdigest()
 
 

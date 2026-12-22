@@ -1,4 +1,5 @@
 sie_id: google/siglip-so400m-patch14-224
+license: apache-2.0
 hf_id: google/siglip-so400m-patch14-224
 hf_revision: d04cf29fca7b6374f74d8bea1969314492266b5e
 inputs:

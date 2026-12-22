@@ -1,4 +1,5 @@
 sie_id: answerdotai/ModernBERT-large
+license: apache-2.0
 hf_id: answerdotai/ModernBERT-large
 inputs:
   text: true

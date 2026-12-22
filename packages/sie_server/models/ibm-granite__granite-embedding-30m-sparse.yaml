@@ -1,4 +1,5 @@
 sie_id: ibm-granite/granite-embedding-30m-sparse
+license: apache-2.0
 hf_id: ibm-granite/granite-embedding-30m-sparse
 hf_revision: ad82b1fd09541c998c8d45045d601c51fdb8a9b7
 inputs:

@@ -1,4 +1,5 @@
 sie_id: knowledgator/gliclass-instruct-edge-v1.0
+license: apache-2.0
 hf_id: knowledgator/gliclass-instruct-edge-v1.0
 hf_revision: 727be8a417f6a7718e591b025e07054c146d8139
 inputs:

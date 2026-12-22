@@ -65,6 +65,8 @@ One SIE cluster runs the inference behind a whole agent. Each task is a handful 
 | **Transcribe audio** | Speech to text. | [`whisper-large-v3-turbo`](packages/sie_server/models/openai__whisper-large-v3-turbo.yaml) |
 | **Speak text** | Text to speech, in English. | [`kokoro-82m`](packages/sie_server/models/hexgrad__Kokoro-82M.yaml) |
 
+Each model has its own licence, and some do not allow commercial use. See [model licences](docs/model-licences.md).
+
 ## Quickstart
 
 The quickstart uses the smallest model in each family so the first run is fast on a laptop. Swap in any model from the table above for production quality.

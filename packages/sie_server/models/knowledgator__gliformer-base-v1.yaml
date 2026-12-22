@@ -1,4 +1,5 @@
 sie_id: knowledgator/gliformer-base-v1
+license: apache-2.0
 hf_id: knowledgator/gliformer-base-v1
 hf_revision: 590f9d3f577ea2f6d685aaec84b2d66b6db86b15
 inputs:

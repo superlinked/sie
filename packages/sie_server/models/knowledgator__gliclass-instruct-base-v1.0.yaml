@@ -1,4 +1,5 @@
 sie_id: knowledgator/gliclass-instruct-base-v1.0
+license: apache-2.0
 hf_id: knowledgator/gliclass-instruct-base-v1.0
 hf_revision: 4f6a108b08a5537f395521d19b5073e197923dd3
 inputs:

@@ -1,4 +1,5 @@
 sie_id: knowledgator/gliner-pii-small-v1.0
+license: apache-2.0
 hf_id: knowledgator/gliner-pii-small-v1.0
 hf_revision: d21aad5b4a7ec82b3d0970fd1ac74a12c087d85e
 inputs:

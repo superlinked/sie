@@ -1,4 +1,5 @@
 sie_id: Qwen/Qwen3-VL-Reranker-2B
+license: apache-2.0
 hf_id: Qwen/Qwen3-VL-Reranker-2B
 hf_revision: 4bd860ac4f15ad1897a214615cccc700f8f71818
 inputs:

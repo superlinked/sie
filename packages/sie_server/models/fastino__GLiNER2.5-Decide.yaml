@@ -2,6 +2,7 @@
 # span architecture), loaded through gliner2 2.x AutoExtractor. Served from the
 # transformers5 bundle, which pins gliner2 2.x.
 sie_id: fastino/GLiNER2.5-Decide
+license: apache-2.0
 description: "English typed-decision classifier (GLiNER2.5, DeBERTa-v3-large): answers noul, choice and score questions about a text in one pass. 512-token window."
 release_date: "2026-09-24"
 hf_id: fastino/GLiNER2.5-Decide

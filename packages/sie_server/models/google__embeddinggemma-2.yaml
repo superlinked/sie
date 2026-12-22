@@ -27,6 +27,7 @@
 # bfloat16. With float16_overflows below, a float16 request runs as bfloat16
 # on CUDA, and every precision but float32 runs as float32 off CUDA.
 sie_id: google/embeddinggemma-2
+license: apache-2.0
 hf_id: google/embeddinggemma-2
 # Pinned to an immutable commit SHA. Resolved 2026-11-01 from the Hub
 # model API (ungated, sha of the default revision).

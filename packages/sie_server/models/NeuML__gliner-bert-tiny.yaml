@@ -1,4 +1,5 @@
 sie_id: NeuML/gliner-bert-tiny
+license: apache-2.0
 hf_id: NeuML/gliner-bert-tiny
 hf_revision: 6d9e1fce43af8cab4ab13ff3a6a9762ebfd1a1cf
 hf_tokenizer_dependencies:

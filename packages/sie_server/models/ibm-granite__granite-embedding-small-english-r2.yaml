@@ -1,4 +1,5 @@
 sie_id: ibm-granite/granite-embedding-small-english-r2
+license: apache-2.0
 hf_id: ibm-granite/granite-embedding-small-english-r2
 hf_revision: 2ab6fa8ea2d674564defd37171ae19079b864b33
 inputs:

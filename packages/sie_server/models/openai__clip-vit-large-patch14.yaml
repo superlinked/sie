@@ -1,4 +1,5 @@
 sie_id: openai/clip-vit-large-patch14
+license: unknown
 hf_id: openai/clip-vit-large-patch14
 hf_revision: 32bd64288804d66eefd0ccbe215aa642df71cc41
 inputs:

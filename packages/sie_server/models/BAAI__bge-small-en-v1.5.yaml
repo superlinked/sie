@@ -1,4 +1,5 @@
 sie_id: BAAI/bge-small-en-v1.5
+license: mit
 hf_id: BAAI/bge-small-en-v1.5
 hf_revision: 5c38ec7c405ec4b44b94cc5a9bb96e735b38267a
 inputs:

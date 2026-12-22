@@ -865,6 +865,12 @@ class ModelLoader:
                         )
 
         logger.info("Model '%s' loaded successfully", name)
+        if config.has_non_commercial_license:
+            logger.warning(
+                "Model '%s' has a non-commercial licence (%s): its weights are not licensed for commercial use",
+                name,
+                config.license,
+            )
         return loaded_model
 
     def _collect_profile_loras(

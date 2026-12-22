@@ -1,4 +1,5 @@
 sie_id: knowledgator/gliner-bi-base-v2.0
+license: apache-2.0
 hf_id: knowledgator/gliner-bi-base-v2.0
 hf_revision: 3fdae58db008a8b4e0a803a920ce9bf6566aceed
 hf_tokenizer_dependencies:

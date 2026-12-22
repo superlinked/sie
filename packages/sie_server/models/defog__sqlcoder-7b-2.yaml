@@ -1,4 +1,5 @@
 sie_id: defog/sqlcoder-7b-2
+license: cc-by-sa-4.0
 hf_id: defog/sqlcoder-7b-2
 # SQLCoder-7B-2 (Defog) — a CodeLlama-7B base fine-tuned for text-to-SQL.
 # Served via the existing SGLang generation adapter (LlamaForCausalLM is native

@@ -1,4 +1,5 @@
 sie_id: meta-models/Muse-Glimmer-30B
+license: apache-2.0
 hf_id: meta-models/Muse-Glimmer-30B
 hf_revision: cec94fcfd6512f2cfe708138c32533b346ea4f69
 # MuseGlimmerForConditionalGeneration: 29.8B parameters in 55.5 GiB of BF16
