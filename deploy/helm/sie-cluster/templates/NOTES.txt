@@ -66,7 +66,15 @@ inference and create, change and delete pools. To require a token, set gateway.a
 gateway.auth.generateToken=true; see the chart README section "Securing the cluster".
 {{- end }}
 {{- end }}
-{{- if and $effectiveGatewayAuth.known (not (include "sie-cluster.gateway.authenticates" .)) (not (and .Values.ingress.enabled (dig "enabled" false (.Values.auth | default dict)))) }}
+{{- if not $effectiveGatewayAuth.known }}
+
+WARNING: gateway.extraEnv sets SIE_AUTH_MODE from a source that the chart cannot read, and that value
+overrides gateway.auth.mode. If it is none, the gateway requires no token: check it.
+{{- if not (and .Values.ingress.enabled (dig "enabled" false (.Values.auth | default dict))) }}
+To let gateway.auth.mode decide, remove that entry. The upgrade that removes it has to run twice; see
+step 1 of the chart README section "Upgrading from 0.13.0 or earlier".
+{{- end }}
+{{- else if and (not (include "sie-cluster.gateway.authenticates" .)) (not (and .Values.ingress.enabled (dig "enabled" false (.Values.auth | default dict)))) }}
 {{- range $entry := (.Values.gateway.extraEnv | default list) }}
 {{- if and (kindIs "map" $entry) (eq (toString (index $entry "name")) "SIE_AUTH_MODE") }}
 gateway.extraEnv sets SIE_AUTH_MODE, which overrides gateway.auth.mode: remove that entry too. The

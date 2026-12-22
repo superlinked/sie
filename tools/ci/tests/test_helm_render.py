@@ -4120,6 +4120,15 @@ def test_the_notes_name_an_extra_env_entry_that_keeps_the_gateway_open(tmp_path:
     assert "gateway.extraEnv" not in unset
 
 
+@pytest.mark.parametrize("generate", [True, False])
+def test_the_notes_warn_that_a_mode_known_only_at_run_time_may_be_none(tmp_path: Path, generate: bool) -> None:
+    gateway = {**RUNTIME_GATEWAY_MODE, "auth": {"mode": "token", "generateToken": generate}}
+    notes = rendered_notes(tmp_path, {**L4_POOL, "gateway": gateway})
+    assert "WARNING: gateway.extraEnv sets SIE_AUTH_MODE from a source that the chart cannot read" in notes
+    assert "remove that entry" in notes
+    assert GATEWAY_OPEN_WARNING not in notes
+
+
 def test_the_notes_say_what_the_oauth2_edge_leaves_open(tmp_path: Path) -> None:
     values = ingress_values({"className": "nginx", **SCOPED_TLS}, gateway=OPEN_GATEWAY, auth=OAUTH2_EDGE)
     notes = rendered_notes(tmp_path, values)
