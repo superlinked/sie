@@ -289,13 +289,28 @@ def helm_components() -> list[Component]:
 # --- SPDX -----------------------------------------------------------------------------
 
 
+def is_expression(tokens: list[str]) -> bool:
+    """Whether identifiers and operators alternate and the parentheses match."""
+    depth, expect_name = 0, True
+    for token in tokens:
+        if token == "(" and expect_name:
+            depth += 1
+        elif token == ")" and not expect_name and depth:
+            depth -= 1
+        elif token not in {"(", ")"} and (token in {"AND", "OR", "WITH"}) is not expect_name:
+            expect_name = not expect_name
+        else:
+            return False
+    return depth == 0 and not expect_name
+
+
 def spdx_license(value: str) -> str:
     """Return ``value`` if it is an SPDX expression of known identifiers, else NOASSERTION."""
     tokens = LICENSE_TOKEN.findall(value)
     names = [token for token in tokens if token not in {"(", ")", "AND", "OR", "WITH"}]
     return (
         " ".join(tokens).replace("( ", "(").replace(" )", ")")
-        if names and set(names) <= SPDX_LICENSES
+        if set(names) <= SPDX_LICENSES and is_expression(tokens)
         else "NOASSERTION"
     )
 

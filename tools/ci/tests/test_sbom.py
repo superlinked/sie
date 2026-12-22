@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import tarfile
 from email.message import Message
 from pathlib import Path
@@ -33,7 +34,14 @@ def metadata(**fields: str) -> Message:
         ("MIT", "MIT"),
         ("(MIT OR Apache-2.0) AND BSD-3-Clause", "(MIT OR Apache-2.0) AND BSD-3-Clause"),
         ("Apache-2.0 WITH LLVM-exception", "Apache-2.0 WITH LLVM-exception"),
+        ("((MIT))", "((MIT))"),
         ("Apache License 2.0", "NOASSERTION"),
+        ("MIT Apache-2.0", "NOASSERTION"),
+        ("MIT OR", "NOASSERTION"),
+        ("OR MIT", "NOASSERTION"),
+        ("(MIT", "NOASSERTION"),
+        ("MIT)", "NOASSERTION"),
+        ("()", "NOASSERTION"),
         ("", "NOASSERTION"),
     ],
 )
@@ -186,8 +194,11 @@ def release(tmp_path, monkeypatch):
 
 
 def test_the_archive_has_every_file_and_the_same_bytes_each_time(release):
-    _files, bundle = release
+    files, bundle = release
     first = bundle("one")
+    for path in files.rglob("*.spdx.json"):
+        os.utime(path, (1, 1))
+        path.chmod(0o600)
     assert first == bundle("two")
     with tarfile.open(fileobj=io.BytesIO(first)) as archive:
         assert sorted(archive.getnames()) == [
