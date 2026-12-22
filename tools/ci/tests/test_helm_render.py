@@ -4102,9 +4102,7 @@ WORKER_NETWORK_WARNING = "WARNING: workers.networkPolicy.enabled is not true"
         "old-defaults",
     ],
 )
-def test_the_notes_warn_about_each_access_control_that_is_off(
-    tmp_path: Path, values: dict, warnings: set[str]
-) -> None:
+def test_the_notes_warn_about_each_access_control_that_is_off(tmp_path: Path, values: dict, warnings: set[str]) -> None:
     notes = rendered_notes(tmp_path, values)
     every = {GATEWAY_OPEN_WARNING, WORKERS_OPEN_WARNING, WORKER_NETWORK_WARNING}
     assert {warning for warning in every if warning in notes} == warnings
