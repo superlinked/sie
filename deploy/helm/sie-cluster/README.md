@@ -1959,10 +1959,9 @@ setting the file leaves out. `--reuse-values` keeps the old ones, because it
 starts from the values of the installed release.
 
 Once the new gateway pods run, a client without a token gets `401`. To give
-clients the token first, upgrade in two steps. With `gateway.healthMode=ws`, use
-the two steps in any case: in a single step, the restarted workers refuse the
-gateway pods that are not replaced yet, and those pods answer `503` until the
-gateway rollout ends.
+clients the token first, upgrade twice. With `gateway.healthMode=ws`, do that in any
+case: in a single upgrade, the restarted workers refuse the gateway pods that are
+not replaced yet, and those pods answer `503` until the gateway rollout ends.
 
 **1. Prepare `values.yaml`.** It must hold every setting that you want to keep.
 The commands below drop what you passed earlier only with `--set`. Without your
@@ -1971,6 +1970,12 @@ your clients get `401`. Go through the [checks](#checks-before-the-upgrade), and
 remove what would keep the gateway and the workers open after the last step:
 `workers.auth.allowUnauthenticated=true`, and `gateway.auth.mode=none` unless you
 use the oauth2-proxy edge, which needs it.
+
+If `gateway.extraEnv` sets `SIE_AUTH_MODE` to `none`, directly or through
+`valueFrom`, remove that entry as well and run the command in step 2 twice. The
+first run makes Helm delete the variable from the live Deployment; the old gateway
+pods keep serving, and the second run restores it. Do not change the entry's value
+instead: Helm then refuses the upgrade.
 
 **2. Create the tokens.** The workers accept requests with and without the
 worker token, and the gateway requires nothing yet:
@@ -1982,19 +1987,19 @@ helm upgrade sie-cluster oci://ghcr.io/superlinked/charts/sie-cluster \
   --set workers.auth.allowUnauthenticated=true
 ```
 
-Leave out `gateway.auth.mode=none` if your gateway already requires tokens. It
-would turn authentication off, and the render refuses it together with
-`gateway.auth.tokenSecretName`. Leave out
-`workers.auth.allowUnauthenticated=true` if you keep worker auth off with
-`workers.auth.enabled=false`; the render refuses the two together.
+Leave out a setting that does not fit your release:
+
+- `gateway.auth.mode=none`, if your gateway already requires tokens. It would turn
+  authentication off, and the render refuses it together with
+  `gateway.auth.tokenSecretName`.
+- `workers.auth.allowUnauthenticated=true`, if your workers already require the
+  worker token, because it would stop them from requiring it. Leave it out too if
+  you keep worker auth off with `workers.auth.enabled=false`; the render refuses
+  the two together.
 
 **3. Require the tokens.** Wait for the gateway and worker rollouts to finish and
-give the [gateway token](#gateway-token) to your clients. If `gateway.extraEnv`
-sets `SIE_AUTH_MODE` to `none`, which overrides `gateway.auth.mode`, change the
-value to `token` now. Do not remove the entry: Helm can then delete the variable
-from the Deployment, and the gateway does not start (see
-[Moving gateway auth out of `extraEnv`](#moving-gateway-auth-out-of-extraenv)).
-Then upgrade again without the two settings:
+give the [gateway token](#gateway-token) to your clients. Then upgrade again
+without the two settings:
 
 ```bash
 helm upgrade sie-cluster oci://ghcr.io/superlinked/charts/sie-cluster \
