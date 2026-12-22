@@ -409,7 +409,9 @@ which the render refuses without worker auth.
 
 These commands drop settings that you passed earlier only with `--set`. Put them in
 `values.yaml` first, above all `gateway.auth.tokenSecretName`: without it, the chart
-generates a new token and your clients get `401`.
+generates a new token and your clients get `401`. Before the second step, make sure
+that `values.yaml` sets neither `gateway.auth.mode=none` nor
+`workers.auth.allowUnauthenticated=true`, or requests without a token keep working.
 
 With `gateway.healthMode=ws`, always use the two steps. In one step, some requests
 get `503` until the gateway rollout ends.
