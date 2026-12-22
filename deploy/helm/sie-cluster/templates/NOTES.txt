@@ -41,8 +41,10 @@ Gateway token: kubectl get secret -n {{ include "sie-cluster.namespace" . }} {{ 
 The gateway auth mode comes from gateway.extraEnv and is known only at run time. The gateway receives
 this token and requires it when that mode is token or static.
 {{- else if not (include "sie-cluster.gateway.authenticates" .) }}
-The gateway does not require this token yet (gateway auth mode none). Give it to your clients, then
-run helm upgrade again with --set gateway.auth.mode=token.
+The gateway does not require this token (gateway auth mode none). To require it, give it to your
+clients, then run helm upgrade again with --set gateway.auth.mode=token.
+{{- else }}
+The gateway requires this token on every request: clients send it as "Authorization: Bearer <token>".
 {{- end }}
 {{- end }}
 {{- if and (include "sie-cluster.workers.authEnabled" .) (not (include "sie-cluster.workers.authEnforced" .)) }}
@@ -67,9 +69,8 @@ KEDA:       enabled
 {{- end }}
 {{- if and .Values.telemetry .Values.telemetry.enabled }}
 
-Telemetry: the workers send anonymous usage telemetry (telemetry.enabled=true). The chart default
-changes to false in 0.13.0. Set telemetry.enabled=true to keep sending it after that release, or
-telemetry.enabled=false to stop now. What is sent: see the chart README section "Telemetry".
+Telemetry: the workers send anonymous usage telemetry (telemetry.enabled=true). What is sent: see
+the chart README section "Telemetry".
 {{- end }}
 {{- if eq (include "sie-cluster.worker.remoteLaneEnabled" .) "true" }}
 

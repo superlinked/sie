@@ -336,11 +336,12 @@ gateway:
 
   # -- Gateway auth (static token). The gateway does not receive the sie-config
   # admin token; it holds only the sie-config read token (config.auth).
-  # 0.13.0 changes the defaults to mode token with a generated token
-  # (generateToken: true); see "Securing the cluster" in the chart README.
+  # Before 0.14.0 the defaults were mode none and generateToken false; see
+  # "Securing the cluster" in the chart README.
   auth:
-    # -- Mode: none | static | token (static and token both enforce the tokens)
-    mode: none
+    # -- Mode: none | static | token (static and token both enforce the
+    # tokens). none serves every client that reaches the gateway.
+    mode: token
     # -- Secret with comma-separated tokens. When set, it is used unchanged and
     # no Secret is generated. Worker sidecars receive it as SIE_GATEWAY_API_KEY
     # and present its first token to the gateway, unless
@@ -366,7 +367,7 @@ gateway:
     # gateway, so clients can read the token before a second upgrade sets mode
     # token. A mode set by a gateway.extraEnv valueFrom is unknown at render
     # time, and the gateway then receives the token.
-    generateToken: false
+    generateToken: true
     # -- Existing Secret with the gateway admin token (key:
     # adminTokenSecretKey). With mode token or static, the gateway requires it
     # on POST, PUT, and DELETE under /v1/pools, /v1/admin, and /v1/configs;
@@ -971,11 +972,11 @@ workers:
   # ready worker of the current revision answers GET /v1/models without a
   # token or does not answer; the worker NetworkPolicies admit that Job's pod.
   # With worker auth off, the chart sets SIE_AUTH_MODE=none on those
-  # containers. 0.13.0 changes the default to true; see "Securing the cluster"
+  # containers, as it did by default before 0.14.0; see "Securing the cluster"
   # in the chart README.
   auth:
     # -- Require the worker token (a boolean).
-    enabled: false
+    enabled: true
     # -- With enabled, the gateway presents the token but the workers do not
     # require it yet (a boolean). A temporary aid for the two-step upgrade:
     # this step rolls the gateway and Python workers. Once both rollouts
@@ -1003,14 +1004,13 @@ workers:
   # in-pod sidecar traffic are unaffected. Requires a CNI that enforces
   # NetworkPolicy. NetworkPolicies are additive: any other policy that selects
   # worker pods and admits more sources widens access, so check for
-  # overlapping policies. Disabled by default; values-ha.yaml enables it, and
-  # 0.13.0 changes the default to true. A remote lane
+  # overlapping policies. Before 0.14.0 it was disabled by default. A remote lane
   # (workers.pools.remote) requires this policy or workers.remote.networkPolicy.
   # When workers.remote.networkPolicy is enabled, this policy excludes remote
   # lanes. Otherwise extraIngress must be empty, because any pod that reaches
   # a remote lane could spend its upstream credentials.
   networkPolicy:
-    enabled: false
+    enabled: true
     # -- Additional NetworkPolicy ingress rules for callers outside this chart
     # that must reach workers directly. Each entry needs a non-empty `from`
     # (scoped selectors, or an ipBlock with a prefix length above /0) and
@@ -1731,8 +1731,8 @@ hfToken:
 # "Telemetry" for every field sent, and https://superlinked.com/policies/telemetry
 telemetry:
   # -- true renders SIE_TELEMETRY_ENABLED=1 on the workers; false renders
-  # SIE_TELEMETRY_DISABLED=1. The chart default changes to false in 0.13.0.
-  enabled: true
+  # SIE_TELEMETRY_DISABLED=1. Before 0.14.0 the default was true.
+  enabled: false
   # -- Override receiver endpoint (enterprise self-hosted collectors)
   url: ""
   # -- Deployment environment: production | staging | development | ci.
