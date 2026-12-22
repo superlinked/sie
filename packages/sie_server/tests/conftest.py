@@ -788,6 +788,7 @@ def sie_docker_gateway() -> Generator[str]:
             "--host",
             "0.0.0.0",  # noqa: S104
         ],
+        "environment": {"SIE_AUTH_MODE": "none"},
         "remove": True,
     }
 
