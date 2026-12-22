@@ -29,6 +29,9 @@ eviction on SGLang 0.5.10.
 
 ``SIE_SGLANG_CHAT_TOOLS_AS_SENT`` makes the chat route render a request's
 tools as sent (see ``sie_chat_tools``).
+
+``SIE_SGLANG_OUTLINES_MASK_REUSE`` makes the Outlines backend keep the token
+mask of each grammar state (see ``sie_outlines_masks``).
 """
 
 from __future__ import annotations
@@ -168,6 +171,9 @@ if os.environ.get("SIE_SGLANG_LORA_COMPAT") == "1":
 
 if os.environ.get("SIE_SGLANG_CHAT_TOOLS_AS_SENT") == "1":
     importlib.import_module("sie_chat_tools").install_chat_tools_as_sent()
+
+if os.environ.get("SIE_SGLANG_OUTLINES_MASK_REUSE") == "1":
+    importlib.import_module("sie_outlines_masks").install_outlines_mask_reuse()
 
 
 # --- JSON number digit bound ---------------------------------------------
