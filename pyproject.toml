@@ -32,6 +32,11 @@ dev = [
 # The repository root is a development environment, not a distribution.
 package = false
 index-strategy = "unsafe-best-match"
+constraint-dependencies = [
+    # FlagEmbedding requires ir-datasets. Releases before 0.6 install warc3-wet and
+    # warc3-wet-clueweb09, which are GPLv2; later ones have them in an extra.
+    "ir-datasets>=0.6.3",
+]
 # docling -> rapidocr requests the GUI OpenCV wheel. The server declares the
 # headless wheel, which exposes the same Python API without X11/GL libraries.
 override-dependencies = [

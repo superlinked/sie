@@ -289,6 +289,18 @@ def test_load_ignores_an_installed_snapshot_without_its_directory(
     assert calls == [MODEL_ID, G2P_MODEL]
 
 
+def test_load_names_the_extra_when_the_g2p_packages_are_missing(
+    kokoro_module: ModuleType, checkpoint: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[Any] = []
+    monkeypatch.setattr(kokoro_module, "resolve_checkpoint", lambda *args, **kwargs: calls.append(args))
+    monkeypatch.setitem(sys.modules, "misaki.en", None)
+    adapter = kokoro_module.KokoroAdapter(str(checkpoint))
+    with pytest.raises(RuntimeError, match=re.escape("sie-server[kokoro]")):
+        adapter.load("cpu")
+    assert calls == []
+
+
 def test_load_requires_the_default_voice(kokoro_module: ModuleType, checkpoint: Path) -> None:
     (checkpoint / "voices" / "af_heart.pt").unlink()
     with pytest.raises(FileNotFoundError, match="af_heart"):
