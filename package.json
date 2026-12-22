@@ -11,15 +11,6 @@
     "typescript": "^5.9.3"
   },
   "packageManager": "pnpm@9.15.9",
-  "workspaces": [
-    "packages/sie_ts_sdk",
-    "integrations/sie_ts_langchain",
-    "integrations/sie_ts_llamaindex",
-    "integrations/sie_ts_chroma",
-    "integrations/sie_ts_lancedb",
-    "integrations/sie_ts_cognee",
-    "examples/cognee/typescript"
-  ],
   "pnpm": {
     "overrides": {
       "esbuild": ">=0.25.0",

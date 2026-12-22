@@ -5,7 +5,7 @@ annotated-doc==0.0.7
 annotated-types==0.7.0
 anyio==4.14.2
 attrs==26.1.0
-certifi==2026.2.25
+certifi==2026.11.20
 charset-normalizer==3.4.6
 click==8.3.1
 deskew==1.5.3
@@ -22,9 +22,9 @@ ImageIO==2.37.3
 jiter==0.13.0
 joblib==1.5.3
 lazy-loader==0.5
-msgpack==1.2.1
+msgpack==1.2.4
 msgpack-numpy==0.4.8
-multidict==6.7.1
+multidict==6.9.1
 networkx==3.6.1
 numpy==2.2.6
 openai==2.30.0
@@ -54,7 +54,7 @@ tifffile==2026.3.3
 tqdm==4.67.3
 typing-inspection==0.4.2
 typing_extensions==4.15.0
-urllib3==2.7.0
+urllib3==2.8.1
 uvicorn==0.35.0
 websockets==14.2
 yarl==1.25.1
