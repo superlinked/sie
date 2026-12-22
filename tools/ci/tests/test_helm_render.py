@@ -4108,6 +4108,18 @@ def test_the_notes_warn_about_each_access_control_that_is_off(tmp_path: Path, va
     assert {warning for warning in every if warning in notes} == warnings
 
 
+@pytest.mark.parametrize("generate", [True, False])
+def test_the_notes_name_an_extra_env_entry_that_keeps_the_gateway_open(tmp_path: Path, generate: bool) -> None:
+    entry = {"name": "SIE_AUTH_MODE", "value": "none"}
+    auth = {"mode": "token", "generateToken": generate}
+    notes = rendered_notes(tmp_path / "set", {**L4_POOL, "gateway": {"auth": auth, "extraEnv": [entry]}})
+    assert "gateway.auth.mode=token" in notes
+    assert notes.count("gateway.extraEnv sets SIE_AUTH_MODE") == 1
+    unset = rendered_notes(tmp_path / "unset", {**L4_POOL, "gateway": {"auth": {**auth, "mode": "none"}}})
+    assert "gateway.auth.mode=token" in unset
+    assert "gateway.extraEnv" not in unset
+
+
 def test_the_notes_say_what_the_oauth2_edge_leaves_open(tmp_path: Path) -> None:
     values = ingress_values({"className": "nginx", **SCOPED_TLS}, gateway=OPEN_GATEWAY, auth=OAUTH2_EDGE)
     notes = rendered_notes(tmp_path, values)

@@ -66,6 +66,16 @@ inference and create, change and delete pools. To require a token, set gateway.a
 gateway.auth.generateToken=true; see the chart README section "Securing the cluster".
 {{- end }}
 {{- end }}
+{{- if and $effectiveGatewayAuth.known (not (include "sie-cluster.gateway.authenticates" .)) (not (and .Values.ingress.enabled (dig "enabled" false (.Values.auth | default dict)))) }}
+{{- range $entry := (.Values.gateway.extraEnv | default list) }}
+{{- if and (kindIs "map" $entry) (eq (toString (index $entry "name")) "SIE_AUTH_MODE") }}
+gateway.extraEnv sets SIE_AUTH_MODE, which overrides gateway.auth.mode: remove that entry too. The
+upgrade that removes it has to run twice; see step 1 of the chart README section "Upgrading from
+0.13.0 or earlier".
+{{- break }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- if and (include "sie-cluster.workers.authEnabled" .) (not (include "sie-cluster.workers.authEnforced" .)) }}
 
 WARNING: workers.auth.allowUnauthenticated=true. The gateway presents the worker token, but the
