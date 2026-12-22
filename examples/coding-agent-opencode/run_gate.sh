@@ -3,6 +3,7 @@
 #
 #   SIE_BASE_URL=https://... SIE_API_KEY=sk-sie-... ./run_gate.sh   # SIE Cloud (recipes/cloud)
 #   ./run_gate.sh laptop                                             # sie-server on http://localhost:8080
+#   SIE_API_KEY=... ./run_gate.sh gpu                                # sie-server in Docker on http://localhost:8080
 #   SIE_BASE_URL=https://... SIE_API_KEY=... ./run_gate.sh cluster   # your gateway (recipes/cluster)
 #
 # Needs opencode and uv on PATH. Writes run-output/gate-<timestamp>-<suffix>/ with the
@@ -34,14 +35,12 @@ for var in GATE_STEPS GATE_DEADLINE_SECONDS; do
         exit 2
     fi
 done
-if grep -q '{env:SIE_' "$CONFIG"; then
-    for var in SIE_BASE_URL SIE_API_KEY; do
-        if [[ -z "${!var:-}" ]]; then
-            echo "$var is not set" >&2
-            exit 2
-        fi
-    done
-fi
+for var in SIE_BASE_URL SIE_API_KEY; do
+    if grep -q "{env:$var}" "$CONFIG" && [[ -z "${!var:-}" ]]; then
+        echo "$var is not set" >&2
+        exit 2
+    fi
+done
 
 mkdir -p "$HERE/run-output"
 OUT="$(mktemp -d "$HERE/run-output/gate-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")"

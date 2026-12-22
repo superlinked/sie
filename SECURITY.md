@@ -37,42 +37,47 @@ What a default install exposes, and how to close it.
 
 ### Single server (`sie-server serve`, pip or Docker)
 
-- By default the server binds every interface (`0.0.0.0:8080`) and accepts
-  requests without authentication. Anyone who can reach the port can run
-  inference, read `/ws/status`, and make the server load catalog models, which
-  costs compute, disk and network.
-- Turn on token authentication with `SIE_AUTH_MODE=token`, and set the token
-  with `SIE_AUTH_TOKEN` (or comma-separated `SIE_AUTH_TOKENS`). Without a
-  configured token, the server generates one and keeps it in `SIE_DATA_DIR`.
-  Clients send it as `Authorization: Bearer <token>` or `x-api-key: <token>`;
-  when both carry a token, `Authorization` is used. `/healthz`, `/livez` and
-  `/readyz` stay open. Token authentication covers the HTTP port; the IPC
-  socket and the engines' ports listen on this machine only.
-- Keep it on this machine with `--host 127.0.0.1`. In Docker, publish the port
-  on loopback only: `-p 127.0.0.1:8080:8080`.
-- A loopback server without a token is still exposed to a web page that uses
-  DNS rebinding. Until 0.13.0 the server only logs a warning for a `Host` that
-  does not name this machine. Set a token if a browser on this machine may
-  visit untrusted pages.
-- Do not expose an unauthenticated server to a network you do not control.
-  Turn on token authentication, or expose it through an authenticating proxy
-  or through the gateway with token authentication enabled.
+These defaults apply from 0.14.0. Up to 0.13.0 the server listened on every
+interface and required no token.
+
+- `sie-server serve` listens on `127.0.0.1`, so only this machine can reach it.
+  The images listen on every interface inside the container. Publish the port
+  on loopback, `-p 127.0.0.1:8080:8080`, unless other machines need it.
+- A server that listens beyond loopback, as the images do, requires a token. Set
+  it with `SIE_AUTH_TOKEN` (or comma-separated `SIE_AUTH_TOKENS`). Without one,
+  the server generates a token and keeps it in `SIE_DATA_DIR`. Clients send it
+  as `Authorization: Bearer <token>` or `x-api-key: <token>`; when both carry a
+  token, `Authorization` is used. `/healthz`, `/livez` and `/readyz` stay open.
+  Token authentication covers the HTTP port; the IPC socket and the engines'
+  ports listen on this machine only.
+- A loopback server without a token answers any program on this machine. It
+  refuses a request whose `Host` or `Origin` does not name this machine, so a
+  web page on another site cannot run inference on it or read its answers,
+  directly or through DNS rebinding.
+  `SIE_ALLOWED_HOSTS` adds names to that check. `SIE_AUTH_MODE=token` requires a
+  token there too.
+- `SIE_AUTH_MODE=none` turns authentication off. Anyone who can reach the port
+  can then run inference, read `/ws/status`, and make the server load catalog
+  models, which costs compute, disk and network. Do not use it on a network you
+  do not control, unless an authenticating proxy is the only way in. In a
+  container it also leaves out the `Host` and `Origin` check, so a web page open
+  on the same machine can use a port published on `127.0.0.1`.
 
 ### Gateway
 
 - The gateway authenticates requests with static tokens: set
-  `SIE_AUTH_MODE=token` and `SIE_AUTH_TOKENS`. Mutations of pools, admin and
+  `SIE_AUTH_MODE=token` and `SIE_AUTH_TOKENS`. From 0.14.0 it refuses to start
+  when `SIE_AUTH_MODE` is unset and it would listen beyond loopback;
+  `SIE_AUTH_MODE=none` serves without authentication. Mutations of pools, admin and
   config routes also need `SIE_ADMIN_TOKEN`.
 - Clients send a token as `Authorization: Bearer <token>` or
   `x-api-key: <token>`. The first `Authorization` value decides when it
   carries a token, and `x-api-key` is then ignored. When that value is empty
   or blank, `x-api-key` decides. An unreadable first value is refused, and
-  `Bearer` alone counts as the token `Bearer`. Later `Authorization` values
-  are ignored. Until 0.13.0, a request that passes authentication with a
-  repeated `Authorization` header whose values carry different tokens, include
-  one the gateway cannot read, or carry a token only after the first value logs
-  a warning, once per process; a refused request never logs it. From 0.13.0
-  such a request is refused.
+  `Bearer` alone counts as the token `Bearer`. From 0.14.0, a request that
+  repeats `Authorization` with values that carry different tokens, include one
+  the gateway cannot read, or carry a token only after the first value gets
+  `401`.
 - `/healthz`, `/readyz`, `/openapi.json` and `/docs` are always reachable.
   `/`, `/health` and `/ws/*` require a token unless
   `SIE_AUTH_EXEMPT_OPERATIONAL=true`.
@@ -87,21 +92,19 @@ The chart README covers each of these in detail:
   without authentication, unless you allow it explicitly.
 - `sie-config` admin and read tokens are generated and kept across upgrades.
 - NATS connections are authenticated per component by default.
-- `workers.networkPolicy.enabled=true` admits only the gateway to the worker
-  ports. Without it, any pod in the cluster can call a worker directly.
-- Gateway token authentication (`gateway.auth`) and single sign-on (`auth`)
-  are off by default. Turn one of them on before you expose the gateway.
+- From 0.14.0 the gateway requires a token that the chart generates
+  (`gateway.auth`), the workers require a token of their own (`workers.auth`),
+  and `workers.networkPolicy` admits only the gateway to the worker ports. The
+  policy needs a network plugin that enforces NetworkPolicy. Up to 0.13.0 all
+  three were off by default.
+- Single sign-on (`auth`) is off by default. Combine it with
+  `gateway.auth.mode=none`; callers inside the cluster then need no token.
 
 ### Telemetry
 
-`sie-server` sends anonymous usage telemetry. The [README](README.md#telemetry)
-lists every field and how to turn it off.
+From 0.14.0, `sie-server` sends anonymous usage telemetry only with
+`SIE_TELEMETRY_ENABLED=1`. Up to 0.13.0 it was on by default. The
+[README](README.md#telemetry) lists every field.
 
-## Scheduled changes
-
-Release 0.13.0 makes these defaults secure: a loopback bind for
-`sie-server serve`, a required token for any exposed server, generated tokens
-and a worker NetworkPolicy in the Helm chart, and telemetry off unless enabled.
-Earlier releases add the options and log warnings first.
-[COMPATIBILITY.md](COMPATIBILITY.md#scheduled-changes) has the details and the
-migration steps.
+[COMPATIBILITY.md](COMPATIBILITY.md#secure-defaults-in-0140) lists each default
+that 0.14.0 changes and how to migrate.

@@ -65,7 +65,7 @@ Create a `.env` file with the required settings:
 
 ```env
 CLUSTER_URL=https://your-sie-cluster-url
-# Optional: only needed for managed/auth-enabled SIE clusters.
+# Needed when SIE requires a token, as its Docker images do from 0.14.0.
 API_KEY=
 RERANK_METHOD=standard
 SIE_RERANK_MODEL=BAAI/bge-reranker-v2-m3

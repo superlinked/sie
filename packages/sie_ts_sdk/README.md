@@ -17,7 +17,8 @@ import { SIEClient } from "@superlinked/sie-sdk";
 // SIE Serverless (https://api.superlinked.com). Server-side only, see below.
 const client = new SIEClient(); // reads SIE_API_KEY
 
-// Local server
+// Local server. The sie-server images require a token from 0.14.0: pass it as
+// apiKey, or set SIE_BASE_URL=http://localhost:8080 and SIE_API_KEY.
 const local = new SIEClient("http://localhost:8080");
 
 // Another SIE gateway: pass its URL and your API key

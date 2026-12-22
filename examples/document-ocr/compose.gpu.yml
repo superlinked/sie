@@ -13,8 +13,13 @@ services:
       - "8080"
       - --preload
       - lightonai/LightOnOCR-2-1B
+    # No token: any program on this machine can use the server, and so can a web
+    # page open in its browser. The port is published on loopback only, so other
+    # machines cannot.
+    environment:
+      SIE_AUTH_MODE: none
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8080/healthz"]
