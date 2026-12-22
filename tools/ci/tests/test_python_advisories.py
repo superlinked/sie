@@ -60,3 +60,41 @@ def test_a_partial_or_short_answer_is_not_a_clean_result(monkeypatch):
     monkeypatch.setattr(advisories, "request", lambda *_: {"results": []})
     with pytest.raises(ValueError, match="different number"):
         advisories.fetch_findings([("demo", "1.0")])
+
+
+@pytest.mark.parametrize(
+    ("vector", "score"),
+    [
+        ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", 9.8),
+        ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H", 10.0),
+        ("CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:H/I:H/A:H", 9.9),
+        ("CVSS:3.0/AV:L/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:H", 7.8),
+        ("CVSS:3.1/AV:L/AC:H/PR:H/UI:N/S:U/C:H/I:H/A:H", 6.4),
+        ("CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N", 6.1),
+        ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N", 5.3),
+        ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N", 0.0),
+    ],
+)
+def test_cvss3_scores_match_the_published_ones(vector, score):
+    assert advisories.cvss3_score(vector) == score
+
+
+def test_an_advisory_known_only_to_pysec_is_reported():
+    high = [{"type": "CVSS_V3", "score": "CVSS:3.0/AV:L/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:H"}]
+    records = [
+        {"id": "PYSEC-1", "aliases": ["CVE-1"], "severity": high, "database_specific": None},
+        {"id": "PYSEC-2", "aliases": ["CVE-2"], "severity": [{"type": "CVSS_V4", "score": "CVSS:4.0/AV:N"}]},
+        {"id": "PYSEC-3", "aliases": ["CVE-3"], "severity": high, "withdrawn": "2026-01-01T00:00:00Z"},
+    ]
+    found = advisories.merge_aliases(records)
+    assert found == {"PYSEC-1": "HIGH", "PYSEC-2": "UNKNOWN"}
+    assert len(advisories.evaluate(PACKAGES, {("demo", "1.0"): found}, {})) == 2
+
+
+def test_aliases_are_one_advisory_under_the_ghsa_name():
+    high = [{"type": "CVSS_V3", "score": "CVSS:3.0/AV:L/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:H"}]
+    pysec = {"id": "PYSEC-1", "aliases": ["CVE-1", "GHSA-0", "GHSA-a"], "severity": high}
+    ghsa = {"id": "GHSA-a", "aliases": ["CVE-1", "PYSEC-1"], "database_specific": {"severity": "MODERATE"}}
+    assert advisories.merge_aliases([pysec, ghsa]) == {"GHSA-a": "MODERATE"}
+    # The policy names the GHSA advisory even when only its PYSEC record matches the version.
+    assert advisories.merge_aliases([{**pysec, "aliases": ["CVE-1", "GHSA-a"]}]) == {"GHSA-a": "HIGH"}

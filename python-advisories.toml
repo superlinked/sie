@@ -28,6 +28,16 @@ packages = ["torch"]
 reason = "Needs a hostile pickle checkpoint. The server loads those only for models in the configured catalogue; LoRA weights must be safetensors. Fixed in 2.10.0, but the prebuilt flash-attn wheel requires torch 2.9."
 
 [[ignore]]
+ids = ["PYSEC-2026-139"]
+packages = ["torch"]
+reason = "No fixed release is recorded. Needs a hostile .pt2 archive; the server never loads one."
+
+[[ignore]]
+ids = ["PYSEC-2025-217"]
+packages = ["transformers"]
+reason = "Affects the script that converts original X-CLIP checkpoints, which the server does not run. Only the default bundle, which needs 4.57.6, matches."
+
+[[ignore]]
 ids = ["GHSA-7g5w-pq96-8c5w"]
 packages = ["flash-attn"]
 reason = "No fixed release. The flaw is in the training and evaluation scripts of the flash-attention repository, which the server does not call."
