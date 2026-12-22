@@ -4067,6 +4067,58 @@ def test_the_notes_do_not_suggest_token_auth_behind_the_oauth2_edge(tmp_path: Pa
     assert "gateway.auth.mode=token" not in notes
 
 
+GATEWAY_OPEN_WARNING = "WARNING: the gateway requires no token"
+WORKERS_OPEN_WARNING = "WARNING: workers.auth.enabled is not true"
+WORKER_NETWORK_WARNING = "WARNING: workers.networkPolicy.enabled is not true"
+
+
+@pytest.mark.parametrize(
+    ("values", "warnings"),
+    [
+        (L4_POOL, set()),
+        ({**L4_POOL, "gateway": OPEN_GATEWAY}, {GATEWAY_OPEN_WARNING}),
+        ({**L4_POOL, "gateway": {"auth": {"mode": "none"}}}, set()),
+        ({"workers": {"auth": {"enabled": False}, **L4_POOL["workers"]}}, {WORKERS_OPEN_WARNING}),
+        ({"workers": {"auth": {"enabled": None}, **L4_POOL["workers"]}}, {WORKERS_OPEN_WARNING}),
+        ({"workers": {"auth": None, **L4_POOL["workers"]}}, {WORKERS_OPEN_WARNING}),
+        ({"workers": {"networkPolicy": {"enabled": False}, **L4_POOL["workers"]}}, {WORKER_NETWORK_WARNING}),
+        ({"workers": {"networkPolicy": {"enabled": None}, **L4_POOL["workers"]}}, {WORKER_NETWORK_WARNING}),
+        ({"workers": {"networkPolicy": None, **L4_POOL["workers"]}}, {WORKER_NETWORK_WARNING}),
+        (
+            {"gateway": OPEN_GATEWAY, "workers": OPEN_L4_WORKERS},
+            {GATEWAY_OPEN_WARNING, WORKERS_OPEN_WARNING, WORKER_NETWORK_WARNING},
+        ),
+    ],
+    ids=[
+        "defaults",
+        "gateway-open",
+        "gateway-open-with-a-generated-token",
+        "worker-auth-off",
+        "worker-auth-enabled-null",
+        "worker-auth-null",
+        "worker-policy-off",
+        "worker-policy-enabled-null",
+        "worker-policy-null",
+        "old-defaults",
+    ],
+)
+def test_the_notes_warn_about_each_access_control_that_is_off(
+    tmp_path: Path, values: dict, warnings: set[str]
+) -> None:
+    notes = rendered_notes(tmp_path, values)
+    every = {GATEWAY_OPEN_WARNING, WORKERS_OPEN_WARNING, WORKER_NETWORK_WARNING}
+    assert {warning for warning in every if warning in notes} == warnings
+
+
+def test_the_notes_say_what_the_oauth2_edge_leaves_open(tmp_path: Path) -> None:
+    values = ingress_values({"className": "nginx", **SCOPED_TLS}, gateway=OPEN_GATEWAY, auth=OAUTH2_EDGE)
+    notes = rendered_notes(tmp_path, values)
+    assert GATEWAY_OPEN_WARNING in notes
+    assert "only the requests that come through the Ingress" in notes
+    assert "create, change and delete pools" in notes
+    assert "gateway.auth.mode=token" not in notes
+
+
 def test_the_notes_say_how_clients_send_the_token_with_the_default_values(tmp_path: Path) -> None:
     notes = rendered_notes(tmp_path, L4_POOL)
     assert f"kubectl get secret -n sie {GATEWAY_TOKEN_SECRET}" in notes

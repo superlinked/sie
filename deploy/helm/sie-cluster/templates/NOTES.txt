@@ -51,6 +51,21 @@ The gateway requires this token on every request except its probes and API descr
 it as "Authorization: Bearer <token>". Changing pools needs the gateway admin token instead.
 {{- end }}
 {{- end }}
+{{- $effectiveGatewayAuth := include "sie-cluster.gateway.effectiveAuthMode" . | fromJson }}
+{{- if and $effectiveGatewayAuth.known (not (include "sie-cluster.gateway.authenticates" .)) (not (include "sie-cluster.gateway.generatesToken" .)) }}
+
+{{- if and .Values.ingress.enabled (dig "enabled" false (.Values.auth | default dict)) }}
+
+WARNING: the gateway requires no token (gateway auth mode none). The oauth2-proxy edge authenticates
+only the requests that come through the Ingress: any other caller that can reach the gateway, such
+as a pod in the cluster, can run inference and create, change and delete pools.
+{{- else }}
+
+WARNING: the gateway requires no token (gateway auth mode none). Anyone who can reach it can run
+inference and create, change and delete pools. To require a token, set gateway.auth.mode=token and
+gateway.auth.generateToken=true; see the chart README section "Securing the cluster".
+{{- end }}
+{{- end }}
 {{- if and (include "sie-cluster.workers.authEnabled" .) (not (include "sie-cluster.workers.authEnforced" .)) }}
 
 WARNING: workers.auth.allowUnauthenticated=true. The gateway presents the worker token, but the
@@ -58,6 +73,19 @@ workers do not require it yet: any pod that can reach a worker can call its API.
 only for the first step of the upgrade. Once every gateway pod has restarted, run helm upgrade again
 with --set workers.auth.allowUnauthenticated=false. --reuse-values and --reset-then-reuse-values
 keep it on.
+{{- else if not (include "sie-cluster.workers.authEnabled" .) }}
+
+WARNING: workers.auth.enabled is not true, so the chart gives the workers no token to require. Unless
+workers.common.extraEnv sets one, any pod that can reach a worker can call its API without going
+through the gateway. To have the chart set the token, set workers.auth.enabled=true.
+{{- end }}
+{{- if not (default (dict) .Values.workers.networkPolicy).enabled }}
+
+WARNING: workers.networkPolicy.enabled is not true, so the chart does not limit which pods can reach
+the worker ports. To admit only the gateway, set workers.networkPolicy.enabled=true.
+{{- if eq (include "sie-cluster.worker.remoteNetworkPolicyEnabled" .) "true" }}
+The remote lane keeps its own NetworkPolicy.
+{{- end }}
 {{- end }}
 {{- if $kubePrometheusStack.install }}
 Prometheus: enabled - kubectl port-forward -n {{ include "sie-cluster.kubePrometheusStack.namespace" . }} svc/{{ include "sie-cluster.kubePrometheusStack.prometheusServiceName" . }} 9090:{{ include "sie-cluster.kubePrometheusStack.prometheusServicePort" . }}
