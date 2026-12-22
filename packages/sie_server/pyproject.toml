@@ -103,7 +103,7 @@ dependencies = [
     "pydantic>=2.9,<3",
     "pydantic-settings>=2.6,<3",
     # Dependency checking
-    "packaging>=24,<25",
+    "packaging>=24,<27",
     # Hot-reload
     "watchdog>=6,<7",
     # Observability
