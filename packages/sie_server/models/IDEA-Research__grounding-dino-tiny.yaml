@@ -1,4 +1,5 @@
 sie_id: IDEA-Research/grounding-dino-tiny
+license: apache-2.0
 hf_id: IDEA-Research/grounding-dino-tiny
 hf_revision: a2bb814dd30d776dcf7e30523b00659f4f141c71
 inputs:

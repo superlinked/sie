@@ -1,4 +1,5 @@
 sie_id: ibm-granite/granite-speech-5.0-2b
+license: apache-2.0
 hf_id: ibm-granite/granite-speech-5.0-2b
 hf_revision: c684620bb54fc89d14ba27256b23bbc9e09ba764
 inputs:

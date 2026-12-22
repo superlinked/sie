@@ -1,4 +1,5 @@
 sie_id: google/owlv2-base-patch16-ensemble
+license: apache-2.0
 hf_id: google/owlv2-base-patch16-ensemble
 hf_revision: cfd3195ba4ea9592eec887ded089f4c08eff231d
 inputs:

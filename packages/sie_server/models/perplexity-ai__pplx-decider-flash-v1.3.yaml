@@ -1,4 +1,5 @@
 sie_id: perplexity-ai/pplx-decider-flash-v1.3
+license: apache-2.0
 hf_id: perplexity-ai/pplx-decider-flash-v1.3
 hf_revision: 3df8d577c17facbdc995536bfb65785f1582a1e6
 inputs:

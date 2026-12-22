@@ -1,4 +1,5 @@
 sie_id: urchade/gliner_multi_pii-v1
+license: apache-2.0
 hf_id: urchade/gliner_multi_pii-v1
 hf_revision: 1fcf13e85f4eef5394e1fcd406cf2ca9ea82351d
 hf_tokenizer_dependencies:

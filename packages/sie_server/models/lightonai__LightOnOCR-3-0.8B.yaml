@@ -1,4 +1,5 @@
 sie_id: lightonai/LightOnOCR-3-0.8B
+license: apache-2.0
 hf_id: lightonai/LightOnOCR-3-0.8B
 hf_revision: 36d8636925327c671bd8e479c517a004f7566bd9
 inputs:

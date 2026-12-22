@@ -1,4 +1,5 @@
 sie_id: perplexity-ai/pplx-decider-v1.3
+license: apache-2.0
 hf_id: perplexity-ai/pplx-decider-v1.3
 hf_revision: 1e8da83870a39a7213293b152d895c69ca8182e1
 inputs:

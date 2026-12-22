@@ -22,6 +22,7 @@
 # loadtime options are the only channel into the adapter constructor, and
 # SIE_FAKE_FAULTS env overrides key on it.
 sie_id: sie-fake
+license: apache-2.0
 package_backed: true
 inputs:
   text: true

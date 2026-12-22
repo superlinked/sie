@@ -1,4 +1,5 @@
 sie_id: Ihor/gliner-biomed-large-v1.0
+license: apache-2.0
 hf_id: Ihor/gliner-biomed-large-v1.0
 hf_revision: f79771210ab2111a2081ef31620fdb7342f602e9
 hf_tokenizer_dependencies:

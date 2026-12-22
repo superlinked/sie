@@ -1,4 +1,5 @@
 sie_id: google/gemma-4-26B-A4B-it
+license: apache-2.0
 hf_id: google/gemma-4-26B-A4B-it
 # ── Engine (see issue #1415) ──
 #

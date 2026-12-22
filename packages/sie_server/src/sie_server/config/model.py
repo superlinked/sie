@@ -1010,6 +1010,11 @@ def _merge_profile_adaptive_batching(
     )
 
 
+# Custom licences whose text allows non-commercial use only, by the name their
+# model cards give. Every Creative Commons "cc-by-nc" variant counts as well.
+_NON_COMMERCIAL_LICENSES = frozenset({"customized-nscl-v1"})
+
+
 class ModelConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1024,6 +1029,9 @@ class ModelConfig(BaseModel):
     # does, so System One clients can list SIE's models.
     description: str | None = None
     release_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    # The licence of the weights as the model card states it: the Hub licence id,
+    # the card's own name for a custom licence, or "unknown" when it gives none.
+    license: str | None = Field(default=None, min_length=1)
     hf_id: str | None = None
     hf_revision: str | None = None
     hf_tokenizer_dependencies: dict[str, str] = Field(default_factory=dict)
@@ -1038,6 +1046,12 @@ class ModelConfig(BaseModel):
     tasks: Tasks
     max_sequence_length: int | None = None
     profiles: dict[str, ProfileConfig]
+
+    @property
+    def has_non_commercial_license(self) -> bool:
+        """Whether ``license`` is one known to forbid commercial use of the weights."""
+        license_id = (self.license or "").lower()
+        return license_id.startswith("cc-by-nc") or license_id in _NON_COMMERCIAL_LICENSES
 
     @property
     def synthetic_profile_variant_source(self) -> tuple[str, str] | None:

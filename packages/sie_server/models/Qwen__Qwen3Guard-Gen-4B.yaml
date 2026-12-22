@@ -1,4 +1,5 @@
 sie_id: Qwen/Qwen3Guard-Gen-4B
+license: apache-2.0
 hf_id: Qwen/Qwen3Guard-Gen-4B
 hf_revision: 6ec42827da0c1ff11e7a49dc269d2e810d27e108
 inputs:

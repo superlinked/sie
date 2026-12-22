@@ -1,4 +1,5 @@
 sie_id: TomoroAI/tomoro-colqwen3-embed-4b
+license: apache-2.0
 hf_id: TomoroAI/tomoro-colqwen3-embed-4b
 hf_revision: bf790bd8780b098b86453444632a184bb770be1a
 inputs:

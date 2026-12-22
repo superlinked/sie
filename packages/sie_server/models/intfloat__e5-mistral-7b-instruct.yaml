@@ -1,4 +1,5 @@
 sie_id: intfloat/e5-mistral-7b-instruct
+license: mit
 hf_id: intfloat/e5-mistral-7b-instruct
 hf_revision: d62cc4417be0e3289c03dd459d1ef2d137e2554e
 inputs:

@@ -1,4 +1,5 @@
 sie_id: knowledgator/opir-edge-v1.0
+license: apache-2.0
 hf_id: knowledgator/opir-edge-v1.0
 hf_revision: 467a0431f744522f92f4e37d7756309b4c12332a
 inputs:

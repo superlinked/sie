@@ -839,6 +839,19 @@
       "default": null,
       "title": "Release Date"
     },
+    "license": {
+      "anyOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "License"
+    },
     "hf_id": {
       "anyOf": [
         {

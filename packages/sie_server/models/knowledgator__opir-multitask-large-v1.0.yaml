@@ -1,4 +1,5 @@
 sie_id: knowledgator/opir-multitask-large-v1.0
+license: apache-2.0
 hf_id: knowledgator/opir-multitask-large-v1.0
 hf_revision: 69bb27407d66eab4797049d36ba75eef3579335b
 inputs:
