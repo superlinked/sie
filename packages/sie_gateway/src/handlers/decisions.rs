@@ -19,7 +19,9 @@ use crate::server::AppState;
 
 use super::model_suggestions::shown_model;
 use super::proxy::{is_valid_compat_model_id, request_body_error, worker_error_http_status};
-use super::reentry::{is_openai_compat_forwarded_header, InnerRequest, InnerRoute};
+use super::reentry::{
+    is_openai_compat_forwarded_header, read_inner_answer, InnerRequest, InnerRoute, UnreadAnswer,
+};
 use super::systemone::{self, MAX_SCORE_LEVELS};
 use super::worker_outcome::LORA_LOADING_ERROR_CODE;
 
@@ -999,13 +1001,14 @@ async fn translate_response(response: Response, questions: &[Value]) -> Response
         );
         return copy_response_parts(parts, output);
     }
-    let bytes = match to_bytes(body, MAX_BODY_BYTES).await {
-        Ok(bytes) => bytes,
-        Err(_) => return translation_fault(parts, "read_decisions_response"),
-    };
-    let parsed: Value = match serde_json::from_slice(&bytes) {
+    let parsed = match read_inner_answer(body).await {
         Ok(value) => value,
-        Err(_) => return translation_fault(parts, "decode_decisions_response"),
+        Err(UnreadAnswer::NotJson(_)) => {
+            return translation_fault(parts, "decode_decisions_response")
+        }
+        Err(UnreadAnswer::TooLarge { .. } | UnreadAnswer::Unreadable) => {
+            return translation_fault(parts, "read_decisions_response")
+        }
     };
     match response_from_systemone(&parsed, questions) {
         Ok(body) => copy_response_parts(parts, Json(body).into_response()),

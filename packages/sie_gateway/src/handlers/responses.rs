@@ -28,10 +28,10 @@ use axum::response::{IntoResponse, Response};
 use serde_json::Value;
 
 use crate::handlers::proxy::{
-    buffer_compat_response_body, chat_completions_dispatch_inputs, compat_request_body_limit,
-    is_openai_compat_forwarded_header, proxy_chat, request_body_error, CompatResponseBody,
+    chat_completions_dispatch_inputs, compat_request_body_limit, is_openai_compat_forwarded_header,
+    proxy_chat, request_body_error,
 };
-use crate::handlers::reentry::{InnerRequest, InnerRoute};
+use crate::handlers::reentry::{read_inner_answer, InnerRequest, InnerRoute, UnreadAnswer};
 use crate::http_error::GatewayOwnedFault;
 use crate::queue::publisher;
 use crate::server::AppState;
@@ -136,12 +136,14 @@ pub async fn proxy_responses(State(state): State<Arc<AppState>>, request: Reques
 
 async fn buffered_response(answer: Response, shell: &ResponseShell) -> Response {
     let (parts, body) = answer.into_parts();
-    let translated = match buffer_compat_response_body(body).await {
-        CompatResponseBody::Buffered(bytes) => serde_json::from_slice::<Value>(&bytes)
-            .map_err(|_| "the chat completion is not valid JSON".to_string())
-            .and_then(|chat| chat_completion_to_response(&chat, shell))
+    let translated = match read_inner_answer(body).await {
+        Ok(chat) => chat_completion_to_response(&chat, shell)
             .map_err(|reason| ("translate_chat_response", reason)),
-        CompatResponseBody::TooLarge { .. } | CompatResponseBody::Unreadable => Err((
+        Err(UnreadAnswer::NotJson(_)) => Err((
+            "translate_chat_response",
+            "the chat completion is not valid JSON".to_string(),
+        )),
+        Err(UnreadAnswer::TooLarge { .. } | UnreadAnswer::Unreadable) => Err((
             "read_chat_response",
             "failed to read the chat completion".to_string(),
         )),

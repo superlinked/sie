@@ -22,12 +22,11 @@ use crate::server::AppState;
 use crate::types::model::ModelEntry;
 
 use super::proxy::{
-    buffer_compat_response_body, check_sdk_version, compat_request_body_limit,
-    compatibility_model_uri, failed_input, failed_input_response,
-    is_openai_compat_forwarded_header, is_valid_compat_model_id, proxy_request, request_body_error,
-    resolve_model_and_bundle, translate_inner_compat_error, CompatResponseBody,
+    check_sdk_version, compat_request_body_limit, compatibility_model_uri, failed_input,
+    failed_input_response, is_openai_compat_forwarded_header, is_valid_compat_model_id,
+    proxy_request, request_body_error, resolve_model_and_bundle, translate_inner_compat_error,
 };
-use super::reentry::{InnerRequest, InnerRoute};
+use super::reentry::{read_inner_answer, InnerRequest, InnerRoute};
 
 /// The labels a guard model chooses between.
 struct GuardLabels {
@@ -318,10 +317,9 @@ pub async fn proxy_moderations(State(state): State<Arc<AppState>>, req: Request)
     }
 
     let headers = response.headers().clone();
-    let native = match buffer_compat_response_body(response.into_body()).await {
-        CompatResponseBody::Buffered(native) => serde_json::from_slice(&native).unwrap_or_default(),
-        _ => Value::Null,
-    };
+    let native = read_inner_answer(response.into_body())
+        .await
+        .unwrap_or_default();
     let results = match moderation_results(&native, inputs.len(), &labels) {
         Ok(results) => results,
         // The worker failed this input and ran the others. The failure is the

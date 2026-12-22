@@ -41,14 +41,13 @@ use super::proxy::{
     request_body_error, resolve_model_and_bundle, resolve_model_and_bundle_with_aliases,
     resolve_model_spec_with_aliases, select_alias_lora_option, AliasLoraRefusal, ResolvedModelSpec,
 };
-use super::reentry::{is_openai_compat_forwarded_header, InnerRequest, InnerRoute};
+use super::reentry::{
+    is_openai_compat_forwarded_header, read_inner_answer, InnerRequest, InnerRoute, UnreadAnswer,
+};
 
 /// Request body cap. A System One request is one text state and its
 /// questions; 16 MiB is the text-route cap the chat and embeddings routes use.
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
-/// Native extract reply cap, the same 16 MiB as the other compatibility
-/// routes' native replies; one item's answers are far smaller.
-const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Score levels per question, as the System One API accepts.
 pub(crate) const MAX_SCORE_LEVELS: usize = 10;
 /// Longest `Retry-After` the route sends. System One clients (and LiteLLM)
@@ -726,16 +725,14 @@ pub(crate) async fn dispatch_extract(
     // render its result is the gateway's: the caller receives no answers and
     // must not be charged for them. Each arm is marked [`GatewayOwnedFault`].
     let response_headers = response.headers().clone();
-    match to_bytes(response.into_body(), MAX_RESPONSE_BYTES).await {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(value) => Ok((response_headers, value)),
-            Err(error) => Err(translation_fault(
-                model,
-                "decode_extract_response",
-                format!("extract response is not valid JSON: {error}"),
-            )),
-        },
-        Err(_) => Err(translation_fault(
+    match read_inner_answer(response.into_body()).await {
+        Ok(value) => Ok((response_headers, value)),
+        Err(UnreadAnswer::NotJson(error)) => Err(translation_fault(
+            model,
+            "decode_extract_response",
+            format!("extract response is not valid JSON: {error}"),
+        )),
+        Err(UnreadAnswer::TooLarge { .. } | UnreadAnswer::Unreadable) => Err(translation_fault(
             model,
             "read_extract_response",
             "failed to read extract response body",
