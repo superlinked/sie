@@ -422,7 +422,9 @@ presence alone does not identify the serving path.
 An `encode()` result carries `truncated: True` when its text was longer than the
 model's input window and was cut to fit. A missing key does not prove that the
 input fit: some backends never set it, such as the Candle worker and embeddings
-served through SGLang.
+served through SGLang. A cut made only because of a shorter query limit, a lower
+per-request limit, or an added prefix, template or instruction is not reported
+either.
 
 ## Encode trace correlation
 

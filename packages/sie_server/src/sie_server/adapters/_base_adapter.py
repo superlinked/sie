@@ -22,6 +22,13 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Room for the special tokens a tokenizer adds around a text; see
+# ``BaseAdapter.texts_exceeding_window``.
+_SPECIAL_TOKEN_MARGIN = 8
+
+# Marks a tokenizer that could not be copied, so the copy is not retried.
+_COPY_FAILED = object()
+
 
 class BaseAdapter(ModelAdapter):
     """Concrete base with common defaults.
@@ -346,11 +353,28 @@ class BaseAdapter(ModelAdapter):
         return self._metering_tokenizer()
 
     def _truncation_max_length(self) -> int | None:
-        """Token window the forward pass truncates every text to, or ``None``.
+        """Token window the forward pass cuts every text to, or ``None``.
 
-        Defaults to the metering cap (``_max_seq_length`` / ``_max_length``).
+        Defaults to the adapter's declared ``_max_seq_length``. Unlike the
+        metering cap it does not fall back to the processor tokenizer's
+        ``model_max_length``: several adapters call their processor without
+        truncation and read a longer text whole. Override it when the adapter
+        cuts somewhere else, and return ``None`` when it does not cut at all.
+        When queries and documents have different limits, return the larger one.
         """
-        return self._metering_max_length()
+        value = getattr(self, "_max_seq_length", None)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+        return None
+
+    def _text_for_tokenizer(self, text: str) -> str:
+        """Apply the changes the forward pass makes to a text before tokenizing it.
+
+        Identity by default. An adapter that lowercases or strips its input
+        overrides this, so a text that only fits after that change is not
+        reported as cut. Templates and instructions do not belong here.
+        """
+        return text
 
     def input_window(self) -> int | None:
         """Public view of :meth:`_truncation_max_length` for the encode pipeline."""
@@ -369,51 +393,64 @@ class BaseAdapter(ModelAdapter):
         be called from two threads at once, and not every adapter's encode
         path takes ``_tokenizer_guard()``.
 
-        Best-effort: ``None`` when there is no tokenizer or window, or the
-        tokenizer raises. Never raises.
+        Best-effort: ``None`` when there is no tokenizer or window, or when a
+        hook or the tokenizer raises. Never raises.
         """
-        window = self._truncation_max_length()
-        if window is None:
-            return None
         if not texts:
             return []
-        tokenizer = self._private_truncation_tokenizer()
-        if tokenizer is None:
-            return None
         try:
+            window = self._truncation_max_length()
+            if window is None:
+                return None
+            flags = [False] * len(texts)
+            # A token covers at least one UTF-8 byte in practice, so a text
+            # with fewer bytes than the window, less a margin for special
+            # tokens, needs no tokenizer. A tokenizer that expands its input
+            # can break that rule, which only leaves a cut unreported.
+            prepared = [self._text_for_tokenizer(text) for text in texts]
+            candidates = [
+                index
+                for index, text in enumerate(prepared)
+                if len(text.encode("utf-8", "surrogatepass")) + _SPECIAL_TOKEN_MARGIN > window
+            ]
+            if not candidates:
+                return flags
+            tokenizer = self._private_truncation_tokenizer()
+            if tokenizer is None:
+                return None
             with self._truncation_tokenizer_lock:
-                encoded = tokenizer(texts, truncation=True, max_length=window + 1)
-            lengths = [len(ids) for ids in encoded["input_ids"]]
+                encoded = tokenizer([prepared[index] for index in candidates], truncation=True, max_length=window + 1)
+            for index, ids in zip(candidates, encoded["input_ids"], strict=True):
+                flags[index] = len(ids) > window
         except Exception:  # noqa: BLE001 - a missing signal must never fail inference
             logger.debug("input window check failed for %s", type(self).__name__, exc_info=True)
             return None
-        if len(lengths) != len(texts):
-            return None
-        return [length > window for length in lengths]
+        return flags
 
     def _private_truncation_tokenizer(self) -> Any | None:
-        """Lazily build and cache a private copy of the truncation tokenizer."""
+        """Lazily build and cache a private copy of the truncation tokenizer.
+
+        Copied at most once per loaded adapter: a failed copy is remembered
+        too, until :meth:`unload`.
+        """
         cached = getattr(self, "_truncation_tokenizer_copy", None)
-        if cached is not None:
-            return cached
-        source = self._truncation_tokenizer()
-        if source is None:
-            return None
-        try:
+        if cached is None:
+            source = self._truncation_tokenizer()
+            if source is None:
+                return None
             # Copying reads the shared tokenizer, so it takes the same guard
-            # as metering. It happens once per loaded adapter.
+            # as metering. Concurrent first callers wait here and find the copy.
             with self._tokenizer_guard():
-                copied = copy.deepcopy(source)
-        except Exception:  # noqa: BLE001 - detection is optional
-            logger.debug("cannot copy tokenizer for %s", type(self).__name__, exc_info=True)
-            return None
-        with BaseAdapter._tokenizer_lock_init:
-            cached = getattr(self, "_truncation_tokenizer_copy", None)
-            if cached is None:
-                self._truncation_tokenizer_lock = threading.Lock()
-                self._truncation_tokenizer_copy = copied
-                cached = copied
-        return cached
+                cached = getattr(self, "_truncation_tokenizer_copy", None)
+                if cached is None:
+                    try:
+                        cached = copy.deepcopy(source)
+                    except Exception:  # noqa: BLE001 - detection is optional
+                        logger.debug("cannot copy tokenizer for %s", type(self).__name__, exc_info=True)
+                        cached = _COPY_FAILED
+                    self._truncation_tokenizer_lock = threading.Lock()
+                    self._truncation_tokenizer_copy = cached
+        return None if cached is _COPY_FAILED else cached
 
     def _token_counts_or_none(
         self,

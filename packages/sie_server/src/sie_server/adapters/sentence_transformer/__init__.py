@@ -13,6 +13,7 @@ from typing import Any, cast
 import numpy as np
 import torch
 from sentence_transformers import SentenceTransformer, SparseEncoder
+from sentence_transformers.base.modules import Transformer
 
 from sie_server.adapters._base_adapter import BaseAdapter
 from sie_server.adapters._sentence_transformer_trust import load_sentence_transformer
@@ -23,8 +24,18 @@ from sie_server.types.inputs import Item
 
 
 def _library_max_seq_length(model: Any) -> int | None:
-    """Window a loaded sentence-transformers model truncates every input to."""
-    value = getattr(model, "max_seq_length", None) if model is not None else None
+    """Window a loaded sentence-transformers model truncates every input to.
+
+    Known only when the library's own ``Transformer`` module tokenizes with its
+    default settings, which truncate. A router, a static embedding, a
+    checkpoint's own module or custom ``processing_kwargs`` may not cut there.
+    """
+    if model is None:
+        return None
+    module = model[0]
+    if getattr(type(module), "preprocess", None) is not Transformer.preprocess or module.processing_kwargs:
+        return None
+    value = module.max_seq_length
     if isinstance(value, int) and not isinstance(value, bool) and value > 0:
         return value
     return None

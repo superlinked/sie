@@ -576,7 +576,7 @@ class TopkEmbedAdapter(BaseAdapter):
         muvera: MuveraPostprocessor | None = None,
     ) -> tuple[list[np.ndarray], list[int], list[np.ndarray | None]]:
         if is_query:
-            payloads = [self._query_template + (text or "").strip() for text in texts]
+            payloads = [self._query_template + self._text_for_tokenizer(text or "") for text in texts]
             cap = self._query_max_length
         else:
             fallback = self._tokenizer.eos_token or "."
@@ -1060,6 +1060,12 @@ class TopkEmbedAdapter(BaseAdapter):
 
     def _metering_max_length(self) -> int | None:
         return self._doc_max_length
+
+    def _truncation_max_length(self) -> int | None:
+        return max(self._query_max_length, self._doc_max_length)
+
+    def _text_for_tokenizer(self, text: str) -> str:
+        return text.strip()
 
     def unload(self) -> None:
         with self._preprocess_pool_lock:

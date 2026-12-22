@@ -13433,7 +13433,7 @@ fn openai_embedding_items_to_data(
     ),
     responses(
         (status = 200, description = "OpenAI-compatible embeddings response", body = crate::openapi::OpenAIEmbeddingsListResponse,
-            headers(("X-SIE-Input-Truncated" = String, description = "Present with the value `true` only when at least one input was longer than the model's input window and was cut to fit before encoding. A missing header does not prove that every input fit: some backends never report it, such as the Candle worker and embeddings served through SGLang."))),
+            headers(("X-SIE-Input-Truncated" = String, description = "Present with the value `true` only when at least one input was longer than the model's input window and was cut to fit before encoding. A missing header does not prove that every input fit: some backends never report it, such as the Candle worker and embeddings served through SGLang. A cut made only because of a shorter query limit, a lower per-request limit, or an added prefix, template or instruction is not reported either."))),
         (status = 400, description = "Invalid request, or an input the worker failed while it encoded the others", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 401, description = "Missing or invalid bearer token", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 404, description = "Model not found", body = crate::openapi::OpenAIErrorEnvelope),

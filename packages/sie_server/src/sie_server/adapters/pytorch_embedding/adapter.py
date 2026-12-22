@@ -467,6 +467,10 @@ class PyTorchEmbeddingAdapter(PEFTLoRAMixin, BaseAdapter):
             msg = f"Unsupported output types: {unsupported}. This model only supports 'dense'."
             raise ValueError(msg)
 
+    def _truncation_max_length(self) -> int | None:
+        # The checkpoint's own ``encode()`` tokenizes; whether and where it cuts is up to its code.
+        return None if self._use_model_encode else super()._truncation_max_length()
+
     def _encode_via_model(
         self,
         items: list[Item],

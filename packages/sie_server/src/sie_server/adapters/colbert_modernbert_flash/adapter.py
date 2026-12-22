@@ -285,6 +285,10 @@ class ColBERTModernBERTFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
             hidden = apply_dense_chain(hidden, self._dense_chain)
         return hidden[:, : self._token_dim]
 
+    def _truncation_max_length(self) -> int | None:
+        # Queries and documents are cut at different lengths.
+        return max(self._query_max_length, self._max_seq_length)
+
     def encode(
         self,
         items: list[Item],

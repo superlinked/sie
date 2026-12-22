@@ -88,7 +88,9 @@ class EncodeResult(TypedDict, total=False):
         truncated: Present and ``True`` only when the item's text was longer
             than the model's input window and was cut to fit before encoding.
             A missing key does not prove that the input fit: some backends
-            never set it.
+            never set it. A cut made only because of a shorter query limit, a
+            lower per-request limit, or an added prefix, template or
+            instruction is not reported either.
     """
 
     id: str

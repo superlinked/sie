@@ -541,6 +541,10 @@ class ColBERTAdapter(BaseAdapter):
 
         return batch
 
+    def _truncation_max_length(self) -> int | None:
+        # Queries and documents are cut at different lengths.
+        return max(self._query_max_length, self._doc_max_length)
+
     def encode(
         self,
         items: list[Item],

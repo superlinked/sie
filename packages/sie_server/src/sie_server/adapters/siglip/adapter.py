@@ -682,6 +682,9 @@ class SiglipAdapter(BaseAdapter):
 
         return torch.stack(vecs, dim=0).float().cpu().numpy()
 
+    def _text_for_tokenizer(self, text: str) -> str:
+        return text.lower() if self._lowercase_text else text
+
     def _encode_texts(self, texts: list[str]) -> tuple[Any, list[int] | None]:
         """Encode a list of texts as one stacked forward.
 
@@ -691,8 +694,7 @@ class SiglipAdapter(BaseAdapter):
         could be surfaced.
         """
         assert self._model is not None
-        if self._lowercase_text:
-            texts = [text.lower() for text in texts]
+        texts = [self._text_for_tokenizer(text) for text in texts]
 
         if self._backend == "open_clip":
             assert self._open_clip_tokenizer is not None
