@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 from fastapi import FastAPI, WebSocket
 from fastapi.testclient import TestClient
+from sie_server import main
 from sie_server.app.app_factory import AppFactory
 from sie_server.app.app_state_config import AppStateConfig
 from sie_server.core import server_auth
@@ -872,6 +873,13 @@ class TestHostAllowlist:
     def test_request_host(self, host: str, expected: str | None) -> None:
         assert request_host([(b"host", host.encode())]) == expected
 
+    @pytest.mark.parametrize("port", [b"\xb2", b"8\xb9", b"\xb3080"])
+    def test_a_port_with_a_digit_outside_ascii_is_malformed(self, port: bytes) -> None:
+        assert port.decode("latin-1").isdigit()
+        for name in (b"localhost", b"[::1]"):
+            assert request_host([(b"host", name + b":" + port)]) is None
+            assert request_origin_hosts([(b"origin", b"http://" + name + b":" + port)]) == [None]
+
     def test_a_missing_or_repeated_host_matches_nothing(self) -> None:
         assert request_host([(b"accept", b"*/*")]) is None
         assert request_host([(b"host", b"localhost"), (b"host", b"evil.example")]) is None
@@ -1098,6 +1106,20 @@ class TestServerApp:
 
         with pytest.raises(TokenFileError):
             AppFactory.create_app(AppStateConfig(auth_mode="token"))
+
+    def test_the_factory_protects_the_app_when_no_mode_is_set(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SIE_DATA_DIR", str(tmp_path))
+        token = load_or_create_token(tmp_path).token
+        assert "SIE_AUTH_MODE" not in os.environ
+
+        client = TestClient(main._create_app_from_env())
+
+        assert client.get("/healthz").status_code == 200
+        assert client.get("/v1/models").status_code == 401
+        assert client.get("/openapi.json").status_code == 401
+        assert client.get("/openapi.json", headers={"Authorization": f"Bearer {token}"}).status_code == 200
 
 
 class TestAppStateConfigRoundTrip:
