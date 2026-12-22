@@ -293,11 +293,26 @@ def attach_fake_upstream(pod: str, timeout: float = 120) -> None:
     raise RuntimeError(f"fake-upstream ephemeral container never reached Running; last status {state}; logs:\n{logs}")
 
 
-def encode_through_gateway(gateway_url: str, timeout: float = 120) -> dict:
+def secret_value(name: str, key: str) -> str:
+    encoded = capture(["kubectl", "-n", NAMESPACE, "get", "secret", name, "-o", f"jsonpath={{.data.{key}}}"])
+    return base64.b64decode(encoded).decode()
+
+
+def require_unauthorized(url: str) -> None:
+    try:
+        with urllib.request.urlopen(url, timeout=10) as response:  # noqa: S310 - fixed localhost URL
+            status = response.status
+    except urllib.error.HTTPError as error:
+        status = error.code
+    if status != HTTPStatus.UNAUTHORIZED:
+        raise RuntimeError(f"{url} answered {status} to a request without a token, expected 401")
+
+
+def encode_through_gateway(gateway_url: str, api_key: str, timeout: float = 120) -> dict:
     """Retry the encode call: sie-config -> gateway catalog propagation is async."""
     deadline = time.monotonic() + timeout
     last_error: Exception | None = None
-    with SIEClient(gateway_url, timeout_s=30) as client:
+    with SIEClient(gateway_url, api_key=api_key, timeout_s=30) as client:
         while time.monotonic() < deadline:
             try:
                 return client.encode(
@@ -352,19 +367,7 @@ def main() -> None:
 
         run(["mise", "run", "helm", "--", "install", "--apply", "--values", str(values_path)])
 
-        admin_token_b64 = capture(
-            [
-                "kubectl",
-                "-n",
-                NAMESPACE,
-                "get",
-                "secret",
-                "sie-config-admin-token",
-                "-o",
-                "jsonpath={.data.SIE_ADMIN_TOKEN}",
-            ]
-        )
-        admin_token = base64.b64decode(admin_token_b64).decode()
+        admin_token = secret_value("sie-config-admin-token", "SIE_ADMIN_TOKEN")
 
         config_forward, config_port = port_forward("svc/sie-config", 8080)
         config_url = f"http://127.0.0.1:{config_port}"
@@ -395,7 +398,8 @@ def main() -> None:
         gateway_url = f"http://127.0.0.1:{gateway_port}"
         wait_http(f"{gateway_url}/readyz")
 
-        result = encode_through_gateway(gateway_url)
+        require_unauthorized(f"{gateway_url}/v1/models")
+        result = encode_through_gateway(gateway_url, secret_value("sie-gateway-token", "SIE_AUTH_TOKEN"))
         served_by = result["request"].get("served_by")
         upstream = result["request"].get("upstream")
         print(f"[gateway] encode result request metadata: {result['request']}")

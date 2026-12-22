@@ -1045,11 +1045,12 @@ Args (dict): value, path.
 The SIE_AUTH_MODE the gateway container receives, as JSON {"mode", "known"}.
 gateway.auth.mode is passed verbatim; a later gateway.extraEnv entry named
 SIE_AUTH_MODE replaces it. An override without a literal value (valueFrom) is
-not known at render time.
+not known at render time. A mode that is missing or null is empty, which
+validateGatewayAuth refuses.
 */}}
 {{- define "sie-cluster.gateway.effectiveAuthMode" -}}
 {{- $gateway := default (dict) .Values.gateway -}}
-{{- $mode := toString (dig "auth" "mode" "none" $gateway) -}}
+{{- $mode := toString (dig "auth" "mode" "" $gateway) -}}
 {{- $known := true -}}
 {{- range $entry := (default (list) $gateway.extraEnv) -}}
 {{- if and (kindIs "map" $entry) (eq (toString (index $entry "name")) "SIE_AUTH_MODE") -}}
@@ -1075,14 +1076,15 @@ known and is exactly static or token, the values the gateway accepts.
 {{- end }}
 
 {{/*
-Validation: gateway auth values. The gateway accepts exactly none, "", static,
-and token, and refuses every request when token auth has no token.
+Validation: gateway auth values. The gateway accepts exactly none, static and
+token. It does not start with an empty mode, and refuses every request when
+token auth has no token.
 */}}
 {{- define "sie-cluster.validateGatewayAuth" -}}
 {{- $gateway := default (dict) .Values.gateway -}}
 {{- $auth := include "sie-cluster.gateway.effectiveAuthMode" . | fromJson -}}
 {{- if $auth.known -}}
-{{- if not (has $auth.mode (list "none" "" "static" "token")) -}}
+{{- if not (has $auth.mode (list "none" "static" "token")) -}}
 {{- fail (printf "gateway auth mode %q is not supported; set gateway.auth.mode (or a gateway.extraEnv SIE_AUTH_MODE override) to none, static, or token." $auth.mode) -}}
 {{- end -}}
 {{- if has $auth.mode (list "static" "token") -}}
@@ -1597,6 +1599,9 @@ control. TLS is ingress.tlsConfig.enabled with at least one host (the chart
 renders no TLS block without one), ingress.tlsConfig.mode=disabled as an
 explicit statement that TLS terminates upstream, or the explicit
 ingress.allowPlaintext opt-in.
+The oauth2-proxy edge replaces the client's Authorization header with its OIDC
+token when oauth2-proxy sets that header and ingress-nginx copies it to the
+request, so a gateway that requires its own token would refuse every request.
 */}}
 {{- define "sie-cluster.validateIngressExposure" -}}
 {{- if .Values.ingress.enabled -}}
@@ -1617,6 +1622,13 @@ ingress.allowPlaintext opt-in.
 {{- $ingressTls := and $tls.enabled (gt (len $hosts) 0) -}}
 {{- if not (or $upstreamTls $ingressTls $allowPlaintext) -}}
 {{- fail "Refusing to render the gateway Ingress without TLS: tokens and session cookies would cross the network in plaintext. Set ingress.hosts with ingress.tlsConfig.enabled=true (the Ingress carries TLS only for named hosts, so an IP-only self-signed certificate is not supported for the gateway Ingress), set ingress.tlsConfig.mode=disabled when TLS terminates upstream of the Ingress, or set ingress.allowPlaintext=true to serve plain HTTP." -}}
+{{- end -}}
+{{- if and $edgeAuth $gatewayAuth .Values.auth.oauth2Proxy.setAuthorizationHeader -}}
+{{- $copied := join "," .Values.auth.ingress.authResponseHeaders -}}
+{{- $copied = index (default (dict) .Values.ingress.annotations) "nginx.ingress.kubernetes.io/auth-response-headers" | default $copied -}}
+{{- if has "authorization" (splitList "," (lower $copied | nospace)) -}}
+{{- fail "Refusing to render the gateway Ingress with both the oauth2-proxy edge and gateway token auth: the edge replaces each request's Authorization header with its OIDC token, which the gateway refuses with 401. Set gateway.auth.mode=none to let the edge alone authenticate (callers inside the cluster then need no token), or remove Authorization from auth.ingress.authResponseHeaders, and from the ingress.annotations entry nginx.ingress.kubernetes.io/auth-response-headers when it is set, since that entry overrides the list, and have clients that hold the edge's session cookie send the gateway token as x-api-key." -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end }}
