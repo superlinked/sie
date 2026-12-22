@@ -61,7 +61,8 @@ echo "## Checking public workspace lock"
 # workspace member, so fresh environments must request them explicitly instead
 # of relying on packages left in an existing environment.
 echo "## Syncing public workspace"
-mise exec -- uv sync --frozen --project . --all-packages --no-install-package sie-audio-prep
+# The Kokoro tests use the real misaki and spaCy packages of the kokoro extra.
+mise exec -- uv sync --frozen --project . --all-packages --extra kokoro --no-install-package sie-audio-prep
 
 if [[ -n "${usage_model:-}" ]]; then
     ARGS+=("-m" "model")
