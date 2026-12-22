@@ -42,6 +42,10 @@ from langchain_chroma import Chroma
 vectorstore = Chroma.from_documents(documents, embeddings)
 ```
 
+A native `sie-server serve` on the same machine needs no token. The `sie-server`
+images require one from 0.14.0. Set `SIE_BASE_URL=http://localhost:8080` and
+`SIE_API_KEY=<token>`, and the integrations send the token to that server.
+
 ## Directory Structure
 
 ```

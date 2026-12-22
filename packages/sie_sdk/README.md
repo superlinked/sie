@@ -350,7 +350,11 @@ With `tool_choice` `"none"` the model is not shown the tools.
 
 ## Connecting to SIE Serverless or a managed gateway
 
-The examples above target a local server. Given an API key and no base URL,
+The examples above target a local server. A native `sie-server serve` needs no
+key. The `sie-server` images require a token from 0.14.0: pass it as `api_key`,
+or set `SIE_BASE_URL=http://localhost:8080` and `SIE_API_KEY`.
+
+Given an API key and no base URL,
 the client connects to SIE Serverless at `https://api.superlinked.com`:
 
 ```python

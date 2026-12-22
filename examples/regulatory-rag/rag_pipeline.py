@@ -24,11 +24,14 @@ Usage:
   python rag_pipeline.py                          # Run with default SIE server
   python rag_pipeline.py --url http://host:8080   # Custom server URL
   python rag_pipeline.py --query "your question"  # Custom query
+
+SIE_API_KEY, when set, is sent to the server as the token.
 """
 
 import argparse
 import json
 import math
+import os
 import sys
 import time
 import urllib.request
@@ -86,8 +89,9 @@ def _retry_after_seconds(value: str | None) -> float | None:
 class SIEClient:
     """Minimal SIE client using urllib (no external dependencies)."""
 
-    def __init__(self, base_url: str):
+    def __init__(self, base_url: str, api_key: str = ""):
         self.base_url = base_url.rstrip("/")
+        self.auth_headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
     def _post(self, path: str, body: dict, timeout: int = 120, load_wait_s: float = 600) -> dict:
         data = json.dumps(body).encode()
@@ -97,6 +101,7 @@ class SIEClient:
             headers={
                 "Content-Type": "application/json",
                 "Accept": "application/json",
+                **self.auth_headers,
             },
         )
         deadline = time.monotonic() + load_wait_s
@@ -459,7 +464,7 @@ def main():
     args = parser.parse_args()
 
     # Initialize client
-    client = SIEClient(args.url)
+    client = SIEClient(args.url, os.environ.get("SIE_API_KEY", "").strip())
 
     # Health check
     if not client.health():

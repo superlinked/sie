@@ -48,7 +48,7 @@ The OCR flow expects SIE access through environment variables such as:
 
 ```env
 CLUSTER_URL=https://your-sie-cluster-url
-# Optional: only needed for managed/auth-enabled SIE clusters.
+# Needed when SIE requires a token, as its Docker images do from 0.14.0.
 API_KEY=
 DATABASE_PATH=wine_flavor.db
 TOP_N=5

@@ -48,12 +48,16 @@ step and error code of a failed item.
 
 One `sie-server` serves one bundle. LightOnOCR is in the `transformers5` bundle,
 served there as `lightonai/LightOnOCR-2-1B:transformers`, and the other four
-models are in the default bundle. Start one server of each:
+models are in the default bundle. Start one server of each. Both require the token
+created here, which replaces a Serverless key in this terminal:
 
 ```sh
-if docker run -d --name sie-default -p 8080:8080 -v sie-hf-cache:/app/.cache/huggingface \
+export SIE_API_KEY=$(openssl rand -hex 24)
+if docker run -d --name sie-default -p 8080:8080 -e SIE_AUTH_TOKEN=$SIE_API_KEY \
+    -v sie-hf-cache:/app/.cache/huggingface \
     ghcr.io/superlinked/sie-server:latest-cpu-default &&
-  docker run -d --name sie-transformers5 -p 8081:8080 -v sie-hf-cache:/app/.cache/huggingface \
+  docker run -d --name sie-transformers5 -p 8081:8080 -e SIE_AUTH_TOKEN=$SIE_API_KEY \
+    -v sie-hf-cache:/app/.cache/huggingface \
     ghcr.io/superlinked/sie-server:latest-cpu-transformers5; then
   # Wait up to five minutes for both servers; stop early if a container exits.
   # An answer counts only if both containers are still running after it.
@@ -67,7 +71,8 @@ if docker run -d --name sie-default -p 8080:8080 -v sie-hf-cache:/app/.cache/hug
   deadline=$(($(date +%s) + 300))
   until ready || [ "$(date +%s)" -ge "$deadline" ] || ! running; do sleep 2; done
   if ready; then
-    SIE_BASE_URL=http://localhost:8080 SIE_OCR_BASE_URL=http://localhost:8081 \
+    SIE_BASE_URL=http://localhost:8080 \
+      SIE_OCR_BASE_URL=http://localhost:8081 SIE_OCR_API_KEY=$SIE_API_KEY \
       uv run --frozen python intake.py --samples --min-score 0 \
       --ocr-model lightonai/LightOnOCR-2-1B:transformers
   else
@@ -76,7 +81,9 @@ if docker run -d --name sie-default -p 8080:8080 -v sie-hf-cache:/app/.cache/hug
 fi
 ```
 
-The servers keep running for further messages. `docker rm -f sie-default
+The client sends `SIE_API_KEY` only to `SIE_BASE_URL`, so the OCR server's token goes
+in `SIE_OCR_API_KEY`. The servers keep running for further messages, which need the
+same variables. `docker rm -f sie-default
 sie-transformers5` stops and removes them, which a second `docker run` under
 those names needs first.
 

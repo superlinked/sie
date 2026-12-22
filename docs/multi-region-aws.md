@@ -94,7 +94,8 @@ model configs to every region (`POST /v1/configs/models` to that region's
 sie-config with that region's admin token; sie-config is `ClusterIP` only, so
 reach it with `kubectl port-forward`; see
 [sie-config tokens](../deploy/helm/sie-cluster/README.md#sie-config-tokens)),
-then compare `GET /v1/configs/models` on each region's gateway. Populate each
+then compare `GET /v1/configs/models` on each region's gateway, with a client
+token for that gateway. Populate each
 region's model cache bucket with the same snapshots, or let workers fall back
 to the Hugging Face Hub on a cache miss (see
 [Cluster model cache](../deploy/helm/sie-cluster/README.md#cluster-model-cache)).
@@ -134,6 +135,10 @@ kubectl create secret generic sie-gateway-admin-token -n sie \
   --from-literal=SIE_ADMIN_TOKEN="$SIE_GATEWAY_ADMIN"
 unset SIE_TOKENS SIE_GATEWAY_ADMIN
 ```
+
+`gateway.auth.mode: token` is the chart's default from 0.14.0, and stays explicit
+below so that older chart versions behave the same. With `tokenSecretName` set,
+the chart uses your Secret and generates no gateway token.
 
 The chart passes `gateway.service.annotations` to the Service unchanged. In
 `values-<region>.yaml`:
@@ -284,7 +289,9 @@ from sie_sdk import SIEClient
 client = SIEClient(os.environ["SIE_BASE_URL"], api_key=os.environ["SIE_API_KEY"])
 ```
 
-Each region's gateway accepts only the tokens in its own Secret. A caller that
+`SIE_API_KEY` is one of the client tokens in that region's Secret; the gateway
+answers `401` without one. Each region's gateway accepts only the tokens in its
+own Secret. A caller that
 may be sent to another region during failover needs a token that region also
 accepts: list the same caller tokens in each region's `sie-gateway-tokens`
 Secret, or give the caller one token per region.

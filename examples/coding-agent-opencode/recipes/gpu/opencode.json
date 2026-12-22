@@ -7,7 +7,7 @@
       "name": "SIE on one GPU",
       "options": {
         "baseURL": "http://localhost:8080/v1",
-        "apiKey": "local",
+        "apiKey": "{env:SIE_API_KEY}",
         "timeout": 1800000,
         "headerTimeout": 600000,
         "chunkTimeout": 600000

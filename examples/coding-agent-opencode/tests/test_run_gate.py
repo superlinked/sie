@@ -166,10 +166,11 @@ def test_a_run_past_its_deadline_is_stopped_and_fails(tmp_path: Path, ignores_te
 
 
 @pytest.mark.parametrize(
-    ("recipe", "needs_sie_variables"), [("gpu", False), ("openrouter", False), ("cluster", True), ("cloud", True)]
+    ("recipe", "missing"),
+    [("gpu", "SIE_API_KEY"), ("openrouter", None), ("cluster", "SIE_BASE_URL"), ("cloud", "SIE_BASE_URL")],
 )
 def test_only_a_recipe_that_reads_the_sie_variables_requires_them(
-    tmp_path: Path, recipe: str, needs_sie_variables: bool
+    tmp_path: Path, recipe: str, missing: str | None
 ) -> None:
     root = tmp_path / "example"
     root.mkdir()
@@ -186,9 +187,9 @@ def test_only_a_recipe_that_reads_the_sie_variables_requires_them(
     run = subprocess.run(
         ["bash", str(root / "run_gate.sh"), recipe], check=False, capture_output=True, text=True, env=env, timeout=600
     )
-    if needs_sie_variables:
+    if missing:
         assert run.returncode == 2
-        assert run.stderr.strip() == "SIE_BASE_URL is not set"
+        assert run.stderr.strip() == f"{missing} is not set"
         assert not record.exists()
     else:
         assert run.returncode == 0, run.stdout

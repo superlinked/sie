@@ -320,102 +320,39 @@ Deprecated features are kept for at least **2 minor versions** before removal, a
 
 ---
 
-## Scheduled changes
+## Changed defaults
 
-### Secure defaults in 0.13.0
+### Secure defaults in 0.14.0
 
-One release adds the options and warnings below and breaks nothing. It is
-called release N here. Release 0.13.0 then changes the defaults. It ships at
-least two minor releases and four weeks after release N, as the deprecation
-policy above requires. Until 0.13.0, each component that relies on a default
-that will change logs a warning naming 0.13.0.
+Release 0.14.0 changes eleven defaults, as breaking changes. An earlier version
+of this page, and the log messages of 0.11.0 to 0.13.0, announced them for
+0.13.0. **0.13.0 shipped with the old defaults.** The options that restore or
+adopt each behaviour have existed since 0.11.0, except `SIE_ALLOWED_HOSTS`,
+which is new in 0.14.0.
 
-#### Release N: options and warnings
-
-Nothing breaks. Every new option keeps today's behaviour by default. There are
-two exceptions, both security fixes:
-
-- `/ws/status` stops sending host identity at once, which changes the values of
-  three response fields (see the `ServerInfo` item below). The fields keep
-  their names and types, so clients that read them keep working.
-- `sie-server` stops at startup when `SIE_AUTH_TOKENS` or `SIE_AUTH_TOKEN` is
-  set but holds no token, as an unset variable passed through does, unless
-  `SIE_AUTH_MODE=none`. Without this, a server meant to require a token would
-  run without authentication.
-
-The changes:
-
-- `sie-server serve`:
-  - `--host` also reads `SIE_SERVER_HOST`. The default stays `0.0.0.0`.
-  - Opt-in token authentication, with the gateway's variables:
-    `SIE_AUTH_MODE` (`none`, `token`, `auto`) and `SIE_AUTH_TOKENS` or
-    `SIE_AUTH_TOKEN`. A configured token turns it on. Clients send
-    `Authorization: Bearer <token>` or `x-api-key: <token>`; when both
-    carry a token, `Authorization` is used and `x-api-key` is ignored.
-    `/healthz`, `/livez` and `/readyz` stay open.
-  - In token mode without a configured token, the server generates one and
-    saves it with mode `0600` in `SIE_DATA_DIR`. It prints the token once when
-    stderr is a terminal, and otherwise only the file's path. A container with
-    a terminal counts as one, and its logs keep that print.
-  - `SIE_DATA_DIR` moves from `/tmp/sie-server` to a per-user directory,
-    `$XDG_DATA_HOME/sie` or `~/.local/share/sie`. Images set `/app/.cache/sie`;
-    mount a volume there to keep the token across containers.
-  - A server that listens beyond loopback without authentication logs a
-    warning on every start.
-  - A server bound to loopback without authentication logs a warning, once per
-    `Host`, for a request whose `Host` does not name this machine (`localhost`,
-    `127.0.0.1`, `[::1]` or the bind address). The request is still answered.
-  - `/ws/status` no longer sends the OS user, working directory or process id.
-    `ServerInfo.user`, `working_dir` and `pid` are always `""`, `""` and `0`,
-    and are deprecated. This is an exception to the rule that a changed
-    response value is breaking: the old values exposed the host to any client
-    that could open the WebSocket. `ServerInfo.version` reports the installed
-    version.
-- Rust/Candle worker: logs a notice when it binds `0.0.0.0` only because
-  `SIE_SERVER_HOST` is unset.
-- Gateway:
-  - Accepts `x-api-key` alongside `Authorization`. The first
-    `Authorization` value decides when it carries a token, and `x-api-key` is
-    then ignored, so a request that passes today still passes, including one
-    where a proxy in front of the gateway adds an `x-api-key` of its own.
-    When that value is empty or blank, `x-api-key` decides. An unreadable
-    first value is refused, and `Bearer` alone counts as the token `Bearer`.
-    Repeated `x-api-key` values that carry different tokens get `401`.
-  - Later `Authorization` values are still ignored. The gateway logs a
-    warning, once per process, the first time a request that passes
-    authentication repeats `Authorization` with values that carry different
-    tokens, with a value it cannot read, or with a token only after a first
-    value that carries none. A refused request never logs it.
-  - `SIE_WORKER_AUTH_TOKEN` is the token the gateway presents to workers.
-  - Logs a warning when `SIE_AUTH_MODE` is unset on a non-loopback bind.
-- Telemetry: `SIE_TELEMETRY_ENABLED=1` opts in explicitly. The default stays on,
-  with a notice at startup. Helm `telemetry.enabled: true` sets
-  `SIE_TELEMETRY_ENABLED=1`.
-- Helm, with the chart change that adds them: `gateway.auth.generateToken` and
-  `workers.auth`, both off by default.
-
-#### 0.13.0: default changes (breaking)
-
-| Surface | Until 0.13.0 | From 0.13.0 | To keep the old behaviour |
+| Surface | Up to 0.13.0 | From 0.14.0 | To keep the old behaviour |
 | --- | --- | --- | --- |
-| `sie-server serve` bind | `0.0.0.0` | `127.0.0.1` | `--host 0.0.0.0` or `SIE_SERVER_HOST=0.0.0.0` |
-| `sie-server` beyond loopback | No authentication | A token is required. Without `SIE_AUTH_TOKEN`, one is generated, and printed once on a terminal | `SIE_AUTH_MODE=none` |
-| `sie-server` on loopback without authentication | A request whose `Host` does not name this machine is answered, with a warning | It gets `400`. So does a request whose `Origin` names another site, at least for WebSocket upgrades and methods other than `GET` | Token authentication, or a setting for more allowed `Host` names, designed together with this change |
+| `sie-server serve` bind | `0.0.0.0` | `127.0.0.1`. The images still listen on every interface | `--host 0.0.0.0` or `SIE_SERVER_HOST=0.0.0.0` |
+| `sie-server` beyond loopback, the images included | No authentication | A token is required. Without `SIE_AUTH_TOKEN`, the server generates one | `SIE_AUTH_MODE=none` |
+| `sie-server` on loopback without authentication | A request whose `Host` does not name this machine is answered, with a warning. `Origin` is not checked | A request whose `Host` or `Origin` does not name this machine gets `400` | `SIE_ALLOWED_HOSTS=<name>`, or token authentication, which replaces the check |
 | Rust/Candle worker bind | `0.0.0.0` | `127.0.0.1` | `SIE_SERVER_HOST=0.0.0.0` (the image sets it) |
-| Gateway in token mode, a repeated `Authorization` header whose values carry different tokens, include one it cannot read, or carry a token only after the first value | The later values are ignored; a request that passes authentication logs a warning, once per process | `401` | Send one `Authorization` header |
+| Gateway in token mode, a repeated `Authorization` header whose values carry different tokens, include one it cannot read, or carry a token only after the first value | The later values are ignored, with a warning | `401` | Send one `Authorization` header |
 | Gateway binary beyond loopback with `SIE_AUTH_MODE` unset | Starts without authentication | Refuses to start | `SIE_AUTH_MODE=none`, or `token` with `SIE_AUTH_TOKENS` |
 | Telemetry | On unless disabled | Off unless `SIE_TELEMETRY_ENABLED=1` | `SIE_TELEMETRY_ENABLED=1` |
-| Helm `gateway.auth.mode` | `none` | `token`, with a generated Secret (needs the chart change above) | `gateway.auth.mode=none` |
-| Helm `workers.auth.enabled` (with the chart change above) | `false` | `true` | `workers.auth.enabled=false` |
+| Helm `gateway.auth.mode` | `none` | `token`, with a generated Secret (`gateway.auth.generateToken=true`) | `gateway.auth.mode=none` |
+| Helm `workers.auth.enabled` | `false` | `true` | `workers.auth.enabled=false` |
 | Helm `workers.networkPolicy.enabled` | `false` | `true` | `workers.networkPolicy.enabled=false` |
 | Helm `telemetry.enabled` | `true` | `false` | `telemetry.enabled=true` |
 
-`ServerInfo.user`, `working_dir` and `pid` are removed no earlier than 0.13.0.
+`ServerInfo.user`, `working_dir` and `pid` are deprecated and always `""`, `""`
+and `0`. They are removed no earlier than 0.15.0.
 
 **Why.** A server that anyone on the network can call runs inference and loads
 models at its owner's cost. Telemetry should be a choice, not a default.
 
 **How to migrate.**
+
+A plain `sie-server serve` that only this machine calls needs no change.
 
 Docker, before:
 
@@ -424,18 +361,20 @@ docker run -p 8080:8080 ghcr.io/superlinked/sie-server:latest-cpu-default
 curl http://localhost:8080/v1/models
 ```
 
-Docker, after: set a token, publish on loopback, and keep the data directory.
+Docker, after: the same command starts the server, and clients send its token.
+Set your own token, publish on loopback, and keep the data directory:
 
 ```bash
-export SIE_API_KEY=$(openssl rand -hex 24)
+export SIE_BASE_URL=http://localhost:8080 SIE_API_KEY=$(openssl rand -hex 24)
 docker run -p 127.0.0.1:8080:8080 -e SIE_AUTH_TOKEN=$SIE_API_KEY \
   -v sie-data:/app/.cache/sie ghcr.io/superlinked/sie-server:latest-cpu-default
-curl -H "Authorization: Bearer $SIE_API_KEY" http://localhost:8080/v1/models
+curl -H "Authorization: Bearer $SIE_API_KEY" $SIE_BASE_URL/v1/models
 ```
 
 Without `-e SIE_AUTH_TOKEN`, read the generated token with
 `docker exec <container> cat /app/.cache/sie/auth-token`. The SDKs read
-`SIE_API_KEY`.
+`SIE_API_KEY` when their base URL comes from `SIE_BASE_URL`; otherwise pass the
+token as `api_key` or `apiKey`.
 
 A server reached from another machine, before:
 
@@ -449,21 +388,25 @@ After:
 SIE_AUTH_TOKEN=<token> sie-server serve --host 0.0.0.0
 ```
 
-Helm, with the chart change that adds `workers.auth`: upgrade worker
-authentication in two steps, so no worker rejects a gateway that has not rolled
-yet.
+Helm: upgrade in two steps, so that clients have the token before the gateway
+requires it.
 
 ```bash
-helm upgrade sie-cluster oci://ghcr.io/superlinked/charts/sie-cluster -f values.yaml \
-  --set workers.auth.enabled=true --set workers.auth.allowUnauthenticated=true
-# after every gateway and worker pod has restarted:
-helm upgrade sie-cluster oci://ghcr.io/superlinked/charts/sie-cluster -f values.yaml \
-  --set workers.auth.enabled=true --set workers.auth.allowUnauthenticated=false
+helm upgrade sie-cluster oci://ghcr.io/superlinked/charts/sie-cluster \
+  --namespace sie -f values.yaml \
+  --set gateway.auth.mode=none \
+  --set workers.auth.allowUnauthenticated=true
+# after the gateway and worker rollouts finish and your clients have the token:
+helm upgrade sie-cluster oci://ghcr.io/superlinked/charts/sie-cluster \
+  --namespace sie -f values.yaml
 ```
 
-For the gateway token, set `gateway.auth.generateToken=true` first, give the
-token to your clients, then set `gateway.auth.mode=token`. The chart README
-shows how to read the generated Secret.
+`--reuse-values` keeps the old defaults. The render fails when `mcpEdge` or
+`placementApplier` is enabled without a gateway token, when `extraEnv` sets an
+auth variable that the chart now owns, and when the oauth2-proxy edge is
+combined with gateway token auth. The
+[chart README](deploy/helm/sie-cluster/README.md#upgrading-from-0130-or-earlier)
+has the setting for each, and shows how to read the generated token.
 
 ## Migration Guides
 

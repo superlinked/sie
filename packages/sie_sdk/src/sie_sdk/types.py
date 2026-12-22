@@ -1824,7 +1824,7 @@ class ServerInfo(TypedDict):
 
     ``user``, ``working_dir`` and ``pid`` are deprecated: the server sends
     ``""``, ``""`` and ``0``, and the fields will be removed no earlier than
-    0.13.0.
+    0.15.0.
     """
 
     version: str

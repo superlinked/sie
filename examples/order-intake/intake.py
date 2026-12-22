@@ -5,7 +5,8 @@
 Whisper transcribes a voice note and LightOnOCR reads a photo. GLiNER finds the product and the
 quantity in each segment of the text, bge-m3 picks catalog candidates and Qwen3 Reranker picks one.
 The client reads SIE_BASE_URL, or SIE_API_KEY for SIE Serverless. SIE_OCR_BASE_URL, when set,
-sends the photo step to a second server, as a laptop setup needs (see the README).
+sends the photo step to a second server, as a laptop setup needs (see the README), with the key
+in SIE_OCR_API_KEY.
 """
 
 from __future__ import annotations
@@ -330,7 +331,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         client = SIEClient(timeout_s=900)
         ocr_url = os.environ.get("SIE_OCR_BASE_URL", "").strip()
-        ocr_client = SIEClient(ocr_url, timeout_s=900) if ocr_url else client
+        ocr_key = os.environ.get("SIE_OCR_API_KEY", "").strip() or None
+        ocr_client = SIEClient(ocr_url, api_key=ocr_key, timeout_s=900) if ocr_url else client
         for kind, payload in jobs:
             order = intake(client, ocr_client, kind, payload, args.min_score, args.ocr_model)
             print(json.dumps(order, ensure_ascii=False, indent=2))

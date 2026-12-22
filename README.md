@@ -78,26 +78,32 @@ If you would rather not run a server, [SIE Serverless](https://superlinked.com/s
 # For the default Linux GPU bundle, use Python 3.12. On 3.13, use sie-server resolve-deps -b default --cpu.
 pip install "sie-server[local]" && sie-server serve
 
+# Docker: the server requires a token. Create one, then run one of the commands below in the same terminal.
+export SIE_BASE_URL=http://localhost:8080 SIE_API_KEY=$(openssl rand -hex 24)
+
 # Linux, NVIDIA GPU
-docker run --gpus all -p 8080:8080 \
+docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN=$SIE_API_KEY \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cuda12-default
 
 # Linux, NVIDIA GPU: Transformers 5 models (`:transformers` OCR profiles, GLiNER2.5-Decide, and TopK-Embed-V1)
-docker run --gpus all -p 8080:8080 \
+docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN=$SIE_API_KEY \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cuda12-transformers5
 
 # Linux, NVIDIA GPU — SGLang vision OCR (default profiles of LightOnOCR-3, LightOnOCR-2, GLM-OCR, PaddleOCR-VL)
-docker run --gpus all -p 8080:8080 \
+docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN=$SIE_API_KEY \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cuda12-sglang-vision-extract
 
 # Linux, CPU
-docker run -p 8080:8080 \
+docker run -p 8080:8080 -e SIE_AUTH_TOKEN=$SIE_API_KEY \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cpu-default
 ```
+
+A native server listens on this machine only and needs no token. From 0.14.0, an image started without
+`SIE_AUTH_TOKEN` generates a token; read it with `docker exec <container> cat /app/.cache/sie/auth-token`.
 
 Docker images are bundle-specific so dependency-incompatible model families stay isolated. Use the
 `sglang-vision-extract` image for LightOnOCR-3, LightOnOCR-2, GLM-OCR, and PaddleOCR-VL, or the `transformers5` image for
@@ -117,13 +123,16 @@ Pass a comma-separated list to `-m` for several models, or `-b <bundle>` for a w
 
 ```bash
 # in a second terminal
+# Docker: first set the same token here (`echo $SIE_API_KEY` in the first terminal prints it):
+#   export SIE_BASE_URL=http://localhost:8080 SIE_API_KEY="<token>"
 curl http://localhost:8080/readyz   # expect: ok
 ```
 
-The server speaks the OpenAI API out of the box, embeddings and generation alike (the cluster gateway serves `/v1/chat/completions`, `/v1/completions`, and `/v1/responses`). Your first call needs nothing but curl:
+The server speaks the OpenAI API out of the box, embeddings and generation alike (the cluster gateway serves `/v1/chat/completions`, `/v1/completions`, and `/v1/responses`). Your first call needs nothing but curl (a server without a token ignores the `Authorization` header):
 
 ```bash
 curl http://localhost:8080/v1/embeddings \
+  -H "Authorization: Bearer $SIE_API_KEY" \
   -H 'Content-Type: application/json' \
   -d '{"model": "sentence-transformers/all-MiniLM-L6-v2", "input": "Hello world"}'
 # {"object": "list", "data": [{"object": "embedding", "embedding": [-0.0344, 0.0310, ...
@@ -140,6 +149,9 @@ npm install @superlinked/sie-sdk   # TypeScript (pnpm and yarn work too)
 ```
 
 **3. Generate embeddings, rerank, and extract entities**
+
+The SDKs send `SIE_API_KEY` only to the server that `SIE_BASE_URL` names, so run this in a terminal with both
+variables from step 1. A native server needs neither.
 
 ```python
 from sie_sdk import SIEClient
@@ -232,11 +244,11 @@ print(result["data"]["intent"])  # values are illustrative and rounded
 #  'probabilities': {'room_change': 0.871, 'maintenance': 0.085, 'checkout': 0.045}, 'confidence': 0.57}
 ```
 
-Text generation runs on the GPU generation image; stop the first server, then start this one on the same port:
+Text generation runs on the GPU generation image; stop the first server, then start this one on the same port, with the `SIE_API_KEY` from step 1:
 
 ```bash
 # Linux, NVIDIA GPU (for generation on Apple Silicon via MLX, see the docs below)
-docker run --gpus all -p 8080:8080 \
+docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN=$SIE_API_KEY \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cuda12-sglang
 ```
@@ -269,11 +281,13 @@ helm upgrade --install sie-cluster oci://ghcr.io/superlinked/charts/sie-cluster 
   -f https://raw.githubusercontent.com/superlinked/sie/main/deploy/helm/sie-cluster/values-gke.yaml
 ```
 
+From 0.14.0 the gateway requires a token. The chart generates one in the Secret `<fullname>-gateway-token`, under the key `SIE_AUTH_TOKEN`, and the install notes print the command that reads it. Clients take it as `SIE_API_KEY`, with `SIE_BASE_URL` set to the gateway's URL.
+
 See the [deployment guide](https://superlinked.com/docs/deployment/). To run one cluster per AWS region for region-local inference, see [multi-region deployment on AWS](docs/multi-region-aws.md).
 
 ### Telemetry
 
-`sie-server` sends anonymous usage telemetry so the maintainers can see which versions, platforms, and GPUs are in use. It is on by default in releases before 0.13.0. **From 0.13.0 it is off unless `SIE_TELEMETRY_ENABLED=1` is set.** Until then, a server that sends it only because of the default logs a notice at startup.
+`sie-server` can send anonymous usage telemetry so the maintainers can see which versions, platforms, and GPUs are in use. **From 0.14.0 it is off unless `SIE_TELEMETRY_ENABLED=1` is set.** Up to 0.13.0 it is on by default.
 
 Each event is a JSON `POST` to `https://telemetry.superlinked.com/api/telemetry` (`SIE_TELEMETRY_URL` overrides the endpoint) with these fields:
 
@@ -296,7 +310,7 @@ The receiver derives country, region, and city from the request's source IP addr
 - Opt out: `SIE_TELEMETRY_DISABLED=1` or `DO_NOT_TRACK=1`, which always win, or `SIE_TELEMETRY_ENABLED=0`.
 - `SIE_TELEMETRY_ENABLED` and `SIE_TELEMETRY_DISABLED` accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `off`, in any case. Any other value of either turns telemetry off with a warning.
 
-Every start logs the state and where it came from, for example `telemetry: on (default)` or `telemetry: off (DO_NOT_TRACK)`. The Helm chart's `telemetry.enabled` default also changes to `false` in 0.13.0; see the [chart README](https://github.com/superlinked/sie/blob/main/deploy/helm/sie-cluster/README.md#telemetry). Policy: [superlinked.com/policies/telemetry](https://superlinked.com/policies/telemetry).
+Every start logs the state and where it came from, for example `telemetry: off (default)` or `telemetry: off (DO_NOT_TRACK)`. The Helm chart's `telemetry.enabled` is `false` by default from 0.14.0; see the [chart README](https://github.com/superlinked/sie/blob/main/deploy/helm/sie-cluster/README.md#telemetry). Policy: [superlinked.com/policies/telemetry](https://superlinked.com/policies/telemetry).
 
 ---
 

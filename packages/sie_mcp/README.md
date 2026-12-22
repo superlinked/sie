@@ -338,13 +338,23 @@ kubectl -n sie create secret generic sie-mcp-connector-secrets \
   --from-literal=connector-secrets="local-dev-secret:local-dev"
 ```
 
-If the edge calls an external gateway that requires a cluster API key, create a
-separate secret for that server-side key:
+The edge also needs a token for the gateway it calls. From 0.14.0 the in-cluster
+gateway requires one by default, and the chart does not render an edge without
+it. Copy the token that the chart generated in the Secret
+`<release fullname>-gateway-token` (for example `sie-gateway-token`):
 
 ```bash
 kubectl -n sie create secret generic sie-mcp-cluster-api-key \
-  --from-literal=api-key='replace-with-cluster-api-key'
+  --from-literal=api-key="$(kubectl -n sie get secret sie-gateway-token \
+    -o jsonpath='{.data.SIE_AUTH_TOKEN}' | base64 -d)"
 ```
+
+A release installed with chart 0.13.0 or earlier has no such Secret, and this command
+would store an empty key. Upgrade it first, as the chart README describes under
+[Upgrading from 0.13.0 or earlier](https://github.com/superlinked/sie/blob/main/deploy/helm/sie-cluster/README.md#upgrading-from-0130-or-earlier).
+
+If you set `gateway.auth.tokenSecretName`, use one token from that Secret instead.
+The edge sends the whole value, so it must be a single token.
 
 Enable the edge:
 
@@ -361,6 +371,7 @@ helm upgrade sie deploy/helm/sie-cluster -n sie --reuse-values \
   --set mcpEdge.image.repository=ghcr.io/superlinked/sie-mcp \
   --set mcpEdge.image.tag=v0.7.1 \
   --set mcpEdge.existingSecretName=sie-mcp-connector-secrets \
+  --set mcpEdge.clusterApiKey.existingSecretName=sie-mcp-cluster-api-key \
   --set mcpEdge.publicUrl=https://mcp.example.com \
   --set mcpEdge.ingress.enabled=true \
   --set mcpEdge.ingress.host=mcp.example.com \
@@ -376,11 +387,11 @@ set `ingress.tlsConfig.mode=disabled`. `mcpEdge.ingress.allowPlaintext=true`
 serves the edge over plain HTTP, which exposes connector secrets and OAuth
 tokens on the network; use it only on a private network.
 
-For an external gateway instead of the in-cluster gateway, add:
+For an external gateway instead of the in-cluster gateway, put that gateway's API
+key in `sie-mcp-cluster-api-key` and add:
 
 ```bash
---set mcpEdge.clusterBaseUrl=https://gateway.example.com \
---set mcpEdge.clusterApiKey.existingSecretName=sie-mcp-cluster-api-key
+--set mcpEdge.clusterBaseUrl=https://gateway.example.com
 ```
 
 Verify:
