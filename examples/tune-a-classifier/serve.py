@@ -18,7 +18,7 @@ import numpy as np
 from openai import APIStatusError, OpenAI
 from sklearn.metrics import average_precision_score
 
-from recipe import HERE, flag, load_rows
+from recipe import HERE, fingerprint, flag, load_rows
 
 LOAD_TIMEOUT_S = 600
 
@@ -53,7 +53,7 @@ def main() -> None:
     model, positive = args.model or report["rules"]["served_model"], decision["positive"]
     rows = load_rows(args.data / "test.jsonl", decision["labels"])
     trained = np.array(report["test_scores"])
-    if len(rows) != len(trained):
+    if fingerprint(rows) != report["test_fingerprint"]:
         raise SystemExit("test.jsonl is not the file this run was scored on")
 
     base_url = os.environ.get("SIE_BASE_URL", "http://127.0.0.1:8080").rstrip("/")

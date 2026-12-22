@@ -11,6 +11,7 @@ reads. The report also lists every comparison the fine-tuned model does not win.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import random
@@ -270,7 +271,8 @@ def losses(report: dict[str, Any]) -> list[str]:
     found = []
     low, high = report["average_precision_difference_95"]
     if low <= 0:
-        found.append(f"average precision: the interval of the difference, {low:+.3f} to {high:+.3f}, includes 0")
+        verdict = "is below 0" if high < 0 else "includes 0"
+        found.append(f"average precision: the interval of the difference, {low:+.3f} to {high:+.3f}, {verdict}")
     for name in ("average_precision", "precision", "recall"):
         mine, other = ours[name], theirs[name]
         if mine is None or (other is not None and other >= mine):
@@ -286,6 +288,11 @@ def losses(report: dict[str, Any]) -> list[str]:
     if seconds["tf-idf"] <= seconds["fine-tuned"]:
         found.append(f"training time: {seconds['fine-tuned']:.0f} s, TF-IDF {seconds['tf-idf']:.0f} s without a GPU")
     return found
+
+
+def fingerprint(rows: Rows) -> str:
+    """Identifies the texts and labels in their order, so that scores are only compared with the rows they belong to."""
+    return hashlib.sha256(json.dumps([[row["text"], row["label"]] for row in rows]).encode()).hexdigest()
 
 
 def number(value: float | None) -> str:
@@ -359,6 +366,7 @@ def main() -> None:
     model.half().save_pretrained(run / "model")
     tokenizer.save_pretrained(run / "model")
     (run / "server.yaml").write_text(yaml.safe_dump(server_config(rules), sort_keys=False), encoding="utf-8")
+    report["test_fingerprint"] = fingerprint(rows["test"])
     report["test_scores"] = scores["fine-tuned"]["test"].tolist()
     (run / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"\nWrote model/, server.yaml and report.json to runs/{run.name}")

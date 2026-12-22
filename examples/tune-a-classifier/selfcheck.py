@@ -22,6 +22,7 @@ from recipe import (
     check_splits,
     choose_threshold,
     compare,
+    fingerprint,
     fit_tfidf,
     load_rows,
     load_rules,
@@ -86,19 +87,40 @@ def check_threshold() -> None:
 def check_report_prints_losses() -> None:
     truth = np.array([1, 1, 0, 0], bool)
     rows = [{"text": str(i), "label": LABELS[0], "types": ["x"] if hit else []} for i, hit in enumerate(truth)]
+    rules = {**RULES, "decision": {**RULES["decision"], "precision": 0.95}}
     better, worse = np.array([0.9, 0.8, 0.2, 0.1]), np.array([0.9, 0.1, 0.8, 0.2])
 
     def report(ours: np.ndarray, theirs: np.ndarray) -> list[str]:
         scores = {
             arm: dict.fromkeys(("validation", "test"), s) for arm, s in (("tf-idf", theirs), ("fine-tuned", ours))
         }
-        result = compare(dict.fromkeys(SPLITS, rows), dict.fromkeys(SPLITS, truth), scores, RULES)
+        result = compare(dict.fromkeys(SPLITS, rows), dict.fromkeys(SPLITS, truth), scores, rules)
         return losses({**result, "training_seconds": {"tf-idf": 1.0, "fine-tuned": 100.0}})
 
     lost = report(worse, better)
     for part in ("average precision", "recall", "x: flags 1 of 2, TF-IDF 2", "single rows: 1", "training time"):
         assert any(part in line for line in lost), (part, lost)
+    result = compare(
+        dict.fromkeys(SPLITS, rows),
+        dict.fromkeys(SPLITS, truth),
+        {arm: dict.fromkeys(("validation", "test"), better) for arm in ("tf-idf", "fine-tuned")},
+        rules,
+    )
+    for interval, verdict in (((-0.4, -0.2), "is below 0"), ((-0.1, 0.2), "includes 0")):
+        settled = {
+            **result,
+            "average_precision_difference_95": interval,
+            "training_seconds": {"tf-idf": 1.0, "fine-tuned": 2.0},
+        }
+        assert losses(settled)[0].endswith(verdict)
     assert not any(line.startswith(("recall", "x:", "single rows")) for line in report(better, worse))
+
+
+def check_fingerprint() -> None:
+    rows = [{"text": "a", "label": LABELS[0]}, {"text": "b", "label": LABELS[1]}]
+    assert fingerprint(rows) == fingerprint([{**row, "types": []} for row in rows])
+    assert fingerprint(rows) != fingerprint(rows[::-1])
+    assert fingerprint(rows) != fingerprint([rows[0], {**rows[1], "label": LABELS[0]}])
 
 
 def check_tfidf_learns() -> None:
@@ -134,6 +156,7 @@ def main() -> None:
     check_rows_are_refused()
     check_threshold()
     check_report_prints_losses()
+    check_fingerprint()
     check_tfidf_learns()
     check_server_config()
     print("ok" if check_data() else "ok (data/ is not there yet: run make_data.py)")
