@@ -76,6 +76,7 @@ from sie_server.core.server_auth import (
     AuthMode,
     StoredToken,
     TokenFileError,
+    allowed_hosts,
     configured_tokens,
     declares_tokens,
     is_loopback_host,
@@ -151,7 +152,6 @@ def _echo_suggestions(unknown: Iterable[str], known: Iterable[str]) -> None:
             typer.echo(f"  '{name}': did you mean {', '.join(suggestions)}?", err=True)
 
 
-_SECURE_DEFAULTS_RELEASE = "0.14.0"
 SERVER_HOST_ENV = "SIE_SERVER_HOST"
 DEFAULT_SERVER_HOST = "127.0.0.1"
 
@@ -167,12 +167,14 @@ def _stderr_is_terminal() -> bool:
 
 def _echo_generated_token(stored: StoredToken, port: int) -> None:
     rule = "=" * 72
+    read_token = f"cat {shlex.quote(str(stored.path))}"
     if _stderr_is_terminal():
         lines = [
             f"sie-server generated an API token and saved it to {stored.path}.",
             "It is shown only this once. Clients send it as 'Authorization: Bearer <token>'",
             "or 'x-api-key: <token>':",
             "",
+            f"  export SIE_BASE_URL=http://localhost:{port}",
             f"  export SIE_API_KEY={stored.token}",
         ]
     else:
@@ -180,12 +182,22 @@ def _echo_generated_token(stored: StoredToken, port: int) -> None:
             f"sie-server generated an API token and saved it to {stored.path}.",
             "It is not printed because this output is not a terminal and may be kept in logs. Read it with:",
             "",
-            f"  export SIE_API_KEY=$(cat {shlex.quote(str(stored.path))})",
+            f"  export SIE_BASE_URL=http://localhost:{port}",
+            f"  export SIE_API_KEY=$({read_token})",
             "",
-            f"In a container, run that through 'docker exec', or set {AUTH_TOKEN_ENV} yourself instead.",
-            "Clients send it as 'Authorization: Bearer <token>' or 'x-api-key: <token>'.",
+            "In a container, read it from the host instead:",
+            "",
+            f"  export SIE_API_KEY=$(docker exec <container> {read_token})",
+            "",
+            f"Or set {AUTH_TOKEN_ENV} yourself. Clients send the token as 'Authorization: Bearer <token>'",
+            "or 'x-api-key: <token>':",
+            "",
         ]
-    lines.append(f'  curl -H "Authorization: Bearer $SIE_API_KEY" http://localhost:{port}/v1/models')
+    lines += [
+        '  curl -H "Authorization: Bearer $SIE_API_KEY" $SIE_BASE_URL/v1/models',
+        "",
+        f"To serve without a token, set {AUTH_MODE_ENV}=none.",
+    ]
     typer.echo("\n".join([rule, *lines, rule]), err=True)
 
 
@@ -200,6 +212,7 @@ def _prepare_auth(
         mode = resolve_auth_mode(
             requested, has_tokens=bool(tokens), exposed=exposed, declares_tokens=declares_tokens(os.environ)
         )
+        allowed_hosts(os.environ)
     except AuthConfigError as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(1) from None
@@ -211,18 +224,23 @@ def _prepare_auth(
     if mode == "token" and tokens:
         typer.echo(f"Auth: every route except /healthz, /livez and /readyz requires one of {len(tokens)} token(s)")
     elif mode == "token":
+        open_hint = f"To serve without a token, set {AUTH_MODE_ENV}=none."
         directory = resolve_data_dir()
         if directory is None:
             typer.echo(
-                f"Error: {AUTH_MODE_ENV} requires a token, but there is no home directory to keep a generated "
-                f"one in. Set {AUTH_TOKEN_ENV}, or set {DATA_DIR_ENV} to a private directory.",
+                f"Error: this server requires a token, but there is no home directory to keep a generated "
+                f"one in. Set {AUTH_TOKEN_ENV}, or set {DATA_DIR_ENV} to a private directory. {open_hint}",
                 err=True,
             )
             raise typer.Exit(1)
         try:
             stored = load_or_create_token(directory)
         except TokenFileError as exc:
-            typer.echo(f"Error: {exc}", err=True)
+            typer.echo(
+                f"Error: {exc}\nThis server requires a token and keeps a generated one in {directory}. "
+                f"To use your own instead, set {AUTH_TOKEN_ENV}. {open_hint}",
+                err=True,
+            )
             raise typer.Exit(1) from None
         if stored.created:
             _echo_generated_token(stored, port)
@@ -230,28 +248,11 @@ def _prepare_auth(
             typer.echo(f"Auth: every route except /healthz, /livez and /readyz requires the token in {stored.path}")
 
     if exposed and mode == "none":
-        if requested == "none":
-            typer.echo(
-                f"Warning: authentication is off ({AUTH_MODE_ENV}=none) and sie-server listens on "
-                f"{host}:{port}. Anyone who can reach that address can use this server.",
-                err=True,
-            )
-        else:
-            rule = "!" * 72
-            typer.echo(
-                "\n".join(
-                    [
-                        rule,
-                        f"WARNING: sie-server listens on {host}:{port} without authentication.",
-                        "Any machine that can reach that address can use this server.",
-                        f"From {_SECURE_DEFAULTS_RELEASE}, an exposed sie-server requires a token. Set "
-                        f"{AUTH_TOKEN_ENV} now, or set {AUTH_MODE_ENV}=token to have the server generate one.",
-                        f"To keep it open, set {AUTH_MODE_ENV}=none.",
-                        rule,
-                    ]
-                ),
-                err=True,
-            )
+        typer.echo(
+            f"Warning: authentication is off ({AUTH_MODE_ENV}=none) and sie-server listens on "
+            f"{host}:{port}. Anyone who can reach that address can use this server.",
+            err=True,
+        )
     if host_is_default:
         typer.echo(
             f"Notice: sie-server listens on {host}, so only this machine can reach it. "
