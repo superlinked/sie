@@ -1986,7 +1986,8 @@ those pods answer `503` until the gateway rollout ends.
 
 Wait for the gateway and worker rollouts to finish and give the
 [gateway token](#gateway-token) to your clients. Then upgrade again without the
-two settings:
+two settings. Remove them from `values.yaml` too if they are there, or the
+gateway and the workers keep serving requests without a token:
 
 ```bash
 helm upgrade sie-cluster oci://ghcr.io/superlinked/charts/sie-cluster \
