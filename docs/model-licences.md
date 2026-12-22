@@ -6,7 +6,8 @@ model loads. Check the licence of a model before you use it.
 
 Each config in [`packages/sie_server/models`](../packages/sie_server/models) has
 a `license` field with the licence its model card gives, at the pinned revision
-where the config pins one:
+where the config pins one. If the publisher has since changed the licence of the
+same weights, the field has the current one. The values are:
 
 - a Hugging Face licence id, such as `apache-2.0` or `cc-by-nc-4.0`;
 - the card's own name for a custom licence, or `other` when it has no name;
