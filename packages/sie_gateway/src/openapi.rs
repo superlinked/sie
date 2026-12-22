@@ -3652,8 +3652,8 @@ impl ToSchema for DecisionScoreProbability {
 #[serde(deny_unknown_fields)]
 pub struct DecisionResponse {
     pub model: String,
-    /// Fixed-question models with a versioned scoring config: the version id
-    /// of the weights that answered.
+    /// Models with a versioned scoring config: the version id of the weights
+    /// that answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub version: Option<String>,

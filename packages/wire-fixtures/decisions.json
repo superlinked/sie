@@ -296,6 +296,79 @@
           "total_tokens": 42
         }
       }
+    },
+    {
+      "name": "versioned_answers",
+      "request": {
+        "model": "acme/rule-reader",
+        "input": "Buy followers now",
+        "questions": [
+          {
+            "type": "predicate",
+            "name": "spam",
+            "instructions": "The message advertises a product."
+          },
+          {
+            "type": "predicate",
+            "name": "threat",
+            "instructions": "The message threatens a person."
+          }
+        ]
+      },
+      "systemone": {
+        "model": "acme/rule-reader",
+        "state": "Buy followers now",
+        "questions": {
+          "question_0": {
+            "type": "noul",
+            "instructions": "The message advertises a product."
+          },
+          "question_1": {
+            "type": "noul",
+            "instructions": "The message threatens a person."
+          }
+        }
+      },
+      "native_answers": {
+        "question_0": {
+          "type": "noul",
+          "noul": 0.75,
+          "version": "v7"
+        },
+        "question_1": {
+          "type": "noul",
+          "noul": 0.25,
+          "version": "v7"
+        }
+      },
+      "response": {
+        "model": "acme/rule-reader",
+        "version": "v7",
+        "answers": [
+          {
+            "type": "predicate",
+            "name": "spam",
+            "probability": 0.75
+          },
+          {
+            "type": "predicate",
+            "name": "threat",
+            "probability": 0.25
+          }
+        ],
+        "usage": {
+          "input_tokens": 42,
+          "input_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0
+          },
+          "output_tokens": 0,
+          "output_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "total_tokens": 42
+        }
+      }
     }
   ],
   "invalid_requests": [
