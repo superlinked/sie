@@ -1974,8 +1974,9 @@ use the oauth2-proxy edge, which needs it.
 If `gateway.extraEnv` sets `SIE_AUTH_MODE` to `none`, directly or through
 `valueFrom`, remove that entry as well and run the command in step 2 twice. The
 first run makes Helm delete the variable from the live Deployment; the old gateway
-pods keep serving, and the second run restores it. Do not change the entry's value
-instead: Helm then refuses the upgrade.
+pods keep serving, and the second run restores it. Leave out `--wait` and
+`--atomic` in the first run, because the new gateway pods cannot start before the
+second. Do not change the entry's value instead: Helm then refuses the upgrade.
 
 **2. Create the tokens.** The workers accept requests with and without the
 worker token, and the gateway requires nothing yet:
