@@ -31,9 +31,9 @@ You need Docker, Python 3.12, and roughly 3 GB of disk for the model weights. No
 ```bash
 # 1. Start a local SIE server on CPU.
 export SIE_API_KEY=$(openssl rand -hex 24)   # the token the server requires
-docker run -p 8080:8080 -e SIE_AUTH_TOKEN=$SIE_API_KEY ghcr.io/superlinked/sie-server:latest-cpu-default
+SIE_AUTH_TOKEN=$SIE_API_KEY docker run -p 8080:8080 -e SIE_AUTH_TOKEN ghcr.io/superlinked/sie-server:latest-cpu-default
 #   With an NVIDIA GPU:
-#   docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN=$SIE_API_KEY ghcr.io/superlinked/sie-server:latest-cuda12-default
+#   SIE_AUTH_TOKEN=$SIE_API_KEY docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN ghcr.io/superlinked/sie-server:latest-cuda12-default
 
 # 2. In another terminal: set the same token, clone, install, fetch data.
 export SIE_API_KEY="<token>"   # the value `echo $SIE_API_KEY` prints in the first terminal

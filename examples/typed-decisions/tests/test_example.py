@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import http.server
 import importlib.util
 import io
 import json
 import math
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Any
@@ -723,6 +725,34 @@ class CheckTests(unittest.TestCase):
         calls[0]["status"] = "error"
         with self.assertRaisesRegex(SystemExit, "failed"):
             score.usable({"calls": calls})
+
+
+class ServedModelTest(unittest.TestCase):
+    def test_the_token_does_not_follow_a_redirect(self) -> None:
+        seen: list[tuple[str, str | None]] = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                seen.append((self.path, self.headers.get("Authorization")))
+                redirect = self.path == "/v1/models"
+                self.send_response(302 if redirect else 200)
+                if redirect:
+                    self.send_header("Location", "/elsewhere")
+                self.end_headers()
+                if not redirect:
+                    self.wfile.write(b'{"models": [{"name": "m", "revision": "r"}]}')
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                served = run.served_model(f"http://127.0.0.1:{server.server_port}", "m", "secret")
+            finally:
+                server.shutdown()
+        self.assertEqual(served, {"served_revision": "r"})
+        self.assertEqual(seen, [("/v1/models", "Bearer secret"), ("/elsewhere", None)])
 
 
 if __name__ == "__main__":

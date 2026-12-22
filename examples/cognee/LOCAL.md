@@ -24,7 +24,7 @@ only and need no token.
 The default CPU bundle provides supported embedding/reranking models:
 
 ```sh
-docker run -p 127.0.0.1:8080:8080 -e SIE_AUTH_TOKEN=$SIE_API_KEY \
+SIE_AUTH_TOKEN=$SIE_API_KEY docker run -p 127.0.0.1:8080:8080 -e SIE_AUTH_TOKEN \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cpu-default
 ```
@@ -61,7 +61,7 @@ Use separate bundle images for incompatible model runtimes:
 For example, the generation service:
 
 ```sh
-docker run --gpus all -p 127.0.0.1:8081:8080 -e SIE_AUTH_TOKEN=$SIE_API_KEY \
+SIE_AUTH_TOKEN=$SIE_API_KEY docker run --gpus all -p 127.0.0.1:8081:8080 -e SIE_AUTH_TOKEN \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cuda12-sglang
 ```
@@ -77,7 +77,7 @@ override, replace the CUDA 12 generation service above with this service.
 Stop the previous generation container before reusing host port 8081:
 
 ```sh
-docker run --gpus all -p 127.0.0.1:8081:8080 -e SIE_AUTH_TOKEN=$SIE_API_KEY \
+SIE_AUTH_TOKEN=$SIE_API_KEY docker run --gpus all -p 127.0.0.1:8081:8080 -e SIE_AUTH_TOKEN \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cuda13-sglang-cu130
 ```

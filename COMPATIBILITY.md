@@ -366,7 +366,7 @@ Set your own token, publish on loopback, and keep the data directory:
 
 ```bash
 export SIE_BASE_URL=http://localhost:8080 SIE_API_KEY=$(openssl rand -hex 24)
-docker run -p 127.0.0.1:8080:8080 -e SIE_AUTH_TOKEN=$SIE_API_KEY \
+SIE_AUTH_TOKEN=$SIE_API_KEY docker run -p 127.0.0.1:8080:8080 -e SIE_AUTH_TOKEN \
   -v sie-data:/app/.cache/sie ghcr.io/superlinked/sie-server:latest-cpu-default
 curl -H "Authorization: Bearer $SIE_API_KEY" $SIE_BASE_URL/v1/models
 ```

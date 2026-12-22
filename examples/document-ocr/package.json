@@ -4,12 +4,12 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.9"
   },
   "scripts": {
-    "start": "docker compose up -d && tsx web/server.ts",
-    "start:gpu": "docker compose -f compose.gpu.yml up -d && tsx web/server.ts",
-    "ui": "tsx web/server.ts",
+    "start": "docker compose up -d && tsx --env-file-if-exists=.env web/server.ts",
+    "start:gpu": "docker compose -f compose.gpu.yml up -d && tsx --env-file-if-exists=.env web/server.ts",
+    "ui": "tsx --env-file-if-exists=.env web/server.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "regen-samples": "python3 scripts/generate_samples.py"
   },

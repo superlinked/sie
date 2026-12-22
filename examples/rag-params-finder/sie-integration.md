@@ -60,10 +60,11 @@ SIE_ENDPOINT=http://localhost:8720
 SIE_API_KEY=your_sie_token
 ```
 
-From 0.14.0 the `sie-server` images require a token. Choose one, for example with
-`openssl rand -hex 24`, add `-e SIE_AUTH_TOKEN=<token>` to the SIE `docker run`, and
-set `SIE_API_KEY` to the same value. `/healthz` needs no token, so it also answers
-**200** when the token is wrong; encode then returns **401**.
+From 0.14.0 the `sie-server` images require a token. Create one with
+`export SIE_AUTH_TOKEN=$(openssl rand -hex 24)`, add `-e SIE_AUTH_TOKEN` to the SIE
+`docker run` in the same terminal, and set `SIE_API_KEY` to the same value.
+`/healthz` needs no token, so it also answers **200** when the token is wrong; encode
+then returns **401**.
 
 Full `docker run` flags, warm-up (wait for encode **200**, not only `/healthz`),
 Apple Silicon notes, and Aim UI:

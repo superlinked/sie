@@ -89,7 +89,7 @@ Qwen3.8-27B-FP8 loaded:
 
 ```sh
 export SIE_API_KEY=$(openssl rand -hex 24)
-docker run --gpus all -p 127.0.0.1:8080:8080 -e SIE_AUTH_TOKEN=$SIE_API_KEY \
+SIE_AUTH_TOKEN=$SIE_API_KEY docker run --gpus all -p 127.0.0.1:8080:8080 -e SIE_AUTH_TOKEN \
   -v sie-hf-cache:/app/.cache/huggingface \
   -v sie-kernel-cache:/app/.cache/sie-kernels \
   ghcr.io/superlinked/sie-server:latest-cuda13-sglang-cu130 \
