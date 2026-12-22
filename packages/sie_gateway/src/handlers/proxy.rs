@@ -13595,6 +13595,8 @@ pub async fn proxy_openai_embeddings(State(state): State<Arc<AppState>>, req: Re
         encoding_format: enc_fmt,
         estimated_tokens: token_count,
     };
+    // No `return` between the status check and this call: it would refuse
+    // metered work without the marker.
     embeddings_answer(resp, request).await.into_response()
 }
 
@@ -14165,6 +14167,8 @@ async fn proxy_rerank_inner(
         return translate_inner_rerank_error(response).await;
     }
 
+    // No `return` between the status check and this call: it would refuse
+    // metered work without the marker.
     rerank_answer(response, &normalized).await.into_response()
 }
 

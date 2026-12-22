@@ -1,5 +1,6 @@
 //! What each dialect handler hands to the request it re-enters the gateway
 //! with: the method, URI, version, every header, and every extension.
+//! And what it answers when it cannot use the inner answer.
 
 use std::sync::{Arc, Mutex};
 
@@ -1379,7 +1380,8 @@ impl std::io::Write for Captured {
     }
 }
 
-/// Only an embeddings answer over the bound is logged, with its size if known.
+/// An embeddings answer over the bound is logged, with its size if known. One
+/// that breaks off is not.
 #[tokio::test]
 async fn an_embeddings_answer_over_the_bound_is_logged_with_its_size() {
     let gateway = gateway().await;

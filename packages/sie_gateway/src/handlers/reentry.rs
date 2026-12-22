@@ -170,10 +170,11 @@ pub(crate) async fn read_inner_answer(body: Body) -> Result<Value, UnreadAnswer>
     }
 }
 
-/// An inner `200` translated for the client. It is always a `200`.
+/// An inner `200` translated for the client. It is always a `200` and carries
+/// only the forwarded headers.
 pub(crate) struct Delivered {
-    pub(crate) headers: HeaderMap,
-    pub(crate) body: Value,
+    headers: HeaderMap,
+    body: Value,
 }
 
 impl Delivered {
@@ -195,8 +196,8 @@ impl IntoResponse for Delivered {
 ///
 /// The worker has run and its units are metered, so a refusal without
 /// [`GatewayOwnedFault`] charges the caller in full for a result it never got.
-/// The response is private and only the two constructors build one, so code
-/// that returns this type cannot refuse without the marker by accident.
+/// The response is private and only the two constructors build one.
+/// `gateway_fault` always adds the marker.
 pub(crate) struct Undelivered(Box<Response>);
 
 impl Undelivered {
@@ -207,8 +208,9 @@ impl Undelivered {
     }
 
     /// The worker itself failed the input `param`, with the item's `error`.
-    /// This is the one refusal without the marker, see
-    /// [`failed_input_response`].
+    /// This is the one refusal without the marker, so `error` must come from
+    /// `failed_input` in `proxy.rs`, which passes over items the worker
+    /// delivered and the gateway could not decode.
     pub(crate) fn failed_input(param: &str, error: &Map<String, Value>) -> Self {
         Self(Box::new(failed_input_response(param, error)))
     }

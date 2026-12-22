@@ -15470,8 +15470,9 @@ async fn a_broken_stream_stays_unreadable_rather_than_too_large() {
 ///
 /// This drives the two SHARED constructors the arms return through, which is
 /// what makes marking a property of the constructor rather than of each call
-/// site. That every arm uses them is held by the `Undelivered` type they
-/// return. `reentry_tests.rs` drives the handlers end to end.
+/// site. That `embeddings_answer` and `rerank_answer` use them is held by the
+/// `Undelivered` type they return. `reentry_tests.rs` drives the handlers end
+/// to end.
 #[test]
 fn every_post_dispatch_fault_is_marked_gateway_owned() {
     let too_large = compat_translation_fault(

@@ -3018,7 +3018,21 @@ profiles:
             (Body::from("not JSON"), "decode_decisions_response"),
             (Body::from("{}"), "format_decisions"),
             (
-                Body::from(vec![b'x'; MAX_BODY_BYTES + 1]),
+                Body::from(vec![b'x'; (16 << 20) + 1]),
+                "read_decisions_response",
+            ),
+            // Over the bound, without a length.
+            (
+                Body::from_stream(futures_util::stream::iter(
+                    (0..17).map(|_| Ok::<_, std::io::Error>(vec![b' '; 1 << 20])),
+                )),
+                "read_decisions_response",
+            ),
+            (
+                Body::from_stream(futures_util::stream::iter([
+                    Ok(b"{".to_vec()),
+                    Err(std::io::Error::other("reset")),
+                ])),
                 "read_decisions_response",
             ),
         ] {
