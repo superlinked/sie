@@ -3757,6 +3757,11 @@ class ModelRegistry:
                     memory_bytes / 1024 / 1024,
                 )
 
+        except asyncio.CancelledError:
+            # A cancelled load must still release the staged source, then propagate.
+            if loaded_model is not None and (capability := loaded_model.adapter.lora_capability()) is not None:
+                capability.discard_lora_source(lora)
+            raise
         except Exception as error:
             logger.exception("Error loading LoRA '%s' for model '%s'", lora, model)
             if loaded_model is not None and (capability := loaded_model.adapter.lora_capability()) is not None:
