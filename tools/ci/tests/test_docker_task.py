@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from tools.ci import cuda13_image_smoke
+from tools.ci import cuda13_image_smoke, release_recovery
 from tools.ci.release_artifact import create_manifest
 from tools.mise_tasks import docker_task
 
@@ -96,6 +96,23 @@ def test_release_matrix_limits_only_multi_architecture_targets_to_amd64(tmp_path
     path.write_text(json.dumps({**matrix, "amd64_only": amd64_only}))
     with pytest.raises(ValueError, match="amd64_only"):
         docker_task.load_release_matrix(path, check_bundles=False)
+
+
+def test_amd64_only_applies_to_an_included_target_as_recovery_does(tmp_path, monkeypatch):
+    matrix = {
+        "platforms": ["cpu"],
+        "bundles": ["default"],
+        "architectures": {"cpu": ["amd64", "arm64"]},
+        "amd64_only": ["cpu-extra"],
+        "include": [{"platform": "cpu", "bundle": "extra"}],
+    }
+    path = tmp_path / "matrix.json"
+    path.write_text(json.dumps(matrix))
+    targets = docker_task.load_release_matrix(path, check_bundles=False)
+    monkeypatch.setattr(release_recovery, "command", lambda *_args: json.dumps(matrix))
+    names = {"-".join(filter(None, (target.platform, target.bundle, target.arch))) for target in targets}
+    assert names == {"cpu-default-amd64", "cpu-default-arm64", "cpu-extra"}
+    assert release_recovery.docker_targets_at(FULL_SHA) == names
 
 
 def test_only_cpu_images_build_for_arm64(complete_source):

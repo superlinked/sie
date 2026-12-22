@@ -473,6 +473,12 @@ def test_docker_recovery_rejects_unpinned_source_before_reading_git(monkeypatch,
             "architectures": {"cpu": ["amd64", "arm64"]},
             "amd64_only": "cpu-default",
         },
+        {
+            "platforms": ["cpu", "cuda12"],
+            "bundles": ["default"],
+            "architectures": {"cpu": ["amd64", "arm64"]},
+            "amd64_only": ["cuda12-default"],
+        },
         {"platforms": ["cuda12"], "bundles": ["default"], "include": [{}]},
         {
             "platforms": ["cuda12"],
