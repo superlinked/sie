@@ -1626,7 +1626,7 @@ request, so a gateway that requires its own token would refuse every request.
 {{- $copied := join "," .Values.auth.ingress.authResponseHeaders -}}
 {{- $copied = index (default (dict) .Values.ingress.annotations) "nginx.ingress.kubernetes.io/auth-response-headers" | default $copied -}}
 {{- if has "authorization" (splitList "," (lower $copied | nospace)) -}}
-{{- fail "Refusing to render the gateway Ingress with both the oauth2-proxy edge and gateway token auth: the edge replaces each request's Authorization header with its OIDC token, which the gateway refuses with 401. Set gateway.auth.mode=none to let the edge alone authenticate (callers inside the cluster then need no token), or remove Authorization from auth.ingress.authResponseHeaders and have clients send the gateway token as well." -}}
+{{- fail "Refusing to render the gateway Ingress with both the oauth2-proxy edge and gateway token auth: the edge replaces each request's Authorization header with its OIDC token, which the gateway refuses with 401. Set gateway.auth.mode=none to let the edge alone authenticate (callers inside the cluster then need no token), or remove Authorization from auth.ingress.authResponseHeaders, and from the ingress.annotations entry nginx.ingress.kubernetes.io/auth-response-headers when it is set, since that entry overrides the list, and have clients send the gateway token as well." -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

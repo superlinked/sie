@@ -2545,8 +2545,9 @@ hold:
   with its OIDC token, which a gateway that requires its own token refuses, so
   the chart refuses to render the two together. Callers inside the cluster then
   need no token. To require both, remove `Authorization` from
-  `auth.ingress.authResponseHeaders` and have clients send the gateway token
-  too;
+  `auth.ingress.authResponseHeaders` (and from an `ingress.annotations` entry
+  `nginx.ingress.kubernetes.io/auth-response-headers`, which overrides the list)
+  and have clients send the gateway token too;
 - `ingress.allowUnauthenticated=true` explicitly accepts an unauthenticated
   Ingress, for example behind a private ingress controller.
 

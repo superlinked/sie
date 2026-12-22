@@ -975,6 +975,11 @@ def test_oauth2_edge_on_ingress_nginx_counts_as_authentication(tmp_path: Path) -
         ({"ingress": {"authResponseHeaders": ["X-Auth-Request-User"]}}, {}, False),
         ({"oauth2Proxy": {**OAUTH2_EDGE["oauth2Proxy"], "setAuthorizationHeader": False}}, {}, False),
         ({}, {"nginx.ingress.kubernetes.io/auth-response-headers": "X-Auth-Request-User"}, False),
+        (
+            {"ingress": {"authResponseHeaders": ["X-Auth-Request-User"]}},
+            {"nginx.ingress.kubernetes.io/auth-response-headers": "X-Auth-Request-User, Authorization"},
+            True,
+        ),
     ],
 )
 def test_the_oauth2_edge_must_not_replace_the_token_the_gateway_requires(
@@ -983,7 +988,9 @@ def test_the_oauth2_edge_must_not_replace_the_token_the_gateway_requires(
     ingress = {"className": "nginx", "annotations": annotations, **SCOPED_TLS}
     values = ingress_values(ingress, auth={**OAUTH2_EDGE, **auth})
     if refused:
-        assert "both the oauth2-proxy edge and gateway token auth" in render_error(tmp_path, values)
+        error = render_error(tmp_path, values)
+        assert "both the oauth2-proxy edge and gateway token auth" in error
+        assert "nginx.ingress.kubernetes.io/auth-response-headers" in error
     else:
         assert len(gateway_ingresses(rendered_documents(tmp_path, values))) == 1
 
