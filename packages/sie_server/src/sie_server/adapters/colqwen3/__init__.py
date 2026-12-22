@@ -347,6 +347,10 @@ class ColQwen3Adapter(BaseAdapter):
     # Text encoding
     # ------------------------------------------------------------------
 
+    def _truncation_max_length(self) -> int | None:
+        # Text past ``max_seq_length`` is rejected, never cut.
+        return None
+
     def _encode_text(
         self, text: str, *, is_query: bool = True, muvera: MuveraPostprocessor | None = None
     ) -> tuple[np.ndarray, int, np.ndarray | None]:

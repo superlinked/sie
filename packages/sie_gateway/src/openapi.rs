@@ -3882,6 +3882,15 @@ pub struct EncodeResult {
     pub sparse: Option<SparseVector>,
     #[serde(default)]
     pub multivector: Option<MultiVector>,
+    /// Present and `true` only when the item's text was longer than the
+    /// model's input window and was cut to fit before encoding. Absent
+    /// otherwise. A missing field does not prove that the input fit: some
+    /// backends never set it, such as the Candle worker and embeddings served
+    /// through SGLang. A cut made only because of a shorter query limit, a
+    /// lower per-request limit, or an added prefix, template or instruction
+    /// is not reported either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]

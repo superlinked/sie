@@ -104,6 +104,26 @@ describe("SIEEmbeddingFunction", () => {
     });
   });
 
+  it("encodes query texts with isQuery", async () => {
+    const { SIEClient } = await import("@superlinked/sie-sdk");
+    const mockEncode = vi.fn().mockResolvedValue([{ dense: new Float32Array([0.5, 0.25, 0.75]) }]);
+    (SIEClient as unknown as ReturnType<typeof vi.fn>).mockImplementation(
+      asConstructor({
+        encode: mockEncode,
+      }),
+    );
+
+    const ef = new SIEEmbeddingFunction({ model: "test-model" });
+
+    const embeddings = await ef.generateForQueries(["test query"]);
+
+    expect(embeddings).toEqual([[0.5, 0.25, 0.75]]);
+    expect(mockEncode).toHaveBeenCalledWith("test-model", [{ text: "test query" }], {
+      outputTypes: ["dense"],
+      isQuery: true,
+    });
+  });
+
   it("throws error when dense embedding is missing", async () => {
     const { SIEClient } = await import("@superlinked/sie-sdk");
     const mockEncode = vi
@@ -216,6 +236,33 @@ describe("SIESparseEmbeddingFunction", () => {
 
     expect(mockEncode).toHaveBeenCalledWith("test-model", [{ text: "test text" }], {
       outputTypes: ["sparse"],
+    });
+  });
+
+  it("encodes query texts with isQuery", async () => {
+    const { SIEClient } = await import("@superlinked/sie-sdk");
+    const mockEncode = vi.fn().mockResolvedValue([
+      {
+        sparse: {
+          indices: new Int32Array([1]),
+          values: new Float32Array([0.5]),
+        },
+      },
+    ]);
+    (SIEClient as unknown as ReturnType<typeof vi.fn>).mockImplementation(
+      asConstructor({
+        encode: mockEncode,
+      }),
+    );
+
+    const ef = new SIESparseEmbeddingFunction({ model: "test-model" });
+
+    const embeddings = await ef.generateForQueries(["test query"]);
+
+    expect(embeddings).toEqual([{ indices: [1], values: [0.5] }]);
+    expect(mockEncode).toHaveBeenCalledWith("test-model", [{ text: "test query" }], {
+      outputTypes: ["sparse"],
+      isQuery: true,
     });
   });
 

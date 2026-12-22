@@ -511,7 +511,8 @@ def served_model(base_url: str, model: str, api_key: str | None) -> dict[str, An
     """The revision the server reports for `model`, from its model list."""
     request = urllib.request.Request(f"{base_url}/v1/models")  # noqa: S310
     if api_key:
-        request.add_header("Authorization", f"Bearer {api_key}")
+        # Unlike add_header, this keeps the token out of a request that follows a redirect.
+        request.add_unredirected_header("Authorization", f"Bearer {api_key}")
     try:
         with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
             listed = json.loads(response.read())

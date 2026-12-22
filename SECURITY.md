@@ -98,7 +98,8 @@ The chart README covers each of these in detail:
   policy needs a network plugin that enforces NetworkPolicy. Up to 0.13.0 all
   three were off by default.
 - Single sign-on (`auth`) is off by default. Combine it with
-  `gateway.auth.mode=none`; callers inside the cluster then need no token.
+  `gateway.auth.mode=none`. Callers inside the cluster then need no token, not
+  even to create, change or delete pools.
 
 ### Telemetry
 

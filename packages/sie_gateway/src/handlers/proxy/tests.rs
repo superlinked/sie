@@ -1907,6 +1907,112 @@ async fn request_body_error_compat_handlers_preserve_envelopes() {
     }
 }
 
+async fn truncation_gateway() -> TestGateway {
+    let gateway = TestGateway::new(&[crate::handlers::test_support::LOCAL_ENCODE_MODEL]).await;
+    gateway
+        .add_verified_worker("local-1", LOCAL_LANE, &["acme/local"])
+        .await;
+    gateway
+}
+
+#[tokio::test]
+async fn native_encode_passes_through_the_truncated_item_flag() {
+    let gateway = truncation_gateway().await;
+    gateway.dispatcher.return_encode_items(vec![
+        json!({"dense": [0.5, 0.25]}),
+        json!({"dense": [0.5, 0.25], "truncated": true}),
+    ]);
+    let response = proxy_encode(
+        State(Arc::clone(&gateway.state)),
+        json_request(
+            "/v1/encode/acme/local",
+            json!({"items": [{"text": "short"}, {"text": "long"}]}),
+        ),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(body["items"][0].get("truncated").is_none());
+    assert_eq!(body["items"][1]["truncated"], true);
+
+    let mut request = json_request(
+        "/v1/encode/acme/local",
+        json!({"items": [{"text": "short"}, {"text": "long"}]}),
+    );
+    request.headers_mut().insert(
+        axum::http::header::ACCEPT,
+        HeaderValue::from_static("application/msgpack"),
+    );
+    let response = proxy_encode(State(Arc::clone(&gateway.state)), request)
+        .await
+        .into_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    let body: Value = rmp_serde::from_slice(&bytes).unwrap();
+    assert!(body["items"][0].get("truncated").is_none());
+    assert_eq!(body["items"][1]["truncated"], true);
+}
+
+#[tokio::test]
+async fn embeddings_report_a_truncated_input_in_a_header_only() {
+    let gateway = truncation_gateway().await;
+    gateway.dispatcher.return_encode_items(vec![
+        json!({"dense": [0.5, 0.25]}),
+        json!({"dense": [0.5, 0.25], "truncated": true}),
+    ]);
+    let response = proxy_openai_embeddings(
+        State(Arc::clone(&gateway.state)),
+        json_request(
+            "/v1/embeddings",
+            json!({"model": "acme/local", "input": ["short", "long"]}),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get("x-sie-input-truncated").unwrap(),
+        "true"
+    );
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    for item in body["data"].as_array().unwrap() {
+        let mut keys: Vec<_> = item.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["embedding", "index", "object"]);
+    }
+}
+
+#[tokio::test]
+async fn embeddings_without_truncation_carry_no_truncation_header() {
+    let gateway = truncation_gateway().await;
+    let response = proxy_openai_embeddings(
+        State(Arc::clone(&gateway.state)),
+        json_request(
+            "/v1/embeddings",
+            json!({"model": "acme/local", "input": ["short", "also short"]}),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers().get("x-sie-input-truncated").is_none());
+}
+
+#[test]
+fn encode_items_report_truncation_only_for_a_true_flag() {
+    assert!(!encode_items_report_truncation(&[]));
+    assert!(!encode_items_report_truncation(&[json!({"dense": [1.0]})]));
+    assert!(!encode_items_report_truncation(&[
+        json!({"truncated": false}),
+        json!({"truncated": "true"}),
+    ]));
+    assert!(encode_items_report_truncation(&[
+        json!({}),
+        json!({"truncated": true}),
+    ]));
+}
+
 #[tokio::test]
 async fn request_body_error_native_handlers_reject_before_dispatch() {
     let pool_manager = Arc::new(PoolManager::new(vec!["l4".to_string()]));

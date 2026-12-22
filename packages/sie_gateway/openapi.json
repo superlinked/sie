@@ -2180,6 +2180,13 @@
                 "$ref": "#/components/schemas/SparseVector"
               }
             ]
+          },
+          "truncated": {
+            "description": "Present and `true` only when the item's text was longer than the\nmodel's input window and was cut to fit before encoding. Absent\notherwise. A missing field does not prove that the input fit: some\nbackends never set it, such as the Candle worker and embeddings served\nthrough SGLang. A cut made only because of a shorter query limit, a\nlower per-request limit, or an added prefix, template or instruction\nis not reported either.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -7938,6 +7945,12 @@
                 "description": "Worker-origin SHA-256 identity of the immutable release and realized serving resources, when available on buffered responses. SSE carries optional execution evidence in the successful terminal event instead of headers.",
                 "schema": {
                   "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                }
+              },
+              "X-SIE-Input-Truncated": {
+                "description": "Present with the value `true` only when at least one input was longer than the model's input window and was cut to fit before encoding. A missing header does not prove that every input fit: some backends never report it, such as the Candle worker and embeddings served through SGLang. A cut made only because of a shorter query limit, a lower per-request limit, or an added prefix, template or instruction is not reported either.",
+                "schema": {
                   "type": "string"
                 }
               },

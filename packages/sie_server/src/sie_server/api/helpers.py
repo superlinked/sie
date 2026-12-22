@@ -109,6 +109,11 @@ SDK_VERSION_HEADER = "X-SIE-SDK-Version"
 # Remote-serving disclosure
 SERVED_BY_HEADER = "X-SIE-Served-By"
 UPSTREAM_HEADER = "X-SIE-Upstream"
+# Set to ``true`` on an OpenAI-compatible embeddings response when at least one
+# input was longer than the model's input window and was cut to fit. The
+# OpenAI body has no place for it; the native encode route reports the same
+# fact per item as ``truncated: true``.
+INPUT_TRUNCATED_HEADER = "X-SIE-Input-Truncated"
 
 
 def queue_full_exception(error: QueueFullError) -> HTTPException:
@@ -536,26 +541,6 @@ class ModelStateChecker:
                     "message": e.describe(request_options) if isinstance(e, LoraLoadFailedError) else str(e),
                 },
             ) from e
-
-    async def validate_ready(self, device: str) -> None:
-        """Run all state checks to ensure model is ready for inference.
-
-        Checks in order: exists, not unloading, not failed, not loading,
-        ensure loaded. ``check_not_failed`` runs before ``check_not_loading``
-        so a recorded terminal failure short-circuits the SDK's retry
-        loop even if a stale ``_loading`` flag races with it.
-
-        Args:
-            device: Device to load model on if needed.
-
-        Raises:
-            HTTPException: Various status codes based on model state.
-        """
-        self.check_exists()
-        self.check_not_unloading()
-        self.check_not_failed()
-        self.check_not_loading()
-        await self.ensure_loaded(device)
 
 
 class InferenceErrorHandler:

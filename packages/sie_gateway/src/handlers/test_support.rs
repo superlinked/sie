@@ -183,6 +183,7 @@ pub(crate) struct RecordingDispatcher {
     extract_item_failures: Mutex<Vec<(u32, &'static str, &'static str)>>,
     extract_undecodable: Mutex<Option<u32>>,
     extract_results: Mutex<Option<Vec<serde_json::Value>>>,
+    encode_items: Mutex<Option<Vec<serde_json::Value>>>,
     encode_item_failures: Mutex<Vec<(u32, &'static str, &'static str)>>,
     units: Mutex<Option<UnitCounts>>,
     stream_error: AtomicBool,
@@ -420,6 +421,12 @@ impl RecordingDispatcher {
             .lock()
             .unwrap()
             .push((index, code, message));
+    }
+
+    /// Answer encode work with these per-item result payloads, by item index,
+    /// instead of the default dense vector.
+    pub(crate) fn return_encode_items(&self, items: Vec<serde_json::Value>) {
+        *self.encode_items.lock().unwrap() = Some(items);
     }
 
     /// Fail the encode item at `index`. The other items succeed.
@@ -763,6 +770,7 @@ impl WorkDispatcher for RecordingDispatcher {
                 )
                 .collect()
         } else {
+            let encode_items = self.encode_items.lock().unwrap().clone();
             let item_failures = self.encode_item_failures.lock().unwrap().clone();
             (0..items.len() as u32)
                 .map(
@@ -771,7 +779,11 @@ impl WorkDispatcher for RecordingDispatcher {
                             failed_result(&request_id, index, code, message)
                         }
                         None => {
-                            successful_result(&request_id, index, json!({"dense": [0.5, 0.25]}))
+                            let payload = encode_items
+                                .as_ref()
+                                .and_then(|payloads| payloads.get(index as usize).cloned())
+                                .unwrap_or_else(|| json!({"dense": [0.5, 0.25]}));
+                            successful_result(&request_id, index, payload)
                         }
                     },
                 )

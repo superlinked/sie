@@ -53,10 +53,10 @@ created here, which replaces a Serverless key in this terminal:
 
 ```sh
 export SIE_API_KEY=$(openssl rand -hex 24)
-if docker run -d --name sie-default -p 8080:8080 -e SIE_AUTH_TOKEN=$SIE_API_KEY \
+if SIE_AUTH_TOKEN=$SIE_API_KEY docker run -d --name sie-default -p 8080:8080 -e SIE_AUTH_TOKEN \
     -v sie-hf-cache:/app/.cache/huggingface \
     ghcr.io/superlinked/sie-server:latest-cpu-default &&
-  docker run -d --name sie-transformers5 -p 8081:8080 -e SIE_AUTH_TOKEN=$SIE_API_KEY \
+  SIE_AUTH_TOKEN=$SIE_API_KEY docker run -d --name sie-transformers5 -p 8081:8080 -e SIE_AUTH_TOKEN \
     -v sie-hf-cache:/app/.cache/huggingface \
     ghcr.io/superlinked/sie-server:latest-cpu-transformers5; then
   # Wait up to five minutes for both servers; stop early if a container exits.

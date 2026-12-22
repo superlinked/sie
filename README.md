@@ -82,28 +82,30 @@ pip install "sie-server[local]" && sie-server serve
 export SIE_BASE_URL=http://localhost:8080 SIE_API_KEY=$(openssl rand -hex 24)
 
 # Linux, NVIDIA GPU
-docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN=$SIE_API_KEY \
+SIE_AUTH_TOKEN=$SIE_API_KEY docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cuda12-default
 
 # Linux, NVIDIA GPU: Transformers 5 models (`:transformers` OCR profiles, GLiNER2.5-Decide, and TopK-Embed-V1)
-docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN=$SIE_API_KEY \
+SIE_AUTH_TOKEN=$SIE_API_KEY docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cuda12-transformers5
 
 # Linux, NVIDIA GPU — SGLang vision OCR (default profiles of LightOnOCR-3, LightOnOCR-2, GLM-OCR, PaddleOCR-VL)
-docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN=$SIE_API_KEY \
+SIE_AUTH_TOKEN=$SIE_API_KEY docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cuda12-sglang-vision-extract
 
 # Linux, CPU
-docker run -p 8080:8080 -e SIE_AUTH_TOKEN=$SIE_API_KEY \
+SIE_AUTH_TOKEN=$SIE_API_KEY docker run -p 8080:8080 -e SIE_AUTH_TOKEN \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cpu-default
 ```
 
 A native server listens on this machine only and needs no token. From 0.14.0, an image started without
 `SIE_AUTH_TOKEN` generates a token; read it with `docker exec <container> cat /app/.cache/sie/auth-token`.
+`-e SIE_AUTH_TOKEN` without a value passes the variable from the environment, which keeps the token off the
+`docker` command line.
 
 Docker images are bundle-specific so dependency-incompatible model families stay isolated. Use the
 `sglang-vision-extract` image for LightOnOCR-3, LightOnOCR-2, GLM-OCR, and PaddleOCR-VL, or the `transformers5` image for
@@ -248,7 +250,7 @@ Text generation runs on the GPU generation image; stop the first server, then st
 
 ```bash
 # Linux, NVIDIA GPU (for generation on Apple Silicon via MLX, see the docs below)
-docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN=$SIE_API_KEY \
+SIE_AUTH_TOKEN=$SIE_API_KEY docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cuda12-sglang
 ```

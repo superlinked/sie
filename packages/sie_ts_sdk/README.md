@@ -69,6 +69,13 @@ const results = await client.encode("BAAI/bge-m3", [
 ]);
 ```
 
+A result carries `truncated: true` when its text was longer than the model's
+input window and was cut to fit. A missing field does not prove that the input
+fit: some backends never set it, such as the Candle worker and embeddings served
+through SGLang. A cut made only because of a shorter query limit, a lower
+per-request limit, or an added prefix, template or instruction is not reported
+either.
+
 ## Scoring (reranking)
 
 ```typescript

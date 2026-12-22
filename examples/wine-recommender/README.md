@@ -83,7 +83,8 @@ echo $SIE_API_KEY   # the value for API_KEY in .env
 
 Then start SIE in the same terminal, with one of these:
 
-- Docker: add `-e SIE_AUTH_TOKEN=$SIE_API_KEY` to the quickstart's `docker run`.
+- Docker: run `export SIE_AUTH_TOKEN=$SIE_API_KEY`, then add `-e SIE_AUTH_TOKEN` to the
+  quickstart's `docker run`.
 - Native: `SIE_AUTH_TOKEN=$SIE_API_KEY sie-server serve --host 0.0.0.0`. Without
   `--host`, the server listens on `127.0.0.1` and the backend cannot use it.
 

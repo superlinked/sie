@@ -4,12 +4,12 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.9"
   },
   "scripts": {
-    "start": "docker compose up -d && tsx web/server.ts",
-    "ui": "tsx web/server.ts",
-    "index": "tsx src/index-build.ts",
+    "start": "docker compose up -d && tsx --env-file-if-exists=.env web/server.ts",
+    "ui": "tsx --env-file-if-exists=.env web/server.ts",
+    "index": "tsx --env-file-if-exists=.env src/index-build.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
