@@ -87,6 +87,8 @@ class EncodeResult(TypedDict, total=False):
         multivector: Multi-vector embedding.
         truncated: Present and ``True`` only when the item's text was longer
             than the model's input window and was cut to fit before encoding.
+            A missing key does not prove that the input fit: some backends
+            never set it.
     """
 
     id: str

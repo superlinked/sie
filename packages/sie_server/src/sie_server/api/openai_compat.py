@@ -336,7 +336,9 @@ def _build_embeddings_response(
                 INPUT_TRUNCATED_HEADER: {
                     "description": (
                         "Present with the value ``true`` only when at least one input was longer than "
-                        "the model's input window and was cut to fit before encoding."
+                        "the model's input window and was cut to fit before encoding. A missing header does not "
+                        "prove that every input fit: some backends never report it, such as the Candle "
+                        "worker and embeddings served through SGLang."
                     ),
                     "schema": {"type": "string", "enum": ["true"]},
                 }

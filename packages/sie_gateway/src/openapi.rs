@@ -3884,7 +3884,9 @@ pub struct EncodeResult {
     pub multivector: Option<MultiVector>,
     /// Present and `true` only when the item's text was longer than the
     /// model's input window and was cut to fit before encoding. Absent
-    /// otherwise, including when the serving backend cannot report it.
+    /// otherwise. A missing field does not prove that the input fit: some
+    /// backends never set it, such as the Candle worker and embeddings served
+    /// through SGLang.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncated: Option<bool>,
 }

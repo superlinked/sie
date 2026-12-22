@@ -308,7 +308,9 @@ class EncodeResult(TypedDict, total=False):
             distinct from the response body's timing breakdown.
         truncated: Present and ``True`` only when the item's text was longer
             than the model's input window and was cut to fit before encoding.
-            Absent otherwise, including from servers that cannot report it.
+            Absent otherwise. A missing key does not prove that the input fit:
+            some backends never set it, such as the Candle worker and
+            embeddings served through SGLang.
     """
 
     model: str

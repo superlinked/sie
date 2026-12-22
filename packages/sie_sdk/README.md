@@ -417,6 +417,13 @@ Direct Python servers can emit the worker-named headers for their own stage
 timings without publish/wait headers. Those values are preserved too; header
 presence alone does not identify the serving path.
 
+## Truncated encode inputs
+
+An `encode()` result carries `truncated: True` when its text was longer than the
+model's input window and was cut to fit. A missing key does not prove that the
+input fit: some backends never set it, such as the Candle worker and embeddings
+served through SGLang.
+
 ## Encode trace correlation
 
 Both Python clients accept an optional `traceparent` keyword on `encode()`:
