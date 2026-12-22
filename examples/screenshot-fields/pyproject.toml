@@ -9,7 +9,7 @@ dependencies = ["sie-sdk==0.10.1", "jsonschema==4.25.1"]
 package = false
 
 [dependency-groups]
-dev = ["pytest==9.0.2", "ruff==0.14.14"]
+dev = ["pytest==9.0.3", "ruff==0.14.14"]
 
 [tool.ruff]
 line-length = 120
