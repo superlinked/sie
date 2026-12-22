@@ -153,9 +153,13 @@ impl SentLog {
                 state.prune();
                 state.disconnected_at = None;
                 state.reconnected_at = Some(Instant::now());
-                for sent in std::mem::take(&mut state.recent).sent {
+                // Keep the recent results: send_rounds() reads state.repeated and clears it when it finishes.
+                // Moving them out here lets a reconnect at the end of the last round erase the results the
+                // connected event just added, so that round's copies are lost (#1194 follow-up).
+                for sent in state.recent.sent.drain(..) {
                     state.repeated.push(sent);
                 }
+                state.recent.bytes = 0;
                 self.reconnected.notify_one();
             }
             _ => {}
