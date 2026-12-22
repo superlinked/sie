@@ -52,13 +52,16 @@ interface and required no token.
   ports listen on this machine only.
 - A loopback server without a token answers any program on this machine. It
   refuses a request whose `Host` or `Origin` does not name this machine, so a
-  web page on another site cannot use it, directly or through DNS rebinding.
+  web page on another site cannot run inference on it or read its answers,
+  directly or through DNS rebinding.
   `SIE_ALLOWED_HOSTS` adds names to that check. `SIE_AUTH_MODE=token` requires a
   token there too.
 - `SIE_AUTH_MODE=none` turns authentication off. Anyone who can reach the port
   can then run inference, read `/ws/status`, and make the server load catalog
   models, which costs compute, disk and network. Do not use it on a network you
-  do not control, unless an authenticating proxy is the only way in.
+  do not control, unless an authenticating proxy is the only way in. In a
+  container it also leaves out the `Host` and `Origin` check, so a web page open
+  on the same machine can use a port published on `127.0.0.1`.
 
 ### Gateway
 

@@ -70,7 +70,11 @@ existing model.
 - Leave `SIE_IDLE_EVICT_S` unset on `v1`'s workers, or longer than the window
   in which you may roll back, so an idle `v1` stays loaded.
 
-The examples use these variables:
+From 0.14.0 the gateway and the workers require a token by default. The chart README
+shows how to read the [gateway token](../deploy/helm/sie-cluster/README.md#gateway-token)
+and the [worker token](../deploy/helm/sie-cluster/README.md#worker-token). Export them
+first, as `SIE_API_KEY` and `WORKER_TOKEN`; the Python examples read them too. Then set
+the variables that the examples use:
 
 ```bash
 CONFIG_URL=http://sie-config:8080   # sie-config, for example through kubectl port-forward
@@ -80,11 +84,6 @@ CLIENT="Authorization: Bearer $SIE_API_KEY"      # a gateway client token
 WORKER_URL=http://localhost:8081    # one worker: kubectl port-forward pod/<worker pod> 8081:8080
 WORKER="Authorization: Bearer $WORKER_TOKEN"     # the worker token
 ```
-
-From 0.14.0 the gateway and the workers require a token by default. The chart README
-shows how to read the [gateway token](../deploy/helm/sie-cluster/README.md#gateway-token)
-and the [worker token](../deploy/helm/sie-cluster/README.md#worker-token). Export them as
-`SIE_API_KEY` and `WORKER_TOKEN`, which the Python examples read too.
 
 Some steps ask one worker directly. Forward a port to each worker's pod in turn.
 These requests need the worker token, not the gateway token.

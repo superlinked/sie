@@ -91,7 +91,7 @@ class SIEClient:
 
     def __init__(self, base_url: str, api_key: str = ""):
         self.base_url = base_url.rstrip("/")
-        self.auth_headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        self.api_key = api_key
 
     def _post(self, path: str, body: dict, timeout: int = 120, load_wait_s: float = 600) -> dict:
         data = json.dumps(body).encode()
@@ -101,9 +101,11 @@ class SIEClient:
             headers={
                 "Content-Type": "application/json",
                 "Accept": "application/json",
-                **self.auth_headers,
             },
         )
+        if self.api_key:
+            # Unredirected, so that a redirect never carries the token to another server.
+            req.add_unredirected_header("Authorization", f"Bearer {self.api_key}")
         deadline = time.monotonic() + load_wait_s
         while True:
             try:

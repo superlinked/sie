@@ -344,13 +344,14 @@ it. Copy the token that the chart generated in the Secret
 `<release fullname>-gateway-token` (for example `sie-gateway-token`):
 
 ```bash
-kubectl -n sie create secret generic sie-mcp-cluster-api-key \
-  --from-literal=api-key="$(kubectl -n sie get secret sie-gateway-token \
-    -o jsonpath='{.data.SIE_AUTH_TOKEN}' | base64 -d)"
+TOKEN=$(kubectl -n sie get secret sie-gateway-token \
+  -o jsonpath='{.data.SIE_AUTH_TOKEN}' | base64 -d)
+[ -n "$TOKEN" ] && kubectl -n sie create secret generic sie-mcp-cluster-api-key \
+  --from-literal=api-key="$TOKEN"
 ```
 
-A release installed with chart 0.13.0 or earlier has no such Secret, and this command
-would store an empty key. Upgrade it first, as the chart README describes under
+A release installed with chart 0.13.0 or earlier has no such Secret, so these commands
+create nothing. Upgrade it first, as the chart README describes under
 [Upgrading from 0.13.0 or earlier](https://github.com/superlinked/sie/blob/main/deploy/helm/sie-cluster/README.md#upgrading-from-0130-or-earlier).
 
 If you set `gateway.auth.tokenSecretName`, use one token from that Secret instead.

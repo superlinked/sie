@@ -14,8 +14,9 @@ services:
       - "8080"
       - --preload
       - naver-clova-ix/donut-base-finetuned-cord-v2,naver-clova-ix/donut-base-finetuned-docvqa,urchade/gliner_multi-v2.1,PaddlePaddle/PaddleOCR-VL-1.5:transformers
-    # No token: any program on this machine can use the server. The port is
-    # published on loopback only, so other machines cannot.
+    # No token: any program on this machine can use the server, and so can a web
+    # page open in its browser. The port is published on loopback only, so other
+    # machines cannot.
     environment:
       SIE_AUTH_MODE: none
     ports:

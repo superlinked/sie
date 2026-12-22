@@ -28,6 +28,8 @@ import os
 
 from crewai import Crew, Agent, Task
 
+base_url = os.environ.get("SIE_BASE_URL", "http://localhost:8080")
+
 crew = Crew(
     agents=[...],
     tasks=[...],
@@ -36,7 +38,7 @@ crew = Crew(
         "provider": "openai",
         "config": {
             "model": "BAAI/bge-m3",
-            "api_base": "http://localhost:8080/v1",
+            "api_base": f"{base_url}/v1",
             # The OpenAI client needs a value even when the server requires no token.
             "api_key": os.environ.get("SIE_API_KEY", "not-needed"),
         }
@@ -49,10 +51,12 @@ crew = Crew(
 Use `SIERerankerTool` to rerank documents in agent workflows:
 
 ```python
+import os
+
 from sie_crewai import SIERerankerTool
 
 reranker = SIERerankerTool(
-    base_url="http://localhost:8080",
+    base_url=os.environ.get("SIE_BASE_URL", "http://localhost:8080"),
     model="jinaai/jina-reranker-v2-base-multilingual",
 )
 
@@ -68,10 +72,12 @@ agent = Agent(
 Use `SIEExtractorTool` to extract entities from text:
 
 ```python
+import os
+
 from sie_crewai import SIEExtractorTool
 
 extractor = SIEExtractorTool(
-    base_url="http://localhost:8080",
+    base_url=os.environ.get("SIE_BASE_URL", "http://localhost:8080"),
     model="urchade/gliner_multi-v2.1",
     labels=["person", "organization", "location"],
 )

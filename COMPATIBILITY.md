@@ -401,6 +401,13 @@ helm upgrade sie-cluster oci://ghcr.io/superlinked/charts/sie-cluster \
   --namespace sie -f values.yaml
 ```
 
+If your gateway already requires tokens, leave out `gateway.auth.mode=none` in the
+first step. It would turn authentication off, and the render refuses it together
+with `gateway.auth.tokenSecretName`.
+
+With `gateway.healthMode=ws`, always use the two steps. In one step, some requests
+get `503` until the gateway rollout ends.
+
 `--reuse-values` keeps the old defaults. The render fails when `mcpEdge` or
 `placementApplier` is enabled without a gateway token, when `extraEnv` sets an
 auth variable that the chart now owns, and when the oauth2-proxy edge is
