@@ -292,12 +292,12 @@ def helm_components() -> list[Component]:
 def is_expression(tokens: list[str]) -> bool:
     """Whether identifiers and operators alternate and the parentheses match."""
     depth, expect_name = 0, True
-    for token in tokens:
-        if token == "(" and expect_name:
+    for item in tokens:
+        if item == "(" and expect_name:
             depth += 1
-        elif token == ")" and not expect_name and depth:
+        elif item == ")" and not expect_name and depth:
             depth -= 1
-        elif token not in {"(", ")"} and (token in {"AND", "OR", "WITH"}) is not expect_name:
+        elif item not in {"(", ")"} and (item in {"AND", "OR", "WITH"}) is not expect_name:
             expect_name = not expect_name
         else:
             return False
