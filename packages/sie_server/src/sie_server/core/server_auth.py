@@ -3,11 +3,11 @@
 One vocabulary with the gateway: ``SIE_AUTH_MODE`` selects the mode,
 ``SIE_AUTH_TOKENS`` (or ``SIE_AUTH_TOKEN``) holds comma-separated tokens, and a
 request presents one in ``Authorization: Bearer`` or ``x-api-key``, with
-``Authorization`` taking precedence when both carry a token. Repeated headers
-are read differently until 0.13.0: the gateway reads only the first
-``Authorization`` value and uses ``x-api-key`` when that value is empty or
-blank, while this server reads every value, skips empty ones and refuses values that
-carry different tokens.
+``Authorization`` taking precedence when both carry a token. Both refuse a
+repeated header whose values carry different tokens. They differ when the first
+``Authorization`` value is empty: this server skips empty values, while the
+gateway uses ``x-api-key``, or refuses the request when a later value carries a
+token.
 """
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ import errno
 import functools
 import hmac
 import ipaddress
-import logging
 import os
 import re
 import secrets
@@ -40,11 +39,10 @@ from sie_server.core.data_dir import (
     resolve_data_dir,
 )
 
-logger = logging.getLogger(__name__)
-
 AUTH_MODE_ENV = "SIE_AUTH_MODE"
 AUTH_TOKENS_ENV = "SIE_AUTH_TOKENS"
 AUTH_TOKEN_ENV = "SIE_AUTH_TOKEN"  # noqa: S105 - an environment variable name
+ALLOWED_HOSTS_ENV = "SIE_ALLOWED_HOSTS"
 TOKEN_FILE_NAME = "auth-token"  # noqa: S105 - a file name
 
 EXEMPT_PATHS = frozenset({"/healthz", "/livez", "/readyz"})
@@ -65,9 +63,8 @@ _ACL_TYPE_EXTENDED = 0x100
 _ACL_FIRST_ENTRY = 0
 _ACL_NEXT_ENTRY = -1
 _ACL_EXTENDED_DENY = 2
-_HOST_CHECK_RELEASE = "0.13.0"
-_MAX_WARNED_HOSTS = 64
-_MAX_LOGGED_HOST_CHARS = 100
+_HOST_NAME = re.compile(r"[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*")
+_ORIGIN_SCHEME = re.compile(r"[a-z][a-z0-9+.-]*")
 _LINK_SCAN_ATTEMPTS = 3
 
 
@@ -118,7 +115,8 @@ def resolve_auth_mode(
     ``SIE_AUTH_MODE=none`` says otherwise, and that combination is refused.
     A token variable that is present but holds no token is refused too, unless
     the mode is ``none``, because it reads as an attempt to set a token.
-    ``auto`` also turns auth on for a bind that other machines can reach.
+    An unset mode behaves as ``auto``: it turns auth on for a bind that other
+    machines can reach, so only ``SIE_AUTH_MODE=none`` serves them openly.
     """
     if requested is not None and requested not in _KNOWN_MODES:
         raise AuthConfigError(f"{AUTH_MODE_ENV} must be one of none, token, static or auto (lowercase).")
@@ -138,9 +136,7 @@ def resolve_auth_mode(
         return "none"
     if has_tokens:
         return "token"
-    if requested == "auto" and exposed:
-        return "token"
-    return "none"
+    return "token" if exposed else "none"
 
 
 def is_loopback_host(host: str) -> bool:
@@ -159,29 +155,66 @@ def loopback_host_allowlist(bind_host: str) -> frozenset[str]:
     candidate = bind_host.strip().lower().strip("[]")
     if not candidate:
         return LOOPBACK_HOST_NAMES
-    return LOOPBACK_HOST_NAMES | {f"[{candidate}]" if ":" in candidate else candidate}
+    return LOOPBACK_HOST_NAMES | {_ipv6_host(candidate) or candidate}
+
+
+def allowed_hosts(env: Mapping[str, str]) -> frozenset[str]:
+    """The names in ``SIE_ALLOWED_HOSTS``, in the form a Host header carries them, without a port."""
+    return frozenset(_allowed_host(part) for part in env.get(ALLOWED_HOSTS_ENV, "").split(",") if part.strip())
+
+
+def _allowed_host(value: str) -> str:
+    name = value.strip().lower()
+    host = _ipv6_host(name.removeprefix("[").removesuffix("]"))
+    if host is None and _HOST_NAME.fullmatch(name):
+        host = name
+    if host is None:
+        raise AuthConfigError(
+            f"{ALLOWED_HOSTS_ENV} must be comma-separated host names or addresses without a scheme, port, path "
+            f"or wildcard, for example sie.internal,host.docker.internal; got {value.strip()!r}."
+        )
+    return host
+
+
+def _ipv6_host(address: str) -> str | None:
+    """An IPv6 address in brackets and in its one canonical spelling; ``None`` for anything else."""
+    try:
+        return f"[{ipaddress.IPv6Address(address)}]"
+    except ValueError:
+        return None
 
 
 def request_host(headers: Iterable[tuple[bytes, bytes]]) -> str | None:
-    """The request's Host without its port, lowercased; ``None`` when absent or malformed."""
-    for name, value in headers:
-        if name != b"host":
-            continue
-        raw = value.decode("latin-1").strip().lower()
-        if raw.startswith("["):
-            host, bracket, rest = raw.partition("]")
-            host += bracket
-        else:
-            host, _, port = raw.partition(":")
-            rest = f":{port}" if port else ""
-        if not _bracket_ok(host) or (rest and not (rest.startswith(":") and rest[1:].isdigit())):
-            return None
-        return host
-    return None
+    """The request's Host without its port, lowercased; ``None`` when absent, repeated or malformed."""
+    values = [value for name, value in headers if name == b"host"]
+    if len(values) != 1:
+        return None
+    return _host_without_port(values[0].decode("latin-1").strip().lower())
 
 
-def _bracket_ok(host: str) -> bool:
-    return bool(host) and (not host.startswith("[") or host.endswith("]"))
+def request_origin_hosts(headers: Iterable[tuple[bytes, bytes]]) -> list[str | None]:
+    """The host of every ``Origin`` value; ``None`` for one that names no host, such as ``null``."""
+    return [_origin_host(value.decode("latin-1").strip().lower()) for name, value in headers if name == b"origin"]
+
+
+def _origin_host(origin: str) -> str | None:
+    scheme, separator, authority = origin.partition("://")
+    if not separator or not _ORIGIN_SCHEME.fullmatch(scheme):
+        return None
+    return _host_without_port(authority)
+
+
+def _host_without_port(raw: str) -> str | None:
+    host: str | None
+    if raw.startswith("["):
+        address, bracket, rest = raw[1:].partition("]")
+        host = _ipv6_host(address) if bracket else None
+    else:
+        host, _, port = raw.partition(":")
+        rest = f":{port}" if port else ""
+    if not host or (rest and not (rest.startswith(":") and rest[1:].isdigit())):
+        return None
+    return host
 
 
 def token_path(directory: Path) -> Path:
@@ -474,48 +507,39 @@ def _describe_hosts(allowed: frozenset[str]) -> str:
 
 
 class LoopbackHostMiddleware:
-    """Watch for Host headers that do not name this machine, which is what a DNS-rebinding page sends.
+    """Refuse requests that a web page on another site can send to a loopback server without authentication.
 
-    Until 0.13.0 such a request is answered, and a warning is logged once per
-    Host. With ``enforce`` it is refused with 400.
+    A page that rebinds its own domain to this machine sends another ``Host``,
+    and a page that calls this server directly sends its own ``Origin``. Both
+    get 400.
     """
 
-    def __init__(self, app: ASGIApp, allowed_hosts: Iterable[str], *, enforce: bool = False) -> None:
+    def __init__(self, app: ASGIApp, allowed_hosts: Iterable[str]) -> None:
         self.app = app
         self._allowed = frozenset(allowed_hosts)
-        self._enforce = enforce
         self._hosts = _describe_hosts(self._allowed)
-        self._warned: set[str | None] = set()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] not in ("http", "websocket"):
             await self.app(scope, receive, send)
             return
-        host = request_host(scope["headers"])
-        if host in self._allowed:
+        subject = self._refused(scope["headers"])
+        if subject is None:
             await self.app(scope, receive, send)
             return
-        if self._enforce:
-            message = f"This server listens on loopback and answers only requests addressed to {self._hosts}."
-            await _reject(scope, receive, send, _Rejection(400, "INVALID_INPUT", message))
-            return
-        self._warn(host)
-        await self.app(scope, receive, send)
-
-    def _warn(self, host: str | None) -> None:
-        key = None if host is None else host[:_MAX_LOGGED_HOST_CHARS]
-        if key in self._warned or len(self._warned) >= _MAX_WARNED_HOSTS:
-            return
-        self._warned.add(key)
-        shown = "(none)" if key is None else repr(key)
-        logger.warning(
-            "A request with Host %s reached this loopback server, which has authentication off. From %s "
-            "sie-server refuses such requests with 400, because a web page can send them through DNS "
-            "rebinding. Address the server as %s, or turn on token authentication.",
-            shown,
-            _HOST_CHECK_RELEASE,
-            self._hosts,
+        message = (
+            f"This server listens on loopback without authentication and answers only requests {subject} "
+            f"{self._hosts}. Name another host in {ALLOWED_HOSTS_ENV}, or turn on token authentication."
         )
+        await _reject(scope, receive, send, _Rejection(400, "INVALID_INPUT", message))
+
+    def _refused(self, headers: Iterable[tuple[bytes, bytes]]) -> str | None:
+        headers = list(headers)
+        if request_host(headers) not in self._allowed:
+            return "addressed to"
+        if any(host not in self._allowed for host in request_origin_hosts(headers)):
+            return "from pages on"
+        return None
 
 
 @dataclass(frozen=True)

@@ -39,6 +39,7 @@ def started(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
         "SIE_AUTH_TOKEN",
         "SIE_AUTH_TOKENS",
         "SIE_SERVER_HOST",
+        "SIE_ALLOWED_HOSTS",
         "XDG_DATA_HOME",
         "SIE_UPSTREAMS_FILE",
         "SIE_REMOTE_SERVING",
@@ -76,11 +77,13 @@ def test_the_environment_restores_a_bind_on_every_interface(
     started: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("SIE_SERVER_HOST", EXPOSED_HOST)
+    monkeypatch.setenv("SIE_AUTH_MODE", "none")
 
     result = serve()
 
     assert result.exit_code == 0, result.output
     assert started["host"] == EXPOSED_HOST
+    assert resolved_mode(started) == "none"
     assert "Notice" not in result.output
 
 
@@ -103,16 +106,19 @@ def test_bind_address_from_the_environment(started: dict[str, Any], monkeypatch:
     assert "WARNING" not in result.output
 
 
-def test_an_explicit_exposed_bind_skips_the_default_notice(started: dict[str, Any]) -> None:
-    result = serve("--host", "0.0.0.0")  # noqa: S104
+def test_an_exposed_bind_requires_a_token_by_default(started: dict[str, Any], tmp_path: Path) -> None:
+    result = serve("--host", EXPOSED_HOST)
 
     assert result.exit_code == 0, result.output
-    assert "WARNING: sie-server listens on 0.0.0.0:8080 without authentication." in result.output
+    assert resolved_mode(started) == "token"
+    assert token_path(tmp_path / "data").exists()
+    assert "To serve without a token, set SIE_AUTH_MODE=none." in result.output
     assert "Notice" not in result.output
+    assert "Warning" not in result.output
 
 
-def test_explicitly_open_server_warns_without_the_deprecation(
-    started: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+def test_an_explicitly_open_server_warns(
+    started: dict[str, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("SIE_AUTH_MODE", "none")
 
@@ -121,7 +127,7 @@ def test_explicitly_open_server_warns_without_the_deprecation(
     assert result.exit_code == 0, result.output
     assert resolved_mode(started) == "none"
     assert "authentication is off (SIE_AUTH_MODE=none)" in result.output
-    assert "From 0.14.0" not in result.output
+    assert not token_path(tmp_path / "data").exists()
 
 
 def test_a_configured_token_turns_auth_on(started: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
@@ -147,7 +153,7 @@ def test_token_mode_generates_and_prints_the_token_once(
     assert resolved_mode(started) == "token"
     token = token_path(tmp_path / "data").read_text().strip()
     assert f"export SIE_API_KEY={token}" in first.output
-    assert "http://localhost:9090/v1/models" in first.output
+    assert "export SIE_BASE_URL=http://localhost:9090\n" in first.output
 
     second = serve()
 
@@ -170,6 +176,8 @@ def test_a_generated_token_is_not_printed_into_logs(
     path = token_path(data)
     assert path.read_text().strip() not in result.output
     assert f"export SIE_API_KEY=$(cat '{path}')" in result.output
+    assert f"export SIE_API_KEY=$(docker exec <container> cat '{path}')" in result.output
+    assert "export SIE_BASE_URL=http://localhost:8080\n" in result.output
     assert "set SIE_AUTH_TOKEN yourself" in result.output
 
 
@@ -212,6 +220,19 @@ def test_auto_protects_an_exposed_server(
     assert resolved_mode(started) == "token"
     assert token_path(tmp_path / "data").exists()
     assert "WARNING" not in result.output
+
+
+@pytest.mark.parametrize("value", ["http://sie.internal", "sie.internal:8080", "*.internal", "sie internal"])
+def test_an_invalid_allowed_host_stops_startup(
+    started: dict[str, Any], monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("SIE_ALLOWED_HOSTS", value)
+
+    result = serve()
+
+    assert result.exit_code == 1
+    assert "SIE_ALLOWED_HOSTS" in result.output
+    assert not started
 
 
 def test_a_token_with_auth_off_stops_startup(started: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
@@ -269,7 +290,7 @@ def test_auth_modes_are_case_sensitive_as_on_the_gateway(
 @pytest.mark.parametrize(
     ("mode", "token", "host", "required", "generated"),
     [
-        (None, None, EXPOSED_HOST, "none", False),
+        (None, None, EXPOSED_HOST, "token", True),
         ("none", None, EXPOSED_HOST, "none", False),
         (None, TOKEN, EXPOSED_HOST, "token", False),
         ("token", TOKEN, EXPOSED_HOST, "token", False),
@@ -321,7 +342,7 @@ def no_token_provisioning(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 @pytest.mark.parametrize(
     ("mode", "token", "host", "required"),
     [
-        (None, None, EXPOSED_HOST, "token"),
+        (None, None, EXPOSED_HOST, "none"),
         ("none", None, EXPOSED_HOST, "token"),
         ("token", None, "127.0.0.1", "none"),
         ("static", None, "127.0.0.1", "none"),

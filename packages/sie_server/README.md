@@ -1514,17 +1514,19 @@ as a profile an operator chooses.
 | Env var | Default | Effect |
 |--|--|--|
 | `SIE_SERVER_HOST` | `127.0.0.1` | Address `sie-server serve` binds, same as `--host`. The default accepts connections from this machine only; `0.0.0.0` listens on every interface, as the images do. Before 0.14.0 the default was `0.0.0.0`. |
-| `SIE_AUTH_MODE` | unset | `token` (alias `static`) requires a token on every route of the HTTP port except `/healthz`, `/livez` and `/readyz`, including `/ws/status`. `none` turns authentication off. `auto` requires a token when the bind address is not loopback; it is a `sie-server` value, which the gateway refuses. Unset behaves as `none`, or as `token` when a token is configured. Values are lowercase and case-sensitive, as on the gateway; any other value stops startup. |
+| `SIE_AUTH_MODE` | unset | `token` (alias `static`) requires a token on every route of the HTTP port except `/healthz`, `/livez` and `/readyz`, including `/ws/status`. `none` turns authentication off. `auto` requires a token when the bind address is not loopback; it is a `sie-server` value, which the gateway refuses. Unset behaves as `auto`, or as `token` when a token is configured, so a server that other machines can reach needs `SIE_AUTH_MODE=none` to answer without a token. Values are lowercase and case-sensitive, as on the gateway; any other value stops startup. |
 | `SIE_AUTH_TOKENS` | unset | Comma-separated accepted tokens. `SIE_AUTH_TOKEN` is read when it is unset. Setting a token with `SIE_AUTH_MODE=none` stops startup, and so does a token variable that is set but holds no token, unless `SIE_AUTH_MODE=none`. |
+| `SIE_ALLOWED_HOSTS` | unset | Comma-separated host names or addresses that a loopback server without authentication answers in addition to its own (see below). No scheme, port or wildcard; a value that is not a host name stops startup. It has no effect on other servers. |
 | `SIE_DATA_DIR` | `$XDG_DATA_HOME/sie`, else `~/.local/share/sie` | Holds the generated token (`auth-token`, mode `0600`) and the telemetry worker id. Images set `/app/.cache/sie`. |
 
 Clients send the token as `Authorization: Bearer <token>` or `x-api-key: <token>`;
 when both carry a token, `Authorization` is used and `x-api-key` is ignored, as on
 the gateway. The SDKs send `SIE_API_KEY`
-as a Bearer token. Repeated headers differ from the gateway until 0.13.0: the
-server reads every value of a repeated header, skips empty ones, and refuses
-values that carry different tokens, while the gateway reads only the first
-`Authorization` value and uses `x-api-key` when that value is empty or blank.
+as a Bearer token, to the server that `SIE_BASE_URL` names. The server and the
+gateway both refuse a repeated header whose values carry different tokens. They
+differ when the first `Authorization` value is empty or blank: the server skips
+empty values, while the gateway uses `x-api-key`, or refuses the request when a
+later value carries a token.
 
 A refused request gets `401` with `WWW-Authenticate: Bearer` and the code
 `UNAUTHORIZED`, on the server and the gateway alike. On the OpenAI-compatible
@@ -1547,7 +1549,8 @@ When token auth is on and no token is configured, the server generates one on
 first start and saves it in `SIE_DATA_DIR`. When stderr is a terminal it prints
 the token once; otherwise, as in a container without a terminal or under a
 service manager whose output is kept in logs, it prints only the file's path
-and the command that reads it. Later starts reuse the token and print only its
+and the command that reads it, which for a container is
+`docker exec <container> cat /app/.cache/sie/auth-token`. Later starts reuse the token and print only its
 path. They only read it, so a read-only directory or volume works once it holds
 the token. A container started with a terminal (`docker run -t`, Compose
 `tty: true`, or a Kubernetes container with `tty: true`) counts as a terminal,
@@ -1563,25 +1566,32 @@ accepted. To rotate a generated token, delete `auth-token` from
 containers with a volume:
 
 ```bash
-docker run -p 127.0.0.1:8080:8080 -e SIE_AUTH_MODE=token \
+docker run -p 127.0.0.1:8080:8080 \
   -v sie-data:/app/.cache/sie \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cpu-default
 ```
 
-A server that listens beyond loopback without authentication logs a warning on
-every start. From 0.13.0 such a server requires a token unless
-`SIE_AUTH_MODE=none` is set explicitly.
+A server that listens beyond loopback, as the images do, requires a token.
+`SIE_AUTH_MODE=none` turns that off, and the server then logs a warning on every
+start. Before 0.14.0 such a server answered without a token.
 
 A server bound to loopback (`127.0.0.0/8`, `::1` or `localhost`) with
-authentication off checks that the `Host` header names this machine:
-`localhost`, `127.0.0.1`, `[::1]` or the bind address, with any port. A web
-page that rebinds its own domain to `127.0.0.1` sends another `Host`. Until
-0.13.0 such a request is still answered, and the server logs a warning once for
-each such `Host`. From 0.13.0 it gets `400`. That also affects a reverse proxy
-on the same machine that passes the client's `Host` on, and a container that
-reaches the server as `host.docker.internal`: have them send one of the names
-above, or turn on token authentication.
+authentication off checks the `Host` and `Origin` headers of every request. The
+`Host` header must name `localhost`, `127.0.0.1`, `[::1]` or the bind address,
+with any port, because a web page that rebinds its own domain to `127.0.0.1`
+sends another `Host`. An `Origin` header must name one of the same hosts, with
+any scheme and port; `Origin: null` is refused. A refused request gets `400`.
+Browsers send no `Origin` with a plain `GET`, such as an image or a link, so a
+page can still cause one, but it cannot read the answer.
+That also affects a reverse proxy on the same machine that passes the client's
+`Host` on, a container that reaches the server as `host.docker.internal`, and a
+browser app served from another host: add the name to `SIE_ALLOWED_HOSTS`, or
+turn on token authentication, which replaces this check. A container started with
+`SIE_AUTH_MODE=none` listens beyond loopback, so it has no such check, even when
+its port is published on `127.0.0.1` only: a web page open on the same machine can
+then use it. Before 0.14.0 the server logged a warning for another `Host` and did
+not check `Origin`.
 
 ### Memory & OOM resilience
 

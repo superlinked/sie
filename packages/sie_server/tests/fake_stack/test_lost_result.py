@@ -112,6 +112,7 @@ def queue_stack() -> Iterator[QueueStack]:
             volumes=common_volumes,
             environment={
                 **worker_env,
+                "SIE_AUTH_MODE": "none",
                 "SIE_FAKE_MEMORY_BUDGET": "4GiB",
                 # The lost-result fault: rerank dispatches block on a latch
                 # that is never released (timeout far above the gateway's).

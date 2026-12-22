@@ -495,6 +495,7 @@ def sie_docker_server() -> Generator[str]:
             str(hf_cache): {"bind": "/app/.cache/huggingface/hub", "mode": "rw"},
         },
         "environment": {
+            "SIE_AUTH_MODE": "none",
             "HF_HOME": "/app/.cache/huggingface",
             # Propagate the deployment-env tag from the host (set to "ci" by
             # the GH workflow, "development" by `mise run serve`) into the

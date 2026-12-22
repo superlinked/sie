@@ -43,6 +43,7 @@ from sie_server.core.registry import ModelRegistry
 from sie_server.core.server_auth import (
     LoopbackHostMiddleware,
     ServerAuthMiddleware,
+    allowed_hosts,
     is_loopback_host,
     loopback_host_allowlist,
     server_tokens,
@@ -159,7 +160,10 @@ class AppFactory:
         if config.auth_mode == "token":
             app.add_middleware(ServerAuthMiddleware, tokens=server_tokens(os.environ))
         elif config.bind_host and is_loopback_host(config.bind_host):
-            app.add_middleware(LoopbackHostMiddleware, allowed_hosts=loopback_host_allowlist(config.bind_host))
+            app.add_middleware(
+                LoopbackHostMiddleware,
+                allowed_hosts=loopback_host_allowlist(config.bind_host) | allowed_hosts(os.environ),
+            )
         app.add_middleware(AnthropicErrorEnvelopeMiddleware)
         app.add_middleware(OpenAIErrorEnvelopeMiddleware)
 

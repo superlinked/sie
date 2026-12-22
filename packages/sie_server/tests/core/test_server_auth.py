@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import errno
-import logging
 import os
 import re
 import stat
@@ -29,6 +28,7 @@ from sie_server.core.server_auth import (
     LoopbackHostMiddleware,
     ServerAuthMiddleware,
     TokenFileError,
+    allowed_hosts,
     configured_tokens,
     is_loopback_host,
     load_or_create_token,
@@ -36,6 +36,7 @@ from sie_server.core.server_auth import (
     read_stored_token,
     request_credentials,
     request_host,
+    request_origin_hosts,
     resolve_auth_mode,
     server_tokens,
     token_path,
@@ -66,6 +67,7 @@ def _clean_auth_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         "SIE_AUTH_TOKENS",
         "SIE_DATA_DIR",
         "SIE_SERVER_HOST",
+        "SIE_ALLOWED_HOSTS",
         "XDG_DATA_HOME",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -79,7 +81,7 @@ class TestResolveAuthMode:
         ("requested", "has_tokens", "exposed", "expected"),
         [
             (None, False, False, "none"),
-            (None, False, True, "none"),
+            (None, False, True, "token"),
             (None, True, False, "token"),
             (None, True, True, "token"),
             ("token", False, False, "token"),
@@ -859,15 +861,66 @@ class TestHostAllowlist:
             ("[::1]:8080", "[::1]"),
             ("[::1]", "[::1]"),
             ("evil.example", "evil.example"),
+            ("[0:0:0:0:0:0:0:1]:8080", "[::1]"),
+            ("[FD00::0:1]:8080", "[fd00::1]"),
             ("[::1", None),
+            ("[localhost]", None),
+            ("[]", None),
             ("localhost:80x", None),
         ],
     )
     def test_request_host(self, host: str, expected: str | None) -> None:
         assert request_host([(b"host", host.encode())]) == expected
 
-    def test_a_missing_host_matches_nothing(self) -> None:
+    def test_a_missing_or_repeated_host_matches_nothing(self) -> None:
         assert request_host([(b"accept", b"*/*")]) is None
+        assert request_host([(b"host", b"localhost"), (b"host", b"evil.example")]) is None
+
+    @pytest.mark.parametrize(
+        ("origin", "expected"),
+        [
+            ("http://localhost:3000", "localhost"),
+            ("HTTPS://LocalHost", "localhost"),
+            ("http://[::1]:5173", "[::1]"),
+            ("http://[fd00::0:1]:5173", "[fd00::1]"),
+            ("https://evil.example", "evil.example"),
+            ("http://localhost.evil.example", "localhost.evil.example"),
+            ("chrome-extension://abcdef", "abcdef"),
+            ("null", None),
+            ("", None),
+            ("localhost", None),
+            ("http://localhost:80x", None),
+            ("http://evil.example@localhost:x", None),
+        ],
+    )
+    def test_request_origin_hosts(self, origin: str, expected: str | None) -> None:
+        assert request_origin_hosts([(b"origin", origin.encode())]) == [expected]
+
+    def test_every_origin_value_is_read(self) -> None:
+        headers = [(b"origin", b"http://localhost"), (b"origin", b"https://evil.example")]
+        assert request_origin_hosts(headers) == ["localhost", "evil.example"]
+        assert request_origin_hosts([(b"host", b"localhost")]) == []
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("", set()),
+            (" , ", set()),
+            ("SIE.internal, host.docker.internal", {"sie.internal", "host.docker.internal"}),
+            ("10.0.0.5,sie_server", {"10.0.0.5", "sie_server"}),
+            ("fd00::0:1,[FD00::2]", {"[fd00::1]", "[fd00::2]"}),
+        ],
+    )
+    def test_allowed_hosts(self, value: str, expected: set[str]) -> None:
+        assert allowed_hosts({"SIE_ALLOWED_HOSTS": value}) == expected
+
+    @pytest.mark.parametrize(
+        "value",
+        ["*", "*.internal", "http://sie.internal", "sie.internal:8080", "[fd00::1]:80", "a b", "sie.internal/", ".a"],
+    )
+    def test_an_invalid_allowed_host_is_refused(self, value: str) -> None:
+        with pytest.raises(AuthConfigError, match="SIE_ALLOWED_HOSTS"):
+            allowed_hosts({"SIE_ALLOWED_HOSTS": f"localhost,{value}"})
 
     @pytest.mark.parametrize(
         ("bind", "extra"), [("127.0.0.1", None), ("localhost", None), ("::1", None), ("127.0.0.2", "127.0.0.2")]
@@ -878,6 +931,11 @@ class TestHostAllowlist:
         if extra:
             assert extra in allowed
 
+    @pytest.mark.parametrize("bind", ["0:0:0:0:0:0:0:1", "[0::1]", "::ffff:127.0.0.1"])
+    def test_a_bind_address_matches_its_own_host_header_in_any_spelling(self, bind: str) -> None:
+        host = request_host([(b"host", f"[{bind.strip('[]')}]:8080".encode())])
+        assert host in loopback_host_allowlist(bind)
+
 
 def _loopback_client(bind_host: str, base_url: str = "http://localhost:8080", **config: object) -> TestClient:
     return TestClient(AppFactory.create_app(AppStateConfig(bind_host=bind_host, **config)), base_url=base_url)
@@ -885,140 +943,99 @@ def _loopback_client(bind_host: str, base_url: str = "http://localhost:8080", **
 
 class TestLoopbackServerApp:
     @pytest.mark.parametrize("base_url", ["http://localhost:8080", "http://127.0.0.1:8080", "http://localhost"])
-    def test_loopback_clients_are_answered_without_a_warning(
-        self, base_url: str, caplog: pytest.LogCaptureFixture
-    ) -> None:
+    def test_loopback_clients_are_answered(self, base_url: str) -> None:
         client = _loopback_client("127.0.0.1", base_url)
 
-        with caplog.at_level(logging.WARNING, logger=_AUTH_LOGGER):
-            assert client.get("/openapi.json").status_code == 200
-            assert client.get("/healthz").status_code == 200
-        assert _host_warnings(caplog) == []
+        assert client.get("/openapi.json").status_code == 200
+        assert client.get("/healthz").status_code == 200
 
-    def test_an_ipv6_loopback_host_is_answered(self, caplog: pytest.LogCaptureFixture) -> None:
-        client = _loopback_client("::1")
-
-        with caplog.at_level(logging.WARNING, logger=_AUTH_LOGGER):
-            assert client.get("/openapi.json", headers={"Host": "[::1]:8080"}).status_code == 200
-        assert _host_warnings(caplog) == []
+    @pytest.mark.parametrize("host", ["localhost", "127.0.0.1:8080", "[::1]", "127.0.0.2:8080"])
+    def test_the_loopback_names_and_the_bind_address_are_answered(self, host: str) -> None:
+        client = _loopback_client("127.0.0.2")
+        assert client.get("/openapi.json", headers={"Host": host}).status_code == 200
 
     @pytest.mark.parametrize(
-        "host", ["evil.example", "localhost.evil.example", "evil.example:8080", "0.0.0.0:8080", "host.docker.internal"]
+        "host",
+        ["evil.example", "localhost.evil.example", "evil.example:8080", "0.0.0.0:8080", "host.docker.internal", ""],
     )
-    def test_another_host_is_answered_with_one_warning(self, host: str, caplog: pytest.LogCaptureFixture) -> None:
-        client = _loopback_client("127.0.0.1")
-
-        with caplog.at_level(logging.WARNING, logger=_AUTH_LOGGER):
-            assert client.get("/openapi.json", headers={"Host": host}).status_code == 200
-            assert client.get("/healthz", headers={"Host": host}).status_code == 200
-
-        (warning,) = _host_warnings(caplog)
-        assert "0.13.0" in warning
-        assert repr(host.partition(":")[0]) in warning
-
-    def test_another_host_on_a_websocket_connects_with_a_warning(self, caplog: pytest.LogCaptureFixture) -> None:
-        app = _plain_app()
-        app.add_middleware(LoopbackHostMiddleware, allowed_hosts=loopback_host_allowlist("127.0.0.1"))
-        client = TestClient(app)
-
-        with (
-            caplog.at_level(logging.WARNING, logger=_AUTH_LOGGER),
-            client.websocket_connect("/ws/status", headers={"Host": "evil.example"}) as websocket,
-        ):
-            assert websocket.receive_json() == {"ready": True}
-        (warning,) = _host_warnings(caplog)
-        assert "0.13.0" in warning
-
-    def test_a_long_host_is_remembered_and_logged_by_its_first_characters(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        client = _loopback_client("127.0.0.1")
-        prefix = "a" * 100
-
-        with caplog.at_level(logging.WARNING, logger=_AUTH_LOGGER):
-            for tail in ("b" * 5000, "c" * 5000):
-                assert client.get("/healthz", headers={"Host": prefix + tail}).status_code == 200
-
-        (warning,) = _host_warnings(caplog)
-        assert repr(prefix) in warning
-        assert "a" * 101 not in warning
-        assert "bbbb" not in warning
-
-    def test_each_other_host_is_warned_about_once(self, caplog: pytest.LogCaptureFixture) -> None:
-        client = _loopback_client("127.0.0.1")
-
-        with caplog.at_level(logging.WARNING, logger=_AUTH_LOGGER):
-            for host in ("a.example", "b.example", "a.example", "b.example"):
-                assert client.get("/healthz", headers={"Host": host}).status_code == 200
-
-        assert len(_host_warnings(caplog)) == 2
-
-    def test_warnings_stop_after_many_hosts(self, caplog: pytest.LogCaptureFixture) -> None:
-        client = _loopback_client("127.0.0.1")
-
-        with caplog.at_level(logging.WARNING, logger=_AUTH_LOGGER):
-            for index in range(80):
-                client.get("/healthz", headers={"Host": f"host-{index}.example"})
-
-        assert len(_host_warnings(caplog)) == 64
-
-    def test_the_bind_address_is_answered(self, caplog: pytest.LogCaptureFixture) -> None:
-        client = _loopback_client("127.0.0.2", "http://127.0.0.2:8080")
-
-        with caplog.at_level(logging.WARNING, logger=_AUTH_LOGGER):
-            assert client.get("/openapi.json").status_code == 200
-        assert _host_warnings(caplog) == []
-
-    @pytest.mark.parametrize("bind_host", ["0.0.0.0", "192.168.1.20", None])  # noqa: S104
-    def test_an_exposed_or_unknown_bind_is_not_host_checked(
-        self, bind_host: str | None, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        client = TestClient(AppFactory.create_app(AppStateConfig(bind_host=bind_host)))
-
-        with caplog.at_level(logging.WARNING, logger=_AUTH_LOGGER):
-            assert client.get("/openapi.json", headers={"Host": "evil.example"}).status_code == 200
-        assert _host_warnings(caplog) == []
-
-    def test_token_auth_replaces_the_host_check(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        monkeypatch.setenv("SIE_AUTH_TOKEN", TOKEN)
-        client = _loopback_client("127.0.0.1", auth_mode="token")
-
-        with caplog.at_level(logging.WARNING, logger=_AUTH_LOGGER):
-            response = client.get("/openapi.json", headers={"Host": "evil.example", "x-api-key": TOKEN})
-        assert response.status_code == 200
-        assert _host_warnings(caplog) == []
-
-
-class TestLoopbackHostEnforcement:
-    @pytest.fixture
-    def client(self) -> TestClient:
-        app = _plain_app()
-        app.add_middleware(LoopbackHostMiddleware, allowed_hosts=loopback_host_allowlist("127.0.0.2"), enforce=True)
-        return TestClient(app, base_url="http://127.0.0.2:8080")
-
-    def test_the_allowed_hosts_are_answered(self, client: TestClient) -> None:
-        for host in ("localhost", "127.0.0.1:8080", "[::1]", "127.0.0.2:8080"):
-            assert client.get("/v1/thing", headers={"Host": host}).status_code == 200
-
-    def test_another_host_is_refused_with_the_allowed_names(self, client: TestClient) -> None:
-        response = client.get("/v1/thing", headers={"Host": "evil.example"})
+    @pytest.mark.parametrize("path", ["/openapi.json", "/healthz"])
+    def test_another_host_is_refused(self, host: str, path: str) -> None:
+        response = _loopback_client("127.0.0.2").get(path, headers={"Host": host})
 
         assert response.status_code == 400
         assert response.json()["detail"] == {
             "code": "INVALID_INPUT",
-            "message": "This server listens on loopback and answers only requests addressed to "
-            "localhost, 127.0.0.1, [::1] or 127.0.0.2.",
+            "message": "This server listens on loopback without authentication and answers only requests "
+            "addressed to localhost, 127.0.0.1, [::1] or 127.0.0.2. Name another host in SIE_ALLOWED_HOSTS, "
+            "or turn on token authentication.",
         }
 
-    def test_another_host_on_a_websocket_is_refused(self, client: TestClient) -> None:
+    @pytest.mark.parametrize("origin", ["http://localhost:3000", "https://127.0.0.1", "http://[::1]:5173"])
+    @pytest.mark.parametrize("method", ["GET", "POST", "OPTIONS"])
+    def test_a_loopback_origin_is_answered(self, origin: str, method: str) -> None:
+        client = _loopback_client("127.0.0.1")
+        response = client.request(method, "/openapi.json", headers={"Origin": origin})
+        assert response.status_code == (200 if method == "GET" else 405)
+
+    @pytest.mark.parametrize(
+        "origins",
+        [
+            ["https://evil.example"],
+            ["http://localhost.evil.example"],
+            ["null"],
+            [""],
+            ["http://localhost", "https://evil.example"],
+            ["https://evil.example", "http://localhost"],
+        ],
+    )
+    @pytest.mark.parametrize("method", ["GET", "POST", "OPTIONS"])
+    def test_another_origin_is_refused(self, origins: list[str], method: str) -> None:
+        client = _loopback_client("127.0.0.1")
+        response = client.request(method, "/openapi.json", headers=[("Origin", origin) for origin in origins])
+
+        assert response.status_code == 400
+        assert (
+            "answers only requests from pages on localhost, 127.0.0.1 or [::1]."
+            in (response.json()["detail"]["message"])
+        )
+
+    @pytest.mark.parametrize("header", ["Host", "Origin"])
+    def test_a_websocket_from_elsewhere_is_refused(self, header: str) -> None:
+        app = _plain_app()
+        app.add_middleware(LoopbackHostMiddleware, allowed_hosts=loopback_host_allowlist("127.0.0.1"))
+        client = TestClient(app, base_url="http://localhost:8080")
+        value = "evil.example" if header == "Host" else "https://evil.example"
+
+        with client.websocket_connect("/ws/status", headers={"Host": "localhost"}) as websocket:
+            assert websocket.receive_json() == {"ready": True}
         with (
             pytest.raises(WebSocketDenialResponse) as denied,
-            client.websocket_connect("/ws/status", headers={"Host": "evil.example"}),
+            client.websocket_connect("/ws/status", headers={"Host": "localhost", header: value}),
         ):
             pass
         assert denied.value.status_code == 400
+
+    def test_allowed_hosts_are_answered_as_host_and_origin(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("SIE_ALLOWED_HOSTS", "sie.internal")
+        client = _loopback_client("127.0.0.1")
+
+        headers = {"Host": "sie.internal:8080", "Origin": "https://sie.internal"}
+        assert client.get("/openapi.json", headers=headers).status_code == 200
+        assert client.get("/openapi.json", headers={"Host": "other.internal"}).status_code == 400
+
+    @pytest.mark.parametrize("bind_host", ["0.0.0.0", "192.168.1.20", None])  # noqa: S104
+    def test_an_exposed_or_unknown_bind_is_not_checked(self, bind_host: str | None) -> None:
+        client = TestClient(AppFactory.create_app(AppStateConfig(bind_host=bind_host)))
+        headers = {"Host": "sie.example", "Origin": "https://app.example"}
+        assert client.get("/openapi.json", headers=headers).status_code == 200
+
+    def test_token_auth_replaces_the_check(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("SIE_AUTH_TOKEN", TOKEN)
+        client = _loopback_client("127.0.0.1", auth_mode="token")
+        headers = {"Host": "sie.example", "Origin": "https://app.example"}
+
+        assert client.get("/openapi.json", headers={**headers, "x-api-key": TOKEN}).status_code == 200
+        assert client.get("/openapi.json", headers=headers).status_code == 401
 
 
 class TestWebSocketCloseFallback:
@@ -1028,7 +1045,7 @@ class TestWebSocketCloseFallback:
         "build",
         [
             lambda inner: ServerAuthMiddleware(inner, tokens=(TOKEN,)),
-            lambda inner: LoopbackHostMiddleware(inner, loopback_host_allowlist("127.0.0.1"), enforce=True),
+            lambda inner: LoopbackHostMiddleware(inner, loopback_host_allowlist("127.0.0.1")),
         ],
         ids=["token", "host"],
     )
@@ -1113,17 +1130,6 @@ _FIRST_START_SCRIPT = (
     "from sie_server.core.server_auth import load_or_create_token; "
     "print(load_or_create_token(Path(sys.argv[1])).token)"
 )
-
-
-_AUTH_LOGGER = "sie_server.core.server_auth"
-
-
-def _host_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
-    return [
-        record.getMessage()
-        for record in caplog.records
-        if record.name == _AUTH_LOGGER and record.levelno == logging.WARNING and "Host" in record.getMessage()
-    ]
 
 
 def _creates_in(directory: Path, path: Any, flags: int) -> bool:

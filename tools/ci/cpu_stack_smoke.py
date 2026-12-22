@@ -325,6 +325,7 @@ def main() -> None:
             wait_health(f"{config_url}/readyz")
             catalog = require_read_scoped_catalog(config_url, read_token)
             worker_env = {
+                "SIE_AUTH_MODE": "none",
                 "SIE_POOL": "default",
                 "SIE_BUNDLE": "fake",
                 "SIE_MACHINE_PROFILE": "cpu",
