@@ -44,7 +44,13 @@ def docker_targets_at(source_sha: str | None) -> set[str]:
     if not isinstance(source_sha, str) or re.fullmatch(r"[0-9a-f]{40}", source_sha) is None:
         raise ValueError("Docker recovery requires the original full source SHA")
     matrix = json.loads(command("git", "show", f"{source_sha}:.github/release-matrix.json"))
-    if not isinstance(matrix, dict) or set(matrix) - {"platforms", "bundles", "include", "architectures"}:
+    if not isinstance(matrix, dict) or set(matrix) - {
+        "platforms",
+        "bundles",
+        "include",
+        "architectures",
+        "amd64_only",
+    }:
         raise ValueError("invalid original release matrix")
     platforms, bundles, includes = (matrix.get(key, []) for key in ("platforms", "bundles", "include"))
     if not all(isinstance(value, list) for value in (platforms, bundles, includes)) or not platforms or not bundles:
@@ -74,10 +80,19 @@ def docker_targets_at(source_sha: str | None) -> set[str]:
         for archs in architectures.values()
     ):
         raise ValueError("invalid original release matrix architectures")
+    # Except these targets, which built one amd64 archive without a suffix.
+    amd64_only = matrix.get("amd64_only", [])
+    names = {f"{platform}-{bundle}" for platform, bundle in pairs if platform in architectures}
+    if not isinstance(amd64_only, list) or not all(isinstance(name, str) and name in names for name in amd64_only):
+        raise ValueError("invalid original release matrix amd64_only")
     return {
         f"{platform}-{bundle}{suffix}"
         for platform, bundle in pairs
-        for suffix in [f"-{arch}" for arch in architectures.get(platform, [])] or [""]
+        for suffix in (
+            [""]
+            if f"{platform}-{bundle}" in amd64_only
+            else [f"-{arch}" for arch in architectures.get(platform, [])] or [""]
+        )
     }
 
 

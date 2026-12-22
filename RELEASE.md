@@ -72,6 +72,11 @@ build evidence, `sie-server:vX.Y.Z-cpu-<bundle>` is published as a
 multi-architecture index of the two, and `latest-cpu-<bundle>` follows that
 index. CUDA images stay `linux/amd64` only.
 
+A target in `amd64_only` keeps one `linux/amd64` image under
+`sie-server:vX.Y.Z-cpu-<bundle>`, with no architecture suffix and no index.
+`cpu-sglang` is listed because SGLang pins `torch_memory_saver==0.0.9`, which has
+no arm64 wheel and does not compile without the CUDA headers.
+
 The CUDA 12 targets include `sglang-embedding`, the isolated worker bundle for
 Qwen3 text embeddings and the catalog's other SGLang embedding models. Its
 versioned image is `ghcr.io/superlinked/sie-server:vX.Y.Z-cuda12-sglang-embedding`.

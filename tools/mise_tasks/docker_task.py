@@ -160,11 +160,15 @@ def load_release_matrix(path: Path = DEFAULT_MATRIX, *, check_bundles: bool = Tr
         for platform, archs in architectures.items()
     ):
         raise ValueError(f"release matrix architectures must be one of {MULTI_ARCH_PLATFORMS}")
+    pairs = {f"{platform}-{bundle}" for platform in architectures for bundle in bundles}
+    amd64_only = data.get("amd64_only", [])
+    if not isinstance(amd64_only, list) or not all(isinstance(name, str) and name in pairs for name in amd64_only):
+        raise ValueError("release matrix amd64_only must list multi-architecture platform-bundle targets")
     targets = [
         ServerTarget(str(platform), str(bundle), arch=arch)
         for platform in platforms
         for bundle in bundles
-        for arch in architectures.get(platform, [None])
+        for arch in ([None] if f"{platform}-{bundle}" in amd64_only else architectures.get(platform, [None]))
     ]
     for item in includes:
         if not isinstance(item, dict) or "platform" not in item or "bundle" not in item:

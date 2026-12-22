@@ -2,6 +2,7 @@
   "bundles": ["default", "ctranslate2", "sglang", "transformers5"],
   "platforms": ["cuda12", "cpu"],
   "architectures": { "cpu": ["amd64", "arm64"] },
+  "amd64_only": ["cpu-sglang"],
   "include": [
     { "platform": "cuda12", "bundle": "sglang-embedding" },
     { "platform": "cuda12", "bundle": "sglang-vision-extract" },

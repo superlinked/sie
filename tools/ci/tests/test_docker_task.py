@@ -69,12 +69,10 @@ def test_release_matrix_resolves_exact_thirteen_pairs(complete_source):
         ("cuda13", "sglang-qwen4"),
         ("cuda13", "tensorrt-llm"),
     }
-    assert len(complete_source) == 17
+    assert len(complete_source) == 16
     assert {(target.bundle, target.arch) for target in complete_source if target.platform == "cpu"} == {
-        (bundle, arch)
-        for bundle in ("default", "ctranslate2", "sglang", "transformers5")
-        for arch in ("amd64", "arm64")
-    }
+        (bundle, arch) for bundle in ("default", "ctranslate2", "transformers5") for arch in ("amd64", "arm64")
+    } | {("sglang", None)}
     assert all(target.arch is None for target in complete_source if target.platform != "cpu")
 
 
@@ -88,6 +86,15 @@ def test_release_matrix_admits_only_the_architectures_the_dockerfiles_build(tmp_
         json.dumps({"platforms": ["cuda12", "cpu"], "bundles": ["default"], "architectures": architectures})
     )
     with pytest.raises(ValueError, match="architectures"):
+        docker_task.load_release_matrix(path, check_bundles=False)
+
+
+@pytest.mark.parametrize("amd64_only", ["cpu-default", ["cuda12-default"], ["cpu-absent"], [None], [["cpu-default"]]])
+def test_release_matrix_limits_only_multi_architecture_targets_to_amd64(tmp_path, amd64_only):
+    path = tmp_path / "matrix.json"
+    matrix = {"platforms": ["cuda12", "cpu"], "bundles": ["default"], "architectures": {"cpu": ["amd64", "arm64"]}}
+    path.write_text(json.dumps({**matrix, "amd64_only": amd64_only}))
+    with pytest.raises(ValueError, match="amd64_only"):
         docker_task.load_release_matrix(path, check_bundles=False)
 
 
@@ -431,21 +438,22 @@ def test_image_builds_leave_out_python_bytecode():
     assert "**/__pycache__" in (docker_task.ROOT / ".dockerignore").read_text().splitlines()
 
 
-def test_expected_release_set_has_twenty_two_tags_and_six_names(complete_source):
+def test_expected_release_set_has_twenty_one_tags_and_six_names(complete_source):
     images = docker_task.expected_versioned_images("ghcr.io/superlinked", VERSION, complete_source)
-    assert len(images) == len(set(images)) == 22
+    assert len(images) == len(set(images)) == 21
     assert len({image.split(":")[0] for image in images}) == 6
     assert f"ghcr.io/superlinked/sie-server-rust:v{VERSION}-cuda12-sm89" in images
     architectures = docker_task.expected_architectures("ghcr.io/superlinked", VERSION, complete_source)
     assert architectures[f"ghcr.io/superlinked/sie-server:v{VERSION}-cpu-default-arm64"] == "arm64"
     assert architectures[f"ghcr.io/superlinked/sie-server:v{VERSION}-cpu-default-amd64"] == "amd64"
     assert architectures[f"ghcr.io/superlinked/sie-server:v{VERSION}-cuda12-default"] == "amd64"
+    assert architectures[f"ghcr.io/superlinked/sie-server:v{VERSION}-cpu-sglang"] == "amd64"
     assert f"ghcr.io/superlinked/sie-server:v{VERSION}-cpu-default" not in images
     assert docker_task.server_indexes("ghcr.io/superlinked", VERSION, complete_source) == {
         f"ghcr.io/superlinked/sie-server:v{VERSION}-cpu-{bundle}": {
             arch: f"ghcr.io/superlinked/sie-server:v{VERSION}-cpu-{bundle}-{arch}" for arch in ("amd64", "arm64")
         }
-        for bundle in ("default", "ctranslate2", "sglang", "transformers5")
+        for bundle in ("default", "ctranslate2", "transformers5")
     }
 
 
@@ -455,6 +463,10 @@ def test_each_server_tag_has_one_latest_alias_and_cpu_aliases_move_to_the_index(
     assert (
         f"ghcr.io/superlinked/sie-server:v{VERSION}-cpu-default",
         "ghcr.io/superlinked/sie-server:latest-cpu-default",
+    ) in plan
+    assert (
+        f"ghcr.io/superlinked/sie-server:v{VERSION}-cpu-sglang",
+        "ghcr.io/superlinked/sie-server:latest-cpu-sglang",
     ) in plan
     assert not any(source.endswith(("-amd64", "-arm64")) for source, _alias in plan)
 
@@ -793,7 +805,7 @@ def test_index_publication_joins_only_the_tested_images(
             f"{index}-amd64",
             f"{index}-arm64",
         ] in commands
-        assert len(commands) == 4
+        assert len(commands) == 3
     else:
         assert commands == []
 
