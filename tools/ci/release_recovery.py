@@ -31,10 +31,10 @@ else:
         trusted_context,
     )
 
-FAMILIES = ("python", "npm", "docker", "helm", "audio", "native")
+FAMILIES = ("python", "npm", "docker", "helm", "audio", "native", "sbom")
 FAILED = {"failure", "timed_out", "cancelled", "action_required"}
 PUBLISH_JOB = re.compile(
-    r"^(python-publish|npm-publish)$|^docker / matrix$|^(docker|helm|audio|native) / "
+    r"^(python-publish|npm-publish)$|^docker / matrix$|^(docker|helm|audio|native|sbom) / "
     r"(push-server|push-service|push-index|publish|verify|alias)(?:\s|\(|$)"
 )
 
@@ -81,6 +81,12 @@ def docker_targets_at(source_sha: str | None) -> set[str]:
     }
 
 
+def families_at(source_sha: str) -> tuple[str, ...]:
+    """Leave out the SBOM for a release made before the release workflow wrote one."""
+    listed = command("git", "ls-tree", "--name-only", source_sha, "--", ".github/workflows/publish-sbom.yml")
+    return FAMILIES if listed else tuple(family for family in FAMILIES if family != "sbom")
+
+
 def artifact_names(family: str, version: str, *, source_sha: str | None = None) -> set[str]:
     if family in {"python", "npm"}:
         return {f"{family}-distributions"}
@@ -89,7 +95,8 @@ def artifact_names(family: str, version: str, *, source_sha: str | None = None) 
             f"docker-service-{service}-{version}"
             for service in ("sie-gateway", "sie-config", "sie-mcp", "sie-server-sidecar", "sie-server-rust")
         }
-    return {f"{ {'helm': 'helm-sie-cluster', 'audio': 'audio-prep', 'native': 'native-sidecar'}[family] }-{version}"}
+    prefix = {"helm": "helm-sie-cluster", "audio": "audio-prep", "native": "native-sidecar", "sbom": "sbom"}[family]
+    return {f"{prefix}-{version}"}
 
 
 def validate_run(run: dict, *, original_run: int, source_sha: str, tag_name: str, now: datetime) -> None:
@@ -145,7 +152,7 @@ def selected_jobs(jobs: list[dict], family: str) -> list[int]:
         raise ValueError("original prepare must remain successful; it must not be rerun")
     prefixes = ("python-publish",) if family == "python" else ("npm-publish",) if family == "npm" else (f"{family} /",)
     if family == "all":
-        prefixes = ("python-publish", "npm-publish", "docker /", "helm /", "audio /", "native /")
+        prefixes = ("python-publish", "npm-publish", "docker /", "helm /", "audio /", "native /", "sbom /")
     selected = [
         job["id"]
         for job in jobs
@@ -204,7 +211,7 @@ def main() -> None:
         )
     )
     artifacts = [artifact for page in pages for artifact in page["artifacts"]]
-    families = FAMILIES if args.family == "all" else (args.family,)
+    families = families_at(source_sha) if args.family == "all" else (args.family,)
     wanted = set().union(*(artifact_names(family, args.version, source_sha=source_sha) for family in families))
     validate_artifacts(
         artifacts, wanted, original_run=args.original_run, source_sha=source_sha, tag_name=tag_name, now=now

@@ -110,6 +110,25 @@ the compatibility check uses Debian 12. Rust library dependencies
 can still be consumed using Cargo's Git support; no crates.io publication is
 implied by an image or binary release.
 
+### SBOM and third-party notices
+
+Each release has one archive, `sie-sbom-v<version>.tar.gz`, as a GitHub Release
+asset. For every image and every package it holds an SPDX 2.3 document
+(`.spdx.json`) and a list of the third-party components with their licence texts
+(`.notices.txt`).
+
+- An image is scanned after its smoke test and before its archive is retained. The
+  crates linked into SIE's Rust binaries are added from the Cargo locks, because a
+  scan cannot see them.
+- A Python or npm package installs its dependencies on the user's machine. Its
+  files list the versions in `uv.lock` or `pnpm-lock.yaml`, which SIE is tested
+  with; an installer may choose others.
+- The chart's file lists the packaged subcharts, without their licences.
+
+A licence is what the component states about itself. `not stated` means that no
+licence was found, not that there is none. `tools/ci/sbom.py` writes the files, and
+the release stops if one is missing.
+
 ## Build, verify, publish
 
 The top-level `release.yml` has two automatic entrypoints:
@@ -156,7 +175,7 @@ PR and candidate builds produce archives without publishing. They use the
 actual package versions in that source tree. Release builds additionally
 require the complete package set to match the release version.
 
-The `Release candidate` workflow rehearses all six artifact families without
+The `Release candidate` workflow rehearses all seven artifact families without
 registry credentials or release-writing permissions. It runs:
 
 - on every push to the release PR
@@ -168,7 +187,7 @@ No other PR starts it, so label a PR that changes the release pipeline, an image
 a package build. A later push to a labelled PR does not start another run. Remove
 the label and add it again instead. The workflow builds the full image matrix and extracts the
 native sidecar from its tested image, as well as building Python, npm, audio,
-and the packaged Helm chart. Require its final `Release candidate / Complete`
+the packaged Helm chart and the SBOM archive. Require its final `Release candidate / Complete`
 check on the final release PR head before merging that PR. GitHub does not block
 the merge without it.
 
@@ -297,7 +316,7 @@ Finalize these identities before enabling uploads:
 | npm packages | `superlinked/sie` | `release.yml` | `npm` | Trusted Publishing, upload-job `id-token: write` |
 | Images | `superlinked/sie` | Release image workflow | `ghcr` | `GITHUB_TOKEN`, `packages: write` |
 | Helm chart | `superlinked/sie` | Release chart workflow | `helm` | `GITHUB_TOKEN`, `packages: write` |
-| Release assets | `superlinked/sie` | Native asset workflows | `github-release` | `GITHUB_TOKEN`, `contents: write` |
+| Release assets | `superlinked/sie` | Native asset and SBOM workflows | `github-release` | `GITHUB_TOKEN`, `contents: write` |
 
 PyPI/npm upload jobs live in the top-level workflow so the configured OIDC
 identity is unambiguous. Existing package names use their existing registry
