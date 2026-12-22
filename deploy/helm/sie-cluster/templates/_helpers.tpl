@@ -1045,11 +1045,12 @@ Args (dict): value, path.
 The SIE_AUTH_MODE the gateway container receives, as JSON {"mode", "known"}.
 gateway.auth.mode is passed verbatim; a later gateway.extraEnv entry named
 SIE_AUTH_MODE replaces it. An override without a literal value (valueFrom) is
-not known at render time.
+not known at render time. A mode that is missing or null is empty, which
+validateGatewayAuth refuses.
 */}}
 {{- define "sie-cluster.gateway.effectiveAuthMode" -}}
 {{- $gateway := default (dict) .Values.gateway -}}
-{{- $mode := toString (dig "auth" "mode" "none" $gateway) -}}
+{{- $mode := toString (dig "auth" "mode" "" $gateway) -}}
 {{- $known := true -}}
 {{- range $entry := (default (list) $gateway.extraEnv) -}}
 {{- if and (kindIs "map" $entry) (eq (toString (index $entry "name")) "SIE_AUTH_MODE") -}}
@@ -1626,7 +1627,7 @@ request, so a gateway that requires its own token would refuse every request.
 {{- $copied := join "," .Values.auth.ingress.authResponseHeaders -}}
 {{- $copied = index (default (dict) .Values.ingress.annotations) "nginx.ingress.kubernetes.io/auth-response-headers" | default $copied -}}
 {{- if has "authorization" (splitList "," (lower $copied | nospace)) -}}
-{{- fail "Refusing to render the gateway Ingress with both the oauth2-proxy edge and gateway token auth: the edge replaces each request's Authorization header with its OIDC token, which the gateway refuses with 401. Set gateway.auth.mode=none to let the edge alone authenticate (callers inside the cluster then need no token), or remove Authorization from auth.ingress.authResponseHeaders, and from the ingress.annotations entry nginx.ingress.kubernetes.io/auth-response-headers when it is set, since that entry overrides the list, and have clients send the gateway token as well." -}}
+{{- fail "Refusing to render the gateway Ingress with both the oauth2-proxy edge and gateway token auth: the edge replaces each request's Authorization header with its OIDC token, which the gateway refuses with 401. Set gateway.auth.mode=none to let the edge alone authenticate (callers inside the cluster then need no token), or remove Authorization from auth.ingress.authResponseHeaders, and from the ingress.annotations entry nginx.ingress.kubernetes.io/auth-response-headers when it is set, since that entry overrides the list, and have clients that hold the edge's session cookie send the gateway token as x-api-key." -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

@@ -298,6 +298,16 @@ def secret_value(name: str, key: str) -> str:
     return base64.b64decode(encoded).decode()
 
 
+def require_unauthorized(url: str) -> None:
+    try:
+        with urllib.request.urlopen(url, timeout=10) as response:  # noqa: S310 - fixed localhost URL
+            status = response.status
+    except urllib.error.HTTPError as error:
+        status = error.code
+    if status != HTTPStatus.UNAUTHORIZED:
+        raise RuntimeError(f"{url} answered {status} to a request without a token, expected 401")
+
+
 def encode_through_gateway(gateway_url: str, api_key: str, timeout: float = 120) -> dict:
     """Retry the encode call: sie-config -> gateway catalog propagation is async."""
     deadline = time.monotonic() + timeout
@@ -388,6 +398,7 @@ def main() -> None:
         gateway_url = f"http://127.0.0.1:{gateway_port}"
         wait_http(f"{gateway_url}/readyz")
 
+        require_unauthorized(f"{gateway_url}/v1/models")
         result = encode_through_gateway(gateway_url, secret_value("sie-gateway-token", "SIE_AUTH_TOKEN"))
         served_by = result["request"].get("served_by")
         upstream = result["request"].get("upstream")

@@ -2581,7 +2581,9 @@ hold:
   need no token. To require both, remove `Authorization` from
   `auth.ingress.authResponseHeaders` (and from an `ingress.annotations` entry
   `nginx.ingress.kubernetes.io/auth-response-headers`, which overrides the list)
-  and have clients send the gateway token too;
+  and have clients send the edge's session cookie and the gateway token as
+  `x-api-key`. A client that signs in to the edge with an OIDC bearer token
+  gets `401` then, because the gateway reads `Authorization` first;
 - `ingress.allowUnauthenticated=true` explicitly accepts an unauthenticated
   Ingress, for example behind a private ingress controller.
 

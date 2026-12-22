@@ -1026,6 +1026,11 @@ def test_unsupported_gateway_auth_mode_fails(tmp_path: Path, mode: str) -> None:
     assert "is not supported" in stderr
 
 
+@pytest.mark.parametrize("auth", [None, {"mode": None}], ids=["no-auth-values", "blank-mode"])
+def test_a_missing_gateway_auth_mode_fails(tmp_path: Path, auth: dict | None) -> None:
+    assert 'gateway auth mode "" is not supported' in render_error(tmp_path, {"gateway": {"auth": auth}})
+
+
 @pytest.mark.parametrize("mode", ["static", "token"])
 def test_gateway_token_auth_needs_a_token_source(tmp_path: Path, mode: str) -> None:
     assert "needs tokens" in render_error(tmp_path, {"gateway": {"auth": {"mode": mode, "generateToken": False}}})
@@ -4055,10 +4060,17 @@ def test_the_notes_say_when_the_gateway_mode_is_known_only_at_run_time(tmp_path:
     )
 
 
+def test_the_notes_do_not_suggest_token_auth_behind_the_oauth2_edge(tmp_path: Path) -> None:
+    values = ingress_values({"className": "nginx", **SCOPED_TLS}, gateway={"auth": {"mode": "none"}}, auth=OAUTH2_EDGE)
+    notes = rendered_notes(tmp_path, values)
+    assert "the oauth2-proxy edge authenticates" in notes
+    assert "gateway.auth.mode=token" not in notes
+
+
 def test_the_notes_say_how_clients_send_the_token_with_the_default_values(tmp_path: Path) -> None:
     notes = rendered_notes(tmp_path, L4_POOL)
     assert f"kubectl get secret -n sie {GATEWAY_TOKEN_SECRET}" in notes
-    assert 'clients send it as "Authorization: Bearer <token>"' in notes
+    assert 'it as "Authorization: Bearer <token>"' in notes
     assert "does not require this token" not in notes
     assert "Telemetry:" not in notes
 
