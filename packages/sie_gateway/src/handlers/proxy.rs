@@ -16,7 +16,7 @@ use crate::config::timeout_from_secs;
 use crate::endpoint::InferenceEndpoint;
 use crate::http_error::{
     code as err_code, embeddings_error, json_detail, json_detail_merge, json_openai_error,
-    openai_code as oai_code, openai_type as oai_type, GatewayOwnedFault,
+    openai_code as oai_code, openai_type as oai_type,
 };
 use crate::observability::metrics as telemetry;
 use crate::queue::dispatch::{
@@ -49,7 +49,9 @@ use super::model_suggestions::{
     not_found_hint, shown_model, unknown_model_extra, unknown_model_message, NotFoundHint,
 };
 pub(crate) use super::reentry::is_openai_compat_forwarded_header;
-use super::reentry::{InnerRequest, InnerRoute};
+use super::reentry::{
+    read_inner_answer, Delivered, InnerRequest, InnerRoute, Undelivered, UnreadAnswer,
+};
 use super::retry_after::RetryAfter;
 use super::serving_disclosure::{
     remote_forbidden, DeferredFallbackFinish, FallbackAttempt, ServingDisclosure,
@@ -274,15 +276,17 @@ pub(crate) async fn buffer_compat_response_body(body: Body) -> CompatResponseBod
 /// BILLING verdict (charge or don't). A terminal 4xx and a gateway-owned fault
 /// are not in tension: the caller must change their request, and they still owe
 /// nothing for the batch that produced no output.
+///
+/// [`GatewayOwnedFault`]: crate::http_error::GatewayOwnedFault
 fn compat_translation_fault(
     stage: &'static str,
     status: StatusCode,
     code: &str,
     param: Option<&str>,
     message: String,
-) -> Response {
-    GatewayOwnedFault::new(stage)
-        .mark((status, Json(embeddings_error(code, param, message))).into_response())
+) -> Undelivered {
+    let body = Json(embeddings_error(code, param, message));
+    Undelivered::gateway_fault(stage, (status, body).into_response())
 }
 
 /// The code of a slot whose result the gateway received and could not decode.
@@ -307,6 +311,8 @@ pub(crate) fn failed_input(items: &[Value]) -> Option<(usize, &Map<String, Value
 /// `Retry-After`. Any other failure is a terminal `400 invalid_request_error`,
 /// which OpenAI clients do not retry. The message repeats the worker's own only
 /// for a refused input or a retryable code, and never the input text.
+///
+/// [`GatewayOwnedFault`]: crate::http_error::GatewayOwnedFault
 pub(crate) fn failed_input_response(param: &str, error: &Map<String, Value>) -> Response {
     let code = error
         .get("code")
@@ -13582,24 +13588,82 @@ pub async fn proxy_openai_embeddings(State(state): State<Arc<AppState>>, req: Re
         }
         return resp;
     }
-    // From here the worker has already run and reported its units, so EVERY
-    // failure below is the gateway's: a successful encode this handler could not
-    // render into the client's shape, with the client receiving none of it.
-    // EVERY such arm is marked [`GatewayOwnedFault`] — the two buffering ones
-    // and the three translation ones after them — so a metered composition
-    // releases the hold instead of debiting for an undelivered result, the same
-    // treatment `audio.rs` gives all four of its equivalents. The buffering and
-    // translation arms are one class: "the worker delivered, we could not", and
-    // marking only the half nearest the read would bill the other half in full.
-    // The one unmarked arm is an input that the worker itself failed. Its item
-    // answers in its slot as its error, and the worker delivered nothing for it.
-    let enc_headers = resp.headers().clone();
-    // NOT `max_body`. That is the REQUEST cap, and this body is the encode
-    // reply — an amplification of the request, not a copy of it. See
-    // [`MAX_COMPAT_RESPONSE_BODY`].
-    let rb = match buffer_compat_response_body(resp.into_body()).await {
-        CompatResponseBody::Buffered(b) => b,
-        CompatResponseBody::TooLarge { observed } => {
+    let request = EmbeddingsRequest {
+        model: &model_str,
+        input_is_list: input.is_array(),
+        input_count,
+        encoding_format: enc_fmt,
+        estimated_tokens: token_count,
+    };
+    embeddings_answer(resp, request).await.into_response()
+}
+
+/// What [`embeddings_answer`] needs from the caller's request.
+struct EmbeddingsRequest<'a> {
+    model: &'a str,
+    input_is_list: bool,
+    input_count: usize,
+    encoding_format: &'a str,
+    estimated_tokens: u64,
+}
+
+/// Translate a native encode `200` into the OpenAI embeddings answer.
+///
+/// The worker has already run and reported its units, so a failure here is the
+/// gateway's: the worker delivered, we could not, and the client receives no
+/// embeddings. [`Undelivered`] marks it, so a metered composition releases the
+/// hold. The one unmarked refusal is an input that the worker itself failed.
+/// Its item answers in its slot as its error, and the worker delivered nothing
+/// for it.
+async fn embeddings_answer(
+    native: Response,
+    request: EmbeddingsRequest<'_>,
+) -> Result<Delivered, Undelivered> {
+    let (native, body) = native.into_parts();
+    let enc = read_inner_answer(body)
+        .await
+        .map_err(unread_encode_answer)?;
+    let Some(items) = enc.get("items").and_then(|i| i.as_array()) else {
+        return Err(compat_translation_fault(
+            "encode_response_shape",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            err_code::INTERNAL_ERROR,
+            None,
+            "encode response missing items".to_string(),
+        ));
+    };
+    if let Some((index, error)) = failed_input(items) {
+        let param = if request.input_is_list {
+            format!("input[{index}]")
+        } else {
+            "input".to_string()
+        };
+        return Err(Undelivered::failed_input(&param, error));
+    }
+    let data = openai_embedding_items_to_data(items, request.input_count, request.encoding_format)
+        .map_err(|msg| {
+            compat_translation_fault(
+                "format_embeddings",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                err_code::INTERNAL_ERROR,
+                None,
+                msg,
+            )
+        })?;
+    let usage = embeddings_usage(&enc, request.estimated_tokens);
+    let out = json!({
+        "object": "list",
+        "data": data,
+        "model": request.model,
+        "usage": usage,
+    });
+    Ok(Delivered::new(&native.headers, out))
+}
+
+/// What `/v1/embeddings` answers for an encode reply it cannot read.
+fn unread_encode_answer(unread: UnreadAnswer) -> Undelivered {
+    match unread {
+        UnreadAnswer::TooLarge { observed } => {
             // Terminal, and deliberately not 503: the identical request yields
             // the identical oversized reply, so a retryable surface would have
             // SDK retry loops hammering a permanent condition forever. 413 is
@@ -13631,84 +13695,29 @@ pub async fn proxy_openai_embeddings(State(state): State<Arc<AppState>>, req: Re
                      {MAX_COMPAT_RESPONSE_BODY}-byte limit; send fewer inputs per request"
                 ),
             };
-            return compat_translation_fault(
+            compat_translation_fault(
                 "read_encode_response_too_large",
                 StatusCode::PAYLOAD_TOO_LARGE,
                 err_code::PAYLOAD_TOO_LARGE,
                 Some("input"),
                 detail,
-            );
+            )
         }
-        CompatResponseBody::Unreadable => {
-            // Pre-existing 500, now marked. It billed in full before this change
-            // for exactly the same reason the 413 would have.
-            return compat_translation_fault(
-                "read_encode_response",
-                StatusCode::INTERNAL_SERVER_ERROR,
-                err_code::INTERNAL_ERROR,
-                None,
-                "failed to read encode response body".to_string(),
-            );
-        }
-    };
-    let enc: Value = match serde_json::from_slice(&rb) {
-        Ok(v) => v,
-        Err(e) => {
-            return compat_translation_fault(
-                "decode_encode_response",
-                StatusCode::INTERNAL_SERVER_ERROR,
-                err_code::INTERNAL_ERROR,
-                None,
-                format!("encode JSON: {}", e),
-            );
-        }
-    };
-    let Some(items) = enc.get("items").and_then(|i| i.as_array()) else {
-        return compat_translation_fault(
-            "encode_response_shape",
+        UnreadAnswer::Unreadable => compat_translation_fault(
+            "read_encode_response",
             StatusCode::INTERNAL_SERVER_ERROR,
             err_code::INTERNAL_ERROR,
             None,
-            "encode response missing items".to_string(),
-        );
-    };
-    // An input that the worker failed answers in its slot as its error. The
-    // worker ran the other inputs, so the failure is that input's and is not
-    // marked as the gateway's.
-    if let Some((index, error)) = failed_input(items) {
-        let param = if input.is_array() {
-            format!("input[{index}]")
-        } else {
-            "input".to_string()
-        };
-        return failed_input_response(&param, error);
+            "failed to read encode response body".to_string(),
+        ),
+        UnreadAnswer::NotJson(error) => compat_translation_fault(
+            "decode_encode_response",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            err_code::INTERNAL_ERROR,
+            None,
+            format!("encode JSON: {error}"),
+        ),
     }
-    let data = match openai_embedding_items_to_data(items, input_count, enc_fmt) {
-        Ok(data) => data,
-        Err(msg) => {
-            return compat_translation_fault(
-                "format_embeddings",
-                StatusCode::INTERNAL_SERVER_ERROR,
-                err_code::INTERNAL_ERROR,
-                None,
-                msg,
-            );
-        }
-    };
-    let usage = embeddings_usage(&enc, token_count);
-    let out = json!({
-        "object": "list",
-        "data": data,
-        "model": model_str,
-        "usage": usage,
-    });
-    let mut out_resp = (StatusCode::OK, Json(out)).into_response();
-    for (k, v) in enc_headers.iter() {
-        if is_openai_compat_forwarded_header(k.as_str()) {
-            out_resp.headers_mut().insert(k.clone(), v.clone());
-        }
-    }
-    out_resp
 }
 
 const MAX_RERANK_DOCUMENTS: usize = 1_000;
@@ -14003,11 +14012,9 @@ fn rerank_error(status: StatusCode, message: impl Into<String>) -> Response {
 /// `translate_inner_rerank_error` — that path carries the WORKER's own verdict on
 /// a request that never produced billable output through this handler, and
 /// marking it would change a settlement this change has no business touching.
-fn rerank_translation_fault(stage: &'static str, message: impl Into<String>) -> Response {
-    GatewayOwnedFault::new(stage).mark(rerank_error(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        message.into(),
-    ))
+fn rerank_translation_fault(stage: &'static str, message: impl Into<String>) -> Undelivered {
+    let refusal = rerank_error(StatusCode::INTERNAL_SERVER_ERROR, message.into());
+    Undelivered::gateway_fault(stage, refusal)
 }
 
 async fn translate_inner_rerank_error(resp: Response) -> Response {
@@ -14100,11 +14107,9 @@ async fn proxy_rerank_inner(
     req: Request,
 ) -> Response {
     check_sdk_version(req.headers());
-    // Bounds BOTH the rerank request and the inner `score` reply below, and
-    // that symmetry is sound here where it was not for embeddings: a score
-    // reply is `{index, relevance_score}` per document, capped at
-    // [`MAX_RERANK_DOCUMENTS`] (1000) — tens of KiB, with no per-item vector to
-    // amplify. The response is smaller than the request that produced it.
+    // Bounds the rerank request. The inner `score` reply is smaller than the
+    // request that produced it: `{index, relevance_score}` per document, capped
+    // at [`MAX_RERANK_DOCUMENTS`] (1000), with no per-item vector to amplify.
     const MAX: usize = 16 * 1024 * 1024;
     let (parts, body) = req.into_parts();
     let body = match to_bytes(body, MAX).await {
@@ -14160,44 +14165,42 @@ async fn proxy_rerank_inner(
         return translate_inner_rerank_error(response).await;
     }
 
-    // From here the worker has already run and reported its units, so every
-    // failure below is the gateway's, exactly as on the embeddings and audio
-    // surfaces: the client receives zero rerank results and must not be
-    // debited for them. Each arm is marked [`GatewayOwnedFault`].
-    let response_headers = response.headers().clone();
-    let native: Value = match to_bytes(response.into_body(), MAX).await {
-        Ok(body) => match serde_json::from_slice(&body) {
-            Ok(value) => value,
-            Err(error) => {
-                return rerank_translation_fault(
-                    "decode_score_response",
-                    format!("score response is not valid JSON: {error}"),
-                );
-            }
-        },
-        Err(_) => {
-            return rerank_translation_fault(
-                "read_score_response",
-                "failed to read score response body",
-            );
+    rerank_answer(response, &normalized).await.into_response()
+}
+
+/// Translate a native score `200` into the rerank answer.
+///
+/// The worker has already run and reported its units, so every failure here is
+/// the gateway's, as on the embeddings and audio surfaces: the client receives
+/// no rerank results and must not be debited for them. [`Undelivered`] marks
+/// it.
+async fn rerank_answer(
+    native: Response,
+    request: &NormalizedRerankRequest,
+) -> Result<Delivered, Undelivered> {
+    let (native, body) = native.into_parts();
+    let score = read_inner_answer(body).await.map_err(unread_score_answer)?;
+    let output = rerank_response_from_score(
+        &score,
+        &request.documents,
+        request.top_n,
+        request.return_documents,
+    )
+    .map_err(|message| rerank_translation_fault("format_rerank", message))?;
+    Ok(Delivered::new(&native.headers, output))
+}
+
+/// What the rerank routes answer for a score reply they cannot read.
+fn unread_score_answer(unread: UnreadAnswer) -> Undelivered {
+    match unread {
+        UnreadAnswer::TooLarge { .. } | UnreadAnswer::Unreadable => {
+            rerank_translation_fault("read_score_response", "failed to read score response body")
         }
-    };
-    let output = match rerank_response_from_score(
-        &native,
-        &normalized.documents,
-        normalized.top_n,
-        normalized.return_documents,
-    ) {
-        Ok(output) => output,
-        Err(message) => return rerank_translation_fault("format_rerank", message),
-    };
-    let mut output = (StatusCode::OK, Json(output)).into_response();
-    for (name, value) in response_headers.iter() {
-        if is_openai_compat_forwarded_header(name.as_str()) {
-            output.headers_mut().insert(name.clone(), value.clone());
-        }
+        UnreadAnswer::NotJson(error) => rerank_translation_fault(
+            "decode_score_response",
+            format!("score response is not valid JSON: {error}"),
+        ),
     }
-    output
 }
 
 #[cfg(test)]
