@@ -2,6 +2,7 @@ use super::*;
 use crate::handlers::reentry::is_openai_compat_inner_request_header;
 use crate::handlers::responses::proxy_responses;
 use crate::handlers::test_support::{TestGateway, HYBRID_GENERATE_MODEL, LOCAL_LANE, REMOTE_LANE};
+use crate::http_error::GatewayOwnedFault;
 use axum::http::Method;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -15469,10 +15470,9 @@ async fn a_broken_stream_stays_unreadable_rather_than_too_large() {
 ///
 /// This drives the two SHARED constructors the arms return through, which is
 /// what makes marking a property of the constructor rather than of each call
-/// site. It does NOT drive the handlers end to end — that needs a live queue
-/// — so the guarantee that every arm uses these constructors rather than
-/// building a bare response is held by
-/// `no_post_dispatch_arm_builds_an_unmarked_response` below, not by this.
+/// site. That `embeddings_answer` and `rerank_answer` use them is held by the
+/// `Undelivered` type they return. `reentry_tests.rs` drives the handlers end
+/// to end.
 #[test]
 fn every_post_dispatch_fault_is_marked_gateway_owned() {
     let too_large = compat_translation_fault(
@@ -15543,54 +15543,6 @@ fn every_post_dispatch_fault_is_marked_gateway_owned() {
             response.extensions().get::<GatewayOwnedFault>(),
             Some(&GatewayOwnedFault::new(stage)),
             "{stage}: zero rerank results delivered must mean nothing billed",
-        );
-    }
-}
-
-/// No post-dispatch arm builds a bare response instead of going through a
-/// marked constructor.
-///
-/// The constructors above are only load-bearing if every arm actually uses
-/// one. This reads the two handlers' own source between the point the worker
-/// reply is in hand and the success return, and fails on any early return
-/// that is not routed through its marking constructor — which is exactly how
-/// the three embeddings arms and all three rerank arms went unmarked while
-/// their siblings were fixed. The one sanctioned unmarked arm is an input
-/// that the worker failed, built by `failed_input_response`.
-#[test]
-fn no_post_dispatch_arm_builds_an_unmarked_response() {
-    let source = include_str!("../proxy.rs");
-    for (marker, end, constructors) in [
-        (
-            "// From here the worker has already run and reported its units, so EVERY",
-            "let usage = embeddings_usage(&enc, token_count);",
-            &[
-                "return compat_translation_fault(",
-                "return failed_input_response(",
-            ][..],
-        ),
-        (
-            "// From here the worker has already run and reported its units, so every",
-            "let mut output = (StatusCode::OK, Json(output)).into_response();",
-            &["return rerank_translation_fault("][..],
-        ),
-    ] {
-        let start = source
-            .find(marker)
-            .unwrap_or_else(|| panic!("post-dispatch region marker not found: {marker}"));
-        let stop = source[start..]
-            .find(end)
-            .unwrap_or_else(|| panic!("post-dispatch region end not found: {end}"));
-        let region = &source[start..start + stop];
-        let unmarked: Vec<&str> = region
-            .lines()
-            .filter(|line| line.trim_start().starts_with("return "))
-            .filter(|line| !constructors.iter().any(|allowed| line.contains(allowed)))
-            .collect();
-        assert!(
-            unmarked.is_empty(),
-            "post-dispatch arm builds a response outside a marking constructor, so it \
-                 bills in full for an undelivered result: {unmarked:?}",
         );
     }
 }
