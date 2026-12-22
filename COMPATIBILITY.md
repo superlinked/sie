@@ -401,20 +401,12 @@ helm upgrade sie-cluster oci://ghcr.io/superlinked/charts/sie-cluster \
   --namespace sie -f values.yaml
 ```
 
-If your gateway already requires tokens, leave out `gateway.auth.mode=none` in the
-first step. It would turn authentication off, and the render refuses it together
-with `gateway.auth.tokenSecretName`. If you keep worker auth off with
-`workers.auth.enabled=false`, leave out `workers.auth.allowUnauthenticated=true`,
-which the render refuses without worker auth.
-
-These commands drop settings that you passed earlier only with `--set`. Put them in
-`values.yaml` first, above all `gateway.auth.tokenSecretName`: without it, the chart
-generates a new token and your clients get `401`. Before the second step, make sure
-that `values.yaml` sets neither `gateway.auth.mode=none` nor
-`workers.auth.allowUnauthenticated=true`, or requests without a token keep working.
-
-With `gateway.healthMode=ws`, always use the two steps. In one step, some requests
-get `503` until the gateway rollout ends.
+Follow the [chart README](deploy/helm/sie-cluster/README.md#upgrading-from-0130-or-earlier)
+before you run them. It says what to put in `values.yaml` first, which of the two
+settings to leave out if your gateway already requires tokens or you keep worker
+auth off, and how to check that the gateway requires the token afterwards. With
+`gateway.healthMode=ws`, always use the two steps: in one step, some requests get
+`503` until the gateway rollout ends.
 
 `--reuse-values` keeps the old defaults. The render fails when `mcpEdge` or
 `placementApplier` is enabled without a gateway token, when `extraEnv` sets an
