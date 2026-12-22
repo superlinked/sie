@@ -189,6 +189,7 @@ def _echo_generated_token(stored: StoredToken, port: int) -> None:
             "",
             f"  export SIE_API_KEY=$(docker exec <container> {read_token})",
             "",
+            f"A new container generates a new token, unless a volume keeps {stored.path.parent}.",
             f"Or set {AUTH_TOKEN_ENV} yourself. Clients send the token as 'Authorization: Bearer <token>'",
             "or 'x-api-key: <token>':",
             "",

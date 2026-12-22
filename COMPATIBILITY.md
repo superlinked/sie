@@ -376,6 +376,12 @@ Without `-e SIE_AUTH_TOKEN`, read the generated token with
 `SIE_API_KEY` when their base URL comes from `SIE_BASE_URL`; otherwise pass the
 token as `api_key` or `apiKey`.
 
+Without `SIE_AUTH_TOKEN`, a container that ran on 0.13.0 can stop at start: the
+server keeps a generated token only in a directory that belongs to the user it
+runs as and that its group and others cannot write to. Set `SIE_AUTH_TOKEN` for
+a container that runs as another user (`docker run --user`), and for one whose
+volume on `/app/.cache/sie` does not meet this.
+
 A server reached from another machine, before:
 
 ```bash
