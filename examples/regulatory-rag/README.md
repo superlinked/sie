@@ -55,9 +55,9 @@ image, so no custom build is needed:
 
 ```bash
 export SIE_API_KEY=$(openssl rand -hex 24)   # the token the server requires
-docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN=$SIE_API_KEY ghcr.io/superlinked/sie-server:latest-cuda12-default
+SIE_AUTH_TOKEN=$SIE_API_KEY docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN ghcr.io/superlinked/sie-server:latest-cuda12-default
 # CPU-only also works for the tiny sample corpus:
-# docker run -p 8080:8080 -e SIE_AUTH_TOKEN=$SIE_API_KEY ghcr.io/superlinked/sie-server:latest-cpu-default
+# SIE_AUTH_TOKEN=$SIE_API_KEY docker run -p 8080:8080 -e SIE_AUTH_TOKEN ghcr.io/superlinked/sie-server:latest-cpu-default
 ```
 
 Weights download on the first request to each model.

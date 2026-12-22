@@ -86,9 +86,14 @@ There are two ways to try this demo:
 ```bash
 git clone https://github.com/superlinked/sie
 cd sie/examples/document-ocr
+cp .env.example .env
+echo "SIE_API_KEY=$(openssl rand -hex 24)" >> .env   # the token the server requires
 npm install
 npm start
 ```
+
+Docker Compose and the Node server both read `.env`, so the server requires the token
+that the app sends. A `SIE_API_KEY` set in your shell takes precedence over the file.
 
 `npm start` runs `docker compose up -d` (boots `ghcr.io/superlinked/sie-server:latest-cpu-default`,
 preloads `PaddlePaddle/PaddleOCR-VL-1.5:transformers`, Donut on CORD, Donut on DocVQA, and
@@ -245,6 +250,7 @@ web/
   server.ts          Node http server, /api/run SSE endpoint, static assets
   public/            index.html, style.css, app.js (vanilla, no build step)
 
+.env.example         SIE URL, UI port, and how to add the server's token
 compose.yml          CPU compose (local docker compose up)
 compose.gpu.yml      CUDA compose with NVIDIA device reservations
 ```

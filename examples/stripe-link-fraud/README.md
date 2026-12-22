@@ -110,9 +110,14 @@ onboard.
 git clone https://github.com/superlinked/sie
 cd sie/examples/stripe-link-fraud
 cp .env.example .env
+echo "SIE_API_KEY=$(openssl rand -hex 24)" >> .env   # the token the server requires
 npm install
 npm start
 ```
+
+Docker Compose and the Node server both read `.env`, so the server requires the
+token that the app sends. A `SIE_API_KEY` set in your shell takes precedence over
+the file.
 
 `npm start` runs `docker compose up -d` (boots
 `ghcr.io/superlinked/sie-server:latest-cpu-default`, preloads the three
@@ -278,7 +283,7 @@ web/
   public/            index.html, style.css, app.js, architecture.svg
 
 compose.yml          local docker compose up
-.env.example         Stripe test keys + SIE URL
+.env.example         Stripe test keys, SIE URL, and how to add the server's token
 docs/architecture.svg  diagram you saw at the top of this README
 docs/screenshot.png    UI screenshot
 ```

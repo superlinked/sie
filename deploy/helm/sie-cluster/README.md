@@ -2045,7 +2045,8 @@ curl -s -o /dev/null -w '%{http_code}\n' http://localhost:8080/v1/models
 - **oauth2-proxy edge.** With `auth.enabled` and the Ingress, the edge replaces
   each request's `Authorization` header with its OIDC token, which the gateway
   would refuse, so the render fails. Set `gateway.auth.mode=none` to let the
-  edge alone authenticate, as before.
+  edge alone authenticate, as before. Callers inside the cluster then need no
+  token, not even to change pools.
 - **Pinned images.** Worker auth needs `sie-server` and `sie-gateway` images from
   0.11.0 or later. An older worker image exits at startup. Remove the old image
   tag from your values, or set `workers.auth.enabled=false`.
@@ -2578,7 +2579,9 @@ hold:
   `gateway.auth.mode=none` with it: the edge replaces the `Authorization` header
   with its OIDC token, which a gateway that requires its own token refuses, so
   the chart refuses to render the two together. Callers inside the cluster then
-  need no token. To require both, remove `Authorization` from
+  need no token, not even to create, change or delete pools, and
+  `gateway.auth.adminTokenSecretName` does not change that. To require both,
+  remove `Authorization` from
   `auth.ingress.authResponseHeaders` (and from an `ingress.annotations` entry
   `nginx.ingress.kubernetes.io/auth-response-headers`, which overrides the list)
   and have clients send the edge's session cookie and the gateway token as

@@ -13,11 +13,10 @@ services:
       - "8080"
       - --preload
       - lightonai/LightOnOCR-2-1B
-    # No token: any program on this machine can use the server, and so can a web
-    # page open in its browser. The port is published on loopback only, so other
-    # machines cannot.
+    # The server requires this token and web/server.ts sends it. Both read
+    # SIE_API_KEY from .env, or from the shell, which takes precedence.
     environment:
-      SIE_AUTH_MODE: none
+      SIE_AUTH_TOKEN: "${SIE_API_KEY:?Set SIE_API_KEY in .env, see the README}"
     ports:
       - "127.0.0.1:8080:8080"
     restart: unless-stopped

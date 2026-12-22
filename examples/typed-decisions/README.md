@@ -268,8 +268,8 @@ the backend:
 
 From 0.14.0 a server in Docker requires a token. Run
 `export SIE_API_KEY=$(openssl rand -hex 24)`, start the server with
-`-e SIE_AUTH_TOKEN=$SIE_API_KEY`, and set the same `SIE_API_KEY` in the terminal
-that runs the commands below.
+`SIE_AUTH_TOKEN=$SIE_API_KEY docker run -e SIE_AUTH_TOKEN ...`, and set the same
+`SIE_API_KEY` in the terminal that runs the commands below.
 
 The steps are the ones PREREGISTRATION.md fixes: every phrasing on dev, then
 the tuned configuration on dev, then the test slice once.

@@ -132,8 +132,8 @@ here, which replaces a Serverless key in this terminal:
 
 ```sh
 export SIE_API_KEY=$(openssl rand -hex 24)
-if docker run -d --name sie-translation --gpus all -p 8080:8080 \
-  -e SIE_AUTH_TOKEN=$SIE_API_KEY \
+if SIE_AUTH_TOKEN=$SIE_API_KEY docker run -d --name sie-translation --gpus all -p 8080:8080 \
+  -e SIE_AUTH_TOKEN \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cuda12-sglang; then
   # Wait up to five minutes for the server; stop early if the container exits.
