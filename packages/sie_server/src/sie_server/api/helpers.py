@@ -537,26 +537,6 @@ class ModelStateChecker:
                 },
             ) from e
 
-    async def validate_ready(self, device: str) -> None:
-        """Run all state checks to ensure model is ready for inference.
-
-        Checks in order: exists, not unloading, not failed, not loading,
-        ensure loaded. ``check_not_failed`` runs before ``check_not_loading``
-        so a recorded terminal failure short-circuits the SDK's retry
-        loop even if a stale ``_loading`` flag races with it.
-
-        Args:
-            device: Device to load model on if needed.
-
-        Raises:
-            HTTPException: Various status codes based on model state.
-        """
-        self.check_exists()
-        self.check_not_unloading()
-        self.check_not_failed()
-        self.check_not_loading()
-        await self.ensure_loaded(device)
-
 
 class InferenceErrorHandler:
     """Handles common inference errors and converts to HTTP responses."""

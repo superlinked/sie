@@ -156,31 +156,6 @@ def _simhash_matrix_from_seed(dimension: int, num_projections: int, seed: int) -
     return rng.normal(loc=0.0, scale=1.0, size=(dimension, num_projections)).astype(np.float32)
 
 
-def _apply_count_sketch(input_vector: np.ndarray, output_dim: int, seed: int) -> np.ndarray:
-    """Apply Count Sketch projection to compress a vector.
-
-    Count Sketch is a dimensionality reduction technique that preserves
-    dot product in expectation. Each input dimension is hashed to an
-    output bucket with a random sign.
-
-    Matches reference: _apply_count_sketch_to_vector()
-
-    Args:
-        input_vector: Input vector to compress.
-        output_dim: Target output dimension.
-        seed: Random seed for reproducibility.
-
-    Returns:
-        Compressed vector of shape [output_dim].
-    """
-    rng = np.random.default_rng(seed)
-    out = np.zeros(output_dim, dtype=np.float32)
-    indices = rng.integers(0, output_dim, size=input_vector.shape[0])
-    signs = rng.choice(np.array([-1.0, 1.0], dtype=np.float32), size=input_vector.shape[0])
-    np.add.at(out, indices, signs * input_vector)
-    return out
-
-
 @dataclass
 class MuveraConfig:
     """Configuration for MUVERA postprocessor.

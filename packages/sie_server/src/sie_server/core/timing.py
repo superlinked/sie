@@ -75,14 +75,6 @@ class RequestTiming:
         """Mark inference end."""
         self._inference_end = time.monotonic()
 
-    def start_postprocessing(self) -> None:
-        """Mark postprocessing start."""
-        self._postprocess_start = time.monotonic()
-
-    def end_postprocessing(self) -> None:
-        """Mark postprocessing end."""
-        self._postprocess_end = time.monotonic()
-
     def add_postprocessing_ms(self, elapsed_ms: float) -> None:
         """Add postprocessing time directly (for batch-level postprocessing).
 
