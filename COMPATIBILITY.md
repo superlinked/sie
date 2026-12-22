@@ -403,7 +403,13 @@ helm upgrade sie-cluster oci://ghcr.io/superlinked/charts/sie-cluster \
 
 If your gateway already requires tokens, leave out `gateway.auth.mode=none` in the
 first step. It would turn authentication off, and the render refuses it together
-with `gateway.auth.tokenSecretName`.
+with `gateway.auth.tokenSecretName`. If you keep worker auth off with
+`workers.auth.enabled=false`, leave out `workers.auth.allowUnauthenticated=true`,
+which the render refuses without worker auth.
+
+These commands drop settings that you passed earlier only with `--set`. Put them in
+`values.yaml` first, above all `gateway.auth.tokenSecretName`: without it, the chart
+generates a new token and your clients get `401`.
 
 With `gateway.healthMode=ws`, always use the two steps. In one step, some requests
 get `503` until the gateway rollout ends.

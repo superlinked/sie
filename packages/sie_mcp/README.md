@@ -357,6 +357,10 @@ create nothing. Upgrade it first, as the chart README describes under
 If you set `gateway.auth.tokenSecretName`, use one token from that Secret instead.
 The edge sends the whole value, so it must be a single token.
 
+This Secret is a copy. When you replace the gateway token, delete
+`sie-mcp-cluster-api-key`, create it again with the new token and restart the edge,
+which reads it only at start.
+
 Enable the edge:
 
 Replace the example `v0.7.1` image tag below with the SIE release you want
