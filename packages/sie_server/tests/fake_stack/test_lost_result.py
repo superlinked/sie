@@ -149,6 +149,7 @@ def queue_stack() -> Iterator[QueueStack]:
             _image("SIE_GATEWAY_IMAGE", "sie-gateway:test"),
             ports={"8080/tcp": gateway_port},
             environment={
+                "SIE_AUTH_MODE": "none",
                 "SIE_GATEWAY_HEALTH_MODE": "nats",
                 "SIE_NATS_URL": f"nats://sie-fake-nats-{run_id}:4222",
                 "SIE_GATEWAY_REQUEST_TIMEOUT": str(GATEWAY_TIMEOUT_S),

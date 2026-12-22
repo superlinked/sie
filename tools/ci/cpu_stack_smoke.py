@@ -357,6 +357,7 @@ def main() -> None:
             wait_health(f"{surge_url}/healthz")
             gateway_env = {
                 **nats_client_env("gateway"),
+                "SIE_AUTH_MODE": "none",
                 "SIE_CONFIG_SERVICE_URL": "http://config:8080",
                 "SIE_CONFIG_SERVICE_TOKEN": read_token,
                 "SIE_GATEWAY_HEALTH_MODE": "nats",
