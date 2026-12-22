@@ -151,8 +151,9 @@ def _echo_suggestions(unknown: Iterable[str], known: Iterable[str]) -> None:
             typer.echo(f"  '{name}': did you mean {', '.join(suggestions)}?", err=True)
 
 
-_SECURE_DEFAULTS_RELEASE = "0.13.0"
+_SECURE_DEFAULTS_RELEASE = "0.14.0"
 SERVER_HOST_ENV = "SIE_SERVER_HOST"
+DEFAULT_SERVER_HOST = "127.0.0.1"
 
 
 class RequiredAuthMode(StrEnum):
@@ -251,11 +252,10 @@ def _prepare_auth(
                 ),
                 err=True,
             )
-    if host_is_default and exposed:
+    if host_is_default:
         typer.echo(
-            f"Notice: sie-server listens on {host} because neither --host nor {SERVER_HOST_ENV} is set. "
-            f"From {_SECURE_DEFAULTS_RELEASE} the default is 127.0.0.1. Pass --host {host} or set "
-            f"{SERVER_HOST_ENV}={host} to keep listening on every interface.",
+            f"Notice: sie-server listens on {host}, so only this machine can reach it. "
+            f"Pass --host 0.0.0.0 or set {SERVER_HOST_ENV}=0.0.0.0 to serve other machines.",
             err=True,
         )
     return mode
@@ -518,10 +518,11 @@ def openapi_export(
 def serve(
     port: int = typer.Option(8080, "--port", "-p", help="Port to listen on"),
     host: str = typer.Option(
-        "0.0.0.0",  # noqa: S104 — intentional bind to all interfaces for server
+        DEFAULT_SERVER_HOST,
         "--host",
         envvar=SERVER_HOST_ENV,
-        help="Address to bind to. Use 127.0.0.1 to accept connections from this machine only.",
+        help="Address to bind to. The default accepts connections from this machine only; "
+        "use 0.0.0.0 to listen on every interface.",
     ),
     device: str = typer.Option("auto", "--device", "-d", help="Device to use (auto, cuda, mps, cpu)"),
     models_dir: str = typer.Option(

@@ -61,15 +61,27 @@ def resolved_mode(started: dict[str, Any]) -> str:
     return config.auth_mode
 
 
-def test_default_bind_is_unchanged_and_warns(started: dict[str, Any]) -> None:
+def test_default_bind_is_loopback_and_says_how_to_serve_other_machines(started: dict[str, Any]) -> None:
     result = serve()
 
     assert result.exit_code == 0, result.output
-    assert started["host"] == "0.0.0.0"  # noqa: S104
+    assert started["host"] == "127.0.0.1"
+    assert started["config"].bind_host == "127.0.0.1"
     assert resolved_mode(started) == "none"
-    assert "WARNING: sie-server listens on 0.0.0.0:8080 without authentication." in result.output
-    assert "From 0.13.0, an exposed sie-server requires a token." in result.output
-    assert "From 0.13.0 the default is 127.0.0.1." in result.output
+    assert "WARNING" not in result.output
+    assert "Pass --host 0.0.0.0 or set SIE_SERVER_HOST=0.0.0.0 to serve other machines." in result.output
+
+
+def test_the_environment_restores_a_bind_on_every_interface(
+    started: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SIE_SERVER_HOST", EXPOSED_HOST)
+
+    result = serve()
+
+    assert result.exit_code == 0, result.output
+    assert started["host"] == EXPOSED_HOST
+    assert "Notice" not in result.output
 
 
 def test_loopback_bind_does_not_warn(started: dict[str, Any]) -> None:
@@ -109,7 +121,7 @@ def test_explicitly_open_server_warns_without_the_deprecation(
     assert result.exit_code == 0, result.output
     assert resolved_mode(started) == "none"
     assert "authentication is off (SIE_AUTH_MODE=none)" in result.output
-    assert "From 0.13.0" not in result.output
+    assert "From 0.14.0" not in result.output
 
 
 def test_a_configured_token_turns_auth_on(started: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:

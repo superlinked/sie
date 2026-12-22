@@ -11,10 +11,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from sie_server.observability import telemetry
 from sie_server.observability.telemetry import (
     _CONSECUTIVE_FAILURE_WARN_THRESHOLD,
-    _DEFAULT_ON_NOTICE,
     _FIRST_UPDATE_MAX_S,
     _FIRST_UPDATE_MIN_S,
     _UPDATE_MAX_S,
@@ -33,17 +31,16 @@ from sie_server.observability.telemetry import (
 def _telemetry_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in ("SIE_TELEMETRY_ENABLED", "SIE_TELEMETRY_DISABLED", "DO_NOT_TRACK"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(telemetry, "_default_on_notice_shown", False)
 
 
 class TestResolveTelemetry:
-    def test_unset_uses_the_release_default(self) -> None:
-        assert _resolve_telemetry() == (True, "default")
+    def test_unset_is_off(self) -> None:
+        assert _resolve_telemetry() == (False, "default")
 
     @pytest.mark.parametrize("value", ["", "  "])
-    def test_empty_uses_the_release_default(self, monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    def test_empty_is_off(self, monkeypatch: pytest.MonkeyPatch, value: str) -> None:
         monkeypatch.setenv("SIE_TELEMETRY_ENABLED", value)
-        assert _resolve_telemetry() == (True, "default")
+        assert _resolve_telemetry() == (False, "default")
 
     @pytest.mark.parametrize("value", ["1", "true", "yes", "on", "TRUE", " Yes ", "On"])
     def test_enabled_values_turn_it_on(self, monkeypatch: pytest.MonkeyPatch, value: str) -> None:
@@ -118,9 +115,10 @@ class TestResolveTelemetry:
     def test_opt_out_variables_set_to_false_do_not_opt_out(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, name: str, value: str
     ) -> None:
+        monkeypatch.setenv("SIE_TELEMETRY_ENABLED", "1")
         monkeypatch.setenv(name, value)
         with caplog.at_level(logging.WARNING, logger="sie_server.observability.telemetry"):
-            assert _resolve_telemetry() == (True, "default")
+            assert _resolve_telemetry() == (True, "SIE_TELEMETRY_ENABLED")
         assert caplog.records == []
 
 
@@ -474,12 +472,11 @@ class TestTelemetrySender:
             async with telemetry_sender():
                 pass
         assert _telemetry_messages(caplog, logging.INFO) == [f"telemetry: off ({source})"]
-        assert _DEFAULT_ON_NOTICE not in _telemetry_messages(caplog, logging.WARNING)
         mock_client_cls.assert_not_called()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("value", ["1", "true", "yes", "on"])
-    async def test_explicit_opt_in_states_its_source_without_the_notice(
+    async def test_explicit_opt_in_states_its_source_and_sends(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, tmp_path: Path, value: str
     ) -> None:
         monkeypatch.setenv("SIE_DATA_DIR", str(tmp_path))
@@ -492,25 +489,17 @@ class TestTelemetrySender:
         mock_client_cls.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_default_on_states_its_source_every_start_and_warns_once(
-        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, tmp_path: Path
-    ) -> None:
-        monkeypatch.setenv("SIE_DATA_DIR", str(tmp_path))
-        with _receiver(), caplog.at_level(logging.INFO):
-            for _ in range(2):
-                async with telemetry_sender():
-                    pass
-        assert _telemetry_messages(caplog, logging.INFO) == ["telemetry: on (default)"] * 2
-        assert _telemetry_messages(caplog, logging.WARNING) == [_DEFAULT_ON_NOTICE]
-
-    def test_default_on_notice_names_the_flip_release_and_both_variables(self) -> None:
-        assert "From 0.13.0 it is off unless SIE_TELEMETRY_ENABLED=1." in _DEFAULT_ON_NOTICE
-        assert "SIE_TELEMETRY_DISABLED=1 to stop now" in _DEFAULT_ON_NOTICE
-        assert "https://github.com/superlinked/sie#telemetry" in _DEFAULT_ON_NOTICE
+    async def test_the_default_is_off_and_sends_nothing(self, caplog: pytest.LogCaptureFixture) -> None:
+        with _receiver() as mock_client_cls, caplog.at_level(logging.INFO):
+            async with telemetry_sender():
+                pass
+        assert _telemetry_messages(caplog, logging.INFO) == ["telemetry: off (default)"]
+        assert _telemetry_messages(caplog, logging.WARNING) == []
+        mock_client_cls.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_lifecycle_init_terminate(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-        monkeypatch.delenv("SIE_TELEMETRY_DISABLED", raising=False)
+        monkeypatch.setenv("SIE_TELEMETRY_ENABLED", "1")
         monkeypatch.delenv("DO_NOT_TRACK", raising=False)
         monkeypatch.setenv("SIE_DATA_DIR", str(tmp_path))
 
@@ -544,7 +533,7 @@ class TestTelemetrySender:
 
     @pytest.mark.asyncio
     async def test_terminate_timeout_does_not_block(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-        monkeypatch.delenv("SIE_TELEMETRY_DISABLED", raising=False)
+        monkeypatch.setenv("SIE_TELEMETRY_ENABLED", "1")
         monkeypatch.delenv("DO_NOT_TRACK", raising=False)
         monkeypatch.setenv("SIE_DATA_DIR", str(tmp_path))
 
@@ -568,7 +557,7 @@ class TestTelemetrySender:
 
     @pytest.mark.asyncio
     async def test_endpoint_override(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-        monkeypatch.delenv("SIE_TELEMETRY_DISABLED", raising=False)
+        monkeypatch.setenv("SIE_TELEMETRY_ENABLED", "1")
         monkeypatch.delenv("DO_NOT_TRACK", raising=False)
         monkeypatch.setenv("SIE_DATA_DIR", str(tmp_path))
         custom_url = "https://custom.example.com/telemetry"
@@ -598,7 +587,7 @@ class TestTelemetrySender:
 
     @pytest.mark.asyncio
     async def test_gpu_names_extraction(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-        monkeypatch.delenv("SIE_TELEMETRY_DISABLED", raising=False)
+        monkeypatch.setenv("SIE_TELEMETRY_ENABLED", "1")
         monkeypatch.delenv("DO_NOT_TRACK", raising=False)
         monkeypatch.setenv("SIE_DATA_DIR", str(tmp_path))
 
@@ -649,7 +638,7 @@ class TestTelemetrySender:
     async def test_gpu_detection_failure_gives_empty_list(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        monkeypatch.delenv("SIE_TELEMETRY_DISABLED", raising=False)
+        monkeypatch.setenv("SIE_TELEMETRY_ENABLED", "1")
         monkeypatch.delenv("DO_NOT_TRACK", raising=False)
         monkeypatch.setenv("SIE_DATA_DIR", str(tmp_path))
 
