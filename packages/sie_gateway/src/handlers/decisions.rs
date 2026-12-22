@@ -1303,10 +1303,12 @@ pub async fn proxy_decisions(State(state): State<Arc<AppState>>, req: Request) -
         .and_then(Value::as_str)
         .filter(|model| is_valid_compat_model_id(model));
     let labels = match model {
-        Some(model) => match systemone::fixed_question_labels(&state, model, &parts.extensions) {
-            Ok(labels) => labels,
-            Err(refusal) => return refusal,
-        },
+        Some(model) => {
+            match systemone::fixed_question_labels(&state, model, &parts.extensions).await {
+                Ok(labels) => labels,
+                Err(refusal) => return refusal,
+            }
+        }
         None => None,
     };
     if let Some((target, labels, resolved)) = labels {
@@ -1848,6 +1850,7 @@ profiles:
         let none = axum::http::Extensions::new();
         assert_eq!(
             systemone::fixed_question_labels(&gateway.state, "acme/policy-classifier", &none)
+                .await
                 .ok()
                 .flatten(),
             None
@@ -2065,6 +2068,7 @@ profiles:
         let none = axum::http::Extensions::new();
         assert_eq!(
             systemone::fixed_question_labels(&gateway.state, "pinned", &none)
+                .await
                 .ok()
                 .flatten()
                 .map(|(target, _, _)| target),
@@ -2072,6 +2076,7 @@ profiles:
         );
         assert_eq!(
             systemone::fixed_question_labels(&gateway.state, "policy", &none)
+                .await
                 .ok()
                 .flatten()
                 .map(|(target, labels, _)| (target, labels)),
@@ -2086,12 +2091,14 @@ profiles:
         );
         assert_eq!(
             systemone::fixed_question_labels(&gateway.state, "acme/decide", &none)
+                .await
                 .ok()
                 .flatten(),
             None
         );
         assert_eq!(
             systemone::fixed_question_labels(&gateway.state, "acme/missing", &none)
+                .await
                 .ok()
                 .flatten(),
             None
@@ -2179,6 +2186,7 @@ profiles:
         gateway.install_policy(Arc::new(RequireCaller));
         assert_eq!(
             systemone::fixed_question_labels(&gateway.state, "acme/policy", &none)
+                .await
                 .ok()
                 .flatten(),
             None
@@ -2242,6 +2250,7 @@ profiles:
         let none = axum::http::Extensions::new();
         let (_, labels, _) =
             systemone::fixed_question_labels(&gateway.state, "acme/policy:alternate", &none)
+                .await
                 .ok()
                 .flatten()
                 .unwrap();
@@ -3097,3 +3106,6 @@ profiles:
 
 #[cfg(test)]
 mod echo_tests;
+
+#[cfg(test)]
+mod sealed_tests;
