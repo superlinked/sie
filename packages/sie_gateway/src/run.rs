@@ -178,6 +178,9 @@ pub async fn run() {
 }
 
 async fn run_server(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(reason) = config::unset_auth_mode_error(&cfg.host, config::auth_mode_is_set()) {
+        return Err(reason.into());
+    }
     let addr = format!("{}:{}", cfg.host, cfg.port);
     let config = Arc::new(cfg);
 
@@ -194,9 +197,6 @@ async fn run_server(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
             crate::config::AuditLevel::Warn => warn!(audit = "auth", "{}", msg),
             crate::config::AuditLevel::Error => error!(audit = "auth", "{}", msg),
         }
-    }
-    if let Some(msg) = config::unset_auth_mode_warning(&config, config::auth_mode_is_set()) {
-        warn!(audit = "auth", "{}", msg);
     }
     let worker_authorization = config::worker_authorization_from_env()?;
     for (level, msg) in config.audit_nats_producer_trust() {

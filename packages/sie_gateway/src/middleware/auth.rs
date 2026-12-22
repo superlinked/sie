@@ -3,7 +3,6 @@ use axum::http::{Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use subtle::ConstantTimeEq;
@@ -47,8 +46,6 @@ pub struct AuthLayer {
     /// interpretation, which this middleware serves as a refusal rather than
     /// as "auth off" — see [`AuthMiddleware::call`].
     misconfigured: Option<Arc<str>>,
-    /// Set once the warning about repeated `Authorization` values is logged.
-    repeated_authorization_warned: Arc<AtomicBool>,
 }
 
 impl AuthLayer {
@@ -63,7 +60,6 @@ impl AuthLayer {
         Self {
             config,
             misconfigured,
-            repeated_authorization_warned: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -76,7 +72,6 @@ impl<S> Layer<S> for AuthLayer {
             inner,
             config: Arc::clone(&self.config),
             misconfigured: self.misconfigured.clone(),
-            repeated_authorization_warned: Arc::clone(&self.repeated_authorization_warned),
         }
     }
 }
@@ -86,7 +81,6 @@ pub struct AuthMiddleware<S> {
     inner: S,
     config: Arc<Config>,
     misconfigured: Option<Arc<str>>,
-    repeated_authorization_warned: Arc<AtomicBool>,
 }
 
 impl<S> Service<Request<Body>> for AuthMiddleware<S>
@@ -105,7 +99,6 @@ where
     fn call(&mut self, req: Request<Body>) -> Self::Future {
         let config = Arc::clone(&self.config);
         let misconfigured = self.misconfigured.clone();
-        let repeated_authorization_warned = Arc::clone(&self.repeated_authorization_warned);
         let mut inner = self.inner.clone();
 
         Box::pin(async move {
@@ -161,7 +154,7 @@ where
                     return Ok(error_response(
                         StatusCode::UNAUTHORIZED,
                         err_code::UNAUTHORIZED,
-                        "Repeated x-api-key headers carry different tokens",
+                        "Repeated credential headers carry different tokens",
                     ));
                 }
                 RequestCredential::Unreadable => {
@@ -195,7 +188,6 @@ where
                     ));
                 }
 
-                warn_on_repeated_authorization(&req, &repeated_authorization_warned);
                 return inner.call(req).await;
             }
 
@@ -213,22 +205,8 @@ where
                 ));
             }
 
-            warn_on_repeated_authorization(&req, &repeated_authorization_warned);
             inner.call(req).await
         })
-    }
-}
-
-/// Log, once per gateway, that an authenticated request repeated
-/// `Authorization` with values that 0.13.0 refuses. Only requests that pass
-/// authentication count, so an unauthenticated client cannot spend the
-/// warning.
-fn warn_on_repeated_authorization(req: &Request<Body>, warned: &AtomicBool) {
-    if authorization_values_disagree(req.headers()) && !warned.swap(true, Ordering::Relaxed) {
-        tracing::warn!(
-            audit = "auth",
-            "A request repeated the Authorization header with different values. The gateway ignored the later Authorization values; from 0.13.0 it refuses such requests with 401. Send one Authorization header."
-        );
     }
 }
 
@@ -307,7 +285,8 @@ fn authorization_token(header: &str) -> Option<String> {
 pub enum RequestCredential {
     Missing,
     Token(String),
-    /// Repeated `x-api-key` values carry different tokens.
+    /// Repeated values of `Authorization`, or of `x-api-key` when it decides,
+    /// do not agree on one token.
     Conflicting,
     /// A credential header whose value is not visible ASCII.
     Unreadable,
@@ -317,10 +296,15 @@ pub enum RequestCredential {
 /// <token>` or a raw value, as [`extract_bearer_token`]) decides when it
 /// carries a token, and `x-api-key` is then ignored. A first value that
 /// cannot be read is refused, and `Bearer` alone is read as the raw token
-/// `Bearer`. When the first value is empty or blank, `x-api-key` decides, and
-/// its repeated values must carry the same token. Later `Authorization` values
-/// are ignored, as they always were; see [`authorization_values_disagree`].
+/// `Bearer`. When the value is empty or blank, `x-api-key` decides, and its
+/// repeated values must carry the same token. A request that repeats
+/// `Authorization` with values that disagree is refused whatever `x-api-key`
+/// holds, because a proxy and the gateway could each trust a different one; see
+/// [`authorization_values_disagree`].
 pub fn extract_request_credential(headers: &axum::http::HeaderMap) -> RequestCredential {
+    if authorization_values_disagree(headers) {
+        return RequestCredential::Conflicting;
+    }
     let authorization = match headers.get("authorization").map(|value| value.to_str()) {
         None => RequestCredential::Missing,
         Some(Err(_)) => RequestCredential::Unreadable,
@@ -360,8 +344,7 @@ fn header_credential<'a>(
 
 /// Whether the request repeats `Authorization` with values that carry
 /// different tokens, with one that cannot be read, or with a token only after
-/// a first value that carries none. Until 0.13.0 the gateway ignores the later
-/// values; from 0.13.0 such a request is refused.
+/// a first value that carries none.
 pub fn authorization_values_disagree(headers: &axum::http::HeaderMap) -> bool {
     let values = headers.get_all("authorization");
     values.iter().nth(1).is_some()
@@ -951,10 +934,6 @@ mod tests {
             vec![("authorization", "Bearer tok"), ("x-api-key", "tok")],
             vec![("authorization", "Bearer tok"), ("x-api-key", "other")],
             vec![("authorization", "Bearer tok"), ("authorization", "tok")],
-            vec![
-                ("authorization", "Bearer tok"),
-                ("authorization", "Bearer other"),
-            ],
             vec![("authorization", ""), ("x-api-key", "tok")],
         ] {
             assert_eq!(
@@ -1020,35 +999,35 @@ mod tests {
     }
 
     #[test]
-    fn request_credential_uses_the_first_authorization_value() {
-        assert_eq!(
-            extract_request_credential(&with_unreadable(
-                headers(&[("authorization", "Bearer tok")]),
-                "authorization"
-            )),
-            RequestCredential::Token("tok".into())
-        );
-        assert_eq!(
-            extract_request_credential(&headers(&[
-                ("authorization", ""),
-                ("authorization", "Bearer other")
-            ])),
-            RequestCredential::Missing
-        );
+    fn request_credential_refuses_authorization_values_that_disagree() {
         let mut unreadable_first = with_unreadable(axum::http::HeaderMap::new(), "authorization");
+        assert_eq!(
+            extract_request_credential(&unreadable_first),
+            RequestCredential::Unreadable
+        );
         unreadable_first.append(
             "authorization",
             axum::http::HeaderValue::from_static("Bearer tok"),
         );
-        assert_eq!(
-            extract_request_credential(&unreadable_first),
-            RequestCredential::Unreadable
-        );
-        unreadable_first.append("x-api-key", axum::http::HeaderValue::from_static("tok"));
-        assert_eq!(
-            extract_request_credential(&unreadable_first),
-            RequestCredential::Unreadable
-        );
+        for request_headers in [
+            headers(&[
+                ("authorization", "Bearer tok"),
+                ("authorization", "Bearer other"),
+            ]),
+            headers(&[
+                ("authorization", ""),
+                ("authorization", "Bearer other"),
+                ("x-api-key", "tok"),
+            ]),
+            with_unreadable(headers(&[("authorization", "Bearer tok")]), "authorization"),
+            unreadable_first,
+        ] {
+            assert_eq!(
+                extract_request_credential(&request_headers),
+                RequestCredential::Conflicting,
+                "{request_headers:?}"
+            );
+        }
         assert_eq!(
             extract_request_credential(&headers(&[
                 ("authorization", "Bearer "),
@@ -1137,7 +1116,7 @@ mod tests {
                 ("authorization", "Bearer a-token-111"),
                 ("authorization", "Bearer b-token-222")
             ])),
-            mask_token("a-token-111")
+            ""
         );
         assert_eq!(
             request_token_id(&headers(&[
@@ -1242,318 +1221,102 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Default)]
-    struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for CapturedLog {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
-        type Writer = Self;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
-    impl CapturedLog {
-        fn count(&self, needle: &str) -> usize {
-            String::from_utf8_lossy(&self.0.lock().unwrap())
-                .matches(needle)
-                .count()
-        }
-    }
-
     #[tokio::test]
-    async fn middleware_uses_the_first_authorization_value_and_warns_once() {
-        use tracing::instrument::WithSubscriber;
-
-        let log = CapturedLog::default();
-        let dispatch = tracing::Dispatch::new(
-            tracing_subscriber::fmt()
-                .with_writer(log.clone())
-                .with_ansi(false)
-                .finish(),
-        );
-        let cfg = cfg_for_middleware("token", vec!["user"], "admin", false);
-        let router = test_router(cfg);
-        let repeated = || {
-            HttpRequest::builder()
-                .method(Method::POST)
-                .uri("/v1/encode/any")
-                .header("authorization", "Bearer user")
-                .header("authorization", "Bearer bogus")
-        };
-        let unreadable_repeat = HttpRequest::builder()
-            .method(Method::POST)
-            .uri("/v1/encode/any")
-            .header("authorization", "Bearer user")
-            .header(
+    async fn middleware_refuses_repeated_authorization_values_that_disagree() {
+        let cfg = cfg_for_middleware("token", vec!["user", "other"], "admin", false);
+        let unreadable_repeat = || {
+            with_unreadable(
+                headers(&[("authorization", "Bearer user")]),
                 "authorization",
-                axum::http::HeaderValue::from_bytes(b"t\xffk").unwrap(),
-            );
-        let bogus_first = HttpRequest::builder()
-            .method(Method::POST)
-            .uri("/v1/encode/any")
-            .header("authorization", "Bearer bogus")
-            .header("authorization", "Bearer user");
-        let user_first_admin_key = HttpRequest::builder()
-            .method(Method::POST)
-            .uri("/v1/pools")
-            .header("authorization", "Bearer user")
-            .header("authorization", "Bearer admin")
-            .header("x-api-key", "admin");
-
-        for (request, expected) in [
-            (repeated(), StatusCode::OK),
-            (repeated(), StatusCode::OK),
-            (unreadable_repeat, StatusCode::OK),
-            (bogus_first, StatusCode::UNAUTHORIZED),
-            (user_first_admin_key, StatusCode::FORBIDDEN),
-        ] {
-            let status = router
-                .clone()
-                .oneshot(request.body(Body::empty()).unwrap())
-                .with_subscriber(dispatch.clone())
-                .await
-                .unwrap()
-                .status();
-            assert_eq!(status, expected);
-        }
-        assert_eq!(log.count("repeated the Authorization header"), 1);
-        assert_eq!(log.count("from 0.13.0 it refuses such requests"), 1);
-    }
-
-    fn repeated_authorization(path: &str, first: &str, second: &str) -> Request<Body> {
-        HttpRequest::builder()
-            .method(Method::POST)
-            .uri(path)
-            .header("authorization", format!("Bearer {first}"))
-            .header("authorization", format!("Bearer {second}"))
-            .body(Body::empty())
-            .unwrap()
-    }
-
-    fn repeated_authorization_after_an_empty_one(x_api_keys: &[&str]) -> axum::http::HeaderMap {
-        let mut pairs = vec![
-            ("authorization", ""),
-            ("authorization", "Bearer later"),
-            ("authorization", "Bearer bogus"),
-        ];
-        pairs.extend(x_api_keys.iter().map(|key| ("x-api-key", *key)));
-        headers(&pairs)
-    }
-
-    fn encode_with(headers: axum::http::HeaderMap) -> Request<Body> {
-        let mut request = HttpRequest::builder()
-            .method(Method::POST)
-            .uri("/v1/encode/any")
-            .body(Body::empty())
-            .unwrap();
-        *request.headers_mut() = headers;
-        request
-    }
-
-    #[tokio::test]
-    async fn middleware_warns_only_for_a_repeat_that_passes_authentication() {
-        use tracing::instrument::WithSubscriber;
-
-        let empty_first = repeated_authorization_after_an_empty_one;
-        for (case, admin, refused, refusal, passing) in [
-            (
-                "invalid token",
-                "admin",
-                repeated_authorization("/v1/encode/any", "bogus", "user"),
-                (StatusCode::UNAUTHORIZED, "Invalid token"),
-                repeated_authorization("/v1/encode/any", "user", "bogus"),
-            ),
-            (
-                "admin token required",
-                "admin",
-                repeated_authorization("/v1/pools", "user", "admin"),
-                (StatusCode::FORBIDDEN, "Admin token required"),
-                repeated_authorization("/v1/pools", "admin", "user"),
-            ),
-            (
-                "admin token not configured",
-                "",
-                repeated_authorization("/v1/pools", "admin", "user"),
-                (StatusCode::FORBIDDEN, "Admin token not configured"),
-                repeated_authorization("/v1/encode/any", "user", "bogus"),
-            ),
-            (
-                "missing x-api-key",
-                "admin",
-                encode_with(empty_first(&[])),
-                (
-                    StatusCode::UNAUTHORIZED,
-                    "Missing Authorization or x-api-key header",
-                ),
-                encode_with(empty_first(&["user"])),
-            ),
-            (
-                "unreadable x-api-key",
-                "admin",
-                encode_with(with_unreadable(empty_first(&[]), "x-api-key")),
-                (StatusCode::UNAUTHORIZED, "Invalid token"),
-                encode_with(empty_first(&["user"])),
-            ),
-            (
-                "conflicting x-api-key",
-                "admin",
-                encode_with(empty_first(&["user", "other"])),
-                (
-                    StatusCode::UNAUTHORIZED,
-                    "Repeated x-api-key headers carry different tokens",
-                ),
-                encode_with(empty_first(&["user"])),
-            ),
-        ] {
-            let log = CapturedLog::default();
-            let dispatch = tracing::Dispatch::new(
-                tracing_subscriber::fmt()
-                    .with_writer(log.clone())
-                    .with_ansi(false)
-                    .finish(),
-            );
-            let router = test_router(cfg_for_middleware("token", vec!["user"], admin, false));
-
-            let response = router
-                .clone()
-                .oneshot(refused)
-                .with_subscriber(dispatch.clone())
-                .await
-                .unwrap();
-            assert_eq!(response.status(), refusal.0, "{case}");
-            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            assert!(
-                String::from_utf8_lossy(&body).contains(refusal.1),
-                "{case}: {body:?}"
-            );
-            assert_eq!(log.count("repeated the Authorization header"), 0, "{case}");
-
-            let status = router
-                .oneshot(passing)
-                .with_subscriber(dispatch)
-                .await
-                .unwrap()
-                .status();
-            assert_eq!(status, StatusCode::OK, "{case}");
-            assert_eq!(log.count("repeated the Authorization header"), 1, "{case}");
-            assert_eq!(
-                log.count("The gateway ignored the later Authorization values"),
-                1,
-                "{case}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn middleware_lets_x_api_key_decide_after_an_empty_authorization_and_warns() {
-        use tracing::instrument::WithSubscriber;
-
-        let cfg = cfg_for_middleware(
-            "token",
-            vec!["user-token-aaaa", "key-token-bbbb"],
-            "admin-token-zzzz",
-            false,
-        );
-        for (path, pairs, expected, token, warnings) in [
+            )
+        };
+        for (path, request_headers) in [
             (
                 "/v1/encode/any",
-                vec![
-                    ("authorization", ""),
-                    ("authorization", "Bearer user-token-aaaa"),
-                    ("x-api-key", "key-token-bbbb"),
-                ],
-                StatusCode::OK,
-                Some("key-token-bbbb"),
-                1,
+                headers(&[
+                    ("authorization", "Bearer user"),
+                    ("authorization", "Bearer bogus"),
+                ]),
             ),
             (
                 "/v1/encode/any",
-                vec![
-                    ("authorization", " "),
-                    ("authorization", "Bearer unknown-cccc"),
-                    ("x-api-key", "key-token-bbbb"),
-                ],
-                StatusCode::OK,
-                Some("key-token-bbbb"),
-                1,
+                headers(&[
+                    ("authorization", "Bearer user"),
+                    ("authorization", "Bearer other"),
+                ]),
             ),
             (
                 "/v1/pools",
-                vec![
-                    ("authorization", ""),
-                    ("authorization", "Bearer user-token-aaaa"),
-                    ("x-api-key", "admin-token-zzzz"),
-                ],
-                StatusCode::OK,
-                Some("admin-token-zzzz"),
-                1,
+                headers(&[
+                    ("authorization", "Bearer admin"),
+                    ("authorization", "Bearer user"),
+                ]),
             ),
+            ("/v1/encode/any", unreadable_repeat()),
             (
-                "/v1/pools",
-                vec![
-                    ("authorization", ""),
-                    ("authorization", "Bearer admin-token-zzzz"),
-                    ("x-api-key", "user-token-aaaa"),
-                ],
-                StatusCode::FORBIDDEN,
-                Some("user-token-aaaa"),
-                0,
+                "/v1/encode/any",
+                headers(&[("authorization", ""), ("authorization", "Bearer user")]),
             ),
             (
                 "/v1/encode/any",
-                vec![
+                headers(&[
                     ("authorization", ""),
-                    ("authorization", "Bearer user-token-aaaa"),
-                ],
-                StatusCode::UNAUTHORIZED,
-                None,
-                0,
+                    ("authorization", "Bearer other"),
+                    ("x-api-key", "user"),
+                ]),
             ),
         ] {
-            let request_headers = headers(&pairs);
-            assert_eq!(
-                request_token_id(&request_headers),
-                token.map(mask_token).unwrap_or_default(),
-                "{pairs:?}"
-            );
-            let log = CapturedLog::default();
-            let dispatch = tracing::Dispatch::new(
-                tracing_subscriber::fmt()
-                    .with_writer(log.clone())
-                    .with_ansi(false)
-                    .finish(),
-            );
             let mut request = HttpRequest::builder()
                 .method(Method::POST)
                 .uri(path)
                 .body(Body::empty())
                 .unwrap();
-            *request.headers_mut() = request_headers;
-
-            let status = test_router(Arc::clone(&cfg))
+            *request.headers_mut() = request_headers.clone();
+            let response = test_router(Arc::clone(&cfg))
                 .oneshot(request)
-                .with_subscriber(dispatch)
                 .await
-                .unwrap()
-                .status();
-            assert_eq!(status, expected, "{pairs:?}");
+                .unwrap();
             assert_eq!(
-                log.count("The gateway ignored the later Authorization values"),
-                warnings,
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{request_headers:?}"
+            );
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(
+                String::from_utf8_lossy(&body)
+                    .contains("Repeated credential headers carry different tokens"),
+                "{request_headers:?}: {body:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn middleware_accepts_repeated_authorization_values_that_agree() {
+        let cfg = cfg_for_middleware("token", vec!["user"], "admin", false);
+        for pairs in [
+            vec![
+                ("authorization", "Bearer user"),
+                ("authorization", "Bearer user"),
+            ],
+            vec![("authorization", "Bearer user"), ("authorization", "user")],
+            vec![("authorization", "Bearer user"), ("authorization", "")],
+            vec![
+                ("authorization", ""),
+                ("authorization", " "),
+                ("x-api-key", "user"),
+            ],
+        ] {
+            assert_eq!(
+                send_headers(
+                    test_router(Arc::clone(&cfg)),
+                    Method::POST,
+                    "/v1/encode/any",
+                    &pairs
+                )
+                .await,
+                StatusCode::OK,
                 "{pairs:?}"
             );
         }
