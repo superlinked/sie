@@ -18,6 +18,7 @@ import numpy as np
 from recipe import (
     HERE,
     SPLITS,
+    check_lengths,
     check_splits,
     choose_threshold,
     compare,
@@ -39,6 +40,11 @@ def refuses(call: Callable[..., Any], *args: Any) -> bool:
     except ValueError:
         return True
     return False
+
+
+def check_long_texts_are_refused() -> None:
+    check_lengths({"train": [3, 8], "test": [8]}, 8)
+    assert refuses(check_lengths, {"train": [3, 8], "test": [9]}, 8)
 
 
 def check_rows_are_refused() -> None:
@@ -124,6 +130,7 @@ def check_data() -> bool:
 
 
 def main() -> None:
+    check_long_texts_are_refused()
     check_rows_are_refused()
     check_threshold()
     check_report_prints_losses()

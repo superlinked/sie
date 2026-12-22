@@ -71,6 +71,14 @@ def check_splits(rows: dict[str, Rows]) -> None:
             raise ValueError(f"{shared} texts are in both {first} and {second}; keep each text in one split")
 
 
+def check_lengths(lengths: dict[str, list[int]], max_length: int) -> None:
+    """Refuse texts longer than the window. SIE answers them with INPUT_TOO_LONG instead of cutting them."""
+    longer = {name: sum(length > max_length for length in part) for name, part in lengths.items()}
+    if any(longer.values()):
+        longest = max(max(part) for part in lengths.values())
+        raise ValueError(f"texts over model.max_length, {max_length} tokens: {longer}; the longest has {longest}")
+
+
 def choose_threshold(truth: np.ndarray, scores: np.ndarray, precision: float) -> float | None:
     """The lowest score that flags rows with at least ``precision``, or None when no score does."""
     order = np.argsort(-scores, kind="stable")
@@ -138,16 +146,14 @@ def autocast(device: str) -> torch.autocast:
     return torch.autocast(device, dtype=torch.bfloat16, enabled=device == "cuda")
 
 
-def tokenize(tokenizer: Any, texts: list[str], max_length: int, device: str) -> Any:
-    batch = tokenizer(texts, truncation=True, max_length=max_length, padding=True, return_tensors="pt")
-    return batch.to(device)
+def tokenize(tokenizer: Any, texts: list[str], device: str) -> Any:
+    return tokenizer(texts, padding=True, return_tensors="pt").to(device)
 
 
-def fine_tune(rows: Rows, rules: dict[str, Any], device: str) -> tuple[Any, Any]:
+def fine_tune(tokenizer: Any, rows: Rows, rules: dict[str, Any], device: str) -> Any:
     source, train, labels = rules["model"], rules["train"], rules["decision"]["labels"]
     torch.manual_seed(train["seed"])
     shuffle = random.Random(train["seed"])
-    tokenizer = AutoTokenizer.from_pretrained(source["hf_id"], revision=source["revision"])
     model = AutoModelForSequenceClassification.from_pretrained(
         source["hf_id"],
         revision=source["revision"],
@@ -168,7 +174,7 @@ def fine_tune(rows: Rows, rules: dict[str, Any], device: str) -> tuple[Any, Any]
         total = torch.zeros((), device=device)
         for start in range(0, len(shuffled), size):
             chunk = shuffled[start : start + size]
-            batch = tokenize(tokenizer, [row["text"] for row in chunk], source["max_length"], device)
+            batch = tokenize(tokenizer, [row["text"] for row in chunk], device)
             target = torch.tensor([labels.index(row["label"]) for row in chunk], device=device)
             with autocast(device):
                 loss = model(**batch, labels=target).loss
@@ -179,7 +185,7 @@ def fine_tune(rows: Rows, rules: dict[str, Any], device: str) -> tuple[Any, Any]
             optimizer.zero_grad(set_to_none=True)
             total += loss.detach() * len(chunk)
         print(f"  epoch {epoch} of {train['epochs']}, mean training loss {total.item() / len(rows):.4f}", flush=True)
-    return model.eval(), tokenizer
+    return model.eval()
 
 
 def predict(model: Any, tokenizer: Any, texts: list[str], rules: dict[str, Any], device: str) -> np.ndarray:
@@ -189,7 +195,7 @@ def predict(model: Any, tokenizer: Any, texts: list[str], rules: dict[str, Any],
     scores = np.zeros(len(texts))
     for start in range(0, len(texts), 32):
         chunk = by_length[start : start + 32]
-        batch = tokenize(tokenizer, [texts[i] for i in chunk], rules["model"]["max_length"], device)
+        batch = tokenize(tokenizer, [texts[i] for i in chunk], device)
         with torch.inference_mode(), autocast(device):
             logits = model(**batch).logits
         scores[chunk] = torch.softmax(logits.float(), dim=-1)[:, positive].cpu().numpy()
@@ -320,6 +326,12 @@ def main() -> None:
     decision = rules["decision"]
     rows = {name: load_rows(args.data / f"{name}.jsonl", decision["labels"]) for name in SPLITS}
     check_splits(rows)
+    source = rules["model"]
+    tokenizer = AutoTokenizer.from_pretrained(source["hf_id"], revision=source["revision"])
+    lengths = {
+        name: [len(ids) for ids in tokenizer([row["text"] for row in part])["input_ids"]] for name, part in rows.items()
+    }
+    check_lengths(lengths, source["max_length"])
     if args.train_rows:
         rows["train"] = random.Random(rules["train"]["seed"]).sample(rows["train"], args.train_rows)
     truth = {name: np.array([row["label"] == decision["positive"] for row in part]) for name, part in rows.items()}
@@ -329,9 +341,9 @@ def main() -> None:
     tfidf = fit_tfidf(rows, truth, rules["tfidf"]["alpha"])
     seconds = {"tf-idf": time.perf_counter() - start}
     device = pick_device()
-    print(f"Fine-tuning {rules['model']['hf_id']} on {device}")
+    print(f"Fine-tuning {source['hf_id']} on {device}")
     start = time.perf_counter()
-    model, tokenizer = fine_tune(rows["train"], rules, device)
+    model = fine_tune(tokenizer, rows["train"], rules, device)
     seconds["fine-tuned"] = time.perf_counter() - start
 
     texts = {name: [row["text"] for row in rows[name]] for name in ("validation", "test")}

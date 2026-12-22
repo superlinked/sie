@@ -14,7 +14,8 @@ served_model: my-team/unfair-clause
 model:
   hf_id: answerdotai/ModernBERT-large # Apache 2.0
   revision: 45bb4654a4d5aaff24dd11d4781fa46d39bf8c13
-  max_length: 256 # tokens read per text, in training and in serving
+  # The longest text in tokens. The recipe and the server refuse a longer one. The model reads up to 8192.
+  max_length: 512
 
 train:
   epochs: 3
