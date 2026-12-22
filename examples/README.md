@@ -73,6 +73,17 @@ to a separately maintained repository (clone and run there).
 | [Find the best RAG config before you build](./rag-params-finder) | Sweeping embeddings × chunking × retrieval on your data before building a RAG app | `encode`, `score` (optional rerank) | External repo; MongoDB local or Atlas/Postgres; SIE gateway or Docker | External project guide |
 | [Scan AI skills and MCP servers, then triage with SIE](./agentvetter) | Discovering and scanning AI skills/MCP servers, then optionally routing findings with Superlinked SIE | `generate` | External repo; Mock demo local; Live needs Supabase + Modal; routing needs `SIE_*` + Model Studio keys | External project guide |
 | [Measure whether translation or paraphrase removes a text watermark](./watermark-robustness) | Watermarking text with a key you control, then measuring how much of the signal survives an Arabic round trip versus a paraphrase; all recorded runs readable offline | `generate`, `extract` | SIE endpoint for new transformations (hosted or local MADLAD path); standalone `uv` project; saved experiment data included | Runnable evaluation example |
+| [Measure four independent agent stages](./agent-stage-latency) | Measuring client wall times for guardrails, caller masking, query embeddings and reranking separately | `chat/completions`, `extract`, `encode`, `score` | SIE endpoint for live timing; offline scoring | Runnable benchmark |
+| [Run Claude Code on SIE](./coding-agent-claude-code) | Checking the coding-agent loop through the Anthropic Messages API | `/v1/messages` | SIE Cloud, a self-hosted cluster or a local server | Runnable check |
+| [Run Codex CLI on SIE](./coding-agent-codex) | Checking the coding-agent loop through the OpenAI Responses API | `/v1/responses` | SIE Cloud, a self-hosted cluster or a local server | Runnable check |
+| [Try OpenAI Decisions on a local model](./decisions-local) | Asking typed questions through the OpenAI Python SDK | `/v1/decisions` | Local `sie-server` with GLiNER2.5-Decide | Runnable example |
+| [Read documents into your own schema](./doc-field-extraction-omni) | Scoring business document image extraction against the OmniAI OCR Benchmark | `chat/completions` | SIE endpoint for new runs; offline reproduction with recorded replies | Runnable recorded example |
+| [Read receipts and handwriting with GLM-OCR](./ocr-glm-receipts-handwriting) | Measuring recovered annotation words from document photos | `extract` | SIE vision-OCR Docker image on NVIDIA GPU; offline scoring | Runnable recorded example |
+| [Tag people, organizations and locations](./ordinary-name-tags) | Scoring named entity extraction on ordinary text | `extract` | SIE endpoint for collection; offline scoring | Runnable recorded example |
+| [Audit photo transcription fidelity](./photo-transcription) | Comparing receipt and handwritten-document transcriptions | `extract` | SIE endpoint for collection; offline scoring of saved transcriptions | Runnable recorded example |
+| [Train a router to spend less on reasoning](./train-a-router) | Learning routing policies and evaluating cost–quality tradeoffs on held-out questions | `encode` | Standalone Python project; recorded data for offline evaluation | Runnable evaluation example |
+
+Additional workflow: [GitHub Actions model config publishing](./github-actions/push-model-configs.yml).
 
 For docs publishing, lead with the quickest runnable demos, then use the
 benchmark and evaluation examples for deeper technical users.

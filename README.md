@@ -32,7 +32,7 @@
 ## Measured, losses included
 
 - **A worker killed under load.** Behind SIE's queue, 0 of 38,440 requests were lost while one of two workers was killed three times. A round-robin with health checks failed 26. The queue cost about 8% of capacity, and the slowest request waited 30 s. [Recipe](https://github.com/superlinked/cookbook/tree/main/why_sie/kill_a_worker_under_load)
-- **Two SGLang models on one L4.** At SGLang's defaults the second server runs out of memory. SIE started both on the first try in an environment built from SIE's source, with memory sized from the model files. The published v0.11.1 SGLang image refuses the embedder in this setup, because SGLang embedders are in a bundle with no published image yet. Sharing the card, they kept 66% and 64% of their throughput alone, short of the 80% bar the recipe set. SGLang with memory set by hand kept 64% and 47% and did about the same work in total. [Recipe](https://github.com/superlinked/cookbook/tree/main/why_sie/share_one_gpu_between_two_sglang_models)
+- **Two SGLang models on one L4.** At SGLang's defaults the second server runs out of memory. SIE started both on the first try in an environment built from SIE's source, with memory sized from the model files. The published v0.11.1 SGLang image refuses the embedder in this setup; SGLang embedders now have a separate published image, `ghcr.io/superlinked/sie-server:v0.13.0-cuda12-sglang-embedding`. Sharing the card, they kept 66% and 64% of their throughput alone, short of the 80% bar the recipe set. SGLang with memory set by hand kept 64% and 47% and did about the same work in total. [Recipe](https://github.com/superlinked/cookbook/tree/main/why_sie/share_one_gpu_between_two_sglang_models)
 - **More models than fit on one GPU.** With unloading set to start at half of a 24 GB card, ten small models shared it with no unloads, and requests to a loaded model answered in a median 17 ms. With sixteen, SIE unloaded about 1,740 models an hour, a request whose model had to load waited a median 10.5 s, 0.8% of requests failed, and the pinned model's slowest 1% went from 34 ms to 2.1 s. [Recipe](https://github.com/superlinked/cookbook/tree/main/why_sie/serve_more_models_than_fit)
 
 Each recipe starts its own servers and prints its own numbers. These ran on SIE v0.11.1 on 16/11/2026. [All comparisons](https://github.com/superlinked/cookbook/tree/main/why_sie), including the ones SIE loses.
@@ -41,11 +41,12 @@ Each recipe starts its own servers and prints its own numbers. These ran on SIE 
 
 SIE is an open-source inference engine that runs the models behind every agent task through one API: search and retrieval, document-to-markdown conversion, structured output, content safety, the agent loop itself, and the translation, transcription, and vision calls around it. It replaces the patchwork of a separate model server per task with one system that serves 100+ models, loading each on demand.
 
-- OpenAI-compatible API for drop-in migration: `/v1/embeddings`, `/v1/chat/completions`, `/v1/completions`, `/v1/responses`
+- OpenAI-compatible API for drop-in migration: `/v1/embeddings`, `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/decisions`, `/v1/moderations`
+- Anthropic Messages-compatible API: `/v1/messages`
 - Pre-configured model catalog: Stella, SPLADE, Qwen3, GLiNER, SigLIP, and more; embedding and retrieval models benchmarked on MTEB
 - Serves multiple models simultaneously with on-demand loading and LRU eviction
 - Ships Kubernetes and Helm deployment configs for the load-balancing gateway, KEDA autoscaling, and Grafana dashboards
-- Integrates with LangChain, LlamaIndex, Haystack, DSPy, CrewAI, Chroma, Qdrant, Weaviate, and LanceDB
+- Integrates with LangChain, LlamaIndex, Haystack, DSPy, CrewAI, Chroma, Qdrant, Weaviate, LanceDB, and [Cognee](integrations/README.md)
 
 ## Tasks
 
@@ -96,7 +97,7 @@ SIE_AUTH_TOKEN=$SIE_API_KEY docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cuda12-sglang-vision-extract
 
-# Linux, CPU
+# Linux, CPU (latest-cpu-default is amd64 only as of v0.13.0)
 SIE_AUTH_TOKEN=$SIE_API_KEY docker run -p 8080:8080 -e SIE_AUTH_TOKEN \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cpu-default
@@ -275,7 +276,7 @@ The same code works against a production cluster. SIE ships a load-balancing gat
 
 ```bash
 # pick one values overlay: values-ack.yaml / values-aws.yaml / values-aks.yaml / values-gke.yaml
-# (pin a chart version for reproducible installs, e.g. --version 0.7.3)
+# (pin a chart version for reproducible installs, e.g. --version 0.13.0)
 helm upgrade --install sie-cluster oci://ghcr.io/superlinked/charts/sie-cluster \
   --namespace sie --create-namespace \
   --set hfToken.create=true \
@@ -320,7 +321,7 @@ Every start logs the state and where it came from, for example `telemetry: off (
 
 [**Model catalog**](https://superlinked.com/models): every model is a config in [`packages/sie_server/models/`](https://github.com/superlinked/sie/tree/main/packages/sie_server/models); pass its `sie_id` to the SDK.
 
-[**Integrations**](https://superlinked.com/docs/integrations/): setup guides for all nine framework and vector-store integrations, in Python and TypeScript.
+[**Integrations**](https://superlinked.com/docs/integrations/): setup guides for framework and vector-store integrations, including [Cognee](integrations/README.md), in Python and TypeScript.
 
 [**Examples**](examples/): An end-to-end project gallery.
 
